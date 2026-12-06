@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Collection;
 
+use Hilos\Core\Exception\LogicException as FrameworkLogicException;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Collection\RtCollectionActionsClassException;
@@ -14,19 +15,36 @@ use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\HilosClusterNodesActions;
 use Hilos\Runtime\View\Item\HilosClusterNode;
+use LogicException;
+use WeakReference;
 
 /**
  * Read-only wrapper around the cluster as this node's master sees it (HIL-337).
  *
- * Framework-owned on both halves, mounted for every project. It adds no read method of its
- * own: what a consumer wants from it is the nodes, and walking the collection is already
- * that. Writes belong to the master alone.
+ * Framework-owned on both halves, mounted for every project. Writes belong to the master alone.
  *
  * @extends RtCollection<HilosClusterNode, HilosClusterNodesActions>
  * @property-read HilosClusterNodesActions $actions Actions for write operations
  */
 final class HilosClusterNodes extends RtCollection
 {
+    /**
+     * @internal Grounds a maintenance-node name projection in the actually applied RT rows.
+     * @return array{WeakReference<StateHilosClusterNodes>, int, ?int} Committed collection identity, epoch and revision
+     * @throws RtActionsStateCollectionNullException When runtime state collection is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws FrameworkLogicException When the committed name revision cannot be read
+     */
+    public function maintenanceNodeNamesBasis(): array
+    {
+        $state = $this->getStateCollection();
+        try {
+            return [WeakReference::create($state), $state->snapshotEpoch(), $state->versionCut()?->revision()];
+        } catch (LogicException $exception) {
+            throw new FrameworkLogicException('The committed cluster node name revision cannot be read', previous: $exception);
+        }
+    }
+
     /**
      * @return StateHilosClusterNodes Backing state collection
      * @throws RtActionsStateCollectionNullException When runtime state collection is unavailable

@@ -25,6 +25,7 @@ use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\PeerServer;
@@ -512,6 +513,7 @@ final class PeerSessionDbReReadTest extends TestCase
             }
         }
         self::assertEquals([
+            new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null)),
             new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])),
             new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture([])),
         ], $pictures);

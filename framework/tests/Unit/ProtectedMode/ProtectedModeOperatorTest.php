@@ -5,6 +5,15 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\ProtectedMode;
 
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
@@ -282,13 +291,22 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, self::INITIATOR_TYPE, null, ['old-pass']);
         RtTruthSourceRegistry::registerDaemon(StateProtectedModeRuntime::RT_ITEM);
         Hilos::$rt->hilosProtectedModeRuntime->actions->bootstrapFreezeId('previous-generation');
+        $server = new PeerServer('127.0.0.1', 0, NodeIdentity::of('local', 'Local', NodeRole::Master, []),
+            [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        $held = new PeerNodeSession($server, 'remote', 'session', 'start', static function (): void {});
         $mesh = $this->createMock(ProtectedModeMesh::class);
+        $mesh->method('freezeAuthorityId')->willReturn('local');
+        $mesh->method('freezeTerm')->willReturn(1);
         $mesh->method('followerNodeIds')->willReturn(['remote']);
-        $mesh->method('slaveNodeIds')->willReturn([]);
-        $mesh->expects($this->once())->method('broadcastQuiesce')->with($this->callback(
-            static fn(ProtectedModeQuiesceData $data): bool => $data->freezeId !== null && $data->freezeId !== 'previous-generation',
-        ));
-        $mesh->expects($this->never())->method('broadcastLift');
+        $mesh->method('freezeSession')->with('remote')->willReturn($held);
+        $received = new FreezePicture(null, null);
+        $mesh->method('freezePicture')->with($held)->willReturnCallback(static function () use (&$received): FreezePicture {
+            return $received;
+        });
+        $intents = [];
+        $mesh->expects($this->exactly(2))->method('publishFreezeIntent')->willReturnCallback(
+            static function (FreezeIntent $intent) use (&$intents): void { $intents[] = $intent; },
+        );
         $executor = $this->createMock(ProtectedModeExecutor::class);
         $executor->expects($this->once())->method('enterActivating')->willReturnCallback(
             static function (ProtectedModeQuiesceData $data, ?string $acceptKey): void {
@@ -308,13 +326,22 @@ final class ProtectedModeOperatorTest extends TestCase
         $signal = Hilos::$sr->getNextQueuedSignal();
         $this->assertInstanceOf(ProtectedModeRefreezeSignalData::class, $signal->data);
         $coordinator->requestRefreeze($signal->data);
-        $this->assertNotSame('previous-generation', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+        $generation = Hilos::$rt->hilosProtectedModeRuntime->freezeId;
+        $this->assertNotSame('previous-generation', $generation);
+        $this->assertSame(['remote', 'local'], $intents[0]->target->barrierNodeIds);
+        $this->assertSame($generation, $intents[0]->target->descriptor->freezeId);
+        $this->assertFalse($intents[0]->target->barrierClosed);
         $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
         $this->assertSame([], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
-        $coordinator->onQuiesced('remote');
+        $received = new FreezePicture(null, new FreezeApplied($generation, StateProtectedModeRuntime::PHASE_ACTIVATING, true));
+        $coordinator->onFreezeTopicChanged();
+        $coordinator->tickSlaveSync(100);
         $agent->onTick();
         $this->assertSame([], $this->replies());
         $coordinator->onRosterStopped();
+        $coordinator->tickSlaveSync(100);
+        $coordinator->tickSlaveSync(100);
+        $this->assertTrue($intents[1]->target->barrierClosed);
         $agent->onTick();
         $this->assertSame(CommandConstants::STATUS_OK, $this->singleReply()->status);
     }

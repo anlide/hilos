@@ -7930,8 +7930,7 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Implements {@see DbSyncSink}. Uses the existing re-hydrate path, with its verdict kept local
-     * to the slave sync.
+     * Runs the existing numbered re-hydrate path and returns its verdict to the local executor.
      *
      * @param Closure(ReHydrateVerdict): void $onComplete Completion, failure, expiry or supersession
      */
@@ -15486,6 +15485,7 @@ abstract class DaemonManager extends BaseManager implements
     public function onLostLeadership(int $term): void
     {
         $this->invalidateRoleTick();
+        Hilos::$cluster?->protectedModeLeadership()?->onLostLeadership();
         $this->policyDeclarations->suspend();
         $this->probeFleetSupervisor->suspend();
         $this->markCronFrameDirty();
@@ -15503,9 +15503,6 @@ abstract class DaemonManager extends BaseManager implements
         // and the next leader rebuilds the view from the mesh.
         Hilos::$cluster?->placement()?->onLostLeadership();
 
-        // Drop any protected-mode freeze this node was orchestrating as leader; the follower-side
-        // state stays, so a freeze the new leader ordered against this node is still honoured.
-        Hilos::$cluster?->protectedModeLeadership()?->onLostLeadership();
         $this->protectedModeWatchdog->noteChanged();
         Hilos::$cluster?->clock()?->onLostLeadership();
 
@@ -15523,6 +15520,7 @@ abstract class DaemonManager extends BaseManager implements
     public function onQuorumGained(): void
     {
         $this->invalidateRoleTick();
+        $this->noteSlaveSyncAuthorityChanged();
         $this->signalDispatcher?->notePlacementFact(null);
     }
 
@@ -15546,6 +15544,7 @@ abstract class DaemonManager extends BaseManager implements
     public function onQuorumLost(): void
     {
         $this->invalidateRoleTick();
+        Hilos::$cluster?->protectedModeLeadership()?->onFreezeAuthorityLost();
         Hilos::$cluster?->placement()?->noteQuorumLost(
             hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND,
         );

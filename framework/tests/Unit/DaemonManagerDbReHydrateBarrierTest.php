@@ -585,7 +585,7 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
         $daemon->connectPeers($server);
         Hilos::$cluster->registerDbSyncSink($daemon);
         $verdicts = [];
-        new DaemonProtectedModeExecutor()->catchUpSlaveDatabase('leader', static function (ReHydrateVerdict $verdict) use (&$verdicts): void {
+        new DaemonProtectedModeExecutor()->catchUpLocalDatabase(static function (ReHydrateVerdict $verdict) use (&$verdicts): void {
             $verdicts[] = $verdict;
         });
         $round = $daemon->currentRound();

@@ -4,25 +4,38 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
-use ArrayIterator;
+use Random\RandomException;
+use Generator;
+use SplQueue;
+use stdClass;
 use Closure;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\ReadyWork;
+use Throwable;
+use WeakMap;
 use WeakReference;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
-use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezeGeneration;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\Cluster\Peer\Topic\FreezeReleaseEvidence;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
 use Hilos\Constants\EnvConstants;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Mail\Template\ProtectedModeSlaveAlertMailTemplate;
 use Hilos\Cluster\Placement\AgentLocationKind;
-use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
@@ -43,52 +56,9 @@ use Hilos\Utils\Logger;
 use Hilos\Utils\Helpers\RandomHelper;
 
 /**
- * The two-phase cluster freeze orchestration — the leader side and the follower side in one flat
- * unit, mirroring {@see ClusterPlacement}.
- *
- * Every clustered node builds one; the leader-orchestration slice wires it as the peer transport's
- * {@see ProtectedModeCoordinator} and hands it a {@see ProtectedModeMesh} (outbound peer) and a
- * {@see ProtectedModeExecutor} (local RT write and agent stop). One coordinator serves both roles
- * of a given freeze, and a node is only ever one role at a time:
- *
- * - Initiator side: the initiator's own node calls {@see requestEnable()} / {@see requestDisable()},
- *   which handle the request locally when this node leads or forward it to the current leader over
- *   the peer channel otherwise. The worker→daemon trigger that reaches these entries is its own slice.
- * - Leader side: an initiator's {@see onEnable()} records the freeze, freezes the leader's own
- *   node, broadcasts quiesce to the followers, and tracks whom it still awaits - itself included,
- *   until its own roster has stopped. Each {@see onQuiesced()} clears one follower; when none remain
- *   the leader marks the mode active, tells every follower the freeze has settled, and signals the
- *   initiator ready. A repeat enable from the verification window runs that round again
- *   (HIL-1057), and so does the close back from it (HIL-1128) - which owes nobody a ready. The
- *   initiator's {@see onDisable()} deactivates, broadcasts lift, and releases the leader's own
- *   node. The leader role is gated on holding leadership, driven by {@see onBecameLeader()} /
- *   {@see onLostLeadership()}. The leader authorizes initiator frames by agent type and index,
- *   while their link node id supplies log context. Ready finds the agent's current placement.
- * - Follower side: {@see onQuiesce()} freezes this node and, once its roster has stopped
- *   ({@see onRosterStopped()}), reports quiesced; {@see onSettled()} writes active once the leader
- *   says every node has stopped, and {@see onLift()} releases it. A frozen follower, former
- *   leader, or node restored from a freeze file follows the current leader when that leader sends
- *   a frame. The initiator's own node relays the leader's {@see onReady()} to its agent. The
- *   verifier circle photographed at the freeze is written on a follower's row from the leader's
- *   frame ({@see onCircle()}), as a pass is. A code admission follows that pass from its 101
- *   master through the leader to every follower ({@see onAdmit()}), so each master's row gives the
- *   same browser the same verdict (HIL-1305).
- *
- * A single-node cluster has no followers, so the leader activates the moment its own roster has
- * stopped. An installation with cluster mode off has no coordinator at all and freezes through
- * {@see StandaloneProtectedMode} instead; the three interfaces here mark which half of this class
- * each caller uses - the request path ({@see ProtectedModeSwitch}) is shared with that standalone
- * sibling, the leadership hooks ({@see ProtectedModeLeadership}) and the peer frames
- * ({@see ProtectedModeCoordinator}) exist only in a cluster. A freeze that stops moving - a round
- * that never closes, an initiator that goes quiet or disappears - is not judged here: the leader's
- * master watches for that and tells a person ({@see ProtectedModeWatchdog}), and no code path in
- * this class ever lifts a freeze on a timeout.
- *
- * Entering is fail-closed on both sides, the same way {@see StandaloneProtectedMode} enters: a node
- * whose process carries no runtime state refuses the freeze loudly - the leader before it records
- * anything, a follower before it reports quiesced - instead of standing inert. The initiator waits
- * for ready before it destroys anything, so a refusal leaves it waiting safely, while a node that
- * confirmed a freeze it never entered would run the operation over live clients.
+ * Owns this daemon's protected-mode effects and, while elected, the cluster freeze intent.
+ * A local roster walk and a numbered DB barrier report only the effects this daemon ran.
+ * The peer topic retains the latest target and reports local completion on the exact session.
  */
 final class ClusterProtectedMode implements
     ProtectedModeCoordinator,
@@ -99,18 +69,6 @@ final class ClusterProtectedMode implements
 {
     /** Bytes of collision-resistant identity; a generation grants no access and carries no secret. */
     private const int FREEZE_ID_BYTES = 16;
-
-    private const string SYNC_FRAME = 'frame';
-
-    private const string SYNC_GENERATION = 'freezeId';
-
-    private const string SYNC_FIRST_REQUESTED_AT = 'firstRequestedAt';
-
-    private const string SYNC_ALERTED = 'alerted';
-
-    private const string SYNC_OPERATION = 'operation';
-
-    private const string SYNC_DEADLINE = 'deadline';
 
     private const int SYNC_REQUESTS_PER_STEP = 32;
 
@@ -123,6 +81,9 @@ final class ClusterProtectedMode implements
     /** @var ProtectedModeExecutor Local-node port that writes the phase and stops or resumes agents */
     private ProtectedModeExecutor $executor;
 
+    /** One issuer for both kinds of cluster entry and every refreeze in this daemon. */
+    private readonly FreezeGeneration $generations;
+
     /** @var bool True while this node holds leadership and owns the freeze orchestration */
     private bool $isLeader = false;
 
@@ -132,46 +93,85 @@ final class ClusterProtectedMode implements
     private ?ProtectedModeQuiesceData $activeFreeze = null;
 
     /**
-     * @var array<string, true> Node ids the leader still awaits a quiesced report from - the followers,
-     *     plus itself during a full freeze until its roster has stopped ({@see onRosterStopped()})
+     * @var array<string, true> Selected nodes whose local effect is still outstanding,
+     *     including this node during a full freeze until its roster stops ({@see onRosterStopped()})
      */
     private array $pendingNodes = [];
 
-    /** @var ?list<string> Original participants of this leader's round; null outside a round */
-    private ?array $quiesceNodes = null;
+    /** Process-local revision of the pending set visible to diagnostics. */
+    private int $pendingNodesRevision = 0;
 
-    /** @var bool True once every follower has quiesced and the leader has signalled ready */
+    /** Published participants of this leader's round, or null outside a round. */
+    private ?FreezeBarrierRoster $quiesceRoster = null;
+
+    private ?ProtectedModeRosterAdmissions $lateFullPeers = null;
+
+    /** @var ?Generator<int, void, ?bool, ?FreezeBarrierRoster> Preparation of the next open full publication */
+    private ?Generator $rosterExtension = null;
+
+    /** @var bool True once the current barrier closes */
     private bool $active = false;
 
-    /**
-     * @var bool Whether the round in flight owes the initiator a ready - an entry does, the close
-     *     back from the window does not (HIL-1128); a full freeze tells the followers first
-     *     ({@see onSettled()}), while direct entry leaves their verifying rows in place
-     */
-    private bool $readyOwed = false;
+    /** Exact session to answer for a remote enable. */
+    private ?PeerNodeSession $readySession = null;
 
-    /** @var bool Whether this leader has accepted the direct window's one circle photograph */
-    private bool $directCircleReceived = false;
+    /** Term in which the leader accepted the enable that still awaits ready. */
+    private ?int $readyTerm = null;
 
-    /** @var ?string Node id of the leader that ordered this node's freeze, or null when not frozen */
-    private ?string $freezingLeaderId = null;
+    /** Generation for which this daemon holds an accepted photograph. */
+    private ?string $directCircleGeneration = null;
 
-    /** @var bool True once this node has relayed the current freeze's ready to its initiator agent */
-    private bool $readyRelayed = false;
+    private ?VerifierCircleSnapshot $directCircle = null;
 
-    /** @var ?string Initiator agent type that requested enable from this node, cleared on verdict */
+    /** @var ?WeakReference<PeerNodeSession> Authority session that supplied the addressed photograph */
+    private ?WeakReference $directCircleSource = null;
+
+    private ?int $directCircleTerm = null;
+
+    /** Generation whose photograph completed the local direct window. */
+    private ?string $finishedDirectWindow = null;
+
+    /** @var WeakMap<PeerNodeSession, int> Terms in which the current photograph was sent on each session */
+    private WeakMap $directCircleSent;
+
+    /** @var WeakMap<PeerNodeSession, true> Sessions still able to deliver an enable reply */
+    private readonly WeakMap $enableReplies;
+
     private ?string $pendingInitiatorAgentType = null;
 
-    /** @var ?int Initiator agent index that requested enable from this node, cleared on verdict */
     private ?int $pendingInitiatorAgentIndex = null;
 
-    /**
-     * @var array<string, array{
-     *     frame: PeerProtectedModeSyncDTO, freezeId: ?string, firstRequestedAt: int,
-     *     alerted: bool, operation: ?string, deadline: float
-     * }>
-     */
-    private array $slaveSyncRequests = [];
+    private ?PeerNodeSession $requestSession = null;
+
+    private ?int $requestTerm = null;
+
+    private ?string $requestEntryMode = null;
+
+    private ?string $readyGeneration = null;
+
+    private ?FreezeIntent $leaderIntent = null;
+
+    /** Latest checked decision and explicit releases retained across authority changes. */
+    private ?FreezeIntent $knownIntent = null;
+
+    /** Complete open full roster known only by the leader that selected it. */
+    private ?FreezeBarrierRoster $ownedOpenFullRoster = null;
+
+    /** Inherited decision awaiting this leader's local effect before publication. */
+    private ?FreezeIntent $promotionIntent = null;
+
+    /** Full generation entered under this node's uninterrupted authority. */
+    private ?string $locallyLedFullGeneration = null;
+
+    private ?FreezeApplied $localApplied = null;
+
+    /** Last slave window snapshot installed for the local verifying generation. */
+    private ?FreezeWindowSnapshot $installedSlaveWindow = null;
+
+    /** Generation removed from RT, awaiting local completion and publication. */
+    private ?string $localLiftGeneration = null;
+
+    private ?string $unknownReleaseGeneration = null;
 
     private ?EventLoop $slaveSyncLoop = null;
 
@@ -183,47 +183,73 @@ final class ClusterProtectedMode implements
 
     private bool $slaveSyncReady = false;
 
+    private bool $slaveSyncContinuation = false;
+
     private bool $slaveSyncDirty = false;
 
-    /** @var array<string, true> Promotion's finite connected-slave demand */
-    private array $slaveSyncDemands = [];
+    /** Only the existing diagnostic queue is serviced after shutdown begins. */
+    private bool $slaveSyncDraining = false;
 
-    /** @var ?ArrayIterator<string, mixed> Captured cohort; new facts never rewind its prefix */
-    private ?ArrayIterator $slaveSyncScan = null;
+    private ProtectedModeCatchUpPeers $catchUpPeers;
 
-    /** @var array<string, true> Linked slave membership captured with the finite cohort */
-    private array $slaveSyncScanSlaves = [];
+    /** @var iterable<?PeerNodeSession> Original sessions at the latest acquisition of leadership */
+    private iterable $initialObservers = [];
+
+    /** @var ?Generator<int, void> Discovery of original routes and inherited participants */
+    private ?Generator $observerPreparation = null;
+
+    private ?FreezeBarrierRoster $inheritedObservers = null;
+
+    /** @var SplQueue<Generator<int, void>> Verified replacement evidence for this leadership */
+    private SplQueue $replacementProofs;
+
+    /** @var SplQueue<Generator<int, void>> Detached diagnostic state and pending diagnostic mail */
+    private SplQueue $diagnosticWork;
+
+    /** @var ?Generator<int, void> Finite cohort for the current outgoing pass */
+    private ?Generator $slaveSyncScan = null;
+
+    /** @var array<string, true> Selected peers whose current fact has not confirmed the target */
+    private array $scanPending = [];
+
+    private bool $scanPendingChanged = false;
+
+    private float $slaveSyncNow = 0.0;
 
     private ?float $slaveSyncNextDeadline = null;
 
     private bool $slaveSyncAdvancing = false;
 
-    /** @var ?PeerProtectedModeSyncDTO Latest slave target; effects already in flight finish before it */
-    private ?PeerProtectedModeSyncDTO $slaveSyncTarget = null;
+    private ?FreezeIntent $acceptedIntent = null;
 
-    /** @var ?string Elected leader that supplied the pending slave target */
-    private ?string $slaveSyncLeaderId = null;
+    private ?PeerNodeSession $acceptedSession = null;
 
-    /** @var ?PeerProtectedModeSyncDTO Snapshot whose local numbered DB barrier was requested */
-    private ?PeerProtectedModeSyncDTO $slaveDatabaseTarget = null;
+    private ?FreezeTarget $workTarget = null;
 
-    /** @var bool The local DB round still owes its result, including failure or supersession */
-    private bool $slaveDatabasePending = false;
+    /** @var SplQueue<Closure(): void> Window actions waiting for the accepted phase to take effect */
+    private SplQueue $pendingWindowActions;
 
-    /** @var bool Every selected local process confirmed the target's database catch-up */
-    private bool $slaveDatabaseComplete = false;
+    private ?FreezeWindowAuthority $pendingWindowAuthority = null;
+
+    private ?PeerNodeSession $pendingWindowSession = null;
+
+    /** Identity changes on authority loss, including temporary loss of quorum in the same term. */
+    private stdClass $windowAuthorityEpoch;
+
+    /** @var Closure(Generator<int, void>): void Retirement on this coordinator's existing budget */
+    private readonly Closure $deferFreezeRelease;
+
+    /** @var ?ProtectedModeCatchUpWork Instance of the latest accepted local application */
+    private ?ProtectedModeCatchUpWork $slaveSyncLocalWork = null;
+
+    /** @var ?ProtectedModeCatchUpWork Attempt whose local DB barrier still owes a result */
+    private ?ProtectedModeCatchUpWork $localDatabaseWork = null;
 
     /** @var ?string Generation observed by this coordinator across pending snapshot replacements */
     private ?string $slaveWarningGeneration = null;
 
-    /** @var bool The observed generation already had its missed-barrier log and mail attempt */
-    private bool $slaveMissedBarrierAlerted = false;
-
-    /** @var bool A requested lift still owes its browser announcement after resume */
-    private bool $finishLiftOwed = false;
-
-    /** @var bool A requested window still owes its personal announcements after resume */
-    private bool $finishVerifyingOwed = false;
+    /** Full generation that passed its database boundary and still owes window notifications. */
+    private ?string $fullWindowNotificationGeneration = null;
 
     /** @var bool A real local stop callback is still outstanding */
     private bool $rosterStopping = false;
@@ -244,151 +270,179 @@ final class ClusterProtectedMode implements
         $this->selfNodeId = $selfNodeId;
         $this->mesh = $mesh;
         $this->executor = $executor;
+        $this->generations = new FreezeGeneration();
+        $this->directCircleSent = new WeakMap();
+        $this->enableReplies = new WeakMap();
+        $this->catchUpPeers = new ProtectedModeCatchUpPeers();
+        $this->replacementProofs = new SplQueue();
+        $this->diagnosticWork = new SplQueue();
+        $this->pendingWindowActions = new SplQueue();
+        $this->windowAuthorityEpoch = new stdClass();
+        $owner = WeakReference::create($this);
+        $this->deferFreezeRelease = static fn (Generator $release) => $owner->get()?->queueDiagnosticRetirement($release);
     }
 
     /**
-     * Marks this node the leader; it now owns the freeze orchestration, including one it inherits.
+     * Takes ownership of new decisions and cues recovery from previously checked evidence.
+     * A standing row can identify the operator for an explicit disable.
      *
-     * A promotion in the middle of a freeze rebuilds the leader-side state from the freeze row this
-     * node already carries, and that is not a refinement: leader-side state kept in memory dies with
-     * the leader, and a blank successor drops {@see onDisable()} from a live and healthy initiator
-     * ({@see leadsFreezeFor()} on `activeFreeze === null`) - so nothing at all could unfreeze the
-     * cluster. With the watchdog never lifting a freeze by itself (HIL-482), this path is not an
-     * extra: it is the only way out.
-     *
-     * What the successor cannot inherit is who had already quiesced - that list lived in the dead
-     * leader's memory - so an unfinished round starts over with every follower outstanding. It will
-     * usually not close: a follower already frozen drops the repeat instead of reporting again. That
-     * is the honest end of it, and it is reported rather than papered over - the watchdog names the
-     * round overdue and the operator ends the freeze by the ladder. The deadline it is measured
-     * against starts at this promotion, because {@see ProtectedModeWatchdog} counts every threshold
-     * from the moment it first saw the freeze, never from the clocks on the row.
-     *
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws EnvException When leadership configuration is invalid
-     * @throws PeerTransportException When the local snapshot is invalid
      * @throws ProtectedModeException When the legacy identity cannot be persisted
+     * @throws RtActionsCollectionNameNullException When the collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When the master cannot write the row
      */
     public function onBecameLeader(): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         $this->isLeader = true;
-        $this->slaveSyncTarget = null;
-        $this->slaveSyncLeaderId = null;
-        $this->slaveSyncRequests = [];
-        $this->slaveSyncScan = null;
-        $this->slaveSyncDemands = array_fill_keys($this->mesh->slaveNodeIds(), true);
+        $this->retireCatchUpBook();
+        $this->clearAcceptedAuthority();
+        $this->initialObservers = $this->mesh->freezeObserverCandidates();
         $this->resetLeaderState();
         $this->adoptStandingFreeze();
         $this->noteSlaveSyncChanged();
     }
 
-    /**
-     * @param string $nodeId Authenticated active slave that connected
-     * @throws EnvException When the leadership configuration is invalid
-     * @throws PeerTransportException When the local snapshot is invalid
-     */
-    public function onSlaveConnected(string $nodeId): void
+    /** Cues guarded work after incoming topic state, an assigned position or authority changes. */
+    public function onFreezeTopicChanged(): void
     {
-        if (!$this->isLeader || !in_array($nodeId, $this->mesh->slaveNodeIds(), true)) {
-            return;
+        $held = $this->pendingWindowSession;
+        if ($held !== null && ($this->mesh->freezeSession($held->nodeId) !== $held
+            || $this->pendingWindowAuthority?->term !== $this->mesh->freezeTerm()
+            || $this->pendingWindowAuthority?->matches($this->mesh->freezePicture($held)?->intent) !== true)) {
+            $this->retireWindowActions();
         }
-        unset($this->slaveSyncDemands[$nodeId]);
-        $this->requestSlaveSync($nodeId, time());
+        $this->noteSlaveSyncChanged();
     }
 
     /**
-     * The transport has checked the slave role and exact installed authenticated connection.
-     * Rechecking the elected leader also protects delayed local callbacks after a promotion.
+     * Keeps a terminal or replacement fact while it is still fresh on its exact session.
      *
-     * @param string $fromNodeId Current elected leader
-     * @param PeerProtectedModeSyncDTO $frame Latest target snapshot
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws PeerTransportException When the acknowledgement is invalid
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @param PeerNodeSession $held Exact source of the accepted snapshot or change
+     * @param FreezeApplied $fact Applied fact just accepted into the fresh copy
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onSync(string $fromNodeId, PeerProtectedModeSyncDTO $frame): void
+    public function onFreezeAppliedAccepted(PeerNodeSession $held, FreezeApplied $fact): void
     {
-        if ($this->isLeader || $fromNodeId !== $this->mesh->leaderNodeId() || $this->runtimeView() === null) {
+        $intent = $this->leaderIntent;
+        if ($intent === null || !$this->ownsIntent($intent) || $this->mesh->freezeSession($held->nodeId) !== $held
+            || $this->mesh->freezePicture($held)?->applied !== $fact) {
             return;
         }
-        $this->slaveSyncTarget = $frame;
-        $this->slaveSyncLeaderId = $fromNodeId;
-        $this->noteSlaveSyncChanged();
-        $this->advanceSlaveSync();
-    }
-
-    /**
-     * @param string $fromNodeId Slave on the requesting authenticated active connection
-     * @param PeerProtectedModeSyncedDTO $frame Applied request and phase
-     * @throws EnvException When leadership or initiator placement is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws PeerTransportException When the local snapshot is invalid
-     */
-    public function onSynced(string $fromNodeId, PeerProtectedModeSyncedDTO $frame): void
-    {
-        $request = $this->slaveSyncRequests[$fromNodeId] ?? null;
-        if (!$this->isLeader || $this->mesh->leaderNodeId() !== $this->selfNodeId
-            || $request === null || !in_array($fromNodeId, $this->mesh->slaveNodeIds(), true)) {
+        $peer = $this->catchUpPeers->peer($held->nodeId);
+        if ($peer === null) {
             return;
         }
-        $expected = $request[self::SYNC_FRAME];
-        $current = $this->slaveSnapshot($expected->syncId);
-        if ($frame->syncId !== $expected->syncId || $frame->phase !== $expected->phase
-            || $current?->toArray() !== $expected->toArray()
-            || ($this->slaveSyncRequests[$fromNodeId] ?? null) !== $request) {
-            return;
-        }
-        unset($this->slaveSyncRequests[$fromNodeId]);
-        $this->noteSlaveSyncChanged();
-        // A synced slave never substitutes for a master's lost quiesced report.
-        if ($expected->payload?->freezeId === $this->activeFreeze?->freezeId) {
-            if (isset($this->pendingNodes[$fromNodeId])) {
-                unset($this->pendingNodes[$fromNodeId]);
-                $this->noteOrchestrationChanged();
+        if ($fact->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+            if ($intent->target?->descriptor->freezeId !== $fact->freezeId && $intent->allowsRelease($fact->freezeId)) {
+                $peer->settle($fact->freezeId);
             }
-            $this->activateWhenAllQuiesced();
+            return;
+        }
+        if (!$this->slaveSyncDraining && $intent->releases->hasReleases() && !$intent->allowsRelease($fact->freezeId)
+            && $this->appliedCatchUpTargetMatches($intent->target, $fact)) {
+            $proof = $this->walkReplacementProof($peer, $intent->term, $intent->releases, $fact->freezeId, $peer->boundary());
+            // Enter the effect-free first yield so revocation before the first visit still runs cleanup.
+            $proof->current();
+            $this->replacementProofs->enqueue($proof);
         }
     }
 
     /**
-     * Explicit epoch observation for state-machine tests; production dispatches native ready work.
-     * Runs even on inactive: a lost lift remains a separate outstanding request.
+     * @param ProtectedModeCatchUpPeer $peer Original observer in this authority's book
+     * @param int $term Authority verified when its target was confirmed
+     * @param FreezeReleaseEvidence $releases Explicit releases carried by the accepted decision
+     * @param string $successor Generation the peer confirmed occupied
+     * @param string $boundary Last admission existing when the fact was accepted
+     * @return Generator<int, void> One examination of a still-live original obligation per step
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function walkReplacementProof(
+        ProtectedModeCatchUpPeer $peer,
+        int $term,
+        FreezeReleaseEvidence $releases,
+        string $successor,
+        string $boundary,
+    ): Generator {
+        $cursor = '';
+        try {
+            yield;
+            while ($this->holdsFreezeTerm($term) && $this->catchUpPeers->peer($peer->id) === $peer
+                && ($generation = $peer->next($cursor)) !== null && strcmp($generation->position, $boundary) <= 0) {
+                $cursor = $generation->position;
+                if ($generation->id !== $successor && $releases->allowsRelease($generation->id)) {
+                    $peer->settle($generation->id);
+                }
+                yield;
+            }
+        } finally {
+            // The proof pays if it was the last reader. A surviving copy or publication keeps its own registration.
+            $defer = $this->deferFreezeRelease;
+            if (FreezePayloadRetirement::isOwnerAvailable($defer)) {
+                $proofOwner = static fn (Generator $release) => $defer($release);
+                FreezePayloadRetirement::bind($releases, $proofOwner, prefer: true);
+            }
+            unset($releases);
+        }
+    }
+
+    /**
+     * Keeps the evidence of possible application after the publication or exact session moves on.
      *
-     * @param int $now Local observation time in seconds
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws PeerTransportException When a snapshot or acknowledgement is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @param PeerNodeSession $held Authenticated recipient when the position was assigned
+     * @param ?FreezeIntentPosition $intent Decision identity and generation carried by that position
+     */
+    public function onFreezeIntentPositioned(PeerNodeSession $held, ?FreezeIntentPosition $intent): void
+    {
+        if ($intent?->generation !== null && $this->isLeader && $intent->term === $this->leaderIntent?->term
+            && $intent->term === $this->mesh->freezeTerm()) {
+            $this->catchUpPeers->remember($held->nodeId, $held->identity?->role)->remember($intent->generation, $intent->operation);
+        }
+        $this->noteSlaveSyncChanged();
+    }
+
+    /** @param PeerNodeSession $held Peer admitted on a fresh or resumed session */
+    public function onFreezeSessionReady(PeerNodeSession $held): void
+    {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
+        if ($this->isLeader) {
+            $this->catchUpPeers->remember($held->nodeId, $held->identity?->role);
+            $roster = $this->quiesceRoster ?? $this->ownedOpenFullRoster;
+            $target = $this->quiesceRoster === null ? $this->knownIntent?->target : $this->leaderIntent?->target;
+            if ($held->identity?->role === NodeRole::Slave && !$this->active && $roster !== null
+                && $target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE && !$target->barrierClosed
+                && !$roster->contains($held->nodeId) && $this->mesh->workingFreezeSession($held->nodeId) === $held
+                && $this->runtimeView()?->freezeId === $target->descriptor->freezeId) {
+                $this->lateFullPeers ??= new ProtectedModeRosterAdmissions($target->descriptor->freezeId);
+                $this->lateFullPeers->admit($held->nodeId);
+            }
+        }
+        $this->noteSlaveSyncChanged();
+    }
+
+    /**
+     * @param int $now Explicit time observation for the deterministic state-machine fixture
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
      */
     public function tickSlaveSync(int $now): void
     {
+        if ($this->slaveSyncDraining) {
+            $this->advanceDiagnosticWork(self::SYNC_REQUESTS_PER_STEP);
+            return;
+        }
         if (!$this->isLeader) {
             $this->advanceSlaveSync();
             return;
         }
-        foreach ($this->slaveSyncDemands as $nodeId => $_) {
-            unset($this->slaveSyncDemands[$nodeId]);
-            $this->requestSlaveSync($nodeId, $now);
-        }
-        foreach ($this->slaveSyncRequests as $nodeId => $request) {
-            $expected = $request[self::SYNC_FRAME];
-            $current = $this->slaveSnapshot($expected->syncId);
-            if ($current !== null && $current->toArray() !== $expected->toArray()) {
-                $this->requestSlaveSync($nodeId, $now);
-                $request = $this->slaveSyncRequests[$nodeId] ?? null;
-            }
-            if ($request !== null && $this->isLeader && ($this->slaveSyncRequests[$nodeId] ?? null) === $request
-                && !$request[self::SYNC_ALERTED] && $now - $request[self::SYNC_FIRST_REQUESTED_AT] >= $this->slaveSyncTimeoutSeconds()) {
-                $this->slaveSyncRequests[$nodeId][self::SYNC_ALERTED] = true;
-                $this->notifySlaveWarning($nodeId, $request[self::SYNC_FRAME],
-                    ProtectedModeSlaveAlertMailTemplate::REASON_SYNC_OVERDUE, $request[self::SYNC_OPERATION]);
-            }
-        }
+        $this->advanceSlaveSyncRequests($now);
     }
 
     /** @param EventLoop $loop Existing master loop; rebinding retains protocol and original due */
@@ -399,11 +453,14 @@ final class ClusterProtectedMode implements
         }
         $this->detachSlaveSyncEventLoop();
         $this->slaveSyncLoop = $loop;
+        $this->slaveSyncDraining = false;
+        FreezePayloadRetirement::setOwnerAvailable($this->deferFreezeRelease, true);
         $owner = WeakReference::create($this);
         $generation = $this->slaveSyncBindingGeneration;
         $this->slaveSyncWork = $loop->createReadyWork(static function () use ($owner, $generation): void {
             $sync = $owner->get();
             if ($sync !== null && $sync->slaveSyncBindingGeneration === $generation) {
+                $sync->slaveSyncContinuation = false;
                 $sync->slaveSyncReady = true;
             }
         });
@@ -423,6 +480,47 @@ final class ClusterProtectedMode implements
         $this->slaveSyncTimer = null;
         $this->slaveSyncLoop = null;
         $this->slaveSyncReady = false;
+        $this->slaveSyncContinuation = false;
+    }
+
+    /** Stops catch-up and keeps only the native continuation for accepted diagnostic work. */
+    public function prepareSlaveSyncShutdown(): void
+    {
+        $this->slaveSyncDraining = true;
+        $this->slaveSyncTimer?->close();
+        $this->slaveSyncTimer = null;
+        if (!$this->hasSlaveSyncDiagnosticWork()) {
+            $this->slaveSyncWork?->cancel();
+            $this->slaveSyncReady = false;
+            $this->slaveSyncContinuation = false;
+        } elseif (!$this->slaveSyncContinuation && !$this->slaveSyncAdvancing) {
+            $this->slaveSyncReady = true;
+            $this->slaveSyncWork?->markReady();
+        }
+    }
+
+    /**
+     * Withdraws the registered receiver even if the displaced coordinator remains alive.
+     *
+     * @return ?Generator<int, void> Cursor transferring the already accepted queue in order
+     */
+    public function retireSlaveSync(): ?Generator
+    {
+        FreezePayloadRetirement::setOwnerAvailable($this->deferFreezeRelease, false);
+        $this->slaveSyncDraining = true;
+        $this->detachSlaveSyncEventLoop();
+        if ($this->diagnosticWork->isEmpty()) {
+            return null;
+        }
+        $departing = $this->diagnosticWork;
+        $this->diagnosticWork = new SplQueue();
+        return self::walkDiagnosticHandoff($departing);
+    }
+
+    /** @return bool Whether the native loop still owes work already accepted by this owner */
+    public function hasSlaveSyncDiagnosticWork(): bool
+    {
+        return $this->slaveSyncLoop !== null && !$this->diagnosticWork->isEmpty();
     }
 
     /**
@@ -432,10 +530,21 @@ final class ClusterProtectedMode implements
      */
     public function noteSlaveSyncChanged(): void
     {
-        $this->slaveSyncDirty = true;
-        if ($this->slaveSyncLoop !== null) {
-            $this->slaveSyncReady = true;
+        if ($this->slaveSyncDraining) {
+            return;
         }
+        $this->slaveSyncDirty = true;
+        if ($this->slaveSyncLoop !== null && !$this->slaveSyncContinuation && !$this->slaveSyncAdvancing) {
+            $this->slaveSyncReady = true;
+            $this->slaveSyncWork?->markReady();
+        }
+    }
+
+    /** Leaves the next portion behind all owners that already have a ticket. */
+    private function continueSlaveSync(): void
+    {
+        $this->slaveSyncReady = false;
+        $this->slaveSyncContinuation = $this->slaveSyncWork !== null;
         $this->slaveSyncWork?->markReady();
     }
 
@@ -448,31 +557,40 @@ final class ClusterProtectedMode implements
     /**
      * Native callbacks only cue this existing guarded peer phase.
      *
-     * @param ?float $wallNow Paired epoch observation, current clock by default
-     * @param ?float $monotonicNow Paired process observation, current clock by default
+     * @param ?float $monotonicNow Process time in seconds, current clock by default
      * @throws EventLoopException When the nearest original deadline cannot be armed
      * @throws EnvException When leadership or timeout configuration is invalid
      * @throws PeerTransportException When a snapshot or acknowledgement is invalid
      * @throws RtActionsCollectionNameNullException When the collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the freeze row
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function dispatchSlaveSyncReady(?float $wallNow = null, ?float $monotonicNow = null): void
+    public function dispatchSlaveSyncReady(?float $monotonicNow = null): void
     {
-        if (!$this->slaveSyncReady || $this->slaveSyncLoop === null || $this->slaveSyncAdvancing) {
+        if (!$this->slaveSyncReady || $this->slaveSyncContinuation || $this->slaveSyncLoop === null || $this->slaveSyncAdvancing) {
             return;
         }
         $this->slaveSyncReady = false;
         $this->slaveSyncWork?->cancel();
-        if (!$this->isLeader) {
-            $this->slaveSyncDirty = false;
-            $this->advanceSlaveSync();
-            return;
-        }
-        $wallNow ??= microtime(true);
-        $monotonicNow ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $this->slaveSyncAdvancing = true;
         try {
-            $this->advanceSlaveSyncRequests((int)$wallNow, $monotonicNow);
+            if ($this->slaveSyncDraining) {
+                $this->advanceDiagnosticWork(self::SYNC_REQUESTS_PER_STEP);
+                if (!$this->diagnosticWork->isEmpty()) {
+                    $this->continueSlaveSync();
+                }
+            } elseif ($this->isLeader) {
+                $monotonicNow ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $this->advanceSlaveSyncRequests($monotonicNow);
+            } else {
+                $applyTarget = $this->slaveSyncDirty;
+                $this->slaveSyncDirty = false;
+                $this->advanceFollowerSync($applyTarget);
+                if (!$this->slaveSyncContinuation && $this->slaveSyncDirty) {
+                    $this->slaveSyncReady = true;
+                    $this->slaveSyncWork?->markReady();
+                }
+            }
         } finally {
             $this->slaveSyncAdvancing = false;
         }
@@ -499,7 +617,7 @@ final class ClusterProtectedMode implements
      * only actionable once the operator knows which node to go and look at. A node that leads
      * nothing answers empty, which reads correctly as "nobody is outstanding here".
      *
-     * @return list<string> Node ids that have not reported quiesced, empty when none are
+     * @return list<string> Selected nodes that have not published the required local effect
      */
     public function pendingNodeIds(): array
     {
@@ -510,29 +628,61 @@ final class ClusterProtectedMode implements
         return array_keys($this->pendingNodes);
     }
 
+    /** @return int Revision of the pending set last published by this coordinator */
+    public function pendingNodesRevision(): int
+    {
+        return $this->pendingNodesRevision;
+    }
+
     /**
      * @return ?list<string> Full participant snapshot, or null when this node leads no round
      */
     public function quiesceNodeIds(): ?array
     {
-        return $this->isLeader ? $this->quiesceNodes : null;
+        return $this->quiesceRoster()?->nodeIds;
     }
 
-    /**
-     * Marks this node no longer the leader and drops any orchestration it was driving.
-     *
-     * The follower-side state is left untouched: a demoted leader still honours a freeze the new
-     * leader ordered against it.
-     */
+    /** @return ?FreezeBarrierRoster The locally selected participants for an in-process report */
+    public function quiesceRoster(): ?FreezeBarrierRoster
+    {
+        return $this->isLeader ? $this->quiesceRoster : null;
+    }
+
+    /** Revokes the old authority before consensus finishes writing its replacement. */
     public function onLostLeadership(): void
     {
         $this->isLeader = false;
-        $this->slaveSyncRequests = [];
-        $this->slaveSyncDemands = [];
-        $this->slaveSyncScan = null;
+        $this->retireCatchUpBook();
         $this->slaveSyncTimer?->close();
         $this->slaveSyncTimer = null;
+        $this->clearAcceptedAuthority();
         $this->resetLeaderState();
+        $this->noteSlaveSyncChanged();
+    }
+
+    /** Revokes access to the old book immediately and releases its entries in paid work. */
+    private function retireCatchUpBook(): void
+    {
+        $this->invalidateCatchUpScan();
+        if ($this->catchUpPeers->inOrder !== []) {
+            $this->queueDiagnosticRetirement($this->catchUpPeers->retire());
+            $this->catchUpPeers = new ProtectedModeCatchUpPeers();
+        }
+        if (!$this->replacementProofs->isEmpty()) {
+            $this->queueDiagnosticRetirement(self::retireEntries($this->replacementProofs));
+            $this->replacementProofs = new SplQueue();
+        }
+        $this->initialObservers = [];
+        $this->observerPreparation = null;
+        $this->inheritedObservers = null;
+    }
+
+    /** Discards pending effects and ready observations when the local quorum disappears. */
+    public function onFreezeAuthorityLost(): void
+    {
+        $this->clearAcceptedAuthority();
+        $this->clearLeaderReady();
+        $this->invalidateCatchUpScan();
         $this->noteSlaveSyncChanged();
     }
 
@@ -540,10 +690,8 @@ final class ClusterProtectedMode implements
      * Entry point on the initiator's own node: routes this node's freeze request to the leader.
      *
      * When this node is itself the leader the request is handled locally through {@see onEnable()};
-     * otherwise it rides the peer channel to whichever node currently holds leadership. A request
-     * raised while no leader is known is refused back to the initiator with that reason (HIL-909):
-     * this path does not queue or retry, and a node that ends up frozen with nobody driving it is
-     * reported by {@see ProtectedModeWatchdog}.
+     * otherwise it needs a working leader session and a current term. Without that route, the
+     * initiator gets the local no-leader refusal (HIL-909).
      *
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
      * @throws EnvException When the cluster-enabled flag value is invalid
@@ -551,33 +699,55 @@ final class ClusterProtectedMode implements
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestEnable(ProtectedModeEnableSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            $this->signalInitiatorRefused($this->selfNodeId, $data, ProtectedModeRefusalCopy::NO_LEADER);
+            return;
+        }
         if ($this->isLeader) {
             $this->onEnable($this->selfNodeId, $data);
             return;
         }
 
         $leaderNodeId = $this->mesh->leaderNodeId();
-        if ($leaderNodeId === null) {
-            Logger::warning("Protected mode: dropping enable request on '{$this->selfNodeId}' — no leader is known");
-            Hilos::$cluster?->protectedModeInitiatorRelay()?->deliverProtectedModeRefused(
-                $data->initiatorAgentType,
-                $data->initiatorAgentIndex === null ? null : (string)$data->initiatorAgentIndex,
-                ProtectedModeRefusalCopy::NO_LEADER,
-            );
+        $held = $leaderNodeId === null ? null : $this->mesh->workingFreezeSession($leaderNodeId);
+        $term = $this->mesh->freezeTerm();
+        if ($held === null || $term === null) {
+            Logger::warning("Protected mode: dropping enable request on '{$this->selfNodeId}' — no leader can take it");
+            $this->signalInitiatorRefused($this->selfNodeId, $data, ProtectedModeRefusalCopy::NO_LEADER);
             return;
         }
 
-        // This node's own initiator is asking, so the ready that comes back answers this request
-        // rather than repeating an old one. Re-arming matters when the freeze already stands: the
-        // leader sends no second quiesce then, and that is the other place the guard is cleared.
-        $this->readyRelayed = false;
+        if ($this->requestSession !== $held || $this->requestTerm !== $term) {
+            $this->clearEnableRequest();
+        }
+        if ($this->readyGeneration !== null) {
+            $this->clearRevokedReady($this->readAuthority($held)?->target);
+        }
+        if (isset($this->enableReplies[$held]) || $this->requestSession === $held) {
+            // A repeat by the same live initiator is already waiting on this reply.
+            if ($this->pendingInitiatorAgentType !== $data->initiatorAgentType
+                || $this->pendingInitiatorAgentIndex !== $data->initiatorAgentIndex) {
+                $this->signalInitiatorRefused($this->selfNodeId, $data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+            }
+            return;
+        }
+
+        $this->requestSession = $held;
+        $this->requestTerm = $term;
+        $this->requestEntryMode = $data->entryMode;
         $this->pendingInitiatorAgentType = $data->initiatorAgentType;
         $this->pendingInitiatorAgentIndex = $data->initiatorAgentIndex;
 
-        $this->mesh->sendEnable($leaderNodeId, $data);
+        $this->enableReplies[$held] = true;
+        if ($this->mesh->sendEnable($held, $data) === PeerSendAdmission::Refused) {
+            unset($this->enableReplies[$held]);
+            $this->clearEnableRequest();
+            $this->signalInitiatorRefused($this->selfNodeId, $data, ProtectedModeRefusalCopy::NO_LEADER);
+        }
     }
 
     /**
@@ -591,9 +761,14 @@ final class ClusterProtectedMode implements
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestDisable(ProtectedModeDisableSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onDisable($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex);
             return;
@@ -618,9 +793,14 @@ final class ClusterProtectedMode implements
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestVerify(ProtectedModeVerifySignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onVerify($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex);
             return;
@@ -654,6 +834,9 @@ final class ClusterProtectedMode implements
      */
     public function requestProgress(ProtectedModeProgressSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onProgress($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex);
             return;
@@ -672,9 +855,14 @@ final class ClusterProtectedMode implements
      *
      * @param ProtectedModePassSignalData $data Minting agent identity and the hash of the pass
      * @throws EnvException When the cluster-enabled flag value is invalid
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestPass(ProtectedModePassSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onPass($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex, $data->passHash);
             return;
@@ -695,9 +883,14 @@ final class ClusterProtectedMode implements
      * @param string $passHash Hash of the pass accepted at 101
      * @param string $sessionTokenHash Hash of the verifier session
      * @throws EnvException When leader lookup is unavailable
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestAdmit(string $passHash, string $sessionTokenHash): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onAdmit($this->selfNodeId, $passHash, $sessionTokenHash);
             return;
@@ -729,17 +922,18 @@ final class ClusterProtectedMode implements
      * the agent identity it carries, as it authorizes every other frame of the window. With no
      * leader known as well, the photograph is dropped.
      *
-     * The phase is deliberately not checked, unlike the pass - a follower reaches `active` only on
-     * its leader's settled frame ({@see onSettled()}, HIL-1128), and gating on `active` would make
-     * the circle hostage to one more frame on exactly the topology that has one.
-     *
      * @param ProtectedModeCircleSignalData $data Initiator identity and the circle photographed for it
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestCircle(ProtectedModeCircleSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         $snapshot = new VerifierCircleSnapshot($data->namedCount, $data->sessionTokenHashes);
         if ($this->isLeader) {
             $this->onCircle($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex, $snapshot);
@@ -747,8 +941,9 @@ final class ClusterProtectedMode implements
         }
 
         $leaderNodeId = $this->mesh->leaderNodeId();
-        if ($this->freezingLeaderId !== null) {
-            $this->runtimeView()?->actions->admitCircle($snapshot);
+        $view = $this->runtimeView();
+        if ($view !== null && $view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
+            $view->actions->admitCircle($snapshot);
             if ($leaderNodeId === null) {
                 Logger::warning("Protected mode: the circle from agent '{$data->initiatorAgentType}'"
                     . " stays on node '{$this->selfNodeId}' — no leader is known");
@@ -777,9 +972,13 @@ final class ClusterProtectedMode implements
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestRefreeze(ProtectedModeRefreezeSignalData $data): void
     {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
         if ($this->isLeader) {
             $this->onRefreeze($this->selfNodeId, $data->initiatorAgentType, $data->initiatorAgentIndex);
             return;
@@ -802,10 +1001,15 @@ final class ClusterProtectedMode implements
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onEnable(string $fromNodeId, ProtectedModeEnableSignalData $data): void
     {
-        if (!$this->isLeader) {
+        if ($this->slaveSyncDraining) {
+            $this->signalInitiatorRefused($fromNodeId, $data, ProtectedModeRefusalCopy::NO_LEADER);
+            return;
+        }
+        if (!$this->isLeader || $this->mesh->freezeTerm() === null || $this->mesh->freezeAuthorityId() !== $this->selfNodeId) {
             Logger::warning("Protected mode: dropping enable from '{$fromNodeId}' — node '{$this->selfNodeId}' is not the leader");
             $this->signalInitiatorRefused($fromNodeId, $data, ProtectedModeRefusalCopy::NO_LEADER);
             return;
@@ -831,6 +1035,11 @@ final class ClusterProtectedMode implements
             $this->signalInitiatorRefused($fromNodeId, $data, ProtectedModeRefusalCopy::NO_RUNTIME_ROW);
             return;
         }
+        if ($this->rosterResuming || !$this->phaseIs(StateProtectedModeRuntime::PHASE_INACTIVE)
+            || ($this->leaderIntent?->term !== $this->mesh->freezeTerm() && $this->knownIntent?->target !== null)) {
+            $this->signalInitiatorRefused($fromNodeId, $data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+            return;
+        }
 
         $this->activeFreeze = new ProtectedModeQuiesceData(
             $data->operation,
@@ -839,8 +1048,8 @@ final class ClusterProtectedMode implements
             $data->initiatorNodeId,
             $data->initiatorSessionTokenHash,
         );
+        $this->queueReady($fromNodeId);
         $this->noteOrchestrationChanged();
-        $this->readyOwed = true;
         if ($data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
             $this->enterWindowRound($this->activeFreeze, $data->initiatorAcceptKey);
             return;
@@ -850,321 +1059,116 @@ final class ClusterProtectedMode implements
     }
 
     /**
-     * @param string $fromNodeId Node id of the follower that quiesced
-     * @throws EnvException When the cluster-enabled flag value is invalid during initiator placement lookup
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     */
-    public function onQuiesced(string $fromNodeId): void
-    {
-        if (!$this->isLeader || $this->activeFreeze === null) {
-            Logger::warning("Protected mode: dropping quiesced from '{$fromNodeId}' — no freeze is being led here");
-            return;
-        }
-
-        if (isset($this->slaveSyncRequests[$fromNodeId])) {
-            return;
-        }
-        if (isset($this->pendingNodes[$fromNodeId])) {
-            unset($this->pendingNodes[$fromNodeId]);
-            $this->noteOrchestrationChanged();
-        }
-        $this->activateWhenAllQuiesced();
-    }
-
-    /**
-     * @param string $fromNodeId Node id of the initiator that released the freeze
+     * @param string $fromNodeId Requesting node
      * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @param ?int $agentIndex Initiator index
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
      */
     public function onDisable(string $fromNodeId, string $agentType, ?int $agentIndex): void
     {
         if (!$this->leadsFreezeFor($fromNodeId, $agentType, $agentIndex, 'disable')) {
             return;
         }
-
-        $directWindow = $this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-        if (!$directWindow) {
-            $this->executor->enterDeactivating();
+        $local = $this->activeFreeze;
+        $generation = $local?->freezeId;
+        $term = $this->mesh->freezeTerm();
+        if ($generation === null || $term === null) {
+            return;
         }
-        $this->mesh->broadcastLift();
-        $this->rosterStopping = false;
-        $this->noteOrchestrationChanged();
-        $this->rosterResuming = !$directWindow;
-        $this->noteOrchestrationChanged();
-        $this->finishLiftOwed = !$directWindow;
-        $this->noteOrchestrationChanged();
-        $this->executor->enterInactive();
-        if ($directWindow) {
-            $this->executor->finishLift();
+        $intent = $this->newIntent($term, null)->withRelease($generation, null);
+        $known = $this->knownIntent;
+        $next = $known?->target?->descriptor;
+        // A peer may already hold the accepted target while this node still holds its predecessor.
+        if ($next?->freezeId !== null && !$intent->allowsRelease($next->freezeId) && $known->allowsRelease($generation)
+            && $next->initiatorAgentType === $local->initiatorAgentType && $next->initiatorAgentIndex === $local->initiatorAgentIndex
+            && $next->initiatorNodeId === $local->initiatorNodeId) {
+            $intent = $intent->withRelease($next->freezeId, null);
+        }
+        $this->cancelLeaderReady(ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_DISABLE);
+        if (!$this->holdsFreezeTerm($term) || $this->activeFreeze !== $local) {
+            return;
         }
         $this->resetLeaderState();
+        $this->publishIntent($intent);
+        $this->applyRelease($intent, null);
     }
 
-    /**
-     * Freezes this follower node and reports back, ignoring a repeat while already frozen.
-     *
-     * A duplicate quiesce is dropped rather than re-run: re-entering {@see ProtectedModeExecutor::enterActivating}
-     * re-rolls the stopped-agent set the lift will resume against an already-emptied roster, so the second
-     * pass would shrink it and strand agents. Mirrors the in-flight guard on {@see onEnable()}.
-     *
-     * The exception is a quiesce from the leader this node follows while the row is still verifying
-     * (HIL-1057): the window has returned the roster, so a second stop is safe, and that is how a
-     * repeat entry from the window - and the close back from it (HIL-1128) - reaches a follower,
-     * which does not tell the two apart. On activating or active the same frame is still dropped,
-     * because those phases hold a standing or unfinished stop list. A direct verification window
-     * rejects every quiesce so its agents keep running.
-     *
-     * A node that holds no runtime state refuses the quiesce and answers nothing, mirroring the
-     * leader's entry guard: silence keeps the leader in activating, which is the safe half of the
-     * trade, while a quiesced report would unfreeze the whole operation's premise.
-     *
-     * @param string $fromNodeId Node id of the leader that ordered the freeze
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the freeze protects
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
-    public function onQuiesce(string $fromNodeId, ProtectedModeQuiesceData $data): void
-    {
-        if ($this->slaveSyncTarget !== null) {
-            return;
-        }
-        if ($this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            Logger::warning("Protected mode: dropping quiesce from '{$fromNodeId}'"
-                . " — node '{$this->selfNodeId}' holds a direct verification window");
-            return;
-        }
-
-        if ($this->underFreeze()) {
-            $acceptedLeader = $this->obeysLeader($fromNodeId);
-            if ($acceptedLeader) {
-                $this->followLeader($fromNodeId);
-            }
-            if ($acceptedLeader && $this->runtimeView()?->freezeId === $data->freezeId && $data->freezeId !== null) {
-                return;
-            }
-            if (!$acceptedLeader || !$this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)) {
-                Logger::warning("Protected mode: dropping quiesce from '{$fromNodeId}'"
-                    . " — node '{$this->selfNodeId}' is already frozen by '" . ($this->freezingLeaderId ?? 'nobody') . "'");
-                return;
-            }
-        }
-        // The leader's guard, from the follower side, and the refusal stays off the wire: reporting
-        // quiesced for a freeze this node never entered would let the leader hand ready to the
-        // initiator and run the destructive operation across a node still serving its clients.
-        if ($this->runtimeView() === null) {
-            Logger::error(
-                "Protected mode: cannot freeze for '{$data->operation}' ordered by '{$fromNodeId}' — "
-                . "node '{$this->selfNodeId}' holds no protected mode runtime state"
-            );
-            return;
-        }
-
-        $this->freezingLeaderId = $fromNodeId;
-        $this->readyRelayed = false;
-        // The descriptor carries the operator's session hash to this master, where its next tab
-        // may connect (HIL-1305). The accept key remains on the node of its socket. The quiesced
-        // report waits for this roster to stop and leaves from onRosterStopped().
-        $this->rosterStopping = true;
-        $this->noteOrchestrationChanged();
-        $this->rosterResuming = false;
-        $this->noteOrchestrationChanged();
-        $this->rosterStopped = false;
-        $this->finishLiftOwed = false;
-        $this->noteOrchestrationChanged();
-        $this->finishVerifyingOwed = false;
-        $this->noteOrchestrationChanged();
-        $this->executor->enterActivating($data, null);
-    }
-
-    /**
-     * Opens a direct window without stopping agents; an accepted repeat only acknowledges it.
-     * A node holding no runtime state answers nothing, keeping the leader's round pending.
-     *
-     * @param string $fromNodeId Node id of the leader that ordered the window
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the window protects
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onWindow(string $fromNodeId, ProtectedModeQuiesceData $data): void
-    {
-        if ($this->slaveSyncTarget !== null) {
-            return;
-        }
-        if ($this->underFreeze()) {
-            if (
-                $this->obeysLeader($fromNodeId)
-                && $this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
-                && $this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)
-                && $this->runtimeView()?->initiatorAgentType === $data->initiatorAgentType
-                && $this->runtimeView()?->initiatorAgentIndex === $data->initiatorAgentIndex
-                && $this->runtimeView()?->operation === $data->operation
-                && $data->freezeId !== null
-                && $this->runtimeView()?->freezeId === $data->freezeId
-            ) {
-                $this->followLeader($fromNodeId);
-                $this->mesh->sendQuiesced($fromNodeId);
-                return;
-            }
-
-            Logger::warning("Protected mode: dropping window from '{$fromNodeId}'"
-                . " — node '{$this->selfNodeId}' already holds another freeze or window");
-            return;
-        }
-
-        if ($this->runtimeView() === null) {
-            Logger::error(
-                "Protected mode: cannot open window for '{$data->operation}' ordered by '{$fromNodeId}' — "
-                . "node '{$this->selfNodeId}' holds no protected mode runtime state"
-            );
-            return;
-        }
-
-        $this->freezingLeaderId = $fromNodeId;
-        $this->readyRelayed = false;
-        $this->executor->enterVerificationWindow($data, null);
-        $this->mesh->sendQuiesced($fromNodeId);
-    }
-
-    /**
-     * Says this node is frozen, to whoever is owed it, now that its roster has stopped.
-     *
-     * The leader counts itself quiesced and activates if no follower is outstanding; a follower
-     * reports quiesced to the leader it follows. A node is only ever one of the two for a given
-     * freeze, so what the class already holds decides which. Every walk that enters a freeze sits
-     * on activating and is reported - the first entry, a repeat from the verification window
-     * (HIL-1057) and the close back from it (HIL-1128). The close owes the initiator no ready, and
-     * the leader remembers that in its own state, so nothing here tells the walks apart.
-     *
-     * Said here and not when the stop was asked for, because that is the promise {@see onQuiesce()}
-     * makes: a quiesced report for a freeze this node has not entered lets the leader hand ready to
-     * the initiator while the node is still serving its clients.
-     *
-     * @throws EnvException When the cluster-enabled flag value is invalid during initiator placement lookup
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws PeerTransportException When the slave acknowledgement is invalid
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
+    /** Records completion of the current physical stop walk and cues the topic duty. */
     public function onRosterStopped(): void
     {
-        if ($this->slaveSyncAdvancing && !$this->rosterStopping) {
-            return;
-        }
-        $this->rosterStopping = false;
-        $this->noteOrchestrationChanged();
-        $this->rosterStopped = true;
-        if ($this->slaveSyncTarget !== null) {
-            $this->advanceSlaveSync();
-            return;
-        }
-        if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVATING)) {
-            return;
-        }
-
-        if ($this->isLeader && $this->activeFreeze !== null) {
-            if (isset($this->pendingNodes[$this->selfNodeId])) {
-                unset($this->pendingNodes[$this->selfNodeId]);
-                $this->noteOrchestrationChanged();
-            }
-            $this->activateWhenAllQuiesced();
-            return;
-        }
-
-        if ($this->freezingLeaderId !== null) {
-            $this->mesh->sendQuiesced($this->freezingLeaderId);
+        if ($this->rosterStopping) {
+            $this->rosterStopping = false;
+            $this->rosterStopped = true;
+            $this->noteOrchestrationChanged();
         }
     }
 
-    /**
-     * Finishes whichever lift brought the roster back, told apart by the phase already on the row.
-     *
-     * The same on the leader and on a follower: each node tells its own browsers.
-     *
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws EnvException When leadership configuration is invalid
-     * @throws PeerTransportException When the slave acknowledgement is invalid
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
+    /** Returns the current physical resume slot and cues the latest usable decision. */
     public function onRosterResumed(): void
     {
-        if ($this->slaveSyncAdvancing && !$this->rosterResuming) {
-            return;
-        }
-        $this->rosterResuming = false;
-        $this->noteOrchestrationChanged();
-        $this->rosterStopped = false;
-        if ($this->slaveSyncTarget !== null) {
-            $this->advanceSlaveSync();
-            return;
-        }
-        $phase = $this->runtimeView()?->phase;
-        if ($phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
-            $this->finishVerifyingOwed = false;
+        if ($this->rosterResuming) {
+            $this->rosterResuming = false;
+            $this->rosterStopped = false;
             $this->noteOrchestrationChanged();
-            $this->executor->finishVerifying();
-        } elseif ($phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
-            $this->finishLiftOwed = false;
-            $this->noteOrchestrationChanged();
-            $this->executor->finishLift();
         }
     }
 
     /**
-     * Relays the leader's ready to this node's initiator agent, exactly once per request.
+     * Retains a ready received behind the closed target until that phase is actually installed.
      *
-     * Only the leader this node follows may confirm it, and only the first confirmation runs:
-     * {@see ProtectedModeExecutor::notifyInitiatorReady} lets the initiator start its destructive
-     * operation, so a stray or duplicate ready must not re-fire it. What re-arms the guard is this
-     * node's own initiator asking again ({@see requestEnable()}) or a fresh freeze being ordered
-     * against this node ({@see onQuiesce()}) - the two moments a ready is owed.
-     *
-     * @param string $fromNodeId Node id of the leader that confirmed the freeze
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @param PeerNodeSession $held Exact source of the ready
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onReady(string $fromNodeId): void
+    public function onReady(PeerNodeSession $held): void
     {
-        $this->pendingInitiatorAgentType = null;
-        $this->pendingInitiatorAgentIndex = null;
-
-        if (!$this->obeysLeader($fromNodeId)) {
-            Logger::warning("Protected mode: dropping ready from '{$fromNodeId}' — node '{$this->selfNodeId}' is not frozen by it");
+        if (!isset($this->enableReplies[$held]) || $this->mesh->freezeSession($held->nodeId) !== $held) {
             return;
         }
-        $this->followLeader($fromNodeId);
-        if ($this->readyRelayed) {
+        if (!$this->hasLiveEnableRequest($held)) {
+            unset($this->enableReplies[$held]);
+            if ($this->requestSession === $held) {
+                $this->clearEnableRequest();
+            }
             return;
         }
-
-        $this->readyRelayed = true;
-        $this->executor->notifyInitiatorReady();
+        $intent = $this->readAuthority($held);
+        if ($intent === null || !$this->isClosedReadyTarget($intent->target, $this->requestEntryMode)
+            || $intent->target->descriptor->initiatorAgentType !== $this->pendingInitiatorAgentType
+            || $intent->target->descriptor->initiatorAgentIndex !== $this->pendingInitiatorAgentIndex) {
+            return;
+        }
+        unset($this->enableReplies[$held]);
+        $this->readyGeneration = $intent->target->descriptor->freezeId;
+        $this->noteSlaveSyncChanged();
     }
 
     /**
-     * Relays the leader's refusal to this node's initiator agent.
+     * Relays a refusal for the live request, even before the leader publishes an intent.
      *
-     * @param string $fromNodeId Node id of the leader that refused the freeze
+     * @param PeerNodeSession $held Exact session that refused the freeze
      * @param string $reason Human-readable operator-facing refusal reason
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onRefused(string $fromNodeId, string $reason): void
+    public function onRefused(PeerNodeSession $held, string $reason): void
     {
-        $agentType = $this->pendingInitiatorAgentType ?? $this->runtimeView()?->initiatorAgentType;
-        $agentIndex = $this->pendingInitiatorAgentIndex ?? $this->runtimeView()?->initiatorAgentIndex;
-
-        $this->pendingInitiatorAgentType = null;
-        $this->pendingInitiatorAgentIndex = null;
-
-        if ($agentType === null) {
-            Logger::warning("Protected mode: refusal ('{$reason}') arrived from '{$fromNodeId}' but no initiator identity is recorded");
+        if (!isset($this->enableReplies[$held]) || $this->mesh->freezeSession($held->nodeId) !== $held) {
+            return;
+        }
+        unset($this->enableReplies[$held]);
+        $agentType = $this->pendingInitiatorAgentType;
+        if ($agentType === null || !$this->hasLiveEnableRequest($held)) {
+            if ($this->requestSession === $held) {
+                $this->clearEnableRequest();
+            }
             return;
         }
 
+        $agentIndex = $this->pendingInitiatorAgentIndex;
+        $this->clearEnableRequest();
         Hilos::$cluster?->protectedModeInitiatorRelay()?->deliverProtectedModeRefused(
             $agentType,
             $agentIndex === null ? null : (string)$agentIndex,
@@ -1173,129 +1177,34 @@ final class ClusterProtectedMode implements
     }
 
     /**
-     * Releases this follower node only on an order from the leader it follows.
-     *
-     * A frozen row outlives a former leader or a node restart. The current leader may take over
-     * that row; a stale lift from any other peer must not thaw the node mid-operation.
-     *
-     * @param string $fromNodeId Node id of the leader that lifted the freeze
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onLift(string $fromNodeId): void
-    {
-        if ($this->slaveSyncTarget !== null) {
-            return;
-        }
-        $this->pendingInitiatorAgentType = null;
-        $this->pendingInitiatorAgentIndex = null;
-
-        if (!$this->underFreeze()) {
-            Logger::warning("Protected mode: dropping lift from '{$fromNodeId}' — node '{$this->selfNodeId}' is not frozen");
-            return;
-        }
-        if (!$this->obeysLeader($fromNodeId)) {
-            $leaderNodeId = $this->mesh->leaderNodeId() ?? 'no leader';
-            Logger::warning("Protected mode: dropping lift from '{$fromNodeId}' — node '{$this->selfNodeId}'"
-                . " was frozen by '" . ($this->freezingLeaderId ?? 'nobody') . "' and knows '{$leaderNodeId}' as the leader");
-            return;
-        }
-        $this->followLeader($fromNodeId);
-
-        $directWindow = $this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-        $this->rosterStopping = false;
-        $this->noteOrchestrationChanged();
-        $this->rosterResuming = !$directWindow;
-        $this->noteOrchestrationChanged();
-        $this->finishLiftOwed = !$directWindow;
-        $this->noteOrchestrationChanged();
-        $this->executor->enterInactive();
-        if ($directWindow) {
-            $this->executor->finishLift();
-        }
-        $this->freezingLeaderId = null;
-    }
-
-    /**
-     * Writes active on this follower once its leader says every node has stopped its roster.
-     *
-     * The leader's word is all that active says on a follower (HIL-1128): this node's own walk ends
-     * in a quiesced report, and only the round as a whole decides that the freeze holds. Taken only
-     * from the leader this node follows and only on activating: a late or repeated settled must
-     * not clear a circle already photographed or turn a verification window into a full freeze.
-     *
-     * @param string $fromNodeId Node id of the leader that closed the round
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onSettled(string $fromNodeId): void
-    {
-        if ($this->slaveSyncTarget !== null) {
-            return;
-        }
-        if (!$this->obeysLeader($fromNodeId)) {
-            Logger::warning("Protected mode: dropping settled from '{$fromNodeId}' — node '{$this->selfNodeId}' is not frozen by it");
-            return;
-        }
-        $this->followLeader($fromNodeId);
-        if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVATING)) {
-            Logger::warning("Protected mode: dropping settled from '{$fromNodeId}' — node '{$this->selfNodeId}' is not activating");
-            return;
-        }
-
-        $this->executor->enterActive();
-    }
-
-    /**
-     * @param string $fromNodeId Node id the frame came from
+     * @param string $fromNodeId Node sending the initiator's verification request
      * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @param ?int $agentIndex Initiator index
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
      */
     public function onVerify(string $fromNodeId, string $agentType, ?int $agentIndex): void
     {
-        if ($this->slaveSyncTarget !== null) {
+        if (!$this->isLeader || !$this->leadsFreezeFor($fromNodeId, $agentType, $agentIndex, 'verify')
+            || !$this->active || !$this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVE)) {
             return;
         }
-        if ($this->obeysLeader($fromNodeId)) {
-            $this->followLeader($fromNodeId);
-            // Follower half: the leader has already decided, so what is left to refuse is a repeat
-            // - reapplying the window would re-roll the stopped-agent roster the lift resumes.
-            if ($this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)) {
-                Logger::warning("Protected mode: dropping verify from '{$fromNodeId}' — node '{$this->selfNodeId}' is already verifying");
-                return;
-            }
-
-            $this->rosterStopping = false;
-            $this->noteOrchestrationChanged();
-            $this->rosterResuming = true;
-            $this->noteOrchestrationChanged();
-            $this->finishVerifyingOwed = true;
-            $this->noteOrchestrationChanged();
-            $this->executor->enterVerifying();
+        $freeze = $this->activeFreeze;
+        $term = $this->mesh->freezeTerm();
+        $this->cancelLeaderReady(ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_VERIFY);
+        if ($term === null || !$this->holdsFreezeTerm($term) || $this->activeFreeze !== $freeze) {
             return;
         }
-
-        if (!$this->leadsFreezeFor($fromNodeId, $agentType, $agentIndex, 'verify')) {
-            return;
-        }
-        if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVE)) {
-            Logger::warning("Protected mode: dropping verify from '{$fromNodeId}' — the freeze has not reached active");
-            return;
-        }
-
         $this->rosterStopping = false;
-        $this->noteOrchestrationChanged();
         $this->rosterResuming = true;
-        $this->noteOrchestrationChanged();
-        $this->finishVerifyingOwed = true;
-        $this->noteOrchestrationChanged();
+        $this->fullWindowNotificationGeneration = $freeze->freezeId;
         $this->executor->enterVerifying();
-        $this->mesh->broadcastVerify($this->activeFreeze->initiatorAgentType, $this->activeFreeze->initiatorAgentIndex);
+        $this->publishLeaderTarget();
+        $this->mesh->broadcastVerify($freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
+        $this->noteOrchestrationChanged();
     }
 
     /**
@@ -1318,6 +1227,7 @@ final class ClusterProtectedMode implements
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws EnvException When current leadership cannot be read
      */
     public function onProgress(string $fromNodeId, string $agentType, ?int $agentIndex): void
     {
@@ -1337,20 +1247,18 @@ final class ClusterProtectedMode implements
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param string $passHash SHA-256 of the minted pass
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onPass(string $fromNodeId, string $agentType, ?int $agentIndex, string $passHash): void
     {
-        if ($this->slaveSyncTarget !== null) {
+        if ($this->slaveSyncDraining) {
             return;
         }
-        if ($this->obeysLeader($fromNodeId)) {
-            $this->followLeader($fromNodeId);
-            if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)) {
-                Logger::warning("Protected mode: dropping pass from '{$fromNodeId}' — node '{$this->selfNodeId}' is not verifying");
-                return;
-            }
-
-            $this->issuePassAndAnnounceFirst($passHash);
+        $held = $this->mesh->freezeSession($fromNodeId);
+        $intent = $held === null ? null : $this->readAuthority($held);
+        if ($intent?->target?->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
+            $this->applyWindowAction($held, $intent, fn () => $this->issuePassAndAnnounceFirst($passHash));
             return;
         }
 
@@ -1362,8 +1270,10 @@ final class ClusterProtectedMode implements
             return;
         }
 
+        $isCurrent = $this->windowAdmission(StateProtectedModeRuntime::PHASE_VERIFYING);
         $this->issuePassAndAnnounceFirst($passHash);
-        $this->mesh->broadcastPass($this->activeFreeze->initiatorAgentType, $this->activeFreeze->initiatorAgentIndex, $passHash);
+        $this->mesh->broadcastPass($agentType, $agentIndex, $passHash, $isCurrent);
+        $this->publishLeaderTarget();
     }
 
     /**
@@ -1373,28 +1283,27 @@ final class ClusterProtectedMode implements
      * @param string $passHash Hash of the presented pass
      * @param string $sessionTokenHash Hash of the verifier session
      * @throws EnvException When leader lookup is unavailable
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onAdmit(string $fromNodeId, string $passHash, string $sessionTokenHash): void
     {
-        if ($this->slaveSyncTarget !== null) {
+        if ($this->slaveSyncDraining) {
             return;
         }
-        if ($this->obeysLeader($fromNodeId)) {
-            $this->followLeader($fromNodeId);
-            if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)) {
-                Logger::warning("Protected mode: dropping admission from '{$fromNodeId}' — node '{$this->selfNodeId}' is not verifying");
-                return;
-            }
-            if (!$this->passStandsOnRow($passHash)) {
-                Logger::warning("Protected mode: dropping admission from '{$fromNodeId}' — its code was not minted in this window");
-                return;
-            }
-
-            $this->executor->admitVerifier($sessionTokenHash);
+        $held = $this->mesh->freezeSession($fromNodeId);
+        $intent = $held === null ? null : $this->readAuthority($held);
+        if ($intent?->target?->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
+            $this->applyWindowAction($held, $intent, function () use ($passHash, $sessionTokenHash): void {
+                if ($this->passStandsOnRow($passHash)) {
+                    $this->executor->admitVerifier($sessionTokenHash);
+                }
+            });
             return;
         }
 
-        if (!$this->isLeader || $this->activeFreeze === null) {
+        if (!$this->isLeader || $this->activeFreeze === null || $this->mesh->freezeTerm() === null
+            || $this->mesh->freezeAuthorityId() !== $this->selfNodeId) {
             Logger::warning("Protected mode: dropping admission from '{$fromNodeId}' — no freeze is being led here");
             return;
         }
@@ -1407,8 +1316,10 @@ final class ClusterProtectedMode implements
             return;
         }
 
+        $isCurrent = $this->windowAdmission(StateProtectedModeRuntime::PHASE_VERIFYING);
         $this->executor->admitVerifier($sessionTokenHash);
-        $this->mesh->broadcastAdmit($passHash, $sessionTokenHash);
+        $this->mesh->broadcastAdmit($passHash, $sessionTokenHash, $isCurrent);
+        $this->publishLeaderTarget();
     }
 
     /**
@@ -1429,12 +1340,9 @@ final class ClusterProtectedMode implements
     /**
      * Records the photographed circle on this node's row, and on the leader fans it to every node.
      *
-     * The phase is checked on neither half. A follower reaches `active` only on its leader's settled
-     * frame, as {@see requestCircle()} says, and the leader has nothing a phase would add: the
-     * photograph is taken at ready, the one moment it is both final and true, and
-     * {@see leadsFreezeFor()} has already said that the freeze it belongs to is the one being led here.
-     * A direct window accepts only its first photograph on the leader, including an empty one;
-     * each node finishes verifying after applying that photograph.
+     * A follower applies the photograph for the locally installed closed target. The leader
+     * authorizes it against the current initiator. A direct window accepts its first photograph,
+     * including an empty one, and finishes the open window's browser delivery.
      *
      * @param string $fromNodeId Node id the frame came from
      * @param string $agentType Initiator agent type
@@ -1443,17 +1351,32 @@ final class ClusterProtectedMode implements
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onCircle(string $fromNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void
     {
-        if ($this->slaveSyncTarget !== null) {
+        if ($this->slaveSyncDraining) {
             return;
         }
-        if ($this->obeysLeader($fromNodeId)) {
-            $this->followLeader($fromNodeId);
-            $this->runtimeView()?->actions->admitCircle($snapshot);
-            if ($this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-                $this->executor->finishVerifying();
+        $held = $this->mesh->freezeSession($fromNodeId);
+        $intent = $held === null ? null : $this->readAuthority($held);
+        $target = $intent?->target;
+        if ($target?->barrierClosed && $target->descriptor->initiatorAgentType === $agentType
+            && $target->descriptor->initiatorAgentIndex === $agentIndex) {
+            if ($target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
+                $this->rememberDirectCircle($target->descriptor->freezeId, $snapshot);
+                if ($this->directCircle == $snapshot) {
+                    $this->directCircleSource = WeakReference::create($held);
+                    $this->directCircleTerm = $intent->term;
+                    $this->noteSlaveSyncChanged();
+                    $this->finishDirectWindow($intent, $held);
+                }
+            } else {
+                FreezePayloadRetirement::bind($snapshot, $this->deferFreezeRelease);
+                $this->applyWindowAction($held, $intent, function () use ($snapshot): void {
+                    $this->runtimeView()?->actions->admitCircle($snapshot);
+                });
             }
             return;
         }
@@ -1462,18 +1385,25 @@ final class ClusterProtectedMode implements
             return;
         }
 
-        $directWindow = $this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-        if ($directWindow && $this->directCircleReceived) {
-            Logger::warning("Protected mode: dropping circle from '{$fromNodeId}' — the direct window already has its photograph");
+        $view = $this->runtimeView();
+        $directWindow = $view?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
+        $intent = $this->leaderIntent;
+        if ($directWindow && (!$intent?->target?->barrierClosed || !$this->ownsIntent($intent)
+            || $intent->target->descriptor->freezeId !== $view->freezeId || $this->finishedDirectWindow === $view->freezeId
+            || ($this->directCircleGeneration === $view->freezeId && $this->directCircle != $snapshot))) {
             return;
         }
 
-        $this->runtimeView()?->actions->admitCircle($snapshot);
-        $this->mesh->broadcastCircle($this->activeFreeze->initiatorAgentType, $this->activeFreeze->initiatorAgentIndex, $snapshot);
         if ($directWindow) {
-            $this->directCircleReceived = true;
-            $this->executor->finishVerifying();
+            $this->rememberDirectCircle($view->freezeId, $snapshot);
+            $this->noteSlaveSyncChanged();
+            $this->finishDirectWindow($intent, null);
+            return;
         }
+        $isCurrent = $this->windowAdmission();
+        $view?->actions->admitCircle($snapshot);
+        $this->mesh->broadcastCircle($agentType, $agentIndex, $snapshot, $isCurrent);
+        $this->publishLeaderTarget();
     }
 
     /**
@@ -1494,6 +1424,8 @@ final class ClusterProtectedMode implements
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
      */
     public function onRefreeze(string $fromNodeId, string $agentType, ?int $agentIndex): void
     {
@@ -1509,14 +1441,18 @@ final class ClusterProtectedMode implements
             return;
         }
 
-        // Both are already vouched for by the two guards above; the check is for the type system.
         $view = $this->runtimeView();
-        if ($view === null || $this->activeFreeze === null) {
+        $freeze = $this->activeFreeze;
+        if ($view === null || $freeze === null) {
             return;
         }
 
-        $this->readyOwed = false;
-        $this->activeFreeze = $this->activeFreeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash);
+        $term = $this->mesh->freezeTerm();
+        $this->cancelLeaderReady(ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_REFREEZE);
+        if ($term === null || !$this->holdsFreezeTerm($term) || $this->activeFreeze !== $freeze) {
+            return;
+        }
+        $this->activeFreeze = $freeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash);
         $this->noteOrchestrationChanged();
         $this->enterRound($this->activeFreeze, $view->initiatorAcceptKey);
     }
@@ -1534,17 +1470,27 @@ final class ClusterProtectedMode implements
     private function enterWindowRound(ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey): void
     {
         $this->pendingNodes = array_fill_keys($this->mesh->followerNodeIds(), true);
+        ++$this->pendingNodesRevision;
         $this->noteOrchestrationChanged();
-        $this->quiesceNodes = array_keys($this->pendingNodes);
+        $this->quiesceRoster = FreezeBarrierRoster::fromNodes(array_map(strval(...), array_keys($this->pendingNodes)));
+        $this->retireRosterAdmissions();
+        foreach ($this->quiesceRoster->participants() as $nodeId) {
+            if ($nodeId !== $this->selfNodeId) {
+                $this->catchUpPeers->remember($nodeId, $this->mesh->freezeSession($nodeId)?->identity?->role);
+            }
+        }
+        $this->initialObservers = [];
         $this->active = false;
-        $this->directCircleReceived = false;
 
-        $freeze = $freeze->withFreezeId(RandomHelper::hex(self::FREEZE_ID_BYTES));
+        $freeze = $freeze->withFreezeId($this->generations->nextId());
         $this->activeFreeze = $freeze;
         $this->noteOrchestrationChanged();
         $this->executor->enterVerificationWindow($freeze, $initiatorAcceptKey);
-        $this->mesh->broadcastWindow($freeze);
-        $this->activateWhenAllQuiesced();
+        $this->publishLeaderTarget();
+        $intent = $this->leaderIntent;
+        if ($intent?->target?->descriptor === $freeze && $this->ownsIntent($intent)) {
+            $this->publishApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, true);
+        }
     }
 
     /**
@@ -1568,25 +1514,39 @@ final class ClusterProtectedMode implements
         ?string $initiatorAcceptKey,
     ): void {
         $this->pendingNodes = array_fill_keys([...$this->mesh->followerNodeIds(), $this->selfNodeId], true);
+        ++$this->pendingNodesRevision;
         $this->noteOrchestrationChanged();
-        $this->quiesceNodes = array_keys($this->pendingNodes);
+        $this->quiesceRoster = FreezeBarrierRoster::fromNodes(array_map(strval(...), array_keys($this->pendingNodes)));
+        $this->retireRosterAdmissions();
+        foreach ($this->quiesceRoster->participants() as $nodeId) {
+            if ($nodeId !== $this->selfNodeId) {
+                $this->catchUpPeers->remember($nodeId, $this->mesh->freezeSession($nodeId)?->identity?->role);
+            }
+        }
+        $this->initialObservers = [];
         $this->active = false;
 
         // Every new destructive round has its own identity, even when the window stayed closed.
-        $freeze = $freeze->withFreezeId(RandomHelper::hex(self::FREEZE_ID_BYTES));
+        $previousGeneration = $freeze->freezeId;
+        $freeze = $freeze->withFreezeId($this->generations->nextId());
         $this->activeFreeze = $freeze;
+        $this->locallyLedFullGeneration = $freeze->freezeId;
         $this->noteOrchestrationChanged();
         $this->rosterStopping = true;
         $this->noteOrchestrationChanged();
         $this->rosterResuming = false;
         $this->noteOrchestrationChanged();
         $this->rosterStopped = false;
-        $this->finishLiftOwed = false;
         $this->noteOrchestrationChanged();
-        $this->finishVerifyingOwed = false;
+        $this->fullWindowNotificationGeneration = null;
         $this->noteOrchestrationChanged();
         $this->executor->enterActivating($freeze, $initiatorAcceptKey);
-        $this->mesh->broadcastQuiesce($freeze);
+        $this->publishLeaderTarget($previousGeneration);
+        if ($this->rosterStopped && $this->leaderIntent !== null && $this->ownsIntent($this->leaderIntent)) {
+            $this->publishApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_ACTIVATING, true);
+        } else {
+            $this->publishApplied(null, StateProtectedModeRuntime::PHASE_ACTIVATING, false);
+        }
     }
 
     /**
@@ -1603,7 +1563,7 @@ final class ClusterProtectedMode implements
      * same round and the leader writes active only at its end (HIL-1128).
      *
      * An enable that arrives while the verification window is open is an entry again (HIL-1057):
-     * the quiesce round runs once more, and ready comes from {@see activateWhenAllQuiesced()} once
+     * the quiesce round runs once more, and ready comes from the closed barrier once
      * this node and every follower have reported. Any other asker is refused
      * with a stated reason ({@see ProtectedModeRefusalCopy}) instead of being left to its timeout.
      *
@@ -1643,7 +1603,7 @@ final class ClusterProtectedMode implements
                 $data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
                 && $data->operation === $freeze->operation
             ) {
-                $this->signalInitiatorReady($freeze);
+                $this->queueReady($fromNodeId);
             } else {
                 $this->signalInitiatorRefused($fromNodeId, $data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
             }
@@ -1655,12 +1615,12 @@ final class ClusterProtectedMode implements
         }
 
         if ($this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVE)) {
-            $this->signalInitiatorReady($freeze);
+            $this->queueReady($fromNodeId);
             return;
         }
 
         if ($this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING)) {
-            $this->readyOwed = true;
+            $this->queueReady($fromNodeId);
             $this->activeFreeze = $freeze->withInitiatorSessionTokenHash($data->initiatorSessionTokenHash);
             $this->noteOrchestrationChanged();
             $this->enterRound($this->activeFreeze, $data->initiatorAcceptKey);
@@ -1696,157 +1656,6 @@ final class ClusterProtectedMode implements
     }
 
     /**
-     * @param int $now Epoch observation for new requests and existing warning text
-     * @param float $monotonicNow Process observation for original private deadlines
-     * @throws EventLoopException When the nearest original deadline cannot be armed
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws PeerTransportException When the current snapshot is invalid
-     */
-    private function advanceSlaveSyncRequests(int $now, float $monotonicNow): void
-    {
-        if ($this->mesh->leaderNodeId() !== $this->selfNodeId) {
-            $this->slaveSyncScan = null;
-            $this->slaveSyncTimer?->close();
-            $this->slaveSyncTimer = null;
-            return;
-        }
-        if ($this->slaveSyncScan === null) {
-            $this->slaveSyncDirty = false;
-            $this->slaveSyncNextDeadline = null;
-            $this->slaveSyncTimer?->armAt(null);
-            $this->slaveSyncScan = new ArrayIterator($this->slaveSyncRequests + $this->slaveSyncDemands);
-            $this->slaveSyncScanSlaves = $this->slaveSyncDemands === []
-                ? [] : array_fill_keys($this->mesh->slaveNodeIds(), true);
-        }
-        for ($visited = 0; $visited < self::SYNC_REQUESTS_PER_STEP && $this->slaveSyncScan?->valid(); ++$visited) {
-            $scan = $this->slaveSyncScan;
-            $nodeId = $scan->key();
-            $scan->next();
-            $request = $this->slaveSyncRequests[$nodeId] ?? null;
-            $demand = isset($this->slaveSyncDemands[$nodeId]);
-            unset($this->slaveSyncDemands[$nodeId]);
-            if ($demand || $request !== null) {
-                $expected = $request[self::SYNC_FRAME] ?? null;
-                $current = $expected === null ? null : $this->slaveSnapshot($expected->syncId);
-                $demand = $demand && isset($this->slaveSyncScanSlaves[$nodeId]);
-                if ($demand || ($current !== null && $current->toArray() !== $expected?->toArray())) {
-                    $this->requestSlaveSync($nodeId, $now);
-                }
-                if (!$this->isLeader || $this->slaveSyncScan !== $scan || $this->mesh->leaderNodeId() !== $this->selfNodeId) {
-                    return;
-                }
-                $request = $this->slaveSyncRequests[$nodeId] ?? null;
-                if ($request !== null && !$request[self::SYNC_ALERTED]) {
-                    if ($monotonicNow >= $request[self::SYNC_DEADLINE]) {
-                        $this->slaveSyncRequests[$nodeId][self::SYNC_ALERTED] = true;
-                        $this->notifySlaveWarning($nodeId, $request[self::SYNC_FRAME],
-                            ProtectedModeSlaveAlertMailTemplate::REASON_SYNC_OVERDUE, $request[self::SYNC_OPERATION]);
-                        if (!$this->isLeader || $this->slaveSyncScan !== $scan) {
-                            return;
-                        }
-                    } else {
-                        $this->slaveSyncNextDeadline = $this->slaveSyncNextDeadline === null ? $request[self::SYNC_DEADLINE]
-                            : min($this->slaveSyncNextDeadline, $request[self::SYNC_DEADLINE]);
-                    }
-                }
-            }
-        }
-        if ($this->slaveSyncScan?->valid()) {
-            $this->slaveSyncReady = true;
-            $this->slaveSyncWork?->markReady();
-            return;
-        }
-        $this->slaveSyncScan = null;
-        $this->slaveSyncScanSlaves = [];
-        if ($this->slaveSyncDirty) {
-            $this->slaveSyncReady = true;
-            $this->slaveSyncWork?->markReady();
-            return;
-        }
-        if ($this->slaveSyncTimer === null && $this->slaveSyncLoop !== null) {
-            $owner = WeakReference::create($this);
-            $generation = $this->slaveSyncBindingGeneration;
-            $this->slaveSyncTimer = $this->slaveSyncLoop->createTimer(static function () use ($owner, $generation): void {
-                $sync = $owner->get();
-                if ($sync !== null && $sync->slaveSyncBindingGeneration === $generation) {
-                    $sync->noteSlaveSyncChanged();
-                }
-            });
-        }
-        $this->slaveSyncTimer?->armAt($this->slaveSyncNextDeadline);
-    }
-
-    /**
-     * @param string $nodeId Slave whose target changed or connection returned
-     * @param int $now First observation time for a new generation
-     * @throws PeerTransportException When the local snapshot is invalid
-     * @throws EnvException When leadership configuration is invalid
-     */
-    private function requestSlaveSync(string $nodeId, int $now): void
-    {
-        $frame = $this->slaveSnapshot(RandomHelper::hex(self::FREEZE_ID_BYTES));
-        if ($frame === null) {
-            return;
-        }
-        $previous = $this->slaveSyncRequests[$nodeId] ?? null;
-        // A lift belongs to the generation it ends. Reconnect and a phase update do not buy time.
-        $generation = $frame->payload?->freezeId ?? ($previous[self::SYNC_GENERATION] ?? null);
-        $sameGeneration = $previous !== null && $previous[self::SYNC_GENERATION] === $generation;
-        $this->slaveSyncRequests[$nodeId] = [
-            self::SYNC_FRAME => $frame,
-            self::SYNC_GENERATION => $generation,
-            self::SYNC_FIRST_REQUESTED_AT => $sameGeneration ? $previous[self::SYNC_FIRST_REQUESTED_AT] : $now,
-            self::SYNC_ALERTED => $sameGeneration && $previous[self::SYNC_ALERTED],
-            self::SYNC_OPERATION => $frame->payload?->operation ?? ($previous[self::SYNC_OPERATION] ?? null),
-            self::SYNC_DEADLINE => $sameGeneration ? $previous[self::SYNC_DEADLINE]
-                : hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND
-                    + ($now + $this->slaveSyncTimeoutSeconds() - microtime(true)),
-        ];
-        $this->noteSlaveSyncChanged();
-        if ($this->activeFreeze !== null && !$this->active
-            && $frame->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE) {
-            if (!isset($this->pendingNodes[$nodeId])) {
-                $this->pendingNodes[$nodeId] = true;
-                $this->noteOrchestrationChanged();
-            }
-            if ($this->quiesceNodes !== null && !in_array($nodeId, $this->quiesceNodes, true)) {
-                $this->quiesceNodes[] = $nodeId;
-            }
-        }
-        $this->mesh->sendProtectedModeSync($nodeId, $frame);
-    }
-
-    /**
-     * @param string $syncId Correlation to attach to the current local values
-     * @return ?PeerProtectedModeSyncDTO Snapshot, or null for an unleadable occupied row
-     * @throws PeerTransportException When the local snapshot is invalid
-     */
-    private function slaveSnapshot(string $syncId): ?PeerProtectedModeSyncDTO
-    {
-        $view = $this->runtimeView();
-        if ($view === null) {
-            return null;
-        }
-        if ($view->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
-            return new PeerProtectedModeSyncDTO($syncId, $view->phase, null, null, false, [], [], 0, []);
-        }
-        if ($this->activeFreeze === null || $view->freezeId === null) {
-            return null;
-        }
-        return new PeerProtectedModeSyncDTO(
-            $syncId,
-            $view->phase,
-            $view->entryMode,
-            $this->activeFreeze,
-            $this->active,
-            $view->passHashes,
-            $view->admittedSessionTokenHashes,
-            $view->circleNamedCount,
-            $view->circleSessionTokenHashes,
-        );
-    }
-
-    /**
      * Serializes local effects. Neither a newer target nor an ordinary verify/lift overtakes a walk.
      * A restored activating row without a completion remains unfinished; no callback is invented.
      *
@@ -1864,207 +1673,59 @@ final class ClusterProtectedMode implements
         }
         $this->slaveSyncAdvancing = true;
         try {
-            $this->applySlaveSyncTarget();
+            $this->advanceFollowerSync(true);
         } finally {
             $this->slaveSyncAdvancing = false;
         }
     }
 
     /**
-     * Applies one reachable local effect while holding the owner's reentry guard.
-     *
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws RtActionsCollectionNameNullException When the collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the freeze row
-     * @throws PeerTransportException When the acknowledgement is invalid
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @param bool $applyTarget Whether changed inputs require another local target application
+     * @throws PeerTransportException When a snapshot or acknowledgement is invalid
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
      */
-    private function applySlaveSyncTarget(): void
+    private function advanceFollowerSync(bool $applyTarget): void
     {
-        $frame = $this->slaveSyncTarget;
-        $leader = $this->slaveSyncLeaderId;
-        $view = $this->runtimeView();
-        if ($frame === null || $leader === null || $view === null || $this->isLeader
-            || $leader !== $this->mesh->leaderNodeId() || !$this->mesh->isProtectedModeSyncCurrent($leader, $frame->syncId)
-            || $this->rosterStopping || $this->rosterResuming || $this->slaveDatabasePending) {
-            return;
+        $remaining = self::SYNC_REQUESTS_PER_STEP;
+        if (!$this->diagnosticWork->isEmpty()) {
+            $this->advanceDiagnosticWork(1);
+            --$remaining;
         }
-        if ($view->phase === StateProtectedModeRuntime::PHASE_ACTIVATING && !$this->rosterStopped
-            && $frame->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
-            return;
+        if ($applyTarget) {
+            $this->applySlaveSyncTarget($remaining);
+        } elseif ($this->pendingWindowSession !== null) {
+            $this->advanceWindowActions($this->pendingWindowSession, $remaining);
         }
-        $generation = $frame->payload?->freezeId;
-        if ($generation !== null && $generation !== $this->slaveWarningGeneration) {
-            $this->slaveWarningGeneration = $generation;
-            $this->slaveMissedBarrierAlerted = false;
+        $this->advanceDiagnosticWork($remaining);
+        if (!$this->diagnosticWork->isEmpty()) {
+            $this->continueSlaveSync();
         }
-        if ($frame->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE && $frame->barrierClosed
-            && $view->freezeId !== $generation && !$this->slaveMissedBarrierAlerted) {
-            // Before any action persists the new id: agreeing now says nothing about the past gap.
-            $this->slaveMissedBarrierAlerted = true;
-            $this->notifySlaveWarning($this->selfNodeId, $frame, ProtectedModeSlaveAlertMailTemplate::REASON_MISSED_BARRIER);
-            if (!$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                return;
-            }
-        }
-        if ($frame->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
-            if ($view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
-                if ($this->slaveDatabaseTarget !== $frame) {
-                    $this->startSlaveDatabaseCatchUp($leader, $frame);
-                }
-                if (!$this->slaveDatabaseComplete || !$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                    return;
-                }
-                $direct = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-                $this->rosterResuming = !$direct;
-                $this->noteOrchestrationChanged();
-                $this->finishLiftOwed = true;
-                $this->noteOrchestrationChanged();
-                $this->finishVerifyingOwed = false;
-                $this->noteOrchestrationChanged();
-                $this->executor->enterInactive();
-                if (!$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                    return;
-                }
-                if (!$direct) {
-                    return;
-                }
-            }
-            if ($this->finishLiftOwed) {
-                $this->finishLiftOwed = false;
-                $this->noteOrchestrationChanged();
-                $this->executor->finishLift();
-            }
-            $this->acknowledgeSlaveSync($leader, $frame);
-            return;
-        }
-        $fullFreeze = $frame->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
-        $stopped = ($this->rosterStopped || $view->phase === StateProtectedModeRuntime::PHASE_ACTIVE)
-            && $view->initiatorAgentType === $frame->payload?->initiatorAgentType
-            && $view->initiatorAgentIndex === $frame->payload?->initiatorAgentIndex;
-        $sameWindow = $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING
-            && $view->freezeId === $frame->payload?->freezeId;
-        if ($fullFreeze && !$stopped && !($frame->phase === StateProtectedModeRuntime::PHASE_VERIFYING && $sameWindow)) {
-            $this->rosterStopping = true;
-            $this->noteOrchestrationChanged();
-            $this->rosterResuming = false;
-            $this->noteOrchestrationChanged();
-            $this->rosterStopped = false;
-            $this->finishLiftOwed = false;
-            $this->noteOrchestrationChanged();
-            $this->finishVerifyingOwed = false;
-            $this->noteOrchestrationChanged();
-            $this->executor->enterActivating($frame->payload, null);
-            return;
-        }
-        if ($frame->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
-            if ($this->slaveDatabaseTarget !== $frame) {
-                $this->startSlaveDatabaseCatchUp($leader, $frame);
-            }
-            if (!$this->slaveDatabaseComplete || !$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                return;
-            }
-            if ($stopped) {
-                // Import the actual rights before any returning agent can answer a verifier.
-                $this->executor->importSlaveSync($frame, StateProtectedModeRuntime::PHASE_ACTIVE);
-                if (!$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                    return;
-                }
-                $this->rosterResuming = true;
-                $this->noteOrchestrationChanged();
-                $this->finishVerifyingOwed = true;
-                $this->noteOrchestrationChanged();
-                $this->executor->enterVerifying();
-                return;
-            }
-            $windowChanged = !$sameWindow || $view->entryMode !== $frame->entryMode
-                || $view->initiatorSessionTokenHash !== $frame->payload?->initiatorSessionTokenHash
-                || $view->passHashes !== $frame->passHashes
-                || $view->admittedSessionTokenHashes !== $frame->admittedSessionTokenHashes
-                || $view->circleNamedCount !== $frame->circleNamedCount
-                || $view->circleSessionTokenHashes !== $frame->circleSessionTokenHashes;
-            $this->executor->importSlaveSync($frame, $frame->phase);
-            if (!$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-                return;
-            }
-            if ($windowChanged || $this->finishVerifyingOwed) {
-                $this->finishVerifyingOwed = false;
-                $this->noteOrchestrationChanged();
-                $this->executor->finishVerifying();
-            }
-        } else {
-            // Active is written only after a completed local stop, never on descriptor equality.
-            $this->executor->importSlaveSync($frame, $frame->phase);
-        }
-        $this->acknowledgeSlaveSync($leader, $frame);
     }
 
     /**
-     * Keeps the numbered round's result private to the snapshot that requested it. Guarded work
-     * rechecks the leader and exact connection before it applies any phase, rights or resume.
+     * The callback returns the physical barrier result to its own attempt and wakes the latest
+     * target. Only the guarded application pass can use that result to advance the phase.
      *
-     * @param string $leader Leader whose snapshot requested catch-up
-     * @param PeerProtectedModeSyncDTO $frame Snapshot awaiting every selected local process
+     * @param ProtectedModeCatchUpWork $work Attempt awaiting all selected local processes
      */
-    private function startSlaveDatabaseCatchUp(string $leader, PeerProtectedModeSyncDTO $frame): void
+    private function startLocalDatabaseCatchUp(ProtectedModeCatchUpWork $work): void
     {
-        $this->slaveDatabaseTarget = $frame;
-        $this->slaveDatabasePending = true;
-        $this->slaveDatabaseComplete = false;
-        $this->executor->catchUpSlaveDatabase($leader, function (ReHydrateVerdict $verdict) use ($leader, $frame): void {
-            if ($this->slaveDatabaseTarget !== $frame || !$this->slaveDatabasePending) {
+        if ($this->localDatabaseWork !== null || $work->databaseVerdict !== null) {
+            return;
+        }
+        $this->localDatabaseWork = $work;
+        $this->executor->catchUpLocalDatabase(function (ReHydrateVerdict $verdict) use ($work): void {
+            if ($this->localDatabaseWork !== $work) {
                 return;
             }
-            $this->slaveDatabasePending = false;
+            $this->localDatabaseWork = null;
+            $work->recordDatabaseVerdict($verdict);
             $this->noteSlaveSyncChanged();
-            if (!$verdict->complete || $this->isLeader || $this->slaveSyncTarget !== $frame || $this->slaveSyncLeaderId !== $leader) {
-                return;
-            }
-            try {
-                $current = $leader === $this->mesh->leaderNodeId()
-                    && $this->mesh->isProtectedModeSyncCurrent($leader, $frame->syncId);
-                if ($this->slaveDatabaseTarget === $frame && !$this->slaveDatabasePending
-                    && !$this->isLeader && $this->slaveSyncTarget === $frame && $this->slaveSyncLeaderId === $leader) {
-                    $this->slaveDatabaseComplete = $current;
-                }
-            } catch (EnvException $exception) {
-                Logger::error('Protected mode: database catch-up cannot confirm its current leader: ' . $exception->getMessage());
-            }
         });
-    }
-
-    /**
-     * @param string $leader Current authenticated leader
-     * @param PeerProtectedModeSyncDTO $frame Snapshot fully applied by local effects
-     * @throws EnvException When leadership configuration is invalid
-     * @throws PeerTransportException When the acknowledgement is invalid
-     */
-    private function acknowledgeSlaveSync(string $leader, PeerProtectedModeSyncDTO $frame): void
-    {
-        if (!$this->isSlaveSyncTargetCurrent($leader, $frame)) {
-            return;
-        }
-        // Consume before the mesh can synchronously deliver the next target.
-        $this->slaveSyncTarget = null;
-        $this->slaveSyncLeaderId = null;
-        $this->freezingLeaderId = $frame->phase === StateProtectedModeRuntime::PHASE_INACTIVE ? null : $leader;
-        if ($frame->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
-            $this->slaveWarningGeneration = null;
-            $this->slaveMissedBarrierAlerted = false;
-        }
-        $this->mesh->sendProtectedModeSynced($leader, $frame->syncId, $frame->phase);
-    }
-
-    /**
-     * @param string $leader Expected current elected leader
-     * @param PeerProtectedModeSyncDTO $frame Exact installed target object
-     * @return bool Whether another effect may still be applied to this target
-     * @throws EnvException When leadership configuration is invalid
-     */
-    private function isSlaveSyncTargetCurrent(string $leader, PeerProtectedModeSyncDTO $frame): bool
-    {
-        return $leader === $this->mesh->leaderNodeId() && $this->mesh->isProtectedModeSyncCurrent($leader, $frame->syncId)
-            && !$this->isLeader && $this->slaveSyncTarget === $frame && $this->slaveSyncLeaderId === $leader;
     }
 
     /**
@@ -2074,80 +1735,6 @@ final class ClusterProtectedMode implements
     private function slaveSyncTimeoutSeconds(): int
     {
         return Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
-    }
-
-    /**
-     * @param string $nodeId Slave concerned by the warning
-     * @param PeerProtectedModeSyncDTO $frame Requested phase and operation
-     * @param string $reason Missed barrier or overdue synchronization
-     * @param ?string $operation Operation retained across its unacknowledged lift
-     * @throws EnvException When the timeout configuration is invalid
-     */
-    private function notifySlaveWarning(string $nodeId, PeerProtectedModeSyncDTO $frame, string $reason, ?string $operation = null): void
-    {
-        try {
-            $nodeName = array_find(Hilos::$cluster?->registry()->snapshot() ?? [],
-                static fn(ClusterNode $node): bool => $node->nodeId === $nodeId)?->name;
-        } catch (ClusterConfigurationException|ClusterDisabledException $exception) {
-            // Optional display metadata must not suppress the warning about this stable node id.
-            Logger::warning('Protected mode: the slave warning cannot resolve a node name: ' . $exception->getMessage());
-            $nodeName = null;
-        }
-        new ProtectedModeAlertNotifier()->notifySlaveAlert([
-            ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_ID => $nodeId,
-            ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_NAME => $nodeName,
-            ProtectedModeSlaveAlertMailTemplate::PARAM_OPERATION => $operation ?? $frame->payload?->operation ?? 'No protected operation',
-            ProtectedModeSlaveAlertMailTemplate::PARAM_PHASE => $frame->phase,
-            ProtectedModeSlaveAlertMailTemplate::PARAM_REASON => $reason,
-            ProtectedModeSlaveAlertMailTemplate::PARAM_TIMEOUT_SECONDS => $this->slaveSyncTimeoutSeconds(),
-        ]);
-    }
-
-    /**
-     * Whether this follower may accept a freeze frame from its former or current leader.
-     *
-     * This check is pure; {@see followLeader()} records an accepted change separately.
-     *
-     * @param string $fromNodeId Node id the frame came from
-     * @return bool Whether this follower accepts that leader
-     * @throws EnvException When the cluster-enabled flag value is invalid
-     */
-    private function obeysLeader(string $fromNodeId): bool
-    {
-        if ($this->isLeader) {
-            return false;
-        }
-        if ($this->freezingLeaderId !== null && $fromNodeId === $this->freezingLeaderId) {
-            return true;
-        }
-        return $fromNodeId === $this->mesh->leaderNodeId() && $this->underFreeze();
-    }
-
-    /**
-     * Records the leader this frozen follower now obeys after {@see obeysLeader()} accepts it.
-     *
-     * @param string $fromNodeId Accepted leader node id
-     */
-    private function followLeader(string $fromNodeId): void
-    {
-        if ($this->freezingLeaderId === $fromNodeId) {
-            return;
-        }
-        Logger::info("Protected mode: node '{$this->selfNodeId}' now follows leader '{$fromNodeId}' for its freeze"
-            . " (was '" . ($this->freezingLeaderId ?? 'nobody') . "')");
-        $this->freezingLeaderId = $fromNodeId;
-    }
-
-    /**
-     * Whether this node still carries a freeze in memory or on its runtime row.
-     *
-     * @return bool Whether this node is under a freeze
-     */
-    private function underFreeze(): bool
-    {
-        $phase = $this->runtimeView()?->phase;
-        return $this->freezingLeaderId !== null
-            || ($phase !== null && $phase !== StateProtectedModeRuntime::PHASE_INACTIVE);
     }
 
     /**
@@ -2164,8 +1751,12 @@ final class ClusterProtectedMode implements
      */
     private function leadsFreezeFor(string $fromNodeId, string $agentType, ?int $agentIndex, string $frame): bool
     {
+        if ($this->slaveSyncDraining) {
+            return false;
+        }
         $label = self::agentLabel($agentType, $agentIndex);
-        if (!$this->isLeader || $this->activeFreeze === null) {
+        if (!$this->isLeader || $this->activeFreeze === null || $this->mesh->freezeTerm() === null
+            || $this->mesh->freezeAuthorityId() !== $this->selfNodeId) {
             Logger::warning("Protected mode: dropping {$frame} from agent '{$label}' on '{$fromNodeId}' — no freeze is being led here");
             return false;
         }
@@ -2231,56 +1822,6 @@ final class ClusterProtectedMode implements
     }
 
     /**
-     * Closes the round once every node has reported and sends any ready owed to the initiator.
-     * A direct window keeps its verifying row; a full freeze writes active and settles followers.
-     */
-    private function activateWhenAllQuiesced(): void
-    {
-        if ($this->activeFreeze === null || $this->active || $this->pendingNodes !== []) {
-            return;
-        }
-
-        $this->active = true;
-        if ($this->runtimeView()?->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            $this->executor->enterActive();
-            // Before the ready: an initiator on a follower writes active first, then relays the ready
-            // that photographs the circle, so enterActive() cannot clear a circle already on its row.
-            $this->mesh->broadcastSettled();
-        }
-        if (!$this->readyOwed) {
-            return;
-        }
-
-        $this->readyOwed = false;
-        $this->signalInitiatorReady($this->activeFreeze);
-    }
-
-    /**
-     * Finds the initiator's current placement and tells it the cluster has quiesced.
-     *
-     * A local agent is notified directly; a remote one receives a ready peer frame. Unknown
-     * placement is logged and left to the watchdog rather than sent to the old entry node.
-     *
-     * @param ProtectedModeQuiesceData $freeze Freeze whose initiator is being signalled
-     * @throws EnvException When the cluster-enabled flag value is invalid during placement lookup
-     */
-    private function signalInitiatorReady(ProtectedModeQuiesceData $freeze): void
-    {
-        $location = $this->mesh->locateAgent($freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
-        if ($location->kind === AgentLocationKind::Here) {
-            $this->executor->notifyInitiatorReady();
-            return;
-        }
-        if ($location->kind === AgentLocationKind::Node && $location->nodeId !== null) {
-            $this->mesh->sendReady($location->nodeId);
-            return;
-        }
-
-        $label = self::agentLabel($freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
-        Logger::warning("Protected mode: the ready for agent '{$label}' reached nobody — no node is known to host it");
-    }
-
-    /**
      * Takes over the freeze this node is already under, as its leader rather than as its follower.
      *
      * Read off the freeze row, which every node keeps a copy of, because that is the only record of
@@ -2289,11 +1830,8 @@ final class ClusterProtectedMode implements
      * is reported and left alone; the watchdog reports the same freeze as stuck, and the operator
      * ends it.
      *
-     * The follower-side marker is dropped in the same movement: this node was frozen by the leader
-     * that is gone, and it leads that freeze now. Left standing, it would outlive the lift - only a
-     * lift from the same leader clears it ({@see onLift()}), and a leader does not send itself one -
-     * and the next freeze that ordered this node to quiesce would be refused as "already frozen",
-     * leaving it serving clients through somebody else's restore.
+     * The local row establishes the operation and its initiator for an explicit disable.
+     * Recovery of a predecessor's barrier needs evidence beyond that row.
      *
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
@@ -2326,22 +1864,8 @@ final class ClusterProtectedMode implements
             $view->freezeId,
         );
         $this->noteOrchestrationChanged();
-        // A row past activating means the round closed under the previous leader: the freeze is
-        // established and the initiator has been told so. Re-collecting there would hand out a
-        // second ready in the middle of the operation the first one started.
-        $this->active = $view->phase !== StateProtectedModeRuntime::PHASE_ACTIVATING;
-        // An unfinished round is taken for an entry, as it always was - the row does not say
-        // whether a close started it.
-        $this->readyOwed = !$this->active;
-        $this->pendingNodes = $this->active
-            ? []
-            : array_fill_keys([...$this->mesh->followerNodeIds(), $this->selfNodeId], true);
-        $this->noteOrchestrationChanged();
-        // No local completion is inferred or stop restarted for an unfinished adopted round.
-        // Adoption preserves its existing selection: an established freeze starts no new round.
-        $this->quiesceNodes = array_keys($this->pendingNodes);
-        $this->directCircleReceived = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-        $this->freezingLeaderId = null;
+        // Local storage identifies the operator for an explicit disable.
+        // Barrier composition and closure require evidence from current peer facts.
 
         Logger::warning(
             "Protected mode: node '{$this->selfNodeId}' became leader under a standing freeze for "
@@ -2356,13 +1880,1631 @@ final class ClusterProtectedMode implements
     {
         $this->activeFreeze = null;
         $this->noteOrchestrationChanged();
+        $this->retirePending($this->pendingNodes);
         $this->pendingNodes = [];
+        ++$this->pendingNodesRevision;
         $this->noteOrchestrationChanged();
-        $this->quiesceNodes = null;
+        $this->quiesceRoster = null;
+        $this->detachRosterPreparation();
         $this->active = false;
-        $this->readyOwed = false;
-        $this->directCircleReceived = false;
+        $this->clearLeaderReady();
+        $this->promotionIntent = null;
+        $this->slaveSyncLocalWork = null;
     }
+
+    /**
+     * @param int $term Current term of this leader
+     * @param ?FreezeTarget $target Desired phase and barrier for this term
+     * @return FreezeIntent Decision with all explicit releases this process knows
+     * @throws PeerTransportException When the term or its evidence is invalid
+     */
+    private function newIntent(int $term, ?FreezeTarget $target): FreezeIntent
+    {
+        return new FreezeIntent($term, $target, $this->knownIntent?->releases ?? []);
+    }
+
+    /**
+     * @param FreezeIntent $intent Current authority, target and explicit releases
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishIntent(FreezeIntent $intent): void
+    {
+        if ($this->leaderIntent?->target?->roster === $intent->target?->roster && $this->leaderIntent == $intent) {
+            return;
+        }
+        FreezePayloadRetirement::bind($intent->releases, $this->deferFreezeRelease);
+        $this->leaderIntent = $intent;
+        $this->invalidateCatchUpScan();
+        $this->detachRosterPreparation();
+        $this->rememberDecision($intent, $this->quiesceRoster);
+        $this->mesh->publishFreezeIntent($intent);
+        $this->noteSlaveSyncChanged();
+    }
+
+    /**
+     * Keeps a previously proved target through an empty decision that carries no release for it.
+     * Only the process that selected an open full roster can vouch for its completeness.
+     *
+     * @param FreezeIntent $intent Locally taken or checked while the source held authority
+     * @param ?FreezeBarrierRoster $ownRoster Locally selected participants, or null for a received intent
+     * @throws PeerTransportException When the combined release evidence is invalid
+     */
+    private function rememberDecision(FreezeIntent $intent, ?FreezeBarrierRoster $ownRoster): void
+    {
+        $previous = $this->knownIntent;
+        $known = $previous === null ? $intent : $intent->withKnownReleases($previous);
+        FreezePayloadRetirement::bind($known->releases, $this->deferFreezeRelease);
+        if ($this->directCircleGeneration !== null && $known->target?->descriptor->freezeId !== $this->directCircleGeneration
+            && $known->allowsRelease($this->directCircleGeneration)) {
+            $this->directCircleGeneration = null;
+            $this->directCircle = null;
+            $this->directCircleSource = null;
+            $this->directCircleTerm = null;
+        }
+        $previousTarget = $previous?->target;
+        if ($intent->target === null && $previousTarget !== null && !$known->allowsRelease($previousTarget->descriptor->freezeId)) {
+            $this->knownIntent = new FreezeIntent($previous->term, $previousTarget, $known->releases);
+            return;
+        }
+        $this->knownIntent = $known;
+        $target = $intent->target;
+        $this->ownedOpenFullRoster = $target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            && !$target->barrierClosed ? $ownRoster : null;
+        if ($this->ownedOpenFullRoster === null || $this->lateFullPeers?->generation !== $target->descriptor->freezeId) {
+            $this->retireRosterAdmissions();
+        }
+        $snapshot = $target?->slaveWindow;
+        if ($target?->barrierClosed && $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
+            && $target->descriptor->freezeId !== $this->directCircleGeneration && $snapshot?->hasCircleEvidence()) {
+            $this->rememberDirectCircle(
+                $target->descriptor->freezeId,
+                new VerifierCircleSnapshot($snapshot->circleNamedCount, $snapshot->circleSessionTokenHashes),
+            );
+        }
+    }
+
+    /**
+     * @param ?string $previousGeneration Generation explicitly continued by a new full round
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function publishLeaderTarget(?string $previousGeneration = null): void
+    {
+        $term = $this->mesh->freezeTerm();
+        $view = $this->runtimeView();
+        if (!$this->isLeader || $this->mesh->freezeAuthorityId() !== $this->selfNodeId || $term === null
+            || $view === null || $this->activeFreeze === null || $this->quiesceRoster === null
+            || $this->activeFreeze->freezeId !== $view->freezeId || $view->entryMode === null
+            || $view->phase === StateProtectedModeRuntime::PHASE_DEACTIVATING) {
+            return;
+        }
+        $target = new FreezeTarget(
+            $view->phase,
+            $view->entryMode,
+            $this->active,
+            $this->quiesceRoster,
+            $this->activeFreeze,
+            $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING ? $this->windowFromRow($view) : null,
+        );
+        $intent = $this->newIntent($term, $target);
+        $this->publishIntent($previousGeneration === null ? $intent : $intent->withRelease($previousGeneration, $target));
+    }
+
+    /**
+     * @param FreezeIntent $intent Exact locally published decision
+     * @return bool Whether local leadership still authorizes the decision
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function ownsIntent(FreezeIntent $intent): bool
+    {
+        return $intent === $this->leaderIntent && $this->holdsFreezeTerm($intent->term);
+    }
+
+    /**
+     * @param int $term Expected authority term
+     * @return bool Whether this daemon can still make a freeze decision
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function holdsFreezeTerm(int $term): bool
+    {
+        return $this->isLeader && $term === $this->mesh->freezeTerm() && $this->mesh->freezeAuthorityId() === $this->selfNodeId;
+    }
+
+    /**
+     * @param ?string $phase Required published phase, or either live phase for a photograph
+     * @return Closure(): bool Admission from the current term and phase, valid across rights updates
+     */
+    private function windowAdmission(?string $phase = null): Closure
+    {
+        $window = FreezeWindowAuthority::fromIntent($this->leaderIntent);
+        if ($phase !== null && $window?->phase !== $phase) {
+            return static fn (): bool => false;
+        }
+        $epoch = $this->windowAuthorityEpoch;
+        $owner = WeakReference::create($this);
+        return static function () use ($window, $epoch, $owner): bool {
+            $mode = $owner->get();
+            return $window !== null && $mode !== null && $mode->windowAuthorityEpoch === $epoch && $mode->holdsFreezeTerm($window->term)
+                && $window->matches($mode->leaderIntent) && $mode->activeFreeze?->freezeId === $window->generation;
+        };
+    }
+
+    /**
+     * @param ?string $generation Locally applied freeze, or null until its effect is known
+     * @param string $phase Actual local phase
+     * @param bool $ready Local stop or direct window effect
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishApplied(?string $generation, string $phase, bool $ready): void
+    {
+        $applied = $generation === null ? null : new FreezeApplied($generation, $phase, $ready);
+        if ($applied == $this->localApplied) {
+            return;
+        }
+        $this->localApplied = $applied;
+        $this->mesh->publishFreezeApplied($applied);
+        $this->noteSlaveSyncChanged();
+    }
+
+    /**
+     * @param FreezeIntent $intent Leader decision already checked against consensus
+     * @throws PeerTransportException When the local fact is invalid or cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When leadership is unavailable
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     */
+    private function completeLeaderLocalEffect(FreezeIntent $intent): void
+    {
+        if ($this->rosterResuming || !$this->ownsIntent($intent)) {
+            return;
+        }
+        $target = $intent->target;
+        if ($target?->phase === StateProtectedModeRuntime::PHASE_ACTIVATING && $this->rosterStopped
+            && $target->descriptor->freezeId === $this->runtimeView()?->freezeId) {
+            $this->publishApplied($target->descriptor->freezeId, $target->phase, true);
+            return;
+        }
+        if ($target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
+            $this->finishDirectWindow($intent, null);
+            return;
+        }
+        $view = $this->runtimeView();
+        if ($target?->phase === StateProtectedModeRuntime::PHASE_VERIFYING
+            && $this->fullWindowNotificationGeneration !== null
+            && $this->fullWindowNotificationGeneration === $target->descriptor->freezeId
+            && $view?->freezeId === $target->descriptor->freezeId && $view->phase === $target->phase && $view->entryMode === $target->entryMode) {
+            $this->fullWindowNotificationGeneration = null;
+            $this->executor->finishVerifying();
+            if ($this->ownsIntent($intent)) {
+                $this->publishApplied($target->descriptor->freezeId, $target->phase, false);
+            }
+            return;
+        }
+        if ($target === null) {
+            $this->applyRelease($intent, null);
+        }
+    }
+
+    /**
+     * @param int $term Current leader term
+     * @return ?FreezeTarget Inherited target with a roster whose completeness is known
+     * @throws PeerTransportException When the inherited target is invalid
+     */
+    private function promotionTarget(int $term): ?FreezeTarget
+    {
+        $known = $this->knownIntent;
+        $target = $known?->target;
+        $view = $this->runtimeView();
+        if ($target === null || $view === null || $known->term >= $term || $known->allowsRelease($target->descriptor->freezeId)) {
+            return null;
+        }
+        if ($view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
+            $generation = $view->freezeId;
+            $same = $this->activeFreeze == $target->descriptor && $view->entryMode === $target->entryMode;
+            if ($same && $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING && $target->phase !== $view->phase) {
+                return null;
+            }
+            if (!$same && (
+                $generation === null || $generation === $target->descriptor->freezeId
+                || (!$known->allowsRelease($generation) && !$this->isRefreeze($view, $target, $known))
+            )) {
+                return null;
+            }
+        }
+        if ($target->barrierClosed || $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
+            return $target;
+        }
+        // A follower's copy cannot certify the last version of a roster that could still grow.
+        if ($this->ownedOpenFullRoster === null) {
+            Logger::warning("Protected mode: node '{$this->selfNodeId}' cannot prove the full barrier roster for '{$target->descriptor->freezeId}'");
+            return null;
+        }
+        return new FreezeTarget($target->phase, $target->entryMode, false, $this->ownedOpenFullRoster, $target->descriptor, null);
+    }
+
+    /**
+     * Settles the local phase of a known target before publishing a decision in this term.
+     * A stopped roster remains stopped and an outstanding walk reports through its existing slot.
+     *
+     * @param int $term Current leader term
+     * @param int $remaining Unspent diagnostic steps of this dispatch
+     * @throws PeerTransportException When the target or applied fact cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the local roster work cannot be scheduled
+     */
+    private function advanceLeaderPromotion(int $term, int &$remaining): void
+    {
+        if ($this->promotionIntent?->term !== $term) {
+            $this->promotionIntent = $this->newIntent($term, $this->promotionTarget($term));
+            $this->slaveSyncLocalWork = new ProtectedModeCatchUpWork();
+        }
+        $intent = $this->promotionIntent;
+        $target = $intent->target;
+        if ($target === null) {
+            $this->promotionIntent = null;
+            // Evidence accompanying an occupied target may authorize replacement only.
+            // Keep it for a proven target or explicit disable instead of publishing a lift.
+            $this->publishIntent($this->knownIntent?->target === null ? $intent : new FreezeIntent($term, null, [], []));
+            return;
+        }
+        $view = $this->runtimeView();
+        if ($view === null || $this->rosterStopping || $this->rosterResuming || $this->localDatabaseWork !== null) {
+            return;
+        }
+        $work = $this->slaveSyncLocalWork;
+        $this->applyOccupiedTarget(null, $intent, $target, $view, $work, $remaining);
+        $needsBarrierFact = $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
+            || $target->phase !== StateProtectedModeRuntime::PHASE_VERIFYING;
+        if (!$this->isLocalWorkCurrent(null, $intent, $work) || $this->localApplied?->freezeId !== $target->descriptor->freezeId
+            || $this->localApplied->phase !== $target->phase || ($needsBarrierFact && !$this->localApplied->barrierReady)) {
+            return;
+        }
+        $roster = $target->roster;
+        if (!$target->barrierClosed && $this->lateFullPeers?->generation === $target->descriptor->freezeId) {
+            $roster = $this->prepareOpenRoster($roster, $remaining);
+            if ($roster === null) {
+                return;
+            }
+        }
+        $this->activeFreeze = $target->descriptor;
+        $this->active = $target->barrierClosed;
+        $this->quiesceRoster = $roster;
+        $this->inheritedObservers = $roster;
+        $this->promotionIntent = null;
+        $this->slaveSyncLocalWork = null;
+        $this->publishLeaderTarget();
+        $this->noteOrchestrationChanged();
+    }
+
+    /**
+     * Scans a finite cohort. A changed input cues another pass before it can close a barrier.
+     *
+     * @param float $monotonicNow Current process time in seconds
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
+     */
+    private function advanceSlaveSyncRequests(float $monotonicNow): void
+    {
+        $remaining = self::SYNC_REQUESTS_PER_STEP;
+        if (!$this->diagnosticWork->isEmpty()) {
+            $this->advanceDiagnosticWork(1);
+            --$remaining;
+        }
+        $this->advanceLeaderCatchUp($monotonicNow, $remaining);
+        $this->advanceDiagnosticWork($remaining);
+        $term = $this->mesh->freezeTerm();
+        $ownsTerm = $term !== null && $this->holdsFreezeTerm($term);
+        $unfinished = $this->slaveSyncScan !== null || $this->observerPreparation !== null || $this->rosterExtension !== null
+            || !$this->replacementProofs->isEmpty() || ($remaining === 0 && $this->slaveSyncDirty);
+        if (!$this->diagnosticWork->isEmpty() || ($ownsTerm && $unfinished)) {
+            $this->continueSlaveSync();
+        } elseif ($ownsTerm && $this->slaveSyncDirty && $this->slaveSyncLoop !== null) {
+            $this->slaveSyncReady = true;
+            $this->slaveSyncWork?->markReady();
+        }
+    }
+
+    /**
+     * @param float $monotonicNow Current process time in seconds
+     * @param int $remaining Unspent diagnostic steps of this dispatch
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
+     */
+    private function advanceLeaderCatchUp(float $monotonicNow, int &$remaining): void
+    {
+        $term = $this->mesh->freezeTerm();
+        if ($term === null || $this->mesh->freezeAuthorityId() !== $this->selfNodeId) {
+            $this->invalidateCatchUpScan();
+            $this->slaveSyncDirty = false;
+            $this->slaveSyncTimer?->armAt(null);
+            return;
+        }
+        if ($this->leaderIntent?->term !== $term) {
+            $this->slaveSyncDirty = false;
+            $this->advanceLeaderPromotion($term, $remaining);
+        }
+        $intent = $this->leaderIntent;
+        if ($intent === null || !$this->ownsIntent($intent)) {
+            return;
+        }
+        $this->completeLeaderLocalEffect($intent);
+        if (!$this->ownsIntent($intent) || !$this->advanceObservationSetup($intent, $remaining)) {
+            return;
+        }
+        $target = $intent->target;
+        if ($this->lateFullPeers !== null) {
+            $this->extendOpenRoster($intent, $remaining);
+            if (!$this->ownsIntent($intent) || $this->rosterExtension !== null) {
+                return;
+            }
+        }
+        $this->sendLeaderReady();
+        if (!$this->ownsIntent($intent)) {
+            return;
+        }
+        if ($this->slaveSyncScan === null && $this->slaveSyncDirty) {
+            $this->slaveSyncDirty = false;
+            $this->slaveSyncNextDeadline = null;
+            $this->slaveSyncTimer?->armAt(null);
+            $this->scanPendingChanged = false;
+            $this->slaveSyncScan = $this->walkCatchUpPeers($intent, count($this->catchUpPeers->inOrder));
+        }
+        $scan = $this->slaveSyncScan;
+        if ($scan === null) {
+            return;
+        }
+
+        $this->slaveSyncNow = $monotonicNow;
+        self::advanceWalk($scan, $remaining);
+        if ($scan !== $this->slaveSyncScan || !$this->ownsIntent($intent) || $scan->valid()) {
+            return;
+        }
+        if ($this->slaveSyncDirty) {
+            $this->invalidateCatchUpScan();
+            return;
+        }
+        $this->slaveSyncScan = null;
+        if ($this->scanPendingChanged || count($this->pendingNodes) !== count($this->scanPending)) {
+            $this->retirePending($this->pendingNodes);
+            $this->pendingNodes = $this->scanPending;
+            ++$this->pendingNodesRevision;
+            $this->noteOrchestrationChanged();
+        } else {
+            $this->retirePending($this->scanPending);
+        }
+        $this->scanPending = [];
+        if ($target !== null && !$target->barrierClosed && $this->pendingNodes === [] && !$this->slaveSyncDirty
+            && $this->barrierFactMatches($target, $this->localApplied) && $this->ownsIntent($intent)) {
+            $this->closeBarrier($intent);
+        }
+        $this->sendLeaderReady();
+        $this->armCatchUpDeadline();
+    }
+
+    /**
+     * @param FreezeIntent $intent Current authority and target
+     * @param int $remaining Unspent diagnostic steps
+     * @return bool Whether discovery and previously accepted proof are caught up
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function advanceObservationSetup(FreezeIntent $intent, int &$remaining): bool
+    {
+        while ($remaining > 0 && !$this->replacementProofs->isEmpty()) {
+            $proof = $this->replacementProofs->bottom();
+            self::advanceWalk($proof, $remaining);
+            if ($proof->valid()) {
+                return false;
+            }
+            $this->replacementProofs->dequeue();
+        }
+        if ($this->observerPreparation === null && ($this->initialObservers !== [] || $this->inheritedObservers !== null)) {
+            $this->observerPreparation = $this->prepareObservers($intent->term, $this->initialObservers, $this->inheritedObservers);
+            $this->initialObservers = [];
+            $this->inheritedObservers = null;
+        }
+        $setup = $this->observerPreparation;
+        if ($setup !== null) {
+            self::advanceWalk($setup, $remaining);
+            if ($setup->valid()) {
+                return false;
+            }
+            $this->observerPreparation = null;
+        }
+        return $this->replacementProofs->isEmpty();
+    }
+
+    /**
+     * @param int $term Authority that acquired these observers
+     * @param iterable<?PeerNodeSession> $sessions Original finite slots
+     * @param ?FreezeBarrierRoster $inherited Participants of the proved inherited target
+     * @return Generator<int, void> One route or inherited participant per step
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function prepareObservers(int $term, iterable $sessions, ?FreezeBarrierRoster $inherited): Generator
+    {
+        yield;
+        foreach ($sessions as $held) {
+            if (!$this->holdsFreezeTerm($term)) {
+                return;
+            }
+            if ($held !== null && $this->mesh->workingFreezeSession($held->nodeId) === $held) {
+                $this->catchUpPeers->remember($held->nodeId, $held->identity?->role);
+            }
+            yield;
+        }
+        foreach ($inherited?->participants() ?? [] as $nodeId) {
+            if (!$this->holdsFreezeTerm($term)) {
+                return;
+            }
+            if ($nodeId !== $this->selfNodeId) {
+                $this->catchUpPeers->remember($nodeId, $this->mesh->freezeSession($nodeId)?->identity?->role);
+            }
+            yield;
+        }
+    }
+
+    /**
+     * @param FreezeIntent $intent Current decision whose roster may still grow
+     * @param int $remaining Unspent diagnostic steps
+     * @throws PeerTransportException When the expanded target cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function extendOpenRoster(FreezeIntent $intent, int &$remaining): void
+    {
+        $target = $intent->target;
+        if ($target === null || $target->barrierClosed || $target->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            || $this->lateFullPeers?->generation !== $target->descriptor->freezeId) {
+            $this->retireRosterAdmissions();
+            return;
+        }
+        $roster = $this->prepareOpenRoster($target->roster, $remaining);
+        if ($roster !== null && $this->ownsIntent($intent) && $roster->count() !== $target->roster->count()) {
+            $this->quiesceRoster = $roster;
+            $this->publishLeaderTarget();
+            $this->noteOrchestrationChanged();
+        }
+    }
+
+    /**
+     * @param FreezeBarrierRoster $original Published full participants
+     * @param int $remaining Unspent diagnostic steps
+     * @return ?FreezeBarrierRoster Completed roster, or null until the finite walk completes
+     * @throws PeerTransportException When the expanded roster is invalid
+     */
+    private function prepareOpenRoster(FreezeBarrierRoster $original, int &$remaining): ?FreezeBarrierRoster
+    {
+        if ($this->rosterExtension === null) {
+            $original->deferRelease($this->deferFreezeRelease);
+            $this->rosterExtension = FreezeBarrierRoster::prepare($this->walkOpenRoster($original, $this->lateFullPeers), allowSkipped: true);
+        }
+        $extension = $this->rosterExtension;
+        self::advanceWalk($extension, $remaining);
+        if ($extension->valid()) {
+            return null;
+        }
+        $roster = $extension->getReturn();
+        $this->rosterExtension = null;
+        $this->retireRosterAdmissions();
+        return $roster;
+    }
+
+    /**
+     * @param FreezeBarrierRoster $original Published full participants
+     * @param ProtectedModeRosterAdmissions $late Confirmed ready slaves for the same open round
+     * @return Generator<int, ?string> Each original member or admission examined for the expansion
+     */
+    private function walkOpenRoster(FreezeBarrierRoster $original, ProtectedModeRosterAdmissions $late): Generator
+    {
+        yield from $original->participants();
+        for ($offset = 0; $offset < count($late->nodeIds); ++$offset) {
+            $nodeId = $late->nodeIds[$offset];
+            yield $original->contains($nodeId) ? null : $nodeId;
+        }
+    }
+
+    /** Detaches admissions that either took their place or can no longer join this round. */
+    private function retireRosterAdmissions(): void
+    {
+        if ($this->lateFullPeers !== null) {
+            $this->queueDiagnosticRetirement($this->lateFullPeers->retire());
+            $this->lateFullPeers = null;
+        }
+        $this->detachRosterPreparation();
+    }
+
+    /** Detaches a partially prepared roster and leaves its payload to paid retirement. */
+    private function detachRosterPreparation(): void
+    {
+        if ($this->rosterExtension !== null) {
+            $this->queueDiagnosticRetirement(self::retireRosterPreparation($this->rosterExtension));
+            $this->rosterExtension = null;
+        }
+    }
+
+    /** @param Generator<int, void> $release Detached freeze storage to retire in later portions */
+    private function queueDiagnosticRetirement(Generator $release): void
+    {
+        $this->diagnosticWork->enqueue($release);
+        if ($this->slaveSyncLoop !== null && !$this->slaveSyncContinuation && !$this->slaveSyncAdvancing) {
+            $this->slaveSyncReady = true;
+            $this->slaveSyncWork?->markReady();
+        }
+    }
+
+    /**
+     * @param Generator<int, void, ?bool, ?FreezeBarrierRoster> $preparation Abandoned roster preparation
+     * @return Generator<int, void> Release one prepared member per step
+     */
+    private static function retireRosterPreparation(Generator $preparation): Generator
+    {
+        yield;
+        if ($preparation->valid()) {
+            $preparation->send(false);
+            while ($preparation->valid()) {
+                yield;
+                $preparation->next();
+            }
+        }
+    }
+
+    /**
+     * @param FreezeIntent $intent Current target and release evidence
+     * @param int $limit Observer cohort size at the start of this pass
+     * @return Generator<int, void> One peer or live generation per step
+     * @throws EnvException When current leadership or timeout cannot be read
+     */
+    private function walkCatchUpPeers(FreezeIntent $intent, int $limit): Generator
+    {
+        $target = $intent->target;
+        yield;
+        if ($target !== null && !$target->barrierClosed) {
+            if ($target->roster->contains($this->selfNodeId) && !$this->barrierFactMatches($target, $this->localApplied)) {
+                $this->recordPendingNode($this->selfNodeId);
+            }
+            yield;
+        }
+        for ($offset = 0; $offset < $limit && $this->ownsIntent($intent); ++$offset) {
+            $peer = $this->catchUpPeers->inOrder[$offset];
+            $this->beginPeerCatchUpVisit($peer, $intent);
+            $boundary = $peer->boundary();
+            $cursor = '';
+            yield;
+            while ($this->replacementProofs->isEmpty() && $this->ownsIntent($intent) && ($generation = $peer->next($cursor)) !== null
+                && strcmp($generation->position, $boundary) <= 0) {
+                $cursor = $generation->position;
+                $this->observePeerCatchUp($peer, $generation, $intent, $this->slaveSyncNow);
+                yield;
+            }
+        }
+    }
+
+    /** @param string $nodeId Selected node still owed a physical fact */
+    private function recordPendingNode(string $nodeId): void
+    {
+        $this->scanPending[$nodeId] = true;
+        $this->scanPendingChanged = $this->scanPendingChanged || !isset($this->pendingNodes[$nodeId]);
+    }
+
+    /** Detaches an incomplete result before the next authority or target can use it. */
+    private function invalidateCatchUpScan(): void
+    {
+        $this->slaveSyncScan = null;
+        $this->retirePending($this->scanPending);
+        $this->scanPending = [];
+    }
+
+    /** @param array<string, true> $pending Detached barrier result */
+    private function retirePending(array $pending): void
+    {
+        if ($pending !== []) {
+            $this->queueDiagnosticRetirement(self::walkPendingRetirement($pending));
+        }
+    }
+
+    /**
+     * @param array<string, true> $pending Detached barrier result
+     * @return Generator<int, void> Release one member per step
+     */
+    private static function walkPendingRetirement(array $pending): Generator
+    {
+        yield;
+        while ($pending !== []) {
+            array_pop($pending);
+            yield;
+        }
+    }
+
+    /**
+     * @param SplQueue<Generator<int, void>|Closure(): void> $queue Work detached from its authority
+     * @return Generator<int, void> Release one entry per step
+     */
+    private static function retireEntries(SplQueue $queue): Generator
+    {
+        yield;
+        while (!$queue->isEmpty()) {
+            $queue->dequeue();
+            yield;
+        }
+    }
+
+    /** @param int $remaining Steps left for independent diagnostic work */
+    private function advanceDiagnosticWork(int $remaining): void
+    {
+        $queue = $this->diagnosticWork;
+        while ($remaining > 0 && $this->diagnosticWork === $queue && !$queue->isEmpty()) {
+            $work = $queue->bottom();
+            self::advanceWalk($work, $remaining);
+            if (!$work->valid()) {
+                $queue->dequeue();
+            }
+        }
+    }
+
+    /**
+     * @param SplQueue<Generator<int, void>> $departing Original diagnostic queue with cursors at their accepted positions
+     * @return Generator<int, void> Each dispatch step advances one cursor or removes a completed entry
+     */
+    private static function walkDiagnosticHandoff(SplQueue $departing): Generator
+    {
+        yield;
+        while (!$departing->isEmpty()) {
+            $work = $departing->bottom();
+            while ($work->valid()) {
+                $work->next();
+                yield;
+            }
+            $departing->dequeue();
+            yield;
+        }
+    }
+
+    /**
+     * @param Generator<int, void> $walk Prepared walk beginning with an effect-free yield
+     * @param int $remaining Unspent diagnostic steps
+     */
+    private static function advanceWalk(Generator $walk, int &$remaining): void
+    {
+        while ($remaining > 0 && $walk->valid()) {
+            --$remaining;
+            $walk->next();
+        }
+    }
+
+    /**
+     * A fresh session takes the same circle frame as a live participant once its target has a position.
+     *
+     * @param PeerNodeSession $held Exact recipient of the photograph
+     * @param FreezeIntent $intent Current leader decision being served to that recipient
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function sendDirectCircle(PeerNodeSession $held, FreezeIntent $intent): void
+    {
+        $target = $intent->target;
+        if ($this->directCircle === null || !$target?->barrierClosed
+            || $target->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
+            || $target->descriptor->freezeId !== $this->directCircleGeneration
+            || ($this->directCircleSent[$held] ?? null) === $intent->term
+            || !$this->mesh->hasPositionedFreezeIntent($held, $intent)) {
+            return;
+        }
+        $this->directCircleSent[$held] = $intent->term;
+        $window = FreezeWindowAuthority::fromIntent($intent);
+        $owner = WeakReference::create($this);
+        $this->mesh->sendDirectCircle(
+            $held,
+            $target->descriptor,
+            $this->directCircle,
+            static function () use ($window, $owner): bool {
+                $mode = $owner->get();
+                return $window !== null && $mode !== null && $mode->holdsFreezeTerm($window->term) && $window->matches($mode->leaderIntent);
+            },
+        );
+    }
+
+    /**
+     * @param ?FreezeTarget $target Current barrier decision
+     * @param ?FreezeApplied $fact Local effect as reported by the selected owner's exact session
+     * @return bool Whether this generation has the required physical effect
+     */
+    private function barrierFactMatches(?FreezeTarget $target, ?FreezeApplied $fact): bool
+    {
+        if ($target === null || $fact === null || !$fact->barrierReady || $target->descriptor->freezeId !== $fact->freezeId) {
+            return false;
+        }
+        return $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
+            ? $fact->phase === StateProtectedModeRuntime::PHASE_VERIFYING
+            : in_array($fact->phase, [StateProtectedModeRuntime::PHASE_ACTIVATING, StateProtectedModeRuntime::PHASE_ACTIVE], true);
+    }
+
+    /**
+     * @param ProtectedModeCatchUpPeer $peer Observed peer
+     * @param FreezeIntent $intent Current topic decision
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function beginPeerCatchUpVisit(ProtectedModeCatchUpPeer $peer, FreezeIntent $intent): void
+    {
+        $held = $this->mesh->freezeSession($peer->id);
+        if ($held !== null) {
+            $this->sendDirectCircle($held, $intent);
+        }
+        if ($this->slaveSyncScan === null || !$this->ownsIntent($intent)) {
+            return;
+        }
+        // The send can end the exact session before the scan returns to its fact.
+        $fact = $held !== null && $this->mesh->freezeSession($peer->id) === $held ? $this->mesh->freezePicture($held)?->applied : null;
+        if ($fact !== null && $fact->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
+            $peer->remember($fact->freezeId, null);
+        }
+        $target = $intent->target;
+        $selected = $target?->roster->contains($peer->id) ?? false;
+        $targetGeneration = $target?->descriptor->freezeId;
+        if ($targetGeneration !== null && ($selected || $peer->generation($targetGeneration) !== null)) {
+            $peer->remember($targetGeneration, $target->descriptor->operation);
+        }
+        if ($selected && !$target->barrierClosed && !$this->barrierFactMatches($target, $fact)) {
+            $this->recordPendingNode($peer->id);
+        }
+    }
+
+    /**
+     * @param ProtectedModeCatchUpPeer $peer Observed peer
+     * @param ProtectedModeCatchUpGeneration $generation One generation justified for that peer
+     * @param FreezeIntent $intent Current topic decision
+     * @param float $now Current monotonic time
+     * @throws EnvException When the timeout configuration cannot be read
+     */
+    private function observePeerCatchUp(
+        ProtectedModeCatchUpPeer $peer,
+        ProtectedModeCatchUpGeneration $generation,
+        FreezeIntent $intent,
+        float $now,
+    ): void {
+        $target = $intent->target;
+        $isTarget = $target?->descriptor->freezeId === $generation->id;
+        if (!$isTarget && !$intent->allowsRelease($generation->id)) {
+            $generation->deadline = null;
+            $generation->alerted = false;
+            return;
+        }
+        // A continuation can return to this generation after either the session or its copy changed.
+        $held = $this->mesh->freezeSession($peer->id);
+        $fact = $held === null ? null : $this->mesh->freezePicture($held)?->applied;
+        if (!$isTarget && $fact?->freezeId === $generation->id && $fact->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+            $peer->settle($generation->id);
+            return;
+        }
+        $phase = $isTarget ? $target->phase : StateProtectedModeRuntime::PHASE_INACTIVE;
+        if ($isTarget && $fact?->phase === $phase && $this->appliedCatchUpTargetMatches($target, $fact)) {
+            $generation->deadline = null;
+            $generation->alerted = false;
+            return;
+        }
+
+        $generation->phase = $phase;
+        $generation->deadline ??= $now + $this->slaveSyncTimeoutSeconds();
+        if ($generation->alerted) {
+            return;
+        }
+        if ($now >= $generation->deadline) {
+            $generation->alerted = true;
+            $this->warnCatchUp($peer->id, $peer->role, $generation->id, $phase,
+                ProtectedModeSlaveAlertMailTemplate::REASON_SYNC_OVERDUE, $generation->operation);
+            return;
+        }
+        $this->slaveSyncNextDeadline = $this->slaveSyncNextDeadline === null
+            ? $generation->deadline : min($this->slaveSyncNextDeadline, $generation->deadline);
+    }
+
+    /**
+     * @param ?FreezeTarget $target Leader's occupied decision
+     * @param ?FreezeApplied $fact Exact peer's latest fresh fact
+     * @return bool Whether the peer has applied this generation
+     */
+    private function appliedCatchUpTargetMatches(?FreezeTarget $target, ?FreezeApplied $fact): bool
+    {
+        return $this->barrierFactMatches($target, $fact)
+            || ($target !== null && $fact?->freezeId === $target->descriptor->freezeId
+                && $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+                && $target->phase === StateProtectedModeRuntime::PHASE_VERIFYING
+                && $fact->phase === StateProtectedModeRuntime::PHASE_VERIFYING);
+    }
+
+    /** @throws EventLoopException When the nearest original deadline cannot be armed */
+    private function armCatchUpDeadline(): void
+    {
+        if ($this->slaveSyncDraining) {
+            return;
+        }
+        if ($this->slaveSyncTimer === null && $this->slaveSyncLoop !== null) {
+            $owner = WeakReference::create($this);
+            $generation = $this->slaveSyncBindingGeneration;
+            $this->slaveSyncTimer = $this->slaveSyncLoop->createTimer(static function () use ($owner, $generation): void {
+                $sync = $owner->get();
+                if ($sync !== null && $sync->slaveSyncBindingGeneration === $generation) {
+                    $sync->noteSlaveSyncChanged();
+                }
+            });
+        }
+        $this->slaveSyncTimer?->armAt($this->slaveSyncNextDeadline);
+    }
+
+    /**
+     * @param FreezeIntent $intent Open decision whose selected members and local effect are confirmed
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     */
+    private function closeBarrier(FreezeIntent $intent): void
+    {
+        $target = $intent->target;
+        // The selected set is closed from this decision, including during local RT publication.
+        $this->active = true;
+        if ($target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE) {
+            try {
+                $this->executor->enterActive();
+            } catch (Throwable $failure) {
+                if ($this->leaderIntent === $intent && $this->runtimeView()?->phase === StateProtectedModeRuntime::PHASE_ACTIVATING) {
+                    $this->active = false;
+                }
+                throw $failure;
+            }
+        }
+        if (!$this->ownsIntent($intent)) {
+            return;
+        }
+        $this->publishLeaderTarget();
+        $closed = $this->leaderIntent;
+        if ($target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE && $closed?->target?->barrierClosed
+            && $closed->target->descriptor === $target->descriptor && $this->ownsIntent($closed)) {
+            $this->publishApplied($target->descriptor->freezeId, StateProtectedModeRuntime::PHASE_ACTIVE, true);
+        }
+    }
+
+    /**
+     * @param string $fromNodeId Node whose live enable can be answered after closure
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function queueReady(string $fromNodeId): void
+    {
+        $held = $fromNodeId === $this->selfNodeId ? null : $this->mesh->freezeSession($fromNodeId);
+        $term = $this->mesh->freezeTerm();
+        if ($term === null || ($fromNodeId !== $this->selfNodeId && $held === null)) {
+            return;
+        }
+        if ($this->readySession !== $held || $this->readyTerm !== $term) {
+            $this->cancelLeaderReady(ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_REPLACEMENT);
+        }
+        if (!$this->holdsFreezeTerm($term) || ($held !== null && $this->mesh->freezeSession($held->nodeId) !== $held)) {
+            return;
+        }
+        $this->readySession = $held;
+        $this->readyTerm = $term;
+        $this->noteSlaveSyncChanged();
+    }
+
+    /** Retires the promise after sending its response or losing its authority. */
+    private function clearLeaderReady(): void
+    {
+        $this->readySession = null;
+        $this->readyTerm = null;
+    }
+
+    /**
+     * Answers a cancellation only while this leader still owns the unpositioned reply.
+     *
+     * @param string $reason Operator-facing reason for the cancellation
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function cancelLeaderReady(string $reason): void
+    {
+        $term = $this->readyTerm;
+        $held = $this->readySession;
+        $this->clearLeaderReady();
+        if ($term === null || !$this->holdsFreezeTerm($term)) {
+            return;
+        }
+        if ($held !== null) {
+            $this->mesh->sendRefusedToSession($held, $reason);
+            return;
+        }
+        $freeze = $this->activeFreeze;
+        if ($freeze !== null) {
+            Hilos::$cluster?->protectedModeInitiatorRelay()?->deliverProtectedModeRefused(
+                $freeze->initiatorAgentType,
+                $freeze->initiatorAgentIndex === null ? null : (string)$freeze->initiatorAgentIndex,
+                $reason,
+            );
+        }
+    }
+
+    /**
+     * @param ?FreezeTarget $target Current topic target
+     * @param ?string $mode Entry mode the requester expects to complete
+     * @return bool Whether the decision still carries the phase that can earn ready
+     */
+    private function isClosedReadyTarget(?FreezeTarget $target, ?string $mode): bool
+    {
+        return $target?->barrierClosed === true && $target->entryMode === $mode
+            && $target->phase === ($mode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
+                ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVE);
+    }
+
+    /** @throws EnvException When current authority or initiator placement is unavailable */
+    private function sendLeaderReady(): void
+    {
+        $intent = $this->leaderIntent;
+        $target = $intent?->target;
+        if ($this->readyTerm === null || $target === null || !$this->ownsIntent($intent)) {
+            return;
+        }
+        if ($intent->term !== $this->readyTerm || ($this->readySession !== null
+            && $this->mesh->freezeSession($this->readySession->nodeId) !== $this->readySession)) {
+            $this->clearLeaderReady();
+            return;
+        }
+        $freeze = $target->descriptor;
+        $held = $this->readySession;
+        $location = $this->mesh->locateAgent($freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
+        if (!$this->ownsIntent($intent) || $intent->term !== $this->readyTerm || $held !== $this->readySession) {
+            return;
+        }
+        $atRequester = $held === null ? $location->kind === AgentLocationKind::Here
+            : $location->kind === AgentLocationKind::Node && $location->nodeId === $held->nodeId;
+        if (!$atRequester) {
+            $this->cancelLeaderReady(ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_PLACEMENT);
+            $label = self::agentLabel($freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
+            Logger::warning("Protected mode: node '{$this->selfNodeId}' cannot locate '{$label}' for ready for '{$freeze->freezeId}'");
+            return;
+        }
+        if (!$this->isClosedReadyTarget($target, $target->entryMode)
+            || $this->localApplied?->freezeId !== $freeze->freezeId || $this->localApplied->phase !== $target->phase
+            || !$this->localApplied->barrierReady) {
+            return;
+        }
+        if ($held === null) {
+            $this->clearLeaderReady();
+            $this->executor->notifyInitiatorReady();
+            return;
+        }
+        if ($this->mesh->hasPositionedFreezeIntent($held, $intent)) {
+            // Ready has no RT turn of its own. Its admission here reserves the numbered reply.
+            $this->clearLeaderReady();
+            $position = $intent->position;
+            $this->mesh->sendReady($held, function () use ($held, $position): bool {
+                $current = $this->leaderIntent;
+                return $current?->position === $position && $this->holdsFreezeTerm($position->term)
+                    && $this->mesh->hasPositionedFreezeIntent($held, $current);
+            });
+        }
+    }
+
+    /** Discards callbacks and a requested ready tied to authority that is gone. */
+    private function clearAcceptedAuthority(): void
+    {
+        $this->windowAuthorityEpoch = new stdClass();
+        $this->retireWindowActions();
+        $this->acceptedSession = null;
+        $this->acceptedIntent = null;
+        $this->workTarget = null;
+        $this->locallyLedFullGeneration = null;
+        $this->promotionIntent = null;
+        $this->slaveSyncLocalWork = null;
+        $this->clearEnableRequest();
+    }
+
+    /** Discards the live relay. A sent enable still reserves its session until its reply is read. */
+    private function clearEnableRequest(): void
+    {
+        $this->requestSession = null;
+        $this->requestTerm = null;
+        $this->requestEntryMode = null;
+        $this->pendingInitiatorAgentType = null;
+        $this->pendingInitiatorAgentIndex = null;
+        $this->readyGeneration = null;
+    }
+
+    /** @param ?FreezeTarget $target Latest decision checked for the request's authority */
+    private function clearRevokedReady(?FreezeTarget $target): void
+    {
+        if ($this->readyGeneration !== null && ($this->readyGeneration !== $target?->descriptor->freezeId
+            || !$this->isClosedReadyTarget($target, $this->requestEntryMode))) {
+            $this->clearEnableRequest();
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact source of the reply
+     * @return bool Whether the waiting initiator can still be answered from this authority
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function hasLiveEnableRequest(PeerNodeSession $held): bool
+    {
+        return $this->requestSession === $held && $this->requestTerm === $this->mesh->freezeTerm()
+            && $this->mesh->freezeAuthorityId() === $held->nodeId;
+    }
+
+    /**
+     * @param PeerNodeSession $held Session whose freeze intent may drive this node
+     * @return ?FreezeIntent Fresh intent of the authority for the current term
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function readAuthority(PeerNodeSession $held): ?FreezeIntent
+    {
+        if ($this->isLeader || $held->identity?->role !== NodeRole::Master || $this->mesh->freezeAuthorityId() !== $held->nodeId
+            || $this->mesh->freezeSession($held->nodeId) !== $held) {
+            return null;
+        }
+        $intent = $this->mesh->freezePicture($held)?->intent;
+        if ($intent === null || $intent->term !== $this->mesh->freezeTerm()) {
+            return null;
+        }
+        $target = $intent->target;
+        if ($target?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE && !$target->barrierClosed
+            && !$target->roster->contains($held->nodeId)) {
+            return null;
+        }
+        return $intent;
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Accepted authority's session, or null for a local leader decision
+     * @param FreezeIntent $intent Exact usable decision of its owner
+     * @param ProtectedModeCatchUpWork $work Local effect attempt, with its own barrier callback
+     * @return bool Whether the attempt can still change this node
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function isLocalWorkCurrent(?PeerNodeSession $held, FreezeIntent $intent, ProtectedModeCatchUpWork $work): bool
+    {
+        if ($this->slaveSyncDraining || $this->slaveSyncLocalWork !== $work) {
+            return false;
+        }
+        if ($held === null) {
+            return ($intent === $this->leaderIntent || $intent === $this->promotionIntent) && $this->holdsFreezeTerm($intent->term);
+        }
+        return $this->acceptedSession === $held && $this->acceptedIntent === $intent && $this->readAuthority($held) === $intent;
+    }
+
+    /**
+     * @param int $remaining Unspent local catch-up steps
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
+     */
+    private function applySlaveSyncTarget(int &$remaining): void
+    {
+        $leader = $this->mesh->freezeAuthorityId();
+        $held = $leader === null ? null : $this->mesh->freezeSession($leader);
+        $intent = $held === null ? null : $this->readAuthority($held);
+        if ($this->requestSession !== null && ($this->requestSession !== $held || $this->requestTerm !== $this->mesh->freezeTerm())) {
+            $this->clearEnableRequest();
+        }
+        $target = $intent?->target;
+        $this->clearRevokedReady($target);
+        $this->retireRevokedWindowActions($held, $intent);
+        if ($intent === null || $held === null) {
+            $this->acceptedSession = null;
+            $this->acceptedIntent = null;
+            $this->slaveSyncLocalWork = null;
+            return;
+        }
+        if ($this->acceptedSession !== $held || $this->acceptedIntent?->term !== $intent->term
+            || $this->workTarget?->phase !== $target?->phase || $this->workTarget?->descriptor != $target?->descriptor
+            || $this->workTarget?->entryMode !== $target?->entryMode
+            || ($this->acceptedIntent !== $intent && $this->slaveSyncLocalWork?->databaseVerdict?->complete === false)) {
+            $this->slaveSyncLocalWork = new ProtectedModeCatchUpWork();
+        }
+        if ($this->acceptedIntent !== $intent) {
+            $this->rememberDecision($intent, null);
+        }
+        $this->acceptedSession = $held;
+        $this->acceptedIntent = $intent;
+        $this->workTarget = $target;
+        $work = $this->slaveSyncLocalWork ??= new ProtectedModeCatchUpWork();
+        $view = $this->runtimeView();
+        if ($view === null || $this->rosterStopping || $this->rosterResuming || $this->localDatabaseWork !== null) {
+            return;
+        }
+        $generation = $view->freezeId ?? $this->localLiftGeneration;
+        $next = $target?->descriptor->freezeId;
+        if ($target === null) {
+            $this->applyRelease($intent, $held);
+            return;
+        }
+        if ($generation !== $next && $view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE
+            && ($generation === null || (!$intent->allowsRelease($generation) && !$this->isRefreeze($view, $target, $intent)))) {
+            $this->noteUnknownRelease($generation);
+            return;
+        }
+        $this->unknownReleaseGeneration = null;
+        if ($target->barrierClosed && $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            && $generation !== $next && $this->slaveWarningGeneration !== $next) {
+            $this->slaveWarningGeneration = $next;
+            $role = $this->mesh->localFreezeNodeRole();
+            $this->warnCatchUp($this->selfNodeId, $role, $next, $target->phase,
+                ProtectedModeSlaveAlertMailTemplate::REASON_MISSED_BARRIER, $target->descriptor->operation);
+            if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
+                return;
+            }
+        }
+        $this->applyOccupiedTarget($held, $intent, $target, $view, $work, $remaining);
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Local row with the earlier generation
+     * @param ?FreezeTarget $target Proposed next round
+     * @param FreezeIntent $intent Decision carrying evidence across issuers
+     * @return bool Whether the full freeze continued with the same operation and initiator
+     */
+    private function isRefreeze(ProtectedModeRuntime $view, ?FreezeTarget $target, FreezeIntent $intent): bool
+    {
+        if ($target === null || $view->freezeId === null || $target->descriptor->freezeId === null
+            || $view->freezeId === $target->descriptor->freezeId
+            || $view->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            || $target->entryMode !== $view->entryMode
+            || $view->operation !== $target->descriptor->operation || $view->initiatorAgentType !== $target->descriptor->initiatorAgentType
+            || $view->initiatorAgentIndex !== $target->descriptor->initiatorAgentIndex
+            || $view->initiatorNodeId !== $target->descriptor->initiatorNodeId) {
+            return false;
+        }
+        $old = FreezeGeneration::parse($view->freezeId);
+        $next = FreezeGeneration::parse($target->descriptor->freezeId);
+        return $intent->allowsRelease($view->freezeId)
+            || ($old !== null && $next !== null && $old['issuer'] === $next['issuer'] && $old['ordinal'] < $next['ordinal']);
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Authority for the effect, or null during promotion
+     * @param FreezeIntent $intent Exact accepted decision
+     * @param FreezeTarget $target Desired occupied phase
+     * @param ProtectedModeRuntime $view Existing local row
+     * @param ProtectedModeCatchUpWork $work Instance awaiting its own database result
+     * @param int $remaining Unspent local catch-up steps
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws EventLoopException When the native deadline or local roster work cannot be scheduled
+     */
+    private function applyOccupiedTarget(
+        ?PeerNodeSession $held,
+        FreezeIntent $intent,
+        FreezeTarget $target,
+        ProtectedModeRuntime $view,
+        ProtectedModeCatchUpWork $work,
+        int &$remaining,
+    ): void {
+        $next = $target->descriptor->freezeId;
+        $same = $view->freezeId === $next && $view->entryMode === $target->entryMode;
+        $full = $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
+        $verifying = $target->phase === StateProtectedModeRuntime::PHASE_VERIFYING;
+        $sameWindow = $same && $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING && $verifying;
+        if ($full && !$sameWindow && !($this->rosterStopped && ($same || $this->isRefreeze($view, $target, $intent)))) {
+            $this->rosterStopping = true;
+            $this->rosterStopped = false;
+            $this->fullWindowNotificationGeneration = null;
+            $this->installedSlaveWindow = null;
+            $this->executor->enterActivating($target->descriptor, $same ? $view->initiatorAcceptKey : null);
+            if ($this->isLocalWorkCurrent($held, $intent, $work)) {
+                $this->publishApplied(null, StateProtectedModeRuntime::PHASE_ACTIVATING, false);
+            }
+            $this->noteOrchestrationChanged();
+            return;
+        }
+        if ($verifying && $full && (!$sameWindow
+                || ($this->fullWindowNotificationGeneration !== $next && $this->localApplied?->freezeId !== $next))
+            && !$this->completeDatabaseCatchUp($held, $intent, $work)) {
+            return;
+        }
+        if (!$full && $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE && !$this->hasVerifiedFullFreeze($view->freezeId)
+            && !$this->completeDatabaseCatchUp($held, $intent, $work)) {
+            return;
+        }
+        $snapshot = $this->mesh->localFreezeNodeRole() === NodeRole::Slave ? $target->slaveWindow : null;
+        $existing = $this->windowFromRow($view);
+        $importWindow = $snapshot !== null && (!$sameWindow || $snapshot != $this->installedSlaveWindow);
+        $window = $importWindow ? $snapshot : ($same ? $existing : new FreezeWindowSnapshot([], [], 0, []));
+        $resume = $verifying && $this->rosterStopped && !$sameWindow;
+        $installPhase = $resume && $full ? StateProtectedModeRuntime::PHASE_ACTIVE : $target->phase;
+        if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
+            return;
+        }
+        $import = !$same || $view->phase !== $installPhase || $window != $existing;
+        if ($import || (!$full && !$this->barrierFactMatches($target, $this->localApplied))) {
+            $descriptor = $import ? $target->descriptor : $target->descriptor->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash);
+            $this->executor->importLocalFreeze(new LocalFreezeState($descriptor, $target->entryMode, $installPhase, $window));
+        }
+        $this->installedSlaveWindow = $snapshot;
+        if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
+            return;
+        }
+        if (!$full || !$verifying || $this->fullWindowNotificationGeneration !== $next) {
+            $this->fullWindowNotificationGeneration = null;
+        }
+        if ($resume) {
+            $this->rosterResuming = true;
+            if ($full) {
+                $this->fullWindowNotificationGeneration = $next;
+                $this->executor->enterVerifying();
+            } else {
+                $this->executor->resumeStoppedRoster();
+            }
+            return;
+        }
+        if ($verifying && $full && $this->fullWindowNotificationGeneration === $next) {
+            $this->fullWindowNotificationGeneration = null;
+            $this->executor->finishVerifying();
+        }
+        if ($this->isLocalWorkCurrent($held, $intent, $work)) {
+            $this->localLiftGeneration = null;
+            $this->publishApplied($next, $target->phase, !$full || (!$verifying && $this->rosterStopped));
+            if ($held !== null) {
+                $this->relayReady($held, $intent);
+                $this->advanceWindowActions($held, $remaining);
+                if (!$full && $this->isLocalWorkCurrent($held, $intent, $work)) {
+                    $this->finishDirectWindow($intent, $held);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param string $generation Closed direct window
+     * @param VerifierCircleSnapshot $snapshot Photograph accepted for that generation
+     */
+    private function rememberDirectCircle(string $generation, VerifierCircleSnapshot $snapshot): void
+    {
+        if ($this->directCircleGeneration === $generation) {
+            return;
+        }
+        FreezePayloadRetirement::bind($snapshot, $this->deferFreezeRelease);
+        $this->directCircleGeneration = $generation;
+        $this->directCircle = $snapshot;
+        $this->directCircleSource = null;
+        $this->directCircleTerm = null;
+        $this->directCircleSent = new WeakMap();
+    }
+
+    /**
+     * Completes the installed window from evidence that survived the physical work or a promotion.
+     *
+     * @param FreezeIntent $intent Closed direct decision to finish locally
+     * @param ?PeerNodeSession $held Authority for a follower, or null when led here
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     * @throws PeerTransportException When the updated leader target cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function finishDirectWindow(FreezeIntent $intent, ?PeerNodeSession $held): void
+    {
+        $target = $intent->target;
+        $generation = $target?->descriptor->freezeId;
+        $snapshot = $this->directCircle;
+        if (!$this->isClosedReadyTarget($target, StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW)
+            || $generation === null || $generation === $this->finishedDirectWindow || $this->directCircleGeneration !== $generation
+            || $snapshot === null || $this->rosterResuming || !$this->barrierFactMatches($target, $this->localApplied)) {
+            return;
+        }
+        if ($held !== null && ($this->directCircleSource?->get() !== $held || $this->directCircleTerm !== $intent->term)
+            && ($this->mesh->localFreezeNodeRole() !== NodeRole::Slave || $target->slaveWindow?->hasCircleEvidence() !== true)) {
+            return;
+        }
+        $isCurrent = fn (): bool => $held === null ? $this->ownsIntent($intent)
+            : $this->acceptedSession === $held && $this->acceptedIntent === $intent && $this->readAuthority($held) === $intent;
+        $view = $this->runtimeView();
+        if (!$isCurrent() || $view?->freezeId !== $generation || $view->phase !== $target->phase || $view->entryMode !== $target->entryMode) {
+            return;
+        }
+        $view->actions->admitCircle($snapshot);
+        if (!$isCurrent() || $view->freezeId !== $generation || $view->phase !== $target->phase || $view->entryMode !== $target->entryMode
+            || $this->finishedDirectWindow === $generation) {
+            return;
+        }
+        $this->finishedDirectWindow = $generation;
+        $this->executor->finishVerifying();
+        if ($held === null && $this->ownsIntent($intent)) {
+            $this->publishLeaderTarget();
+        }
+    }
+
+    /**
+     * Applies the established window frames after the corresponding local effect.
+     *
+     * @param PeerNodeSession $held Authenticated authority session
+     * @param FreezeIntent $intent Target on whose side of the session order the frame arrived
+     * @param Closure(): void $action Local write to apply
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function applyWindowAction(PeerNodeSession $held, FreezeIntent $intent, Closure $action): void
+    {
+        $window = FreezeWindowAuthority::fromIntent($intent);
+        if ($window === null) {
+            return;
+        }
+        $this->retireRevokedWindowActions($held, $intent);
+        if ($this->pendingWindowActions->isEmpty() && $this->windowEffectIsInstalled($intent)) {
+            $action();
+            return;
+        }
+        $this->pendingWindowAuthority ??= $window;
+        $this->pendingWindowSession = $held;
+        $this->pendingWindowActions->enqueue($action);
+        $this->noteSlaveSyncChanged();
+    }
+
+    /**
+     * @param FreezeIntent $intent Decision authorizing the action now
+     * @return bool Whether local DB catch-up, roster work and the required phase are established
+     */
+    private function windowEffectIsInstalled(FreezeIntent $intent): bool
+    {
+        $target = $intent->target;
+        $view = $this->runtimeView();
+        return $target !== null && $this->localApplied?->freezeId === $target->descriptor->freezeId
+            && $this->localApplied->phase === $target->phase && (!$target->barrierClosed || $this->workTarget?->barrierClosed)
+            && $view?->freezeId === $target->descriptor->freezeId && $view->phase === $target->phase && $view->entryMode === $target->entryMode;
+    }
+
+    /**
+     * @param PeerNodeSession $held Authority for the local effect that just completed
+     * @param int $remaining Unspent local catch-up steps
+     * @throws EnvException When current leadership cannot be read
+     */
+    private function advanceWindowActions(PeerNodeSession $held, int &$remaining): void
+    {
+        while ($remaining > 0 && !$this->pendingWindowActions->isEmpty()) {
+            $intent = $this->readAuthority($held);
+            $this->retireRevokedWindowActions($held, $intent);
+            if ($this->pendingWindowActions->isEmpty() || $intent === null || !$this->windowEffectIsInstalled($intent)) {
+                return;
+            }
+            --$remaining;
+            ($this->pendingWindowActions->dequeue())();
+        }
+        if ($this->pendingWindowActions->isEmpty()) {
+            $this->pendingWindowAuthority = null;
+            $this->pendingWindowSession = null;
+        } else {
+            $this->continueSlaveSync();
+        }
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Latest exact session of the authority
+     * @param ?FreezeIntent $intent Decision that still authorizes a local window effect
+     */
+    private function retireRevokedWindowActions(?PeerNodeSession $held, ?FreezeIntent $intent): void
+    {
+        if ($this->pendingWindowSession !== null
+            && ($this->pendingWindowSession !== $held || $this->pendingWindowAuthority?->matches($intent) !== true)) {
+            $this->retireWindowActions();
+        }
+    }
+
+    /** Immediately removes a revoked cohort from the apply queue. */
+    private function retireWindowActions(): void
+    {
+        if (!$this->pendingWindowActions->isEmpty()) {
+            $this->queueDiagnosticRetirement(self::retireEntries($this->pendingWindowActions));
+            $this->pendingWindowActions = new SplQueue();
+        }
+        $this->pendingWindowSession = null;
+        $this->pendingWindowAuthority = null;
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Expected authority while the DB barrier runs, or null on the leader
+     * @param FreezeIntent $intent Target it authorized
+     * @param ProtectedModeCatchUpWork $work Exact local attempt
+     * @return bool Whether the local result permits continuing this decision
+     * @throws EnvException When current authority is unavailable
+     */
+    private function completeDatabaseCatchUp(?PeerNodeSession $held, FreezeIntent $intent, ProtectedModeCatchUpWork $work): bool
+    {
+        $this->startLocalDatabaseCatchUp($work);
+        return $work->databaseVerdict?->complete && $this->isLocalWorkCurrent($held, $intent, $work);
+    }
+
+    /**
+     * @param ?string $generation Occupied full generation
+     * @return bool Whether local verification already passed its database boundary
+     */
+    private function hasVerifiedFullFreeze(?string $generation): bool
+    {
+        return $generation !== null && ($this->fullWindowNotificationGeneration === $generation || ($this->localApplied?->freezeId === $generation
+            && $this->localApplied?->phase === StateProtectedModeRuntime::PHASE_VERIFYING));
+    }
+
+    /** @param ?string $generation Occupied identity the current authority cannot release */
+    private function noteUnknownRelease(?string $generation): void
+    {
+        $label = $generation ?? 'unknown generation';
+        if ($label !== $this->unknownReleaseGeneration) {
+            Logger::warning("Protected mode: node '{$this->selfNodeId}' remains closed without release evidence for '{$label}'");
+            $this->unknownReleaseGeneration = $label;
+        }
+    }
+
+    /**
+     * @param FreezeIntent $intent Current authority's release evidence
+     * @param ?PeerNodeSession $held Authority's session, or null when the leader publishes the evidence
+     * @throws PeerTransportException When the local applied fact cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     */
+    private function applyRelease(FreezeIntent $intent, ?PeerNodeSession $held): void
+    {
+        $view = $this->runtimeView();
+        if ($view === null || $this->rosterStopping || $this->rosterResuming || $this->localDatabaseWork !== null) {
+            return;
+        }
+        $generation = $view->freezeId ?? $this->localLiftGeneration;
+        $occupied = $view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE;
+        if ($generation === null || !$intent->allowsRelease($generation)) {
+            if ($occupied) {
+                $this->noteUnknownRelease($generation);
+            }
+            return;
+        }
+        $this->unknownReleaseGeneration = null;
+        $work = $this->slaveSyncLocalWork ??= new ProtectedModeCatchUpWork();
+        if (!$this->isLocalWorkCurrent($held, $intent, $work)) {
+            return;
+        }
+        if ($occupied) {
+            $full = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
+            if ($full && !$this->hasVerifiedFullFreeze($generation) && ($held !== null || $generation !== $this->locallyLedFullGeneration)
+                && !$this->completeDatabaseCatchUp($held, $intent, $work)) {
+                return;
+            }
+            if ($held === null && $full && $view->phase !== StateProtectedModeRuntime::PHASE_DEACTIVATING) {
+                $this->executor->enterDeactivating();
+            }
+            $this->beginLift($held, $intent, $work, $generation, $full);
+        }
+        if (!$this->rosterResuming && $this->localLiftGeneration === $generation
+            && $this->phaseIs(StateProtectedModeRuntime::PHASE_INACTIVE) && $this->isLocalWorkCurrent($held, $intent, $work)) {
+            $this->localLiftGeneration = null;
+            $this->executor->finishLift();
+            if ($this->isLocalWorkCurrent($held, $intent, $work) && $this->phaseIs(StateProtectedModeRuntime::PHASE_INACTIVE)) {
+                $this->publishApplied($generation, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+            }
+        }
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Authority for the effect, or null when led here
+     * @param FreezeIntent $intent Exact accepted release
+     * @param ProtectedModeCatchUpWork $work Local attempt authorizing the terminal write
+     * @param string $generation Explicitly released generation
+     * @param bool $full Whether the local freeze owes a physical roster resume
+     * @throws EnvException When current leadership cannot be read
+     * @throws RtActionsCollectionNameNullException When the protected-mode collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this master cannot write the protected-mode row
+     */
+    private function beginLift(
+        ?PeerNodeSession $held,
+        FreezeIntent $intent,
+        ProtectedModeCatchUpWork $work,
+        string $generation,
+        bool $full,
+    ): void {
+        if ($this->runtimeView()?->freezeId !== $generation || !$this->isLocalWorkCurrent($held, $intent, $work)) {
+            return;
+        }
+        $this->executor->enterInactive(
+            fn (): bool => $this->isLocalWorkCurrent($held, $intent, $work),
+            function () use ($generation, $full, $held): void {
+                if ($held === null) {
+                    $this->activeFreeze = null;
+                }
+                $this->localLiftGeneration = $generation;
+                $this->installedSlaveWindow = null;
+                $this->rosterResuming = $full;
+                $this->fullWindowNotificationGeneration = null;
+                $this->noteOrchestrationChanged();
+                $this->noteSlaveSyncChanged();
+            },
+        );
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact candidate ready session
+     * @param FreezeIntent $intent Current accepted decision
+     * @throws EnvException When current authority cannot be read
+     */
+    private function relayReady(PeerNodeSession $held, FreezeIntent $intent): void
+    {
+        $target = $intent->target;
+        if (!$this->isClosedReadyTarget($target, $this->requestEntryMode) || $held !== $this->requestSession || $intent->term !== $this->requestTerm
+            || $this->readyGeneration !== $target->descriptor->freezeId || $this->localApplied?->freezeId !== $this->readyGeneration
+            || $this->localApplied?->phase !== $target->phase || !$this->localApplied->barrierReady
+            || $this->readAuthority($held) !== $intent) {
+            return;
+        }
+        $this->clearEnableRequest();
+        $this->executor->notifyInitiatorReady();
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Runtime row owning the currently installed window rights
+     * @return FreezeWindowSnapshot Existing hashed rights
+     * @throws PeerTransportException When the rights cannot be represented on the wire
+     */
+    private function windowFromRow(ProtectedModeRuntime $view): FreezeWindowSnapshot
+    {
+        return new FreezeWindowSnapshot(
+            $view->passHashes,
+            $view->admittedSessionTokenHashes,
+            $view->circleNamedCount,
+            $view->circleSessionTokenHashes,
+        );
+    }
+
+    /**
+     * @param string $nodeId Node having missed the barrier or its catch-up deadline
+     * @param ?NodeRole $role Node role when known
+     * @param string $generation Generation the warning concerns
+     * @param string $phase Requested phase
+     * @param string $reason Current protected-mode warning reason
+     * @param ?string $operation Operation protected by the affected generation
+     * @throws EnvException When the timeout setting is unavailable
+     */
+    private function warnCatchUp(string $nodeId, ?NodeRole $role, string $generation, string $phase, string $reason, ?string $operation): void
+    {
+        Logger::warning("Protected mode: node '{$nodeId}' generation '{$generation}' phase '{$phase}': {$reason}");
+        if ($role !== NodeRole::Slave) {
+            return;
+        }
+        try {
+            $nodeName = Hilos::$cluster?->registry()->node($nodeId)?->name;
+        } catch (ClusterConfigurationException|ClusterDisabledException $exception) {
+            Logger::warning('Protected mode: the slave warning cannot resolve a node name: ' . $exception->getMessage());
+            $nodeName = null;
+        }
+        $delivery = new ProtectedModeAlertNotifier()->slaveAlertDelivery([
+            ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_ID => $nodeId,
+            ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_NAME => $nodeName,
+            ProtectedModeSlaveAlertMailTemplate::PARAM_OPERATION => $operation ?? 'No protected operation',
+            ProtectedModeSlaveAlertMailTemplate::PARAM_PHASE => $phase,
+            ProtectedModeSlaveAlertMailTemplate::PARAM_REASON => $reason,
+            ProtectedModeSlaveAlertMailTemplate::PARAM_TIMEOUT_SECONDS => $this->slaveSyncTimeoutSeconds(),
+        ]);
+        if ($delivery === null) {
+            return;
+        }
+        if ($this->slaveSyncLoop !== null) {
+            $this->diagnosticWork->enqueue($delivery);
+        } else {
+            foreach ($delivery as $_) {
+            }
+        }
+    }
+
 
     /**
      * Resolves the protected-mode runtime singleton, or null when this process holds no runtime state.

@@ -7,7 +7,6 @@ namespace Hilos\ProtectedMode;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
 use Hilos\Database\DTO\ReHydrateVerdict;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Exception\FileDeleteException;
@@ -102,28 +101,28 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     /**
      * Imports descriptor and rights without starting or replacing a roster walk.
      *
-     * @param PeerProtectedModeSyncDTO $snapshot Leader snapshot
-     * @param string $phase Phase earned by the current local effects
+     * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      */
-    public function importSlaveSync(PeerProtectedModeSyncDTO $snapshot, string $phase): void
+    public function importLocalFreeze(?LocalFreezeState $target): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
-        $view->actions->importSlaveSync($snapshot, $phase);
-        $this->persistFreeze($view);
+        $view->actions->importLocalFreeze($target);
+        if ($target !== null) {
+            $this->persistFreeze($view);
+        }
     }
 
     /**
      * Waits for the existing numbered daemon/worker re-hydrate barrier.
      *
-     * @param string $leaderNodeId Leader whose snapshot is being applied
      * @param Closure(ReHydrateVerdict): void $onComplete Result of the local barrier
      */
-    public function catchUpSlaveDatabase(string $leaderNodeId, Closure $onComplete): void
+    public function catchUpLocalDatabase(Closure $onComplete): void
     {
         $sink = Hilos::$cluster?->dbSyncSink();
         if ($sink === null) {
@@ -161,8 +160,8 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         );
 
         // Tell the connections that were already open: the lockdown is total from this phase on,
-        // so this is the earliest honest moment, and a follower gets past it only on its leader's
-        // settled frame (HIL-1128), which tells browsers nothing.
+        // so this is the earliest honest moment. Installing the leader's active target later
+        // leaves that browser state in place.
         // Nobody is left out, the initiator's own browser included - there is no application to
         // keep it in, the line above just stopped the agents behind every page. Its tabs go to the
         // same stub as everyone's, and the one the operation was asked from goes with them: what it
@@ -231,7 +230,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         $view->actions->enterVerifying();
         $this->persistFreeze($view);
 
-        Hilos::$cluster?->protectedModeAgentFreezer()?->resumeAgentsForProtectedMode();
+        $this->resumeStoppedRoster();
 
         // The stub stays up for everyone without a pass, so the frame still says active: what it
         // adds is that this surface may now offer a code field. The window opens with nothing
@@ -258,6 +257,12 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
             $view->initiatorAcceptKey,
             $view->initiatorSessionTokenHash,
         );
+    }
+
+    /** Replays the stopped roster through its existing freezer and completion epoch. */
+    public function resumeStoppedRoster(): void
+    {
+        Hilos::$cluster?->protectedModeAgentFreezer()?->resumeAgentsForProtectedMode();
     }
 
     /**
@@ -454,10 +459,12 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     }
 
     /**
+     * @param ?Closure(): bool $canLift Whether this exact local lift still holds authority
+     * @param ?Closure(): void $onApplied Continuation after the inactive phase is installed
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterInactive(): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
@@ -466,17 +473,14 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
 
         $directWindow = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
 
-        $view->actions->enterInactive();
-
-        // Removed only once the row itself says inactive, and never before: a daemon that dies
-        // between the two comes back holding a freeze that was already lifting, which the operator
-        // lifts again in one command. The other order would open the node on a crash mid-lift.
-        $this->forgetPersistedFreeze();
-
-        // Only the ordinary freeze has a stopped roster to bring back. Direct entry stopped none.
-        if (!$directWindow) {
-            Hilos::$cluster?->protectedModeAgentFreezer()?->resumeAgentsForProtectedMode();
-        }
+        $view->actions->enterInactive($canLift, function () use ($directWindow, $onApplied): void {
+            // A crash before this deletion still restores the last occupied phase from disk.
+            $this->forgetPersistedFreeze();
+            $onApplied?->__invoke();
+            if (!$directWindow) {
+                $this->resumeStoppedRoster();
+            }
+        });
     }
 
     /**

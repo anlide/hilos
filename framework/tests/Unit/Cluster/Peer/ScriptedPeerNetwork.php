@@ -130,11 +130,12 @@ final class ScriptedPeerNetwork
     /**
      * @param string $nodeId Node whose process-local state and connections to discard
      * @param bool $silently Whether neighbors keep their old links open
+     * @param ?RtContext $rt Runtime mounted for the replacement process
      */
-    public function restart(string $nodeId, bool $silently = false): void
+    public function restart(string $nodeId, bool $silently = false, ?RtContext $rt = null): void
     {
         $old = $this->node($nodeId);
-        $replacement = new ScriptedPeerNode($nodeId, $old->role, $old->capabilities, null, null);
+        $replacement = new ScriptedPeerNode($nodeId, $old->role, $old->capabilities, null, $rt);
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));
         } finally {

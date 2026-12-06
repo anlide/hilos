@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\ProtectedMode;
 
 use Closure;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Core\Daemon\DaemonManager;
@@ -17,6 +16,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
@@ -1034,18 +1034,18 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         Hilos::$rt?->hilosProtectedModeRuntime?->actions->bootstrapFreezeId($freezeId);
     }
 
-    public function importSlaveSync(PeerProtectedModeSyncDTO $snapshot, string $phase): void
+    /** @param ?LocalFreezeState $target Locally earned freeze state */
+    public function importLocalFreeze(?LocalFreezeState $target): void
     {
-        Hilos::$rt?->hilosProtectedModeRuntime?->actions->importSlaveSync($snapshot, $phase);
+        Hilos::$rt?->hilosProtectedModeRuntime?->actions->importLocalFreeze($target);
     }
 
     /**
-     * @param string $leaderNodeId Unused on standalone
      * @param Closure $onComplete Unused on standalone
      */
-    public function catchUpSlaveDatabase(string $leaderNodeId, Closure $onComplete): void
+    public function catchUpLocalDatabase(Closure $onComplete): void
     {
-        $this->calls[] = 'catchUpSlaveDatabase';
+        $this->calls[] = 'catchUpLocalDatabase';
     }
 
     public function enterActivating(
@@ -1080,6 +1080,12 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         $this->calls[] = 'enterVerifying';
     }
 
+    /** Records the standalone replay port if called separately. */
+    public function resumeStoppedRoster(): void
+    {
+        $this->calls[] = 'resumeStoppedRoster';
+    }
+
     public function finishVerifying(): void
     {
         $this->calls[] = 'finishVerifying';
@@ -1095,9 +1101,10 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         $this->calls[] = 'admitVerifier';
     }
 
-    public function enterInactive(): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
     {
         $this->calls[] = 'enterInactive';
+        $onApplied?->__invoke();
     }
 
     public function finishLift(): void

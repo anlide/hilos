@@ -18,6 +18,7 @@ use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
 use LogicException;
+use WeakReference;
 
 /**
  * ProtectedModeRuntime - the singleton runtime state of the protected mode subsystem.
@@ -609,9 +610,8 @@ final class ProtectedModeRuntime extends RtState
     public function applyDiff(array $diff): void
     {
         // Validate the whole presentation before changing any of its fields.
-        $maintenanceNodes = array_key_exists(self::maintenanceNodes, $diff)
-            ? self::readMaintenanceNodes($diff)
-            : $this->maintenanceNodes;
+        $updatesMaintenanceNodes = array_key_exists(self::maintenanceNodes, $diff);
+        $maintenanceNodes = $updatesMaintenanceNodes ? self::readMaintenanceNodes($diff) : null;
         $watchdogVerdict = self::validateWatchdogVerdict(self::patchOptionalString($diff, self::watchdogVerdict, $this->watchdogVerdict));
         $watchdogPendingNodeIds = self::patchStringList($diff, self::watchdogPendingNodeIds, $this->watchdogPendingNodeIds);
         $watchdogQuiesceTimeoutSeconds = self::patchOptionalInt(
@@ -649,7 +649,9 @@ final class ProtectedModeRuntime extends RtState
         $this->stoppedAgentCount = self::patchOptionalInt($diff, self::stoppedAgentCount, $this->stoppedAgentCount);
         $this->preservedAgentTypes = self::patchOptionalStringList($diff, self::preservedAgentTypes, $this->preservedAgentTypes);
         $this->agentStartGateClosed = self::patchOptionalBool($diff, self::agentStartGateClosed, $this->agentStartGateClosed);
-        $this->maintenanceNodes = $maintenanceNodes;
+        if ($updatesMaintenanceNodes) {
+            $this->maintenanceNodes = $maintenanceNodes;
+        }
         $this->watchdogVerdict = $watchdogVerdict;
         $this->watchdogPendingNodeIds = $watchdogPendingNodeIds;
         $this->watchdogQuiesceTimeoutSeconds = $watchdogQuiesceTimeoutSeconds;
@@ -657,6 +659,15 @@ final class ProtectedModeRuntime extends RtState
         $this->watchdogAlertIntervalSeconds = $watchdogAlertIntervalSeconds;
         $this->watchdogAlertEmails = $watchdogAlertEmails;
         $this->watchdogManualRestartIsNormal = $watchdogManualRestartIsNormal;
+    }
+
+    /**
+     * @internal Identifies the immutable field without reading its rows or retaining its storage.
+     * @return ?WeakReference<object> Installed projection root identity, or null when unpublished
+     */
+    public function maintenanceNodesVersion(): ?WeakReference
+    {
+        return ($this->rowValues()[self::maintenanceNodes] ?? null)?->rootIdentity();
     }
 
     /**

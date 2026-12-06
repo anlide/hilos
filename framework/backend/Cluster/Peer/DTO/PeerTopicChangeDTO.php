@@ -7,9 +7,12 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Topic\FreezePayload;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\InvalidJsonException;
+use Hilos\Core\Exception\NonArrayPayloadException;
 use Hilos\Socket\DeliveryClass;
 use ValueError;
 
@@ -71,13 +74,29 @@ final class PeerTopicChangeDTO extends PeerDTO
     }
 
     /**
+     * @param string $json JSON carrying a topic change
+     * @return static Restored change
+     * @throws InvalidJsonException When the payload is not valid JSON
+     * @throws NonArrayPayloadException When the payload is not a JSON container
+     * @throws PeerTransportException When the topic, version or change is invalid
+     */
+    public static function fromJson(string $json): static
+    {
+        return static::fromArray(static::decodePayload($json), $json);
+    }
+
+    /**
      * @param array<string, mixed> $data Decoded topic change
+     * @param ?string $json Original JSON, when read from the wire
      * @return static Restored change
      * @throws PeerTransportException When the topic, version or change is invalid
      */
-    public static function fromArray(array $data): static
+    public static function fromArray(array $data, ?string $json = null): static
     {
         try {
+            if ($json !== null) {
+                $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_CHANGE);
+            }
             $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             $version = self::requireInt($data, self::FIELD_VERSION);
             $changeClass = $topic->changeClass();

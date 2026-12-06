@@ -4,76 +4,51 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Random\RandomException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 
 use Hilos\Cluster\Exception\PeerTransportException;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
-use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
-use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 
 /**
- * Node-local handler for the protected-mode frames the peer transport delivers.
- *
- * The initiator↔leader hand-off rides the peer channel, not the agent-signal fabric — a
- * worker-sent agent signal only ever lands on another worker, never on the leader daemon.
- * The {@see PeerServer} unwraps each arriving envelope and calls the method for its kind
- * here, so this seam receives the domain payload and never the wire frame: enable carries
- * the {@see ProtectedModeEnableSignalData} contract fields. Disable and verification
- * frames carry the initiator agent identity; ready is a bare signal. Refused carries the
- * reason the leader gives (HIL-909).
- *
- * The initiator↔leader half (enable/ready/refused/disable) is mirrored by the cluster-wide half
- * the leader drives against its followers: quiesce carries the {@see ProtectedModeQuiesceData}
- * freeze descriptor, quiesced is the follower's bare readiness report, settled is the leader's
- * bare word that every node has quiesced (HIL-1128), and lift is the bare release.
- *
- * The transport slice wires the routing to this interface; the leader orchestration slice supplies
- * the implementation and registers it with {@see PeerServer::registerProtectedMode()}.
- * Until then the seam stays null and the frames route to a no-op, exactly like the placement seam
- * before a worker executor is registered.
+ * Protected-mode initiator and window action handlers, plus wakes when peer facts change.
+ * The freeze topic offers ordered facts. The coordinator decides which local effect they authorize.
  */
 interface ProtectedModeCoordinator
 {
-    /**
-     * @param string $nodeId Authenticated active slave that connected
-     * @throws EnvException When the leadership or timeout configuration is invalid
-     * @throws PeerTransportException When the snapshot is invalid
-     */
-    public function onSlaveConnected(string $nodeId): void;
+    /** Cues guarded work after a topic, session, or authority change. */
+    public function onFreezeTopicChanged(): void;
 
     /**
-     * @param string $fromNodeId Current elected leader on the installed authenticated connection
-     * @param PeerProtectedModeSyncDTO $frame Full snapshot to apply
-     * @throws EnvException When the leadership or timeout configuration is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws PeerTransportException When an acknowledgement cannot be built
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @param PeerNodeSession $held Exact source of the accepted snapshot or change
+     * @param FreezeApplied $fact Applied fact just accepted into the fresh copy
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onSync(string $fromNodeId, PeerProtectedModeSyncDTO $frame): void;
+    public function onFreezeAppliedAccepted(PeerNodeSession $held, FreezeApplied $fact): void;
 
     /**
-     * @param string $fromNodeId Expected slave on the requesting active connection
-     * @param PeerProtectedModeSyncedDTO $frame Applied snapshot acknowledgement
-     * @throws EnvException When leadership or initiator placement is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws PeerTransportException When the current snapshot cannot be built
+     * @param PeerNodeSession $held Exact recipient when the position was assigned
+     * @param ?FreezeIntentPosition $intent Decision identity and generation carried by that position
      */
-    public function onSynced(string $fromNodeId, PeerProtectedModeSyncedDTO $frame): void;
+    public function onFreezeIntentPositioned(PeerNodeSession $held, ?FreezeIntentPosition $intent): void;
+
+    /** @param PeerNodeSession $held Ready peer session whose owner may join an open full barrier */
+    public function onFreezeSessionReady(PeerNodeSession $held): void;
 
     /**
-     * @param int $now Local observation time in seconds
+     * @param int $now Monotonic observation time in seconds
      * @throws EnvException When the leadership or timeout configuration is invalid
      * @throws PeerTransportException When a snapshot or acknowledgement is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function tickSlaveSync(int $now): void;
 
@@ -89,18 +64,15 @@ interface ProtectedModeCoordinator
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onEnable(string $fromNodeId, ProtectedModeEnableSignalData $data): void;
 
     /**
-     * Handles the leader's confirmation that every node has quiesced.
-     *
-     * Arrives on the initiator; the destructive operation may now proceed.
-     *
-     * @param string $fromNodeId Node id of the leader that confirmed the freeze
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @param PeerNodeSession $held Exact owner session that sent the ready
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onReady(string $fromNodeId): void;
+    public function onReady(PeerNodeSession $held): void;
 
     /**
      * Handles the leader's refusal to freeze for this node's initiator (HIL-909).
@@ -108,10 +80,11 @@ interface ProtectedModeCoordinator
      * Arrives on the initiator's node; the refusal is relayed to the initiator agent, which stops
      * waiting for a ready that is not coming and reports the reason.
      *
-     * @param string $fromNodeId Node id of the leader that refused the freeze
+     * @param PeerNodeSession $held Exact session that sent the refusal
      * @param string $reason Human-readable operator-facing refusal reason
+     * @throws EnvException When current leadership cannot be read
      */
-    public function onRefused(string $fromNodeId, string $reason): void;
+    public function onRefused(PeerNodeSession $held, string $reason): void;
 
     /**
      * Handles an initiator's request to lift the freeze once its operation has finished.
@@ -123,72 +96,11 @@ interface ProtectedModeCoordinator
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
      */
     public function onDisable(string $fromNodeId, string $agentType, ?int $agentIndex): void;
-
-    /**
-     * Handles the leader's order to freeze this node for a destructive operation.
-     *
-     * Arrives on a follower; the follower quiesces its own agents (leaving the initiator agent
-     * named in the descriptor running), writes the freeze locally, and reports back quiesced.
-     *
-     * @param string $fromNodeId Node id of the leader that ordered the freeze
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the freeze protects
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
-    public function onQuiesce(string $fromNodeId, ProtectedModeQuiesceData $data): void;
-
-    /**
-     * Opens this follower's direct verification window and immediately reports quiesced.
-     * Repeats from the accepted leader preserve the window's codes, admissions and circle.
-     *
-     * @param string $fromNodeId Node id of the leader that ordered the window
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the window protects
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onWindow(string $fromNodeId, ProtectedModeQuiesceData $data): void;
-
-    /**
-     * Handles a follower's confirmation that it has quiesced.
-     *
-     * Arrives on the leader; the leader activates the mode once every follower has reported.
-     *
-     * @param string $fromNodeId Node id of the follower that quiesced
-     * @throws EnvException When the cluster-enabled flag value is invalid during initiator placement lookup
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     */
-    public function onQuiesced(string $fromNodeId): void;
-
-    /**
-     * Handles the leader's order to lift the freeze on this node.
-     *
-     * Arrives on a follower; the follower clears its local freeze and resumes normal operation.
-     *
-     * @param string $fromNodeId Node id of the leader that lifted the freeze
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onLift(string $fromNodeId): void;
-
-    /**
-     * Handles the leader's word that every node has stopped its roster.
-     *
-     * Arrives on a follower from the leader it follows, at the end of every quiesce round; the
-     * follower writes active (HIL-1128).
-     *
-     * @param string $fromNodeId Node id of the leader that closed the round
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    public function onSettled(string $fromNodeId): void;
 
     /**
      * Handles the move into the verification window.
@@ -205,6 +117,8 @@ interface ProtectedModeCoordinator
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onVerify(string $fromNodeId, string $agentType, ?int $agentIndex): void;
 
@@ -221,6 +135,7 @@ interface ProtectedModeCoordinator
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws EnvException When current leadership cannot be read
      */
     public function onProgress(string $fromNodeId, string $agentType, ?int $agentIndex): void;
 
@@ -235,6 +150,8 @@ interface ProtectedModeCoordinator
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param string $passHash SHA-256 of the minted pass
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onPass(string $fromNodeId, string $agentType, ?int $agentIndex, string $passHash): void;
 
@@ -245,6 +162,8 @@ interface ProtectedModeCoordinator
      * @param string $passHash Hash of the presented pass
      * @param string $sessionTokenHash Hash of the verifier session
      * @throws EnvException When cluster leader lookup is unavailable
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onAdmit(string $fromNodeId, string $passHash, string $sessionTokenHash): void;
 
@@ -262,6 +181,8 @@ interface ProtectedModeCoordinator
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function onCircle(string $fromNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void;
 
@@ -278,6 +199,8 @@ interface ProtectedModeCoordinator
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
      */
     public function onRefreeze(string $fromNodeId, string $agentType, ?int $agentIndex): void;
 }

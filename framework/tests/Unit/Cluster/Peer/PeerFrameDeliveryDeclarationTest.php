@@ -33,7 +33,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertGreaterThanOrEqual(60, $count, 'Peer frame census is incomplete');
+        self::assertGreaterThanOrEqual(54, $count, 'Peer frame census is incomplete');
     }
 
     /** Upload portions have a separate declaration on the ordinary signal frame type. */

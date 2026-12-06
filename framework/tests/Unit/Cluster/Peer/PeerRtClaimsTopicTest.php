@@ -135,10 +135,10 @@ final class PeerRtClaimsTopicTest extends TestCase
         $this->network->run();
         $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
-        self::assertSame([PeerTopicName::Membership, PeerTopicName::RtClaims], array_column($snapshots, 'topic'));
-        self::assertSame(DeliveryClass::State, $snapshots[1]->frameDelivery()->deliveryClass);
-        self::assertSame(PeerLane::Control, $snapshots[1]->frameDelivery()->lane);
-        self::assertTrue(PeerLink::readsBehindRtWrites($snapshots[1]));
+        self::assertSame([PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::RtClaims], array_column($snapshots, 'topic'));
+        self::assertSame(DeliveryClass::State, $snapshots[2]->frameDelivery()->deliveryClass);
+        self::assertSame(PeerLane::Control, $snapshots[2]->frameDelivery()->lane);
+        self::assertTrue(PeerLink::readsBehindRtWrites($snapshots[2]));
 
         $claim = new PeerRtClaimEntry('owner', 'owner', null, ['rows']);
         $this->announce('a', [$claim]);

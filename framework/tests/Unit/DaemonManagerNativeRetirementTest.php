@@ -231,7 +231,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $failure = new RuntimeException('protected-mode detach failed');
         $scheduler = $this->createStubForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeSyncScheduler::class]);
         $attempts = 0;
-        $scheduler->method('detachSlaveSyncEventLoop')->willReturnCallback(static function () use ($failure, &$attempts): never {
+        $scheduler->method('retireSlaveSync')->willReturnCallback(static function () use ($failure, &$attempts): never {
             ++$attempts;
             throw $failure;
         });

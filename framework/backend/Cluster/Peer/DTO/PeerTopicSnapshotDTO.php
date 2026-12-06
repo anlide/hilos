@@ -7,9 +7,12 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Topic\FreezePayload;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\InvalidJsonException;
+use Hilos\Core\Exception\NonArrayPayloadException;
 use Hilos\Socket\DeliveryClass;
 use ValueError;
 
@@ -72,13 +75,29 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     }
 
     /**
+     * @param string $json JSON carrying a complete topic snapshot
+     * @return static Restored snapshot
+     * @throws InvalidJsonException When the payload is not valid JSON
+     * @throws NonArrayPayloadException When the payload is not a JSON container
+     * @throws PeerTransportException When the topic, version or picture is invalid
+     */
+    public static function fromJson(string $json): static
+    {
+        return static::fromArray(static::decodePayload($json), $json);
+    }
+
+    /**
      * @param array<string, mixed> $data Decoded topic snapshot
+     * @param ?string $json Original JSON, when read from the wire
      * @return static Restored snapshot
      * @throws PeerTransportException When the topic, version or picture is invalid
      */
-    public static function fromArray(array $data): static
+    public static function fromArray(array $data, ?string $json = null): static
     {
         try {
+            if ($json !== null) {
+                $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_PICTURE);
+            }
             $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             $version = self::requireInt($data, self::FIELD_VERSION);
             $pictureClass = $topic->pictureClass();

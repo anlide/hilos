@@ -13,13 +13,18 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
+use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezeTopic;
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\PendingLeadership;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
@@ -28,11 +33,19 @@ use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
 use Hilos\ProtectedMode\ProtectedModeQuiesceRoster;
+use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\View\Item\RtItem;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
+use ReflectionProperty;
 use Socket;
+use WeakReference;
 
 /** Exercises the real typed peer path over socket pairs, without agents, DB or files. */
 final class ProtectedModeNodeReportTest extends TestCase
@@ -64,6 +77,7 @@ final class ProtectedModeNodeReportTest extends TestCase
             'CLUSTER_NODE_ID' => 'node-a',
             'CLUSTER_NODE_NAME' => 'Local node',
             'CLUSTER_NODE_ROLE' => 'master',
+            'CLUSTER_MASTER_SET' => 'node-a,node-b,node-c',
             'CLUSTER_LINK_KEEPALIVE_INTERVAL_MS' => '60000',
             'CLUSTER_LINK_TIMEOUT_MS' => '60000',
         ] as $key => $value) {
@@ -79,12 +93,14 @@ final class ProtectedModeNodeReportTest extends TestCase
         Hilos::$rt = new NodeReportTestRtContext();
         Hilos::$rt->mountFeatureRuntime([]);
         RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        RtTruthSourceRegistry::registerDaemon(HilosClusterNode::RT_COLLECTION);
     }
 
     /** Releases every socket and process-global test binding. */
     protected function tearDown(): void
     {
         RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+        RtTruthSourceRegistry::unregisterDaemon(HilosClusterNode::RT_COLLECTION);
         foreach ($this->sockets as $socket) {
             socket_close($socket);
         }
@@ -233,6 +249,97 @@ final class ProtectedModeNodeReportTest extends TestCase
         $this->assertSame([true, true], array_column($this->rows(), 'quiesced'));
     }
 
+    public function testDepartureAndSameTermHeartbeatBetweenTicksRevokeOnlyTheRound(): void
+    {
+        $server = $this->server();
+        new ReflectionMethod($server, 'onStart')->invoke($server);
+        [$link, $far] = $this->link($server, 'node-b');
+        $heartbeat = new PeerHeartbeatDTO(7, 'node-b', true);
+        socket_write($far, $this->peerSession->lines($link, PeerTestMembership::snapshot(), $heartbeat, $this->leaderReport()));
+        $link->read();
+        $this->tick($server, 100.0);
+        self::assertSame([false, true], array_column($this->rows(), 'quiesced'));
+
+        socket_write($far, $this->peerSession->lines($link, PeerTestMembership::change(2, new MembershipLeaving('node-a')), $heartbeat));
+        $link->read();
+        self::assertSame('node-b', Hilos::$cluster->leadership()->leaderId());
+        self::assertSame(7, Hilos::$cluster->leadership()->term());
+        $this->tick($server, 101.0);
+        self::assertSame([null, null], array_column($this->rows(), 'quiesced'));
+        self::assertSame([false, false], array_column($this->rows(), 'isInitiator'));
+        self::assertSame('verifying', $this->rows()[1]['phase']);
+        $this->feed($link, $far, $this->leaderReport());
+        $this->tick($server, 102.0);
+        self::assertSame([false, true], array_column($this->rows(), 'quiesced'));
+    }
+
+    #[TestWith([false], 'closing flag before disposal')]
+    #[TestWith([true], 'exact client slot removed')]
+    public function testAWorkingLinkCanBecomeIneligibleBeforeTheCloseCallback(bool $removeSlot): void
+    {
+        $server = $this->server();
+        [$link, $far] = $this->link($server, 'node-b');
+        $this->feed($link, $far, $this->leaderReport());
+        $this->tick($server, 100.0);
+        self::assertSame('current', $this->rows()[1]['reportState']);
+
+        if ($removeSlot) {
+            $server->removeClient($link);
+        } else {
+            $link->markShouldClose();
+        }
+        $this->tick($server, 101.0);
+        self::assertSame('silent', $this->rows()[1]['reportState']);
+        self::assertNull($this->rows()[1]['phase']);
+        self::assertSame([null, null], array_column($this->rows(), 'quiesced'));
+    }
+
+    public function testLateNamesAndRestoredOrRemountedRuntimeUseTheLatestProjection(): void
+    {
+        $server = $this->server();
+        Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('offline', 'Registry name', NodeRole::Slave, []), 0.0);
+        $this->tick($server, 100.0);
+        self::assertSame([null, null], array_column($this->rows(), 'nodeName'));
+        Hilos::$rt->hilosClusterNodes->actions->publish('offline', 'alpha', 'slave', [], null, false, 0.0);
+        $this->tick($server, 101.0);
+        self::assertSame(['offline', 'node-a'], array_column($this->rows(), 'nodeId'));
+        Hilos::$rt->hilosClusterNodes->actions->publish('offline', 'zulu', 'slave', [], null, false, 0.0);
+        $this->tick($server, 102.0);
+        $projected = $this->rows();
+        self::assertSame([null, 'zulu'], array_column($projected, 'nodeName'));
+
+        Hilos::$rt->hilosProtectedModeRuntime->actions->restoreFromDisk(ProtectedModeRuntime::create());
+        self::assertNull(Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodes);
+        $this->tick($server, 103.0);
+        self::assertSame($projected, $this->rows());
+
+        Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::create());
+        self::assertNull(Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodes);
+        $this->tick($server, 104.0);
+        self::assertSame($projected, $this->rows());
+
+        Hilos::$rt->hilosProtectedModeRuntime->actions->updateMaintenanceNodes([]);
+        self::assertSame([], $this->rows());
+        $this->tick($server, 105.0);
+        self::assertSame($projected, $this->rows());
+    }
+
+    public function testARefusedProjectionCanBeRetriedWithTheSameSourceFacts(): void
+    {
+        $server = $this->server();
+        RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            $this->tick($server, 100.0);
+            self::fail('The projection was written before its owner was ready');
+        } catch (RtTruthSourceWriteNotAllowedException) {
+            self::assertNull(Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodes);
+        } finally {
+            RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        }
+        $this->tick($server, 101.0);
+        self::assertSame(['node-a'], array_column($this->rows(), 'nodeId'));
+    }
+
     public function testSlaveOfflineNullAndMissingReportsStayInTheMembershipProjection(): void
     {
         $server = $this->server();
@@ -291,13 +398,28 @@ final class ProtectedModeNodeReportTest extends TestCase
         $this->assertCount(1, $this->sentReports($master, $masterFar));
     }
 
+    public function testEquivalentIncomingReportsLeaveTheProjectionQuiet(): void
+    {
+        $server = $this->server();
+        [$link, $far] = $this->link($server, 'node-b');
+        $this->feed($link, $far, $this->leaderReport());
+        $this->tick($server, 100.0);
+        $reads = Hilos::$rt->clusterNodeReads;
+        $this->feed($link, $far, $this->leaderReport());
+        $this->tick($server, 101.0);
+        self::assertSame($reads + 1, Hilos::$rt->clusterNodeReads);
+        self::assertSame([false, true], array_column($this->rows(), 'quiesced'));
+    }
+
     public function testLeaderSelfReportUsesTheCurrentRosterWithoutChangingTheFreeze(): void
     {
         $this->leader = 'node-a';
         $server = $this->server();
         $pending = ['node-b'];
+        $revision = 0;
         $port = $this->createMockForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeQuiesceRoster::class]);
-        $port->method('quiesceNodeIds')->willReturn(['node-b']);
+        $port->method('quiesceRoster')->willReturn(FreezeBarrierRoster::fromNodes(['node-b']));
+        $port->method('pendingNodesRevision')->willReturnCallback(static function () use (&$revision): int { return $revision; });
         $port->method('pendingNodeIds')->willReturnCallback(static function () use (&$pending): array { return $pending; });
         $server->registerProtectedMode($port);
         Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow(
@@ -309,12 +431,85 @@ final class ProtectedModeNodeReportTest extends TestCase
         $this->assertSame([false, true], array_column($this->rows(), 'isInitiator'));
         $this->assertSame(['node-b'], $this->sentReports($link, $far)[0]->pendingNodeIds);
         $pending = [];
+        ++$revision;
         $this->tick($server, 101.0);
         $this->assertSame([true, true], array_column($this->rows(), 'quiesced'));
         $this->assertSame([], $this->sentReports($link, $far)[0]->pendingNodeIds);
         $pending = ['node-b'];
+        ++$revision;
         $this->tick($server, 102.0);
         $this->assertSame([true, false], array_column($this->rows(), 'quiesced'));
+    }
+
+    public function testQuietLeaderTicksDoNotRematerializeTheParticipantList(): void
+    {
+        $this->leader = 'node-a';
+        $server = $this->server();
+        $participants = array_map(static fn (int $number): string => "node-{$number}", range(1, 70));
+        $pending = array_slice($participants, 0, 40);
+        $roster = FreezeBarrierRoster::fromNodes($participants);
+        $original = WeakReference::create($roster);
+        $port = $this->createMockForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeQuiesceRoster::class]);
+        $port->expects(self::never())->method('quiesceNodeIds');
+        $port->method('quiesceRoster')->willReturnCallback(static function () use (&$roster): FreezeBarrierRoster {
+            return $roster;
+        });
+        $port->expects(self::exactly(2))->method('pendingNodeIds')->willReturn($pending, []);
+        $server->registerProtectedMode($port);
+        [$link, $far] = $this->link($server, 'node-b');
+        foreach ($participants as $nodeId) {
+            Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of($nodeId, $nodeId, NodeRole::Slave, []), 0.0);
+        }
+
+        $loop = new EventLoop();
+        $topic = new ReflectionProperty(PeerServer::class, 'freezeTopic')->getValue($server);
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $lastReport = new ReflectionProperty(PeerServer::class, 'lastProtectedModeNodeReport');
+            $selection = new ReflectionProperty(PeerProtectedModeNodeReportDTO::class, 'participants');
+            $this->tick($server, 100.0);
+            $sent = $this->sentReports($link, $far)[0];
+            self::assertSame($participants, $sent->quiesceNodeIds);
+            self::assertSame($pending, $sent->pendingNodeIds);
+            self::assertCount(72, $this->rows());
+            $report = $lastReport->getValue($server);
+            $wireList = $report->quiesceNodeIds;
+            $reads = Hilos::$rt->clusterNodeReads;
+            Hilos::$rt->hilosProtectedModeRuntime->actions->markProgress();
+            self::assertNotNull(Hilos::$rt->hilosProtectedModeRuntime->progressAt);
+            foreach ([101.0, 102.0, 103.0] as $now) {
+                $this->tick($server, $now);
+                self::assertSame(++$reads, Hilos::$rt->clusterNodeReads);
+                self::assertSame($report, $lastReport->getValue($server));
+                self::assertSame($roster, $selection->getValue($report));
+                self::assertFalse($topic->hasDelivery());
+                self::assertSame([], $this->sentReports($link, $far));
+            }
+
+            $roster = FreezeBarrierRoster::fromNodes(['node-b']);
+            $this->tick($server, 104.0);
+            self::assertSame(['node-b'], $this->sentReports($link, $far)[0]->quiesceNodeIds);
+            self::assertNotNull($original->get());
+            self::assertFalse($topic->hasDelivery());
+            unset($report);
+            self::assertNull($original->get());
+
+            $retirement = new ReflectionProperty(FreezeTopic::class, 'retirements')->getValue($topic)->bottom();
+            $seen = null;
+            $loop->createReadyWork(static function () use (&$seen, $retirement): void {
+                $seen = $retirement->key();
+            })->markReady();
+            $loop->tick();
+            self::assertSame(32, $seen);
+            $loop->tick();
+            self::assertSame(64, $retirement->key());
+            $loop->tick();
+            self::assertFalse($retirement->valid());
+            self::assertSame($participants, $wireList);
+        } finally {
+            $topic->retireDelivery();
+            $loop->close();
+        }
     }
 
     public function testSlaveSendsEvenWithoutRuntimeAndNeverPublishesAMasterProjection(): void
@@ -493,9 +688,19 @@ final class ProtectedModeNodeReportTest extends TestCase
 
 final class NodeReportTestRtContext extends RtContext
 {
+    public int $clusterNodeReads = 0;
+
     /** No project state is needed beside the framework's mounted singleton. */
     public function configure(): void
     {
+    }
+
+    public function __get(string $name): RtCollection|RtItem|null
+    {
+        if ($name === HilosClusterNode::RT_COLLECTION) {
+            ++$this->clusterNodeReads;
+        }
+        return parent::__get($name);
     }
 }
 

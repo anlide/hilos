@@ -21,6 +21,13 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeChange;
+use Hilos\Cluster\Peer\Topic\FreezeGeneration;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -32,10 +39,12 @@ use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use stdClass;
 
 final class PeerTopicDTOTest extends TestCase
 {
@@ -97,6 +106,105 @@ final class PeerTopicDTOTest extends TestCase
             self::assertTrue($frame->frameDelivery()->isNumbered());
             self::assertTrue(PeerLink::readsBehindRtWrites($frame));
         }
+    }
+
+    public function testFreezeSnapshotCarriesTheTargetBarrierAndSlaveWindow(): void
+    {
+        $descriptor = self::freezeDescriptor();
+        $window = new FreezeWindowSnapshot(['pass-hash'], ['admitted-hash'], 1, ['circle-hash']);
+        $target = new FreezeTarget('verifying', 'freeze', true, ['leader', 'follower'], $descriptor, $window);
+        $intent = new FreezeIntent(3, $target, ['issuer' => 1], ['legacy-round']);
+        $applied = new FreezeApplied('f1:issuer:2', 'verifying', false);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 9, new FreezePicture($intent, $applied));
+        self::assertSame([
+            'type' => 'peer_topic_snapshot',
+            'topic' => 'freeze',
+            'version' => 9,
+            'picture' => [
+                'intent' => [
+                    'term' => 3,
+                    'target' => [
+                        'phase' => 'verifying',
+                        'entryMode' => 'freeze',
+                        'barrierClosed' => true,
+                        'barrierNodeIds' => ['leader', 'follower'],
+                        'descriptor' => [
+                            'operation' => 'restore',
+                            'initiatorAgentType' => 'backup',
+                            'initiatorAgentIndex' => 7,
+                            'initiatorNodeId' => 'operator-node',
+                            'initiatorSessionTokenHash' => 'operator-hash',
+                            'freezeId' => 'f1:issuer:2',
+                        ],
+                        'slaveWindow' => [
+                            'passHashes' => ['pass-hash'],
+                            'admittedSessionTokenHashes' => ['admitted-hash'],
+                            'circleNamedCount' => 1,
+                            'circleSessionTokenHashes' => ['circle-hash'],
+                        ],
+                    ],
+                    'releasedThrough' => ['issuer' => 1],
+                    'releasedLegacyIds' => ['legacy-round'],
+                ],
+                'applied' => ['freezeId' => 'f1:issuer:2', 'phase' => 'verifying', 'barrierReady' => false],
+            ],
+        ], json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR));
+        self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+        self::assertEquals($frame, PeerTopicSnapshotDTO::fromArray($frame->toArray()));
+        self::assertEquals($frame, PeerTopicSnapshotDTO::fromJson($frame->toJson()));
+        self::assertEquals(
+            new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, false, [PeerOrderGroup::ProtectedMode]),
+            $frame->frameDelivery(),
+        );
+    }
+
+    public function testFreezeChangesCarryOneTypedFactOrItsExplicitRemoval(): void
+    {
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $intent = new FreezeIntent(3, $target, [], []);
+        $applied = new FreezeApplied('f1:issuer:2', 'verifying', true);
+        $inactive = new FreezeApplied('f1:issuer:2', 'inactive', false);
+        foreach ([
+            new FreezeChange('intent', $intent),
+            new FreezeChange('applied', $applied),
+            new FreezeChange('applied', $inactive),
+            new FreezeChange('intent', null),
+            new FreezeChange('applied', null),
+        ] as $change) {
+            $frame = new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, $change);
+            self::assertEquals(
+                ['type' => 'peer_topic_change', 'topic' => 'freeze', 'version' => 2,
+                    'change' => ['kind' => $change->kind, 'value' => $change->value?->toArray()]],
+                $frame->toArray(),
+            );
+            self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+            self::assertEquals($frame, PeerTopicChangeDTO::fromJson($frame->toJson()));
+            self::assertEquals($frame, PeerTopicChangeDTO::fromArray($frame->toArray()));
+            self::assertEquals(
+                new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, false, [PeerOrderGroup::ProtectedMode]),
+                $frame->frameDelivery(),
+            );
+        }
+    }
+
+    #[TestWith([false, []])]
+    #[TestWith([false, [2]])]
+    #[TestWith([true, []])]
+    #[TestWith([true, [2]])]
+    public function testFreezeEnvelopeRequiresTheReleaseMapToBeAJsonObject(bool $snapshot, array $list): void
+    {
+        $intent = new FreezeIntent(4, null, [], []);
+        $frame = $snapshot
+            ? new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture($intent, null))
+            : new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, new FreezeChange('intent', $intent));
+        $wire = json_decode($frame->toJson(), flags: JSON_THROW_ON_ERROR);
+        $wireIntent = $snapshot ? $wire->picture->intent : $wire->change->value;
+        self::assertInstanceOf(stdClass::class, $wireIntent->releasedThrough);
+        self::assertSame([], (array) $wireIntent->releasedThrough);
+
+        $wireIntent->releasedThrough = $list;
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
     }
 
     /**
@@ -186,6 +294,93 @@ final class PeerTopicDTOTest extends TestCase
         $wire[$bodyField] = $otherBody->toArray();
         $this->expectException(PeerTransportException::class);
         PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTypedTopicEnvelopeRefusesAnotherTopicsPayload(bool $snapshot): void
+    {
+        $this->expectException(PeerTransportException::class);
+        if ($snapshot) {
+            new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new FreezePicture(null, null));
+        } else {
+            new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, new MembershipChange(new MembershipLeaving(null)));
+        }
+    }
+
+    #[TestWith([['phase' => 'active']])]
+    #[TestWith([['phase' => 'activating', 'barrierClosed' => true, 'barrierNodeIds' => ['leader']]])]
+    #[TestWith([['entryMode' => 'freeze', 'barrierNodeIds' => ['leader']]])]
+    #[TestWith([['entryMode' => 'freeze', 'barrierClosed' => true]])]
+    #[TestWith([['barrierNodeIds' => ['node', 'node']]])]
+    #[TestWith([['barrierNodeIds' => ['']]])]
+    #[TestWith([['barrierNodeIds' => null]])]
+    public function testFreezeTargetRejectsAnInvalidPhaseOrBarrier(array $fields): void
+    {
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $this->expectException(PeerTransportException::class);
+        FreezeTarget::fromArray([...$target->toArray(), ...$fields]);
+    }
+
+    public function testFreezeTargetRequiresAnExplicitBarrierListEvenWithoutPeers(): void
+    {
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $payload = $target->toArray();
+        unset($payload['barrierNodeIds']);
+        $this->expectException(PeerTransportException::class);
+        FreezeTarget::fromArray($payload);
+    }
+
+    #[TestWith([['circleNamedCount' => -1]])]
+    #[TestWith([['admittedSessionTokenHashes' => ['']]])]
+    #[TestWith([['circleSessionTokenHashes' => ['first' => 'circle-hash']]])]
+    public function testFreezeWindowRequiresAValidCountAndHashLists(array $fields): void
+    {
+        $window = new FreezeWindowSnapshot([], [], 0, []);
+        $this->expectException(PeerTransportException::class);
+        FreezeWindowSnapshot::fromArray([...$window->toArray(), ...$fields]);
+    }
+
+    #[TestWith([['kind' => 'applied', 'value' => ['term' => 1, 'target' => null, 'releasedThrough' => [], 'releasedLegacyIds' => []]]])]
+    #[TestWith([['kind' => 'intent']])]
+    #[TestWith([['kind' => 'applied', 'value' => ['freezeId' => 'legacy-round', 'phase' => 'inactive', 'barrierReady' => true]]])]
+    #[TestWith([['kind' => 'intent', 'value' => ['term' => 0, 'target' => null, 'releasedThrough' => [], 'releasedLegacyIds' => []]]])]
+    public function testFreezeChangeRequiresACompleteFactOfTheDeclaredKind(array $payload): void
+    {
+        $this->expectException(PeerTransportException::class);
+        PeerTopicChangeDTO::fromArray(['topic' => 'freeze', 'version' => 2, 'change' => $payload]);
+    }
+
+    public function testFreezeReleaseMapCanCarryAnIssuerWithANumericName(): void
+    {
+        $intent = FreezeIntent::fromJson('{"term":1,"target":null,"releasedThrough":{"0":2},"releasedLegacyIds":[]}');
+        self::assertTrue($intent->allowsRelease('f1:0:1'));
+        self::assertFalse($intent->allowsRelease('f1:0:3'));
+        self::assertStringContainsString('"releasedThrough":{"0":2}', $intent->toJson());
+    }
+
+    public function testFreezeReleaseEvidenceCoversEarlierRoundsOfOnlyTheSameIssuer(): void
+    {
+        $issuer = new FreezeGeneration();
+        $first = $issuer->nextId();
+        $second = $issuer->nextId();
+        $later = $issuer->nextId();
+        $other = new FreezeGeneration()->nextId();
+        self::assertSame(1, FreezeGeneration::parse($first)['ordinal']);
+        self::assertSame(2, FreezeGeneration::parse($second)['ordinal']);
+        self::assertSame(FreezeGeneration::parse($first)['issuer'], FreezeGeneration::parse($second)['issuer']);
+
+        $initial = new FreezeIntent(3, null, [], []);
+        self::assertFalse($initial->allowsRelease($first));
+        $intent = $initial->withRelease($second, null)->withRelease($first, null)->withRelease('legacy-round', null);
+        $restored = FreezeIntent::fromJson($intent->toJson());
+        self::assertCount(1, $restored->releasedThrough);
+        self::assertTrue($restored->allowsRelease($first));
+        self::assertTrue($restored->allowsRelease($second));
+        self::assertFalse($restored->allowsRelease($later));
+        self::assertFalse($restored->allowsRelease($other));
+        self::assertTrue($restored->allowsRelease('legacy-round'));
+        self::assertFalse($restored->allowsRelease('legacy-round-2'));
     }
 
     #[TestWith(['members', 1])]
@@ -310,5 +505,10 @@ final class PeerTopicDTOTest extends TestCase
             PeerNodeEntry::FIELD_NODE_NAME => 'Node B',
             PeerNodeEntry::FIELD_NODE_ROLE => 'overlord',
         ]);
+    }
+
+    private static function freezeDescriptor(): ProtectedModeQuiesceData
+    {
+        return new ProtectedModeQuiesceData('restore', 'backup', 7, 'operator-node', 'operator-hash', 'f1:issuer:2');
     }
 }

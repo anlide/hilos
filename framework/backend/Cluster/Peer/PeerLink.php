@@ -43,23 +43,16 @@ use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeLiftDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeQuiesceDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeQuiescedDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSettledDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeWindowDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
@@ -320,7 +313,7 @@ final class PeerLink extends AbstractClient
         }
         $topic = self::topicOf($frame);
         if ($topic !== null) {
-            return $topic === PeerTopicName::Membership || $frame->frameDelivery()->afterWrites;
+            return self::isOrderedTopic($topic) || $frame->frameDelivery()->afterWrites;
         }
 
         return $frame instanceof PeerAgentStatusDTO || $frame instanceof PeerPlacementReportDTO
@@ -337,6 +330,12 @@ final class PeerLink extends AbstractClient
     private static function topicOf(PeerDTO $frame): ?PeerTopicName
     {
         return $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO ? $frame->topic : null;
+    }
+
+    /** @return bool Whether the topic shares the temporary placement turn behind RT writes */
+    private static function isOrderedTopic(?PeerTopicName $topic): bool
+    {
+        return $topic === PeerTopicName::Membership || $topic === PeerTopicName::Freeze;
     }
 
     /**
@@ -814,9 +813,9 @@ final class PeerLink extends AbstractClient
      */
     private static function goesInTurn(PeerNodeSession $held, PeerDTO $frame): bool
     {
-        // A slave checks the sync sender against the leadership claim received on this session.
         return self::readsBehindRtWrites($frame) || array_any(self::agentIdsOf($frame), $held->waitsInTurn(...))
-            || (($frame instanceof PeerStopAgentDTO || $frame instanceof PeerProtectedModeSyncDTO) && $held->waitsForPlacementTurn());
+            || ($held->waitsForPlacementTurn() && ($frame instanceof PeerStopAgentDTO || $frame instanceof PeerProtectedModePassDTO
+                || $frame instanceof PeerProtectedModeAdmitDTO || $frame instanceof PeerProtectedModeCircleDTO));
     }
 
     /**
@@ -865,11 +864,11 @@ final class PeerLink extends AbstractClient
                 $server->refuseRequestAdmission($held, $turn->request);
             }
         };
-        $membership = $topic === PeerTopicName::Membership;
+        $orderedTopic = self::isOrderedTopic($topic);
         $held->writeInTurn(
-            $membership ? $server->membershipWrite($held, $write) : $write,
+            $orderedTopic ? $server->membershipWrite($held, $write) : $write,
             self::agentIdsOf($frame),
-            $membership || $frame instanceof PeerPlacementQueryDTO,
+            $orderedTopic || $frame instanceof PeerPlacementQueryDTO,
         );
         return $admission;
     }
@@ -944,6 +943,15 @@ final class PeerLink extends AbstractClient
     public function hasPendingWrite(): bool
     {
         return parent::hasPendingWrite() || !$this->stagedOutbound->isEmpty();
+    }
+
+    /** Reports the eligibility change before the server disposes of the socket. */
+    public function markShouldClose(): void
+    {
+        if (!$this->shouldClose) {
+            parent::markShouldClose();
+            $this->server->onLinkMarkedClosing($this);
+        }
     }
 
     /** Close after the entire FIFO, including deferred upload spans, has drained. */
@@ -1356,7 +1364,10 @@ final class PeerLink extends AbstractClient
      */
     protected function onClose(): void
     {
-        $this->shouldClose = true;
+        if (!$this->shouldClose) {
+            $this->shouldClose = true;
+            $this->server->onLinkMarkedClosing($this);
+        }
         $this->waitingActivation = null;
         $this->readBuffer = '';
         if (!$this->inputChunks->isEmpty()) {
@@ -1668,16 +1679,9 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerProtectedModeReadyDTO => $this->onProtectedModeReady($frame),
             $frame instanceof PeerProtectedModeRefusedDTO => $this->onProtectedModeRefused($frame),
             $frame instanceof PeerProtectedModeDisableDTO => $this->onProtectedModeDisable($frame),
-            $frame instanceof PeerProtectedModeQuiesceDTO => $this->onProtectedModeQuiesce($frame),
-            $frame instanceof PeerProtectedModeWindowDTO => $this->onProtectedModeWindow($frame),
-            $frame instanceof PeerProtectedModeSyncDTO => $this->onProtectedModeSync($frame),
-            $frame instanceof PeerProtectedModeSyncedDTO => $this->onProtectedModeSynced($frame),
-            $frame instanceof PeerProtectedModeQuiescedDTO => $this->onProtectedModeQuiesced($frame),
-            $frame instanceof PeerProtectedModeSettledDTO => $this->onProtectedModeSettled($frame),
             $frame instanceof PeerProtectedModeNodeReportDTO => $this->onProtectedModeNodeReport($frame),
             $frame instanceof PeerDbReHydrateDTO => $this->onDbReHydrate($frame),
             $frame instanceof PeerDbReHydratedDTO => $this->onDbReHydrated($frame),
-            $frame instanceof PeerProtectedModeLiftDTO => $this->onProtectedModeLift($frame),
             $frame instanceof PeerProtectedModeVerifyDTO => $this->onProtectedModeVerify($frame),
             $frame instanceof PeerProtectedModeProgressDTO => $this->onProtectedModeProgress($frame),
             $frame instanceof PeerProtectedModePassDTO => $this->onProtectedModePass($frame),
@@ -2252,6 +2256,7 @@ final class PeerLink extends AbstractClient
      * @param PeerProtectedModeEnableDTO $frame Incoming protected-mode enable frame
      * @throws PeerTransportException When the frame arrives before the handshake
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function onProtectedModeEnable(PeerProtectedModeEnableDTO $frame): void
     {
@@ -2276,6 +2281,7 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerProtectedModeRefusedDTO $frame Incoming protected-mode refused frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws EnvException When current leadership cannot be read
      */
     private function onProtectedModeRefused(PeerProtectedModeRefusedDTO $frame): void
     {
@@ -2288,78 +2294,13 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerProtectedModeDisableDTO $frame Incoming protected-mode disable frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
      */
     private function onProtectedModeDisable(PeerProtectedModeDisableDTO $frame): void
     {
         $this->requireHandshaked('protected-mode disable');
         $this->server->onProtectedModeDisableReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode quiesce order to the server for this follower to freeze.
-     *
-     * @param PeerProtectedModeQuiesceDTO $frame Incoming protected-mode quiesce frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
-    private function onProtectedModeQuiesce(PeerProtectedModeQuiesceDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode quiesce');
-        $this->server->onProtectedModeQuiesceReceived($this, $frame);
-    }
-
-    /**
-     * Hands a direct verification-window order to this follower's server.
-     *
-     * @param PeerProtectedModeWindowDTO $frame Incoming protected-mode window frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     */
-    private function onProtectedModeWindow(PeerProtectedModeWindowDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode window');
-        $this->server->onProtectedModeWindowReceived($this, $frame);
-    }
-
-    /**
-     * @param PeerProtectedModeSyncDTO $frame Slave synchronization frame
-     * @throws PeerTransportException When authentication is incomplete or the frame is invalid
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
-    private function onProtectedModeSync(PeerProtectedModeSyncDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode sync');
-        $this->server->onProtectedModeSyncReceived($this, $frame);
-    }
-
-    /**
-     * @param PeerProtectedModeSyncedDTO $frame Slave synchronization frame
-     * @throws PeerTransportException When authentication is incomplete or the frame is invalid
-     * @throws EnvException When leadership or timeout configuration is invalid
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this master is not the truth source
-     */
-    private function onProtectedModeSynced(PeerProtectedModeSyncedDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode synced');
-        $this->server->onProtectedModeSyncedReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode quiesced report to the server for the leader to track.
-     *
-     * @param PeerProtectedModeQuiescedDTO $frame Incoming protected-mode quiesced frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onProtectedModeQuiesced(PeerProtectedModeQuiescedDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode quiesced');
-        $this->server->onProtectedModeQuiescedReceived($this, $frame);
     }
 
     /**
@@ -2371,18 +2312,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('protected-mode node report');
         $this->server->onProtectedModeNodeReportReceived($this, $frame);
-    }
-
-    /**
-     * Hands the leader's word that every node has quiesced to the server for this follower to settle.
-     *
-     * @param PeerProtectedModeSettledDTO $frame Incoming protected-mode settled frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onProtectedModeSettled(PeerProtectedModeSettledDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode settled');
-        $this->server->onProtectedModeSettledReceived($this, $frame);
     }
 
     /**
@@ -2410,22 +2339,11 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Hands a received protected-mode lift order to the server for this follower to release.
-     *
-     * @param PeerProtectedModeLiftDTO $frame Incoming protected-mode lift frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onProtectedModeLift(PeerProtectedModeLiftDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode lift');
-        $this->server->onProtectedModeLiftReceived($this, $frame);
-    }
-
-    /**
      * Hands a received protected-mode verify frame to the server for this node to act on.
      *
      * @param PeerProtectedModeVerifyDTO $frame Incoming protected-mode verify frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function onProtectedModeVerify(PeerProtectedModeVerifyDTO $frame): void
     {
@@ -2438,6 +2356,7 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerProtectedModeProgressDTO $frame Incoming protected-mode progress frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws EnvException When current leadership cannot be read
      */
     private function onProtectedModeProgress(PeerProtectedModeProgressDTO $frame): void
     {
@@ -2450,6 +2369,7 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerProtectedModePassDTO $frame Incoming protected-mode pass frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function onProtectedModePass(PeerProtectedModePassDTO $frame): void
     {
@@ -2460,6 +2380,7 @@ final class PeerLink extends AbstractClient
     /**
      * @param PeerProtectedModeAdmitDTO $frame Incoming verifier admission
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function onProtectedModeAdmit(PeerProtectedModeAdmitDTO $frame): void
     {
@@ -2472,6 +2393,7 @@ final class PeerLink extends AbstractClient
      *
      * @param PeerProtectedModeCircleDTO $frame Incoming protected-mode circle frame
      * @throws PeerTransportException When the frame arrives before the handshake
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     private function onProtectedModeCircle(PeerProtectedModeCircleDTO $frame): void
     {
@@ -2485,6 +2407,8 @@ final class PeerLink extends AbstractClient
      * @param PeerProtectedModeRefreezeDTO $frame Incoming protected-mode refreeze frame
      * @throws PeerTransportException When the frame arrives before the handshake
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws EnvException When current leadership cannot be read
      */
     private function onProtectedModeRefreeze(PeerProtectedModeRefreezeDTO $frame): void
     {

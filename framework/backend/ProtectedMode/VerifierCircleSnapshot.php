@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\ProtectedMode;
 
 use Hilos\Auth\Session\SessionCarrier;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
@@ -29,16 +30,31 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
  * - a distinction the freeze cannot recover later, since by then the circle table belongs to the
  * restored database.
  */
-final readonly class VerifierCircleSnapshot
+final class VerifierCircleSnapshot
 {
+    /** @var list<string> Session token hashes of the named people who were online */
+    public array $sessionTokenHashes {
+        get => FreezePayloadRetirement::copy($this->hashes);
+    }
+
+    /** @var list<string> Owned photograph storage */
+    private readonly array $hashes;
+
     /**
      * @param int $namedCount How many people the circle named at the photograph
      * @param list<string> $sessionTokenHashes Session token hashes of the named people who were online
      */
     public function __construct(
-        public int $namedCount,
-        public array $sessionTokenHashes,
+        public readonly int $namedCount,
+        array $sessionTokenHashes,
     ) {
+        $this->hashes = FreezePayloadRetirement::copy($sessionTokenHashes);
+    }
+
+    /** Releases the photograph through its cluster owner, if bound. */
+    public function __destruct()
+    {
+        FreezePayloadRetirement::release($this, $this->hashes);
     }
 
     /**

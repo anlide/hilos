@@ -16,6 +16,7 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Snapshot\RtWorkDriver;
 use LogicException;
 use Throwable;
+use WeakReference;
 
 /** Immutable segmented value, with an independently releasable root lease. */
 final class RtRowValues
@@ -130,6 +131,15 @@ final class RtRowValues
         $this->ensureOpen();
 
         return new self($this->arena, $this->root, $role);
+    }
+
+    /**
+     * @internal Identifies the immutable value across independent leases without holding its pages.
+     * @return WeakReference<RtRowPage> Identity of the root this lease was created for
+     */
+    public function rootIdentity(): WeakReference
+    {
+        return WeakReference::create($this->root);
     }
 
     /**

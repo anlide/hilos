@@ -4,15 +4,17 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Actions\Item;
 
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
+use Closure;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
+use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime as ViewProtectedModeRuntime;
 use Hilos\HilosException;
@@ -135,44 +137,52 @@ final class ProtectedModeRuntimeActions extends RtActions
     }
 
     /**
-     * Imports the leader's descriptor and existing rights at the phase local effects have earned.
-     * The caller keeps a full freeze closed until stop/catch-up has finished.
+     * Imports the descriptor and existing rights in one write at the locally earned phase.
      *
-     * @param PeerProtectedModeSyncDTO $snapshot Validated occupied snapshot
-     * @param string $phase Locally safe phase
+     * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function importSlaveSync(PeerProtectedModeSyncDTO $snapshot, string $phase): void
+    public function importLocalFreeze(?LocalFreezeState $target): void
     {
         $this->ensureCanWrite();
-        $freeze = $snapshot->payload;
-        if ($freeze === null) {
+        if ($target === null) {
             return;
         }
+        $freeze = $target->descriptor;
+        $window = $target->window;
+        $sameGeneration = $this->state->freezeId === $freeze->freezeId;
         $diff = [
-            StateProtectedModeRuntime::phase => $phase,
-            StateProtectedModeRuntime::entryMode => $snapshot->entryMode,
+            StateProtectedModeRuntime::phase => $target->phase,
+            StateProtectedModeRuntime::entryMode => $target->entryMode,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
-            StateProtectedModeRuntime::initiatorAcceptKey => null,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
-            StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null,
+            StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null
+                || ($sameGeneration && $this->state->enteredFromBrowser),
             StateProtectedModeRuntime::initiatorAgentType => $freeze->initiatorAgentType,
             StateProtectedModeRuntime::initiatorAgentIndex => $freeze->initiatorAgentIndex,
             StateProtectedModeRuntime::initiatorNodeId => $freeze->initiatorNodeId,
-            StateProtectedModeRuntime::passHashes => $snapshot->passHashes,
-            StateProtectedModeRuntime::admittedSessionTokenHashes => $snapshot->admittedSessionTokenHashes,
-            StateProtectedModeRuntime::circleNamedCount => $snapshot->circleNamedCount,
-            StateProtectedModeRuntime::circleSessionTokenHashes => $snapshot->circleSessionTokenHashes,
+            StateProtectedModeRuntime::passHashes => $window->passHashes,
+            StateProtectedModeRuntime::admittedSessionTokenHashes => $window->admittedSessionTokenHashes,
+            StateProtectedModeRuntime::circleNamedCount => $window->circleNamedCount,
+            StateProtectedModeRuntime::circleSessionTokenHashes => $window->circleSessionTokenHashes,
         ];
-        if ($this->state->freezeId !== $freeze->freezeId) {
+        if (!$sameGeneration) {
+            $diff[StateProtectedModeRuntime::initiatorAcceptKey] = null;
             $diff[StateProtectedModeRuntime::startedAt] = TimeHelper::nowMs();
             $diff[StateProtectedModeRuntime::activatedAt] = null;
             $diff[StateProtectedModeRuntime::progressAt] = null;
+        }
+        if (!$sameGeneration || $target->phase !== $this->state->phase) {
+            if ($target->phase === StateProtectedModeRuntime::PHASE_ACTIVE) {
+                $diff[StateProtectedModeRuntime::activatedAt] = time();
+            } elseif ($target->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
+                $diff[StateProtectedModeRuntime::progressAt] = time();
+            }
         }
         $this->applyDiffWithSync($diff);
     }
@@ -558,16 +568,18 @@ final class ProtectedModeRuntimeActions extends RtActions
      * A terminal transition: it takes the service reserve of the source's FIFO and is never refused
      * for want of room - one the reserve cannot take now is owed and retried as the FIFO frees.
      *
+     * @param ?Closure(): bool $canLift Authority check on each attempt, including a reserve retry
+     * @param ?Closure(): void $onApplied Local continuation once this row has reached inactive
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterInactive(): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
     {
         $this->ensureCanWrite();
-
-        $this->applyDiffAsCleanup([
+        $generation = $this->state->freezeId;
+        $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_INACTIVE,
             StateProtectedModeRuntime::entryMode => null,
             StateProtectedModeRuntime::operation => null,
@@ -587,7 +599,23 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::circleNamedCount => 0,
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
-        ]);
+        ];
+        if ($canLift === null && $onApplied === null) {
+            $this->applyDiffAsCleanup($diff);
+            return;
+        }
+        RtOrdinaryAdmission::updateAsCleanup(StateProtectedModeRuntime::RT_ITEM, $this->state,
+            function () use ($generation, $diff, $canLift, $onApplied): void {
+                if ($this->state->freezeId !== $generation || $this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE
+                    || ($canLift !== null && !$canLift())) {
+                    return;
+                }
+                $this->applyDiffWithSync($diff);
+                if ($this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE && ($canLift === null || $canLift())) {
+                    $onApplied?->__invoke();
+                }
+            },
+        );
     }
 
     /**

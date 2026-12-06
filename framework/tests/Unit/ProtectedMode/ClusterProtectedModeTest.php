@@ -4,94 +4,93 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
-use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
-use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Backup\BackupScope;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Cluster\Peer\Topic\FreezeTopic;
+use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use PHPUnit\Framework\Attributes\TestWith;
+use WeakMap;
 use Closure;
-use Hilos\Database\DTO\ReHydrateVerdict;
-use Hilos\Database\ReHydrateRound;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
+use Hilos\Cluster\Peer\Topic\FreezeGeneration;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\TimeConstants;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Mail\DTO\MailSendSignalData;
 use Hilos\Mail\EmailMessage;
 use Hilos\Mail\HilosMailer;
+use Hilos\Mail\Template\ProtectedModeSlaveAlertMailTemplate;
+use WeakReference;
+use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\Consensus\ClusterConsensusConfig;
-use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeLiftDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeQuiesceDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeQuiescedDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSettledDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeWindowDTO;
-use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\AgentLocation;
-use Hilos\Cluster\Placement\ClusterPlacement;
-use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\ClusterProtectedMode;
+use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
-use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
-use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
-use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
-use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
+use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
+use Hilos\ProtectedMode\LocalFreezeState;
+use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
+use Hilos\ProtectedMode\ProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeExecutor;
+use Hilos\ProtectedMode\ProtectedModeFreezeStore;
 use Hilos\ProtectedMode\ProtectedModeInitiatorRelay;
 use Hilos\ProtectedMode\ProtectedModeMesh;
 use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\Rt\StateCollectionNotFoundException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\State\Item\BackupRuntime;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
-use Hilos\Socket\Server\WorkerServer;
 use Hilos\Tests\Unit\Cluster\Peer\ProtectedModePeerFixture;
 use Hilos\TruthSource\RtTruthSourceRegistry;
-use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use Hilos\ProtectedMode\ProtectedModeCoordinator;
-use Hilos\ProtectedMode\ProtectedModeSourceBinding;
-use Hilos\ProtectedMode\ProtectedModeWatchdog;
-use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
-use Hilos\Core\EventLoop\EventLoop;
-use Hilos\Core\EventLoop\Exception\EventLoopException;
-use WeakReference;
-use Hilos\Constants\TimeConstants;
-use ReflectionMethod;
 use ReflectionProperty;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
+use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
+use Hilos\Utils\Logger;
+use Hilos\Utils\LogLevel;
+use ReflectionGenerator;
+use ReflectionMethod;
 
-/**
- * Unit tests for the two-phase cluster freeze orchestration (HIL-267 slice 5).
- *
- * The state machine is driven through the {@see ProtectedModeCoordinator} frame handlers and
- * observed through recording fakes of its two ports, so the leader and follower flows are pinned
- * without a live cluster: a leader collects quiesced reports - its own roster's among them - before
- * signalling ready, a single-node cluster activates once its roster has stopped, a follower freezes
- * and reports back when its roster has, and the leader role is gated on holding leadership. The
- * wire frames and the daemon wiring are covered by their own slices.
- *
- * Every case runs with the framework-owned freeze row mounted, as a real project boot leaves it;
- * the fail-closed cases unmount it to stand in for a process that carries no runtime state at all.
- */
+/** Exercises the cluster freeze against owned topic facts, real RT actions and recorded local effects. */
 final class ClusterProtectedModeTest extends TestCase
 {
     use ProtectedModePeerFixture;
+    use ProtectedModeCatchUpRequests;
 
     private const string SELF = 'node-a';
 
@@ -106,8 +105,12 @@ final class ClusterProtectedModeTest extends TestCase
     protected function setUp(): void
     {
         $this->mountProtectedModePeers();
-        $this->mesh = new FakeProtectedModeMesh();
+        $this->mesh = new FakeProtectedModeMesh($this->protectedModePeerServer());
         $this->executor = new FakeProtectedModeExecutor();
+        $this->executor->applyRuntime = true;
+        $this->executor->writeWindow = static function (ProtectedModeQuiesceData $freeze, ?string $acceptKey): void {
+            Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow($freeze, $acceptKey);
+        };
         $this->coordinator = new ClusterProtectedMode(self::SELF, $this->mesh, $this->executor);
         $this->relay = new FakeClusterInitiatorRelay();
         Hilos::$cluster = new ClusterContext();
@@ -124,62 +127,1387 @@ final class ClusterProtectedModeTest extends TestCase
         parent::tearDown();
     }
 
-    public function testNativePromotionAndChangedSnapshotsContinueInFinitePortionsWithoutInput(): void
+    private function promote(array $followers = []): void
+    {
+        $this->mesh->leader = self::SELF;
+        foreach ($followers as $node) {
+            $this->mesh->connect($node, NodeRole::Master);
+        }
+        $this->coordinator->onBecameLeader();
+        $this->step();
+    }
+
+    private function step(int $now = 100): void
+    {
+        $this->coordinator->tickSlaveSync($now);
+        $this->coordinator->tickSlaveSync($now);
+    }
+
+    private function freeze(string $id = 'f1:issuer:1', string $type = 'backup', ?int $index = 0): ProtectedModeQuiesceData
+    {
+        return new ProtectedModeQuiesceData('restore', $type, $index, 'node-b', 'operator', $id);
+    }
+
+    private function target(
+        ProtectedModeQuiesceData $freeze,
+        string $phase = StateProtectedModeRuntime::PHASE_ACTIVATING,
+        bool $direct = false,
+        bool $closed = false,
+        ?FreezeWindowSnapshot $window = null,
+    ): FreezeTarget {
+        return new FreezeTarget(
+            $phase,
+            $direct ? StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW : StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            $closed, ['node-b', self::SELF], $freeze, $window,
+        );
+    }
+
+    private function follow(?FreezeTarget $target, ?FreezeIntent $evidence = null): PeerNodeSession
+    {
+        $this->mesh->leader = 'node-b';
+        $held = $this->mesh->freezeSession('node-b') ?? $this->mesh->connect('node-b', NodeRole::Master);
+        $this->mesh->receive($held, $evidence ?? new FreezeIntent($this->mesh->term, $target, [], []));
+        $this->coordinator->onFreezeTopicChanged();
+        $this->step();
+        return $held;
+    }
+
+    private function report(PeerNodeSession $held, ?string $generation, string $phase, bool $ready = true): void
+    {
+        $this->mesh->receive($held, null, new FreezeApplied($generation, $phase, $ready));
+        $this->coordinator->onFreezeTopicChanged();
+        $this->step();
+    }
+
+    #[TestWith([false], 'full stop')]
+    #[TestWith([true], 'direct window')]
+    public function testTheLeaderWaitsForEverySelectedPeerAndTheActualLocalEffect(bool $direct): void
+    {
+        $this->withDaemonTruthSource(function () use ($direct): void {
+            $this->promote(['node-b', 'node-c']);
+            $this->coordinator->onEnable('node-b', $direct ? $this->directWindowData() : $this->enableData());
+            $phase = $direct ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVATING;
+            $target = $this->mesh->intent->target;
+            self::assertSame($phase, $target->phase);
+            self::assertFalse($target->barrierClosed);
+            self::assertSame($direct ? ['node-b', 'node-c'] : ['node-b', 'node-c', self::SELF], $target->barrierNodeIds);
+            $generation = $target->descriptor->freezeId;
+            $this->mesh->positioned = false;
+            $this->report($this->mesh->freezeSession('node-b'), $generation, $phase);
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            $this->report($this->mesh->freezeSession('node-c'), $generation, $phase);
+            if (!$direct) {
+                self::assertSame([self::SELF], $this->coordinator->pendingNodeIds());
+                self::assertFalse($this->mesh->intent->target->barrierClosed);
+                $this->coordinator->onRosterStopped();
+                $this->step();
+            }
+            $this->step();
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame($direct ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVE,
+                $this->mesh->intent->target->phase);
+            self::assertSame([], $this->mesh->ready);
+            $this->mesh->positioned = true;
+            $this->coordinator->onFreezeTopicChanged();
+            $this->step();
+            self::assertSame(['node-b'], $this->mesh->ready);
+            self::assertSame($this->mesh->intent->target->phase, $this->mesh->applied->phase);
+            self::assertSame($direct ? ['enterVerificationWindow'] : ['enterActivating', 'enterActive'], $this->executor->calls);
+        });
+    }
+
+    public function testSelectedSessionEndRevokesTheReportAndKeepsTheParticipant(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b', 'node-c']);
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $generation = $this->mesh->intent->target->descriptor->freezeId;
+            $old = $this->mesh->freezeSession('node-c');
+            $this->report($old, $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            $this->mesh->disconnect($old);
+            $this->coordinator->onFreezeTopicChanged();
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->report($this->mesh->freezeSession('node-b'), $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertSame(['node-c'], $this->coordinator->pendingNodeIds());
+            self::assertContains('node-c', $this->mesh->intent->target->barrierNodeIds);
+            self::assertSame([], $this->mesh->ready);
+            $fresh = $this->mesh->connect('node-c', NodeRole::Master);
+            $this->coordinator->onFreezeSessionReady($fresh);
+            $this->report($old, $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            $this->report($fresh, $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+        });
+    }
+
+    #[TestWith([false], 'open full freeze')]
+    #[TestWith([true], 'direct window')]
+    public function testOnlyAnOpenFullBarrierAddsALateSlave(bool $direct): void
+    {
+        $this->withDaemonTruthSource(function () use ($direct): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $direct ? $this->directWindowData() : $this->enableData());
+            $before = $this->mesh->intent->target->descriptor->freezeId;
+            $slave = $this->mesh->connect('node-c', NodeRole::Slave);
+            $this->coordinator->onFreezeSessionReady($slave);
+            $this->mesh->disconnect($slave);
+            if (!$direct) {
+                $this->coordinator->onRosterStopped();
+                $this->step();
+            }
+            $this->report($this->mesh->freezeSession('node-b'), $before,
+                $direct ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVATING);
+            $this->step();
+            self::assertSame($before, $this->mesh->intent->target->descriptor->freezeId);
+            self::assertSame($direct, $this->mesh->intent->target->barrierClosed);
+            self::assertSame(!$direct, in_array('node-c', $this->mesh->intent->target->barrierNodeIds, true));
+        });
+    }
+
+    #[TestWith([false], 'local completion missing')]
+    #[TestWith([true], 'prior local completion')]
+    public function testPromotionDoesNotRebuildTheOldBarrierFromItsRowOrConnectedPeers(bool $stopped): void
+    {
+        $this->withDaemonTruthSource(function () use ($stopped): void {
+            $freeze = $this->freeze();
+            $held = $this->follow($this->target($freeze));
+            if ($stopped) {
+                $this->coordinator->onRosterStopped();
+                $this->step();
+            }
+            $this->mesh->receive($held, $this->mesh->freezePicture($held)->intent,
+                new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_ACTIVATING, true));
+            $this->mesh->term = 2;
+            $this->promote(['node-c']);
+            self::assertNull($this->mesh->intent->target);
+            self::assertSame([], $this->mesh->ready);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertSame($stopped, $this->mesh->applied?->barrierReady === true);
+            self::assertSame(['enterActivating'], $this->executor->calls);
+        });
+    }
+
+    public function testPromotionKeepsReplacementEvidenceWithTheUnprovenFullTarget(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $old = $this->freeze();
+            $next = $this->target($this->freeze('f1:successor:1'));
+            $this->follow($next, (new FreezeIntent(1, $next, [], []))->withRelease($old->freezeId, $next));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            ++$this->mesh->term;
+            $this->promote();
+
+            self::assertNull($this->mesh->intent->target);
+            self::assertFalse($this->mesh->intent->allowsRelease($old->freezeId));
+            self::assertSame($next->descriptor->freezeId, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+            $this->coordinator->onDisable(self::SELF, 'backup', 0);
+            self::assertTrue($this->mesh->intent->allowsRelease($old->freezeId));
+            self::assertTrue($this->mesh->intent->allowsRelease($next->descriptor->freezeId));
+        });
+    }
+
+    public function testPromotionClosesTheFixedDirectBarrierWithFreshFactsAndAnswersOnlyTheLiveRetry(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze('opaque-window', 'index', null);
+            $target = $this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, direct: true);
+            $held = $this->follow($target);
+            $retry = $this->directWindowData(operation: $freeze->operation);
+            $this->coordinator->requestEnable($retry);
+            Hilos::$rt->hilosProtectedModeRuntime->actions->issuePass('local-pass');
+            $this->mesh->disconnect($held);
+            $this->coordinator->onFreezeAuthorityLost();
+            ++$this->mesh->term;
+            $this->promote(['node-c']);
+
+            self::assertSame($target->barrierNodeIds, $this->coordinator->quiesceNodeIds());
+            self::assertSame(['node-b'], $this->coordinator->pendingNodeIds());
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            $fresh = $this->mesh->connect('node-b', NodeRole::Master);
+            $this->coordinator->onFreezeSessionReady($fresh);
+            $this->report($held, $freeze->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING);
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            $this->report($fresh, $freeze->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING);
+
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame([], $this->mesh->ready);
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $this->step();
+            self::assertSame([], $this->mesh->ready);
+            self::assertSame(['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION], end($this->mesh->calls));
+            $this->coordinator->onEnable('node-b', $retry);
+            $this->step();
+            self::assertSame(['node-b'], $this->mesh->ready);
+            self::assertSame(['local-pass'], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
+            self::assertSame(['importLocalFreeze'], $this->executor->calls);
+        });
+    }
+
+    public function testPromotionCatchesUpToAProvenFullClosureAfterItsOutstandingStop(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $target = $this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+            $this->follow($target);
+            ++$this->mesh->term;
+            $this->promote();
+            self::assertNull($this->mesh->intent?->target);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertEquals($target, $this->mesh->intent?->target);
+            self::assertSame($this->mesh->term, $this->mesh->intent->term);
+            self::assertSame([], $this->mesh->ready);
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $this->step();
+            self::assertSame(['node-b'], $this->mesh->ready);
+            self::assertSame(['enterActivating', 'importLocalFreeze'], $this->executor->calls);
+        });
+    }
+
+    public function testAnAbsentSelectedPeerStillOwesCatchUpWhenTheSuccessorInheritsAClosedTarget(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $target = $this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+            $held = $this->follow($target);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->mesh->disconnect($held);
+            ++$this->mesh->term;
+            $this->promote();
+
+            self::assertEquals($target, $this->mesh->intent->target);
+            self::assertSame([], $this->coordinator->pendingNodeIds());
+            $requests = $this->catchUpRequests($this->coordinator);
+            self::assertSame([$freeze->freezeId], array_keys($requests[$held->nodeId] ?? []));
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $requests[$held->nodeId][$freeze->freezeId]['phase'] ?? null);
+        });
+    }
+
+    public function testPromotionFinishesAFullWindowAfterResumeWithoutRepeatingItsDatabaseWork(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $target = $this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+            $this->follow($target);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertSame(['enterActivating', 'catchUpLocalDatabase', 'importLocalFreeze', 'enterVerifying'], $this->executor->calls);
+
+            ++$this->mesh->term;
+            $this->promote();
+            self::assertNull($this->mesh->intent?->target);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame($this->mesh->term, $this->mesh->intent->term);
+            self::assertEquals(new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, false), $this->mesh->applied);
+            self::assertSame(['enterActivating', 'catchUpLocalDatabase', 'importLocalFreeze', 'enterVerifying', 'finishVerifying'],
+                $this->executor->calls);
+            self::assertSame([], $this->mesh->ready);
+        });
+    }
+
+    #[TestWith([true], 'accepted explicit release')]
+    #[TestWith([false], 'release was never observed')]
+    public function testPromotionRepublishesOnlyKnownReleaseAndRevalidatesTheDatabaseCallback(bool $accepted): void
+    {
+        $this->withDaemonTruthSource(function () use ($accepted): void {
+            $this->executor->delayDatabase = true;
+            $freeze = $this->freeze();
+            $held = $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->follow(null, new FreezeIntent(1, null, $accepted ? ['issuer' => 3] : ['other-issuer' => 3], ['opaque-exact']));
+            $this->mesh->disconnect($held);
+            $this->coordinator->onFreezeAuthorityLost();
+            ++$this->mesh->term;
+            $this->promote();
+
+            self::assertSame($accepted, $this->mesh->intent->allowsRelease($freeze->freezeId));
+            self::assertTrue($this->mesh->intent->allowsRelease('opaque-exact'));
+            self::assertFalse($this->mesh->intent->allowsRelease('opaque'));
+            self::assertFalse($this->mesh->intent->allowsRelease('f1:issuer:4'));
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            if ($accepted) {
+                ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, true, []));
+                $this->step();
+                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+                self::assertCount(2, $this->executor->databaseContinuations);
+                ($this->executor->databaseContinuations[1])(new ReHydrateVerdict(null, null, true, []));
+                $this->step();
+                $this->coordinator->onRosterResumed();
+                $this->step();
+                self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+                self::assertEquals(new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_INACTIVE, false), $this->mesh->applied);
+            } else {
+                self::assertSame([], $this->executor->databaseContinuations);
+                self::assertNotContains('enterInactive', $this->executor->calls);
+            }
+        });
+    }
+
+    public function testTheReturningOwnerKeepsItsOwnOpenFullRosterEvenBeforeItsLastPublication(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $generation = $this->mesh->intent->target->descriptor->freezeId;
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $slave = $this->mesh->connect('node-c', NodeRole::Slave);
+            $this->coordinator->onFreezeSessionReady($slave);
+            self::assertNotContains('node-c', $this->mesh->intent->target->barrierNodeIds);
+            $this->mesh->disconnect($slave);
+            $this->coordinator->onLostLeadership();
+            ++$this->mesh->term;
+            $this->promote();
+            $this->report($this->mesh->freezeSession('node-b'), $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertSame(['node-c'], $this->coordinator->pendingNodeIds());
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            $fresh = $this->mesh->connect('node-c', NodeRole::Slave);
+            $this->coordinator->onFreezeSessionReady($fresh);
+            $this->report($fresh, $generation, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame($generation, $this->mesh->intent->target->descriptor->freezeId);
+            self::assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
+            self::assertSame([], $this->mesh->ready);
+        });
+    }
+
+    public function testTheSuccessorPublishesDisableBeforeItsOwnDatabaseCatchUpFinishes(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->executor->delayDatabase = true;
+            $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true));
+            self::assertCount(1, $this->executor->databaseContinuations);
+            ++$this->mesh->term;
+            $this->promote();
+            $this->coordinator->onDisable('node-b', 'backup', 0);
+
+            self::assertTrue($this->mesh->intent->allowsRelease($freeze->freezeId));
+            self::assertNull($this->mesh->intent->target);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNotContains('enterInactive', $this->executor->calls);
+
+            ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, true, []));
+            $this->step();
+            self::assertCount(2, $this->executor->databaseContinuations);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNotContains('enterInactive', $this->executor->calls);
+
+            ($this->executor->databaseContinuations[1])(new ReHydrateVerdict(null, null, true, []));
+            $this->step();
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertEquals(new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_ACTIVE, true), $this->mesh->applied);
+            self::assertNotContains('finishLift', $this->executor->calls);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertEquals(new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_INACTIVE, false), $this->mesh->applied);
+            self::assertSame('finishLift', end($this->executor->calls));
+        });
+    }
+
+    #[TestWith(['earlier term'])]
+    #[TestWith(['other initiator'])]
+    #[TestWith(['no predecessor release'])]
+    public function testTheSuccessorLimitsDisableToTheLocallyAuthorizedGeneration(string $change): void
+    {
+        $this->withDaemonTruthSource(function () use ($change): void {
+            $old = $this->freeze();
+            $this->follow($this->target($old));
+            $next = $this->target($this->freeze('f1:replacement:1', $change === 'other initiator' ? 'different' : 'backup'));
+            $term = $this->mesh->term;
+            if ($change === 'earlier term') {
+                ++$this->mesh->term;
+            }
+            $intent = new FreezeIntent($term, $next, [], []);
+            $this->follow($next, $change === 'no predecessor release' ? $intent : $intent->withRelease($old->freezeId, $next));
+            ++$this->mesh->term;
+            $this->promote();
+            $this->coordinator->onDisable(self::SELF, 'backup', 0);
+
+            self::assertTrue($this->mesh->intent->allowsRelease($old->freezeId));
+            self::assertFalse($this->mesh->intent->allowsRelease($next->descriptor->freezeId));
+            self::assertSame($old->freezeId, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+            self::assertNull($this->mesh->applied);
+        });
+    }
+
+    #[TestWith([false], 'release from the earlier term')]
+    #[TestWith([true], 'release on an ended session')]
+    public function testAnUnacceptedReleaseCannotLiftARestoredWindowOnPromotion(bool $ended): void
+    {
+        $this->withDaemonTruthSource(function () use ($ended): void {
+            $freeze = $this->freeze('opaque-window', 'index', null);
+            $row = Hilos::$rt->hilosProtectedModeRuntime;
+            $row->actions->enterVerificationWindow($freeze, 'local-key');
+            $this->mesh->leader = 'node-b';
+            $held = $this->mesh->connect('node-b', NodeRole::Master);
+            $term = $this->mesh->term;
+            if ($ended) {
+                $this->mesh->disconnect($held);
+                $this->mesh->connect('node-b', NodeRole::Master);
+            } else {
+                ++$this->mesh->term;
+            }
+            $this->mesh->receive($held, new FreezeIntent($term, null, [], [$freeze->freezeId]));
+            $this->coordinator->onFreezeTopicChanged();
+            $this->step();
+            $this->coordinator->onFreezeAuthorityLost();
+            ++$this->mesh->term;
+            ob_start();
+            try {
+                $this->promote();
+            } finally {
+                $diagnostic = ob_get_clean();
+            }
+            self::assertFalse($this->mesh->intent->allowsRelease($freeze->freezeId));
+            self::assertNull($this->mesh->intent->target);
+            self::assertNull($this->mesh->applied);
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $row->phase);
+            self::assertSame('local-key', $row->initiatorAcceptKey);
+            self::assertStringContainsString("remains closed without release evidence for '{$freeze->freezeId}'", $diagnostic);
+            self::assertSame([], $this->executor->calls);
+            self::assertSame([], $this->mesh->ready);
+        });
+    }
+
+    public function testLateMasterStopsOnceAndOnlyThenAppliesTheClosedTarget(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+            $this->follow($target);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNull($this->mesh->applied);
+            $this->follow($target);
+            self::assertSame(['enterActivating'], $this->executor->calls);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertEquals(new FreezeApplied($target->descriptor->freezeId, StateProtectedModeRuntime::PHASE_ACTIVE, true),
+                $this->mesh->applied);
+            $before = $this->executor->calls;
+            $this->follow($target);
+            self::assertSame($before, $this->executor->calls);
+        });
+    }
+
+    #[TestWith([NodeRole::Master], 'late master')]
+    #[TestWith([NodeRole::Slave], 'late slave')]
+    public function testAFullVerifyingTargetWaitsForDatabaseAndRosterAndOnlyTheSlaveImportsRights(NodeRole $role): void
+    {
+        $this->withDaemonTruthSource(function () use ($role): void {
+            $this->mesh->role = $role;
+            $this->executor->delayDatabase = true;
+            $window = new FreezeWindowSnapshot(['pass'], ['admitted'], 2, ['circle']);
+            $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_VERIFYING, closed: true, window: $window);
+            $this->follow($target);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(['enterActivating', 'catchUpLocalDatabase'], $this->executor->calls);
+            self::assertNull($this->mesh->applied);
+            ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, true, []));
+            $this->step();
+            self::assertNull($this->mesh->applied);
+            self::assertNotContains('finishVerifying', $this->executor->calls);
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $view->phase);
+            self::assertSame($role === NodeRole::Slave ? $window->passHashes : [], $view->passHashes);
+            self::assertSame($role === NodeRole::Slave ? $window->admittedSessionTokenHashes : [], $view->admittedSessionTokenHashes);
+            self::assertSame($role === NodeRole::Slave ? $window->circleNamedCount : 0, $view->circleNamedCount);
+            self::assertSame($role === NodeRole::Slave ? $window->circleSessionTokenHashes : [], $view->circleSessionTokenHashes);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertSame('finishVerifying', end($this->executor->calls));
+            self::assertEquals(new FreezeApplied($target->descriptor->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, false),
+                $this->mesh->applied);
+        });
+    }
+
+    #[TestWith([false], 'unknown release')]
+    #[TestWith([true], 'same issuer release')]
+    public function testFullLiftRequiresExplicitEvidenceThenReportsTheRemovedGeneration(bool $known): void
+    {
+        $this->withDaemonTruthSource(function () use ($known): void {
+            $target = $this->target($this->freeze());
+            $this->follow($target);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $evidence = new FreezeIntent(1, null, $known ? ['issuer' => 3] : ['another-issuer' => 3], []);
+            $this->follow(null, $evidence);
+            if (!$known) {
+                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+                self::assertNotContains('enterInactive', $this->executor->calls);
+                return;
+            }
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $this->mesh->applied->phase);
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertEquals(new FreezeApplied($target->descriptor->freezeId, StateProtectedModeRuntime::PHASE_INACTIVE, false),
+                $this->mesh->applied);
+            self::assertSame('finishLift', end($this->executor->calls));
+        });
+    }
+
+    #[TestWith([false, false], 'direct terminal write')]
+    #[TestWith([true, false], 'full terminal write and resume')]
+    #[TestWith([false, true], 'authority moves before the reserve drains')]
+    public function testLiftEffectsWaitForTheTerminalWriteInTheServiceReserve(bool $full, bool $authorityMoves): void
+    {
+        $directory = (string) tempnam(sys_get_temp_dir(), 'hilos-freeze-lift');
+        unlink($directory);
+        mkdir($directory);
+        $logFile = EnvConstants::DAEMON_LOG_FILE->name;
+        $previousLogFile = getenv($logFile);
+        putenv($logFile . '=' . $directory . '/daemon.log');
+        $store = new ProtectedModeFreezeStore();
+        RtTruthSourceRegistry::registerDaemon(BackupRuntime::RT_ITEM);
+        try {
+            $this->withDaemonTruthSource(function () use ($store, $full, $authorityMoves): void {
+                $this->coordinator = new ClusterProtectedMode(self::SELF, $this->mesh, new DaemonProtectedModeExecutor($store));
+                $view = Hilos::$rt->hilosProtectedModeRuntime;
+                $effects = [];
+                $freezer = $this->createStub(ProtectedModeAgentFreezer::class);
+                $freezer->method('resumeAgentsForProtectedMode')->willReturnCallback(static function () use (&$effects, $view, $store): void {
+                    $effects[] = ['resume', $view->phase, $store->load()?->freezeId];
+                });
+                $notifier = $this->createStub(ProtectedModeClientNotifier::class);
+                $notifier->method('notifyProtectedModeState')->willReturnCallback(
+                    static function (ProtectedModeStateSignalData $state) use (&$effects, $view, $store): void {
+                        if (!$state->active) {
+                            $effects[] = ['announce', $view->phase, $store->load()?->freezeId];
+                        }
+                    },
+                );
+                Hilos::$cluster->registerProtectedModeAgentFreezer($freezer);
+                Hilos::$cluster->registerProtectedModeClientNotifier($notifier);
+                $this->promote();
+                $data = $full ? $this->enableData() : $this->directWindowData();
+                $this->coordinator->onEnable(self::SELF, $data);
+                if ($full) {
+                    $this->coordinator->onRosterStopped();
+                }
+                $this->step();
+                $generation = $view->freezeId;
+                $priorFact = $this->mesh->applied;
+                self::assertNotNull($priorFact);
+                self::assertSame($generation, $store->load()?->freezeId);
+
+                Hilos::$rt->mountFeatureItem(BackupRuntime::RT_ITEM, BackupRuntime::create());
+                $backup = Hilos::$rt->hilosBackupRuntime;
+                $backup->actions->markRunning('finished-backup', BackupScope::FULL);
+                RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxCleanupOperations: 1));
+                $room = false;
+                RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool {
+                    return $room;
+                });
+                $backup->actions->clearRunning();
+                self::assertFalse($backup->running);
+
+                $this->coordinator->onDisable(self::SELF, $data->initiatorAgentType, $data->initiatorAgentIndex);
+                $this->step();
+                self::assertSame(1, RtOrdinaryAdmission::owedRemovals());
+                self::assertSame($full ? StateProtectedModeRuntime::PHASE_DEACTIVATING : StateProtectedModeRuntime::PHASE_VERIFYING,
+                    $view->phase);
+                self::assertSame($generation, $store->load()?->freezeId);
+                self::assertSame([], $effects);
+                self::assertSame($priorFact, $this->mesh->applied);
+
+                if ($authorityMoves) {
+                    $this->mesh->leader = 'node-b';
+                    ++$this->mesh->term;
+                }
+                $room = true;
+                RtOrdinaryAdmission::handOnCommitted();
+                self::assertSame(0, RtOrdinaryAdmission::owedRemovals());
+                if ($authorityMoves) {
+                    self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $view->phase);
+                    self::assertSame($generation, $store->load()?->freezeId);
+                    self::assertSame([], $effects);
+                    self::assertSame($priorFact, $this->mesh->applied);
+
+                    $this->coordinator->onLostLeadership();
+                    $next = $this->target($this->freeze('f1:successor:1'), StateProtectedModeRuntime::PHASE_VERIFYING, direct: true);
+                    $this->follow($next, (new FreezeIntent($this->mesh->term, $next, [], []))->withRelease($generation, $next));
+                    self::assertSame($next->descriptor->freezeId, $store->load()?->freezeId);
+                    self::assertSame([], $effects);
+                    self::assertEquals(new FreezeApplied($next->descriptor->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, true),
+                        $this->mesh->applied);
+                    return;
+                }
+                $this->step();
+                self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $view->phase);
+                self::assertNull($store->load());
+                $resumed = ['resume', StateProtectedModeRuntime::PHASE_INACTIVE, null];
+                if ($full) {
+                    self::assertSame([$resumed], $effects);
+                    self::assertSame($priorFact, $this->mesh->applied);
+                    $this->coordinator->onRosterResumed();
+                    $this->step();
+                }
+                $announced = ['announce', StateProtectedModeRuntime::PHASE_INACTIVE, null];
+                self::assertSame($full ? [$resumed, $announced] : [$announced], $effects);
+                self::assertEquals(new FreezeApplied($generation, StateProtectedModeRuntime::PHASE_INACTIVE, false), $this->mesh->applied);
+            });
+        } finally {
+            RtOrdinaryAdmission::reset();
+            RtTruthSourceRegistry::unregisterDaemon(BackupRuntime::RT_ITEM);
+            $store->forget();
+            rmdir($directory);
+            putenv($previousLogFile === false ? $logFile : $logFile . '=' . $previousLogFile);
+        }
+    }
+
+    #[TestWith([false], 'continuous authority')]
+    #[TestWith([true], 'same authority after quorum returns')]
+    public function testReplacingAStoppedFullFreezeWithDirectWaitsForRosterAndCircleBeforeNotifyingTabs(bool $loseQuorum): void
+    {
+        $directory = (string) tempnam(sys_get_temp_dir(), 'hilos-freeze-direct');
+        unlink($directory);
+        mkdir($directory);
+        $logFile = EnvConstants::DAEMON_LOG_FILE->name;
+        $previousLogFile = getenv($logFile);
+        putenv($logFile . '=' . $directory . '/daemon.log');
+        $store = new ProtectedModeFreezeStore();
+        try {
+            $this->withDaemonTruthSource(function () use ($store, $loseQuorum): void {
+                $this->coordinator = new ClusterProtectedMode(self::SELF, $this->mesh, new DaemonProtectedModeExecutor($store));
+                $database = null;
+                $sink = $this->createMock(DbSyncSink::class);
+                $sink->expects($this->once())->method('catchUpProtectedModeDatabase')
+                    ->willReturnCallback(static function (Closure $onComplete) use (&$database): void {
+                        $database = $onComplete;
+                    });
+                Hilos::$cluster->registerDbSyncSink($sink);
+                $resume = null;
+                $freezer = $this->createMock(ProtectedModeAgentFreezer::class);
+                $freezer->expects($this->once())->method('stopAgentsForProtectedMode');
+                $freezer->expects($this->once())->method('resumeAgentsForProtectedMode')
+                    ->willReturnCallback(function () use (&$resume): void {
+                        $resume = $this->coordinator->onRosterResumed(...);
+                    });
+                Hilos::$cluster->registerProtectedModeAgentFreezer($freezer);
+                $announcements = [];
+                $notifier = $this->createMock(ProtectedModeClientNotifier::class);
+                $notifier->method('notifyProtectedModeState')->willReturnCallback(
+                    static function (ProtectedModeStateSignalData $state) use (&$announcements): void {
+                        $announcements[] = $state->acceptsPass ? 'early-pass' : 'frozen';
+                    },
+                );
+                $notifier->method('notifyProtectedModeLockedOutState')->willReturnCallback(
+                    static function () use (&$announcements): void {
+                        $announcements[] = 'locked';
+                    },
+                );
+                $notifier->method('reassessPagesOfSession')->willReturnCallback(
+                    static function (string $hash) use (&$announcements): void {
+                        $announcements[] = $hash;
+                    },
+                );
+                Hilos::$cluster->registerProtectedModeClientNotifier($notifier);
+
+                $old = $this->freeze();
+                $this->follow($this->target($old, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+                $this->coordinator->onRosterStopped();
+                $this->step();
+                $oldFact = $this->mesh->applied;
+                $direct = $this->freeze('f1:issuer:2', 'index', null);
+                $target = $this->target($direct, StateProtectedModeRuntime::PHASE_VERIFYING, direct: true, closed: true);
+                $this->follow($target, (new FreezeIntent(1, $target, [], []))->withRelease($old->freezeId, $target));
+                $view = Hilos::$rt->hilosProtectedModeRuntime;
+                self::assertInstanceOf(Closure::class, $database);
+                self::assertNull($resume);
+                self::assertSame($old->freezeId, $view->freezeId);
+                self::assertSame(['frozen'], $announcements);
+
+                $database(new ReHydrateVerdict(null, null, true, []));
+                $this->step();
+                self::assertSame($direct->freezeId, $view->freezeId);
+                self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $view->phase);
+                self::assertInstanceOf(Closure::class, $resume);
+                self::assertSame($oldFact, $this->mesh->applied);
+                self::assertSame(['frozen'], $announcements);
+
+                $snapshot = new VerifierCircleSnapshot(1, ['circle-member']);
+                $this->coordinator->onCircle('node-b', 'index', null, $snapshot);
+                $this->step();
+                self::assertSame([], $view->circleSessionTokenHashes);
+                self::assertSame(['frozen'], $announcements);
+                if ($loseQuorum) {
+                    $this->mesh->term = null;
+                    $this->coordinator->onFreezeAuthorityLost();
+                    $resume();
+                    $this->step();
+                    self::assertSame($oldFact, $this->mesh->applied);
+                    self::assertSame(['frozen'], $announcements);
+                    $this->mesh->term = 1;
+                    $this->coordinator->onFreezeTopicChanged();
+                } else {
+                    $resume();
+                }
+                $this->step();
+                self::assertEquals(new FreezeApplied($direct->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, true),
+                    $this->mesh->applied);
+                self::assertSame($snapshot->sessionTokenHashes, $view->circleSessionTokenHashes);
+                self::assertSame(['frozen', 'locked', 'operator', 'circle-member'], $announcements);
+
+                $this->coordinator->onCircle('node-b', 'index', null, $snapshot);
+                $this->step();
+                self::assertSame(['frozen', 'locked', 'operator', 'circle-member'], $announcements);
+            });
+        } finally {
+            $store->forget();
+            rmdir($directory);
+            putenv($previousLogFile === false ? $logFile : $logFile . '=' . $previousLogFile);
+        }
+    }
+
+    #[TestWith([false], 'photograph arrives after promotion')]
+    #[TestWith([true], 'empty photograph accepted before resume')]
+    public function testTheSuccessorFinishesOnlyTheDirectWindowWithAnAcceptedPhotograph(bool $emptyPhotoBeforeResume): void
+    {
+        $this->withDaemonTruthSource(function () use ($emptyPhotoBeforeResume): void {
+            $old = $this->freeze();
+            $this->follow($this->target($old, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            if (!$emptyPhotoBeforeResume) {
+                $this->follow($this->target($old, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true));
+                $this->executor->databaseContinuations[0](new ReHydrateVerdict(null, null, true, []));
+                $this->step();
+                self::assertContains('enterVerifying', $this->executor->calls);
+            }
+
+            $direct = $this->freeze('f1:issuer:2');
+            $target = $this->target($direct, StateProtectedModeRuntime::PHASE_VERIFYING, direct: true, closed: $emptyPhotoBeforeResume);
+            $held = $this->follow($target, (new FreezeIntent(1, $target, [], []))->withRelease($old->freezeId, $target));
+            if ($emptyPhotoBeforeResume) {
+                $this->executor->databaseContinuations[0](new ReHydrateVerdict(null, null, true, []));
+                $this->step();
+                self::assertContains('resumeStoppedRoster', $this->executor->calls);
+                $this->coordinator->onCircle('node-b', 'backup', 0, new VerifierCircleSnapshot(0, []));
+            }
+            self::assertNotContains('finishVerifying', $this->executor->calls);
+
+            $this->mesh->disconnect($held);
+            ++$this->mesh->term;
+            $this->promote(['node-c']);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertEquals(new FreezeApplied($direct->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING, true), $this->mesh->applied);
+            self::assertSame((int)$emptyPhotoBeforeResume, array_count_values($this->executor->calls)['finishVerifying'] ?? 0);
+
+            if (!$emptyPhotoBeforeResume) {
+                $peer = $this->mesh->connect('node-b', NodeRole::Master);
+                $this->coordinator->onFreezeSessionReady($peer);
+                $this->report($peer, $direct->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING);
+                self::assertTrue($this->mesh->intent->target->barrierClosed);
+                $this->coordinator->onCircle('node-b', 'backup', 0, new VerifierCircleSnapshot(1, ['circle-member']));
+                self::assertSame(['circle-member'], Hilos::$rt->hilosProtectedModeRuntime->circleSessionTokenHashes);
+            }
+            $this->step();
+            self::assertSame(1, array_count_values($this->executor->calls)['finishVerifying']);
+        });
+    }
+
+    public function testConfirmedReleaseAndNextTargetNeverEnterInactiveBetweenGenerations(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $local = $this->freeze();
+            $this->follow($this->target($local));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $next = $this->target($this->freeze('f1:other:1', 'different'));
+            $this->follow($next, (new FreezeIntent(1, $next, [], []))->withRelease($local->freezeId, $next));
+            self::assertSame(['enterActivating', 'enterActivating'], $this->executor->calls);
+            self::assertSame('different', Hilos::$rt->hilosProtectedModeRuntime->initiatorAgentType);
+            self::assertNull($this->mesh->applied);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame($next->descriptor->freezeId, $this->mesh->applied->freezeId);
+        });
+    }
+
+    public function testReleaseWaitsForTheOutstandingStopOnACatchingUpNode(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $this->follow($this->target($freeze));
+            $this->follow(null, (new FreezeIntent(1, null, [], []))->withRelease($freeze->freezeId, null));
+            self::assertSame(['enterActivating'], $this->executor->calls);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNull($this->mesh->applied);
+
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(['enterActivating', 'catchUpLocalDatabase', 'enterInactive'], $this->executor->calls);
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNull($this->mesh->applied);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertEquals(new FreezeApplied($freeze->freezeId, StateProtectedModeRuntime::PHASE_INACTIVE, false), $this->mesh->applied);
+        });
+    }
+
+    public function testTheNextFreezeWaitsForTheOutstandingResumeOnACatchingUpNode(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $before = ['enterActivating', 'catchUpLocalDatabase', 'importLocalFreeze', 'enterVerifying'];
+            self::assertSame($before, $this->executor->calls);
+            $next = $this->target($this->freeze('f1:issuer:2'));
+            $this->follow($next);
+            self::assertSame($before, $this->executor->calls);
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertSame($freeze->freezeId, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+            self::assertNull($this->mesh->applied);
+
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertSame([...$before, 'enterActivating'], $this->executor->calls);
+            self::assertSame($next->descriptor->freezeId, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNull($this->mesh->applied);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertEquals(new FreezeApplied($next->descriptor->freezeId, StateProtectedModeRuntime::PHASE_ACTIVATING, true),
+                $this->mesh->applied);
+        });
+    }
+
+    #[TestWith(['term'])]
+    #[TestWith(['replacement session'])]
+    #[TestWith(['superseded target'])]
+    public function testACompletedDatabaseCallbackOnlyReturnsItsOwnAttempt(string $change): void
+    {
+        $this->withDaemonTruthSource(function () use ($change): void {
+            $this->executor->delayDatabase = true;
+            $freeze = $this->freeze();
+            $target = $this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+            $held = $this->follow($target);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertCount(1, $this->executor->databaseContinuations);
+            if ($change === 'term') {
+                ++$this->mesh->term;
+                $this->coordinator->onFreezeAuthorityLost();
+            } elseif ($change === 'replacement session') {
+                $this->mesh->disconnect($held);
+                $this->mesh->connect('node-b', NodeRole::Master);
+            } else {
+                $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            }
+            ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, true, []));
+            $this->step();
+            self::assertNotContains('enterVerifying', $this->executor->calls);
+            self::assertNotContains('finishVerifying', $this->executor->calls);
+            self::assertNotSame(StateProtectedModeRuntime::PHASE_VERIFYING, $this->mesh->applied?->phase);
+        });
+    }
+
+    #[TestWith([false], 'full stop')]
+    #[TestWith([true], 'direct window')]
+    public function testTheInitiatorRelaysReadyOnceForTheInstalledClosedTarget(bool $direct): void
+    {
+        $this->withDaemonTruthSource(function () use ($direct): void {
+            $phase = $direct ? StateProtectedModeRuntime::PHASE_VERIFYING : StateProtectedModeRuntime::PHASE_ACTIVE;
+            $freeze = $direct ? $this->freeze('f1:issuer:1', 'index', null) : $this->freeze();
+            $open = $this->target($freeze, $direct ? $phase : StateProtectedModeRuntime::PHASE_ACTIVATING, $direct);
+            $held = $this->follow($open);
+            $this->coordinator->requestEnable($direct ? $this->directWindowData() : $this->enableData());
+            $this->coordinator->onReady($held);
+            $closed = $this->target($freeze, $phase, $direct, true);
+            $this->follow($closed);
+            $this->coordinator->onReady($held);
+            if (!$direct) {
+                self::assertNotContains('notifyInitiatorReady', $this->executor->calls);
+                $this->coordinator->onRosterStopped();
+                $this->step();
+            }
+            $this->step();
+            $this->coordinator->onReady($held);
+            $this->step();
+            self::assertSame(1, array_count_values($this->executor->calls)['notifyInitiatorReady']);
+        });
+    }
+
+    #[TestWith([NodeRole::Master], 'master')]
+    #[TestWith([NodeRole::Slave], 'slave')]
+    public function testARepeatedDirectTargetKeepsTheLocalKeyAndCurrentAdmission(NodeRole $role): void
+    {
+        $this->withDaemonTruthSource(function () use ($role): void {
+            $this->mesh->role = $role;
+            $window = new FreezeWindowSnapshot(['pass'], [], 0, []);
+            $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_VERIFYING, true, true, $window);
+            $row = Hilos::$rt->hilosProtectedModeRuntime;
+            $row->actions->enterVerificationWindow($target->descriptor, 'local-key');
+            $row->actions->issuePass('pass');
+            $this->follow($target);
+
+            $this->coordinator->requestAdmit('pass', 'locally-admitted');
+            $calls = $this->executor->calls;
+            $this->follow($target);
+
+            self::assertSame($calls, $this->executor->calls);
+            self::assertSame('local-key', $row->initiatorAcceptKey);
+            self::assertSame(['pass'], $row->passHashes);
+            self::assertSame(['locally-admitted'], $row->admittedSessionTokenHashes);
+            self::assertSame([['sendAdmit', 'node-b']], $this->mesh->calls);
+            self::assertTrue($this->mesh->applied->barrierReady);
+        });
+    }
+
+    public function testFullVerifyingRevokesAnAlreadyReceivedReadyBeforeItsLocalEffect(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $held = $this->follow($this->target($freeze));
+            $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+            $this->coordinator->onRosterStopped();
+
+            $active = $this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+            $this->mesh->receive($held, new FreezeIntent(1, $active, [], []));
+            $this->coordinator->onReady($held);
+            $verifying = $this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+            $this->mesh->receive($held, new FreezeIntent(1, $verifying, [], []));
+            $this->step();
+            $this->executor->databaseContinuations[0](new ReHydrateVerdict(null, null, true, []));
+            $this->step();
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertNotContains('notifyInitiatorReady', $this->executor->calls);
+
+            $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+            self::assertCount(2, $this->mesh->sentEnables);
+            $next = $this->freeze('f1:issuer:2');
+            $closed = $this->target($next, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+            $this->follow($closed, (new FreezeIntent(1, $closed, [], []))->withRelease($freeze->freezeId, $closed));
+            $this->coordinator->onReady($held);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(1, array_count_values($this->executor->calls)['notifyInitiatorReady']);
+        });
+    }
+
+    public function testARepeatedEnableSendsReadyToTheCurrentPlacement(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote();
+            $this->mesh->location = AgentLocation::unknown();
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $closed = $this->mesh->intent;
+            self::assertTrue($closed->target->barrierClosed);
+            self::assertSame([], $this->mesh->ready);
+
+            $moved = $this->mesh->connect('node-c', NodeRole::Master);
+            $this->coordinator->onFreezeSessionReady($moved);
+            $this->mesh->location = AgentLocation::onNode('node-c');
+            $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
+            $this->step();
+
+            self::assertSame(['node-c'], $this->mesh->ready);
+            self::assertSame($closed, $this->mesh->intent);
+            self::assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
+        });
+    }
+
+    #[TestWith([false], 'placement moves before ready can be sent')]
+    #[TestWith([true], 'new host requests enable before the old ready is revisited')]
+    public function testPlacementChangeRefusesOnlyThePendingReplyToTheOldHost(bool $newRequestFirst): void
+    {
+        $this->withDaemonTruthSource(function () use ($newRequestFirst): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $this->coordinator->onRosterStopped();
+            $this->mesh->positioned = false;
+            $this->report($this->mesh->freezeSession('node-b'), $this->mesh->intent->target->descriptor->freezeId,
+                StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            $this->coordinator->onFreezeSessionReady($this->mesh->connect('node-c', NodeRole::Master));
+            $this->mesh->location = AgentLocation::onNode('node-c');
+            if (!$newRequestFirst) {
+                $this->step();
+            }
+            $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
+            $this->mesh->positioned = true;
+            $this->step();
+
+            self::assertSame([['sendRefused', 'node-b', $newRequestFirst
+                ? ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_REPLACEMENT
+                : ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_PLACEMENT]], $this->mesh->calls);
+            self::assertSame(['node-c'], $this->mesh->ready);
+        });
+    }
+
+    public function testLossOfLeadershipDoesNotAnswerAnUnpositionedReplyOnAStillLiveSession(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b']);
+            $held = $this->mesh->freezeSession('node-b');
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $this->mesh->leader = 'node-b';
+            ++$this->mesh->term;
+            $this->coordinator->onLostLeadership();
+            $this->step();
+
+            self::assertSame($held, $this->mesh->freezeSession('node-b'));
+            self::assertSame([], $this->mesh->calls);
+            self::assertSame([], $this->mesh->ready);
+        });
+    }
+
+    public function testDisablingAnUnansweredLocalEnableRefusesItThroughTheLocalRelay(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote();
+            $this->mesh->location = AgentLocation::here();
+            $this->coordinator->requestEnable($this->directWindowData(initiatorNodeId: self::SELF));
+            $this->coordinator->requestDisable(new ProtectedModeDisableSignalData('index', null));
+            $this->step();
+
+            self::assertSame([[
+                'agentType' => 'index',
+                'agentIndex' => null,
+                'reason' => ProtectedModeRefusalCopy::ENABLE_CANCELED_BY_DISABLE,
+            ]], $this->relay->refusedCalls);
+            self::assertSame([], $this->mesh->calls);
+            self::assertNotContains('notifyInitiatorReady', $this->executor->calls);
+        });
+    }
+
+    public function testThePromotedLeaderKeepsTheFreezeWhenAnotherAgentIndexActs(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $freeze = $this->freeze();
+            $this->follow($this->target($freeze, StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            ++$this->mesh->term;
+            $this->promote(['node-c']);
+            $this->mesh->location = AgentLocation::onNode('node-c');
+            $intent = $this->mesh->intent;
+            self::assertTrue($intent->target->barrierClosed);
+            $row = Hilos::$rt->hilosProtectedModeRuntime->toArray();
+            $effects = $this->executor->calls;
+
+            $this->coordinator->onDisable('node-c', 'backup', 1);
+            $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c', agentIndex: 1));
+            $this->step();
+
+            self::assertSame($intent, $this->mesh->intent);
+            self::assertSame($row, Hilos::$rt->hilosProtectedModeRuntime->toArray());
+            self::assertSame($effects, $this->executor->calls);
+            self::assertSame([], $this->mesh->ready);
+            self::assertSame([['sendRefused', 'node-c', ProtectedModeRefusalCopy::FOREIGN_FREEZE]], $this->mesh->calls);
+
+            $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
+            $this->step();
+            self::assertSame(['node-c'], $this->mesh->ready);
+            $this->coordinator->onDisable('node-c', 'backup', 0);
+            self::assertTrue($this->mesh->intent->allowsRelease($freeze->freezeId));
+        });
+    }
+
+    public function testLeaderStampsTheProgressOfItsCurrentFreezeLocally(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote();
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $intent = $this->mesh->intent;
+            $before = time();
+
+            $this->coordinator->onProgress('node-b', 'backup', 0);
+
+            self::assertGreaterThanOrEqual($before, Hilos::$rt->hilosProtectedModeRuntime->progressAt);
+            self::assertSame($intent, $this->mesh->intent);
+            self::assertSame([], $this->mesh->calls);
+        });
+    }
+
+    public function testADirectWindowPhotographIncludingEmptyIsAppliedOnce(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_VERIFYING, true, true);
+            $this->follow($target);
+            self::assertTrue($this->mesh->applied->barrierReady);
+            self::assertNotContains('finishVerifying', $this->executor->calls);
+            $this->coordinator->onCircle('node-b', 'backup', 0, new VerifierCircleSnapshot(0, []));
+            self::assertSame(1, array_count_values($this->executor->calls)['finishVerifying']);
+            $this->coordinator->onCircle('node-b', 'backup', 0, new VerifierCircleSnapshot(1, ['late']));
+            self::assertSame(0, Hilos::$rt->hilosProtectedModeRuntime->circleNamedCount);
+            self::assertSame(1, array_count_values($this->executor->calls)['finishVerifying']);
+            self::assertNotContains('enterActivating', $this->executor->calls);
+        });
+    }
+
+    public function testTheNewEntryModesAndRefreezeShareOneProcessIssuer(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote();
+            $this->mesh->location = AgentLocation::here();
+            $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
+            $first = $this->mesh->intent->target->descriptor->freezeId;
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->coordinator->onVerify('moved-initiator', 'backup', 0);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            $this->coordinator->onRefreeze('moved-initiator', 'backup', 0);
+            $second = $this->mesh->intent->target->descriptor->freezeId;
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $this->mesh->intent->target->phase);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(1, array_count_values($this->executor->calls)['notifyInitiatorReady']);
+            $this->coordinator->onDisable('moved-initiator', 'backup', 0);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertTrue($this->mesh->intent->allowsRelease($first));
+            self::assertTrue($this->mesh->intent->allowsRelease($second));
+            self::assertSame($second, $this->mesh->applied->freezeId);
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $this->mesh->applied->phase);
+
+            $this->coordinator->onEnable(self::SELF, $this->directWindowData(initiatorNodeId: self::SELF));
+            $third = $this->mesh->intent->target->descriptor->freezeId;
+            $parts = array_map(FreezeGeneration::parse(...), [$first, $second, $third]);
+            self::assertSame([1, 2, 3], array_column($parts, 'ordinal'));
+            self::assertCount(1, array_unique(array_column($parts, 'issuer')));
+            self::assertFalse($this->mesh->intent->allowsRelease($third));
+        });
+    }
+
+    #[TestWith([false], 'close the inherited window')]
+    #[TestWith([true], 'enable again with a new browser session')]
+    public function testTheSuccessorContinuesAnInheritedFullWindowWithExplicitEvidence(bool $enable): void
+    {
+        $this->withDaemonTruthSource(function () use ($enable): void {
+            $old = $this->freeze();
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            $view->actions->enterActivating($old, 'old-accept-key');
+            $held = $this->follow($this->target($old, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            $this->mesh->disconnect($held);
+            ++$this->mesh->term;
+            $this->promote(['node-c']);
+            $this->mesh->location = AgentLocation::here();
+
+            if ($enable) {
+                $this->coordinator->onEnable(self::SELF,
+                    new ProtectedModeEnableSignalData('restore', 'new-accept-key', 'new-session', 'backup', 0, self::SELF));
+            } else {
+                $this->coordinator->onRefreeze(self::SELF, 'backup', 0);
+            }
+            $intent = $this->mesh->intent;
+            $next = $intent->target->descriptor;
+            self::assertNotSame(FreezeGeneration::parse($old->freezeId)['issuer'], FreezeGeneration::parse($next->freezeId)['issuer']);
+            self::assertTrue($intent->allowsRelease($old->freezeId));
+            self::assertFalse($intent->allowsRelease('f1:issuer:2'));
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $view->phase);
+            self::assertSame($enable ? 'new-session' : $old->initiatorSessionTokenHash, $next->initiatorSessionTokenHash);
+            self::assertSame($next->initiatorSessionTokenHash, $view->initiatorSessionTokenHash);
+            self::assertSame($enable ? 'new-accept-key' : 'old-accept-key', $view->initiatorAcceptKey);
+            self::assertNull($this->mesh->applied);
+            self::assertNotContains('notifyInitiatorReady', $this->executor->calls);
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertFalse($this->mesh->intent->target->barrierClosed);
+            self::assertNotContains('notifyInitiatorReady', $this->executor->calls);
+            $this->report($this->mesh->freezeSession('node-c'), $next->freezeId, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame($enable, in_array('notifyInitiatorReady', $this->executor->calls, true));
+
+            $this->coordinator->onDisable(self::SELF, 'backup', 0);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            self::assertTrue($this->mesh->intent->allowsRelease($old->freezeId));
+            self::assertTrue($this->mesh->intent->allowsRelease($next->freezeId));
+        });
+    }
+
+    public function testRefusedEnableLeavesNoIntentOrLocalEffect(): void
+    {
+        $this->promote();
+        Hilos::$rt = null;
+        $this->coordinator->onEnable('node-b', $this->enableData());
+        self::assertNull($this->mesh->intent->target);
+        self::assertNull($this->mesh->applied);
+        self::assertSame([], $this->executor->calls);
+        self::assertSame([['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_RUNTIME_ROW]], $this->mesh->calls);
+    }
+
+    public function testDirectReleaseUsesTheExactLegacyIdAndNoRosterWalk(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $target = $this->target($this->freeze('opaque-1'), StateProtectedModeRuntime::PHASE_VERIFYING, true, true);
+            $this->follow($target);
+            self::assertNotContains('finishVerifying', $this->executor->calls);
+            $this->coordinator->onCircle('node-b', 'backup', 0, new VerifierCircleSnapshot(0, []));
+            $this->follow(null, new FreezeIntent(1, null, [], ['opaque']));
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            $this->follow(null, new FreezeIntent(1, null, [], ['opaque-1']));
+            self::assertSame(['importLocalFreeze', 'finishVerifying', 'enterInactive', 'finishLift'], $this->executor->calls);
+            self::assertEquals(new FreezeApplied('opaque-1', StateProtectedModeRuntime::PHASE_INACTIVE, false), $this->mesh->applied);
+        });
+    }
+
+    public function testAFullTargetWithNoMountedRowCannotPublishALocalFact(): void
+    {
+        Hilos::$rt = null;
+        $this->follow($this->target($this->freeze(), StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+        $this->coordinator->onRosterStopped();
+        $this->step();
+        self::assertNull($this->mesh->applied);
+        self::assertSame([], $this->executor->calls);
+    }
+
+    public function testTheOldVerifyActionDoesNotAdvanceTheLocalTarget(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->follow($this->target($this->freeze(), StateProtectedModeRuntime::PHASE_ACTIVE, closed: true));
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            $this->coordinator->onVerify('node-b', 'backup', 0);
+            $this->step();
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+            self::assertNotContains('enterVerifying', $this->executor->calls);
+        });
+    }
+
+    public function testOlderAcceptedStopIsNotAConfirmationForRefreeze(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $this->enableData());
+            $first = $this->mesh->intent->target->descriptor->freezeId;
+            $this->coordinator->onRosterStopped();
+            $this->report($this->mesh->freezeSession('node-b'), $first, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            $this->coordinator->onVerify('node-b', 'backup', 0);
+            $this->coordinator->onRosterResumed();
+            $this->step();
+            $this->coordinator->onRefreeze('node-b', 'backup', 0);
+            $second = $this->mesh->intent->target->descriptor->freezeId;
+            $this->coordinator->onRosterStopped();
+            $this->step();
+            self::assertSame(['node-b'], $this->coordinator->pendingNodeIds());
+            $this->report($this->mesh->freezeSession('node-b'), $second, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+            self::assertSame(['node-b'], $this->mesh->ready);
+        });
+    }
+
+    public function testWindowActionsRetainTheirAuthorizationAndRefreshTheSlavePicture(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $generation = $this->mesh->intent->target->descriptor->freezeId;
+            $this->report($this->mesh->freezeSession('node-b'), $generation, StateProtectedModeRuntime::PHASE_VERIFYING);
+            $this->coordinator->onPass('node-b', 'foreign', null, 'unused');
+            $this->coordinator->onAdmit('node-c', 'unused', 'rejected');
+            $this->coordinator->onCircle('node-b', 'foreign', null, new VerifierCircleSnapshot(1, ['rejected']));
+            self::assertEquals(new FreezeWindowSnapshot([], [], 0, []), $this->mesh->intent->target->slaveWindow);
+            $this->coordinator->onCircle('node-b', 'index', null, new VerifierCircleSnapshot(2, ['circle']));
+            $this->coordinator->onCircle('node-b', 'index', null, new VerifierCircleSnapshot(3, ['later']));
+            $this->step();
+            $this->coordinator->onPass('node-b', 'index', null, 'first-pass');
+            $this->coordinator->onPass('node-b', 'index', null, 'second-pass');
+            $this->coordinator->onAdmit('node-c', 'second-pass', 'admitted');
+            self::assertSame($generation, $this->mesh->intent->target->descriptor->freezeId);
+            self::assertEquals(new FreezeWindowSnapshot(['first-pass', 'second-pass'], ['admitted'], 2, ['circle']),
+                $this->mesh->intent->target->slaveWindow);
+            self::assertSame(1, array_count_values($this->executor->calls)['announcePassIssued']);
+            self::assertSame(1, array_count_values($this->executor->calls)['finishVerifying']);
+            self::assertSame([
+                ['sendDirectCircle', 'node-b', '2'],
+                ['broadcastPass', 'first-pass'],
+                ['broadcastPass', 'second-pass'],
+                ['broadcastAdmit', 'second-pass'],
+            ], $this->mesh->calls);
+        });
+    }
+
+    public function testNewSlaveWindowRightsDoNotRestartTheRosterOrDrawTheWindowAgain(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->mesh->role = NodeRole::Slave;
+            $freeze = $this->freeze();
+            $phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+            $first = $this->target($freeze, $phase, true, true, new FreezeWindowSnapshot(['first'], ['a'], 1, ['circle']));
+            $this->follow($first);
+            $next = $this->target($freeze, $phase, true, true, new FreezeWindowSnapshot(['first', 'second'], ['a', 'b'], 1, ['circle']));
+            $this->follow($next);
+            $this->follow($next);
+            self::assertSame(['importLocalFreeze', 'finishVerifying', 'importLocalFreeze'], $this->executor->calls);
+            self::assertSame(['a', 'b'], Hilos::$rt->hilosProtectedModeRuntime->admittedSessionTokenHashes);
+            self::assertSame($freeze->freezeId, $this->mesh->applied->freezeId);
+        });
+    }
+
+    #[TestWith([false], 'superseded failure')]
+    #[TestWith([true], 'superseded success')]
+    public function testSupersededCallbackFreesTheSingleSlotForTheCurrentTarget(bool $complete): void
     {
         $loop = new EventLoop();
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = array_map(static fn(int $id): string => 'slave-' . $id, range(1, 70));
         $this->coordinator->attachSlaveSyncEventLoop($loop);
         try {
-            $this->coordinator->onBecameLeader();
-            self::assertSame([], $this->mesh->syncs, 'Promotion queues the finite cohort');
-            $this->coordinator->dispatchSlaveSyncReady();
-            self::assertCount(32, $this->mesh->syncs);
-            self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
-            // New facts join behind the already captured prefix instead of starting it over.
-            $this->coordinator->noteSlaveSyncChanged();
-            $this->coordinator->dispatchSlaveSyncReady();
-            self::assertCount(64, $this->mesh->syncs);
-            $this->drainSlaveSync($loop);
-            self::assertCount(70, $this->mesh->syncs);
-            self::assertSame(70, $this->mesh->syncSends);
-            $snapshots = $this->mesh->syncs;
-            $reads = $this->mesh->slaveReads;
-            for ($pass = 0; $pass < 3; ++$pass) {
-                $loop->tick();
-                $this->coordinator->dispatchSlaveSyncReady();
-            }
-            self::assertSame($snapshots, $this->mesh->syncs);
-            self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-            self::assertSame($reads, $this->mesh->slaveReads, 'Idle does not query every slave again');
-            $this->coordinator->noteSlaveSyncChanged();
-            $this->drainSlaveSync($loop);
-            self::assertSame($snapshots, $this->mesh->syncs, 'An equal source never refreshes a request id');
-            $this->executor->applyRuntime = true;
-            $this->withDaemonTruthSource(function () use ($loop): void {
-                $this->coordinator->onEnable('node-b', $this->enableData());
+            $this->withDaemonTruthSource(function () use ($complete, $loop): void {
+                $this->executor->delayDatabase = true;
+                $this->mesh->leader = 'node-b';
+                $held = $this->mesh->connect('node-b', NodeRole::Master);
+                $freeze = $this->freeze();
+                $first = $this->target($freeze, StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+                $this->mesh->receive($held, new FreezeIntent($this->mesh->term, $first, [], []));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->drainNative($loop);
                 $this->coordinator->onRosterStopped();
-                $this->coordinator->dispatchSlaveSyncReady();
-                self::assertSame(102, $this->mesh->syncSends);
-                $this->coordinator->noteSlaveSyncChanged();
-                $this->coordinator->dispatchSlaveSyncReady();
-                self::assertSame(134, $this->mesh->syncSends);
-                $this->drainSlaveSync($loop);
-                self::assertSame(140, $this->mesh->syncSends);
-                foreach ($this->mesh->syncs as $frame) {
-                    self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $frame->phase);
-                }
-                $this->coordinator->noteSlaveSyncChanged();
-                $this->coordinator->dispatchSlaveSyncReady();
-                foreach (range(33, 64) as $id) {
-                    $frame = $this->mesh->syncs['slave-' . $id];
-                    $this->coordinator->onSynced('slave-' . $id, new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-                }
-                $this->coordinator->dispatchSlaveSyncReady();
-                $scan = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncScan')->getValue($this->coordinator);
-                self::assertSame('slave-65', $scan->key(), 'Settled entries still spend the portion budget');
-                $this->drainSlaveSync($loop);
-                self::assertSame(140, $this->mesh->syncSends);
+                $this->drainNative($loop);
+                self::assertCount(1, $this->executor->databaseContinuations);
+
+                $new = $this->target($freeze->withFreezeId('f1:issuer:2'), StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+                $this->mesh->receive($held, new FreezeIntent($this->mesh->term, $new, [], []));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->drainNative($loop);
+                self::assertCount(1, $this->executor->databaseContinuations);
+                self::assertFalse($loop->hasReadyWork());
+                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+
+                ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, $complete, $complete ? [] : ['refusal']));
+                self::assertCount(1, $this->executor->databaseContinuations);
+                self::assertTrue($loop->hasReadyWork());
+                self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
+                $this->drainNative($loop);
+                self::assertCount(2, $this->executor->databaseContinuations);
+                self::assertNotContains('enterVerifying', $this->executor->calls);
+                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+                self::assertNull($this->mesh->applied);
+
+                ($this->executor->databaseContinuations[1])(new ReHydrateVerdict(null, null, true, []));
+                $this->drainNative($loop);
+                self::assertNull($this->mesh->applied);
+                $this->coordinator->onRosterResumed();
+                $this->drainNative($loop);
+                self::assertSame($new->descriptor->freezeId, $this->mesh->applied->freezeId);
+                self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $this->mesh->applied->phase);
+                self::assertSame(1, array_count_values($this->executor->calls)['enterActivating']);
             });
         } finally {
             $this->coordinator->detachSlaveSyncEventLoop();
@@ -187,81 +1515,959 @@ final class ClusterProtectedModeTest extends TestCase
         }
     }
 
-    public function testNativeInactiveDueWarnsOnceAndRebindRetainsTheOriginalPendingClock(): void
+    public function testFailedCurrentDatabaseAttemptStaysClosedAndQuiet(): void
     {
         $loop = new EventLoop();
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = ['slave'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onSlaveConnected('slave');
-        $requests = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncRequests');
-        $original = $requests->getValue($this->coordinator)['slave'];
         $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $alerts = $this->captureSlaveAlerts(function () use ($loop, $requests, $original): void {
-            try {
-                $this->drainSlaveSync($loop);
-                $timerProperty = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncTimer');
-                $firstTimer = $timerProperty->getValue($this->coordinator);
-                self::assertSame($original['deadline'], $firstTimer->getDeadline());
-                $this->coordinator->onSlaveConnected('slave');
-                $this->drainSlaveSync($loop);
-                self::assertSame($original['firstRequestedAt'], $requests->getValue($this->coordinator)['slave']['firstRequestedAt']);
-                self::assertSame($original['deadline'], $firstTimer->getDeadline());
-                $this->coordinator->detachSlaveSyncEventLoop();
-                self::assertNull($firstTimer->getDeadline());
-                $this->coordinator->attachSlaveSyncEventLoop($loop);
-                $this->drainSlaveSync($loop);
-                $timer = $timerProperty->getValue($this->coordinator);
-                self::assertNotSame($firstTimer, $timer);
-                self::assertSame($original['deadline'], $timer->getDeadline());
-                // Bring this private deadline to now; no clock replacement or expiry wait.
-                $pending = $requests->getValue($this->coordinator);
-                $pending['slave']['deadline'] = hrtime(true) / 1e9 - 1.0;
-                $requests->setValue($this->coordinator, $pending);
-                $timer->armAt($pending['slave']['deadline']);
-                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-                $loop->tick();
-                self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
-                $this->drainSlaveSync($loop);
-                self::assertTrue($requests->getValue($this->coordinator)['slave']['alerted']);
-                self::assertNull($timer->getDeadline());
-                $this->coordinator->onSlaveConnected('slave');
-                $this->drainSlaveSync($loop);
-                self::assertNull($timer->getDeadline(), 'Alerted history has no past timer spin');
-                $frame = $this->mesh->syncs['slave'];
-                $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-                $this->drainSlaveSync($loop);
-                self::assertSame([], $requests->getValue($this->coordinator));
-                self::assertNull($timer->getDeadline());
-            } finally {
-                $this->coordinator->detachSlaveSyncEventLoop();
-                $loop->close();
-            }
-        });
-        self::assertCount(1, $alerts);
-        self::assertSame('inactive', $alerts[0]['params']['phase']);
-        self::assertSame('sync-overdue', $alerts[0]['params']['reason']);
-    }
-
-    public function testNativeDeadlineArmingFailureReachesTheGuardWithoutDroppingTheRequest(): void
-    {
-        $loop = new EventLoop();
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = ['slave'];
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->coordinator->onBecameLeader();
         try {
-            $this->drainSlaveSync($loop);
-            $timer = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncTimer')->getValue($this->coordinator);
-            $timer->close();
-            $this->coordinator->noteSlaveSyncChanged();
-            $this->expectException(EventLoopException::class);
-            $this->coordinator->dispatchSlaveSyncReady();
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->executor->delayDatabase = true;
+                $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_VERIFYING, closed: true);
+                $this->follow($target);
+                $this->coordinator->onRosterStopped();
+                $this->drainNative($loop);
+                ($this->executor->databaseContinuations[0])(new ReHydrateVerdict(null, null, false, ['refusal']));
+                $this->drainNative($loop);
+                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+                self::assertSame(['enterActivating', 'catchUpLocalDatabase'], $this->executor->calls);
+                self::assertNull($this->mesh->applied);
+                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+            });
         } finally {
-            self::assertCount(1, new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncRequests')->getValue($this->coordinator));
             $this->coordinator->detachSlaveSyncEventLoop();
             $loop->close();
         }
+    }
+
+    public function testNativeCatchUpVisitsOnlyOnePortionThenRunsAgainWithoutAnotherFrame(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->mesh->leader = self::SELF;
+                for ($i = 1; $i <= 70; ++$i) {
+                    $this->mesh->connect("slave-{$i}", NodeRole::Slave);
+                }
+                $this->coordinator->onBecameLeader();
+                $this->coordinator->onEnable('node-b', $this->enableData());
+                $this->mesh->pictureReads = 0;
+                $this->coordinator->dispatchSlaveSyncReady();
+                $pending = new ReflectionProperty(ClusterProtectedMode::class, 'scanPending')->getValue($this->coordinator);
+                self::assertArrayHasKey(self::SELF, $pending);
+                self::assertCount(17, $pending);
+                self::assertSame(31, $this->mesh->pictureReads);
+                self::assertCount(15, $this->catchUpRequests($this->coordinator));
+                self::assertTrue($loop->hasReadyWork());
+                $this->drainNative($loop);
+                self::assertSame(140, $this->mesh->pictureReads);
+                self::assertCount(70, $this->catchUpRequests($this->coordinator));
+                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+                self::assertCount(71, $this->coordinator->pendingNodeIds());
+                self::assertSame([], $this->mesh->ready);
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    /** @param int $remaining Steps left after the existing route preparation finishes */
+    #[TestWith([0])]
+    #[TestWith([1])]
+    public function testFullBarrierScanStartsWithTheLeaderWhenRoutePreparationFinishes(int $remaining): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop, $remaining): void {
+                $this->mesh->leader = self::SELF;
+                // The second portion pays for the remaining routes and completion of the preparation.
+                for ($i = 1; $i <= 63 - $remaining; ++$i) {
+                    $this->mesh->connect("slave-{$i}", NodeRole::Slave);
+                }
+                $this->coordinator->onBecameLeader();
+                $this->coordinator->dispatchSlaveSyncReady();
+                self::assertSame(32, $this->mesh->workingSessionReads);
+
+                $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
+                $loop->tick();
+                $this->coordinator->dispatchSlaveSyncReady();
+                $pending = new ReflectionProperty(ClusterProtectedMode::class, 'scanPending')->getValue($this->coordinator);
+                self::assertSame($remaining === 0 ? [] : [self::SELF => true], $pending);
+                self::assertSame(0, $this->mesh->pictureReads);
+
+                $this->drainNative($loop);
+                self::assertEqualsCanonicalizing($this->mesh->intent->target->barrierNodeIds, $this->coordinator->pendingNodeIds());
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testOneSlavesPositionedGenerationsShareTheNativeWorkBudget(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $alerts = $this->captureSlaveAlerts(function () use ($loop): void {
+                $this->withDaemonTruthSource(function () use ($loop): void {
+                    $this->promote();
+                    $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                    $timeout = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+                    for ($index = 1; $index <= 40; ++$index) {
+                        $this->releaseWithLatePosition("window-{$index}");
+                    }
+                    $this->drainNative($loop, $now);
+                    $timer = $this->catchUpTimer();
+                    self::assertSame($now + $timeout, $timer->getDeadline());
+
+                    $later = $this->releaseWithLatePosition('later-window');
+                    $this->drainNative($loop, $now + 1);
+                    $warned = fn (): int => count(array_filter(
+                        $this->catchUpRequests($this->coordinator)['node-b'],
+                        static fn (array $request): bool => $request['alerted'],
+                    ));
+                    self::assertCount(41, $this->catchUpRequests($this->coordinator)['node-b']);
+
+                    $seenByOtherOwner = null;
+                    $other = $loop->createReadyWork(static function () use (&$seenByOtherOwner, $warned): void {
+                        $seenByOtherOwner = $warned();
+                    });
+                    $other->markReady();
+                    $this->coordinator->onFreezeTopicChanged();
+                    $this->coordinator->dispatchSlaveSyncReady($now + $timeout);
+                    $firstPortion = $warned();
+                    self::assertSame(31, $firstPortion);
+                    $this->coordinator->dispatchSlaveSyncReady($now + $timeout);
+                    self::assertSame($firstPortion, $warned());
+                    self::assertNull($seenByOtherOwner);
+                    self::assertTrue($loop->hasReadyWork());
+
+                    $loop->tick();
+                    self::assertSame($firstPortion, $seenByOtherOwner);
+                    $this->drainNative($loop, $now + $timeout);
+                    self::assertSame(40, $warned());
+                    self::assertFalse($this->catchUpRequests($this->coordinator)['node-b'][$later]['alerted']);
+                    self::assertSame($now + 1 + $timeout, $timer->getDeadline());
+
+                    $this->coordinator->onFreezeTopicChanged();
+                    $this->drainNative($loop, $now + 1 + $timeout);
+                    self::assertSame(41, $warned());
+                    self::assertNull($timer->getDeadline());
+                });
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+        self::assertSame(
+            [...array_map(static fn (int $index): string => "window-{$index}", range(1, 40)), 'later-window'],
+            array_column(array_column($alerts, 'params'), ProtectedModeSlaveAlertMailTemplate::PARAM_OPERATION),
+        );
+    }
+
+    #[TestWith([false, false], 'proof completes last')]
+    #[TestWith([true, false], 'authority ends with the last proof')]
+    #[TestWith([false, true], 'copy survives the proof')]
+    public function testTheLastEvidenceOfAnAcceptedProofRetiresOnTheNativeBudget(bool $revoke, bool $copySurvives): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        $topic = new FreezeTopic(
+            fn (PeerNodeSession $held): bool => $this->mesh->freezeSession($held->nodeId) === $held,
+            static fn (): bool => true,
+        );
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop, $revoke, $copySurvives, $topic): void {
+                $issuers = array_map(static fn (int $number): string => "issuer-{$number}", range(1, 70));
+                $incoming = new FreezeIntent($this->mesh->term, null, array_fill_keys($issuers, 1));
+                $source = $this->mesh->connect('node-b', NodeRole::Master);
+                $copy = $topic->copyFor($source);
+                $copy->applySnapshot($source, new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture($incoming, null)));
+                $historical = WeakReference::create($incoming->releases);
+                $this->follow(null, $topic->freshPictureFor($source)->intent);
+                unset($incoming);
+                $this->mesh->receive($source, null);
+                $this->mesh->disconnect($source);
+                ++$this->mesh->term;
+                $this->promote();
+                $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+
+                $this->coordinator->onEnable(self::SELF, $this->directWindowData(initiatorNodeId: self::SELF));
+                $this->drainNative($loop, $now);
+                $successor = $this->mesh->intent->target;
+                self::assertTrue($successor->barrierClosed);
+                self::assertSame($historical->get(), $this->mesh->intent->releases);
+                $topic->publishIntent($this->mesh->intent);
+                $held = $this->mesh->connect('node-c', NodeRole::Slave);
+                $this->coordinator->onFreezeSessionReady($held);
+                $previous = 'f1:issuer-1:1';
+                $later = 'f1:issuer-2:1';
+                $unreleased = 'f1:issuer-1:2';
+                foreach ([$previous, $unreleased] as $generation) {
+                    $this->coordinator->onFreezeIntentPositioned($held, new FreezeIntentPosition($this->mesh->term, $generation, 'earlier'));
+                }
+                $peers = new ReflectionProperty(ClusterProtectedMode::class, 'catchUpPeers')->getValue($this->coordinator);
+                self::assertNotNull($peers->peer($held->nodeId)->generation($previous));
+                $fact = new FreezeApplied($successor->descriptor->freezeId, $successor->phase, true);
+                $this->mesh->receive($held, null, $fact);
+                $this->coordinator->onFreezeAppliedAccepted($held, $fact);
+                $this->coordinator->onFreezeIntentPositioned($held, new FreezeIntentPosition($this->mesh->term, $later, 'later'));
+                $this->coordinator->onDisable(self::SELF, 'index', null);
+                $topic->publishIntent($this->mesh->intent);
+                $restarted = $this->mesh->connect('node-b', NodeRole::Master);
+                self::assertSame($copy, $topic->copyFor($restarted));
+                $replacement = new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null));
+                if (!$copySurvives) {
+                    $copy->applySnapshot($restarted, $replacement);
+                }
+                self::assertNotNull($historical->get());
+                if ($revoke) {
+                    $this->coordinator->onLostLeadership();
+                }
+
+                $loop->tick();
+                $this->coordinator->dispatchSlaveSyncReady($now);
+                if (!$revoke) {
+                    $peer = $peers->peer($held->nodeId);
+                    self::assertNull($peer->generation($previous));
+                    self::assertNotNull($peer->generation($unreleased));
+                    self::assertNotNull($peer->generation($later));
+                }
+                self::assertFalse($topic->hasDelivery());
+                if ($copySurvives) {
+                    self::assertNotNull($historical->get());
+                    $copy->applySnapshot($restarted, $replacement);
+                    self::assertNull($historical->get());
+                    $work = new ReflectionProperty(FreezeTopic::class, 'retirements')->getValue($topic);
+                    $retirement = $work->bottom();
+                    foreach ([32, 64] as $position) {
+                        $loop->tick();
+                        self::assertSame($position, $retirement->key());
+                    }
+                    $loop->tick();
+                    self::assertFalse($retirement->valid());
+                    return;
+                }
+                self::assertNull($historical->get());
+                $work = new ReflectionProperty(ClusterProtectedMode::class, 'diagnosticWork')->getValue($this->coordinator);
+                $retirement = $work->bottom();
+                $first = $retirement->key();
+                self::assertGreaterThan(0, $first);
+                self::assertLessThan(32, $first);
+
+                $seen = null;
+                $loop->createReadyWork(static function () use (&$seen, $retirement): void {
+                    $seen = $retirement->key();
+                })->markReady();
+                $loop->tick();
+                $this->coordinator->dispatchSlaveSyncReady($now);
+                self::assertSame($first, $seen);
+                self::assertTrue($retirement->valid());
+                self::assertGreaterThan($first, $retirement->key());
+                self::assertLessThanOrEqual(32, $retirement->key() - $first);
+                $this->drainNative($loop, $now);
+                self::assertFalse($retirement->valid());
+            });
+        } finally {
+            $topic->retireDelivery();
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testLateSlaveAdmissionPreparesTheExpandedOpenRosterAcrossDispatches(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->mesh->leader = self::SELF;
+                for ($i = 1; $i <= 70; ++$i) {
+                    $this->mesh->connect("slave-{$i}", NodeRole::Slave);
+                }
+                $this->coordinator->onBecameLeader();
+                $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
+                $this->drainNative($loop);
+                $original = $this->mesh->intent;
+                $late = $this->mesh->connect('late-slave', NodeRole::Slave);
+                $this->coordinator->onFreezeSessionReady($late);
+                $this->coordinator->onFreezeSessionReady($late);
+                self::assertSame($original, $this->mesh->intent);
+
+                $this->mesh->pictureReads = 0;
+                $this->coordinator->dispatchSlaveSyncReady();
+                self::assertSame($original, $this->mesh->intent);
+                $loop->tick();
+                $this->coordinator->dispatchSlaveSyncReady();
+                self::assertSame($original, $this->mesh->intent);
+                self::assertSame(0, $this->mesh->pictureReads);
+
+                $this->drainNative($loop);
+                self::assertSame([...$original->target->barrierNodeIds, 'late-slave'], $this->mesh->intent->target->barrierNodeIds);
+                self::assertFalse($this->mesh->intent->target->barrierClosed);
+                self::assertContains('late-slave', $this->coordinator->pendingNodeIds());
+
+                // An unchanged result needs one visit per peer and generation, with no second comparison walk.
+                $changes = 0;
+                $this->coordinator->setChangeWake(static function () use (&$changes): void {
+                    ++$changes;
+                });
+                $this->mesh->pictureReads = 0;
+                $this->coordinator->onFreezeTopicChanged();
+                $this->drainNative($loop);
+                self::assertSame(142, $this->mesh->pictureReads);
+                self::assertSame(0, $changes);
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testCancelingAnOpenExpansionRetiresTheLastOriginalRosterInPortions(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->mesh->leader = self::SELF;
+                $this->mesh->connect('node-b', NodeRole::Master);
+                $slaves = [];
+                for ($i = 1; $i <= 70; ++$i) {
+                    $slaves[] = $this->mesh->connect("slave-{$i}", NodeRole::Slave);
+                }
+                $this->coordinator->onBecameLeader();
+                $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
+                $this->drainNative($loop);
+                $positioned = $this->mesh->intent;
+                $freeze = $positioned->target->descriptor;
+                $original = WeakReference::create($positioned->target->roster);
+                $late = $this->mesh->connect('late-slave', NodeRole::Slave);
+                $this->coordinator->onFreezeSessionReady($late);
+                $this->coordinator->dispatchSlaveSyncReady();
+                $extension = new ReflectionProperty(ClusterProtectedMode::class, 'rosterExtension')->getValue($this->coordinator);
+                self::assertTrue($extension->valid());
+                self::assertSame(32, $extension->key());
+
+                foreach ([...$slaves, $late] as $slave) {
+                    $this->mesh->disconnect($slave);
+                }
+                $this->coordinator->onDisable(self::SELF, $freeze->initiatorAgentType, $freeze->initiatorAgentIndex);
+                self::assertNull($this->mesh->intent->target);
+                self::assertTrue($this->mesh->intent->allowsRelease($freeze->freezeId));
+                self::assertNull($this->coordinator->quiesceNodeIds());
+                unset($positioned, $extension);
+                self::assertNotNull($original->get());
+
+                $work = new ReflectionProperty(ClusterProtectedMode::class, 'diagnosticWork')->getValue($this->coordinator);
+                for ($pass = 0; $pass < 20 && $original->get() !== null; ++$pass) {
+                    $loop->tick();
+                    $this->coordinator->dispatchSlaveSyncReady();
+                }
+                self::assertNull($original->get());
+                self::assertFalse($work->isEmpty());
+                $retirement = $work->top();
+                self::assertSame('releaseNodes', (new ReflectionGenerator($retirement))->getFunction()->getName());
+                $before = $retirement->key();
+                self::assertLessThan(32, $before);
+                $loop->tick();
+                $this->coordinator->dispatchSlaveSyncReady();
+                self::assertTrue($retirement->valid());
+                self::assertGreaterThan($before, $retirement->key());
+                self::assertLessThanOrEqual(32, $retirement->key() - $before);
+                $this->drainNative($loop);
+                self::assertFalse($retirement->valid());
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testOverdueSlaveMailUsesTheOfflineNameAndPortionsTheConfiguredRecipients(): void
+    {
+        $loop = new EventLoop();
+        $recipients = array_map(static fn (int $number): string => "operator-{$number}@example.com", range(1, 40));
+        try {
+            $alerts = $this->captureSlaveAlerts(function (Closure $queued) use ($loop): void {
+                $this->withDaemonTruthSource(function () use ($loop, $queued): void {
+                    $registry = Hilos::$cluster->registry();
+                    for ($i = 1; $i <= 70; ++$i) {
+                        $registry->recordPeer(NodeIdentity::of("node-{$i}", "Node {$i}", NodeRole::Master, []), 100);
+                    }
+                    $registry->merge(NodeIdentity::of('node-b', 'Offline slave', NodeRole::Slave, []), false, 100);
+                    $this->coordinator->attachSlaveSyncEventLoop($loop);
+                    $this->promote();
+                    $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                    $generation = $this->releaseWithLatePosition('site_reopening');
+                    $this->drainNative($loop, $now);
+                    $due = $this->catchUpTimer()->getDeadline();
+                    $this->coordinator->onFreezeTopicChanged();
+                    $this->coordinator->dispatchSlaveSyncReady($due);
+                    self::assertTrue($this->catchUpRequests($this->coordinator)['node-b'][$generation]['alerted']);
+                    self::assertGreaterThan(0, $queued());
+                    self::assertLessThanOrEqual(32, $queued());
+                    self::assertTrue($loop->hasReadyWork());
+                    $this->drainNative($loop, $due);
+                });
+            }, implode(',', $recipients));
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+        self::assertSame($recipients, array_column($alerts, 'to'));
+        foreach ($alerts as $alert) {
+            self::assertSame('Offline slave', $alert['params'][ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_NAME]);
+            self::assertSame(
+                ProtectedModeSlaveAlertMailTemplate::REASON_SYNC_OVERDUE,
+                $alert['params'][ProtectedModeSlaveAlertMailTemplate::PARAM_REASON],
+            );
+        }
+    }
+
+    public function testPromotionPaysForWorkingRoutesBeforeReadingTheirPictures(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->mesh->leader = self::SELF;
+                for ($i = 1; $i <= 70; ++$i) {
+                    $this->mesh->connect("peer-{$i}", NodeRole::Master);
+                }
+                $this->coordinator->onBecameLeader();
+                self::assertSame(0, $this->mesh->workingSessionReads);
+                $this->coordinator->dispatchSlaveSyncReady();
+                self::assertSame(32, $this->mesh->workingSessionReads);
+                self::assertSame(0, $this->mesh->pictureReads);
+
+                $this->drainNative($loop);
+                self::assertSame(70, $this->mesh->workingSessionReads);
+                self::assertSame(70, $this->mesh->pictureReads);
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testTheNextGenerationDoesNotInheritAnUnvisitedPeerFromTheOldPortion(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->mesh->leader = self::SELF;
+            for ($i = 1; $i <= 32; ++$i) {
+                $this->mesh->connect("peer-{$i}", NodeRole::Master);
+            }
+            $absent = $this->mesh->connect('node-b', NodeRole::Master);
+            $this->coordinator->onBecameLeader();
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $first = $this->mesh->intent->target->descriptor->freezeId;
+            $this->report($absent, $first, StateProtectedModeRuntime::PHASE_VERIFYING);
+
+            $this->mesh->disconnect($absent);
+            $this->coordinator->onFreezeTopicChanged();
+            $this->coordinator->tickSlaveSync(101);
+            $this->coordinator->onDisable('node-b', 'index', null);
+            $this->coordinator->onEnable(self::SELF, $this->directWindowData(initiatorNodeId: self::SELF));
+            self::assertNotContains('node-b', $this->mesh->intent->target->barrierNodeIds);
+            $this->step(101);
+
+            $this->mesh->positioned = false;
+            $fresh = $this->mesh->connect('node-b', NodeRole::Master);
+            $this->coordinator->onFreezeSessionReady($fresh);
+            $this->report($fresh, $first, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+            $requests = $this->catchUpRequests($this->coordinator);
+            self::assertArrayNotHasKey('node-b', $requests);
+        });
+    }
+
+    public function testTheCatchUpWarningUsesTheSlaveRoleLearnedAfterTheFirstPortion(): void
+    {
+        $alerts = $this->captureSlaveAlerts(function (): void {
+            $this->withDaemonTruthSource(function (): void {
+                $phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+                $target = new FreezeTarget($phase, StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, true,
+                    ['node-c'], $this->freeze(), new FreezeWindowSnapshot([], [], 0, []));
+                $this->follow($target);
+                $this->mesh->disconnect($this->mesh->freezeSession('node-b'));
+                ++$this->mesh->term;
+                $this->promote(array_map(static fn (int $i): string => "peer-{$i}", range(1, 32)));
+                $this->step();
+                $now = 200 + Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+                $this->coordinator->tickSlaveSync($now);
+                $this->coordinator->onFreezeSessionReady($this->mesh->connect('node-c', NodeRole::Slave));
+                $this->step($now);
+                $this->step($now);
+            });
+        });
+        self::assertCount(1, $alerts);
+        self::assertSame('node-c', $alerts[0]['params'][ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_ID]);
+    }
+
+    public function testEndingTheSessionDuringCircleSendKeepsItsOriginalCatchUpDeadline(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->promote(['node-b']);
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $selected = $this->mesh->freezeSession('node-b');
+            $generation = $this->mesh->intent->target->descriptor->freezeId;
+            $phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+            $this->report($selected, $generation, $phase);
+            $late = $this->mesh->connect('node-c', NodeRole::Master);
+            $this->coordinator->onFreezeSessionReady($late);
+            $this->coordinator->onFreezeIntentPositioned($late, $this->mesh->intent->position);
+            $this->step(101);
+
+            $original = $this->catchUpRequests($this->coordinator)['node-c'] ?? null;
+            self::assertIsArray($original);
+            self::assertSame([$generation], array_keys($original));
+            $this->coordinator->onCircle('node-b', 'index', null, new VerifierCircleSnapshot(0, []));
+            $this->mesh->receive($late, null, new FreezeApplied($generation, $phase, true));
+            $this->mesh->onDirectCircle = function (PeerNodeSession $held) use ($late): void {
+                if ($held === $late) {
+                    $this->mesh->disconnect($held);
+                    $this->coordinator->onFreezeTopicChanged();
+                }
+            };
+            $this->step(102);
+            self::assertNull($this->mesh->freezeSession('node-c'));
+            self::assertSame($original, $this->catchUpRequests($this->coordinator)['node-c'] ?? null);
+        });
+    }
+
+    #[TestWith([NodeRole::Slave], 'slave mail and warning')]
+    #[TestWith([NodeRole::Master], 'master warning')]
+    public function testReleaseRetainsThePendingGenerationAcrossOldAppliedAndFreshSessions(NodeRole $role): void
+    {
+        $loop = new EventLoop();
+        $rebound = new EventLoop();
+        $previousLogFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+        $previousLevel = Logger::writeLevel();
+        Logger::resetLogFile();
+        Logger::setWriteLevel(LogLevel::Warning);
+        ob_start();
+        try {
+            $alerts = $this->captureSlaveAlerts(function () use ($role, $loop, $rebound): void {
+                $this->withDaemonTruthSource(function () use ($role, $loop, $rebound): void {
+                    $this->exercisePendingRelease($role, $loop, $rebound);
+                });
+            });
+        } finally {
+            ob_end_clean();
+            if ($previousLogFile !== null) {
+                Logger::setLogFile($previousLogFile);
+            }
+            Logger::setWriteLevel($previousLevel);
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+            $rebound->close();
+        }
+        if ($role === NodeRole::Master) {
+            self::assertSame([], $alerts);
+            return;
+        }
+        self::assertCount(2, $alerts);
+        $release = $alerts[0]['params'];
+        self::assertSame('node-b', $release[ProtectedModeSlaveAlertMailTemplate::PARAM_NODE_ID]);
+        self::assertSame('sync-overdue', $release[ProtectedModeSlaveAlertMailTemplate::PARAM_REASON]);
+        self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $release[ProtectedModeSlaveAlertMailTemplate::PARAM_PHASE]);
+        self::assertSame('manual_maintenance', $release[ProtectedModeSlaveAlertMailTemplate::PARAM_OPERATION]);
+        self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $alerts[1]['params'][ProtectedModeSlaveAlertMailTemplate::PARAM_PHASE]);
+    }
+
+    public function testAnOldInactiveFactLeavesAnObservedOccupiedGenerationAvailableForRelease(): void
+    {
+        $this->withDaemonTruthSource(function (): void {
+            $this->mesh->leader = self::SELF;
+            $held = $this->mesh->connect('node-b', NodeRole::Slave);
+            $this->coordinator->onBecameLeader();
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $first = $this->mesh->intent->target->descriptor->freezeId;
+            $this->report($held, $first, StateProtectedModeRuntime::PHASE_VERIFYING);
+            $this->coordinator->onDisable('node-b', 'index', null);
+            $this->report($held, $first, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+
+            $this->coordinator->onEnable('node-b', $this->directWindowData());
+            $second = $this->mesh->intent->target->descriptor->freezeId;
+            $this->report($held, $second, StateProtectedModeRuntime::PHASE_VERIFYING);
+            self::assertSame([], $this->catchUpRequests($this->coordinator));
+
+            $this->mesh->disconnect($held);
+            $fresh = $this->mesh->connect('node-b', NodeRole::Slave);
+            $this->coordinator->onFreezeSessionReady($fresh);
+            $this->coordinator->onDisable('node-b', 'index', null);
+            $this->report($fresh, $first, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+            self::assertSame([$second], array_keys($this->catchUpRequests($this->coordinator)['node-b'] ?? []));
+            $this->report($fresh, $second, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+            self::assertSame([], $this->catchUpRequests($this->coordinator));
+        });
+    }
+
+    public function testNativeAppliedCancelsTheNearestThenTheLastDeadline(): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop): void {
+                $this->mesh->leader = self::SELF;
+                $first = $this->mesh->connect('node-b', NodeRole::Slave);
+                $this->coordinator->onBecameLeader();
+                $this->coordinator->onEnable('node-b', $this->directWindowData());
+                $generation = $this->mesh->intent->target->descriptor->freezeId;
+                $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $timeout = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+                $this->coordinator->dispatchSlaveSyncReady($now);
+                $timer = $this->catchUpTimer();
+                self::assertSame($now + $timeout, $timer->getDeadline());
+
+                $last = $this->mesh->connect('node-c', NodeRole::Master);
+                $this->coordinator->onFreezeSessionReady($last);
+                $this->coordinator->onFreezeIntentPositioned($last, $this->mesh->intent->position);
+                $this->coordinator->dispatchSlaveSyncReady($now + 1);
+                self::assertSame($now + $timeout, $timer->getDeadline());
+
+                $this->mesh->receive($first, null, new FreezeApplied($generation, StateProtectedModeRuntime::PHASE_VERIFYING, true));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->coordinator->dispatchSlaveSyncReady($now + 2);
+                self::assertSame($now + 1 + $timeout, $timer->getDeadline());
+
+                $this->mesh->receive($last, null, new FreezeApplied($generation, StateProtectedModeRuntime::PHASE_VERIFYING, true));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->drainNative($loop);
+                self::assertNull($timer->getDeadline());
+                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param bool $firstAlreadyWarned Whether the first release warned before the next position
+     */
+    #[TestWith([false], 'original deadline still pending')]
+    #[TestWith([true], 'original warning already sent')]
+    public function testPositionedReleasesWarnAtTheirOwnDeadlines(bool $firstAlreadyWarned): void
+    {
+        $loop = new EventLoop();
+        $previousLogFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+        $previousLevel = Logger::writeLevel();
+        Logger::resetLogFile();
+        Logger::setWriteLevel(LogLevel::Warning);
+        ob_start();
+        try {
+            $alerts = $this->captureSlaveAlerts(function () use ($loop, $firstAlreadyWarned): void {
+                $this->withDaemonTruthSource(function () use ($loop, $firstAlreadyWarned): void {
+                    $this->coordinator->attachSlaveSyncEventLoop($loop);
+                    $timeout = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+                    $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND - 3 * $timeout;
+                    $first = $this->releaseWithPendingSlave($now);
+                    $firstDeadline = $now + $timeout;
+                    $timer = $this->catchUpTimer();
+                    self::assertSame($firstDeadline, $timer->getDeadline());
+
+                    if ($firstAlreadyWarned) {
+                        $loop->tick();
+                        $this->coordinator->dispatchSlaveSyncReady($firstDeadline);
+                        self::assertNull($timer->getDeadline());
+                    }
+                    $nextVisit = $firstAlreadyWarned ? $firstDeadline + 3 : $now + 4;
+                    $next = $this->releaseWithLatePosition('site_reopening', $nextVisit - 1);
+                    $nextDeadline = $nextVisit + $timeout;
+                    $this->coordinator->dispatchSlaveSyncReady($nextVisit);
+                    self::assertSame($firstAlreadyWarned ? $nextDeadline : $firstDeadline, $timer->getDeadline());
+
+                    if (!$firstAlreadyWarned) {
+                        $loop->tick();
+                        $this->coordinator->dispatchSlaveSyncReady($firstDeadline);
+                        self::assertSame($nextDeadline, $timer->getDeadline());
+                    }
+                    self::assertSame(1, substr_count((string) ob_get_contents(), 'sync-overdue'));
+                    self::assertStringContainsString(
+                        "node 'node-b' generation '{$first}' phase 'inactive': sync-overdue",
+                        (string) ob_get_contents(),
+                    );
+
+                    $loop->tick();
+                    self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
+                    $this->coordinator->dispatchSlaveSyncReady($nextDeadline);
+                    self::assertNull($timer->getDeadline());
+                    self::assertStringContainsString(
+                        "node 'node-b' generation '{$next}' phase 'inactive': sync-overdue",
+                        (string) ob_get_contents(),
+                    );
+                    $this->coordinator->onFreezeTopicChanged();
+                    $this->coordinator->dispatchSlaveSyncReady($nextDeadline + 1);
+                    self::assertSame(2, substr_count((string) ob_get_contents(), 'sync-overdue'));
+                });
+            });
+        } finally {
+            ob_end_clean();
+            if ($previousLogFile !== null) {
+                Logger::setLogFile($previousLogFile);
+            }
+            Logger::setWriteLevel($previousLevel);
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+        self::assertSame(
+            ['manual_maintenance', 'site_reopening'],
+            array_column(array_column($alerts, 'params'), ProtectedModeSlaveAlertMailTemplate::PARAM_OPERATION),
+        );
+    }
+
+    /**
+     * @param bool $positionThird Whether the same peer gets another position before the first visit
+     */
+    #[TestWith([false], 'two releases')]
+    #[TestWith([true], 'three releases')]
+    public function testFreshInactiveSettlesOnlyItsReleasedGeneration(bool $positionThird): void
+    {
+        $loop = new EventLoop();
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        try {
+            $this->withDaemonTruthSource(function () use ($loop, $positionThird): void {
+                $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $timeout = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+                $first = $this->releaseWithPendingSlave($now);
+                $timer = $this->catchUpTimer();
+                self::assertSame($now + $timeout, $timer->getDeadline());
+                $next = $this->releaseWithLatePosition('site_reopening', $now + 2);
+                $third = $positionThird ? $this->releaseWithLatePosition('site_maintenance') : null;
+
+                $fresh = $this->mesh->connect('node-b', NodeRole::Slave);
+                $this->coordinator->onFreezeSessionReady($fresh);
+                $this->mesh->receive($fresh, null, new FreezeApplied($first, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->coordinator->dispatchSlaveSyncReady($now + 3);
+                self::assertSame($now + 3 + $timeout, $timer->getDeadline());
+
+                $this->mesh->receive($fresh, null, new FreezeApplied($next, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+                $this->coordinator->onFreezeTopicChanged();
+                $this->coordinator->dispatchSlaveSyncReady($now + 4);
+                if ($third !== null) {
+                    self::assertSame($now + 3 + $timeout, $timer->getDeadline());
+                    $this->mesh->receive($fresh, null, new FreezeApplied($third, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+                    $this->coordinator->onFreezeTopicChanged();
+                    $this->coordinator->dispatchSlaveSyncReady($now + 5);
+                }
+                self::assertNull($timer->getDeadline());
+                self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+                self::assertFalse($loop->hasReadyWork());
+            });
+        } finally {
+            $this->coordinator->detachSlaveSyncEventLoop();
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param float $now First observation of the selected slave
+     * @return string Released generation still owed by the slave
+     */
+    private function releaseWithPendingSlave(float $now): string
+    {
+        $this->mesh->leader = self::SELF;
+        $held = $this->mesh->connect('node-b', NodeRole::Slave);
+        $this->coordinator->onBecameLeader();
+        $this->coordinator->onEnable(self::SELF, $this->directWindowData(initiatorNodeId: self::SELF));
+        $generation = $this->mesh->intent->target->descriptor->freezeId;
+        $this->coordinator->dispatchSlaveSyncReady($now);
+        $this->coordinator->onDisable(self::SELF, 'index', null);
+        $this->mesh->disconnect($held);
+        $this->coordinator->onFreezeTopicChanged();
+        $this->coordinator->dispatchSlaveSyncReady($now + 1);
+        return $generation;
+    }
+
+    /**
+     * @param string $operation Operation protected by the next direct window
+     * @param ?float $closeAt Optional pass to close the target before the late peer arrives
+     * @return string Released generation whose position was assigned to the returning slave
+     */
+    private function releaseWithLatePosition(string $operation, ?float $closeAt = null): string
+    {
+        $this->coordinator->onEnable(self::SELF, $this->directWindowData($operation, initiatorNodeId: self::SELF));
+        if ($closeAt !== null) {
+            $this->coordinator->dispatchSlaveSyncReady($closeAt);
+            self::assertTrue($this->mesh->intent->target->barrierClosed);
+        }
+        $intent = $this->mesh->intent;
+        $generation = $intent->target->descriptor->freezeId;
+        self::assertNotContains('node-b', $intent->target->barrierNodeIds);
+        $held = $this->mesh->connect('node-b', NodeRole::Slave);
+        $this->coordinator->onFreezeSessionReady($held);
+        $this->coordinator->onFreezeIntentPositioned($held, $intent->position);
+        $this->coordinator->onDisable(self::SELF, 'index', null);
+        self::assertNull($this->mesh->intent->target);
+        self::assertTrue($this->mesh->intent->allowsRelease($generation));
+        $this->mesh->disconnect($held);
+        $this->coordinator->onFreezeTopicChanged();
+        return $generation;
+    }
+
+    public function testMissedBarrierEmailPrecedesTheNewLocalGeneration(): void
+    {
+        $alerts = $this->captureSlaveAlerts(function (): void {
+            $this->withDaemonTruthSource(function (): void {
+                $this->mesh->role = NodeRole::Slave;
+                $target = $this->target($this->freeze(), StateProtectedModeRuntime::PHASE_ACTIVE, closed: true);
+                $this->follow($target);
+                $this->follow($target);
+                $this->coordinator->onRosterStopped();
+                $this->step();
+                self::assertSame($target->descriptor->freezeId, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
+            });
+        });
+        self::assertCount(1, $alerts);
+        self::assertSame('missed-barrier', $alerts[0]['params']['reason']);
+        self::assertNull($alerts[0]['freezeId']);
+    }
+
+    /**
+     * @param NodeRole $role Peer whose release is outstanding
+     * @param EventLoop $loop Original native binding
+     * @param EventLoop $rebound Binding that must keep the original clock
+     */
+    private function exercisePendingRelease(NodeRole $role, EventLoop $loop, EventLoop $rebound): void
+    {
+        $this->mesh->leader = self::SELF;
+        $held = $this->mesh->connect('node-b', $role);
+        $this->coordinator->onBecameLeader();
+        $this->coordinator->onEnable('node-b', $this->directWindowData());
+        $first = $this->mesh->intent->target->descriptor->freezeId;
+        $this->report($held, $first, StateProtectedModeRuntime::PHASE_VERIFYING);
+        $this->coordinator->onDisable('node-b', 'index', null);
+        $this->report($held, $first, StateProtectedModeRuntime::PHASE_INACTIVE, false);
+
+        $this->coordinator->attachSlaveSyncEventLoop($loop);
+        $this->coordinator->onEnable('node-b', $this->directWindowData());
+        $second = $this->mesh->intent->target->descriptor->freezeId;
+        self::assertNotSame($first, $second);
+        $timeout = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT]->int();
+        // Stage both rounds on the observation clock, with both native deadlines already due to libevent.
+        $deadline = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND - $timeout - 4;
+        $this->coordinator->dispatchSlaveSyncReady($deadline - $timeout);
+        $timer = $this->catchUpTimer();
+        self::assertSame($deadline, $timer->getDeadline());
+
+        $this->coordinator->onDisable('node-b', 'index', null);
+        $this->coordinator->dispatchSlaveSyncReady($deadline - 3);
+        self::assertNull($this->mesh->intent->target);
+        self::assertSame($first, $this->mesh->freezePicture($held)?->applied?->freezeId);
+        self::assertSame($deadline, $timer->getDeadline(), 'The older applied cannot settle this release');
+        $this->mesh->disconnect($held);
+        $this->coordinator->onFreezeTopicChanged();
+        $this->coordinator->dispatchSlaveSyncReady($deadline - 2);
+        self::assertSame($deadline, $timer->getDeadline());
+        $reconnected = $this->mesh->connect('node-b', $role);
+        $this->coordinator->onFreezeSessionReady($reconnected);
+        $this->mesh->receive($reconnected, null, new FreezeApplied($first, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+        $this->coordinator->dispatchSlaveSyncReady($deadline - 2);
+        self::assertSame($deadline, $timer->getDeadline());
+        $this->mesh->disconnect($reconnected);
+
+        $this->coordinator->attachSlaveSyncEventLoop($rebound);
+        $this->coordinator->dispatchSlaveSyncReady($deadline - 1);
+        self::assertNull($timer->getDeadline());
+        self::assertSame($deadline, $this->catchUpTimer()->getDeadline());
+        self::assertStringNotContainsString('sync-overdue', (string) ob_get_contents());
+        $loop->tick();
+        self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+        $rebound->tick();
+        self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
+        self::assertStringNotContainsString('sync-overdue', (string) ob_get_contents());
+        $this->coordinator->dispatchSlaveSyncReady($deadline);
+        self::assertStringContainsString("node 'node-b' generation '{$second}' phase 'inactive': sync-overdue", (string) ob_get_contents());
+        self::assertSame(1, substr_count((string) ob_get_contents(), 'sync-overdue'));
+        self::assertNull($this->catchUpTimer()->getDeadline());
+
+        $fresh = $this->mesh->connect('node-b', $role);
+        $this->coordinator->onFreezeSessionReady($fresh);
+        $this->mesh->receive($held, null, new FreezeApplied($second, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+        $this->mesh->receive($fresh, null, new FreezeApplied($first, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+        $this->coordinator->dispatchSlaveSyncReady($deadline + 1);
+        self::assertSame([$second], array_keys($this->catchUpRequests($this->coordinator)['node-b'] ?? []));
+        self::assertNull($this->catchUpTimer()->getDeadline());
+        self::assertSame(1, substr_count((string) ob_get_contents(), 'sync-overdue'));
+
+        $this->mesh->receive($fresh, null, new FreezeApplied($second, StateProtectedModeRuntime::PHASE_INACTIVE, false));
+        $this->coordinator->onFreezeTopicChanged();
+        $this->coordinator->dispatchSlaveSyncReady($deadline + 2);
+        self::assertSame([], $this->catchUpRequests($this->coordinator));
+        self::assertNull($this->catchUpTimer()->getDeadline());
+
+        $this->coordinator->onEnable('node-b', $this->directWindowData());
+        $third = $this->mesh->intent->target->descriptor->freezeId;
+        self::assertNotSame($second, $third);
+        $this->coordinator->dispatchSlaveSyncReady($deadline + 3);
+        $nextDeadline = $deadline + 3 + $timeout;
+        self::assertSame($nextDeadline, $this->catchUpTimer()->getDeadline());
+        self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
+        $rebound->tick();
+        self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
+        $this->coordinator->dispatchSlaveSyncReady($nextDeadline);
+        self::assertStringContainsString("node 'node-b' generation '{$third}' phase 'verifying': sync-overdue", (string) ob_get_contents());
+        self::assertSame(2, substr_count((string) ob_get_contents(), 'sync-overdue'));
+    }
+
+    /** @return EventLoopTimer Native handle for the current catch-up binding */
+    private function catchUpTimer(): EventLoopTimer
+    {
+        return new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncTimer')->getValue($this->coordinator);
+    }
+
+    /**
+     * @param EventLoop $loop Native ready queue without a real-time expiry wait
+     * @param ?float $now Explicit monotonic time for the portions, or null for the process clock
+     */
+    private function drainNative(EventLoop $loop, ?float $now = null): void
+    {
+        for ($pass = 0; $pass < 20; ++$pass) {
+            $loop->tick();
+            $this->coordinator->dispatchSlaveSyncReady($now);
+            if (!$loop->hasReadyWork() && !$this->coordinator->hasSlaveSyncReadyWork()) {
+                return;
+            }
+        }
+        self::fail('Finite freeze work did not settle into an external wait');
+    }
+
+    /**
+     * @param callable(Closure(): int): void $work Machine path with a counter for real raw-mail calls
+     * @param string $recipients Raw configured alert recipient list
+     * @return list<array{params: array<string, mixed>, freezeId: ?string, to: string}> Mail and identity at each send
+     */
+    private function captureSlaveAlerts(callable $work, string $recipients = 'ops@example.com'): array
+    {
+        $previousMail = Hilos::$mail;
+        $previousDatabase = Hilos::$db;
+        $previousRecipients = getenv(EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name);
+        putenv(EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . '=' . $recipients);
+        $sent = [];
+        $mailer = $this->getMockBuilder(HilosMailer::class)->onlyMethods(['send'])->getMock();
+        $mailer->method('send')->willReturnCallback(static function (EmailMessage|MailSendSignalData $message) use (&$sent): void {
+            $sent[] = ['params' => $message->params, 'freezeId' => Hilos::$rt->hilosProtectedModeRuntime->freezeId, 'to' => $message->to];
+        });
+        Hilos::$mail = $mailer;
+        Hilos::$db = null;
+        try {
+            $work(static function () use (&$sent): int {
+                return count($sent);
+            });
+            $this->assertNull(Hilos::$db);
+        } finally {
+            Hilos::$mail = $previousMail;
+            Hilos::$db = $previousDatabase;
+            putenv($previousRecipients === false ? EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name
+                : EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . '=' . $previousRecipients);
+        }
+        return $sent;
     }
 
     public function testNativeQueuedCallbacksDoNotRetainADiscardedCoordinator(): void
@@ -280,1015 +2486,189 @@ final class ClusterProtectedModeTest extends TestCase
         }
     }
 
-    public function testNativeAckCancelsEarliestThenLastDeadlineAndASettledRequestStartsFresh(): void
+    public function testFollowerRequestEnableWithoutKnownLeaderDeliversRefusalLocally(): void
     {
-        $loop = new EventLoop();
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = ['first', 'last'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        try {
-            $this->drainSlaveSync($loop);
-            $requests = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncRequests');
-            $pending = $requests->getValue($this->coordinator);
-            $mono = hrtime(true) / 1e9;
-            $pending['first']['deadline'] = $mono + 10.0;
-            $pending['last']['deadline'] = $mono + 20.0;
-            $requests->setValue($this->coordinator, $pending);
-            $this->coordinator->noteSlaveSyncChanged();
-            $this->drainSlaveSync($loop);
-            $timer = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncTimer')->getValue($this->coordinator);
-            self::assertSame($mono + 10.0, $timer->getDeadline());
-            foreach (['first', 'last'] as $nodeId) {
-                $frame = $this->mesh->syncs[$nodeId];
-                $this->coordinator->onSynced($nodeId, new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-                $this->drainSlaveSync($loop);
-                self::assertSame($nodeId === 'first' ? $mono + 20.0 : null, $timer->getDeadline());
-            }
-            self::assertSame([], $requests->getValue($this->coordinator));
-            $this->coordinator->onSlaveConnected('first');
-            $this->drainSlaveSync($loop);
-            $fresh = $requests->getValue($this->coordinator)['first'];
-            self::assertFalse($fresh['alerted']);
-            self::assertGreaterThan($mono + 20.0, $fresh['deadline']);
-            self::assertNotSame($pending['first']['frame'], $fresh['frame']);
-            $this->coordinator->onLostLeadership();
-            self::assertNull($timer->getDeadline());
-            $this->drainSlaveSync($loop);
-            self::assertSame([], $requests->getValue($this->coordinator));
-        } finally {
-            $this->coordinator->detachSlaveSyncEventLoop();
-            $loop->close();
+        $this->mesh->leader = null;
+
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+
+        $this->assertSame([], $this->mesh->calls);
+        $this->assertSame([
+            [
+                'agentType' => 'backup',
+                'agentIndex' => '0',
+                'reason' => ProtectedModeRefusalCopy::NO_LEADER,
+            ],
+        ], $this->relay->refusedCalls);
+    }
+
+    public function testFollowerInitiatorNodeRelaysRefusedFromLeaderToLocalRelay(): void
+    {
+        $this->mesh->leader = 'node-x';
+        $held = $this->mesh->connect('node-x', NodeRole::Master);
+
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+        $this->assertSame([['sendEnable', 'node-x']], $this->mesh->calls);
+
+        $this->coordinator->onRefused($held, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+        $this->coordinator->onRefused($held, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+
+        $this->assertSame([
+            [
+                'agentType' => 'backup',
+                'agentIndex' => '0',
+                'reason' => ProtectedModeRefusalCopy::FOREIGN_FREEZE,
+            ],
+        ], $this->relay->refusedCalls);
+    }
+
+    #[TestWith([false], 'leader route survives quorum loss')]
+    #[TestWith([true], 'logical session has no working writer')]
+    public function testFollowerRequiresAWorkingLeaderSessionAndTermForEnable(bool $withoutWriter): void
+    {
+        $this->mesh->leader = 'node-x';
+        $this->mesh->connect('node-x', NodeRole::Master);
+        if ($withoutWriter) {
+            $this->mesh->hasWorkingWriter = false;
+        } else {
+            $this->mesh->term = null;
         }
+
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+
+        self::assertSame([], $this->mesh->calls);
+        self::assertSame([ProtectedModeRefusalCopy::NO_LEADER], array_column($this->relay->refusedCalls, 'reason'));
     }
 
-    public function testReentrantSyncSendAndStaleAckPreserveTheReplacementRequest(): void
+    #[TestWith([false], 'previous leader')]
+    #[TestWith([true], 'previous session to the same leader')]
+    public function testAnEarlierRefusalDoesNotConsumeTheNextEnable(bool $sameLeader): void
     {
-        $loop = new EventLoop();
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = ['slave'];
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->coordinator->onBecameLeader();
-        $old = null;
-        $this->mesh->onSyncSend = function (string $nodeId, PeerProtectedModeSyncDTO $frame) use (&$old): void {
-            $this->mesh->onSyncSend = null;
-            $old = $frame;
-            $this->coordinator->onSlaveConnected($nodeId);
-            $this->coordinator->onSynced($nodeId, new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-            $this->coordinator->dispatchSlaveSyncReady();
-        };
-        try {
-            $this->drainSlaveSync($loop);
-            $requests = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncRequests')->getValue($this->coordinator);
-            self::assertCount(1, $requests);
-            self::assertNotSame($old, $requests['slave']['frame']);
-            self::assertSame($this->mesh->syncs['slave'], $requests['slave']['frame']);
-            self::assertSame(2, $this->mesh->syncSends);
-            self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-        } finally {
-            $this->coordinator->detachSlaveSyncEventLoop();
-            $loop->close();
+        $this->mesh->leader = 'node-x';
+        $earlier = $this->mesh->connect('node-x', NodeRole::Master);
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+
+        if ($sameLeader) {
+            $this->mesh->disconnect($earlier);
+        } else {
+            $this->mesh->leader = 'node-y';
+            ++$this->mesh->term;
         }
+        $current = $this->mesh->connect($this->mesh->leader, NodeRole::Master);
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+        $this->coordinator->onRefused($earlier, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+        self::assertSame([], $this->relay->refusedCalls);
+
+        $this->coordinator->onRefused($current, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+        self::assertSame([ProtectedModeRefusalCopy::ANOTHER_OPERATION], array_column($this->relay->refusedCalls, 'reason'));
     }
 
-    /** @param string $change Authority or installed-link fact that invalidates the old round */
-    #[DataProvider('nativeDatabaseAuthorityChanges')]
-    public function testNativeLateDatabaseSuccessCannotCreditANewAuthorityOrLink(string $change): void
+    #[TestWith([false], 'two initiators in one term')]
+    #[TestWith([true], 'same session with a new term')]
+    public function testTheNextEnableWaitsForTheOutstandingReplyOnTheSameSession(bool $newTerm): void
     {
-        $loop = new EventLoop();
-        $this->executor->applyRuntime = true;
-        $this->executor->delayDatabase = true;
-        $this->mesh->leader = 'leader';
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->captureSlaveAlerts(function () use ($loop, $change): void {
-            $this->withDaemonTruthSource(function () use ($loop, $change): void {
-                try {
-                    $this->coordinator->onSync('leader', $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                    $this->coordinator->onRosterStopped();
-                    $this->drainSlaveSync($loop);
-                    if ($change === 'leader') {
-                        $this->mesh->leader = 'next';
-                    } elseif ($change === 'link') {
-                        $this->mesh->syncCurrent = false;
-                    } else {
-                        $this->mesh->leader = self::SELF;
-                        $this->coordinator->onBecameLeader();
-                    }
-                    $this->coordinator->noteSlaveSyncChanged();
-                    $this->executor->databaseContinuations[0](new ReHydrateVerdict(null, null, true, []));
-                    $this->drainSlaveSync($loop);
-                    self::assertSame([], $this->mesh->synced);
-                    self::assertNotContains('enterVerifying', $this->executor->calls);
-                    self::assertNotContains('enterInactive', $this->executor->calls);
-                    self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-                } finally {
-                    $this->coordinator->detachSlaveSyncEventLoop();
-                    $loop->close();
-                }
-            });
-        });
-    }
+        $this->mesh->leader = 'node-x';
+        $held = $this->mesh->connect('node-x', NodeRole::Master);
+        $first = $this->enableDataFrom(self::SELF);
+        $second = $this->enableDataFrom(self::SELF, agentIndex: 1);
+        $this->coordinator->requestEnable($first);
 
-    /** @return iterable<string, array{string}> Every local authority invalidation */
-    public static function nativeDatabaseAuthorityChanges(): iterable
-    {
-        foreach (['leader', 'link', 'promotion'] as $change) {
-            yield $change => [$change];
+        if ($newTerm) {
+            ++$this->mesh->term;
+            $this->coordinator->onFreezeAuthorityLost();
         }
-    }
+        $this->coordinator->requestEnable($second);
+        self::assertSame([$first], $this->mesh->sentEnables);
+        self::assertSame([
+            ['agentType' => 'backup', 'agentIndex' => '1', 'reason' => ProtectedModeRefusalCopy::ANOTHER_OPERATION],
+        ], $this->relay->refusedCalls);
 
-    public function testNativeSourceFansOutAndPhaseLiftKeepDeadlineDespiteWallClockChanges(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = self::SELF;
-        $this->mesh->slaves = ['slave'];
-        $loop = new EventLoop();
-        $watchdog = new ProtectedModeWatchdog();
-        $binding = new ProtectedModeSourceBinding();
-        Hilos::$cluster->registerProtectedMode($this->coordinator);
-        $binding->registerWatchdog($watchdog);
-        $binding->reconcile();
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->withDaemonTruthSource(function () use ($loop, $binding, $watchdog): void {
-            try {
-                $this->coordinator->onBecameLeader();
-                $this->coordinator->onEnable('node-b', $this->enableData());
-                $this->coordinator->onRosterStopped();
-                $this->drainSlaveSync($loop);
-                $requests = new ReflectionProperty(ClusterProtectedMode::class, 'slaveSyncRequests');
-                $first = $requests->getValue($this->coordinator)['slave'];
-                $this->coordinator->onVerify('node-b', 'backup', 0);
-                $this->drainSlaveSync($loop);
-                $window = $requests->getValue($this->coordinator)['slave'];
-                self::assertSame($first['deadline'], $window['deadline']);
-                self::assertSame($first['firstRequestedAt'], $window['firstRequestedAt']);
-                self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $window['frame']->phase);
-                $this->coordinator->onDisable('node-b', 'backup', 0);
-                $this->coordinator->noteSlaveSyncChanged();
-                $this->coordinator->dispatchSlaveSyncReady(microtime(true) + 10000.0, $first['deadline'] - 1.0);
-                $this->drainSlaveSync($loop);
-                $lift = $requests->getValue($this->coordinator)['slave'];
-                self::assertSame($first['deadline'], $lift['deadline']);
-                self::assertSame($first['firstRequestedAt'], $lift['firstRequestedAt']);
-                self::assertSame('restore', $lift['operation']);
-                self::assertFalse($lift['alerted'], 'Wall-clock movement spends no private process time');
-                self::assertTrue($watchdog->hasReadyWork());
-                $binding->removeWatchdog($watchdog);
-                $this->coordinator->onSlaveConnected('slave');
-                $this->drainSlaveSync($loop);
-                self::assertSame($first['deadline'], $requests->getValue($this->coordinator)['slave']['deadline']);
-            } finally {
-                $binding->detach();
-                $this->coordinator->detachSlaveSyncEventLoop();
-                $loop->close();
-            }
-        });
-    }
-
-    /** @param bool $oldComplete Whether the superseded round succeeded */
-    #[DataProvider('oldDatabaseResults')]
-    public function testNativeDatabaseCompletionReleasesLatestTargetWithoutAnotherPeerFrame(bool $oldComplete): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->executor->delayDatabase = true;
-        $this->mesh->leader = 'leader';
-        $loop = new EventLoop();
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->captureSlaveAlerts(function () use ($loop, $oldComplete): void {
-            $this->withDaemonTruthSource(function () use ($loop, $oldComplete): void {
-                try {
-                    $this->coordinator->onSync('leader', $this->slaveFrame('active'));
-                    $this->coordinator->onRosterStopped();
-                    $this->mesh->synced = [];
-                    $this->coordinator->onSync('leader', $this->slaveFrame('old', StateProtectedModeRuntime::PHASE_VERIFYING));
-                    $this->drainSlaveSync($loop);
-                    self::assertFalse($this->coordinator->hasSlaveSyncReadyWork(), 'DB pending sleeps');
-                    $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('latest'));
-                    $this->drainSlaveSync($loop);
-                    $this->executor->databaseContinuations[0](new ReHydrateVerdict(null, null, $oldComplete, []));
-                    self::assertTrue($this->coordinator->hasSlaveSyncReadyWork());
-                    $this->drainSlaveSync($loop);
-                    self::assertCount(2, $this->executor->databaseContinuations);
-                    self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                    self::assertSame([], $this->mesh->synced);
-                    $this->executor->databaseContinuations[1](new ReHydrateVerdict(null, null, true, []));
-                    $this->drainSlaveSync($loop);
-                    self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                    self::assertSame([], $this->mesh->synced, 'Resume remains an external fact');
-                    $this->coordinator->onRosterResumed();
-                    $this->drainSlaveSync($loop);
-                    self::assertSame([['leader', 'latest', StateProtectedModeRuntime::PHASE_INACTIVE]], $this->mesh->synced);
-                } finally {
-                    $this->coordinator->detachSlaveSyncEventLoop();
-                    $loop->close();
-                }
-            });
-        });
-    }
-
-    /** @return iterable<string, array{bool}> Both actual verdicts of the old pending round */
-    public static function oldDatabaseResults(): iterable
-    {
-        yield 'old-success' => [true];
-        yield 'old-failure' => [false];
-    }
-
-    public function testNativeFailedCurrentDatabaseTargetStaysQuietAndClosed(): void
-    {
-        $loop = new EventLoop();
-        $this->executor->applyRuntime = true;
-        $this->executor->delayDatabase = true;
-        $this->mesh->leader = 'leader';
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->captureSlaveAlerts(function () use ($loop): void {
-            $this->withDaemonTruthSource(function () use ($loop): void {
-                try {
-                    $this->coordinator->onSync('leader', $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                    $this->coordinator->onRosterStopped();
-                    $this->drainSlaveSync($loop);
-                    $finish = $this->executor->databaseContinuations[0];
-                    $finish(new ReHydrateVerdict(null, null, false, ['worker #1: read failed']));
-                    $this->drainSlaveSync($loop);
-                    $finish(new ReHydrateVerdict(null, null, true, []));
-                    $this->drainSlaveSync($loop);
-                    self::assertCount(1, $this->executor->databaseContinuations);
-                    self::assertSame([], $this->mesh->synced);
-                    self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                    self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-                } finally {
-                    $this->coordinator->detachSlaveSyncEventLoop();
-                    $loop->close();
-                }
-            });
-        });
-    }
-
-    public function testSynchronousRosterAndDatabaseCallbacksDoNotDuplicateEffectsOrEraseReentrantTarget(): void
-    {
-        $loop = new EventLoop();
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->coordinator->attachSlaveSyncEventLoop($loop);
-        $this->executor->onActivating = $this->coordinator->onRosterStopped(...);
-        $this->executor->onVerifying = $this->coordinator->onRosterResumed(...);
-        $this->mesh->onSyncedSend = function (): void {
-            $this->mesh->onSyncedSend = null;
-            $this->coordinator->onRosterResumed();
-            $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('next'));
-        };
-        $this->executor->clearWindow = $this->coordinator->onRosterResumed(...);
-        $this->captureSlaveAlerts(function () use ($loop): void {
-            $this->withDaemonTruthSource(function () use ($loop): void {
-                try {
-                    $this->coordinator->onSync('leader', $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                    $this->drainSlaveSync($loop);
-                    self::assertSame([
-                        'enterActivating', 'catchUpSlaveDatabase', 'importSlaveSync', 'enterVerifying',
-                        'importSlaveSync', 'finishVerifying', 'catchUpSlaveDatabase', 'enterInactive', 'finishLift',
-                    ], $this->executor->calls);
-                    self::assertSame([
-                        ['leader', 'window', StateProtectedModeRuntime::PHASE_VERIFYING],
-                        ['leader', 'next', StateProtectedModeRuntime::PHASE_INACTIVE],
-                    ], $this->mesh->synced);
-                    self::assertFalse($this->coordinator->hasSlaveSyncReadyWork());
-                } finally {
-                    $this->coordinator->detachSlaveSyncEventLoop();
-                    $loop->close();
-                }
-            });
-        });
-    }
-
-    public function testConcretePendingShrinkCuesWatchdogBeforeItsReminderWithoutChangingThePhase(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->mesh->leader = self::SELF;
-        Hilos::$cluster->registerProtectedMode($this->coordinator);
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onBecameLeader();
-            $this->coordinator->onEnable('node-b', $this->enableData());
-            $watchdog = new ProtectedModeWatchdog();
-            $binding = new ProtectedModeSourceBinding();
-            $binding->registerWatchdog($watchdog);
-            $binding->reconcile();
-            $loop = new EventLoop();
-            $snapshots = [];
-            $watchdog->attachEventLoop($loop, static fn (): bool => true,
-                static function (ProtectedModeWatchdogSnapshot $snapshot) use (&$snapshots): void { $snapshots[] = $snapshot; });
-            try {
-                $epoch = intdiv(Hilos::$rt->hilosProtectedModeRuntime->startedAt, TimeConstants::MS_PER_SECOND);
-                $mono = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
-                $watchdog->dispatchReady((float)$epoch, $mono);
-                $watchdog->noteChanged();
-                $watchdog->dispatchReady((float)($epoch + 31), $mono + 31.0);
-                self::assertSame(['node-b', 'node-c', self::SELF], end($snapshots)->watchdogPendingNodeIds);
-                $reminder = new ReflectionProperty(ProtectedModeWatchdog::class, 'reminderDeadline')->getValue($watchdog);
-                $this->coordinator->onQuiesced('node-b');
-                self::assertTrue($watchdog->hasReadyWork());
-                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $watchdog->dispatchReady((float)($epoch + 32), $mono + 32.0);
-                self::assertSame(['node-c', self::SELF], end($snapshots)->watchdogPendingNodeIds);
-                self::assertSame($reminder, new ReflectionProperty(ProtectedModeWatchdog::class, 'reminderDeadline')->getValue($watchdog));
-                $this->coordinator->onQuiesced('node-b');
-                self::assertFalse($watchdog->hasReadyWork(), 'An already absent slot is not another fact');
-                $this->coordinator->onRosterStopped();
-                self::assertTrue($watchdog->hasReadyWork());
-                $watchdog->dispatchReady((float)($epoch + 33), $mono + 33.0);
-                self::assertSame(['node-c'], end($snapshots)->watchdogPendingNodeIds);
-            } finally {
-                $binding->removeWatchdog($watchdog);
-                $watchdog->detachEventLoop();
-                $loop->close();
-            }
-        });
-    }
-
-    public function testSwitchReplacementFencesOldPendingCueAndExactRemovalPreservesItsReplacement(): void
-    {
-        Hilos::$cluster->registerProtectedMode($this->coordinator);
-        $watchdog = new ProtectedModeWatchdog();
-        $binding = new ProtectedModeSourceBinding();
-        $binding->registerWatchdog($watchdog);
-        $binding->reconcile();
-        $stale = new ReflectionProperty(ClusterProtectedMode::class, 'changeWake')->getValue($this->coordinator);
-        $replacement = new ClusterProtectedMode(self::SELF, $this->mesh, $this->executor);
-        Hilos::$cluster->registerProtectedMode($replacement);
-        self::assertTrue($watchdog->hasReadyWork());
-        $binding->reconcile();
-        new ReflectionProperty(ProtectedModeWatchdog::class, 'checkReady')->setValue($watchdog, false);
-        $stale();
-        self::assertFalse($watchdog->hasReadyWork());
-        $calls = 0;
-        $replacement->setChangeWake(static function () use (&$calls): void { ++$calls; });
-        $binding->removeWatchdog($watchdog);
-        $replacement->onLostLeadership();
-        self::assertGreaterThan(0, $calls);
-        self::assertFalse($watchdog->hasReadyWork());
-    }
-
-    #[DataProvider('legacyOccupiedPhases')]
-    public function testLegacyPromotionBootstrapsLocallyWithoutReplayingEffects(string $phase): void
-    {
-        $this->withDaemonTruthSource(function () use ($phase): void {
-            $actions = Hilos::$rt->hilosProtectedModeRuntime->actions;
-            $actions->enterActivating(new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', 'operator'), 'socket');
-            $actions->enterActive();
-            $actions->admitCircle(new VerifierCircleSnapshot(2, ['circle']));
-            if ($phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
-                $actions->enterVerifying();
-                $actions->issuePass('pass');
-                $actions->admitSession('admitted');
-            }
-            $before = Hilos::$rt->hilosProtectedModeRuntime->toArray();
-            $this->mesh->slaves = ['slave'];
-            $this->coordinator->onBecameLeader();
-            $this->coordinator->tickSlaveSync(time());
-            $id = Hilos::$rt->hilosProtectedModeRuntime->freezeId;
-            $this->assertNotEmpty($id);
-            $after = Hilos::$rt->hilosProtectedModeRuntime->toArray();
-            unset($before[StateProtectedModeRuntime::freezeId], $after[StateProtectedModeRuntime::freezeId]);
-            $this->assertSame($before, $after);
-            $this->assertSame([], $this->mesh->calls);
-            $this->assertSame($id, $this->mesh->syncs['slave']->payload->freezeId);
-            $this->assertTrue($this->mesh->syncs['slave']->barrierClosed);
-            $this->assertSame(['bootstrapFreezeId'], $this->executor->calls);
-            $this->coordinator->onLostLeadership();
-            $this->coordinator->onBecameLeader();
-            $this->assertSame($id, Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-            $this->assertSame(['bootstrapFreezeId'], $this->executor->calls);
-            $this->assertSame([], $this->coordinator->pendingNodeIds());
-        });
-    }
-
-    public static function legacyOccupiedPhases(): array
-    {
-        return [[StateProtectedModeRuntime::PHASE_ACTIVE], [StateProtectedModeRuntime::PHASE_VERIFYING]];
-    }
-
-    public function testUnfinishedLegacyPromotionNeitherRestartsStopNorInventsMasterOrLocalAcknowledgements(): void
-    {
-        $this->withDaemonTruthSource(function (): void {
-            Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null), null,
-            );
-            $this->mesh->leader = self::SELF;
-            $this->mesh->followers = ['master', 'slave'];
-            $this->mesh->slaves = ['slave'];
-            $this->coordinator->onBecameLeader();
-            $this->coordinator->tickSlaveSync(time());
-            $frame = $this->mesh->syncs['slave'];
-            $this->assertFalse($frame->barrierClosed);
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-            $this->assertSame(['master', self::SELF], $this->coordinator->pendingNodeIds());
-            $this->coordinator->onRosterStopped();
-            $this->assertSame(['master'], $this->coordinator->pendingNodeIds());
-            $this->assertSame(['bootstrapFreezeId'], $this->executor->calls);
-            $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-            $this->assertSame([], $this->mesh->calls);
-        });
-    }
-
-    public function testAConnectedSlaveJoinsAnOpenBarrierAndOnlyItsCurrentSyncedCanCloseItsSlot(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->withDaemonTruthSource(function (): void {
-            $facts = 0;
-            $this->coordinator->setChangeWake(static function () use (&$facts): void { ++$facts; });
-            $this->mesh->leader = self::SELF;
-            $this->coordinator->onBecameLeader();
-            $this->coordinator->onEnable('node-b', $this->enableData());
-            $this->mesh->slaves = ['slave'];
-            $this->coordinator->onSlaveConnected('slave');
-            $first = $this->mesh->syncs['slave'];
-            $this->assertSame([self::SELF, 'slave'], $this->coordinator->quiesceNodeIds());
-            $this->coordinator->onSlaveConnected('slave');
-            $current = $this->mesh->syncs['slave'];
-            $before = $facts;
-            $this->coordinator->onQuiesced('slave');
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($first->syncId, $first->phase));
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($current->syncId, StateProtectedModeRuntime::PHASE_ACTIVE));
-            self::assertSame($before, $facts, 'Stale sync or quiesced cannot change the current slave slot');
-            $this->coordinator->onRosterStopped();
-            $this->assertSame(['slave'], $this->coordinator->pendingNodeIds());
-            $before = $facts;
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($current->syncId, $current->phase));
-            self::assertGreaterThan($before, $facts);
-            $this->assertSame([], $this->coordinator->pendingNodeIds());
-            $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-            $calls = $this->mesh->calls;
-            $before = $facts;
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($current->syncId, $current->phase));
-            $this->assertSame($calls, $this->mesh->calls);
-            self::assertSame($before, $facts);
-        });
-    }
-
-    public function testActiveSlaveSnapshotWaitsForStopAndDuplicateSameIdDoesNotRestartTheWalk(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $alerts = $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('sync-1'));
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onSync('leader', $this->slaveFrame('sync-2'));
-                $this->assertSame(['enterActivating'], $this->executor->calls);
-                $this->coordinator->onSettled('leader');
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->coordinator->onRosterStopped();
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([['leader', 'sync-2', StateProtectedModeRuntime::PHASE_ACTIVE]], $this->mesh->synced);
-                $this->coordinator->onSync('leader', $this->slaveFrame('sync-3'));
-                $this->assertSame(1, count(array_filter($this->executor->calls, static fn(string $call): bool => $call === 'enterActivating')));
-                $this->assertNotContains('notifyInitiatorReady', $this->executor->calls);
-            });
-        });
-        $this->assertCount(1, $alerts);
-        $this->assertSame('missed-barrier', $alerts[0]['params']['reason']);
-        $this->assertNull($alerts[0]['freezeId']);
-    }
-
-    public function testVerifyingCatchUpImportsExistingRightsBeforeResumeAndOnlyThenAcknowledges(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $frame = $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING);
-                $this->coordinator->onSync('leader', $frame);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onRosterStopped();
-                $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame(['pass'], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
-                $this->assertSame(['admitted'], Hilos::$rt->hilosProtectedModeRuntime->admittedSessionTokenHashes);
-                $this->assertSame(['circle'], Hilos::$rt->hilosProtectedModeRuntime->circleSessionTokenHashes);
-                $this->assertSame(2, Hilos::$rt->hilosProtectedModeRuntime->circleNamedCount);
-                $this->assertSame([], $this->mesh->synced);
-                $this->assertSame(['enterActivating', 'catchUpSlaveDatabase', 'importSlaveSync', 'enterVerifying'], $this->executor->calls);
-                $this->coordinator->onRosterResumed();
-                $this->assertSame([['leader', 'window', StateProtectedModeRuntime::PHASE_VERIFYING]], $this->mesh->synced);
-                $this->assertSame('finishVerifying', $this->executor->calls[array_key_last($this->executor->calls)]);
-                $this->assertNotContains('notifyInitiatorReady', $this->executor->calls);
-            });
-        });
-    }
-
-    /**
-     * @param string $phase Target that would release the stopped roster
-     * @param bool $complete Whether the numbered local barrier succeeds
-     */
-    #[DataProvider('databaseCatchUpTargets')]
-    public function testDatabaseResultMustSucceedBeforeOpeningResumingOrAcknowledging(string $phase, bool $complete): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->captureSlaveAlerts(function () use ($phase, $complete): void {
-            $this->withDaemonTruthSource(function () use ($phase, $complete): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('active'));
-                $this->coordinator->onRosterStopped();
-                $this->mesh->synced = [];
-                $this->executor->calls = [];
-                $this->executor->delayDatabase = true;
-                $frame = $phase === StateProtectedModeRuntime::PHASE_INACTIVE
-                    ? $this->inactiveSlaveFrame('release') : $this->slaveFrame('release', $phase);
-                $this->coordinator->onSync('leader', $frame);
-                $this->coordinator->onVerify('leader', 'backup', 0);
-                $this->coordinator->onLift('leader');
-                $this->coordinator->tickSlaveSync(time());
-                $this->assertSame(['catchUpSlaveDatabase'], $this->executor->calls);
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-
-                $finish = $this->executor->databaseContinuations[0];
-                $finish(new ReHydrateVerdict(null, null, $complete, $complete ? [] : ['worker #1: read failed']));
-                $this->coordinator->tickSlaveSync(time());
-                if (!$complete) {
-                    $finish(new ReHydrateVerdict(null, null, true, []));
-                    $this->coordinator->tickSlaveSync(time());
-                    $this->assertSame(['catchUpSlaveDatabase'], $this->executor->calls);
-                    $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                    $this->assertSame([], $this->mesh->synced);
-                    return;
-                }
-                $this->assertSame($phase, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced, 'The actual roster resume is still outstanding');
-                $this->coordinator->onRosterResumed();
-                $this->assertSame([['leader', 'release', $phase]], $this->mesh->synced);
-            });
-        });
-    }
-
-    /** @return iterable<string, array{string, bool}> Both release phases and barrier outcomes */
-    public static function databaseCatchUpTargets(): iterable
-    {
-        foreach ([StateProtectedModeRuntime::PHASE_VERIFYING, StateProtectedModeRuntime::PHASE_INACTIVE] as $phase) {
-            yield $phase . '-success' => [$phase, true];
-            yield $phase . '-failure' => [$phase, false];
+        $this->coordinator->onRefused($held, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+        $expected = $this->relay->refusedCalls;
+        if ($newTerm) {
+            self::assertCount(1, $expected);
+        } else {
+            self::assertSame([
+                ['agentType' => 'backup', 'agentIndex' => '1', 'reason' => ProtectedModeRefusalCopy::ANOTHER_OPERATION],
+                ['agentType' => 'backup', 'agentIndex' => '0', 'reason' => ProtectedModeRefusalCopy::FOREIGN_FREEZE],
+            ], $expected);
         }
+        $this->coordinator->onRefused($held, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+        self::assertSame($expected, $this->relay->refusedCalls);
+
+        $this->coordinator->requestEnable($second);
+        self::assertSame([$first, $second], $this->mesh->sentEnables);
+        $this->coordinator->onRefused($held, ProtectedModeRefusalCopy::NO_RUNTIME_ROW);
+        self::assertSame([
+            ...$expected,
+            ['agentType' => 'backup', 'agentIndex' => '1', 'reason' => ProtectedModeRefusalCopy::NO_RUNTIME_ROW],
+        ], $this->relay->refusedCalls);
     }
 
-    /** @param string $change Context invalidating the outstanding database result */
-    #[DataProvider('databaseCatchUpContextChanges')]
-    public function testOldDatabaseResultCannotOpenOrAcknowledgeANewerTarget(string $change): void
+    public function testInitiatorDropsEnableRequestWhenNoLeaderIsKnown(): void
     {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->captureSlaveAlerts(function () use ($change): void {
-            $this->withDaemonTruthSource(function () use ($change): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('active'));
-                $this->coordinator->onRosterStopped();
-                $this->mesh->synced = [];
-                $this->executor->calls = [];
-                $this->executor->delayDatabase = true;
-                $this->coordinator->onSync('leader', $this->slaveFrame('old-window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                if ($change === 'leader') {
-                    $this->mesh->leader = 'next';
-                } elseif ($change === 'link') {
-                    $this->mesh->syncCurrent = false;
-                } else {
-                    $next = $change === 'phase' ? $this->inactiveSlaveFrame('current')
-                        : $this->slaveFrame('current', StateProtectedModeRuntime::PHASE_VERIFYING, generation: 'next-generation');
-                    $this->coordinator->onSync('leader', $next);
-                }
-                $finishOld = $this->executor->databaseContinuations[0];
-                $finishOld(new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(time());
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-                $this->assertNotContains('enterVerifying', $this->executor->calls);
-                $this->assertNotContains('enterInactive', $this->executor->calls);
-                if ($change === 'leader' || $change === 'link') {
-                    $this->mesh->syncCurrent = true;
-                    $this->coordinator->onSync($this->mesh->leader,
-                        $this->slaveFrame('current', StateProtectedModeRuntime::PHASE_VERIFYING));
-                }
-                $this->assertCount(2, $this->executor->databaseContinuations);
-                $finishOld(new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(time());
-                $this->assertSame([], $this->mesh->synced);
-                $this->executor->databaseContinuations[1](new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(time());
-                $this->coordinator->onRosterResumed();
-                $expectedPhase = $change === 'phase' ? StateProtectedModeRuntime::PHASE_INACTIVE : StateProtectedModeRuntime::PHASE_VERIFYING;
-                $this->assertSame([[$this->mesh->leader, 'current', $expectedPhase]], $this->mesh->synced);
-                if ($change === 'generation') {
-                    $this->assertSame('next-generation', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                }
-            });
-        });
+        $this->mesh->leader = null;
+
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+
+        $this->assertSame([], $this->executor->calls);
+        $this->assertSame([], $this->mesh->calls);
     }
 
-    /** @return iterable<string, array{string}> Context that must invalidate an old completion */
-    public static function databaseCatchUpContextChanges(): iterable
+    public function testInitiatorFollowerSendsEnableRequestToLeader(): void
     {
-        foreach (['phase', 'generation', 'leader', 'link'] as $change) {
-            yield $change => [$change];
-        }
+        $this->mesh->leader = 'node-z';
+        $this->mesh->connect('node-z', NodeRole::Master);
+
+        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
+
+        $this->assertSame([], $this->executor->calls);
+        $this->assertSame([['sendEnable', 'node-z']], $this->mesh->calls);
     }
 
-    /** @param string $refresh Snapshot replacement while the old generation is still persisted */
-    #[DataProvider('missedBarrierSnapshotRefreshes')]
-    public function testMissedBarrierWarningSurvivesSnapshotReplacementUntilDatabaseCatchUpCompletes(string $refresh): void
+    public function testInitiatorFollowerSendsDisableRequestToLeader(): void
     {
-        $this->executor->applyRuntime = true;
-        $this->executor->delayDatabase = true;
-        $this->mesh->leader = 'leader';
-        $alerts = $this->captureSlaveAlerts(function () use ($refresh): void {
-            $this->withDaemonTruthSource(function () use ($refresh): void {
-                Hilos::$rt->hilosProtectedModeRuntime->actions->importSlaveSync($this->slaveFrame('stored', generation: 'F1'),
-                    StateProtectedModeRuntime::PHASE_ACTIVE);
-                $this->coordinator->onSync('leader', $this->slaveFrame('R1', StateProtectedModeRuntime::PHASE_VERIFYING, 'F2'));
-                $this->assertSame(['catchUpSlaveDatabase'], $this->executor->calls);
-                if ($refresh === 'reconnect') {
-                    $this->mesh->syncCurrent = false;
-                    $this->coordinator->tickSlaveSync(100);
-                    $this->mesh->syncCurrent = true;
-                } elseif ($refresh === 'phase') {
-                    $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('interim-lift'));
-                }
-                $current = $this->slaveFrame('R2', StateProtectedModeRuntime::PHASE_VERIFYING, 'F2');
-                if ($refresh === 'rights') {
-                    $current = new PeerProtectedModeSyncDTO($current->syncId, $current->phase, $current->entryMode,
-                        $current->payload, $current->barrierClosed, ['new-pass'], ['new-admission'], 3, ['new-circle']);
-                }
-                $this->coordinator->onSync('leader', $current);
-                $finishOld = $this->executor->databaseContinuations[0];
-                $finishOld(new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(101);
-                $this->assertSame('F1', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame(['catchUpSlaveDatabase', 'catchUpSlaveDatabase'], $this->executor->calls);
-                $this->assertSame([], $this->mesh->synced);
+        $this->mesh->leader = 'node-z';
 
-                $round = new ReHydrateRound();
-                $round->start(2, [ReHydrateRound::daemonParticipant(), ReHydrateRound::workerParticipant(1)], 200.0);
-                $round->ack(2, ReHydrateRound::daemonParticipant(), true, null);
-                $this->assertFalse($round->isSettled());
-                $finishOld(new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(102);
-                $this->assertSame('F1', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame([], $this->mesh->synced);
-                $round->ack(2, ReHydrateRound::workerParticipant(1), true, null);
-                $this->executor->databaseContinuations[1](new ReHydrateVerdict(null, null, $round->isComplete(), $round->problems()));
-                $this->coordinator->tickSlaveSync(103);
-                $this->assertSame('F2', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame($current->passHashes, Hilos::$rt->hilosProtectedModeRuntime->passHashes);
-                $this->assertSame([], $this->mesh->synced, 'The current database result still owes the actual resume');
-                $this->coordinator->onRosterResumed();
-                $this->assertSame([['leader', 'R2', StateProtectedModeRuntime::PHASE_VERIFYING]], $this->mesh->synced);
-                $this->assertNotContains('enterActivating', $this->executor->calls, 'The stopped initiator roster is reused');
+        $this->coordinator->requestDisable($this->disableData());
 
-                $this->coordinator = new ClusterProtectedMode(self::SELF, $this->mesh, $this->executor);
-                $this->coordinator->onSync('leader', $this->slaveFrame('restart', StateProtectedModeRuntime::PHASE_VERIFYING, 'F2'));
-                $this->executor->databaseContinuations[2](new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(104);
-                $this->assertSame(['leader', 'restart', StateProtectedModeRuntime::PHASE_VERIFYING], $this->mesh->synced[1]);
-            });
-        });
-        $this->assertCount(1, $alerts);
-        $this->assertSame('missed-barrier', $alerts[0]['params']['reason']);
-        $this->assertSame('F1', $alerts[0]['freezeId'], 'The warning precedes importing the new generation');
+        $this->assertSame([], $this->executor->calls);
+        $this->assertSame([['sendDisable', 'node-z']], $this->mesh->calls);
     }
 
-    /** @return iterable<string, array{string}> Ordinary replacements that retain the freeze generation */
-    public static function missedBarrierSnapshotRefreshes(): iterable
+    public function testInitiatorFollowerSendsItsProgressMarkToTheLeader(): void
     {
-        foreach (['reconnect', 'rights', 'phase'] as $refresh) {
-            yield $refresh => [$refresh];
-        }
+        $this->mesh->leader = 'node-z';
+
+        $this->coordinator->requestProgress($this->progressData());
+
+        $this->assertSame([], $this->executor->calls);
+        $this->assertSame([['sendProgress', 'node-z']], $this->mesh->calls);
     }
 
-    /** @param string $failure Settled database result that cannot apply the new generation */
-    #[DataProvider('missedBarrierDatabaseFailures')]
-    public function testMissedBarrierWarningSurvivesFailedCatchUpAndRetriesButANewGenerationWarnsAgain(string $failure): void
+    public function testInitiatorDropsItsProgressMarkWhenNoLeaderIsKnown(): void
     {
-        $this->executor->applyRuntime = true;
-        $this->executor->delayDatabase = true;
-        $this->mesh->leader = 'leader';
-        $alerts = $this->captureSlaveAlerts(function () use ($failure): void {
-            $this->withDaemonTruthSource(function () use ($failure): void {
-                Hilos::$rt->hilosProtectedModeRuntime->actions->importSlaveSync($this->slaveFrame('stored', generation: 'F1'),
-                    StateProtectedModeRuntime::PHASE_ACTIVE);
-                $this->coordinator->onSync('leader', $this->slaveFrame('R1', StateProtectedModeRuntime::PHASE_VERIFYING, 'F2'));
-                $finishFailed = $this->executor->databaseContinuations[0];
-                $finishFailed(new ReHydrateVerdict(null, null, false, [$failure]));
-                $this->coordinator->tickSlaveSync(100);
-                $finishFailed(new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(101);
-                $this->assertSame(['catchUpSlaveDatabase'], $this->executor->calls);
-                $this->assertSame('F1', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onSync('leader', $this->slaveFrame('retry', StateProtectedModeRuntime::PHASE_VERIFYING, 'F2'));
-                $this->assertSame(['catchUpSlaveDatabase', 'catchUpSlaveDatabase'], $this->executor->calls);
-                $this->assertSame('F1', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame([], $this->mesh->synced);
+        $this->coordinator->requestProgress($this->progressData());
 
-                $this->coordinator->onSync('leader', $this->slaveFrame('new', StateProtectedModeRuntime::PHASE_VERIFYING, 'F3'));
-                $this->executor->databaseContinuations[1](new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(102);
-                $this->assertSame('F1', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame([], $this->mesh->synced);
-                $this->assertSame(['catchUpSlaveDatabase', 'catchUpSlaveDatabase', 'catchUpSlaveDatabase'], $this->executor->calls);
-                $this->executor->databaseContinuations[2](new ReHydrateVerdict(null, null, true, []));
-                $this->coordinator->tickSlaveSync(103);
-                $this->assertSame('F3', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onRosterResumed();
-                $this->assertSame([['leader', 'new', StateProtectedModeRuntime::PHASE_VERIFYING]], $this->mesh->synced);
-                $this->assertNotContains('enterInactive', $this->executor->calls);
-                $this->assertNotContains('enterActivating', $this->executor->calls);
-            });
-        });
-        $this->assertCount(2, $alerts, 'Each generation warns once despite retries and failed or stale results');
-        $this->assertSame(['F1', 'F1'], array_column($alerts, 'freezeId'));
-        $this->assertSame(['missed-barrier', 'missed-barrier'], array_column(array_column($alerts, 'params'), 'reason'));
+        $this->assertSame([], $this->mesh->calls);
     }
 
-    /** @return iterable<string, array{string}> Negative, expired and superseded local barrier verdicts */
-    public static function missedBarrierDatabaseFailures(): iterable
+    public function testAProgressMarkForAFreezeThisNodeDoesNotLeadIsDropped(): void
     {
-        foreach (['worker #1: read failed', 'worker #1: timeout', 'superseded'] as $failure) {
-            yield $failure => [$failure];
-        }
+        // The ordinary tail of an operation whose last marks outlived its freeze; run without the
+        // truth source on purpose, because reaching the row here would throw.
+        $this->coordinator->onProgress('node-b', 'backup', 0);
+
+        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->progressAt);
     }
 
-    public function testNewerInactiveTargetAndLateOrdinaryLiftCannotOvertakeAnUnfinishedStop(): void
+    public function testACircleOfferedUnderNoFreezeWithNoKnownLeaderIsDropped(): void
     {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('active'));
-                $this->coordinator->onSync('leader', $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                $this->coordinator->onVerify('leader', 'backup', 0);
-                $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('lift'));
-                $this->coordinator->onLift('leader');
-                $this->assertSame(['enterActivating'], $this->executor->calls);
-                $this->coordinator->onRosterStopped();
-                $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-                $this->assertNotContains('enterVerifying', $this->executor->calls);
-                $this->coordinator->onRosterResumed();
-                $this->assertSame([['leader', 'lift', StateProtectedModeRuntime::PHASE_INACTIVE]], $this->mesh->synced);
-                $this->assertSame('finishLift', $this->executor->calls[array_key_last($this->executor->calls)]);
-                $this->coordinator->onLift('leader');
-                $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-            });
-        });
-    }
+        // Run without the truth source on purpose: reaching the row here would throw.
+        $this->coordinator->requestCircle($this->circleData());
 
-    public function testTargetChangeWhileResumingWaitsForTheActualResumeBeforeApplyingANewFreeze(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('window', StateProtectedModeRuntime::PHASE_VERIFYING));
-                $this->coordinator->onRosterStopped();
-                $this->coordinator->onSync('leader', $this->slaveFrame('refreeze', generation: 'next-generation'));
-                $this->assertSame('generation', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onRosterResumed();
-                $this->assertSame('next-generation', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->coordinator->onRosterStopped();
-                $this->assertSame([['leader', 'refreeze', StateProtectedModeRuntime::PHASE_ACTIVE]], $this->mesh->synced);
-            });
-        });
-    }
-
-    public function testDirectWindowSyncNeverStopsOrWarnsAndImportsTheExistingCircle(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $alerts = $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->coordinator->onSync('leader', $this->slaveFrame('direct', StateProtectedModeRuntime::PHASE_VERIFYING,
-                    entryMode: StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW));
-                $this->assertSame(['catchUpSlaveDatabase', 'importSlaveSync', 'finishVerifying'], $this->executor->calls);
-                $this->assertSame(['circle'], Hilos::$rt->hilosProtectedModeRuntime->circleSessionTokenHashes);
-                $this->assertSame([['leader', 'direct', StateProtectedModeRuntime::PHASE_VERIFYING]], $this->mesh->synced);
-            });
-        });
-        $this->assertSame([], $alerts);
-    }
-
-    public function testAnActivatingRowWithTheSameIdCannotInventACompletedStopAfterRestart(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation'), null,
-            );
-            $this->coordinator->onSync('leader', $this->slaveFrame('active'));
-            $this->coordinator->tickSlaveSync(time());
-            $this->assertSame([], $this->executor->calls);
-            $this->assertSame([], $this->mesh->synced);
-            $this->coordinator->onRosterStopped();
-            $this->assertSame([['leader', 'active', StateProtectedModeRuntime::PHASE_ACTIVE]], $this->mesh->synced);
-        });
-    }
-
-    public function testAChangedInitiatorDuringAnUnfinishedStopNeedsAnotherActualCompletion(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            $first = $this->slaveFrame('first', StateProtectedModeRuntime::PHASE_ACTIVATING);
-            $this->coordinator->onSync('leader', $first);
-            $next = new PeerProtectedModeSyncDTO('next', StateProtectedModeRuntime::PHASE_ACTIVATING,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
-                new ProtectedModeQuiesceData('restore', 'index', null, self::SELF, null, 'next-generation'), false, [], [], 0, []);
-            $this->coordinator->onSync('leader', $next);
-            $this->assertSame(['enterActivating'], $this->executor->calls);
-            $this->coordinator->onRosterStopped();
-            $this->assertSame(['enterActivating', 'enterActivating'], $this->executor->calls);
-            $this->assertSame([], $this->mesh->synced, 'The previous initiator has only just been queued for stop');
-            $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-            $this->coordinator->onSync('leader', $next);
-            $this->coordinator->onRosterStopped();
-            $this->assertSame([['leader', 'next', StateProtectedModeRuntime::PHASE_ACTIVATING]], $this->mesh->synced);
-        });
-    }
-
-    public function testOldLeaderOrReplacedConnectionCannotFinishAnOutstandingSlaveEffect(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'old';
-        $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->coordinator->onSync('old', $this->slaveFrame('old-active'));
-                $this->mesh->leader = 'next';
-                $this->coordinator->onSync('old', $this->inactiveSlaveFrame('unauthorized-lift'));
-                $this->coordinator->onRosterStopped();
-                $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
-                $this->assertSame([], $this->mesh->synced);
-                $this->coordinator->onSync('next', $this->slaveFrame('new-active', generation: 'legacy-successor-id'));
-                $this->assertSame([['next', 'new-active', StateProtectedModeRuntime::PHASE_ACTIVE]], $this->mesh->synced);
-                $this->assertSame('legacy-successor-id', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
-                $this->assertSame(1, count(array_filter($this->executor->calls, static fn(string $call): bool => $call === 'enterActivating')));
-            });
-        });
-    }
-
-    #[DataProvider('syncDeadlinePhases')]
-    public function testSlaveDeadlineIsIndependentOfProgressAndReconnectPreservesItsClockAndAlert(string $phase): void
-    {
-        $this->executor->applyRuntime = true;
-        $alerts = $this->captureSlaveAlerts(function () use ($phase): void {
-            $this->withDaemonTruthSource(function () use ($phase): void {
-                $this->mesh->leader = self::SELF;
-                if ($phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
-                    Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating(
-                        new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation'), null,
-                    );
-                    Hilos::$rt->hilosProtectedModeRuntime->actions->enterActive();
-                    if ($phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
-                        Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerifying();
-                    }
-                }
-                $this->coordinator->onBecameLeader();
-                $now = time();
-                $this->mesh->slaves = ['slave'];
-                $this->coordinator->onSlaveConnected('slave');
-                $this->coordinator->tickSlaveSync($now + 29);
-                $this->coordinator->onSlaveConnected('slave');
-                Hilos::$rt->hilosProtectedModeRuntime->actions->markProgress();
-                $this->coordinator->tickSlaveSync($now + 30);
-                $this->coordinator->onSlaveConnected('slave');
-                $this->coordinator->tickSlaveSync($now + 90);
-                $frame = $this->mesh->syncs['slave'];
-                $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($frame->syncId, $phase));
-                $this->coordinator->tickSlaveSync($now + 120);
-            });
-        });
-        $this->assertCount(1, $alerts);
-        $this->assertSame('sync-overdue', $alerts[0]['params']['reason']);
-        $this->assertSame($phase, $alerts[0]['params']['phase']);
-        $this->assertSame(30, $alerts[0]['params']['timeoutSeconds']);
-    }
-
-    public static function syncDeadlinePhases(): array
-    {
-        return [[StateProtectedModeRuntime::PHASE_ACTIVE], [StateProtectedModeRuntime::PHASE_VERIFYING],
-            [StateProtectedModeRuntime::PHASE_INACTIVE]];
-    }
-
-    public function testCurrentLeaderCanLiftARestoredActivatingRowWithoutInventingItsLostStopCallback(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation'), null,
-            );
-            $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('lift'));
-            $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
-            $this->assertSame(['catchUpSlaveDatabase', 'enterInactive'], $this->executor->calls);
-            $this->assertSame([], $this->mesh->synced);
-            $this->coordinator->onRosterResumed();
-            $this->assertSame([['leader', 'lift', StateProtectedModeRuntime::PHASE_INACTIVE]], $this->mesh->synced);
-        });
-    }
-
-    public function testAlreadyInactiveSyncAcknowledgesWithoutReloadingUninvolvedBrowsers(): void
-    {
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('idle-1'));
-            $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('idle-2'));
-            $this->assertSame([], $this->executor->calls);
-            $this->assertSame([['leader', 'idle-1', StateProtectedModeRuntime::PHASE_INACTIVE],
-                ['leader', 'idle-2', StateProtectedModeRuntime::PHASE_INACTIVE]], $this->mesh->synced);
-        });
-    }
-
-    public function testNormalRefreezeCancelsItsOldResumeWithoutLeavingSyncWaitingForACancelledCallback(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation');
-            $this->coordinator->onQuiesce('leader', $freeze);
-            $this->coordinator->onRosterStopped();
-            $this->coordinator->onSettled('leader');
-            $this->coordinator->onVerify('leader', 'backup', 0);
-            $this->coordinator->onQuiesce('leader', $freeze->withFreezeId('next-generation'));
-            $this->coordinator->onSync('leader', $this->slaveFrame('new-active', generation: 'next-generation'));
-            $this->coordinator->onRosterStopped();
-            $this->assertSame([['leader', 'new-active', StateProtectedModeRuntime::PHASE_ACTIVE]], $this->mesh->synced);
-        });
-    }
-
-    public function testNormalLiftCancelsItsOldStopWithoutLeavingSyncWaitingForACancelledCallback(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->mesh->leader = 'leader';
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onQuiesce('leader', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation'));
-            $this->coordinator->onLift('leader');
-            $this->coordinator->onSync('leader', $this->inactiveSlaveFrame('lift'));
-            $this->coordinator->onRosterResumed();
-            $this->assertSame([['leader', 'lift', StateProtectedModeRuntime::PHASE_INACTIVE]], $this->mesh->synced);
-        });
-    }
-
-    public function testUnacknowledgedLiftRetainsTheOperationAndDeadlineWhileANewGenerationResetsDeduplication(): void
-    {
-        $this->executor->applyRuntime = true;
-        $alerts = $this->captureSlaveAlerts(function (): void {
-            $this->withDaemonTruthSource(function (): void {
-                $this->mesh->leader = self::SELF;
-                Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating(
-                    new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'generation'), null,
-                );
-                Hilos::$rt->hilosProtectedModeRuntime->actions->enterActive();
-                $this->coordinator->onBecameLeader();
-                $this->mesh->slaves = ['slave'];
-                $now = time();
-                $this->coordinator->onSlaveConnected('slave');
-                $active = $this->mesh->syncs['slave'];
-                $this->coordinator->onDisable('node-b', 'backup', 0);
-                $this->coordinator->tickSlaveSync($now + 29);
-                $inactive = $this->mesh->syncs['slave'];
-                $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $inactive->phase);
-                $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($active->syncId, $active->phase));
-                $this->coordinator->onSlaveConnected('slave');
-                $this->coordinator->tickSlaveSync($now + 30);
-                $this->coordinator->onEnable('node-b', $this->enableData());
-                $this->coordinator->tickSlaveSync($now + 31);
-                $this->coordinator->tickSlaveSync($now + 60);
-                $this->coordinator->tickSlaveSync($now + 61);
-            });
-        });
-        $this->assertCount(2, $alerts);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $alerts[0]['params']['phase']);
-        $this->assertSame('restore', $alerts[0]['params']['operation']);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $alerts[1]['params']['phase']);
-    }
-
-    public function testASlaveReturningAfterTheBarrierDoesNotBecomeAHistoricalParticipantOrRepeatReady(): void
-    {
-        $this->executor->applyRuntime = true;
-        $this->withDaemonTruthSource(function (): void {
-            $this->mesh->leader = self::SELF;
-            $this->coordinator->onBecameLeader();
-            $this->coordinator->onEnable('node-b', $this->enableData());
-            $this->coordinator->onRosterStopped();
-            $round = $this->coordinator->quiesceNodeIds();
-            $calls = $this->mesh->calls;
-            $this->mesh->slaves = ['slave'];
-            $this->coordinator->onSlaveConnected('slave');
-            $frame = $this->mesh->syncs['slave'];
-            $this->assertTrue($frame->barrierClosed);
-            $this->coordinator->onSynced('slave', new PeerProtectedModeSyncedDTO($frame->syncId, $frame->phase));
-            $this->assertSame($round, $this->coordinator->quiesceNodeIds());
-            $this->assertSame($calls, $this->mesh->calls);
-        });
+        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
+        $this->assertSame([], $this->mesh->calls);
     }
 
     public function testSlaveInitiatorAddressesItsMembershipLeaderForEveryFreezeRequest(): void
@@ -1309,7 +2689,7 @@ final class ClusterProtectedModeTest extends TestCase
         $this->coordinator->requestDisable($this->disableData());
         $this->coordinator->requestProgress($this->progressData());
         $this->coordinator->requestPass(new ProtectedModePassSignalData('backup', 0, 'pass-hash'));
-        $this->coordinator->requestAdmit('pass-hash', 'session-hash');
+        $this->withDaemonTruthSource(fn () => $this->coordinator->requestAdmit('pass-hash', 'session-hash'));
         $this->coordinator->requestCircle($this->circleData());
         $this->coordinator->requestRefreeze(new ProtectedModeRefreezeSignalData('backup', 0));
 
@@ -1338,7 +2718,7 @@ final class ClusterProtectedModeTest extends TestCase
         $this->assertSame([], $this->relay->refusedCalls);
     }
 
-    public function testSlaveWithoutPlacementLeaderRefusesDespiteAuthenticatedMasters(): void
+    public function testSlaveWithoutMembershipLeaderRefusesDespiteAuthenticatedMasters(): void
     {
         $server = $this->usePlacementPeerMesh();
         $master = $this->protectedModePeerLink($server, 'master', NodeRole::Master);
@@ -1402,6 +2782,7 @@ final class ClusterProtectedModeTest extends TestCase
 
         $leader[0]->markShouldClose();
         $this->assertNull($server->leaderNodeId());
+        $this->assertSame('leader', $server->freezeAuthorityId(), 'The current logical session still owns the claim');
         $server->onLinkClosed($leader[0]);
         $this->assertNull($server->leaderNodeId());
         $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
@@ -1409,2399 +2790,6 @@ final class ClusterProtectedModeTest extends TestCase
         $this->assertSame(ProtectedModeRefusalCopy::NO_LEADER, $this->relay->refusedCalls[0]['reason']);
         $this->assertSame([], $this->protectedModePeerFrames($leader));
         $this->assertSame([], $this->protectedModePeerFrames($other));
-    }
-
-    public function testMasterUsesConsensusAndDoesNotFallBackToThePlacingLeaderAfterLoss(): void
-    {
-        $server = $this->usePlacementPeerMesh(NodeRole::Master);
-        $placing = $this->protectedModePeerLink($server, 'placing', NodeRole::Master);
-        $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        socket_write($placing[1], $this->peerSession->lines($placing[0], new PeerPlacementQueryDTO('query', 0)));
-        $placing[0]->read();
-        $this->protectedModePeerFrames($placing);
-        $this->protectedModePeerFrames($leader);
-        $consensus = new ClusterCoordinator(
-            new ClusterConsensusConfig(self::SELF, [self::SELF, 'placing', 'leader'], 2, 1000, 2000, 100),
-            $server,
-            Hilos::$cluster->leadershipObserver(),
-        );
-        Hilos::$cluster->registerLeadership($consensus);
-        $consensus->onHeartbeat(new PeerHeartbeatDTO(1, 'leader', false));
-
-        $claim = PeerTestMembership::change(4, new MembershipLeadershipClaim(1, false));
-        $this->assertEquals([$claim], $this->protectedModePeerFrames($placing));
-        $this->assertEquals([$claim], $this->protectedModePeerFrames($leader));
-        $this->assertSame('leader', $server->leaderNodeId());
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $frames = $this->protectedModePeerFrames($leader);
-        $this->assertCount(1, $frames);
-        $this->assertInstanceOf(PeerProtectedModeEnableDTO::class, $frames[0]);
-        $this->assertSame([], $this->protectedModePeerFrames($placing));
-
-        $consensus->noteNodeOffline('leader');
-        $this->assertNull($server->leaderNodeId());
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $this->assertSame(ProtectedModeRefusalCopy::NO_LEADER, $this->relay->refusedCalls[0]['reason']);
-        $this->assertSame([], $this->protectedModePeerFrames($placing));
-        $this->assertSame([], $this->protectedModePeerFrames($leader));
-    }
-
-    /** @param bool $selfFirst Whether the leader's own roster stops before its slave's */
-    #[DataProvider('rosterStopOrders')]
-    public function testOnlineMasterSlaveAndSelfMustAllStopBeforeTheSlaveInitiatorGetsReady(bool $selfFirst): void
-    {
-        $server = $this->protectedModePeerServer();
-        $this->protectedModePeerLink($server, 'master', NodeRole::Master);
-        $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
-        $this->mesh->followers = $server->followerNodeIds();
-        $this->mesh->location = AgentLocation::onNode('slave');
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('slave', $this->enableDataFrom('slave'));
-        $this->assertSame(['master', 'slave', self::SELF], $this->coordinator->quiesceNodeIds());
-        if ($selfFirst) {
-            $this->stopTheRoster();
-        }
-        $this->coordinator->onQuiesced('master');
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-
-        $this->coordinator->onQuiesced('slave');
-        if (!$selfFirst) {
-            $this->assertSame([self::SELF], $this->coordinator->pendingNodeIds());
-            $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-            $this->stopTheRoster();
-        }
-
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([
-            ['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'slave'],
-        ], $this->mesh->calls);
-    }
-
-    /** @return iterable<string, array{bool}> The two possible final stop orders */
-    public static function rosterStopOrders(): iterable
-    {
-        yield 'slave last' => [true];
-        yield 'self last' => [false];
-    }
-
-    public function testADirectWindowWaitsForOnlineMasterAndSlaveWithoutStoppingSelf(): void
-    {
-        $server = $this->protectedModePeerServer();
-        $this->protectedModePeerLink($server, 'master', NodeRole::Master);
-        $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
-        $this->mesh->followers = $server->followerNodeIds();
-        $this->mesh->location = AgentLocation::onNode('slave');
-        $this->recordDirectWindowTransitions();
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('slave', $this->directWindowData(initiatorNodeId: 'slave'));
-        $this->coordinator->onRosterStopped();
-        $this->coordinator->onQuiesced('master');
-
-        $this->assertSame(['slave'], $this->coordinator->pendingNodeIds());
-        $this->assertSame([['broadcastWindow', 'manual_maintenance']], $this->mesh->calls);
-        $this->coordinator->onQuiesced('slave');
-        $this->assertSame(['master', 'slave'], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame([
-            ['broadcastWindow', 'manual_maintenance'], ['sendReady', 'slave'],
-        ], $this->mesh->calls);
-    }
-
-    public function testASlaveStopsBeforeAcknowledgingAndRelaysReadyThenVerifiesAndLifts(): void
-    {
-        $server = $this->protectedModePeerServer(NodeRole::Slave);
-        $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        $this->protectedModePeerFrames($leader);
-        $this->coordinator = new ClusterProtectedMode(self::SELF, $server, $this->executor);
-        $server->registerProtectedMode($this->coordinator);
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, 'generation-a');
-
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeQuiesceDTO($freeze)));
-        $leader[0]->read();
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertEquals([new PeerSessionAckDTO(1)], $this->protectedModePeerFrames($leader));
-
-        $this->stopTheRoster();
-        $acks = $this->protectedModePeerFrames($leader);
-        $this->assertCount(1, $acks);
-        $this->assertInstanceOf(PeerProtectedModeQuiescedDTO::class, $acks[0]);
-
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeSettledDTO(), new PeerProtectedModeReadyDTO()));
-        $leader[0]->read();
-        $this->assertSame(['enterActivating', 'enterActive', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeVerifyDTO('backup', 0)));
-        $leader[0]->read();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->coordinator->onRosterResumed();
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeLiftDTO()));
-        $leader[0]->read();
-        $this->withDaemonTruthSource(static fn() => Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterInactive());
-        $this->coordinator->onRosterResumed();
-        $this->assertSame([
-            'enterActivating', 'enterActive', 'notifyInitiatorReady', 'enterVerifying',
-            'finishVerifying', 'enterInactive', 'finishLift',
-        ], $this->executor->calls);
-    }
-
-    public function testASlaveAppliesADirectWindowImmediatelyWithItsAgentStartGateOpen(): void
-    {
-        $server = $this->protectedModePeerServer(NodeRole::Slave);
-        $leader = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-        $this->protectedModePeerFrames($leader);
-        $this->recordDirectWindowTransitions();
-        $this->coordinator = new ClusterProtectedMode(self::SELF, $server, $this->executor);
-        $server->registerProtectedMode($this->coordinator);
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, self::SELF, null, 'generation-a');
-
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeWindowDTO($window)));
-        $leader[0]->read();
-        $this->coordinator->onRosterStopped();
-        $acks = $this->protectedModePeerFrames($leader);
-        $this->assertCount(1, $acks);
-        $this->assertInstanceOf(PeerProtectedModeQuiescedDTO::class, $acks[0]);
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $workers = $this->createStub(WorkerServer::class);
-        $refusesStart = Closure::bind(static fn(): bool => $workers->protectedModeRefusesStart('ordinary', null), null, WorkerServer::class);
-        $this->assertFalse($refusesStart());
-
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeReadyDTO()));
-        $leader[0]->read();
-        socket_write($leader[1], $this->peerSession->lines($leader[0], new PeerProtectedModeLiftDTO()));
-        $leader[0]->read();
-        $this->assertSame([
-            'enterVerificationWindow', 'notifyInitiatorReady', 'enterInactive', 'finishLift',
-        ], $this->executor->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertFalse($refusesStart());
-    }
-
-    public function testAnAdoptedUnfinishedRoundIncludesBothOnlineRolesAndPreservesItsGeneration(): void
-    {
-        $server = $this->protectedModePeerServer();
-        $this->protectedModePeerLink($server, 'master', NodeRole::Master);
-        $this->protectedModePeerLink($server, 'slave', NodeRole::Slave);
-        $this->mesh->followers = $server->followerNodeIds();
-        $this->mesh->location = AgentLocation::onNode('slave');
-        $this->withDaemonTruthSource(static function (): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'slave', null, 'known-generation'), null,
-            );
-        });
-
-        $this->coordinator->onBecameLeader();
-        $this->assertSame(['master', 'slave', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['master', 'slave', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->coordinator->onQuiesced('master');
-        $this->assertSame([], $this->mesh->calls);
-        $this->coordinator->onQuiesced('slave');
-        $this->assertSame([], $this->mesh->calls);
-        $this->coordinator->onRosterStopped();
-        $this->assertSame([['broadcastSettled', null], ['sendReady', 'slave']], $this->mesh->calls);
-        $this->assertSame('known-generation', Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-    }
-
-    public function testNewBarriersReplaceGenerationAndActiveEnableAndVerifyKeepIt(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $first = $this->mesh->lastQuiesce?->freezeId;
-        $this->assertIsString($first);
-        $this->assertNotSame('', $first);
-        $this->assertSame($first, $this->executor->freeze?->freezeId);
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        $this->mesh->calls = [];
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->assertSame([['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame($first, Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-        $this->assertSame($first, $this->mesh->lastQuiesce?->freezeId);
-        $this->coordinator->onVerify('node-b', 'backup', 0);
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->assertSame($first, Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $second = $this->mesh->lastQuiesce?->freezeId;
-        $this->assertIsString($second);
-        $this->assertNotSame($first, $second);
-        $this->assertSame($second, $this->executor->freeze?->freezeId);
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-
-        $this->coordinator->onRefreeze('node-b', 'backup', 0);
-        $third = $this->mesh->lastQuiesce?->freezeId;
-        $this->assertIsString($third);
-        $this->assertNotContains($third, [$first, $second]);
-        $this->assertSame($third, $this->executor->freeze?->freezeId);
-    }
-
-    public function testDirectWindowKeepsItsGenerationUntilTheNextEntry(): void
-    {
-        $this->enterDirectWindowOnLeader();
-        $first = $this->mesh->lastQuiesce?->freezeId;
-        $this->assertIsString($first);
-        $this->assertNotSame('', $first);
-        $this->assertSame($first, Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->coordinator->onRefreeze('node-b', 'index', null);
-        $this->assertSame($first, Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-        $this->assertSame($first, $this->mesh->lastQuiesce?->freezeId);
-
-        $this->coordinator->onDisable('node-b', 'index', null);
-        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $second = $this->mesh->lastQuiesce?->freezeId;
-        $this->assertIsString($second);
-        $this->assertNotSame($first, $second);
-        $this->assertSame($second, Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-    }
-
-    /** @param bool $direct Whether the standing row is a direct window */
-    #[DataProvider('entryModes')]
-    public function testLeadershipAdoptionKeepsAKnownGenerationWithoutAnotherReady(bool $direct): void
-    {
-        $this->withDaemonTruthSource(function () use ($direct): void {
-            $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, 'known-generation');
-            if ($direct) {
-                Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterVerificationWindow($freeze, null);
-            } else {
-                Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterActivating($freeze, null);
-                Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterActive();
-            }
-        });
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onLostLeadership();
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame('known-generation', Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    /** @return iterable<string, array{bool}> Both occupied entry modes */
-    public static function entryModes(): iterable
-    {
-        yield 'full freeze' => [false];
-        yield 'direct window' => [true];
-    }
-
-    public function testFullRosterSurvivesReportsAndMembershipChangesUntilTheLeaderResets(): void
-    {
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->coordinator->onBecameLeader();
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->mesh->followers = ['node-new'];
-        $this->coordinator->onQuiesced('node-b');
-        $this->coordinator->onQuiesced('node-new');
-        $this->assertSame(['node-c', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->stopTheRoster();
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->coordinator->onQuiesced('node-c');
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-
-        $this->coordinator->onLostLeadership();
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-    }
-
-    public function testRepeatRoundReplacesTheFullRosterWithItsOwnSelectedParticipants(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->assertSame(['node-b', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->mesh->followers = ['node-c'];
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->assertSame(['node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(['node-c', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->coordinator->onQuiesced('node-b');
-        $this->stopTheRoster();
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->coordinator->onQuiesced('node-c');
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame(['node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-
-        $this->coordinator->onDisable('node-b', 'backup', 0);
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-    }
-
-    public function testLeaderWithFollowersActivatesOnlyAfterEveryQuiescedReport(): void
-    {
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-
-        // The leader freezes its own node and broadcasts, but does not activate yet.
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame('accept-9', $this->executor->activatingAcceptKey);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-
-        $this->coordinator->onQuiesced('node-b');
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-
-        $this->coordinator->onQuiesced('node-c');
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-
-        // A late duplicate report does not re-activate.
-        $this->coordinator->onQuiesced('node-c');
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-    }
-
-    public function testSingleNodeLeaderActivatesOnceItsOwnRosterHasStopped(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onEnable('node-a', $this->enableData());
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([self::SELF], $this->coordinator->pendingNodeIds());
-
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-    }
-
-    public function testLeaderWaitsForItsOwnRosterEvenOnceEveryFollowerHasReported(): void
-    {
-        // A follower with a shorter roster reports before the leader's own has stopped. Counting
-        // followers only, that report would hand ready to the initiator while the leader's node
-        // was still serving its clients (HIL-1012).
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([self::SELF], $this->coordinator->pendingNodeIds());
-
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testTheRosterStoppedByClosingTheWindowBackAnswersNobody(): void
-    {
-        // The close is the entry's quiesce round (HIL-1128): every node stops its roster again and
-        // the leader writes active only once all have reported. Its initiator was told ready when
-        // the freeze first took hold, so the round tells the followers and nobody else.
-        $this->closeTheWindowBackOnTheLeader(acceptKey: 'accept-on-row', sessionTokenHash: 'session-on-row');
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame('accept-on-row', $this->executor->activatingAcceptKey);
-        $this->assertSame('session-on-row', $this->executor->activatingSessionTokenHash);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame(['enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastSettled', null]], $this->mesh->calls);
-    }
-
-    public function testLeaderClosingWaitsForItsOwnRoster(): void
-    {
-        $this->closeTheWindowBackOnTheLeader();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastSettled', null]], $this->mesh->calls);
-    }
-
-    public function testAnEnableDuringTheCloseRoundIsRefusedAsAnotherOperation(): void
-    {
-        // Not a ready over agents still running on some node (HIL-1128): the round is open, as it
-        // is during the first entry.
-        $this->closeTheWindowBackOnTheLeader();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-    }
-
-    public function testAnEnableAfterTheCloseRoundIsToldReady(): void
-    {
-        $this->closeTheWindowBackOnTheLeader();
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testAFollowerIgnoresARefreezeFromItsLeader(): void
-    {
-        // The leader closes the window with its quiesce round, and sends no follower this frame.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onRefreeze('node-x', 'backup', 0);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAFollowerWritesActiveOnItsLeadersSettled(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-        $this->executor->calls = [];
-
-        $this->coordinator->onSettled('node-x');
-
-        $this->assertSame(['enterActive'], $this->executor->calls);
-    }
-
-    public function testAFollowerIgnoresASettledFromAnotherNode(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-        $this->executor->calls = [];
-
-        $this->coordinator->onSettled('node-y');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testAFollowerIgnoresASettledOffActivating(): void
-    {
-        // The frame rides every link to the node: a copy over the second link arrives on active,
-        // with the circle already on the row, and writing active again would clear it.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-
-        $this->coordinator->onSettled('node-x');
-
-        $this->assertSame([], $this->executor->calls);
-
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-
-        $this->coordinator->onSettled('node-x');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testTheRosterBackFinishesWhicheverLiftTheRowSays(): void
-    {
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-
-        $this->coordinator->onRosterResumed();
-        $this->assertSame(['finishVerifying'], $this->executor->calls);
-
-        $this->withDaemonTruthSource(static fn() => Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterInactive());
-        $this->executor->calls = [];
-
-        $this->coordinator->onRosterResumed();
-        $this->assertSame(['finishLift'], $this->executor->calls);
-    }
-
-    public function testLeaderDisableDeactivatesBroadcastsLiftAndReleasesSelf(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onDisable('node-b', 'backup', 0);
-
-        $this->assertSame(['enterDeactivating', 'enterInactive'], $this->executor->calls);
-        $this->assertSame([['broadcastLift', null]], $this->mesh->calls);
-    }
-
-    public function testLeaderIgnoresDisableFromAnotherAgent(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onDisable('node-c', 'other-agent', 0);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testMovedInitiatorCanDriveTheFreezeByIdentity(): void
-    {
-        $this->mesh->followers = [];
-        $this->mesh->location = AgentLocation::onNode('node-c');
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->mesh->calls = [];
-
-        $this->coordinator->onVerify('node-c', 'backup', 0);
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onPass('node-c', 'backup', 0, 'pass-hash');
-            $this->coordinator->onCircle('node-c', 'backup', 0, $this->circleSnapshot());
-        });
-        $this->coordinator->onRefreeze('node-c', 'backup', 0);
-
-        $this->assertSame([
-            ['broadcastVerify', null],
-            ['broadcastPass', 'pass-hash'],
-            ['broadcastCircle', '1'],
-            ['broadcastQuiesce', 'restore'],
-        ], $this->mesh->calls);
-
-        $this->coordinator->onDisable('node-c', 'backup', 0);
-        $this->assertContains('enterInactive', $this->executor->calls);
-    }
-
-    public function testLeaderRejectsOtherAgentTypesAndIndexesOnEveryInitiatorFrame(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        foreach ([['other-agent', 0], ['backup', 1]] as [$agentType, $agentIndex]) {
-            $this->executor->calls = [];
-            $this->mesh->calls = [];
-
-            $this->coordinator->onVerify('node-c', $agentType, $agentIndex);
-            $this->coordinator->onProgress('node-c', $agentType, $agentIndex);
-            $this->coordinator->onCircle('node-c', $agentType, $agentIndex, $this->circleSnapshot());
-            $this->coordinator->onDisable('node-c', $agentType, $agentIndex);
-            $this->openTheVerificationWindowOnTheRuntimeRow();
-            $this->coordinator->onPass('node-c', $agentType, $agentIndex, 'pass-hash');
-            $this->coordinator->onRefreeze('node-c', $agentType, $agentIndex);
-
-            $this->assertSame([], $this->executor->calls);
-            $this->assertSame([], $this->mesh->calls);
-            $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-            $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        }
-    }
-
-    public function testReadyUsesCurrentAgentPlacementAndDropsUnknown(): void
-    {
-        $this->mesh->followers = [];
-        $this->mesh->location = AgentLocation::unknown();
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null]], $this->mesh->calls);
-        $this->assertNotContains('notifyInitiatorReady', $this->executor->calls);
-
-        $this->mesh->location = AgentLocation::onNode('node-c');
-        $this->mesh->calls = [];
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
-
-        $this->assertSame([['sendReady', 'node-c']], $this->mesh->calls);
-    }
-
-    public function testNonLeaderIgnoresEnable(): void
-    {
-        $this->mesh->followers = ['node-b'];
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_LEADER],
-        ], $this->mesh->calls);
-    }
-
-    public function testLeaderIgnoresAConcurrentSecondEnable(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-c', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-c', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-    }
-
-    public function testLeaderTellsItsInitiatorReadyAgainWhenTheFreezeAlreadyStands(): void
-    {
-        // The cluster half of the operator closing the verification window: every node stays
-        // frozen so another restore can run, and that restore's enable must not be refused as a
-        // duplicate. The quiesce round is not replayed - the followers never thawed.
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testLeaderAnswersMovedInitiatorUnderAFreezeThatStands(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->mesh->location = AgentLocation::onNode('node-c');
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-c']], $this->mesh->calls);
-    }
-
-    public function testLeaderRefusesASecondAgentOnTheInitiatorNodeUnderAFreezeThatStands(): void
-    {
-        // The node id cannot tell apart the two initiators a project holds - the agent that runs
-        // real operations and the test driver's carrier share a node - so the identity the freeze
-        // records is what refuses this. Answering would send the ready to the recorded agent
-        // instead: the one that asked would wait out its timeout, and the other would be told a
-        // second time that it may start destroying things.
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', new ProtectedModeEnableSignalData(
-            operation: 'restore',
-            initiatorAcceptKey: 'accept-9',
-            initiatorSessionTokenHash: null,
-            initiatorAgentType: 'protected-mode-driver',
-            initiatorAgentIndex: 0,
-            initiatorNodeId: 'node-b',
-        ));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::FOREIGN_FREEZE],
-        ], $this->mesh->calls);
-    }
-
-    public function testLeaderEntersAgainFromTheVerificationWindowAndAnswersOnlyOnceEveryNodeQuiesced(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $secondEnable = new ProtectedModeEnableSignalData(
-            operation: 'restore',
-            initiatorAcceptKey: 'accept-second',
-            initiatorSessionTokenHash: 'session-second',
-            initiatorAgentType: 'backup',
-            initiatorAgentIndex: 0,
-            initiatorNodeId: 'node-b',
-        );
-        $this->coordinator->onEnable('node-b', $secondEnable);
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame('accept-second', $this->executor->activatingAcceptKey);
-        $this->assertSame('session-second', $this->executor->activatingSessionTokenHash);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testLeaderEnteringAgainWaitsForItsOwnRoster(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', new ProtectedModeEnableSignalData(
-            operation: 'restore',
-            initiatorAcceptKey: 'accept-second',
-            initiatorSessionTokenHash: 'session-second',
-            initiatorAgentType: 'backup',
-            initiatorAgentIndex: 0,
-            initiatorNodeId: 'node-b',
-        ));
-
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testLeaderAcceptsMovedInitiatorUnderVerifyingWindow(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-c', $this->enableDataFrom('node-c'));
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-    }
-
-    public function testFollowerRequestEnableWithoutKnownLeaderDeliversRefusalLocally(): void
-    {
-        $this->mesh->leader = null;
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame([
-            [
-                'agentType' => 'backup',
-                'agentIndex' => '0',
-                'reason' => ProtectedModeRefusalCopy::NO_LEADER,
-            ],
-        ], $this->relay->refusedCalls);
-    }
-
-    public function testFollowerInitiatorNodeRelaysRefusedFromLeaderToLocalRelay(): void
-    {
-        $this->mesh->leader = 'node-x';
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $this->assertSame([['sendEnable', 'node-x']], $this->mesh->calls);
-
-        $this->coordinator->onRefused('node-x', ProtectedModeRefusalCopy::FOREIGN_FREEZE);
-
-        $this->assertSame([
-            [
-                'agentType' => 'backup',
-                'agentIndex' => '0',
-                'reason' => ProtectedModeRefusalCopy::FOREIGN_FREEZE,
-            ],
-        ], $this->relay->refusedCalls);
-    }
-
-    public function testInitiatorNodeRelaysReadyAgainWhenItsAgentAsksForAnotherFreeze(): void
-    {
-        // The once-per-freeze guard is re-armed by this node's own request, and it has to be:
-        // a freeze that already stands sends no second quiesce, which is the other place the
-        // guard is cleared, so the answer to the next operation would be swallowed.
-        $this->mesh->leader = 'node-x';
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, freezeId: 'freeze-fixture'));
-        $this->coordinator->onReady('node-x');
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $this->coordinator->onReady('node-x');
-
-        $this->assertSame(['notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([['sendEnable', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testLostLeadershipDropsInFlightOrchestration(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onLostLeadership();
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFollowerFreezesLocallyAndReportsQuiescedOnceItsRosterHasStopped(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-
-        $this->coordinator->onQuiesce('node-x', $freeze);
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertNull($this->executor->activatingAcceptKey);
-        // The promise onQuiesce() makes: no quiesced report for a node still serving its clients.
-        $this->assertSame([], $this->mesh->calls);
-
-        $this->stopTheRoster();
-
-        $this->assertSame([['sendQuiesced', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testFollowerOpensADirectWindowAndReportsQuiescedImmediately(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', 'operator-hash', freezeId: 'freeze-fixture');
-
-        $this->coordinator->onWindow('node-x', $window);
-
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame($window, $this->executor->freeze);
-        $this->assertNull($this->executor->windowAcceptKey);
-        $this->assertSame([['sendQuiesced', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testFollowerAcknowledgesRepeatedWindowWithoutReenteringOrClearingAdmission(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', 'operator-hash', freezeId: 'freeze-fixture');
-        $this->coordinator->onWindow('node-x', $window);
-        $this->writeDirectWindowOnRuntimeRow($window);
-        $this->coordinator->onReady('node-x');
-        $this->withDaemonTruthSource(static function (): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->issuePass('pass-hash');
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->admitSession('admitted-hash');
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->admitCircle(new VerifierCircleSnapshot(2, ['circle-hash']));
-        });
-
-        $this->coordinator->onWindow('node-x', $window);
-        $this->coordinator->onWindow('node-x', $window);
-        $this->coordinator->onReady('node-x');
-
-        $this->assertSame(['enterVerificationWindow', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([
-            ['sendQuiesced', 'node-x'], ['sendQuiesced', 'node-x'], ['sendQuiesced', 'node-x'],
-        ], $this->mesh->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertSame(['pass-hash'], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-        $this->assertSame(['admitted-hash'], Hilos::$rt?->hilosProtectedModeRuntime?->admittedSessionTokenHashes);
-        $this->assertSame(['circle-hash'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(2, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-        $this->assertSame('operator-hash', Hilos::$rt?->hilosProtectedModeRuntime?->initiatorSessionTokenHash);
-    }
-
-    public function testFollowerAcceptsRepeatedWindowFromTheCurrentNewLeader(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onWindow('node-x', $window);
-        $this->writeDirectWindowOnRuntimeRow($window);
-        $this->mesh->leader = 'node-y';
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onWindow('node-y', $window);
-        $this->coordinator->onLift('node-x');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendQuiesced', 'node-y']], $this->mesh->calls);
-
-        $this->coordinator->onLift('node-y');
-
-        $this->assertSame(['enterInactive', 'finishLift'], $this->executor->calls);
-    }
-
-    public function testFollowerDropsDirectWindowFromAnotherLeader(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onWindow('node-x', $window);
-        $this->writeDirectWindowOnRuntimeRow($window);
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onWindow('node-other', $window);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFollowerDropsDirectWindowForAnotherInitiatorTypeOrIndex(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onWindow('node-x', $window);
-        $this->writeDirectWindowOnRuntimeRow($window);
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        foreach ([['backup', 0], ['index', 1], ['index', null]] as [$agentType, $agentIndex]) {
-            $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-                'manual_maintenance', $agentType, $agentIndex, 'node-b', null,
-                freezeId: 'freeze-fixture',
-            ));
-        }
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame('index', Hilos::$rt?->hilosProtectedModeRuntime?->initiatorAgentType);
-        $this->assertSame(0, Hilos::$rt?->hilosProtectedModeRuntime?->initiatorAgentIndex);
-    }
-
-    public function testFollowerCannotTurnAFullFreezeIntoADirectWindow(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->stopTheRoster();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onWindow('node-x', $freeze);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onWindow('node-x', $freeze);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->coordinator->onWindow('node-x', $freeze);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertSame(StateProtectedModeRuntime::ENTRY_MODE_FREEZE, Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFollowerWithoutRuntimeStateDoesNotAcknowledgeADirectWindow(): void
-    {
-        Hilos::$rt = null;
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', null, freezeId: 'freeze-fixture');
-
-        $this->coordinator->onWindow('node-x', $window);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-
-        $this->mount();
-        $this->coordinator->onWindow('node-y', $window);
-
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame([['sendQuiesced', 'node-y']], $this->mesh->calls);
-    }
-
-    public function testFollowerDropsQuiesceDuringADirectWindow(): void
-    {
-        $window = new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onWindow('node-x', $window);
-        $this->writeDirectWindowOnRuntimeRow($window);
-        $this->mesh->leader = 'node-y';
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-x', $window);
-        $this->coordinator->onQuiesce('node-y', $window);
-        $this->coordinator->onQuiesce('node-other', $window);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertSame(StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-    }
-
-    public function testFollowerReleasesOnLift(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onLift('node-x');
-
-        $this->assertSame(['enterInactive'], $this->executor->calls);
-    }
-
-    public function testFollowerIgnoresLiftWhenNotFrozen(): void
-    {
-        $this->coordinator->onLift('node-x');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testFollowerIgnoresLiftFromANodeOtherThanItsFreezingLeader(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onLift('node-y');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testFollowerFollowsNewLeaderForRepeatRoundAndLift(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->stopTheRoster();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->mesh->leader = 'node-y';
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-y', $freeze->withFreezeId('next-generation'));
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['sendQuiesced', 'node-y']], $this->mesh->calls);
-
-        $this->executor->calls = [];
-        $this->coordinator->onLift('node-x');
-        $this->assertSame([], $this->executor->calls);
-
-        $this->coordinator->onLift('node-y');
-        $this->assertSame(['enterInactive'], $this->executor->calls);
-    }
-
-    public function testFollowerAcceptsWindowFramesAndReadyFromNewLeader(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-        $this->mesh->leader = 'node-y';
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onSettled('node-y');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onVerify('node-y', 'backup', 0);
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onPass('node-y', 'backup', 0, 'pass-hash');
-            $this->coordinator->onCircle('node-y', 'backup', 0, $this->circleSnapshot());
-        });
-        $this->coordinator->onReady('node-y');
-
-        $this->assertSame(['enterActive', 'enterVerifying', 'announcePassIssued', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame(['pass-hash'], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFormerLeaderAcceptsLiftFromTheNewLeader(): void
-    {
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onLostLeadership();
-        $this->mesh->leader = 'node-y';
-
-        $this->coordinator->onLift('node-y');
-
-        $this->assertSame(['enterInactive'], $this->executor->calls);
-    }
-
-    public function testRestartedFollowerRefusesFreshQuiesceAndAcceptsCurrentLeadersLift(): void
-    {
-        // A restored runtime row has a freeze but no in-memory freezing leader.
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->mesh->leader = 'node-y';
-
-        $this->coordinator->onQuiesce('node-y', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->assertSame([], $this->executor->calls);
-
-        $this->coordinator->onLift('node-y');
-        $this->assertSame(['enterInactive'], $this->executor->calls);
-    }
-
-    public function testCurrentLeadersLiftOnAnUnfrozenNodeDoesNothing(): void
-    {
-        $this->mesh->leader = 'node-y';
-
-        $this->coordinator->onLift('node-y');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testFollowerIgnoresARepeatQuiesceWhileAlreadyFrozen(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-x', $freeze);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAFollowerInsideTheWindowEntersAgainOnItsLeadersQuiesceAndReportsOnceStopped(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->stopTheRoster();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-x', $freeze->withFreezeId('next-generation'));
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertNull($this->executor->activatingAcceptKey);
-
-        $this->stopTheRoster();
-
-        $this->assertSame([['sendQuiesced', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testAFollowerInsideTheWindowIgnoresAQuiesceFromAnotherNode(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->stopTheRoster();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-y', $freeze);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAFollowerClosedBackIgnoresARepeatQuiesceFromItsLeader(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture');
-        $this->coordinator->onQuiesce('node-x', $freeze);
-        $this->stopTheRoster();
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-x', $freeze);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testInitiatorNodeRelaysReadyToItsAgentOnceItsFreezingLeaderConfirms(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, freezeId: 'freeze-fixture'));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onReady('node-x');
-
-        $this->assertSame(['notifyInitiatorReady'], $this->executor->calls);
-    }
-
-    public function testInitiatorNodeIgnoresReadyFromANodeOtherThanItsFreezingLeader(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, freezeId: 'freeze-fixture'));
-        $this->executor->calls = [];
-
-        $this->coordinator->onReady('node-y');
-
-        $this->assertSame([], $this->executor->calls);
-    }
-
-    public function testInitiatorNodeRelaysReadyOnlyOnceForRepeatedConfirmations(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, self::SELF, null, freezeId: 'freeze-fixture'));
-        $this->executor->calls = [];
-
-        $this->coordinator->onReady('node-x');
-        $this->coordinator->onReady('node-x');
-
-        $this->assertSame(['notifyInitiatorReady'], $this->executor->calls);
-    }
-
-    public function testLeaderInitiatorRelaysReadyLocallyOnceFollowersQuiesce(): void
-    {
-        $this->mesh->location = AgentLocation::here();
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
-        $this->stopTheRoster();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesced('node-b');
-
-        // The leader is the initiator: the ready is handed to the local agent, never sent to itself.
-        $this->assertSame(['enterActive', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([['broadcastSettled', null]], $this->mesh->calls);
-    }
-
-    public function testInitiatorLeaderHandlesEnableRequestLocally(): void
-    {
-        $this->mesh->location = AgentLocation::here();
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $this->stopTheRoster();
-
-        // Routed straight into the leader flow; the leader is the initiator, so the ready is relayed
-        // to the local agent instead of being sent over the peer channel to itself.
-        $this->assertSame(['enterActivating', 'enterActive', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore'], ['broadcastSettled', null]], $this->mesh->calls);
-    }
-
-    public function testInitiatorFollowerSendsEnableRequestToLeader(): void
-    {
-        $this->mesh->leader = 'node-z';
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendEnable', 'node-z']], $this->mesh->calls);
-    }
-
-    public function testLeaderDirectWindowWaitsOnlyForEveryFollowerBeforeReady(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame('operator-accept', $this->executor->windowAcceptKey);
-        $this->assertSame('operator-hash', $this->executor->freeze?->initiatorSessionTokenHash);
-        $this->assertSame('node-b', $this->executor->freeze?->initiatorNodeId);
-        $this->assertSame([['broadcastWindow', 'manual_maintenance']], $this->mesh->calls);
-        $this->assertSame(['node-b', 'node-c'], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c'], $this->coordinator->quiesceNodeIds());
-
-        $this->coordinator->onRosterStopped();
-        $this->coordinator->onQuiesced('node-other');
-        $this->coordinator->onQuiesced('node-b');
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame(['node-c'], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c'], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame([['broadcastWindow', 'manual_maintenance']], $this->mesh->calls);
-
-        $this->coordinator->onQuiesced('node-c');
-        $this->coordinator->onQuiesced('node-c');
-
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame([['broadcastWindow', 'manual_maintenance'], ['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c'], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertSame(StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-    }
-
-    public function testSingleNodeLeaderDirectWindowAnswersReadyWithoutARosterWalk(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->location = AgentLocation::here();
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->requestEnable($this->directWindowData(initiatorNodeId: self::SELF));
-        $this->coordinator->onRosterStopped();
-
-        $this->assertSame(['enterVerificationWindow', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([['broadcastWindow', 'manual_maintenance']], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame([], $this->coordinator->quiesceNodeIds());
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-    }
-
-    public function testFollowerDirectWindowRequestForwardsAndRearmsTheReadyRelay(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->leader = 'node-x';
-        $this->coordinator->requestEnable($this->directWindowData(initiatorNodeId: self::SELF));
-
-        $this->assertSame([['sendEnable', 'node-x']], $this->mesh->calls);
-        $this->assertSame([], $this->executor->calls);
-
-        $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, self::SELF, 'operator-hash',
-            freezeId: 'freeze-fixture',
-        ));
-        $this->coordinator->onReady('node-x');
-        $this->coordinator->onReady('node-x');
-        $this->coordinator->requestEnable($this->directWindowData(initiatorNodeId: self::SELF));
-        $this->coordinator->onReady('node-x');
-        $this->coordinator->onReady('node-x');
-
-        $this->assertSame(['enterVerificationWindow', 'notifyInitiatorReady', 'notifyInitiatorReady'], $this->executor->calls);
-        $this->assertSame([
-            ['sendEnable', 'node-x'], ['sendQuiesced', 'node-x'], ['sendEnable', 'node-x'],
-        ], $this->mesh->calls);
-    }
-
-    public function testDirectWindowRepeatDuringItsRoundIsRefusedWithoutAnotherEntry(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame(['node-b'], $this->coordinator->pendingNodeIds());
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-    }
-
-    public function testDirectWindowRepeatAnswersCurrentPlacementAndKeepsAdmission(): void
-    {
-        $this->enterDirectWindowOnLeader();
-        $this->withDaemonTruthSource(static function (): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->issuePass('pass-hash');
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->admitSession('admitted-hash');
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->admitCircle(new VerifierCircleSnapshot(2, ['circle-hash']));
-        });
-        $before = Hilos::$rt?->hilosProtectedModeRuntime?->toArray();
-        $this->mesh->location = AgentLocation::onNode('node-c');
-
-        $this->coordinator->onEnable('node-c', $this->directWindowData(initiatorNodeId: 'node-c'));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-c']], $this->mesh->calls);
-        $this->assertSame($before, Hilos::$rt?->hilosProtectedModeRuntime?->toArray());
-    }
-
-    public function testDirectWindowRefusesAnotherOperationOrEntryMode(): void
-    {
-        $this->enterDirectWindowOnLeader();
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData(operation: 'other-operation'));
-        $this->coordinator->onEnable('node-b', new ProtectedModeEnableSignalData(
-            'manual_maintenance', null, null, 'index', null, 'node-b',
-        ));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-        $this->assertSame('manual_maintenance', Hilos::$rt?->hilosProtectedModeRuntime?->operation);
-        $this->assertSame(StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-    }
-
-    public function testDirectWindowRefusesForeignInitiatorTypeOrIndex(): void
-    {
-        $this->enterDirectWindowOnLeader();
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData(agentType: 'backup'));
-        $this->coordinator->onEnable('node-b', $this->directWindowData(agentIndex: 0));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::FOREIGN_FREEZE],
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::FOREIGN_FREEZE],
-        ], $this->mesh->calls);
-    }
-
-    public function testFullFreezeRefusesDirectEntryOnActiveAndVerifying(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData('restore', 'backup', 0));
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->coordinator->onEnable('node-b', $this->directWindowData('restore', 'backup', 0));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-        $this->assertSame(StateProtectedModeRuntime::ENTRY_MODE_FREEZE, Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-    }
-
-    public function testLeaderDirectWindowStillRequiresLeadershipInitiatorNodeAndRuntime(): void
-    {
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->assertSame([['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_LEADER]], $this->mesh->calls);
-
-        $this->coordinator->onBecameLeader();
-        $this->mesh->calls = [];
-        $this->coordinator->onEnable('node-b', $this->directWindowData(initiatorNodeId: null));
-        $this->assertSame([['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION]], $this->mesh->calls);
-
-        Hilos::$rt = null;
-        $this->mesh->calls = [];
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-
-        $this->assertSame([['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_RUNTIME_ROW]], $this->mesh->calls);
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-
-        $this->mount();
-        $this->recordDirectWindowTransitions();
-        $this->mesh->calls = [];
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-
-        $this->assertSame(['enterVerificationWindow'], $this->executor->calls);
-        $this->assertSame([['broadcastWindow', 'manual_maintenance'], ['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testLeaderDirectWindowAcceptsTheCircleOnceAndFinishesVerifying(): void
-    {
-        $this->enterDirectWindowOnLeader();
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-b', 'index', null, $this->circleSnapshot()));
-        $this->coordinator->onCircle('node-b', 'index', null, new VerifierCircleSnapshot(0, []));
-
-        $this->assertSame(['finishVerifying'], $this->executor->calls);
-        $this->assertSame([['broadcastCircle', '1']], $this->mesh->calls);
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(1, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-    }
-
-    public function testAnEmptyDirectCirclePhotographAlsoFinishesAndCannotBeReplaced(): void
-    {
-        $this->enterDirectWindowOnLeader();
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->requestCircle(new ProtectedModeCircleSignalData(
-            'index', null, 0, [],
-        )));
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->coordinator->onCircle('node-b', 'index', null, $this->circleSnapshot());
-
-        $this->assertSame(['finishVerifying'], $this->executor->calls);
-        $this->assertSame([['broadcastCircle', '0'], ['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(0, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-    }
-
-    public function testLeaderDirectWindowDropsForeignCircleDisableAndRefreeze(): void
-    {
-        $this->enterDirectWindowOnLeader();
-
-        $this->coordinator->onCircle('node-b', 'backup', null, $this->circleSnapshot());
-        $this->coordinator->onCircle('node-b', 'index', 0, $this->circleSnapshot());
-        $this->coordinator->onDisable('node-b', 'backup', null);
-        $this->coordinator->onDisable('node-b', 'index', 0);
-        $this->coordinator->onRefreeze('node-b', 'index', null);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-    }
-
-    public function testFollowerDirectWindowFinishesOnlyWhenTheLeadersCircleArrives(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->leader = 'node-x';
-        $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, self::SELF, 'operator-hash',
-            freezeId: 'freeze-fixture',
-        ));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->requestCircle(new ProtectedModeCircleSignalData(
-            'index', null, 1, ['hash-a'],
-        )));
-        $this->coordinator->onCircle('node-other', 'index', null, new VerifierCircleSnapshot(0, []));
-        $this->coordinator->onSettled('node-x');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendCircle', 'node-x']], $this->mesh->calls);
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-x', 'index', null, $this->circleSnapshot()));
-
-        $this->assertSame(['finishVerifying'], $this->executor->calls);
-        $this->assertSame([['sendCircle', 'node-x']], $this->mesh->calls);
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-    }
-
-    public function testFollowerDirectWindowFinishesOnAnEmptyLeadersCircleToo(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, 'node-b', null,
-            freezeId: 'freeze-fixture',
-        ));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-x', 'index', null, new VerifierCircleSnapshot(0, [])));
-
-        $this->assertSame(['finishVerifying'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame(0, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-    }
-
-    public function testLeaderDirectWindowLiftsImmediatelyAndNextWindowTakesANewCircle(): void
-    {
-        $this->enterDirectWindowOnLeader();
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-b', 'index', null, $this->circleSnapshot()));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onDisable('node-b', 'index', null);
-
-        $this->assertSame(['enterInactive', 'finishLift'], $this->executor->calls);
-        $this->assertSame([['broadcastLift', null]], $this->mesh->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->coordinator->onQuiesced('node-b');
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-b', 'index', null, new VerifierCircleSnapshot(0, [])));
-
-        $this->assertSame(['enterVerificationWindow', 'finishVerifying'], $this->executor->calls);
-        $this->assertSame([
-            ['broadcastWindow', 'manual_maintenance'], ['sendReady', 'node-b'], ['broadcastCircle', '0'],
-        ], $this->mesh->calls);
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-    }
-
-    public function testFollowerDirectWindowLiftsImmediatelyOnlyForItsLeader(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, 'node-b', null,
-            freezeId: 'freeze-fixture',
-        ));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onLift('node-other');
-        $this->assertSame([], $this->executor->calls);
-        $this->coordinator->onLift('node-x');
-        $this->coordinator->onLift('node-x');
-
-        $this->assertSame(['enterInactive', 'finishLift'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt?->hilosProtectedModeRuntime?->phase);
-        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->entryMode);
-    }
-
-    public function testPromotedLeaderAdoptsDirectWindowWithoutAnotherReadyOrPhotograph(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->coordinator->onWindow('node-x', new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, 'node-b', 'operator-hash',
-            freezeId: 'freeze-fixture',
-        ));
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onQuiesced('node-b');
-        $this->coordinator->onCircle('node-b', 'index', null, $this->circleSnapshot());
-
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame([], $this->coordinator->quiesceNodeIds());
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->coordinator->onDisable('node-b', 'backup', null);
-        $this->coordinator->onRefreeze('node-b', 'index', null);
-        $this->assertSame([['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame([], $this->executor->calls);
-
-        $this->coordinator->onDisable('node-b', 'index', null);
-        $this->assertSame(['enterInactive', 'finishLift'], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-b'], ['broadcastLift', null]], $this->mesh->calls);
-    }
-
-    public function testRestartedLeaderAdoptsDirectWindowFromItsRuntimeRow(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->writeDirectWindowOnRuntimeRow(new ProtectedModeQuiesceData(
-            'manual_maintenance', 'index', null, 'node-b', null,
-            freezeId: 'freeze-fixture',
-        ));
-        $this->mesh->followers = ['node-b'];
-
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onCircle('node-b', 'index', null, $this->circleSnapshot());
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendReady', 'node-b']], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-
-        $this->coordinator->onDisable('node-b', 'index', null);
-        $this->assertSame(['enterInactive', 'finishLift'], $this->executor->calls);
-    }
-
-    public function testDemotedDirectWindowLeaderAcceptsTheNewLeadersCircleAndLift(): void
-    {
-        $this->enterDirectWindowOnLeader();
-        $this->coordinator->onLostLeadership();
-        $this->mesh->leader = 'node-y';
-
-        $this->coordinator->onQuiesced('node-b');
-        $this->coordinator->onDisable('node-b', 'index', null);
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertNull($this->coordinator->quiesceNodeIds());
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-y', 'index', null, $this->circleSnapshot()));
-        $this->coordinator->onLift('node-y');
-
-        $this->assertSame(['finishVerifying', 'enterInactive', 'finishLift'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testInitiatorDropsEnableRequestWhenNoLeaderIsKnown(): void
-    {
-        $this->mesh->leader = null;
-
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testInitiatorLeaderHandlesDisableRequestLocally(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->requestEnable($this->enableDataFrom(self::SELF));
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->requestDisable($this->disableData());
-
-        $this->assertSame(['enterDeactivating', 'enterInactive'], $this->executor->calls);
-        $this->assertSame([['broadcastLift', null]], $this->mesh->calls);
-    }
-
-    public function testInitiatorFollowerSendsDisableRequestToLeader(): void
-    {
-        $this->mesh->leader = 'node-z';
-
-        $this->coordinator->requestDisable($this->disableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendDisable', 'node-z']], $this->mesh->calls);
-    }
-
-    public function testLeaderStampsAProgressMarkFromTheNodeThatOwnsTheFreeze(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $before = time();
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onProgress('node-b', 'backup', 0));
-
-        $stamped = Hilos::$rt?->hilosProtectedModeRuntime?->progressAt;
-        $this->assertNotNull($stamped);
-        $this->assertGreaterThanOrEqual($before, $stamped);
-        // The mark moves no phase and is never fanned onward: only the leader reads it.
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testTheLeaderAnnouncesOnlyTheFirstPassAndFansEveryOneOnward(): void
-    {
-        // Two things are being separated here: every pass reaches the followers, because a
-        // verifier may land on any node, while only the first one is announced to the browsers
-        // this node already holds - it is the step that swaps their waiting sentence for a field.
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onPass('node-b', 'backup', 0, 'hash-a');
-            $this->coordinator->onPass('node-b', 'backup', 0, 'hash-b');
-        });
-
-        $this->assertSame(['hash-a', 'hash-b'], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-        $this->assertSame(['announcePassIssued'], $this->executor->calls);
-        $this->assertSame([['broadcastPass', 'hash-a'], ['broadcastPass', 'hash-b']], $this->mesh->calls);
-    }
-
-    public function testAFollowerAnnouncesTheFirstPassItIsToldOfAndFansNothingOnward(): void
-    {
-        // The other end of the same broadcast: a follower records what the leader minted and owes
-        // its own frozen browsers the same one announcement, but has nobody to pass it to.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(function (): void {
-            $this->coordinator->onPass('node-x', 'backup', 0, 'hash-a');
-            $this->coordinator->onPass('node-x', 'backup', 0, 'hash-b');
-        });
-
-        $this->assertSame(['hash-a', 'hash-b'], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-        $this->assertSame(['announcePassIssued'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testQuiesceCarriesTheOperatorSessionHashToTheFollower(): void
-    {
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', 'operator-hash', freezeId: 'freeze-fixture');
-
-        $this->coordinator->onQuiesce('node-x', $freeze);
-
-        $this->assertSame('operator-hash', $this->executor->freeze?->initiatorSessionTokenHash);
-        $this->assertNull($this->executor->activatingAcceptKey);
-    }
-
-    public function testLeaderBroadcastsTheOperatorsSessionHashWithTheFreeze(): void
-    {
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', new ProtectedModeEnableSignalData(
-            'restore', 'accept-9', 'operator-hash', 'backup', 0, 'node-b',
-        ));
-
-        $this->assertSame('operator-hash', $this->mesh->lastQuiesce?->initiatorSessionTokenHash);
-        $this->assertSame('operator-hash', $this->executor->activatingSessionTokenHash);
-    }
-
-    public function testRepeatEntryCarriesTheNewOperatorSessionHash(): void
-    {
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-
-        $this->coordinator->onEnable('node-b', new ProtectedModeEnableSignalData(
-            'restore', 'accept-new', 'new-operator-hash', 'backup', 0, 'node-b',
-        ));
-
-        $this->assertSame('new-operator-hash', $this->mesh->lastQuiesce?->initiatorSessionTokenHash);
-        $this->assertSame('new-operator-hash', $this->executor->activatingSessionTokenHash);
-    }
-
-    public function testPromotedLeaderClosesTheWindowWithTheOperatorFromItsRow(): void
-    {
-        $this->settleTheFreezeOnTheRuntimeRow('accept-9', 'operator-hash');
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onRefreeze('node-b', 'backup', 0);
-
-        $this->assertSame('operator-hash', $this->mesh->lastQuiesce?->initiatorSessionTokenHash);
-    }
-
-    public function testLeaderAdmissionChecksTheCurrentPassAndBroadcasts(): void
-    {
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->mintPassOnRuntimeRow('pass-hash');
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->requestAdmit('pass-hash', 'verifier-hash');
-
-        $this->assertSame(['admitVerifier'], $this->executor->calls);
-        $this->assertSame([['broadcastAdmit', 'pass-hash']], $this->mesh->calls);
-
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-        $this->coordinator->onAdmit('node-b', 'old-pass', 'other-session');
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFollowerRecordsAdmissionLocallyThenForwardsItToLeader(): void
-    {
-        $this->mesh->leader = 'node-x';
-
-        $this->coordinator->requestAdmit('pass-hash', 'verifier-hash');
-
-        $this->assertSame(['admitVerifier'], $this->executor->calls);
-        $this->assertSame([['sendAdmit', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testAdmissionStaysOnThePresentingMasterWithoutALeader(): void
-    {
-        $this->coordinator->requestAdmit('pass-hash', 'verifier-hash');
-
-        $this->assertSame(['admitVerifier'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testFollowerAcceptsOnlyItsLeadersAdmissionForACurrentPass(): void
-    {
-        $this->mesh->leader = 'node-x';
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->mintPassOnRuntimeRow('pass-hash');
-        $this->executor->calls = [];
-
-        $this->coordinator->onAdmit('node-y', 'pass-hash', 'wrong-leader');
-        $this->coordinator->onAdmit('node-x', 'old-pass', 'old-code');
-        $this->assertSame([], $this->executor->calls);
-
-        $this->coordinator->onAdmit('node-x', 'pass-hash', 'verifier-hash');
-        $this->assertSame(['admitVerifier'], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAdmissionOutsideTheVerificationWindowIsDropped(): void
-    {
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onAdmit('node-b', 'pass-hash', 'verifier-hash');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAPassArrivingOutsideTheWindowIsRecordedNowhereAndAnnouncedToNobody(): void
-    {
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onPass('node-b', 'backup', 0, 'hash-a');
-
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testTheLeaderWritesTheCircleAndFansItToEveryMaster(): void
-    {
-        // A member's tab connects to whichever node the balancer hands it, and each node decides
-        // admission against its own copy of the row - so the photograph has to be on every master,
-        // the leader's own among them.
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable(self::SELF, $this->enableDataFrom(self::SELF));
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->requestCircle($this->circleData()));
-
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(1, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-        $this->assertSame([['broadcastCircle', '1']], $this->mesh->calls);
-    }
-
-    public function testAFollowerWritesTheCircleOnItsOwnRowWithoutWaitingForActive(): void
-    {
-        // An initiator hosted on a follower reaches `active` only on its leader's settled frame
-        // (HIL-1128), so a phase gate here would make the circle wait on one more frame on exactly
-        // the topology that has one. The own row is written before the leader is asked to fan it,
-        // so the node the initiator sits on does not wait on a round trip.
-        $this->mesh->leader = 'node-x';
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-a', null, freezeId: 'freeze-fixture'));
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->requestCircle($this->circleData()));
-
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([['sendCircle', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testAFollowerThatKnowsNoLeaderKeepsTheCircleOnItsOwnRow(): void
-    {
-        // Nobody to fan it: the rest of the cluster lets the circle in by code alone, but the node
-        // the initiator sits on still recognizes the members already attached to it.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-a', null, freezeId: 'freeze-fixture'));
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->requestCircle($this->circleData()));
-
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testANodeHoldingNoFreezeSendsTheCircleToTheLeaderAndWritesNothing(): void
-    {
-        // A node with no local freeze still forwards the photograph for the leader to authorize.
-        // Run without the truth source on purpose: reaching the row here would throw.
-        $this->mesh->leader = 'node-x';
-
-        $this->coordinator->requestCircle($this->circleData());
-
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([['sendCircle', 'node-x']], $this->mesh->calls);
-    }
-
-    public function testACircleOfferedUnderNoFreezeWithNoKnownLeaderIsDropped(): void
-    {
-        // Run without the truth source on purpose: reaching the row here would throw.
-        $this->coordinator->requestCircle($this->circleData());
-
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAFollowerWritesTheCircleItsFreezingLeaderFansAndPassesItNowhere(): void
-    {
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-x', 'backup', 0, $this->circleSnapshot()));
-
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame(1, Hilos::$rt?->hilosProtectedModeRuntime?->circleNamedCount);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testTheLeaderWritesAndFansTheCircleOfTheNodeThatInitiatedTheFreeze(): void
-    {
-        // The initiator sent it from a follower or from a slave; the leader treats both alike, and
-        // the sender gets the same photograph back - a rewrite of what it already holds.
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->mesh->calls = [];
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onCircle('node-b', 'backup', 0, $this->circleSnapshot()));
-
-        $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([['broadcastCircle', '1']], $this->mesh->calls);
-    }
-
-    public function testTheLeaderDropsACircleFromAnotherAgent(): void
-    {
-        // The same authorization every frame of the window is given. Run without the truth source
-        // on purpose: reaching the row here would throw.
-        $this->mesh->followers = ['node-b', 'node-c'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->mesh->calls = [];
-
-        $this->coordinator->onCircle('node-c', 'other-agent', 0, $this->circleSnapshot());
-
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testACircleArrivingAfterTheLiftIsRecordedNowhere(): void
-    {
-        // A frame that outlived its freeze: this node is no longer frozen and leads nothing. Run
-        // without the truth source on purpose: reaching the row here would throw.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->coordinator->onLift('node-x');
-        $this->mesh->calls = [];
-
-        $this->coordinator->onCircle('node-x', 'backup', 0, $this->circleSnapshot());
-
-        $this->assertSame([], Hilos::$rt?->hilosProtectedModeRuntime?->circleSessionTokenHashes);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testLeaderDropsAProgressMarkFromAnotherAgent(): void
-    {
-        // Same authorization the release is given: an agent that did not ask for the freeze could
-        // otherwise keep a hung operation looking alive on the leader's row indefinitely.
-        $this->mesh->followers = [];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        $this->withDaemonTruthSource(fn() => $this->coordinator->onProgress('node-c', 'other-agent', 0));
-
-        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->progressAt);
-    }
-
-    public function testAProgressMarkForAFreezeThisNodeDoesNotLeadIsDropped(): void
-    {
-        // The ordinary tail of an operation whose last marks outlived its freeze; run without the
-        // truth source on purpose, because reaching the row here would throw.
-        $this->coordinator->onProgress('node-b', 'backup', 0);
-
-        $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->progressAt);
-    }
-
-    public function testInitiatorFollowerSendsItsProgressMarkToTheLeader(): void
-    {
-        $this->mesh->leader = 'node-z';
-
-        $this->coordinator->requestProgress($this->progressData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([['sendProgress', 'node-z']], $this->mesh->calls);
-    }
-
-    public function testInitiatorDropsItsProgressMarkWhenNoLeaderIsKnown(): void
-    {
-        $this->coordinator->requestProgress($this->progressData());
-
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testLeaderDropsEnableThatNamesNoInitiatorNode(): void
-    {
-        // A payload with no node id is what a single-node installation sends; a leader cannot
-        // orchestrate it — it would have nowhere to send ready and nothing to authorize the
-        // later disable against — so it refuses instead of entering a freeze it cannot lift.
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onEnable('node-b', $this->enableDataFrom(null));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::ANOTHER_OPERATION],
-        ], $this->mesh->calls);
-    }
-
-    public function testLeaderWithoutRuntimeStateRefusesToEnter(): void
-    {
-        // Fail-closed: the initiator waits for ready before it destroys anything, so a refusal
-        // leaves it waiting safely, where an inert entry would report a freeze that never happened.
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        Hilos::$rt = null;
-
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_RUNTIME_ROW],
-        ], $this->mesh->calls);
-    }
-
-    public function testARefusedEnterLeavesNoFreezeBehind(): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        Hilos::$rt = null;
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->assertSame([
-            ['sendRefused', 'node-b', ProtectedModeRefusalCopy::NO_RUNTIME_ROW],
-        ], $this->mesh->calls);
-        $this->mesh->calls = [];
-
-        $this->mount();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-
-        // The guard runs above activeFreeze, so the refused attempt left no trace to drop this one
-        // against; a leader that recorded the freeze first would reject every later enable forever.
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['broadcastQuiesce', 'restore']], $this->mesh->calls);
-    }
-
-    public function testFollowerWithoutRuntimeStateRefusesAndReportsNothing(): void
-    {
-        // Reporting quiesced for a freeze this node never entered would let the leader hand ready
-        // to the initiator and run the destructive operation across a node still serving clients.
-        Hilos::$rt = null;
-
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAPromotedLeaderCanLiftTheFreezeItsNodeIsAlreadyUnder(): void
-    {
-        // The whole point of the rebuild: leader-side state dies with the leader, so a blank
-        // successor drops the disable of a live and healthy initiator and NOTHING can unfreeze the
-        // cluster - while the watchdog, by design, never lifts one either.
-        $followerMesh = new FakeProtectedModeMesh();
-        $followerExecutor = new FakeProtectedModeExecutor();
-        $follower = new ClusterProtectedMode('node-b', $followerMesh, $followerExecutor);
-        $follower->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $followerExecutor->calls = [];
-        $followerMesh->leader = self::SELF;
-
-        $this->mesh->followers = ['node-b'];
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onDisable('node-b', 'backup', 0);
-
-        $this->assertSame(['enterDeactivating', 'enterInactive'], $this->executor->calls);
-        $this->assertSame([['broadcastLift', null]], $this->mesh->calls);
-
-        $follower->onLift(self::SELF);
-        $this->assertSame(['enterInactive'], $followerExecutor->calls);
-    }
-
-    public function testAPromotedLeaderStillIgnoresADisableFromAnotherAgent(): void
-    {
-        // The identity is rebuilt from the row, not assumed: an inherited freeze is authorized the
-        // same way one this leader ordered itself is.
-        $this->mesh->followers = ['node-b'];
-        $this->settleTheFreezeOnTheRuntimeRow();
-
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onDisable('node-c', 'other-agent', 0);
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    public function testAPromotedLeaderStartsAnUnfinishedRoundOverWithEveryFollowerOutstanding(): void
-    {
-        // Who had already quiesced lived in the dead leader's memory, so the successor claims no
-        // knowledge of it. The round usually will not close from here - a follower already frozen
-        // drops the repeat - and that is what the watchdog reports as overdue, naming these nodes.
-        $this->mesh->followers = ['node-b', 'node-c', self::SELF];
-        $this->withDaemonTruthSource(function (): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'),
-                null,
-            );
-        });
-
-        $this->coordinator->onBecameLeader();
-
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-        $this->coordinator->onQuiesced('node-b');
-        $this->assertSame(['node-c', self::SELF], $this->coordinator->pendingNodeIds());
-        $this->assertSame(['node-b', 'node-c', self::SELF], $this->coordinator->quiesceNodeIds());
-    }
-
-    public function testAPromotedLeaderOwesTheReadyOfAnUnfinishedRound(): void
-    {
-        // The row does not say whether a close started the round, so an unfinished one is taken
-        // for an entry, as it always was.
-        $this->mesh->followers = ['node-b'];
-        $this->withDaemonTruthSource(function (): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'),
-                null,
-            );
-        });
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onQuiesced('node-b');
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->coordinator->onRosterStopped();
-
-        $this->assertSame(['enterActive'], $this->executor->calls);
-        $this->assertSame([['broadcastSettled', null], ['sendReady', 'node-b']], $this->mesh->calls);
-    }
-
-    public function testAPromotedLeaderHandsOutNoSecondReadyForAFreezeAlreadyEstablished(): void
-    {
-        // A row past activating means the round closed and the initiator has been told to run. A
-        // successor that re-collected there would signal ready a second time, in the middle of the
-        // operation the first one started.
-        $this->mesh->followers = ['node-b'];
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onBecameLeader();
-
-        $this->coordinator->onQuiesced('node-b');
-
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame([], $this->coordinator->quiesceNodeIds());
-    }
-
-    public function testAPromotedLeaderStopsBeingItsOwnFreezesFollower(): void
-    {
-        // It was frozen by the leader that is gone, and it leads that freeze now. Left standing, the
-        // follower-side marker would outlive the lift - only a lift from the same leader clears it,
-        // and a leader sends itself none - and the next freeze would find this node "already
-        // frozen" and leave it serving clients through somebody else's restore.
-        $this->coordinator->onQuiesce('node-x', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: 'freeze-fixture'));
-        $this->settleTheFreezeOnTheRuntimeRow();
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onDisable('node-b', 'backup', 0);
-        $this->withDaemonTruthSource(static fn() => Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterInactive());
-        $this->coordinator->onLostLeadership();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onQuiesce('node-y', new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-c', null, freezeId: 'freeze-fixture'));
-        $this->stopTheRoster();
-
-        $this->assertSame(['enterActivating'], $this->executor->calls);
-        $this->assertSame([['sendQuiesced', 'node-y']], $this->mesh->calls);
-    }
-
-    public function testAnIdleNodeBecomingLeaderInheritsNothing(): void
-    {
-        // The ordinary promotion, and the case the rebuild must not disturb: an inactive row means
-        // there is no freeze to lead, so a stray disable is still dropped.
-        $this->mesh->followers = ['node-b'];
-
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onDisable('node-b', 'backup', 0);
-
-        $this->assertSame([], $this->coordinator->pendingNodeIds());
-        $this->assertSame([], $this->executor->calls);
-        $this->assertSame([], $this->mesh->calls);
-    }
-
-    /** @param EventLoop $loop Native cue queue, with no real-clock expiry wait */
-    private function drainSlaveSync(EventLoop $loop): void
-    {
-        for ($pass = 0; $pass < 20; ++$pass) {
-            $loop->tick();
-            $this->coordinator->dispatchSlaveSyncReady();
-            if (!$loop->hasReadyWork() && !$this->coordinator->hasSlaveSyncReadyWork()) {
-                return;
-            }
-        }
-        self::fail('Finite sync work did not settle into an external wait');
-    }
-
-    /**
-     * @param string $syncId Request id
-     * @param string $phase Requested phase
-     * @param string $generation Barrier generation
-     * @param string $entryMode Full freeze or direct window
-     * @return PeerProtectedModeSyncDTO Full occupied snapshot with the already photographed circle
-     */
-    private function slaveFrame(
-        string $syncId,
-        string $phase = StateProtectedModeRuntime::PHASE_ACTIVE,
-        string $generation = 'generation',
-        string $entryMode = StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
-    ): PeerProtectedModeSyncDTO {
-        return new PeerProtectedModeSyncDTO($syncId, $phase, $entryMode,
-            new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', 'operator', $generation),
-            $phase !== StateProtectedModeRuntime::PHASE_ACTIVATING,
-            ['pass'], ['admitted'], 2, ['circle']);
-    }
-
-    /**
-     * @param string $syncId Request id
-     * @return PeerProtectedModeSyncDTO Requested removal, including an already missed lift
-     */
-    private function inactiveSlaveFrame(string $syncId): PeerProtectedModeSyncDTO
-    {
-        return new PeerProtectedModeSyncDTO($syncId, StateProtectedModeRuntime::PHASE_INACTIVE, null, null, false, [], [], 0, []);
-    }
-
-    /**
-     * @param callable $work Machine path whose real raw-mail calls are observed
-     * @return list<array{params: array<string, mixed>, freezeId: ?string}> Mail and identity at each send
-     */
-    private function captureSlaveAlerts(callable $work): array
-    {
-        $previousMail = Hilos::$mail;
-        $previousDatabase = Hilos::$db;
-        $previousRecipients = getenv(EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name);
-        putenv(EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . '=ops@example.com');
-        $sent = [];
-        $mailer = $this->getMockBuilder(HilosMailer::class)->onlyMethods(['send'])->getMock();
-        $mailer->method('send')->willReturnCallback(static function (EmailMessage|MailSendSignalData $message) use (&$sent): void {
-            $sent[] = ['params' => $message->params, 'freezeId' => Hilos::$rt->hilosProtectedModeRuntime->freezeId];
-        });
-        Hilos::$mail = $mailer;
-        Hilos::$db = null;
-        try {
-            $work();
-            $this->assertNull(Hilos::$db);
-        } finally {
-            Hilos::$mail = $previousMail;
-            Hilos::$db = $previousDatabase;
-            putenv($previousRecipients === false ? EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name
-                : EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . '=' . $previousRecipients);
-        }
-        return $sent;
     }
 
     /**
@@ -3829,38 +2817,6 @@ final class ClusterProtectedModeTest extends TestCase
     }
 
     /**
-     * Mirrors the synchronous direct-window entry and lift while retaining the ordered call log.
-     * The coordinator reads entryMode within these calls, before an entry returns or a lift clears it.
-     */
-    private function recordDirectWindowTransitions(): void
-    {
-        $this->executor->writeWindow = function (ProtectedModeQuiesceData $freeze, ?string $acceptKey): void {
-            $this->withDaemonTruthSource(static function () use ($freeze, $acceptKey): void {
-                Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterVerificationWindow($freeze, $acceptKey);
-            });
-        };
-        $this->executor->clearWindow = function (): void {
-            $this->withDaemonTruthSource(static function (): void {
-                Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterInactive();
-            });
-        };
-    }
-
-    /**
-     * Establishes a direct window with one follower and clears the entry's recorded calls.
-     */
-    private function enterDirectWindowOnLeader(): void
-    {
-        $this->recordDirectWindowTransitions();
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->directWindowData());
-        $this->coordinator->onQuiesced('node-b');
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-    }
-
-    /**
      * @param string $operation Operation named by the window
      * @param string $agentType Initiating agent type
      * @param ?int $agentIndex Initiating agent index, or null for a singleton
@@ -3877,121 +2833,6 @@ final class ClusterProtectedModeTest extends TestCase
             $operation, 'operator-accept', 'operator-hash', $agentType, $agentIndex, $initiatorNodeId,
             StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
         );
-    }
-
-    /**
-     * Settles the freeze on the runtime row, standing in for the real executor's write.
-     *
-     * The fake port records transitions instead of writing any, so a case that turns on the phase
-     * the row actually reads has to put it there - through the same item actions
-     * {@see DaemonProtectedModeExecutor} uses, with the daemon registered as the runtime truth
-     * source for exactly the length of the write and dropped after, because the registration is
-     * process-wide.
-     *
-     * @param ?string $acceptKey Initiator accept key to leave on the row, none by default
-     * @param ?string $sessionTokenHash Initiator session token hash to leave on the row, none by default
-     */
-    private function settleTheFreezeOnTheRuntimeRow(?string $acceptKey = null, ?string $sessionTokenHash = null): void
-    {
-        $view = Hilos::$rt?->hilosProtectedModeRuntime;
-        if ($view === null) {
-            $this->fail('The protected mode runtime row is not mounted.');
-        }
-
-        $freezeId = $this->executor->freeze?->freezeId ?? 'freeze-fixture';
-        $this->withDaemonTruthSource(static function () use ($view, $acceptKey, $sessionTokenHash, $freezeId): void {
-            $view->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', $sessionTokenHash, freezeId: $freezeId),
-                $acceptKey,
-            );
-            $view->actions->enterActive();
-        });
-    }
-
-    /**
-     * Leads a freeze for node-b with one follower through its round and its verification window,
-     * and closes the window back from node-b.
-     *
-     * Ends with the close asked for and nothing cleared, so the case reads what the close did.
-     *
-     * @param ?string $acceptKey Initiator accept key the leader's row carries, none by default
-     * @param ?string $sessionTokenHash Initiator session token hash the leader's row carries, none by default
-     */
-    private function closeTheWindowBackOnTheLeader(?string $acceptKey = null, ?string $sessionTokenHash = null): void
-    {
-        $this->mesh->followers = ['node-b'];
-        $this->coordinator->onBecameLeader();
-        $this->coordinator->onEnable('node-b', $this->enableData());
-        $this->stopTheRoster();
-        $this->coordinator->onQuiesced('node-b');
-        $this->settleTheFreezeOnTheRuntimeRow($acceptKey, $sessionTokenHash);
-        $this->openTheVerificationWindowOnTheRuntimeRow();
-        $this->executor->calls = [];
-        $this->mesh->calls = [];
-
-        $this->coordinator->onRefreeze('node-b', 'backup', 0);
-    }
-
-    /**
-     * Tells the coordinator this node's roster has stopped, with the row on activating as the real
-     * executor leaves it for the length of the walk.
-     *
-     * The fake port writes no phase, and the coordinator only answers a walk that runs on
-     * activating - which it reads off the row - so the case has to put the phase there first.
-     */
-    private function stopTheRoster(): void
-    {
-        $view = Hilos::$rt?->hilosProtectedModeRuntime;
-        if ($view === null) {
-            $this->fail('The protected mode runtime row is not mounted.');
-        }
-
-        $freezeId = $this->executor->freeze?->freezeId ?? 'freeze-fixture';
-        $this->withDaemonTruthSource(static function () use ($view, $freezeId): void {
-            $view->actions->enterActivating(
-                new ProtectedModeQuiesceData('restore', 'backup', 0, 'node-b', null, freezeId: $freezeId), null,
-            );
-        });
-        $this->coordinator->onRosterStopped();
-    }
-
-    /**
-     * Opens the verification window on this node's row, the phase a pass may be minted into.
-     */
-    private function openTheVerificationWindowOnTheRuntimeRow(): void
-    {
-        $view = Hilos::$rt?->hilosProtectedModeRuntime;
-        if ($view === null) {
-            $this->fail('The protected mode runtime row is not mounted.');
-        }
-
-        $this->withDaemonTruthSource(static fn() => $view->actions->enterVerifying());
-    }
-
-    /**
-     * Mirrors the direct-window write the recording executor leaves to the test.
-     *
-     * @param ProtectedModeQuiesceData $window Window descriptor received from the leader
-     */
-    private function writeDirectWindowOnRuntimeRow(ProtectedModeQuiesceData $window): void
-    {
-        $this->assertNotNull(Hilos::$rt?->hilosProtectedModeRuntime);
-        $this->withDaemonTruthSource(static function () use ($window): void {
-            Hilos::$rt?->hilosProtectedModeRuntime?->actions->enterVerificationWindow($window, null);
-        });
-    }
-
-    /**
-     * @param string $passHash Pass hash minted in the open window
-     */
-    private function mintPassOnRuntimeRow(string $passHash): void
-    {
-        $view = Hilos::$rt?->hilosProtectedModeRuntime;
-        if ($view === null) {
-            $this->fail('The protected mode runtime row is not mounted.');
-        }
-
-        $this->withDaemonTruthSource(static fn() => $view->actions->issuePass($passHash));
     }
 
     /**
@@ -4028,6 +2869,18 @@ final class ClusterProtectedModeTest extends TestCase
         return $this->enableDataFrom('node-b');
     }
 
+    private function enableDataFrom(?string $initiatorNodeId, int $agentIndex = 0): ProtectedModeEnableSignalData
+    {
+        return new ProtectedModeEnableSignalData(
+            operation: 'restore',
+            initiatorAcceptKey: 'accept-9',
+            initiatorSessionTokenHash: null,
+            initiatorAgentType: 'backup',
+            initiatorAgentIndex: $agentIndex,
+            initiatorNodeId: $initiatorNodeId,
+        );
+    }
+
     private function circleData(): ProtectedModeCircleSignalData
     {
         return new ProtectedModeCircleSignalData(
@@ -4059,17 +2912,6 @@ final class ClusterProtectedModeTest extends TestCase
         );
     }
 
-    private function enableDataFrom(?string $initiatorNodeId): ProtectedModeEnableSignalData
-    {
-        return new ProtectedModeEnableSignalData(
-            operation: 'restore',
-            initiatorAcceptKey: 'accept-9',
-            initiatorSessionTokenHash: null,
-            initiatorAgentType: 'backup',
-            initiatorAgentIndex: 0,
-            initiatorNodeId: $initiatorNodeId,
-        );
-    }
 }
 
 /**
@@ -4089,76 +2931,137 @@ final class ClusterProtectedModeTestRtContext extends RtContext
     }
 }
 
-/**
- * Recording fake of the outbound peer port: captures each send and the roster it advertises.
- */
+trait ProtectedModeCatchUpRequests
+{
+    /** @return array<string, array<string, array{phase: string, alerted: bool, deadline: float}>> Current diagnostic requests */
+    private function catchUpRequests(ClusterProtectedMode $mode): array
+    {
+        $peers = new ReflectionProperty(ClusterProtectedMode::class, 'catchUpPeers')->getValue($mode);
+        $requests = [];
+        foreach ($peers->inOrder as $peer) {
+            $cursor = '';
+            while (($generation = $peer->next($cursor)) !== null) {
+                $cursor = $generation->position;
+                if ($generation->deadline !== null) {
+                    $requests[$peer->id][$generation->id] = [
+                        'phase' => $generation->phase,
+                        'alerted' => $generation->alerted,
+                        'deadline' => $generation->deadline,
+                    ];
+                }
+            }
+        }
+        return $requests;
+    }
+}
+
+/** Recording fake of the outbound peer port: captures each send and the roster it advertises. */
 final class FakeProtectedModeMesh implements ProtectedModeMesh
 {
-    /** @var array<string> Follower node ids to advertise to the leader */
-    public array $followers = [];
-
-    /** @var list<string> Active slaves selected for catch-up */
-    public array $slaves = [];
-
-    /** @var array<string, PeerProtectedModeSyncDTO> Last complete request to each slave */
-    public array $syncs = [];
-
-    /** @var list<array{string, string, string}> Slave acknowledgements */
-    public array $synced = [];
-
-    public bool $syncCurrent = true;
-
-    public int $syncSends = 0;
-
-    public int $slaveReads = 0;
-
-    public ?Closure $onSyncedSend = null;
-
-    public ?Closure $onSyncSend = null;
-
-    /** @var ?string Leader node id to advertise to an initiator, or null when leadership is unknown */
     public ?string $leader = null;
-
-    /** @var AgentLocation Current location returned for the initiator */
-    public AgentLocation $location;
-
-    /** @var array<array{0: string, 1: ?string}> Ordered [method, argument] pairs sent */
+    public ?int $term = 1;
+    public bool $hasWorkingWriter = true;
+    public NodeRole $role = NodeRole::Master;
+    public ?FreezeIntent $intent = null;
+    public ?FreezeApplied $applied = null;
+    public bool $positioned = true;
+    public int $pictureReads = 0;
+    public int $workingSessionReads = 0;
+    public ?Closure $onDirectCircle = null;
+    /** @var list<string> Recipients of ready */
+    public array $ready = [];
+    /** @var list<ProtectedModeEnableSignalData> Enables handed to the numbered transport */
+    public array $sentEnables = [];
+    /** @var list<array{0: string, 1: ?string, 2?: string}> Preserved window and initiator frames */
     public array $calls = [];
+    public AgentLocation $location;
+    /** @var array<string, PeerNodeSession> Current peer sessions */
+    private array $sessions = [];
+    /** @var WeakMap<PeerNodeSession, FreezePicture> Topic facts of each exact owner */
+    private readonly WeakMap $pictures;
+    private int $sessionNumber = 0;
 
-    public ?ProtectedModeQuiesceData $lastQuiesce = null;
-
-    public function __construct()
+    public function __construct(private readonly PeerServer $server)
     {
         $this->location = AgentLocation::onNode('node-b');
+        $this->pictures = new WeakMap();
+    }
+
+    public function connect(string $nodeId, NodeRole $role): PeerNodeSession
+    {
+        $held = new PeerNodeSession($this->server, $nodeId, 'session-' . ++$this->sessionNumber, 'start', static function (): void {});
+        new ReflectionProperty(PeerNodeSession::class, 'identity')->setValue($held, NodeIdentity::of($nodeId, $nodeId, $role, []));
+        return $this->sessions[$nodeId] = $held;
+    }
+
+    public function disconnect(PeerNodeSession $held): void
+    {
+        if (($this->sessions[$held->nodeId] ?? null) === $held) {
+            unset($this->sessions[$held->nodeId]);
+        }
+    }
+
+    public function receive(PeerNodeSession $held, ?FreezeIntent $intent, ?FreezeApplied $applied = null): void
+    {
+        $this->pictures[$held] = new FreezePicture($intent, $applied);
     }
 
     public function followerNodeIds(): array
     {
-        return $this->followers;
+        return array_keys($this->sessions);
     }
 
-    public function slaveNodeIds(): array
+    /** @return iterable<PeerNodeSession> Exact fixture sessions at discovery */
+    public function freezeObserverCandidates(): iterable
     {
-        ++$this->slaveReads;
-        return $this->slaves;
+        return $this->sessions;
     }
 
-    public function sendProtectedModeSync(string $nodeId, PeerProtectedModeSyncDTO $snapshot): void
+    public function freezeTerm(): ?int
     {
-        $this->syncs[$nodeId] = $snapshot;
-        ++$this->syncSends;
-        $this->onSyncSend?->__invoke($nodeId, $snapshot);
+        return $this->leader === null ? null : $this->term;
     }
 
-    public function isProtectedModeSyncCurrent(string $leaderNodeId, string $syncId): bool
+    public function freezeSession(string $nodeId): ?PeerNodeSession
     {
-        return $this->syncCurrent && $leaderNodeId === $this->leader;
+        return $this->sessions[$nodeId] ?? null;
     }
 
-    public function sendProtectedModeSynced(string $leaderNodeId, string $syncId, string $phase): void
+    public function workingFreezeSession(string $nodeId): ?PeerNodeSession
     {
-        $this->synced[] = [$leaderNodeId, $syncId, $phase];
-        $this->onSyncedSend?->__invoke();
+        ++$this->workingSessionReads;
+        return $this->hasWorkingWriter ? $this->freezeSession($nodeId) : null;
+    }
+
+    public function localFreezeNodeRole(): NodeRole
+    {
+        return $this->role;
+    }
+
+    public function freezePicture(PeerNodeSession $held): ?FreezePicture
+    {
+        ++$this->pictureReads;
+        return ($this->sessions[$held->nodeId] ?? null) === $held ? ($this->pictures[$held] ?? null) : null;
+    }
+
+    public function publishFreezeIntent(?FreezeIntent $intent): void
+    {
+        $this->intent = $intent;
+    }
+
+    public function publishFreezeApplied(?FreezeApplied $applied): void
+    {
+        $this->applied = $applied;
+    }
+
+    public function hasPositionedFreezeIntent(PeerNodeSession $held, FreezeIntent $intent): bool
+    {
+        return $this->positioned && $this->intent === $intent && $this->freezeSession($held->nodeId) === $held;
+    }
+
+    public function freezeAuthorityId(): ?string
+    {
+        return $this->leader;
     }
 
     public function leaderNodeId(): ?string
@@ -4171,9 +3074,11 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         return $this->location;
     }
 
-    public function sendEnable(string $leaderNodeId, ProtectedModeEnableSignalData $data): void
+    public function sendEnable(PeerNodeSession $held, ProtectedModeEnableSignalData $data): PeerSendAdmission
     {
-        $this->calls[] = ['sendEnable', $leaderNodeId];
+        $this->calls[] = ['sendEnable', $held->nodeId];
+        $this->sentEnables[] = $data;
+        return PeerSendAdmission::Accepted;
     }
 
     public function sendDisable(string $leaderNodeId, string $agentType, ?int $agentIndex): void
@@ -4181,24 +3086,11 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendDisable', $leaderNodeId];
     }
 
-    public function broadcastQuiesce(ProtectedModeQuiesceData $data): void
+    public function sendReady(PeerNodeSession $held, Closure $isCurrent): void
     {
-        $this->lastQuiesce = $data;
-        $this->calls[] = ['broadcastQuiesce', $data->operation];
-    }
-
-    /**
-     * @param ProtectedModeQuiesceData $data Window descriptor to record
-     */
-    public function broadcastWindow(ProtectedModeQuiesceData $data): void
-    {
-        $this->lastQuiesce = $data;
-        $this->calls[] = ['broadcastWindow', $data->operation];
-    }
-
-    public function sendReady(string $initiatorNodeId): void
-    {
-        $this->calls[] = ['sendReady', $initiatorNodeId];
+        if ($isCurrent()) {
+            $this->ready[] = $held->nodeId;
+        }
     }
 
     public function sendRefused(string $initiatorNodeId, string $reason): void
@@ -4206,14 +3098,11 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendRefused', $initiatorNodeId, $reason];
     }
 
-    public function broadcastLift(): void
+    public function sendRefusedToSession(PeerNodeSession $held, string $reason): void
     {
-        $this->calls[] = ['broadcastLift', null];
-    }
-
-    public function sendQuiesced(string $leaderNodeId): void
-    {
-        $this->calls[] = ['sendQuiesced', $leaderNodeId];
+        if ($this->freezeSession($held->nodeId) === $held) {
+            $this->calls[] = ['sendRefused', $held->nodeId, $reason];
+        }
     }
 
     public function sendVerify(string $leaderNodeId, string $agentType, ?int $agentIndex): void
@@ -4236,7 +3125,7 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendPass', $leaderNodeId];
     }
 
-    public function broadcastPass(string $agentType, ?int $agentIndex, string $passHash): void
+    public function broadcastPass(string $agentType, ?int $agentIndex, string $passHash, Closure $isCurrent): void
     {
         $this->calls[] = ['broadcastPass', $passHash];
     }
@@ -4246,7 +3135,7 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendAdmit', $leaderNodeId];
     }
 
-    public function broadcastAdmit(string $passHash, string $sessionTokenHash): void
+    public function broadcastAdmit(string $passHash, string $sessionTokenHash, Closure $isCurrent): void
     {
         $this->calls[] = ['broadcastAdmit', $passHash];
     }
@@ -4256,9 +3145,18 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendCircle', $leaderNodeId];
     }
 
-    public function broadcastCircle(string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void
+    public function broadcastCircle(string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, Closure $isCurrent): void
     {
         $this->calls[] = ['broadcastCircle', (string)$snapshot->namedCount];
+    }
+
+    public function sendDirectCircle(
+        PeerNodeSession $held, ProtectedModeQuiesceData $freeze, VerifierCircleSnapshot $snapshot, Closure $isCurrent,
+    ): void {
+        if ($isCurrent()) {
+            $this->calls[] = ['sendDirectCircle', $held->nodeId, (string)$snapshot->namedCount];
+            $this->onDirectCircle?->__invoke($held);
+        }
     }
 
     public function sendRefreeze(string $leaderNodeId, string $agentType, ?int $agentIndex): void
@@ -4266,10 +3164,6 @@ final class FakeProtectedModeMesh implements ProtectedModeMesh
         $this->calls[] = ['sendRefreeze', $leaderNodeId];
     }
 
-    public function broadcastSettled(): void
-    {
-        $this->calls[] = ['broadcastSettled', null];
-    }
 }
 
 /**
@@ -4294,9 +3188,6 @@ final class FakeProtectedModeExecutor implements ProtectedModeExecutor
     /** @var ?Closure(ProtectedModeQuiesceData, ?string): void Optional synchronous window write */
     public ?Closure $writeWindow = null;
 
-    /** @var ?Closure(): void Optional synchronous inactive write */
-    public ?Closure $clearWindow = null;
-
     public ?Closure $onActivating = null;
 
     public ?Closure $onVerifying = null;
@@ -4318,19 +3209,19 @@ final class FakeProtectedModeExecutor implements ProtectedModeExecutor
         Hilos::$rt?->hilosProtectedModeRuntime?->actions->bootstrapFreezeId($freezeId);
     }
 
-    public function importSlaveSync(PeerProtectedModeSyncDTO $snapshot, string $phase): void
+    /** @param ?LocalFreezeState $target Locally earned freeze state */
+    public function importLocalFreeze(?LocalFreezeState $target): void
     {
-        $this->calls[] = 'importSlaveSync';
-        Hilos::$rt?->hilosProtectedModeRuntime?->actions->importSlaveSync($snapshot, $phase);
+        $this->calls[] = 'importLocalFreeze';
+        Hilos::$rt?->hilosProtectedModeRuntime?->actions->importLocalFreeze($target);
     }
 
     /**
-     * @param string $leaderNodeId Leader whose target requested catch-up
      * @param Closure(ReHydrateVerdict): void $onComplete Local round continuation
      */
-    public function catchUpSlaveDatabase(string $leaderNodeId, Closure $onComplete): void
+    public function catchUpLocalDatabase(Closure $onComplete): void
     {
-        $this->calls[] = 'catchUpSlaveDatabase';
+        $this->calls[] = 'catchUpLocalDatabase';
         $this->databaseContinuations[] = $onComplete;
         if (!$this->delayDatabase) {
             $onComplete(new ReHydrateVerdict(null, null, true, []));
@@ -4390,6 +3281,12 @@ final class FakeProtectedModeExecutor implements ProtectedModeExecutor
         $this->onVerifying?->__invoke();
     }
 
+    /** Records a roster replay after the direct phase was imported. */
+    public function resumeStoppedRoster(): void
+    {
+        $this->calls[] = 'resumeStoppedRoster';
+    }
+
     public function finishVerifying(): void
     {
         $this->calls[] = 'finishVerifying';
@@ -4403,15 +3300,19 @@ final class FakeProtectedModeExecutor implements ProtectedModeExecutor
     public function admitVerifier(string $sessionTokenHash): void
     {
         $this->calls[] = 'admitVerifier';
+        if ($this->applyRuntime) {
+            Hilos::$rt->hilosProtectedModeRuntime->actions->admitSession($sessionTokenHash);
+        }
     }
 
-    public function enterInactive(): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
     {
         $this->calls[] = 'enterInactive';
         if ($this->applyRuntime) {
-            Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive();
+            Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive($canLift, $onApplied);
+        } elseif ($canLift === null || $canLift()) {
+            $onApplied?->__invoke();
         }
-        $this->clearWindow?->__invoke();
     }
 
     public function finishLift(): void

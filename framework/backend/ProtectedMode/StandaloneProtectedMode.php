@@ -216,13 +216,14 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
         if (!$directWindow) {
             $this->executor->enterDeactivating();
         }
-        $this->executor->enterInactive();
-        if ($directWindow) {
-            $this->executor->finishLift();
-        }
-        $this->activeFreeze = null;
-        $this->readyOwed = false;
-        $this->directCircleReceived = false;
+        $this->executor->enterInactive(onApplied: function () use ($directWindow): void {
+            $this->activeFreeze = null;
+            $this->readyOwed = false;
+            $this->directCircleReceived = false;
+            if ($directWindow) {
+                $this->executor->finishLift();
+            }
+        });
     }
 
     /**

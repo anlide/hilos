@@ -200,8 +200,8 @@ final class PeerServerRestartTest extends TestCase
         $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->write());
         $this->network->within('a', fn () => $this->endpoint($pipe, 'a')->read());
         self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
-        self::assertSame(3, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
-            'Snapshot, node change and interest');
+        self::assertSame(4, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
+            'Membership snapshot, freeze snapshot, node change and interest');
     }
 
     /**

@@ -13,6 +13,7 @@ use Hilos\Socket\DeliveryClass;
 enum PeerTopicName: string
 {
     case Membership = 'membership';
+    case Freeze = 'freeze';
     case BrowserConnections = 'browser_connections';
     case RtClaims = 'rt_claims';
     case RtClaimRefusals = 'rt_claim_refusals';
@@ -22,6 +23,7 @@ enum PeerTopicName: string
     {
         return match ($this) {
             self::Membership => MembershipPicture::class,
+            self::Freeze => FreezePicture::class,
             self::BrowserConnections => ConnectionsPicture::class,
             self::RtClaims => RtClaimsPicture::class,
             self::RtClaimRefusals => RtClaimRefusalsPicture::class,
@@ -33,6 +35,7 @@ enum PeerTopicName: string
     {
         return match ($this) {
             self::Membership => MembershipChange::class,
+            self::Freeze => FreezeChange::class,
             self::BrowserConnections => ConnectionsChange::class,
             self::RtClaims => RtClaimsChange::class,
             self::RtClaimRefusals => RtClaimRefusalsChange::class,
@@ -55,6 +58,7 @@ enum PeerTopicName: string
     {
         return match ($this) {
             self::Membership => [PeerOrderGroup::Placement],
+            self::Freeze => [PeerOrderGroup::ProtectedMode],
             self::RtClaimRefusals => [PeerOrderGroup::Agent],
             self::BrowserConnections, self::RtClaims => [],
         };

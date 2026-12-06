@@ -59,6 +59,7 @@ final class RandomSourceRule implements CodeStyleRule
         'API/Router/HttpRouter.php',
         'Backup/Agent/BackupAgent.php',
         'Cluster/Peer/PeerServer.php',
+        'Cluster/Peer/Topic/FreezeGeneration.php',
         'Cluster/Placement/ClusterPlacement.php',
         'Core/Agent/Hilos/AbstractHilosSuperfanAgent.php',
         'Core/Analytics/AnalyticsCollector.php',

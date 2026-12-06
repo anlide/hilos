@@ -148,6 +148,15 @@ final class ClusterRegistry
     }
 
     /**
+     * @param string $nodeId Exact node id
+     * @return ?ClusterNode Last membership record, including an offline node
+     */
+    public function node(string $nodeId): ?ClusterNode
+    {
+        return $this->nodes[$nodeId] ?? null;
+    }
+
+    /**
      * @param string $nodeId Node to inspect
      * @return bool Whether this master currently considers the node online
      */

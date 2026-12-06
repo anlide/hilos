@@ -22,11 +22,9 @@ use Hilos\HilosException;
  *
  * It carries two cues the other way. {@see reReadOnNewSession()}, because only the transport knows
  * when a node session starts and only the daemon knows what to re-read. And
- * {@see catchUpProtectedModeDatabase()}, whose caller is not the transport but the protected-mode
- * executor of a slave: once synchronized with the leader, it waits for the numbered barrier that
- * re-reads the database in the daemon and every worker. It enters through this port because that
- * barrier belongs to the daemon, and the executor reaches the daemon only through the ports of
- * {@see ClusterContext}.
+ * {@see catchUpProtectedModeDatabase()}, where the protected-mode executor waits for the numbered
+ * barrier that re-reads the database in the local daemon and its workers. The barrier belongs
+ * to the daemon, and the executor reaches it through the ports of {@see ClusterContext}.
  *
  * Replication is one-way and one hop: what arrives here is applied and never announced on.
  */

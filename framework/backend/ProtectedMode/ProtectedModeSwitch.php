@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Random\RandomException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -41,6 +42,7 @@ interface ProtectedModeSwitch
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestEnable(ProtectedModeEnableSignalData $data): void;
 
@@ -54,6 +56,8 @@ interface ProtectedModeSwitch
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestDisable(ProtectedModeDisableSignalData $data): void;
 
@@ -69,6 +73,8 @@ interface ProtectedModeSwitch
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestVerify(ProtectedModeVerifySignalData $data): void;
 
@@ -102,6 +108,8 @@ interface ProtectedModeSwitch
      *
      * @param ProtectedModePassSignalData $data Minting agent identity and the hash of the pass
      * @throws EnvException When the cluster-enabled flag value is invalid
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestPass(ProtectedModePassSignalData $data): void;
 
@@ -111,6 +119,8 @@ interface ProtectedModeSwitch
      * @param string $passHash Hash of the presented pass
      * @param string $sessionTokenHash Hash of the verifier session
      * @throws EnvException When cluster leader lookup is unavailable
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestAdmit(string $passHash, string $sessionTokenHash): void;
 
@@ -129,6 +139,8 @@ interface ProtectedModeSwitch
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestCircle(ProtectedModeCircleSignalData $data): void;
 
@@ -147,6 +159,7 @@ interface ProtectedModeSwitch
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function requestRefreeze(ProtectedModeRefreezeSignalData $data): void;
 

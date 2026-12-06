@@ -217,8 +217,8 @@ final class PeerBroadcastEncodingTest extends TestCase
 
         $toFirst = $this->sentTo($first);
         $payload = substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1) . "\n";
-        $this->assertSame('{"seq":4,"ack":1,' . $payload, $toFirst);
-        $this->assertSame('{"seq":3,"ack":0,' . $payload, $this->sentTo($second));
+        $this->assertSame('{"seq":5,"ack":1,' . $payload, $toFirst);
+        $this->assertSame('{"seq":4,"ack":0,' . $payload, $this->sentTo($second));
         $restored = PeerDTO::fromWire(trim($toFirst));
         $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $restored);
         $this->assertSame('node-d', $restored->picture->nodes[0]->nodeId);
@@ -282,7 +282,8 @@ final class PeerBroadcastEncodingTest extends TestCase
             'It hears who joined and what that node is made of - whether it is alive, it sees for itself (HIL-1059)',
         );
         $this->assertSame(
-            [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE],
+            [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
+                PeerTopicChangeDTO::MESSAGE_TYPE],
             $this->frameTypesOf($this->sentTo($joining)),
             'The joining peer takes the same membership version after its snapshot',
         );

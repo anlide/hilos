@@ -23,8 +23,6 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
@@ -41,11 +39,15 @@ use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
-use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementId;
@@ -61,11 +63,8 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Hilos;
-use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
-use Hilos\ProtectedMode\ProtectedModeExecutor;
-use Hilos\ProtectedMode\ProtectedModeSyncScheduler;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
@@ -81,8 +80,6 @@ use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\TruthSource\RtNodeSourceMap;
 use Hilos\TruthSource\RtReplicaOriginMap;
-use Hilos\TruthSource\RtTruthSourceRegistry;
-use Hilos\Tests\Unit\Runtime\EmptyTestRtContext;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -122,9 +119,13 @@ final class PeerMembershipTopicTest extends TestCase
             self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[1]);
             self::assertSame(1, $frames[1]->version);
             self::assertSame([$owner], array_column($frames[1]->picture->nodes, 'nodeId'));
-            self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
-            self::assertSame(2, $frames[2]->version);
-            self::assertSame($receiver, $frames[2]->change->value->nodeId);
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[2]);
+            self::assertSame(PeerTopicName::Freeze, $frames[2]->topic);
+            self::assertSame(1, $frames[2]->version);
+            self::assertEquals(new FreezePicture(null, null), $frames[2]->picture);
+            self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[3]);
+            self::assertSame(2, $frames[3]->version);
+            self::assertSame($receiver, $frames[3]->change->value->nodeId);
             self::assertTrue($this->copy($receiver, $owner)->fresh);
             self::assertSame(2, $this->copy($receiver, $owner)->version);
         }
@@ -157,7 +158,9 @@ final class PeerMembershipTopicTest extends TestCase
         $server = $this->network->server('a');
         $this->network->within('a', static function () use ($server): void {
             $server->publishLeadership(1, true);
+            $server->publishFreezeIntent(new FreezeIntent(1, null, [], []));
             $server->publishLeadership(2, false);
+            $server->publishFreezeApplied(new FreezeApplied('released', ProtectedModeRuntime::PHASE_INACTIVE, false));
         });
         self::assertSame(2, $copy->version);
         $next = $this->network->link('a', 'b');
@@ -168,6 +171,13 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertEquals(new MembershipLeadershipClaim(2, false), $frames[1]->change->value);
         self::assertSame(4, $copy->version);
         self::assertEquals($frames[1]->change->value, $copy->picture->leadership);
+        $freezeFrames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $next->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Freeze));
+        self::assertSame([2, 3], array_column($freezeFrames, 'version'));
+        $snapshots = array_filter(array_map(PeerDTO::fromWire(...), $next->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::Freeze);
+        self::assertSame([], $snapshots);
+
     }
 
     /** C already knows B's new identity while A still waits for B to return. */
@@ -429,154 +439,62 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertSame(5, $welcome->knownTerm);
     }
 
-    public function testReturningLeaderSynchronizesAnActiveFreezeAfterItsQueuedClaim(): void
+    public function testReturningLeadersFreezeIntentFollowsItsQueuedClaim(): void
     {
-        $executor = new NativePlacementExecutor();
-        $placement = $this->startHostingSlave($executor);
-        $a = $this->network->server('a');
-        $s = $this->network->server('s');
-        $this->network->link('a', 'b');
+        $this->startSlave();
+        $server = $this->network->server('a');
+        $slave = $this->network->server('s');
         $pipe = $this->network->link('a', 's');
-        $this->network->link('b', 's');
         $this->network->run();
-        $coordinator = $this->coordinator('a', ['a', 'b'], 2, $this->createStub(LeadershipObserver::class));
-        $this->network->within('a', static function () use ($coordinator, $a): void {
-            Hilos::$cluster->registerLeadership($coordinator);
-            $coordinator->tick(1000.0);
-            $coordinator->tick(1002.0);
-            $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
-            $a->request('s', new PeerPlaceAgentDTO('render', '9', new PlacementId('a', 1, 1)), static function (): void {});
-        });
-        $this->network->run();
-        self::assertSame([['render', '9']], $executor->executed);
-        $this->network->within('b', fn () => $this->network->server('b')->publishLeadership(2, false));
-        $this->network->run();
-        self::assertNull($this->network->within('s', $placement->knownLeaderId(...)));
-
         $this->acceptRtWrites('s');
-        $target = new PeerProtectedModeSyncDTO('adopted', ProtectedModeRuntime::PHASE_ACTIVE, ProtectedModeRuntime::ENTRY_MODE_FREEZE,
-            new ProtectedModeQuiesceData('restore', 'backup', null, 'a', null, 'generation'), true, [], [], 0, []);
-        $follower = $this->createMock(ProtectedModeCoordinator::class);
-        $follower->expects(self::once())->method('onSync')->with('a', $target)->willReturnCallback(
-            static fn (string $leader, PeerProtectedModeSyncDTO $frame) => $s->sendProtectedModeSynced($leader, $frame->syncId, $frame->phase),
-        );
-        $s->registerProtectedMode($follower);
-        $leader = $this->createMock(ProtectedModeCoordinator::class);
-        $leader->expects(self::once())->method('onSynced')->with('s', new PeerProtectedModeSyncedDTO($target->syncId, $target->phase));
-        $a->registerProtectedMode($leader);
         $held = $this->session('a', 's');
         $pipe->hold('s');
-        $this->network->within('a', static function () use ($held, $coordinator, $a, $target): void {
+        $target = new FreezeTarget(ProtectedModeRuntime::PHASE_ACTIVE, ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            true, ['a'], new ProtectedModeQuiesceData('restore', 'backup', null, 'a', null, 'generation'), null);
+        $intent = new FreezeIntent(3, $target, [], []);
+        $this->network->within('a', static function () use ($held, $server, $intent): void {
             $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row',
                 ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
-            $coordinator->noteTermSeen(2, 'b');
-            $coordinator->tick(1003.0);
-            $coordinator->tick(1005.0);
-            $coordinator->onVoteReply(new PeerVoteReplyDTO(3, true, 'b'));
-            self::assertTrue($coordinator->amLeader());
-            $position = $held->session->nextPosition();
-            $a->sendProtectedModeSync('s', $target);
-            self::assertSame($position, $held->session->nextPosition());
+            $server->publishLeadership($intent->term, true);
+            $server->publishFreezeIntent($intent);
+            self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
         });
         $this->network->run();
-        self::assertNull($this->network->within('s', $placement->knownLeaderId(...)));
+        self::assertNull($this->network->within('s', $slave->leaderNodeId(...)));
         $pipe->release('s');
         $this->network->run();
-        self::assertEquals(new MembershipLeadershipClaim(3, true), $this->copy('s', 'a')->picture->leadership);
-        self::assertTrue($this->network->within('s', static fn () => $s->isProtectedModeSyncCurrent('a', $target->syncId)));
+        self::assertSame('a', $this->network->within('s', $slave->leaderNodeId(...)));
+        self::assertSame(3, $slave->freezeTerm());
+        self::assertEquals($intent, $slave->freezePicture($this->session('s', 'a'))?->intent);
     }
 
-    /** @param bool $direct Whether Lift precedes the leader's first local phase change */
-    #[TestWith([false], 'active freeze')]
-    #[TestWith([true], 'direct verification window')]
-    public function testLiftReachesTheSlaveBeforeCreditReleasesTheOldSnapshot(bool $direct): void
+    public function testTheQueuedReleaseSharesTheTargetSequenceAndSurvivesWriterReplacement(): void
     {
-        $leaderRt = new EmptyTestRtContext();
-        $slaveRt = new EmptyTestRtContext();
-        $this->network->addNode('leader', rt: $leaderRt);
-        $leadership = $this->startSlave($slaveRt);
-        $a = $this->network->server('leader');
-        $s = $this->network->server('s');
-        $pipe = $this->network->link('leader', 's');
-        $this->acceptRtWrites('s');
-        $consensus = $this->coordinator('leader', ['leader'], 1, $this->createStub(LeadershipObserver::class));
-        $this->network->within('leader', static function () use ($consensus): void {
-            Hilos::$cluster->registerLeadership($consensus);
-            $consensus->tick(1000.0);
-            $consensus->tick(1002.0);
-        });
+        $this->startSlave();
+        $server = $this->network->server('a');
+        $slave = $this->network->server('s');
+        $first = $this->network->link('a', 's');
         $this->network->run();
-        self::assertSame('leader', $leadership->leaderId());
-        $held = $this->session('leader', 's');
-        $pipe->hold('s');
-
-        $follower = $this->createMock(ProtectedModeExecutor::class);
-        $follower->expects(self::never())->method('enterActivating');
-        $follower->expects(self::once())->method('enterInactive')->willReturnCallback(
-            static fn () => Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive(),
-        );
-        $slave = new ClusterProtectedMode('s', $s, $follower);
-        $s->registerProtectedMode($slave);
-        $executor = $this->createStub(ProtectedModeExecutor::class);
-        $executor->method('enterDeactivating')->willReturnCallback(
-            static fn () => Hilos::$rt->hilosProtectedModeRuntime->actions->enterDeactivating(),
-        );
-        $executor->method('enterInactive')->willReturnCallback(function () use ($pipe, $slaveRt, $slave, $direct): void {
-            // Deliver Lift and then its peer's ordinary credit before the leader finishes the release.
-            $this->network->run();
-            self::assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $slaveRt->hilosProtectedModeRuntime->phase);
-            if (!$direct) {
-                $this->network->within('s', $slave->onRosterResumed(...));
-            }
-            $pipe->release('s');
-            $this->network->run();
-            self::assertNotContains(PeerProtectedModeSyncDTO::MESSAGE_TYPE, array_map(
-                static fn (string $wire): string => PeerDTO::fromWire($wire)->getType(), $pipe->deliveredFrames('leader'),
-            ));
-            Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive();
+        $held = $this->session('s', 'a');
+        $first->cut();
+        $this->network->run();
+        $freeze = new ProtectedModeQuiesceData('restore', 'backup', null, 'a', null, 'generation');
+        $target = new FreezeTarget(ProtectedModeRuntime::PHASE_ACTIVE, ProtectedModeRuntime::ENTRY_MODE_FREEZE, true, ['a'], $freeze, null);
+        $intent = new FreezeIntent(1, $target, [], []);
+        $released = $intent->withRelease('generation', null);
+        $this->network->within('a', static function () use ($server, $intent, $released): void {
+            $server->publishLeadership(1, true);
+            $server->publishFreezeIntent($intent);
+            $server->publishFreezeIntent($released);
         });
-        $leader = new ClusterProtectedMode('leader', $a, $executor);
-        $a->registerProtectedMode($leader);
-        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
-        try {
-            $freeze = new ProtectedModeQuiesceData('restore', 'backup', null, 'leader', null, 'generation');
-            foreach (['leader', 's'] as $node) {
-                $this->network->within($node, static function () use ($freeze, $direct): void {
-                    Hilos::$rt->mountFeatureRuntime([]);
-                    $actions = Hilos::$rt->hilosProtectedModeRuntime->actions;
-                    if ($direct) {
-                        $actions->enterVerificationWindow($freeze, null);
-                    } else {
-                        $actions->enterActivating($freeze, null);
-                        $actions->enterActive();
-                    }
-                });
-            }
-            $this->network->within('leader', static function () use ($held, $leader, $a): void {
-                $leader->onBecameLeader();
-                $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row',
-                    ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'leader');
-                Hilos::$cluster->registry()->merge(NodeIdentity::of('leader', 'Renamed leader', NodeRole::Master, []), true, microtime(true));
-                $a->announceLocalNode();
-                self::assertTrue($held->waitsForPlacementTurn());
-                $position = $held->session->nextPosition();
-                $leader->onSlaveConnected('s');
-                self::assertSame($position, $held->session->nextPosition());
-                $leader->onDisable('leader', 'backup', null);
-                self::assertFalse($held->waitsForPlacementTurn());
-                $leader->tickSlaveSync(time());
-            });
-            $this->network->run();
-            $syncs = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('leader')),
-                static fn (PeerDTO $frame): bool => $frame instanceof PeerProtectedModeSyncDTO));
-            self::assertCount(1, $syncs);
-            self::assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $syncs[0]->phase);
-            $acks = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('s')),
-                static fn (PeerDTO $frame): bool => $frame instanceof PeerProtectedModeSyncedDTO));
-            self::assertEquals([new PeerProtectedModeSyncedDTO($syncs[0]->syncId, $syncs[0]->phase)], $acks);
-        } finally {
-            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
-        }
+        $second = $this->network->link('a', 's');
+        $this->network->run();
+        self::assertSame($held, $this->session('s', 'a'));
+        self::assertEquals($released, $slave->freezePicture($held)?->intent);
+        $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Freeze));
+        self::assertSame([2, 3], array_column($frames, 'version'));
+        self::assertEquals([$intent, $released], [$frames[0]->change->value, $frames[1]->change->value]);
     }
 
     /** Losing a version retires the leader while the same peer session remains live. */
@@ -590,8 +508,8 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertSame('a', $leadership->leaderId());
         $copy = $this->copy('s', 'a');
         $wakes = 0;
-        $sync = $this->createStubForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeSyncScheduler::class]);
-        $sync->method('noteSlaveSyncChanged')->willReturnCallback(static function () use (&$wakes): void {
+        $sync = $this->createStub(ProtectedModeCoordinator::class);
+        $sync->method('onFreezeTopicChanged')->willReturnCallback(static function () use (&$wakes): void {
             ++$wakes;
         });
         $this->network->server('s')->registerProtectedMode($sync);

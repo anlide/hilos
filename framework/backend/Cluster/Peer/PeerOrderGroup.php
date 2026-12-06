@@ -14,4 +14,5 @@ enum PeerOrderGroup: string
 {
     case Agent = 'agent';
     case Placement = 'placement';
+    case ProtectedMode = 'protected_mode';
 }

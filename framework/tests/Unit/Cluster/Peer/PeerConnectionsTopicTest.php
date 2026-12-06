@@ -69,12 +69,12 @@ final class PeerConnectionsTopicTest extends TestCase
 
         $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
-        self::assertSame([PeerTopicName::Membership, PeerTopicName::BrowserConnections], array_column($snapshots, 'topic'));
-        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, $version, new ConnectionsPicture($keys)), $snapshots[1]);
-        $delivery = $snapshots[1]->frameDelivery();
+        self::assertSame([PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::BrowserConnections], array_column($snapshots, 'topic'));
+        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, $version, new ConnectionsPicture($keys)), $snapshots[2]);
+        $delivery = $snapshots[2]->frameDelivery();
         self::assertSame(DeliveryClass::State, $delivery->deliveryClass);
         self::assertSame(PeerLane::Control, $delivery->lane);
-        self::assertFalse(PeerLink::readsBehindRtWrites($snapshots[1]));
+        self::assertFalse(PeerLink::readsBehindRtWrites($snapshots[2]));
         self::assertNull($this->remote->nodeFor('old'));
         self::assertNull($this->remote->nodeFor('pending'));
         foreach ($keys as $key) {
@@ -124,10 +124,11 @@ final class PeerConnectionsTopicTest extends TestCase
         $this->network->run();
         $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerSignalDTO));
-        self::assertCount(3, $frames);
+        self::assertCount(4, $frames);
         self::assertSame(PeerTopicName::Membership, $frames[0]->topic);
-        self::assertSame(PeerTopicName::BrowserConnections, $frames[1]->topic);
-        self::assertEquals($subscription, $frames[2]->signal);
+        self::assertSame(PeerTopicName::Freeze, $frames[1]->topic);
+        self::assertSame(PeerTopicName::BrowserConnections, $frames[2]->topic);
+        self::assertEquals($subscription, $frames[3]->signal);
     }
 
     public function testTheUnreceivedTailAndChangesBetweenWritersReachTheSameSessionInOrder(): void

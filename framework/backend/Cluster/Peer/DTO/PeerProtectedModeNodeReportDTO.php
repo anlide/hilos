@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\DeliveryClass;
@@ -21,10 +22,18 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
     public const string pendingNodeIds = 'pendingNodeIds';
     public const string initiatorNodeId = 'initiatorNodeId';
 
+    /** @var ?list<string> Native wire list, copied from the local selection only for array readers */
+    public ?array $quiesceNodeIds {
+        get => $this->participants instanceof FreezeBarrierRoster ? $this->participants->nodeIds : $this->participants;
+    }
+
+    /** @var FreezeBarrierRoster|list<string>|null Validated local selection or incoming diagnostic list */
+    private readonly FreezeBarrierRoster|array|null $participants;
+
     /**
      * @param ?string $phase Sender's own phase, null when it holds no runtime state
      * @param ?int $term Sender's consensus term, null without consensus inspection
-     * @param ?list<string> $quiesceNodeIds Full current leader round, null outside a round
+     * @param FreezeBarrierRoster|list<string>|null $quiesceNodeIds Full current leader round, null outside a round
      * @param ?list<string> $pendingNodeIds Outstanding participants, null outside a round
      * @param ?string $initiatorNodeId Initiator named by the current leader, null outside a round
      * @throws PeerTransportException When the phase or participant lists are malformed
@@ -32,7 +41,7 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
     public function __construct(
         public readonly ?string $phase,
         public readonly ?int $term,
-        public readonly ?array $quiesceNodeIds,
+        FreezeBarrierRoster|array|null $quiesceNodeIds,
         public readonly ?array $pendingNodeIds,
         public readonly ?string $initiatorNodeId,
     ) {
@@ -45,10 +54,18 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
         ], true)) {
             throw new PeerTransportException('Peer protected-mode node report carries an unknown phase');
         }
-        self::validateNodeIds($quiesceNodeIds);
+        $this->participants = $quiesceNodeIds;
+        if (!$quiesceNodeIds instanceof FreezeBarrierRoster) {
+            self::validateNodeIds($quiesceNodeIds);
+        }
         self::validateNodeIds($pendingNodeIds);
-        if ($pendingNodeIds !== null && ($quiesceNodeIds === null || array_diff($pendingNodeIds, $quiesceNodeIds) !== [])) {
-            throw new PeerTransportException('Peer protected-mode pending nodes are not a subset of the participants');
+        if ($pendingNodeIds !== null) {
+            $outsideRound = $quiesceNodeIds instanceof FreezeBarrierRoster
+                ? array_any($pendingNodeIds, static fn (string $nodeId): bool => !$quiesceNodeIds->contains($nodeId))
+                : $quiesceNodeIds === null || array_diff($pendingNodeIds, $quiesceNodeIds) !== [];
+            if ($outsideRound) {
+                throw new PeerTransportException('Peer protected-mode pending nodes are not a subset of the participants');
+            }
         }
         if ($initiatorNodeId === '') {
             throw new PeerTransportException('Peer protected-mode initiator node id is empty');
@@ -59,6 +76,23 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
+    }
+
+    /** @return iterable<string> Ordered participants for projection without copying a local roster */
+    public function participants(): iterable
+    {
+        return $this->participants instanceof FreezeBarrierRoster ? $this->participants->participants() : $this->participants ?? [];
+    }
+
+    /**
+     * @param string $nodeId Node in the diagnostic projection
+     * @return bool Whether the leader selected this node
+     */
+    public function includesParticipant(string $nodeId): bool
+    {
+        return $this->participants instanceof FreezeBarrierRoster
+            ? $this->participants->contains($nodeId)
+            : in_array($nodeId, $this->participants ?? [], true);
     }
 
     /**

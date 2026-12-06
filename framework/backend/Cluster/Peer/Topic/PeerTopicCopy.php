@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\Topic;
 
+use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -21,9 +22,13 @@ final class PeerTopicCopy
     /**
      * @param PeerTopicName $topic Topic of the copy
      * @param string $nodeId Node that owns the picture
+     * @param ?Closure(FreezeIntent): void $retainFreeze Binds accepted freeze data to its local retirement owner
      */
-    public function __construct(public readonly PeerTopicName $topic, public readonly string $nodeId)
-    {
+    public function __construct(
+        public readonly PeerTopicName $topic,
+        public readonly string $nodeId,
+        private readonly ?Closure $retainFreeze = null,
+    ) {
     }
 
     /**
@@ -35,6 +40,9 @@ final class PeerTopicCopy
     {
         if ($session->nodeId !== $this->nodeId || $snapshot->topic !== $this->topic) {
             throw new PeerTransportException('Peer topic snapshot belongs to another copy');
+        }
+        if ($snapshot->picture instanceof FreezePicture && $snapshot->picture->intent !== null) {
+            ($this->retainFreeze)?->__invoke($snapshot->picture->intent);
         }
         $this->session = $session;
         $this->picture = $snapshot->picture;
@@ -50,7 +58,7 @@ final class PeerTopicCopy
      */
     public function applyChange(PeerNodeSession $session, PeerTopicChangeDTO $frame): ?PeerTopicChange
     {
-        if (!$this->fresh || $session !== $this->session || $frame->topic !== $this->topic || $frame->version <= $this->version) {
+        if (!$this->isFreshFor($session) || $this->picture === null || $frame->topic !== $this->topic || $frame->version <= $this->version) {
             return null;
         }
         if ($frame->version !== $this->version + 1) {
@@ -59,9 +67,21 @@ final class PeerTopicCopy
                 . 'copy is stale until the next session');
             return null;
         }
+        if ($frame->change instanceof FreezeChange && $frame->change->value instanceof FreezeIntent) {
+            ($this->retainFreeze)?->__invoke($frame->change->value);
+        }
         $this->picture = $this->picture->withChange($frame->change);
         $this->version = $frame->version;
         return $frame->change;
+    }
+
+    /**
+     * @param PeerNodeSession $session Session carrying the owner's facts
+     * @return bool Whether the complete copy belongs to this exact session and has no gap
+     */
+    public function isFreshFor(PeerNodeSession $session): bool
+    {
+        return $this->fresh && $this->session === $session;
     }
 
     /** @param PeerNodeSession $session Session that ended */

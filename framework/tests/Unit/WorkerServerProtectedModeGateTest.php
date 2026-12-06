@@ -11,8 +11,17 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
 
 use Closure;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
@@ -34,6 +43,7 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\ProtectedModeExecutor;
 use Hilos\ProtectedMode\ProtectedModeMesh;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
@@ -113,11 +123,25 @@ final class WorkerServerProtectedModeGateTest extends TestCase
             $manager->createAndAddAgent($type, $index, 1, false)->setWorkerClient($worker);
         }
         $mesh = $this->createStub(ProtectedModeMesh::class);
-        $mesh->method('leaderNodeId')->willReturn('leader');
-        $mesh->method('isProtectedModeSyncCurrent')->willReturn(true);
-        $synced = [];
-        $mesh->method('sendProtectedModeSynced')->willReturnCallback(
-            static function (string $leader, string $id, string $phase) use (&$synced): void { $synced[] = [$id, $phase]; },
+        $mesh->method('freezeAuthorityId')->willReturn('leader');
+        $mesh->method('freezeTerm')->willReturn(1);
+        $mesh->method('localFreezeNodeRole')->willReturn(NodeRole::Slave);
+        $peer = new PeerServer('127.0.0.1', 0, NodeIdentity::of('local', 'Local', NodeRole::Slave, []), [],
+            PeerTestTls::unread(), PeerTestMarkers::shared());
+        $held = new PeerNodeSession($peer, 'leader', 'session', 'start', static function (): void {});
+        new ReflectionProperty(PeerNodeSession::class, 'identity')->setValue($held, NodeIdentity::of('leader', 'Leader', NodeRole::Master, []));
+        $mesh->method('freezeSession')->with('leader')->willReturn($held);
+        $picture = new FreezePicture(null, null);
+        $mesh->method('freezePicture')->with($held)->willReturnCallback(static function () use (&$picture): FreezePicture {
+            return $picture;
+        });
+        $applied = [];
+        $mesh->method('publishFreezeApplied')->willReturnCallback(
+            static function (?FreezeApplied $fact) use (&$applied): void {
+                if ($fact !== null) {
+                    $applied[] = [$fact->freezeId, $fact->phase];
+                }
+            },
         );
         $executor = $this->createMock(ProtectedModeExecutor::class);
         $executor->method('enterActivating')->willReturnCallback(static function (ProtectedModeQuiesceData $freeze) use ($server): void {
@@ -125,10 +149,10 @@ final class WorkerServerProtectedModeGateTest extends TestCase
             $server->stopAgentsForProtectedMode($freeze->initiatorAgentType,
                 $freeze->initiatorAgentIndex === null ? null : (string)$freeze->initiatorAgentIndex);
         });
-        $executor->method('importSlaveSync')->willReturnCallback(static function (PeerProtectedModeSyncDTO $frame, string $phase): void {
-            Hilos::$rt->hilosProtectedModeRuntime->actions->importSlaveSync($frame, $phase);
+        $executor->method('importLocalFreeze')->willReturnCallback(static function (?LocalFreezeState $target): void {
+            Hilos::$rt->hilosProtectedModeRuntime->actions->importLocalFreeze($target);
         });
-        $executor->method('catchUpSlaveDatabase')->willReturnCallback(static function (string $leader, Closure $done): void {
+        $executor->method('catchUpLocalDatabase')->willReturnCallback(static function (Closure $done): void {
             $done(new ReHydrateVerdict(null, null, true, []));
         });
         $executor->method('enterVerifying')->willReturnCallback(static function () use ($server): void {
@@ -137,46 +161,54 @@ final class WorkerServerProtectedModeGateTest extends TestCase
         });
         $coordinator = new ClusterProtectedMode('local', $mesh, $executor);
         Hilos::$cluster->registerProtectedMode($coordinator);
+        $receive = static function (ProtectedModeQuiesceData $descriptor, string $phase, ?string $released = null) use (
+            $coordinator, &$picture,
+        ): void {
+            $target = new FreezeTarget($phase, StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
+                $phase !== StateProtectedModeRuntime::PHASE_ACTIVATING, ['leader', 'local'], $descriptor, null);
+            $intent = new FreezeIntent(1, $target, [], []);
+            $picture = new FreezePicture($released === null ? $intent : $intent->withRelease($released, $target), null);
+            $coordinator->onFreezeTopicChanged();
+            $coordinator->tickSlaveSync(100);
+        };
         try {
-            $first = new ProtectedModeQuiesceData('restore', self::INITIATOR_TYPE, 1, 'local', null, 'first');
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('first', StateProtectedModeRuntime::PHASE_ACTIVATING,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $first, false, [], [], 0, []));
-            $this->assertSame([], $synced);
+            $first = new ProtectedModeQuiesceData('restore', self::INITIATOR_TYPE, 1, 'local', null, 'f1:issuer:1');
+            $receive($first, StateProtectedModeRuntime::PHASE_ACTIVATING);
+            $this->assertSame([], $applied);
             $this->passes($server, 1);
+            $coordinator->tickSlaveSync(100);
             $this->assertSame([self::OTHER_TYPE], $worker->stopped);
-            $this->assertSame([['first', StateProtectedModeRuntime::PHASE_ACTIVATING]], $synced);
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('settled', StateProtectedModeRuntime::PHASE_ACTIVE,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $first, true, [], [], 0, []));
+            $this->assertSame([[$first->freezeId, StateProtectedModeRuntime::PHASE_ACTIVATING]], $applied);
+            $receive($first, StateProtectedModeRuntime::PHASE_ACTIVE);
 
             $next = new ProtectedModeQuiesceData('restore', $nextIndex === null ? self::PER_NODE_TYPE : self::INITIATOR_TYPE,
-                $nextIndex, 'local', null, 'second');
-            $synced = [];
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('next', $targetPhase,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $next, $targetPhase === StateProtectedModeRuntime::PHASE_ACTIVE, [], [], 0, []));
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('repeat', $targetPhase,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $next, $targetPhase === StateProtectedModeRuntime::PHASE_ACTIVE, [], [], 0, []));
-            $this->assertSame([], $synced);
-            $this->assertTrue($manager->hasAgent(self::INITIATOR_TYPE . ':1'), 'The old exception still runs until the next real stop step');
+                $nextIndex, 'local', null, 'f1:issuer:2');
+            $applied = [];
+            $receive($next, $targetPhase, $first->freezeId);
+            $receive($next, $targetPhase, $first->freezeId);
+            $this->assertSame([], $applied);
+            $this->assertTrue($manager->hasAgent(self::INITIATOR_TYPE . ':1'), 'The old exception runs until the next stop step');
             $this->passes($server, 1);
+            $coordinator->tickSlaveSync(100);
             $this->assertSame([self::OTHER_TYPE, self::INITIATOR_TYPE . ':1'], $worker->stopped);
             $this->assertFalse($manager->hasAgent(self::INITIATOR_TYPE . ':1'));
             $this->assertSame([self::OTHER_TYPE, self::INITIATOR_TYPE . ':1'], $server->getProtectedModeStoppedAgents());
-            $this->assertSame([['repeat', $targetPhase]], $synced);
+            $this->assertSame([[$next->freezeId, $targetPhase]], $applied);
             $this->assertTrue($manager->hasAgent(HilosAgentType::HILOS_MAIL));
             $this->assertTrue($manager->hasAgent(HilosAgentType::HILOS_STATUS));
 
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('bootstrap', $targetPhase,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $next->withFreezeId('normalized'),
-                $targetPhase === StateProtectedModeRuntime::PHASE_ACTIVE, [], [], 0, []));
+            $normalized = $next->withFreezeId('f1:issuer:3');
+            $receive($normalized, $targetPhase, $first->freezeId);
             $this->passes($server, 1);
-            $this->assertSame([self::OTHER_TYPE, self::INITIATOR_TYPE . ':1'], $worker->stopped, 'Identity-only changes do not restart the walk');
-            $synced = [];
-            $coordinator->onSync('leader', new PeerProtectedModeSyncDTO('window', StateProtectedModeRuntime::PHASE_VERIFYING,
-                StateProtectedModeRuntime::ENTRY_MODE_FREEZE, $next->withFreezeId('normalized'), true, [], [], 0, []));
-            $this->assertSame([], $synced);
+            $coordinator->tickSlaveSync(100);
+            $this->assertSame([self::OTHER_TYPE, self::INITIATOR_TYPE . ':1'], $worker->stopped, 'Same-initiator refreeze retains the walk');
+            $applied = [];
+            $receive($normalized, StateProtectedModeRuntime::PHASE_VERIFYING, $first->freezeId);
+            $this->assertSame([], $applied);
             $this->passes($server, 2);
+            $coordinator->tickSlaveSync(100);
             $this->assertSame([self::OTHER_TYPE, self::INITIATOR_TYPE . ':1'], $worker->started);
-            $this->assertSame([['window', StateProtectedModeRuntime::PHASE_VERIFYING]], $synced);
+            $this->assertSame([[$normalized->freezeId, StateProtectedModeRuntime::PHASE_VERIFYING]], $applied);
         } finally {
             Hilos::$cluster = $previousCluster;
             Hilos::$sr = $previousRouter;

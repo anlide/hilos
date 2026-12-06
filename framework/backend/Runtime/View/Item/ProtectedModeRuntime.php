@@ -10,6 +10,7 @@ use Hilos\Runtime\ProtectedModeAdmission;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\HilosException;
+use WeakReference;
 
 /**
  * Read-only view of the protected-mode runtime singleton.
@@ -213,6 +214,15 @@ final class ProtectedModeRuntime extends RtItem
     public function isManualMaintenanceWindow(): bool
     {
         return $this->_state->isManualMaintenanceWindow();
+    }
+
+    /**
+     * @internal Identifies the installed diagnostic projection in constant work.
+     * @return array{WeakReference<object>, ?WeakReference<object>} Row and field identities
+     */
+    public function maintenanceNodesBasis(): array
+    {
+        return [WeakReference::create($this->_state), $this->_state->maintenanceNodesVersion()];
     }
 
     /**

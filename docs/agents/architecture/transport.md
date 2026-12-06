@@ -263,13 +263,55 @@ detached bookkeeping still enters the cleanup queue while application
 intake is closed.
 The worker keeps the start prohibition after a withdrawal.
 
-A slave remembers the highest term it has seen in a fresh membership copy from
-a master since the slave started. Its leader is the master whose own fresh copy
-says `leads=true` in that term. With no such claim the leader is unknown.
-A version gap or the end of the owner's session makes the copy stale. The term
-still stands and contributes to `knownTerm` in the slave's hello and welcome.
-When the leader or term changes, placement revisits held requests and its
-candidate view, and protected mode rechecks synchronization.
+A fresh session receives the membership snapshot, then the freeze snapshot.
+Resume replays the numbered suffix of both topics. The end of the exact
+logical session retires its copies. A change of writer preserves the
+session's versions and queued publications.
+
+A slave remembers the highest term it has seen in a fresh membership copy
+from a master. Its leader owns a fresh copy with `leads=true` in that term.
+A version gap or session end makes that owner's copy stale. The observed term
+continues to contribute to `knownTerm` in hello and welcome. Placement and
+protected mode reconsider their work when authority changes. Masters get freeze
+authority from consensus and check their current quorum.
+
+The freeze topic has independent intent and applied facts in each owner's
+picture. A leader publishes its current term, target, barrier roster and release
+evidence in one intent. Each node publishes its applied fact after the local
+effect. Publication immediately updates the owner's current version and
+snapshot. A native ready owner sends the waiting versions in order. Each
+original session slot visited and each delivery completed, even after its
+recipient set empties, spends one of 32 steps per dispatch. The same allowance
+pays for the topic's retirement of historical rosters, window rights, release
+evidence and broadcast photographs after their last reader leaves. A temporary
+loop detach keeps those retirement cursors with the live topic. Rebinding
+queues the next portion in the new loop's FIFO. A terminal topic releases
+its retirement registrations. The same owner puts pass, admission and circle
+broadcasts after the freeze publications that precede them. A fresh session
+starts at the current snapshot and receives subsequent deliveries. Applied facts stay fresh
+across a writer change on the exact session and become stale when that session
+ends. The leader retains evidence that a generation took a position for a
+peer even after that session ends. Ready and circle still require the current
+closed publication to have a position on their exact recipient session. A follower checks the current leader
+and term again before a target can change local state. A successor can publish
+previously accepted release evidence in the new term. An earlier open full
+roster can omit a later addition, even when the successor has every applied
+fact that roster names. See [Protected Mode](protected-mode.md#the-freeze-topic-and-the-barrier)
+for the barrier and local effects.
+
+Protected-mode enable replies share the numbered session order. A replacement
+writer can replay a refusal from an earlier term on the same logical session.
+Since the refusal carries only its reason, the follower keeps that reply's
+place reserved until it is read or the exact session ends. Loss of authority
+or a local wait deadline can end the wait while the reply is still in flight.
+While it holds authority, the leader can cancel an enable whose reply has
+yet to take a position. It sends a refusal to the original session. If the
+ready already has a position, the session delivers its numbered tail.
+
+During graceful drain an enable on the exact live session receives the
+existing no-leader refusal. Numbered output and session acknowledgements
+continue through their ordinary transport. A freeze applied fact can still
+update the topic copy during drain.
 
 **An obligation that must outlive a session is part of a topic, not an event.**
 An event that was sent once is lost for a node that had no session at that
@@ -1256,8 +1298,9 @@ How a row is read:
 Today the order behind RT writes is two lists in `PeerLink`:
 `readsBehindRtWrites()` names the nine types in the **`after`** column,
 `peer_placement_query`, and `peer_request_outcome` when it carries a
-`peer_placement_verdict` or `peer_agent_status` reply. Topic frames use their topic's after-write
-declaration, with membership also waiting behind RT writes on the current queue.
+`peer_placement_verdict` or `peer_agent_status` reply. Topic frames use their
+topic's after-write declaration. Membership and freeze also wait behind RT
+writes on the current queue.
 `agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
 Restart, placement requests and placement replies. An outcome with a typed
 reply inherits that reply's after-write order and agent keys. An RT refusal snapshot
@@ -1267,8 +1310,23 @@ holds while the session has no writer. If a refusal misses its position
 when its turn comes, the exact session ends and discards its dependent
 turns. Placement counts a dependent Stop as sent once the Stop acquires
 its session position, so an unsent order remains eligible for the existing
-placement replay. A stop and a protected-mode sync also follow pending placement
-queries and membership on their session.
+placement replay. A Stop follows pending placement queries and topic turns in
+its session. Pass, admission and circle follow the ordered topic turns. A
+freeze window broadcast waits in the publisher even while the preceding
+verifying version is still owed a visit on its exact recipient session.
+
+A closed freeze intent takes its position in the initiator's session before
+the leader assigns ready. Admission into the RT FIFO can precede numbering.
+Window broadcasts check the exact session, term, generation and phase both on
+the publisher's visit and at numbering, including between writers. Rights
+updates within the same window preserve that authority. A full window's circle
+can follow its generation from closed active into verifying. Numbered frames
+remain in the session's replay tail. The sender checks the positioned intent and
+its current authority before assigning ready. The recipient retains ready until
+it has applied the closed target for its live request. A recovered barrier
+provides closure for a live request in the new
+term. A request lost with the previous authority receives no ready from
+recovery.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -1286,8 +1344,8 @@ queries and membership on their session.
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
 | **Topics** | | | | | | |
-| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
-| `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals | today |
+| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals, `protected_mode` for freeze | membership, freeze, browser connections and RT topics today |
+| `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals, `protected_mode` for freeze | membership, freeze, browser connections and RT topics today |
 | **Placement** | | | | | | |
 | `peer_place_agent` | a numbered request with a deadline; `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_stop_agent` | a numbered request with a deadline; `done` carries `stopped` after worker and RT writes finish. A rejoin stop remains a separate prefix line | `request` | `control` | no | `agent`, `placement` | today |
@@ -1330,14 +1388,7 @@ queries and membership on their session.
 | `peer_protected_mode_disable` | the freeze stays until the watchdog's alert, 600 s later, brings a person | `request` | `control` | no | — | (not in the code yet — HIL-2381) |
 | `peer_protected_mode_ready` | the operation never starts, and the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
 | `peer_protected_mode_refused` | the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
-| `peer_protected_mode_quiesce` | the round never closes; only the initiator's deadline ends it | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_window` | the round stays open | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_quiesced` | as `peer_protected_mode_quiesce` | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_settled` | the follower stays in its activating phase, still frozen | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_lift` | a follower master stays frozen and nothing reports it; a slave is repaired when it reconnects | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_sync` | the slave stays on its old target; an alert after 30 s, a repair when it reconnects | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_synced` | as `peer_protected_mode_sync` | `state` — the freeze | `control` | no | — | (not in the code yet — HIL-2379) |
-| `peer_protected_mode_verify` | the follower stays stopped, and the round that closes the window never closes on it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_verify` | a lost request leaves the leader on its current phase | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_progress` | the next mark of progress replaces it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_admit` | the verifier is not admitted on that node | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |

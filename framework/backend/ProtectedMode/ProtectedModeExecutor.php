@@ -6,7 +6,6 @@ namespace Hilos\ProtectedMode;
 
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\Exception\ProtectedModeException;
@@ -39,20 +38,18 @@ interface ProtectedModeExecutor
     /**
      * Imports descriptor and rights without starting or replacing a roster walk.
      *
-     * @param PeerProtectedModeSyncDTO $snapshot Leader snapshot
-     * @param string $phase Phase earned by the current local effects
+     * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      */
-    public function importSlaveSync(PeerProtectedModeSyncDTO $snapshot, string $phase): void;
+    public function importLocalFreeze(?LocalFreezeState $target): void;
 
     /**
-     * Waits for the numbered local daemon/worker DB barrier before any resumed agent start.
+     * Runs the numbered daemon/worker DB barrier on this node.
      *
-     * @param string $leaderNodeId Leader whose snapshot is being applied
      * @param Closure(ReHydrateVerdict): void $onComplete Result of every selected local process
      */
-    public function catchUpSlaveDatabase(string $leaderNodeId, Closure $onComplete): void;
+    public function catchUpLocalDatabase(Closure $onComplete): void;
 
     /**
      * Freezes this node: writes phase activating locally and asks for the node's own agents to be
@@ -92,8 +89,8 @@ interface ProtectedModeExecutor
     /**
      * Marks the freeze active locally once every agent it stops has stopped.
      *
-     * A single node and the leader write it at the end of the round, a follower on its leader's
-     * settled frame (HIL-1128); it pushes nothing to browsers, which are already locked out.
+     * A single node and the leader write it at the end of the round. Already locked-out
+     * browsers keep their state.
      *
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
@@ -128,6 +125,12 @@ interface ProtectedModeExecutor
     public function enterVerifying(): void;
 
     /**
+     * Replays the stopped roster after the caller has installed a phase that permits agent starts.
+     * Completion comes through {@see ProtectedModeSwitch::onRosterResumed()}. The caller owns browser announcements.
+     */
+    public function resumeStoppedRoster(): void;
+
+    /**
      * Takes the initiating browser and photographed circle into the verification window.
      *
      * The second half of {@see enterVerifying()}, reached out of
@@ -158,20 +161,22 @@ interface ProtectedModeExecutor
     /**
      * Releases this node: writes phase inactive locally and asks for the agents that were stopped.
      *
-     * Ends at the request, as {@see enterVerifying()} does: the lift frame goes out from
-     * {@see finishLift()} once the roster is back (HIL-1012).
+     * Runs the continuation after the local RT write stands, before requesting a full roster resume.
+     * The lift frame goes out from {@see finishLift()} once that roster is back (HIL-1012).
      *
+     * @param ?Closure(): bool $canLift Whether this exact local lift still holds authority
+     * @param ?Closure(): void $onApplied Continuation after the inactive phase is installed
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterInactive(): void;
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void;
 
     /**
      * Tells this node's connections that the mode has lifted.
      *
      * The second half of {@see enterInactive()}, reached out of
      * {@see ProtectedModeSwitch::onRosterResumed()} for an ordinary freeze; a direct window calls
-     * it immediately, with no stopped roster. The frame means "reload".
+     * it after the inactive write, with no stopped roster. The frame means "reload".
      */
     public function finishLift(): void;
 

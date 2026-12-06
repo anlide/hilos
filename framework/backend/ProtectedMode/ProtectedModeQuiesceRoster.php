@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 
 /**
@@ -25,6 +26,12 @@ interface ProtectedModeQuiesceRoster
      * @return ?list<string> Participants selected for this leader's round, or null when it leads none
      */
     public function quiesceNodeIds(): ?array;
+
+    /** @return ?FreezeBarrierRoster The stable selection used by the local diagnostic report */
+    public function quiesceRoster(): ?FreezeBarrierRoster;
+
+    /** @return int Revision of the published pending set, independent of in-progress scans */
+    public function pendingNodesRevision(): int;
 
     /**
      * Names the nodes whose quiesced report the leader is still waiting for.

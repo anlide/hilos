@@ -5,61 +5,31 @@ declare(strict_types=1);
 namespace Hilos\ProtectedMode;
 
 use Hilos\Cluster\Exception\PeerTransportException;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeSyncedDTO;
-use Hilos\Cluster\Peer\PeerServer;
+use Random\RandomException;
+use Closure;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
+
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 
-/**
- * Outbound peer port the {@see ClusterProtectedMode} orchestration sends freeze frames through.
- *
- * It hides the {@see PeerServer} behind the sends the freeze needs and the two
- * roster reads the coordinator relies on, so the coordinator stays pure logic and is unit-testable
- * with a fake. An initiator that does not lead forwards enable and disable to the current leader
- * (addressed via {@see leaderNodeId()}); the leader broadcasts quiesce and lift to its followers,
- * tells them the freeze has settled once every node has quiesced, and signals ready to the
- * initiator; a follower reports quiesced back to the leader. The circle
- * photographed at the freeze rides the same way a pass does - the initiator's node to the leader,
- * the leader to every follower node. The concrete port is wired at daemon start by the
- * leader-orchestration slice.
- */
+/** Peer authority, freeze facts and initiator traffic used by the local coordinator. */
 interface ProtectedModeMesh
 {
-    /** @return list<string> Authenticated active slaves, excluding self */
-    public function slaveNodeIds(): array;
-
-    /**
-     * @param string $nodeId Slave to synchronize
-     * @param PeerProtectedModeSyncDTO $snapshot Requested complete state
-     * @throws EnvException When the leadership configuration is invalid
-     */
-    public function sendProtectedModeSync(string $nodeId, PeerProtectedModeSyncDTO $snapshot): void;
-
-    /**
-     * @param string $leaderNodeId Leader whose callback is being continued
-     * @param string $syncId Pending request correlation
-     * @return bool Whether the request still belongs to the installed authenticated leader connection
-     * @throws EnvException When the leadership configuration is invalid
-     */
-    public function isProtectedModeSyncCurrent(string $leaderNodeId, string $syncId): bool;
-
-    /**
-     * @param string $leaderNodeId Current leader that requested the snapshot
-     * @param string $syncId Applied request correlation
-     * @param string $phase Applied target phase
-     * @throws PeerTransportException When the acknowledgement is malformed
-     * @throws EnvException When the leadership configuration is invalid
-     */
-    public function sendProtectedModeSynced(string $leaderNodeId, string $syncId, string $phase): void;
-
     /**
      * @return list<string> Authenticated working master and slave peers excluding self,
-     *                      whose quiesced reports the leader awaits
+     *                      whose installed facts the leader awaits
      */
     public function followerNodeIds(): array;
+
+    /** @return iterable<?PeerNodeSession> Finite original session slots, checked for a working route by the visitor */
+    public function freezeObserverCandidates(): iterable;
 
     /**
      * @return ?string Node id of the current leader an initiator addresses its request to, or null
@@ -67,6 +37,57 @@ interface ProtectedModeMesh
      * @throws EnvException When the cluster-enabled flag value is invalid
      */
     public function leaderNodeId(): ?string;
+
+    /**
+     * @return ?string Current freeze authority, including when its logical session has no writer
+     * @throws EnvException When the cluster-enabled flag value is invalid
+     */
+    public function freezeAuthorityId(): ?string;
+
+    /** @return ?int Current positive authority term, or null without authority */
+    public function freezeTerm(): ?int;
+
+    /** @return NodeRole Local role, which determines whether to import slave window rights */
+    public function localFreezeNodeRole(): NodeRole;
+
+    /**
+     * @param string $nodeId Peer owner
+     * @return ?PeerNodeSession Exact current session while its facts are usable
+     */
+    public function freezeSession(string $nodeId): ?PeerNodeSession;
+
+    /**
+     * @param string $nodeId Proposed destination of a new enable
+     * @return ?PeerNodeSession Current session with a working writer
+     */
+    public function workingFreezeSession(string $nodeId): ?PeerNodeSession;
+
+    /**
+     * @param PeerNodeSession $held Exact peer owner session
+     * @return ?FreezePicture Fresh picture, or null without one
+     */
+    public function freezePicture(PeerNodeSession $held): ?FreezePicture;
+
+    /**
+     * @param ?FreezeIntent $intent Current authority, target and release evidence
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function publishFreezeIntent(?FreezeIntent $intent): void;
+
+    /**
+     * @param ?FreezeApplied $applied Installed local fact, or null awaiting a local effect
+     * @throws PeerTransportException When a freeze publication cannot be formed or sent
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function publishFreezeApplied(?FreezeApplied $applied): void;
+
+    /**
+     * @param PeerNodeSession $held Exact ready recipient
+     * @param FreezeIntent $intent Closed decision being signalled
+     * @return bool Whether the intent has taken a position before ready on the exact session
+     */
+    public function hasPositionedFreezeIntent(PeerNodeSession $held, FreezeIntent $intent): bool;
 
     /**
      * Finds the agent using the same placement lookup as signal routing.
@@ -81,10 +102,11 @@ interface ProtectedModeMesh
     /**
      * Forwards this initiator node's freeze request to the leader.
      *
-     * @param string $leaderNodeId Node id of the current leader
+     * @param PeerNodeSession $held Exact working session of the leader
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
+     * @return PeerSendAdmission Whether the session took responsibility for the enable
      */
-    public function sendEnable(string $leaderNodeId, ProtectedModeEnableSignalData $data): void;
+    public function sendEnable(PeerNodeSession $held, ProtectedModeEnableSignalData $data): PeerSendAdmission;
 
     /**
      * Forwards this initiator node's release request to the leader.
@@ -96,27 +118,12 @@ interface ProtectedModeMesh
     public function sendDisable(string $leaderNodeId, string $agentType, ?int $agentIndex): void;
 
     /**
-     * Broadcasts the freeze order to every follower node.
-     *
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the freeze protects
-     * @throws PeerTransportException When the descriptor has no barrier generation
-     */
-    public function broadcastQuiesce(ProtectedModeQuiesceData $data): void;
-
-    /**
-     * Opens a direct verification window on every follower node without stopping agents.
-     *
-     * @param ProtectedModeQuiesceData $data Operation and initiator identity the window protects
-     * @throws PeerTransportException When the descriptor has no barrier generation
-     */
-    public function broadcastWindow(ProtectedModeQuiesceData $data): void;
-
-    /**
      * Signals the initiator that every node has quiesced and its operation may proceed.
      *
-     * @param string $nodeId Node where the initiator agent currently runs
+     * @param PeerNodeSession $held Exact session of the node where the initiator runs
+     * @param Closure(): bool $isCurrent Admission guard for the current decision
      */
-    public function sendReady(string $nodeId): void;
+    public function sendReady(PeerNodeSession $held, Closure $isCurrent): void;
 
     /**
      * Signals the initiator node that the freeze was refused and cannot be entered.
@@ -127,23 +134,10 @@ interface ProtectedModeMesh
     public function sendRefused(string $initiatorNodeId, string $reason): void;
 
     /**
-     * Broadcasts the release order to every follower node.
+     * @param PeerNodeSession $held Exact requesting session whose unpositioned reply was canceled
+     * @param string $reason Human-readable operator-facing cancellation
      */
-    public function broadcastLift(): void;
-
-    /**
-     * Reports this follower's quiesced state back to the leader that ordered the freeze.
-     *
-     * @param string $leaderNodeId Node id of the leader that ordered the freeze
-     */
-    public function sendQuiesced(string $leaderNodeId): void;
-
-    /**
-     * Tells every follower node that every node has stopped its roster, so each writes active.
-     *
-     * Sent at the end of every quiesce round, before the ready (HIL-1128).
-     */
-    public function broadcastSettled(): void;
+    public function sendRefusedToSession(PeerNodeSession $held, string $reason): void;
 
     /**
      * Forwards this initiator node's request to open the verification window to the leader.
@@ -192,8 +186,11 @@ interface ProtectedModeMesh
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param string $passHash SHA-256 of the minted pass
+     * @param Closure(): bool $isCurrent Authority still permitting this action
+     * @throws PeerTransportException When the window frame cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastPass(string $agentType, ?int $agentIndex, string $passHash): void;
+    public function broadcastPass(string $agentType, ?int $agentIndex, string $passHash, Closure $isCurrent): void;
 
     /**
      * Forwards a code admission from the 101 master to the leader (HIL-1305).
@@ -209,8 +206,11 @@ interface ProtectedModeMesh
      *
      * @param string $passHash Hash of the presented pass
      * @param string $sessionTokenHash Hash of the verifier session
+     * @param Closure(): bool $isCurrent Authority still permitting this action
+     * @throws PeerTransportException When the window frame cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastAdmit(string $passHash, string $sessionTokenHash): void;
+    public function broadcastAdmit(string $passHash, string $sessionTokenHash, Closure $isCurrent): void;
 
     /**
      * Forwards the circle photographed on this initiator node to the leader.
@@ -231,8 +231,21 @@ interface ProtectedModeMesh
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param VerifierCircleSnapshot $snapshot The circle as the initiator's node photographed it
+     * @param Closure(): bool $isCurrent Authority still permitting this action
+     * @throws PeerTransportException When the window frame cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastCircle(string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void;
+    public function broadcastCircle(string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, Closure $isCurrent): void;
+
+    /**
+     * @param PeerNodeSession $held Exact recipient whose closed direct target has a position
+     * @param ProtectedModeQuiesceData $freeze Generation and initiator of that window
+     * @param VerifierCircleSnapshot $snapshot Accepted photograph
+     * @param Closure(): bool $isCurrent Admission guard for the current term and window
+     */
+    public function sendDirectCircle(
+        PeerNodeSession $held, ProtectedModeQuiesceData $freeze, VerifierCircleSnapshot $snapshot, Closure $isCurrent,
+    ): void;
 
     /**
      * Forwards this initiator node's request to close back out of the window to the leader.

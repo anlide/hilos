@@ -36,4 +36,7 @@ interface ProtectedModeLeadership
      * Marks this node no longer the leader and drops any orchestration it was driving.
      */
     public function onLostLeadership(): void;
+
+    /** Revokes pending local effects and ready when this master loses its quorum. */
+    public function onFreezeAuthorityLost(): void;
 }

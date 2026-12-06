@@ -126,6 +126,18 @@ final class PeerTopicPublisher
     }
 
     /**
+     * @internal Keep an existing freeze window frame behind the publications already queued for its cohort.
+     * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
+     * @throws Throwable When the sender fails
+     */
+    public function afterCurrent(Closure $send): void
+    {
+        $candidates = $this->candidates === null ? null : ($this->candidates)();
+        $this->pending->enqueue($this->deliverAfterCurrent($this->version, $candidates, $send));
+        $this->drain();
+    }
+
+    /**
      * Finish each version for its recipients before sending the next, even when a session's
      * synchronous end publishes a change or a new session subscribes on the sender's stack.
      *
@@ -148,7 +160,7 @@ final class PeerTopicPublisher
     }
 
     /**
-     * @return Generator<int, void> One recipient visit per step
+     * @return Generator<int, void> One recipient visit or completed delivery per step
      * @throws Throwable First send failure after fan-out, with an entropy refusal taking precedence
      */
     private function drainDelivery(): Generator
@@ -162,6 +174,7 @@ final class PeerTopicPublisher
                 if ($failure === null || $raised instanceof RandomException && !$failure instanceof RandomException) {
                     $failure = $raised;
                 }
+                yield;
             }
         } finally {
             --$this->sending;
@@ -194,6 +207,31 @@ final class PeerTopicPublisher
                     }
                     if (($this->recipients[$session] ?? null) === $floor) {
                         $this->unsubscribe($session);
+                    }
+                }
+            }
+            yield;
+        }
+        return $failure;
+    }
+
+    /**
+     * @param int $version Last preceding publication
+     * @param ?iterable<?PeerNodeSession> $candidates Exact slots present at enqueue
+     * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
+     * @return Generator<int, void, mixed, ?Throwable> One visit per step, returning the first or fatal send failure
+     */
+    private function deliverAfterCurrent(int $version, ?iterable $candidates, Closure $send): Generator
+    {
+        $failure = null;
+        foreach ($candidates ?? $this->subscribedSessions() as $session) {
+            $floor = $session === null ? null : ($this->recipients[$session] ?? null);
+            if ($floor !== null && $floor <= $version) {
+                try {
+                    $send($session);
+                } catch (Throwable $raised) {
+                    if ($failure === null || $raised instanceof RandomException && !$failure instanceof RandomException) {
+                        $failure = $raised;
                     }
                 }
             }

@@ -53,15 +53,10 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * rows to replace, which is the one opening through which a non-owner hands RT state out; the
  * protected-mode frames ({@see PeerProtectedModeEnableDTO}, {@see PeerProtectedModeReadyDTO},
  * {@see PeerProtectedModeDisableDTO}) carry the initiator↔leader freeze hand-off that the
- * agent-signal fabric cannot deliver to a leader daemon, and their cluster-wide mirror
- * ({@see PeerProtectedModeQuiesceDTO}, {@see PeerProtectedModeWindowDTO}, {@see PeerProtectedModeQuiescedDTO},
- * {@see PeerProtectedModeSettledDTO}, {@see PeerProtectedModeLiftDTO}) carries the
- * leader↔follower freeze the leader drives, and the verification frames
- * ({@see PeerProtectedModeVerifyDTO}, {@see PeerProtectedModePassDTO},
- * {@see PeerProtectedModeCircleDTO}) travel both ways — the initiator's node to the leader, the
- * leader to every follower — so each node holds the same window, the same passes and the same
- * photographed circle, while the close back out of that window ({@see PeerProtectedModeRefreezeDTO})
- * travels from the initiator's node to the leader only (HIL-1128); the liveness frames
+ * agent-signal fabric cannot deliver to a leader daemon. The freeze topic in
+ * {@see PeerTopicSnapshotDTO} and {@see PeerTopicChangeDTO} supplies the leader's target and
+ * the local effects of each participant. Existing verification actions carry passes, admissions
+ * and the verifier circle alongside it. The liveness frames
  * ({@see PeerPingDTO}, {@see PeerPongDTO}) keep a quiet link proven alive.
  * All extend this base directly.
  */
@@ -90,7 +85,7 @@ abstract class PeerDTO extends BaseDTO
 
     /**
      * Parses a newline-delimited JSON peer frame into its concrete DTO, preserving
-     * route parameter maps in addressed Service keys rows.
+     * route parameter maps in addressed Service keys rows and release maps in freeze topics.
      *
      * @param string $json One JSON frame from the peer channel
      * @return self Parsed frame
@@ -125,8 +120,8 @@ abstract class PeerDTO extends BaseDTO
             PeerHelloDTO::MESSAGE_TYPE => PeerHelloDTO::fromArray($data),
             PeerWelcomeDTO::MESSAGE_TYPE => PeerWelcomeDTO::fromArray($data),
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
-            PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data),
-            PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data),
+            PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json),
+            PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data, $json),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),
             PeerVoteReplyDTO::MESSAGE_TYPE => PeerVoteReplyDTO::fromArray($data),
             PeerHeartbeatDTO::MESSAGE_TYPE => PeerHeartbeatDTO::fromArray($data),
@@ -163,16 +158,9 @@ abstract class PeerDTO extends BaseDTO
             PeerProtectedModeReadyDTO::MESSAGE_TYPE => PeerProtectedModeReadyDTO::fromArray($data),
             PeerProtectedModeRefusedDTO::MESSAGE_TYPE => PeerProtectedModeRefusedDTO::fromArray($data),
             PeerProtectedModeDisableDTO::MESSAGE_TYPE => PeerProtectedModeDisableDTO::fromArray($data),
-            PeerProtectedModeQuiesceDTO::MESSAGE_TYPE => PeerProtectedModeQuiesceDTO::fromArray($data),
-            PeerProtectedModeWindowDTO::MESSAGE_TYPE => PeerProtectedModeWindowDTO::fromArray($data),
-            PeerProtectedModeSyncDTO::MESSAGE_TYPE => PeerProtectedModeSyncDTO::fromArray($data),
-            PeerProtectedModeSyncedDTO::MESSAGE_TYPE => PeerProtectedModeSyncedDTO::fromArray($data),
-            PeerProtectedModeQuiescedDTO::MESSAGE_TYPE => PeerProtectedModeQuiescedDTO::fromArray($data),
-            PeerProtectedModeSettledDTO::MESSAGE_TYPE => PeerProtectedModeSettledDTO::fromArray($data),
             PeerProtectedModeNodeReportDTO::MESSAGE_TYPE => PeerProtectedModeNodeReportDTO::fromArray($data),
             PeerDbReHydrateDTO::MESSAGE_TYPE => PeerDbReHydrateDTO::fromArray($data),
             PeerDbReHydratedDTO::MESSAGE_TYPE => PeerDbReHydratedDTO::fromArray($data),
-            PeerProtectedModeLiftDTO::MESSAGE_TYPE => PeerProtectedModeLiftDTO::fromArray($data),
             PeerProtectedModeVerifyDTO::MESSAGE_TYPE => PeerProtectedModeVerifyDTO::fromArray($data),
             PeerProtectedModeProgressDTO::MESSAGE_TYPE => PeerProtectedModeProgressDTO::fromArray($data),
             PeerProtectedModePassDTO::MESSAGE_TYPE => PeerProtectedModePassDTO::fromArray($data),

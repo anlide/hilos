@@ -38,26 +38,33 @@ final class ProtectedModeNodesCollector
      */
     public static function project(array $nodeIds, array $linkedNodeIds, array $reports, ?string $leaderNodeId, ?int $term): array
     {
-        $leader = $leaderNodeId !== null && $term !== null && in_array($leaderNodeId, $linkedNodeIds, true)
+        $linkedNodes = array_fill_keys($linkedNodeIds, true);
+        $leader = $leaderNodeId !== null && $term !== null && isset($linkedNodes[$leaderNodeId])
             ? ($reports[$leaderNodeId] ?? null)
             : null;
-        $round = $leader !== null && $leader->term === $term && $leader->quiesceNodeIds !== null && $leader->pendingNodeIds !== null
+        $round = $leader !== null && $leader->term === $term && $leader->pendingNodeIds !== null
             ? $leader
             : null;
-        $nodeIds = array_values(array_unique([...$nodeIds, ...($round?->quiesceNodeIds ?? [])]));
-        sort($nodeIds, SORT_STRING);
+        $participants = [];
+        foreach ($round?->participants() ?? [] as $nodeId) {
+            $participants[$nodeId] = true;
+        }
+        $knownNodes = array_fill_keys($nodeIds, true) + $participants;
+        $pending = array_fill_keys($round?->pendingNodeIds ?? [], true);
+        $names = Hilos::$rt?->hilosClusterNodes;
 
         $nodes = [];
-        foreach ($nodeIds as $nodeId) {
-            $linked = in_array($nodeId, $linkedNodeIds, true);
+        foreach ($knownNodes as $knownId => $_) {
+            $nodeId = (string) $knownId;
+            $linked = isset($linkedNodes[$nodeId]);
             $report = $linked ? ($reports[$nodeId] ?? null) : null;
             $nodes[] = [
                 'nodeId' => $nodeId,
-                HilosMaintenanceNodesTableRow::nodeName => Hilos::$rt?->hilosClusterNodes[$nodeId]?->name,
+                HilosMaintenanceNodesTableRow::nodeName => $names[$nodeId]?->name ?? null,
                 'phase' => $report?->phase,
                 'quiesced' => match (true) {
                     $round === null => null,
-                    in_array($nodeId, $round->quiesceNodeIds, true) => !in_array($nodeId, $round->pendingNodeIds, true),
+                    isset($participants[$nodeId]) => !isset($pending[$nodeId]),
                     $nodeId === $leaderNodeId && in_array($report?->phase, self::LEADER_OUTSIDE_ROUND_QUIET_PHASES, true) => true,
                     default => null,
                 },

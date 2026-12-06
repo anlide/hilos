@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Generator;
 use Hilos\Constants\EnvConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
@@ -78,16 +79,68 @@ final class ProtectedModeAlertNotifier
      */
     public function notifySlaveAlert(array $params): void
     {
+        foreach ($this->slaveAlertDelivery($params) ?? [] as $_) {
+        }
+    }
+
+    /**
+     * Logs the warning now and leaves recipient preparation and admission to the caller's ready work.
+     *
+     * @param array<string, mixed> $params Mail-template boundary params
+     * @return ?Generator<int, void> One configured recipient segment per step, absent after a render refusal
+     */
+    public function slaveAlertDelivery(array $params): ?Generator
+    {
         try {
             $content = new MailTemplateRegistry()->render(MailTemplateCatalogConstants::PROTECTED_MODE_SLAVE_ALERT, $params);
         } catch (Throwable $e) {
             Logger::logAgentError(self::LOG_AGENT_ID, 'The slave synchronization warning could not be rendered: ' . $e->getMessage());
-
-            return;
+            return null;
         }
 
         Logger::logAgentError(self::LOG_AGENT_ID, $content->subject . "\n" . $content->text);
-        $this->mailEveryone(MailTemplateCatalogConstants::PROTECTED_MODE_SLAVE_ALERT, $params, 'slave synchronization warning');
+        return $this->walkSlaveRecipients($this->configuredAddresses(), $params);
+    }
+
+    /**
+     * @param ?string $configured Original configured address list, absent after a read failure
+     * @param array<string, mixed> $params Mail-template boundary params
+     * @return Generator<int, void> One segment prepared and, if nonempty, queued per step
+     */
+    private function walkSlaveRecipients(?string $configured, array $params): Generator
+    {
+        $what = 'slave synchronization warning';
+        $any = false;
+        $start = 0;
+        $length = $configured === null ? 0 : strlen($configured);
+        yield;
+        while ($start < $length) {
+            $end = strpos($configured, self::ADDRESS_SEPARATOR, $start);
+            $address = trim(substr($configured, $start, ($end === false ? $length : $end) - $start));
+            if ($address !== '') {
+                $any = true;
+                $this->queueMail($address, MailTemplateCatalogConstants::PROTECTED_MODE_SLAVE_ALERT, $params, $what);
+            }
+            $start = $end === false ? $length : $end + strlen(self::ADDRESS_SEPARATOR);
+            yield;
+        }
+        if (!$any) {
+            $this->logNoRecipients($what);
+        }
+    }
+
+    /** @return ?string Original receiver configuration when readable */
+    private function configuredAddresses(): ?string
+    {
+        try {
+            return Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS]->string();
+        } catch (EnvException $e) {
+            Logger::logAgentError(
+                self::LOG_AGENT_ID,
+                'The alert recipient list is unreadable, so nothing can be sent: ' . $e->getMessage(),
+            );
+            return null;
+        }
     }
 
     /**
@@ -106,17 +159,10 @@ final class ProtectedModeAlertNotifier
             return $this->recipientAddresses;
         }
 
-        try {
-            $configured = Hilos::$env[EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS]->string();
-        } catch (EnvException $e) {
-            Logger::logAgentError(
-                self::LOG_AGENT_ID,
-                'The alert recipient list is unreadable, so nothing can be sent: ' . $e->getMessage(),
-            );
-
+        $configured = $this->configuredAddresses();
+        if ($configured === null) {
             return $this->recipientAddresses = [];
         }
-
         $addresses = [];
         foreach (explode(self::ADDRESS_SEPARATOR, $configured) as $address) {
             $address = trim($address);
@@ -147,29 +193,45 @@ final class ProtectedModeAlertNotifier
     {
         $recipients = $this->recipients();
         if ($recipients === []) {
-            Logger::logAgentError(
-                self::LOG_AGENT_ID,
-                "A {$what} is up and there is nobody to write to: "
-                . EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . ' names no address',
-            );
-
+            $this->logNoRecipients($what);
             return;
         }
 
         foreach ($recipients as $address) {
-            try {
-                Hilos::$mail?->send(new MailSendSignalData(
-                    to: $address,
-                    shardKey: HilosMailer::shardKeyForAddress($address),
-                    templateKey: $templateKey,
-                    params: $params,
-                ));
-            } catch (Throwable $e) {
-                Logger::logAgentError(
-                    self::LOG_AGENT_ID,
-                    "The {$what} could not be queued for {$address}: {$e->getMessage()}",
-                );
-            }
+            $this->queueMail($address, $templateKey, $params, $what);
+        }
+    }
+
+    /** @param string $what What would have been sent */
+    private function logNoRecipients(string $what): void
+    {
+        Logger::logAgentError(
+            self::LOG_AGENT_ID,
+            "A {$what} is up and there is nobody to write to: "
+            . EnvConstants::HILOS_PROTECTED_MODE_ALERT_EMAILS->name . ' names no address',
+        );
+    }
+
+    /**
+     * @param string $address Configured receiver of one raw mail
+     * @param string $templateKey Mail template to render
+     * @param array<string, mixed> $params Rendered template params
+     * @param string $what What is being sent, for the log line
+     */
+    private function queueMail(string $address, string $templateKey, array $params, string $what): void
+    {
+        try {
+            Hilos::$mail?->send(new MailSendSignalData(
+                to: $address,
+                shardKey: HilosMailer::shardKeyForAddress($address),
+                templateKey: $templateKey,
+                params: $params,
+            ));
+        } catch (Throwable $e) {
+            Logger::logAgentError(
+                self::LOG_AGENT_ID,
+                "The {$what} could not be queued for {$address}: {$e->getMessage()}",
+            );
         }
     }
 }
