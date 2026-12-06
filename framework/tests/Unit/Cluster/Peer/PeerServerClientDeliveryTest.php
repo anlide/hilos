@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -16,7 +18,10 @@ use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\PeerProtocol;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -28,7 +33,9 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDelivery;
@@ -39,6 +46,7 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -212,6 +220,57 @@ final class PeerServerClientDeliveryTest extends TestCase
     }
 
     /** @param SignalDelivery $delivery Declaration for both addressed and broadcast browser signals */
+    public function testPageAdmissionTravelsWithTheAuthenticatedSessionAtEachEnd(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $socketPeer = $network->server('a');
+            $servingPeer = $network->server('b');
+            $outbound = new PeerPageAdmission('opening-1', $socketPeer->pageDeliverySession('b'));
+            $request = new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                new SignalName('products'), new WebSocketPageSubscribeSignalDTO('viewer', 'products', deliveryId: 'request-1'),
+            );
+            $control = new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
+                new WebSocketSignalData(new PageResubscribeSignalData('products', []), targetAcceptKey: 'viewer'),
+            );
+            $returnAdmission = new PeerPageAdmission('opening-1', $servingPeer->pageDeliverySession('a'));
+            $agent = $this->createMock(AgentSignalSink::class);
+            $agent->expects(self::once())->method('deliverSignalToAgent')
+                ->with('products_agent', null, self::equalTo($request), false, false, null, self::equalTo($returnAdmission));
+            $client = $this->createMock(ClientSignalSink::class);
+            $client->expects(self::once())->method('deliverSignalToClient')
+                ->with('viewer', self::equalTo($control), 'request-1', $outbound->id, self::identicalTo($outbound->session));
+            $network->within('a', static fn () => Hilos::$cluster->registerClientSignalSink($client));
+            $network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($agent));
+
+            $network->within('a', static fn () => self::assertTrue(
+                $socketPeer->sendSignalToNode('b', 'products_agent', null, $request, pageAdmission: $outbound),
+            ));
+            $network->run();
+            $pipe->cut();
+            $network->run();
+            $network->link('a', 'b');
+            $network->run();
+            self::assertSame($outbound->session, $socketPeer->pageDeliverySession('b'));
+            self::assertSame($returnAdmission->session, $servingPeer->pageDeliverySession('a'));
+            $network->within('b', static fn () => self::assertSame(
+                PeerSendAdmission::Accepted,
+                $servingPeer->sendPageOutcomeToClientNode('a', 'viewer', $control, 'request-1',
+                    new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, null), static fn (): bool => true, $returnAdmission),
+            ));
+            $network->run();
+        } finally {
+            $network->close();
+        }
+    }
+
     #[TestWith([SignalDelivery::Confirmed])]
     #[TestWith([SignalDelivery::Unconfirmed])]
     public function testBrowserSignalsUseTheDeclaredSessionNumberingWithoutARequest(SignalDelivery $delivery): void
@@ -524,7 +583,13 @@ final class PeerServerClientDeliveryTest extends TestCase
              * @param string $acceptKey Accept key of the connection to deliver to
              * @param SignalDTO $signal Signal to write to that connection
              */
-            public function deliverSignalToClient(string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null): void
+            public function deliverSignalToClient(
+                string $acceptKey,
+                SignalDTO $signal,
+                ?string $pageRecoveryDeliveryId = null,
+                ?string $pageAdmissionId = null,
+                ?PeerNodeSession $sender = null,
+            ): void
             {
                 $this->delivered[] = [$acceptKey, $signal->signalName->getName()];
             }
@@ -585,6 +650,18 @@ final class PeerServerClientDeliveryTest extends TestCase
             public function recoverPeerPageHandoffs(string $nodeId): void
             {
                 $this->recoveredFor[] = $nodeId;
+            }
+
+            /**
+             * @param string $nodeId Peer whose browser connection picture changed
+             * @param list<string> $closed Connections explicitly closed by it
+             */
+            public function retirePeerPageReturns(PeerNodeSession $session): void
+            {
+            }
+
+            public function recoverPeerPageReturns(string $nodeId, array $closed = []): void
+            {
             }
         };
         Hilos::$cluster->registerClientConnections(new ClusterClientLocation('node-a'));

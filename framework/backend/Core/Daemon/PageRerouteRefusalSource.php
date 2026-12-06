@@ -15,7 +15,9 @@ final class PageRerouteRefusalSource extends SignalSource
     /** @var WeakReference<PageSubscription> Original registration, without retaining its route parameters */
     private readonly WeakReference $original;
 
-    /** @param PageSubscription $subscription Registration bound before the peer send */
+    /**
+     * @param PageSubscription $subscription Registration bound before the peer send
+     */
     public function __construct(PageSubscription $subscription)
     {
         parent::__construct(self::DAEMON);

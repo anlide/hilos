@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\ClientSignalSink;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -36,6 +38,7 @@ use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 /**
  * A remote page access announcement reaches every worker once and stops there (HIL-1306).
@@ -137,10 +140,35 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
     public function testOnlyAnUnwrittenGrantRefusesTheOriginalHandoff(string $proof): void
     {
         $manager = new PeerPageAccessReassessTestManager();
-        PeerWaiterScenario::run($manager, static function (PeerWaiterScenario $peer) use ($manager, $proof): void {
+        $manager->registerServer(new PeerPageAccessReassessTestWorkerServer());
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $proof): void {
             $identity = new PageHandoffIdentity('connections', 7, null);
             $pending = new PendingPageDelivery('ak', 'room', 'handoff', [], 'reader', 'b', handoff: true, identity: $identity);
-            SignalDispatcherFixture::owner($manager)->recordPendingPageDelivery($pending);
+            $dispatcher = SignalDispatcherFixture::owner($manager);
+            $dispatcher->recordPendingPageDelivery($pending);
+            $pages = $dispatcher->pendingPageIndex();
+            $sourceId = $pages->sourceId($pending);
+            self::assertNotNull($sourceId);
+
+            $peer->network->addNode('browser');
+            $peer->network->link('browser', 'a');
+            $peer->network->run();
+            $locations = new ClusterClientLocation('a');
+            $locations->applySnapshot('browser', ['ak']);
+            Hilos::$cluster->registerClientLocation($locations);
+            $receiver = $this->createMock(ClientSignalSink::class);
+            $receiver->expects(self::exactly($proof === PageHandoffIdentity::GRANTED ? 1 : 0))
+                ->method('deliverSignalToClient')->willReturnCallback(static function (
+                    string $acceptKey, SignalDTO $signal,
+                ) use ($identity): void {
+                    self::assertSame('ak', $acceptKey);
+                    self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $signal->signalName->getName());
+                    self::assertSame('handoff', $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID]);
+                    self::assertSame('handoff', $signal->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]);
+                    self::assertEquals($identity, PageHandoffIdentity::fromMeta($signal->meta));
+                });
+            $peer->network->within('browser', static fn () => Hilos::$cluster->registerClientSignalSink($receiver));
+
             $request = new WebSocketPageSubscribeSignalDTO('ak', 'room', deliveryId: 'handoff');
             $probe = $proof === PageHandoffIdentity::PROBE;
             $peer->cut();
@@ -157,13 +185,17 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
             ));
             $peer->end();
             $peer->network->run();
+            self::assertSame($pending, $pages->candidate($sourceId));
+            self::assertFalse($pending->awaitsRecovery);
+            self::assertSame($proof === PageHandoffIdentity::GRANTED, $pages->hasNodeRefusal($sourceId));
             if ($proof === PageHandoffIdentity::GRANTED) {
-                $error = Hilos::$sr->getNextQueuedSignal();
-                self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $error?->signalName->getName());
-                self::assertSame('handoff', $error->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL]);
-                self::assertEquals($identity, PageHandoffIdentity::fromMeta($error->meta));
+                self::assertSame(1, Hilos::$sr->getQueuedSignalCount());
+                new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($manager);
+                $peer->network->run();
+                self::assertFalse($pages->hasNodeRefusal($sourceId));
             }
             self::assertSame($proof === PageHandoffIdentity::GRANTED, $pending->awaitsRecovery);
+            self::assertSame($pending, $pages->candidate($sourceId));
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         });
     }

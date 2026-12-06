@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Socket\Client;
 
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Core\Daemon\RtReplicaFreezeVisit;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Socket\Worker\DTO\WorkerPingDTO;
@@ -13,6 +14,7 @@ use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Socket\Worker\WorkerBusy;
 use Hilos\Socket\Worker\WorkerSilenceWatch;
 use Closure;
+use Generator;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
@@ -52,6 +54,7 @@ use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
+use Hilos\Runtime\Stream\RtWorkerThawCapture;
 use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
@@ -123,6 +126,15 @@ use WeakReference;
  */
 class WorkerClient extends AbstractClient implements WorkerClientInterface
 {
+    /** Rows carried by one prepared ordinary freeze notice. */
+    private const int RT_FREEZE_ROWS_PER_PORTION = 32;
+
+    /** Typical encoded identity bytes held by one prepared notice. */
+    private const int RT_FREEZE_BYTES_PER_PORTION = 4096;
+
+    /** Worst-case JSON escaping cost per byte of an identity. */
+    private const int RT_FREEZE_ESCAPED_BYTES_PER_ID_BYTE = 6;
+
     /** Prefix of an agent among the names held frames keep their order under ({@see self::orderKeyOf()}). */
     private const string ORDER_OF_AGENT = 'agent ';
 
@@ -154,6 +166,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * instance, as the worker's own count is of its connection; nothing else reads it, and it ends with the link.
      */
     private int $sourceInterestNumber = 0;
+    /** @var array<string, int> First report of each uninterrupted RT subscription on this link */
+    private array $rtInterestSince = [];
 
     /** Framework-first: the pulse and allowance belong to this connection in its master's process. */
     private WorkerSilenceWatch $silence;
@@ -254,17 +268,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** Bytes written or logically discarded since the buffer last emptied. */
     private int $writePosition = 0;
 
-    /**
-     * @var array<string, array<string, int>> Rows whose thaw waits for its turn behind this link's stream, by
-     *      collection, each with the number of the last thaw naming it ({@see self::sendRtStaleness()}); the
-     *      stream is this link instance's, so the record ends with it
-     */
-    private array $thawsInTurn = [];
-    /**
-     * Number of the last thaw this link wrote in its turn. Framework-first: the same process-local bookkeeping of this
-     * link instance as {@see self::$thawsInTurn}, which it numbers.
-     */
-    private int $thawSequence = 0;
+    /** @var ?Closure(RtSyncStreamChannel): void Original worker slot's outstanding replica loss preparations */
+    private ?Closure $rtReplicaFreezePreparation = null;
 
     /**
      * Create worker client with socket and agent manager.
@@ -1265,9 +1270,17 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                     }
                 },
             );
+            $this->rtSyncStream->setReplicaFreezePreparation($this->rtReplicaFreezePreparation);
         }
 
         return $this->rtSyncStream;
+    }
+
+    /** @param Closure(RtSyncStreamChannel): void $prepare Prepares fences for this worker's original slot */
+    public function setRtReplicaFreezePreparation(Closure $prepare): void
+    {
+        $this->rtReplicaFreezePreparation = $prepare;
+        $this->rtSyncStream?->setReplicaFreezePreparation($prepare);
     }
 
     /**
@@ -1337,14 +1350,16 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerSourceInterestMessage(WorkerSourceInterestDTO $dto): void
     {
-        if (!$this->isRegistered()) {
+        if (!$this->isRegistered() || $this->linkClosed || $this->shouldClose()) {
             return;
         }
-        $added = $this->agentManager->handleSourceInterest($dto, $this->workerIndex);
+        $added = $this->agentManager->handleSourceInterest($dto, $this->workerIndex, $this);
         $this->sourceInterestNumber = $dto->announcement;
+        $this->rtInterestSince = array_intersect_key($this->rtInterestSince, array_fill_keys($dto->rtCollections, true));
 
         foreach ($added[SourceChange::KIND_RT] as $collectionKey) {
-            if ($this->agentManager->rtCopyConfirmation()->admits($collectionKey, $this->workerIndex, $dto->announcement)) {
+            $this->rtInterestSince[$collectionKey] = $dto->announcement;
+            if ($this->agentManager->rtCopyConfirmation()->admits($collectionKey, $this->workerIndex, $dto->announcement, $this)) {
                 $this->streamRtSnapshot($collectionKey, $dto->announcement);
             }
         }
@@ -1369,16 +1384,28 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private function handleWorkerRtSnapshotRequestMessage(WorkerRtSnapshotRequestDTO $dto): void
     {
-        if (!$this->isRegistered() || !$this->agentManager->workerReaderMap()->holds(
+        if (!$this->isRegistered() || !$this->agentManager->isCurrentReaderWorker($this) || !$this->agentManager->workerReaderMap()->holds(
             AgentManagerDaemon::workerHolderId($this->workerIndex),
             SourceChange::KIND_RT,
             $dto->collectionKey,
         )) {
             return;
         }
-        if ($this->agentManager->rtCopyConfirmation()->admits($dto->collectionKey, $this->workerIndex, $this->sourceInterestNumber)) {
+        if ($this->agentManager->rtCopyConfirmation()->admits($dto->collectionKey, $this->workerIndex, $this->sourceInterestNumber, $this)) {
             $this->streamRtSnapshot($dto->collectionKey, $this->sourceInterestNumber);
         }
+    }
+
+    /**
+     * @param string $collectionKey Collection of the original request
+     * @param int $announcement Report the snapshot would answer
+     * @return bool Whether that report still belongs to this subscription on this link
+     */
+    public function awaitsRtSnapshotFor(string $collectionKey, int $announcement): bool
+    {
+        $since = $this->rtInterestSince[$collectionKey] ?? null;
+        return !$this->linkClosed && !$this->shouldClose() && $since !== null && $announcement >= $since
+            && $this->agentManager->isCurrentReaderWorker($this);
     }
 
     /**
@@ -1420,7 +1447,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->rtSyncStream()->sendSnapshot(
             $collectionKey,
             RtSnapshotScope::whole(),
-            staleRows: RtStaleness::staleRows($collectionKey),
+            staleRows: RtStaleness::cut($collectionKey),
             announcement: $announcement,
             origin: $origin,
         );
@@ -1823,30 +1850,61 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->send($message);
     }
 
+    /** @param RtReplicaFreezeVisit $visit Refused notice that can be retired by a later physical thaw */
+    public function watchRefusedFreezeTurn(RtReplicaFreezeVisit $visit): void
+    {
+        $turns = $visit->channel->workerThawTurns();
+        foreach ($visit->mark->stateIds as $row) {
+            $visit->refusedThaws[$row] = $turns->watchWrite($visit->mark->collectionKey, $row);
+        }
+    }
+
+    /** @param RtReplicaFreezeVisit $visit Original notice delivered or superseded on this physical link */
+    public function forgetRefusedFreezeTurn(RtReplicaFreezeVisit $visit): void
+    {
+        $turns = $visit->channel->workerThawTurns();
+        foreach ($visit->mark->stateIds as $row) {
+            $turns->forgetWrite($visit->mark->collectionKey, $row, $visit->refusedThaws[$row]);
+        }
+        $visit->refusedThaws = [];
+    }
+
     /**
      * Send a change of rows' freshness on the master's copy ({@see WorkerRtStalenessMessageDTO}). A thaw
      * goes in its turn behind the writes streamed to the worker before it ({@see self::sendInTurn()}): the
      * write that lifted the mark is out whole first, so the worker never reads a row as current ahead of
      * the write that made it so, and the worker holds the thaw until its stream applied what it read
      * ({@see WorkerManager::nextDaemonMessage()}). A freeze goes at once, and the rows it freezes leave a
-     * thaw still waiting here: written after the freeze, that thaw would undo it on the worker's copy. A
-     * later thaw of a row takes it over from an earlier one, so the row thaws behind the later write.
+     * thaw still waiting here: written after the freeze, that thaw would undo it on the worker's copy.
+     * Receipt loss and stream holds preserve a preceding confirmation's thaw and follow it. An exact
+     * replica departure separately prepares the cut metadata and places its notice.
      *
      * @param WorkerRtStalenessMessageDTO $staleness Rows that froze, or thawed
      * @param string $message The same frame packed
+     * @param bool $replicaDeparture Whether the caller has prepared the cut and placed the notice
+     * @param bool $preserveThaws Whether this freeze follows any confirming writes already queued
      * @throws NativeLogicException When a queued snapshot has no sending cut
+     * @throws InvalidFormatException When an ordinary notice cannot be packed
+     * @throws InvalidArgumentException Never: the ordinary notice needs no negative allowance
      */
-    public function sendRtStaleness(WorkerRtStalenessMessageDTO $staleness, string $message): void
-    {
+    public function sendRtStaleness(
+        WorkerRtStalenessMessageDTO $staleness, string $message, bool $replicaDeparture = false, bool $preserveThaws = false,
+    ): void {
         $collectionKey = $staleness->collectionKey;
+        if (!$replicaDeparture) {
+            $this->rtSyncStream?->observeReplicaFreezePreparation();
+        }
+        if ($preserveThaws && $staleness->since !== null && $this->rtSyncStream !== null) {
+            $this->sendRtFreezeAfterThaws($staleness, $message);
+            return;
+        }
         if ($staleness->since !== null || $this->rtSyncStream === null) {
-            foreach ($staleness->stateIds as $stateId) {
-                unset($this->thawsInTurn[$collectionKey][$stateId]);
+            if ($replicaDeparture) {
+                $this->send($message);
+
+                return;
             }
-            if (($this->thawsInTurn[$collectionKey] ?? null) === []) {
-                unset($this->thawsInTurn[$collectionKey]);
-            }
-            $this->send($message);
+            $this->rtSyncStream?->workerThawTurns()->cancel($collectionKey, $staleness->stateIds);
             if ($staleness->since !== null && $this->rtSyncStream !== null) {
                 $staleRows = [];
                 foreach ($staleness->stateIds as $stateId) {
@@ -1854,34 +1912,141 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 }
                 $this->rtSyncStream->includeStalenessInUnstartedSnapshots($collectionKey, $staleRows);
             }
+            $this->send($message);
 
             return;
         }
-        $thaw = ++$this->thawSequence;
-        foreach ($staleness->stateIds as $stateId) {
-            $this->thawsInTurn[$collectionKey][$stateId] = $thaw;
-        }
+        $turns = $this->rtSyncStream->workerThawTurns();
+        $thaw = $turns->enqueue($collectionKey, $staleness->stateIds, $this->rtSyncStream->outgoingRevision());
         $link = WeakReference::create($this);
-        $this->rtSyncStream->writeInTurn(static function () use ($link, $staleness, $message, $thaw): void {
+        $this->rtSyncStream->writeInTurn(static function () use ($link, $staleness, $message, $thaw, $turns): void {
             $client = $link->get();
             if ($client === null) {
                 return;
             }
-            $thawed = [];
-            foreach ($staleness->stateIds as $stateId) {
-                if (($client->thawsInTurn[$staleness->collectionKey][$stateId] ?? null) === $thaw) {
-                    unset($client->thawsInTurn[$staleness->collectionKey][$stateId]);
-                    $thawed[] = $stateId;
-                }
-            }
-            if (($client->thawsInTurn[$staleness->collectionKey] ?? null) === []) {
-                unset($client->thawsInTurn[$staleness->collectionKey]);
-            }
+            $thawed = $turns->take($staleness->collectionKey, $staleness->stateIds, $thaw);
             if ($thawed !== []) {
                 $client->send($thawed === $staleness->stateIds
                     ? $message : new WorkerRtStalenessMessageDTO($staleness->collectionKey, $thawed, null)->toJson());
+                foreach ($thawed as $stateId) {
+                    $turns->noteWritten($staleness->collectionKey, $stateId, $thaw);
+                }
             }
         });
+    }
+
+    /**
+     * @param WorkerRtStalenessMessageDTO $freeze Late receipt or stream hold naming frozen rows
+     * @param string $message Packed notice, shared when it applies in one turn
+     * @throws NativeLogicException When a queued snapshot has no sending cut
+     * @throws InvalidFormatException When a subset cannot be packed
+     */
+    private function sendRtFreezeAfterThaws(WorkerRtStalenessMessageDTO $freeze, string $message): void
+    {
+        $link = WeakReference::create($this);
+        $ordered = new SplQueue();
+        $preparation = $this->prepareRtFreezeAfterThaws(
+            $freeze, $message, $ordered, $this->rtSyncStream->outgoingRevision(), RtStaleness::capture($freeze->collectionKey),
+            $this->rtSyncStream->workerThawTurns()->capture(),
+        );
+        $this->rtSyncStream->prepareFreezeTurn(
+            $preparation,
+            static function () use ($link, $ordered): bool {
+                $client = $link->get();
+                if ($client === null || $client->linkClosed || $client->shouldClose()) {
+                    return true;
+                }
+                if (!$ordered->isEmpty()) {
+                    $client->send($ordered->dequeue());
+                }
+                return $ordered->isEmpty();
+            },
+        );
+    }
+
+    /**
+     * @param WorkerRtStalenessMessageDTO $freeze Original ordinary notice
+     * @param string $message Packed notice when an entire group can share it
+     * @param SplQueue<string> $ordered Prepared frames to write after the original stream position
+     * @param int $position Last stream position at notice admission
+     * @param Closure(string): ?float $markAtAdmission Original mark read, retained by this preparation
+     * @param RtWorkerThawCapture $thaws Original queued thaw positions on this worker stream
+     * @return Generator<int, void> One identity, cut, or bounded frame per step
+     * @throws NativeLogicException When a queued snapshot has no sending cut
+     * @throws InvalidFormatException When a subset cannot be packed
+     */
+    private function prepareRtFreezeAfterThaws(
+        WorkerRtStalenessMessageDTO $freeze, string $message, SplQueue $ordered, int $position, Closure $markAtAdmission, RtWorkerThawCapture $thaws,
+    ): Generator {
+        yield;
+        $ids = [];
+        $marks = [];
+        $afterThaw = [];
+        $bytes = 0;
+        foreach ($freeze->stateIds as $id) {
+            if ($this->linkClosed || $this->shouldClose()) {
+                return;
+            }
+            $revision = $thaws->queuedRevision($freeze->collectionKey, $id);
+            if ($revision !== null) {
+                $afterThaw[$id] = $revision;
+            }
+            $ids[] = $id;
+            $marks[$id] = $markAtAdmission($id) ?? $freeze->since;
+            $bytes += self::RT_FREEZE_ESCAPED_BYTES_PER_ID_BYTE * strlen($id);
+            if (count($ids) >= self::RT_FREEZE_ROWS_PER_PORTION || $bytes >= self::RT_FREEZE_BYTES_PER_PORTION) {
+                yield from $this->prepareRtFreezePortion($freeze, $message, $ordered, $position, $ids, $marks, $afterThaw);
+                $ids = [];
+                $marks = [];
+                $afterThaw = [];
+                $bytes = 0;
+            }
+            yield;
+        }
+        if ($ids !== []) {
+            yield from $this->prepareRtFreezePortion($freeze, $message, $ordered, $position, $ids, $marks, $afterThaw);
+        }
+    }
+
+    /**
+     * @param WorkerRtStalenessMessageDTO $freeze Original ordinary notice
+     * @param string $message Packed notice to reuse for an unchanged group
+     * @param SplQueue<string> $ordered Prepared frames still owed after the stream position
+     * @param int $position Last stream position at notice admission
+     * @param list<string> $ids Bounded notice group
+     * @param array<string, float> $marks Effective loss time by id for the original cuts
+     * @param array<string, int> $afterThaw First eligible cut must follow this row's thaw
+     * @return Generator<int, void> One original cut or prepared frame per step
+     * @throws NativeLogicException When a queued snapshot has no sending cut
+     * @throws InvalidFormatException When a subset cannot be packed
+     */
+    private function prepareRtFreezePortion(
+        WorkerRtStalenessMessageDTO $freeze, string $message, SplQueue $ordered, int $position, array $ids, array $marks, array $afterThaw,
+    ): Generator {
+        yield from $this->rtSyncStream->prepareFreezeMetadata($freeze->collectionKey, $position, $marks, $afterThaw);
+        if ($this->linkClosed || $this->shouldClose()) {
+            return;
+        }
+        $groups = [[], []];
+        foreach ($ids as $id) {
+            $groups[(int)isset($afterThaw[$id])][] = $id;
+        }
+        foreach ($groups as $inTurn => $group) {
+            if ($this->linkClosed || $this->shouldClose()) {
+                return;
+            }
+            if ($group === []) {
+                continue;
+            }
+            $frame = $group === $freeze->stateIds ? $message
+                : new WorkerRtStalenessMessageDTO($freeze->collectionKey, $group, $freeze->since)->toJson();
+            if ($inTurn === 0) {
+                $this->send($frame);
+            } else {
+                $ordered->enqueue($frame);
+            }
+            yield;
+        }
     }
 
     /**
@@ -2246,6 +2411,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->rosterClosed = true;
         $this->linkClosed = true;
+        $this->rtSyncStream?->retireWorkerOutgoing();
         $releaseLosses = $this->takeLostAgentDeliveries();
         try {
             $this->closeWorkerRoster();
@@ -2299,7 +2465,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
         $this->agentManager->dropReHydrateParticipant(ReHydrateRound::workerParticipant($this->workerIndex), $this);
         $this->agentManager->releaseRtSourcesOfWorker($this->workerIndex, $this->isMonopolistic);
-        $this->agentManager->releaseReaderInterestOfWorker($this->workerIndex);
+        $this->agentManager->releaseReaderInterestOfWorker($this->workerIndex, $this);
 
         if ($this->workerIndex > 0) {
             foreach ($this->unansweredStarts() as $agentId) {

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -39,6 +40,7 @@ interface AgentSignalSink
      * @param bool $placementRecoveryRelay Whether a previous receiver relayed the frame
      * @param bool $linkBoundUpload Whether its upload reservation belongs to the inbound link
      * @param ?PeerRequestReply $peerReply Session-bound answer carried until local delivery ends
+     * @param ?PeerPageAdmission $pageAdmission Original socket admission authenticated by the transport
      * @throws InvalidArgumentException When a tracked subscription refusal cannot be named
      * @throws InvalidFormatException When the tracked delivery has an invalid completion address
      */
@@ -49,5 +51,6 @@ interface AgentSignalSink
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
         ?PeerRequestReply $peerReply = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): void;
 }

@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\DbSyncSink;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -16,9 +17,11 @@ use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\PlacementStopIndex;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
@@ -27,15 +30,22 @@ use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnd;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Hilos;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -399,10 +409,14 @@ final class PeerSessionWaitTest extends TestCase
         self::assertSame([[$before + 1, $stops[0]->toJson()], [$before + 2, $stops[1]->toJson()], [$before + 3, $query->toJson()]], $replay);
     }
 
-    /** @param bool $pastBoundary Whether a Stop overflows before the main query gets a position */
+    /**
+     * @param bool $pastBoundary Whether a Stop overflows before the main query gets a position
+     * @param bool $pageOutcome Whether the boundary position is an addressed browser completion
+     */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testDisconnectedOverflowReportsTheLastHeldPositionOnce(bool $pastBoundary): void
+    #[TestWith([false, true])]
+    public function testDisconnectedOverflowReportsTheLastHeldPositionOnce(bool $pastBoundary, bool $pageOutcome = false): void
     {
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
@@ -427,14 +441,30 @@ final class PeerSessionWaitTest extends TestCase
             $stop = new PeerStopAgentDTO('reader', null, 1, 'final');
             $prefix->append($stop->toJson(), $stop->getType());
         }
-        self::assertSame(!$pastBoundary, $server->sendToNode('b', new PeerPlacementQueryDTO('main', 1, $prefix)));
+        $unwritten = [];
+        if ($pageOutcome) {
+            $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName(SignalConstants::DELIVERY_COMPLETE),
+                new WebSocketSignalData(new DeliveryCompleteSignalData('room', 'tab:1'), targetAcceptKey: 'tab'));
+            $reply = new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, static function (string $nodeId) use (&$unwritten): void {
+                $unwritten[] = $nodeId;
+            });
+            self::assertSame(PeerSendAdmission::RetainedOnOverflow,
+                $server->sendPageOutcomeToClientNode('b', 'tab', $signal, null, $reply, static fn (): bool => true));
+            self::assertSame([], $unwritten);
+        } else {
+            self::assertSame(!$pastBoundary, $server->sendToNode('b', new PeerPlacementQueryDTO('main', 1, $prefix)));
+        }
         self::assertSame($before + 3, $held->session->counters()->sent);
         self::assertFalse($server->sendToNode('b', $this->fact('after-end')));
         $this->network->run();
+        $boundaryType = $pageOutcome ? PeerClientSignalDTO::MESSAGE_TYPE
+            : ($pastBoundary ? PeerStopAgentDTO::MESSAGE_TYPE : PeerPlacementQueryDTO::MESSAGE_TYPE);
         self::assertSame([
             [$before + 1, PeerDbSyncDTO::MESSAGE_TYPE], [$before + 2, PeerDbSyncDTO::MESSAGE_TYPE],
-            [$before + 3, $pastBoundary ? PeerStopAgentDTO::MESSAGE_TYPE : PeerPlacementQueryDTO::MESSAGE_TYPE],
+            [$before + 3, $boundaryType],
         ], $outcomes);
+        self::assertSame($pageOutcome ? ['b'] : [], $unwritten);
     }
 
     /** @param bool $restart Whether the new writer belongs to a fresh generation */

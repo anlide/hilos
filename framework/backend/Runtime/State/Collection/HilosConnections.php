@@ -32,8 +32,7 @@ abstract class HilosConnections extends RtStates
      */
     public function findAuthenticated(): array
     {
-        return array_filter(
-            $this->states,
+        return $this->filterStates(
             static fn(HilosConnection $connection): bool => $connection->userId !== null,
         );
     }
@@ -50,8 +49,7 @@ abstract class HilosConnections extends RtStates
             return [];
         }
 
-        return array_filter(
-            $this->states,
+        return $this->filterStates(
             static fn(HilosConnection $connection): bool => $connection->userId === $userId,
         );
     }

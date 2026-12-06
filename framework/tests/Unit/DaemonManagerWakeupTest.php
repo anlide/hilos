@@ -13,6 +13,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
@@ -298,7 +299,8 @@ final class DaemonManagerWakeupTest extends TestCase
             // An offer lands only where a worker reads its collection.
             $this->manager->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO([$key], [], 1), 0);
             $frame = new PeerRtReplicaOfferDTO('node-b', $key, ['7' => ['id' => '7', 'name' => 'bad']]);
-            $peer->onRtReplicaOfferReceived($link, PeerRtReplicaOfferDTO::fromArray($frame->toArray()));
+            $holder = new PeerNodeSession($peer, 'node-c', '0000000000000001', 'start', static fn () => null);
+            $this->manager->applyRemoteRtReplicaOffer($holder, $frame->originNodeId, $frame->collectionKey, $frame->rows);
         }
         $state = SignalDispatcherFixture::owner($this->manager)->signalDispatchState();
         $failed = $state->effects[array_key_last($state->effects)];

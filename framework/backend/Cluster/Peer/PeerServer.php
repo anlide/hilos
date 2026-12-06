@@ -11,6 +11,10 @@ use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\Request\PeerRequests;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotDeadlines;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotOutcome;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotWait;
+use Hilos\Cluster\Peer\Session\PeerSourceInterestAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
@@ -92,6 +96,8 @@ use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsObservation;
+use Hilos\Cluster\Peer\Topic\SourceInterestChange;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\RtClaimSink;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
@@ -123,7 +129,6 @@ use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Placement\AgentLocation;
@@ -149,6 +154,8 @@ use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\RtCopyConfirmation;
+use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException as SessionLogicException;
@@ -256,6 +263,9 @@ final class PeerServer extends AbstractTlsServer implements
     AgentSignalMesh,
     PeerSessionInspector
 {
+    /** Maximum names packed and rechecked together in a holder query. */
+    public const int RT_HOLDER_QUERY_KEYS_PER_FRAME = 32;
+
     /** @var float Seconds to wait before retrying a failed or dropped seed dial */
     private const float DIAL_RETRY_INTERVAL_SEC = 5.0;
 
@@ -299,6 +309,8 @@ final class PeerServer extends AbstractTlsServer implements
     private readonly WeakMap $rtClaimsTopicStarts;
     /** @var WeakMap<PeerNodeSession, PeerTopicCopy> Exact copies ordered by their last accepted picture */
     private readonly WeakMap $rtClaimsCopies;
+    /** @var WeakMap<PeerNodeSession, int|false> Admitted versions ahead of their indexes, or a terminal gap */
+    private readonly WeakMap $rtClaimsAdmissions;
 
     /** @var array<string, array{start: string, publisher: PeerTopicPublisher}> Addressed publishers, one per recipient start */
     private array $rtClaimRefusalsTopics = [];
@@ -396,6 +408,7 @@ final class PeerServer extends AbstractTlsServer implements
     private readonly PeerSessionOutcomes $sessionOutcomes;
     private readonly PeerRequests $requests;
     private readonly PeerSignalDeadlines $signalDeadlines;
+    private readonly PeerRtSnapshotDeadlines $rtSnapshotDeadlines;
     /** @var ?Closure(PeerDTO): ?Closure Installed by the master that owns the application waiters */
     private ?Closure $prepareRefusal = null;
     /** @var ?Closure(Closure): void Master's deadline disposition for native placement work */
@@ -483,31 +496,18 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private SourceReaderMap $nodeReaderMap;
 
-    /**
-     * @var list<string> RT collections this node last told the mesh it reads.
-     *
-     * Kept so a peer that handshakes later hears it too. The announcement is a broadcast, so it
-     * only ever reaches nodes already linked; a node that joins afterwards would otherwise know
-     * nothing of this one's interest and would filter every frame away from it, and nothing would
-     * ask again until the interest happened to change.
-     */
-    private array $announcedRtInterest = [];
-
-    /**
-     * @var int Number of the announcement {@see $announcedRtInterest} came with, zero before the first.
-     *
-     * A frame repeating the announcement on a later link carries it too: what the linked node answers
-     * is the number, and the reader waits for the answer to the one that added a collection.
-     */
-    private int $announcedInterestNumber = 0;
-
-    /**
-     * @var list<string> DB collections this node last told the mesh it reads.
-     *
-     * Kept beside the runtime list above and for the same reason: a peer that handshakes later
-     * would otherwise filter every database frame away from this node.
-     */
-    private array $announcedDbInterest = [];
+    /** Local complete source interest, initially empty at version one. */
+    private readonly PeerTopicPublisher $sourceInterestTopic;
+    /** @var WeakMap<PeerNodeSession, true> Initial source-interest subscriptions queued for the FIFO */
+    private readonly WeakMap $sourceInterestStarts;
+    /** @var WeakMap<PeerNodeSession, PeerTopicCopy> Original readers, including during an announced leave */
+    private readonly WeakMap $sourceInterestCopies;
+    /** @var WeakMap<PeerNodeSession, array<string, true>> Accepted RT interest, retained while live fan-out is withdrawn */
+    private readonly WeakMap $sourceInterestRtKeys;
+    /** @var WeakMap<PeerNodeSession, true> Initial holder queries taken after the session's subscription */
+    private readonly WeakMap $sourceInterestQueries;
+    /** Whether the local union has been published beyond the initial empty picture. */
+    private bool $sourceInterestPublished = false;
 
     /**
      * @param string $host Host to bind the peer listener
@@ -519,6 +519,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?ConnectionPolicy $connectionPolicy Policy choosing which known peers to dial; full mesh when null
      * @param ?AgentRestartDoor $agentRestartDoor Master receiving peer restart requests
      * @param ?Closure(): int $requestNowMs UTC milliseconds for peer request deadlines
+     * @param ?Closure(): float $rtSnapshotNow Monotonic seconds for local RT answer deadlines
      */
     public function __construct(
         string $host,
@@ -530,6 +531,7 @@ final class PeerServer extends AbstractTlsServer implements
         ?ConnectionPolicy $connectionPolicy = null,
         ?AgentRestartDoor $agentRestartDoor = null,
         private readonly ?Closure $requestNowMs = null,
+        ?Closure $rtSnapshotNow = null,
     ) {
         parent::__construct($host, $port, $tls->certificateFile, $tls->trustFile);
 
@@ -554,10 +556,23 @@ final class PeerServer extends AbstractTlsServer implements
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendConnectionsTopicFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
         );
+        $this->sourceInterestTopic = new PeerTopicPublisher(
+            PeerTopicName::SourceInterest,
+            new SourceInterestPicture([], []),
+            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): Generator|bool =>
+                $server->get()?->sendSourceInterestTopicFrameDelivery($held, $frame, $json) ?? false,
+            static fn (): iterable => $server->get()?->peerTopicSessionCandidates() ?? [],
+            static fn (Generator $delivery) => $server->get()?->continueBroadcastDelivery($delivery),
+        );
+        $this->sourceInterestStarts = new WeakMap();
+        $this->sourceInterestCopies = new WeakMap();
+        $this->sourceInterestRtKeys = new WeakMap();
+        $this->sourceInterestQueries = new WeakMap();
         $this->connectionsTopicStarts = new WeakMap();
         $this->connectionsCopies = new WeakMap();
         $this->rtClaimsTopicStarts = new WeakMap();
         $this->rtClaimsCopies = new WeakMap();
+        $this->rtClaimsAdmissions = new WeakMap();
         $this->rtClaimRefusalsCopies = new WeakMap();
         $this->rtClaimRefusalVersions = new WeakMap();
         $this->pendingRtClaimRefusals = new WeakMap();
@@ -572,6 +587,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionOutcomes = new PeerSessionOutcomes();
         $this->requests = new PeerRequests();
         $this->signalDeadlines = new PeerSignalDeadlines($requestNowMs ?? TimeHelper::nowMs(...));
+        $this->rtSnapshotDeadlines = new PeerRtSnapshotDeadlines($rtSnapshotNow);
     }
 
     /** @param Closure(PeerSessionEnd, PeerFrameOutcome): void $listener Receives one unacknowledged position of its original generation */
@@ -603,6 +619,9 @@ final class PeerServer extends AbstractTlsServer implements
     {
         if (!$frame->frameDelivery()->isNumbered()) {
             return null;
+        }
+        if (($frame instanceof PeerClientSignalDTO || $frame instanceof PeerSignalDTO) && $frame->localReply !== null) {
+            return $frame->localReply;
         }
         $refuse = $this->prepareRefusal === null ? null : ($this->prepareRefusal)($frame);
         return $refuse === null ? $frame->getType() : new PeerFrameReply($frame->getType(), $refuse);
@@ -1114,6 +1133,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionOutcomes->retire();
         $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
+        $this->rtSnapshotDeadlines->bind(null);
         $this->preparingShutdown = true;
         $failure = null;
         $loop = $this->dialLoop;
@@ -1180,6 +1200,7 @@ final class PeerServer extends AbstractTlsServer implements
             $this->requests->retire(...),
             $this->sessionOutcomes->retire(...),
             $this->signalDeadlines->retire(...),
+            $this->rtSnapshotDeadlines->retire(...),
             $this->retirePeerSessions(...),
             fn () => $this->placement?->retireStopOrders(terminal: true),
             $this->sessionOutcomes->finish(...),
@@ -1206,6 +1227,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->retireRtClaimsTopic($session);
                 $this->retireRtClaimRefusalsTopic($session);
                 $discard = $session->takeUnsentTurns();
+                $session->takeUnsentTurnReplies(null);
                 if ($discard !== null) {
                     $this->discardPeerData($discard);
                 }
@@ -1239,6 +1261,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionOutcomes->retire();
         $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
+        $this->rtSnapshotDeadlines->bind(null);
         $this->preparingShutdown = true;
         try {
             $this->closePeerWaits();
@@ -1285,6 +1308,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionOutcomes->bind($loop);
         $this->requests->bind($loop);
         $this->signalDeadlines->bind($loop);
+        $this->rtSnapshotDeadlines->bind($loop);
         foreach ($this->sessions as $held) {
             $this->armDisconnectTimer($held);
         }
@@ -1315,6 +1339,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionOutcomes->bind(null);
         $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
+        $this->rtSnapshotDeadlines->bind(null);
         $this->boundCoordinator?->detachEventLoop();
         $this->boundCoordinator = null;
         $this->boundPlacement?->detachEventLoop();
@@ -1886,7 +1911,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param NodeIdentity $remote Certified peer identity
      * @param ?PeerNodeSession $held Exact generation, or null for a direct handshake callback
      * @param bool $adoptKnownTerm Whether to take the peer's term before placement
-     * @param bool $replacingWriter Whether a live writer was replaced in this session
+     * @param bool $replacingWriter Whether recovering another writer of this session
      * @param bool $restoringLeave Whether the exact session returns after announcing its departure
      * @throws PeerTransportException When placement or protected mode has invalid snapshot metadata
      * @throws EnvException When the leadership configuration is invalid
@@ -1908,11 +1933,14 @@ final class PeerServer extends AbstractTlsServer implements
         }
         if ($restoringLeave && $held !== null) {
             $held->announcedLeave = false;
+            $this->queueSourceInterest($held, null);
         }
         $registry = $this->registry();
         if ($registry === null) {
             if ($replacingWriter) {
-                $this->handOverPeerState($link, $remote, $held, full: false, replacingWriter: true);
+                $this->handOverPeerState($link, $remote, $held, full: false);
+            } elseif ($held !== null && !$this->sourceInterestTopic->serves($held)) {
+                $this->startSourceInterestTopic($held);
             }
             return;
         }
@@ -1974,22 +2002,21 @@ final class PeerServer extends AbstractTlsServer implements
             $this->notifyJoined($remote, $now);
         }
 
-        $this->handOverPeerState($link, $remote, $held, full: true, replacingWriter: $replacingWriter);
+        $this->handOverPeerState($link, $remote, $held, full: true);
     }
 
     /**
-     * Repairs a replacement's link-bound reports and, on a full handshake, hands over the RT state.
+     * Starts the source topic once and recovers link-bound page and protected mode state.
      * Only the full path can settle the exact session's database re-read.
      *
      * @param PeerLink $link Writer receiving the transfers
      * @param NodeIdentity $remote Certified peer identity
      * @param ?PeerNodeSession $held Exact generation, or null for a direct handshake callback
      * @param bool $full Whether registration and placement preceded the transfers
-     * @param bool $replacingWriter Whether to refresh reports bound to the previous live writer
      * @throws PeerTransportException When the protected mode snapshot is invalid
      * @throws EnvException When the leadership or timeout configuration is invalid
      */
-    private function handOverPeerState(PeerLink $link, NodeIdentity $remote, ?PeerNodeSession $held, bool $full, bool $replacingWriter): void
+    private function handOverPeerState(PeerLink $link, NodeIdentity $remote, ?PeerNodeSession $held, bool $full): void
     {
         $isCurrent = fn (): bool => $held === null || $this->isCurrentPeerSession($held, $link);
         if (!$isCurrent()) {
@@ -2001,32 +2028,26 @@ final class PeerServer extends AbstractTlsServer implements
                 return;
             }
         }
-        // A new peer needs the interest announced before it linked. A replacement needs the complete
-        // pair even when both halves are empty, because the old writer's queued report loses its route.
-        if ($replacingWriter || $this->announcedRtInterest !== [] || $this->announcedDbInterest !== []) {
-            $link->sendFrame(new PeerSourceInterestDTO(
-                $this->localIdentity->nodeId,
-                $this->announcedRtInterest,
-                $this->announcedDbInterest,
-                $this->announcedInterestNumber,
-            ));
+        if ($held !== null && !$this->sourceInterestTopic->serves($held)) {
+            $this->startSourceInterestTopic($held);
             if (!$isCurrent()) {
+                // A replacement may have completed activation while the same snapshot was being admitted.
+                if (!$held->owesDbReRead()) {
+                    $this->startSourceInterestQuery($held);
+                }
                 return;
             }
         }
 
         if ($full) {
-            // Only the router row thaws here. Replicas stay marked until the owner's hand-over or another holder confirms them.
+            // The router row thaws here. Replica marks stay until their own confirmation.
             Hilos::$cluster?->rtSyncSink()?->noteNodeReachable($remote->nodeId);
             if (!$isCurrent()) {
                 return;
             }
-            Hilos::$cluster?->rtSyncSink()?->handOverRtSnapshots($remote->nodeId);
-            if (!$isCurrent()) {
-                return;
-            }
-            // A holder can answer even when nobody owns the collection (HIL-823). Ask after interest and the owner's hand-over.
-            Hilos::$cluster?->rtSyncSink()?->askRtSnapshotsFromNode($remote->nodeId);
+        }
+        if ($held !== null && ($full || !$held->owesDbReRead())) {
+            $this->startSourceInterestQuery($held);
             if (!$isCurrent()) {
                 return;
             }
@@ -2035,8 +2056,8 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         Hilos::$cluster?->clientSignalSink()?->recoverPeerPageHandoffs($remote->nodeId);
-        if ($held !== null) {
-            $this->reReadIfOwed($held, $link);
+        if ($held !== null && $isCurrent() && $held->owesDbReRead()) {
+            $this->finishFirstHandOver($held, $link);
         }
     }
 
@@ -2369,7 +2390,7 @@ final class PeerServer extends AbstractTlsServer implements
                 return;
             }
             $this->mergeEntry($held, $entry, $link);
-            $this->handOverPeerState($link, $remote, $held, full: false, replacingWriter: true);
+            $this->handOverPeerState($link, $remote, $held, full: false);
         } finally {
             if ($failure !== null) {
                 throw $failure;
@@ -2378,15 +2399,40 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * The session owes one database re-read. An interrupted hand-over leaves it for the next writer within
-     * the session window. Once it is taken, a resumed session replays its outstanding numbered peer_db_sync frames.
+     * All writer-bound hand-overs have returned. If the first picture is still in the source FIFO,
+     * finish behind it. A cut leaves the debt for the next writer of this session.
      *
-     * @param PeerNodeSession $held Session that acquired the writer before the hand-overs
-     * @param PeerLink $link Writer whose handshake hand-overs just completed
+     * @param PeerNodeSession $held Exact session whose hand-over is ready to finish
+     * @param PeerLink $link Writer that completed the other hand-overs
+     */
+    private function finishFirstHandOver(PeerNodeSession $held, PeerLink $link): void
+    {
+        if ($this->hasAdmittedSourceInterest($held)) {
+            $this->reReadIfOwed($held, $link);
+            return;
+        }
+        if (!isset($this->sourceInterestStarts[$held])) {
+            return;
+        }
+        $server = WeakReference::create($this);
+        $writer = WeakReference::create($link);
+        $guard = $this->sourceInterestSessionGuard($held);
+        $this->queueSourceInterestWork(static function () use ($server, $writer, $held, $guard): Generator {
+            yield;
+            $link = $writer->get();
+            if ($link !== null && $guard()) {
+                $server->get()?->reReadIfOwed($held, $link);
+            }
+        }, defer: true);
+    }
+
+    /**
+     * @param PeerNodeSession $held Session owing its one database re-read
+     * @param PeerLink $link Writer whose other hand-overs completed
      */
     private function reReadIfOwed(PeerNodeSession $held, PeerLink $link): void
     {
-        if ($this->isCurrentPeerSession($held, $link) && $held->takeOwedDbReRead()) {
+        if ($this->isCurrentPeerSession($held, $link) && $this->hasAdmittedSourceInterest($held) && $held->takeOwedDbReRead()) {
             Hilos::$cluster?->dbSyncSink()?->reReadOnNewSession($held->nodeId);
         }
     }
@@ -2612,6 +2658,22 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
+        $failure = null;
+        $freezeFailure = null;
+        $rtSync = Hilos::$cluster?->rtSyncSink();
+        if (!$this->peerCleanup->terminal && $rtSync !== null && ($this->sessions[$ended->nodeId] ?? null) === $ended) {
+            $at = microtime(true);
+            $ended->noteRtReplicaLoss($at);
+            try {
+                $rtSync->freezeRtSessionReplicas($ended, $at);
+            } catch (Throwable $raised) {
+                if ($raised instanceof RandomException) {
+                    $failure = $raised;
+                } else {
+                    $freezeFailure = $raised;
+                }
+            }
+        }
         $leaderId = !$this->peerCleanup->terminal && $this->prepareRefusal !== null && count($leftover) > 0
             ? $this->leaderAtSessionEnd() : null;
         $this->membershipTopic->markStale($ended);
@@ -2620,14 +2682,24 @@ final class PeerServer extends AbstractTlsServer implements
         $this->freezeTopic->unsubscribe($ended);
         unset($this->positionedFreezeIntents[$ended]);
         $this->retireConnectionsTopic($ended);
+        Hilos::$cluster?->clientSignalSink()?->retirePeerPageReturns($ended);
+        $this->sourceInterestTopic->unsubscribe($ended);
+        unset(
+            $this->sourceInterestStarts[$ended], $this->sourceInterestCopies[$ended],
+            $this->sourceInterestRtKeys[$ended], $this->sourceInterestQueries[$ended],
+        );
+        if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
+            $this->nodeReaderMap->release($ended->nodeId);
+        }
         $this->retireRtClaimRefusalsTopic($ended);
         $this->retireRtClaimsTopic($ended);
-        $failure = null;
         try {
             $this->refreshMembershipLeadership();
             $this->protectedMode?->onFreezeTopicChanged();
         } catch (Throwable $raised) {
-            $failure = $raised;
+            if ($failure === null || $raised instanceof RandomException) {
+                $failure = $raised;
+            }
         }
         $this->endedPeerSessions[$ended->nodeId] = self::peerSessionRow($ended, $reason);
         $ended->releaseDisconnectTimer();
@@ -2647,6 +2719,7 @@ final class PeerServer extends AbstractTlsServer implements
             $this->sessionOutcomes->enqueue($leftover->releaseOutcomes($end, $leaderId));
         }
         $unsent = $ended->takeUnsentTurns();
+        $unsentReplies = $ended->takeUnsentTurnReplies($leaderId);
         if ($unsent !== null) {
             $this->discardPeerData($unsent);
         }
@@ -2683,17 +2756,31 @@ final class PeerServer extends AbstractTlsServer implements
                 $link->dropForEndedSession();
             }
         }
-        if (!$this->peerCleanup->terminal) {
-            try {
-                $this->departNode($ended, $reason);
-            } catch (RandomException $fatal) {
-                throw $fatal;
-            } catch (Throwable $raised) {
-                $this->reportSessionEndFailure($ended, $raised);
+        try {
+            if (!$this->peerCleanup->terminal) {
+                try {
+                    $this->departNode($ended, $reason);
+                } catch (RandomException $fatal) {
+                    throw $fatal;
+                } catch (Throwable $raised) {
+                    $this->reportSessionEndFailure($ended, $raised);
+                }
+            }
+        } finally {
+            if (!$this->peerCleanup->terminal && $unsentReplies !== null) {
+                $this->continuePeerCleanup($unsentReplies);
+            }
+            if ($this->peerCleanup->terminal) {
+                $ended->endRtSnapshotRepairs();
+            } elseif ($ended->rtReplicaLossAt === null || $ended->rtReplicasFrozen) {
+                $this->queueSourceInterestWork($ended->endRtSnapshotRepairsDelivery(...), defer: true);
             }
         }
         if ($closeFailure !== null && !$failure instanceof RandomException) {
             $this->reportSessionEndFailure($ended, $closeFailure);
+        }
+        if ($freezeFailure !== null && !$failure instanceof RandomException) {
+            $this->reportSessionEndFailure($ended, $freezeFailure);
         }
         if ($failure !== null) {
             throw $failure;
@@ -2891,12 +2978,16 @@ final class PeerServer extends AbstractTlsServer implements
         if ($held === null || $link->remoteIdentity()?->nodeId !== $held->nodeId) {
             return;
         }
+        if ($frame->topic === PeerTopicName::SourceInterest) {
+            $this->queueSourceInterest($held, $frame);
+            return;
+        }
         if ($frame->topic === PeerTopicName::BrowserConnections) {
             $this->acceptConnectionsSnapshot($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::RtClaims) {
-            $this->acceptRtClaimsSnapshot($held, $frame);
+            $this->queueRtClaimsFrame($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::RtClaimRefusals) {
@@ -2946,12 +3037,16 @@ final class PeerServer extends AbstractTlsServer implements
         if ($held === null || $link->remoteIdentity()?->nodeId !== $held->nodeId) {
             return;
         }
+        if ($frame->topic === PeerTopicName::SourceInterest) {
+            $this->queueSourceInterest($held, $frame);
+            return;
+        }
         if ($frame->topic === PeerTopicName::BrowserConnections) {
             $this->acceptConnectionsChange($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::RtClaims) {
-            $this->acceptRtClaimsChange($held, $frame);
+            $this->queueRtClaimsFrame($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::RtClaimRefusals) {
@@ -3213,6 +3308,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $held->announcedLeave = true;
         $held->announcedLeaves++;
+        $this->nodeReaderMap->release($held->nodeId);
         $this->discardRtClaimRefusalOrders($held);
         Hilos::$cluster?->clientConnections()?->forgetNode($held->nodeId);
         if ($this->rtClaimsCopies[$held]->fresh ?? false) {
@@ -4403,8 +4499,9 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * The node's session ended, and the node departs with it: once per session, whatever the reason. A working link of
      * that session still on the route - a resend buffer that overflowed, a session ended under a live link - leaves the
-     * route here. The node is the one its writers last certified ({@see PeerNodeSession::$identity}); a session no writer
-     * ever took has no node to depart. A node that already announced its own leave is offline, and the membership
+     * route here. The membership identity is the one its writers last certified ({@see PeerNodeSession::$identity}).
+     * The replica freeze can use the session's node id even when membership is unavailable. A node that already
+     * announced its own leave is offline, and the membership
      * observers are not told twice; its RT copies going stale and the fast path of the election still follow.
      *
      * @param PeerNodeSession $ended Session that ended, already taken off the books
@@ -4419,12 +4516,10 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $remote = $ended->identity;
         $registry = $this->registry();
-        if ($remote === null || $registry === null) {
-            return;
+        $now = $ended->rtReplicaLossAt ?? microtime(true);
+        if ($remote !== null && $registry !== null) {
+            Logger::info("Peer left: {$remote->nodeId} ({$reason->value})");
         }
-
-        $now = microtime(true);
-        Logger::info("Peer left: {$remote->nodeId} ({$reason->value})");
 
         // Each observer is owed the departure even if an earlier observer could not finish its own work.
         $failure = null;
@@ -4442,7 +4537,15 @@ final class PeerServer extends AbstractTlsServer implements
         // that one is silent when the node was already marked offline by its own graceful leave, and
         // the end of a session under a node believed offline is precisely the case where replication
         // has just stopped and nothing else would say so.
-        $notify(static fn () => Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($remote->nodeId, $now));
+        if ($ended->rtReplicaLossAt !== null || !isset($this->sessions[$ended->nodeId])) {
+            $notify(static fn () => Hilos::$cluster?->rtSyncSink()?->noteNodeUnreachable($ended->nodeId, $now, $ended));
+        }
+        if ($remote === null || $registry === null) {
+            if ($failure !== null) {
+                throw $failure;
+            }
+            return;
+        }
 
         if ($registry->markOffline($remote->nodeId, $now)) {
             $notify(fn () => $this->coordinator?->noteMembershipChanged());
@@ -4487,10 +4590,6 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function notifyLeft(NodeIdentity $identity, float $now): void
     {
-        // A departure withdraws collection interest even when the session can still resume.
-        // The peer announces what it reads again on its next handshake.
-        $this->nodeReaderMap->release($identity->nodeId);
-
         Hilos::$cluster?->notifyNodeLeft(ClusterNode::fromIdentity($identity, false, $now));
     }
 
@@ -4745,7 +4844,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sendRequest(
             $session, $frame, $onOutcome,
             fn (string $line, PeerPendingRequest $request): bool =>
-                $this->sendNodeFrame($nodeId, $frame, $line, $mayAdmit, $request, $positionAssigned),
+                $this->sendNodeFrame($nodeId, $frame, $line, $mayAdmit, $request, $positionAssigned) !== PeerSendAdmission::Refused,
             $onOpened,
             $onSettled,
         );
@@ -4866,7 +4965,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $assigned = $frame instanceof PeerPlacementQueryDTO && $frame->orderedPrefix instanceof PeerPlacementPrefix
             ? $frame->orderedPrefix->positionAssigned : null;
-        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit, positionAssigned: $assigned);
+        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit, positionAssigned: $assigned) !== PeerSendAdmission::Refused;
     }
 
     /**
@@ -4876,26 +4975,26 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(): bool $mayAdmit Local permission checked at the frame's admission turn
      * @param ?PeerPendingRequest $request Local request awaiting a handoff position
      * @param ?Closure(): void $positionAssigned Told once the request takes its session position
-     * @return bool Whether the addressed generation accepted the frame
+     * @return PeerSendAdmission Exact disposition of the frame on the addressed generation
      */
     private function sendNodeFrame(
         string $nodeId, PeerDTO $frame, ?string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
         ?Closure $positionAssigned = null,
-    ): bool {
+    ): PeerSendAdmission {
         $link = $this->activeLinkToNode($nodeId);
         if ($link === null) {
             $held = $this->sessions[$nodeId] ?? null;
             if ($this->peerOwnersRetired || $held === null || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)
                 || !$frame->frameDelivery()->isNumbered()) {
-                return false;
+                return PeerSendAdmission::Refused;
             }
             return $this->sendPackedToSession(
                 $held, $frame, $json ?? $frame->toJson(), $mayAdmit, $request, $positionAssigned,
-            ) !== PeerSendAdmission::Refused;
+            );
         }
         return $link->sendPackedFrame(
             $frame, $json ?? $frame->toJson(), positionAssigned: $positionAssigned, mayAdmit: $mayAdmit, request: $request,
-        ) !== PeerSendAdmission::Refused;
+        );
     }
 
     /**
@@ -4971,6 +5070,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param bool $placementRecoveryRelay Whether this frame has already crossed to an earlier placement
      * @param ?Closure(PeerRequestOutcome): void $onOutcome Receives the confirmed signal's final outcome
      * @param ?Closure(): bool $mayAdmit Local permission for the numbered signal at its admission turn
+     * @param ?PeerPageAdmission $pageAdmission Socket admission tied to the original destination generation
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
      */
     public function sendSignalToNode(
@@ -4981,6 +5081,7 @@ final class PeerServer extends AbstractTlsServer implements
         bool $placementRecoveryRelay = false,
         ?Closure $onOutcome = null,
         ?Closure $mayAdmit = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): bool
     {
         if ($signal->data instanceof WebSocketFrameBinarySignalDTO && $this->uploadMemory?->isBudgeted($signal->data)) {
@@ -5000,6 +5101,14 @@ final class PeerServer extends AbstractTlsServer implements
             return true;
         }
 
+        if ($pageAdmission !== null) {
+            if ($placementRecoveryRelay || $pageAdmission->id === '' || !PeerSignalDTO::admitsPageCorrelation($signal)
+                || $this->pageDeliverySession($targetNodeId) !== $pageAdmission->session) {
+                return false;
+            }
+            $original = $mayAdmit;
+            $mayAdmit = fn (): bool => $this->isCurrentPeerSession($pageAdmission->session) && ($original === null || $original());
+        }
         $frame = new PeerSignalDTO(
             $this->localIdentity->nodeId,
             $targetNodeId,
@@ -5007,12 +5116,44 @@ final class PeerServer extends AbstractTlsServer implements
             $agentIndex,
             $signal,
             placementRecoveryRelay: $placementRecoveryRelay,
+            pageAdmissionId: $pageAdmission?->id,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
             $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit);
             return true;
         }
         return $this->sendToNode($targetNodeId, $frame, $mayAdmit);
+    }
+
+    /**
+     * @internal Capture the same logical generation as the addressed transport.
+     * @param string $nodeId Original agent destination
+     * @return ?PeerNodeSession Live session selected for this delivery turn
+     */
+    public function pageDeliverySession(string $nodeId): ?PeerNodeSession
+    {
+        $session = $this->sessionForAdmission($nodeId);
+        return $session !== null && $this->isCurrentPeerSession($session)
+            && ($this->deliveryNodeId !== $nodeId || $this->deliverySession === $session) ? $session : null;
+    }
+
+    /**
+     * @internal Relayed page attempts keep their ledger through the RT turn and the numbered position.
+     * @param string $nodeId Next serving node
+     * @param string $agentType Agent hosting the original attempt
+     * @param ?string $agentIndex Index of its instance
+     * @param SignalDTO $signal Original relayed request
+     * @param PeerFrameReply $reply First-writer or unwritten outcome
+     * @param Closure(): bool $current Original selected address still owns the attempt
+     * @return PeerSendAdmission Disposition of the relay on the captured session
+     */
+    public function sendPageRelayToNode(
+        string $nodeId, string $agentType, ?string $agentIndex, SignalDTO $signal, PeerFrameReply $reply, Closure $current,
+    ): PeerSendAdmission {
+        $frame = new PeerSignalDTO(
+            $this->localIdentity->nodeId, $nodeId, $agentType, $agentIndex, $signal, placementRecoveryRelay: true, localReply: $reply,
+        );
+        return $this->sendExactPageFrame($nodeId, $frame, $reply, $current);
     }
 
     /**
@@ -5072,6 +5213,16 @@ final class PeerServer extends AbstractTlsServer implements
                 );
                 return;
             }
+            $pageAdmission = null;
+            if ($frame->pageAdmissionId !== null) {
+                $session = $link->nodeSession();
+                $owner = ClusterAcceptKey::nodeOf($signal->data->acceptKey);
+                if ($session === null || !$this->isCurrentPeerSession($session, $link) || ($owner !== null && $owner !== $session->nodeId)) {
+                    $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
+                    return;
+                }
+                $pageAdmission = new PeerPageAdmission($frame->pageAdmissionId, $session);
+            }
             $sink->deliverSignalToAgent(
                 $frame->agentType,
                 $frame->agentIndex,
@@ -5079,6 +5230,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $frame->placementRecoveryRelay,
                 $frame->uploadReservation !== null,
                 $peerReply,
+                $pageAdmission,
             );
             $peerReply?->defer();
         } catch (Throwable $e) {
@@ -5155,117 +5307,387 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Tells every peer which RT collections this node reads, replacing what it said before.
-     *
-     * Implements {@see SourceInterestMesh}. Called off the daemon loop, which is where the union
-     * of what this node's workers read is known
-     * ({@see AgentManagerDaemon::consumeChangedReaderInterest()}).
-     *
-     * The list is remembered as well as sent, because a broadcast only reaches the nodes linked
-     * right now and a peer joining later would otherwise never hear it ({@see onHandshakeComplete()}).
-     * Its number goes with it; the nodes linked now are the ones whose answers to it the copies of
-     * the collections it adds wait for.
-     *
-     * @param list<string> $rtCollections RT collections the processes of this node read
-     * @param list<string> $dbCollections DB collections the processes of this node read
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nodes the announcement is written to
+     * @param SourceInterestPicture $picture Replacement for both collection lists
+     * @param Closure(?int): void $begin Registers the version before addressing begins, null when unchanged
+     * @param Closure(int): (void|Generator<int, void>) $complete Releases the barrier after the version's original walk
+     * @param ?bool $unchanged Ordered comparison already prepared on the source FIFO
+     * @throws ClusterException When the interest topic cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function announceSourceInterest(array $rtCollections, array $dbCollections, int $announcement): array
+    public function announceSourceInterest(SourceInterestPicture $picture, Closure $begin, Closure $complete, ?bool $unchanged = null): void
     {
-        $this->announcedRtInterest = $rtCollections;
-        $this->announcedDbInterest = $dbCollections;
-        $this->announcedInterestNumber = $announcement;
-        $this->broadcastToNodes(
-            new PeerSourceInterestDTO($this->localIdentity->nodeId, $rtCollections, $dbCollections, $announcement),
-        );
-
-        return $this->linkedNodeIds();
+        $this->sourceInterestPublished = true;
+        try {
+            if ($unchanged === null) {
+                $current = $this->sourceInterestTopic->snapshot()->picture;
+                $unchanged = $current instanceof SourceInterestPicture && $current->rtCollections === $picture->rtCollections
+                    && $current->dbCollections === $picture->dbCollections;
+            }
+            if ($unchanged) {
+                $begin(null);
+                return;
+            }
+            $this->sourceInterestTopic->change(new SourceInterestChange($picture), $begin, $complete);
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not publish reader interest: {$failure->getMessage()}", previous: $failure);
+        }
     }
 
     /**
-     * Implements {@see SourceInterestMesh}: the lists announced last go out again under the new number,
-     * which the nodes linked later are told as well ({@see onHandshakeComplete()}).
-     *
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nodes the announcement is written to
+     * @param SourceInterestPicture $picture Complete pair about to be published
+     * @return Generator<int, void, mixed, bool> Ordered comparison against the publisher's present picture
+     * @throws PeerTransportException When the publisher holds a different topic
      */
-    public function reannounceSourceInterest(int $announcement): array
+    public function compareSourceInterest(SourceInterestPicture $picture): Generator
     {
-        return $this->announceSourceInterest($this->announcedRtInterest, $this->announcedDbInterest, $announcement);
+        $current = $this->sourceInterestTopic->snapshot()->picture;
+        if (!$current instanceof SourceInterestPicture) {
+            return false;
+        }
+        foreach ([[$current->rtCollections, $picture->rtCollections], [$current->dbCollections, $picture->dbCollections]] as [$before, $next]) {
+            if (count($before) !== count($next)) {
+                return false;
+            }
+            foreach ($before as $position => $collectionKey) {
+                if ($collectionKey !== $next[$position]) {
+                    return false;
+                }
+                yield;
+            }
+        }
+        return true;
+    }
+
+    /** @return bool Whether a reader change is owed to an existing exact subscriber */
+    public function hasSourceInterestRecipients(): bool
+    {
+        return $this->sourceInterestTopic->hasRecipients();
     }
 
     /**
-     * Records what another node reads, and offers it whatever this node owns of the new keys.
-     *
-     * The frame carries the whole of what that node reads, so it replaces its entry rather than
-     * adding to it: a key it no longer names is a key it stopped reading, and merging would keep
-     * sending frames for it until the node died.
-     *
-     * A collection that is new for that node is one it holds no copy of, so a delta would land on
-     * nothing - which is why the hand-over runs here as well as off the handshake. It is a
-     * top-up and not a condition of anything: the reader's own master decides when the reader may
-     * read, out of the replica it already holds.
-     *
-     * The node id is taken from the frame rather than from the link for the reason the RT sync
-     * frames do it: what a node says about itself is what the rest of the mesh keys its map by,
-     * and reading it off the link would key this one differently from everybody else's.
-     *
-     * @param PeerLink $link Link the interest arrived on
-     * @param PeerSourceInterestDTO $frame Received reader-interest frame
+     * @param PeerNodeSession $held Exact new subscriber
+     * @throws ClusterException When the initial picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function onSourceInterestReceived(PeerLink $link, PeerSourceInterestDTO $frame): void
+    private function startSourceInterestTopic(PeerNodeSession $held): void
     {
-        if ($this->sourceInterestDelivery !== null) {
-            ($this->sourceInterestDelivery)($this->sourceInterestFrameDelivery($link, $frame));
+        $guard = $this->sourceInterestSessionGuard($held);
+        if (!$guard() || isset($this->sourceInterestStarts[$held])) {
             return;
         }
-        $this->applySourceInterest($frame);
+        $server = WeakReference::create($this);
+        $this->sourceInterestStarts[$held] = true;
+        $sink = $this->sourceInterestDelivery === null ? null : Hilos::$cluster?->rtSyncSink();
+        $sink?->beginSourceInterestSubscription($held);
+        $sink = $sink === null ? null : WeakReference::create($sink);
+        $this->queueSourceInterestWork(static function (SignalDispatch $dispatch) use ($server, $held, $guard, $sink): Generator {
+            try {
+                if ($guard()) {
+                    yield from $server->get()?->sourceInterestSubscriptionDelivery($held) ?? [];
+                }
+            } catch (Throwable $failure) {
+            }
+            $owner = $server->get();
+            if ($owner !== null) {
+                unset($owner->sourceInterestStarts[$held]);
+            }
+            yield from $sink?->get()?->finishSourceInterestSubscription($held, $dispatch) ?? [];
+            if (isset($failure)) {
+                throw $failure;
+            }
+        }, defer: true);
     }
 
     /**
-     * Strikes the linked node off what this node's copies wait for, once it answered an announcement
-     * of what this node reads. The frame is read here behind the writes the node streamed before it
-     * ({@see PeerLink::readsBehindRtWrites()}), so the snapshots it answers for are ahead of it. An
-     * answer naming another node than the link's is refused: a node answers for itself alone.
-     *
-     * @param PeerLink $link Link the answer arrived on
-     * @param PeerSourceInterestAnsweredDTO $frame Received answer
+     * @param PeerNodeSession $held Exact new subscriber
+     * @return Generator<int, void> Registers the initial picture's debts before handing it to the session
+     * @throws ClusterException When the initial picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function sourceInterestSubscriptionDelivery(PeerNodeSession $held): Generator
+    {
+        try {
+            yield from $this->sourceInterestTopic->subscribeDelivery($held);
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not publish reader interest to {$held->nodeId}: {$failure->getMessage()}", previous: $failure);
+        }
+    }
+
+    /** @param PeerNodeSession $held Initial query recipient, queued behind the session's subscription */
+    private function startSourceInterestQuery(PeerNodeSession $held): void
+    {
+        if (isset($this->sourceInterestQueries[$held]) || !$this->isCurrentPeerSession($held)) {
+            return;
+        }
+        if (Hilos::$cluster?->rtSyncSink() === null) {
+            $this->askInitialSourceInterestQuery($held);
+            return;
+        }
+        $server = WeakReference::create($this);
+        $guard = $this->sourceInterestSessionGuard($held);
+        $this->queueSourceInterestWork(static function () use ($server, $held, $guard): Generator {
+            yield;
+            if ($guard()) {
+                $server->get()?->askInitialSourceInterestQuery($held);
+            }
+        }, defer: true);
+    }
+
+    /**
+     * @internal Current admission of this node's initial reader picture.
+     * @param PeerNodeSession $held Exact recipient
+     * @return bool Whether the live session has taken the initial picture
+     */
+    public function hasAdmittedSourceInterest(PeerNodeSession $held): bool
+    {
+        return $this->isCurrentPeerSession($held) && $this->sourceInterestTopic->serves($held);
+    }
+
+    /** @param PeerNodeSession $held Initial query recipient after its source interest snapshot */
+    private function askInitialSourceInterestQuery(PeerNodeSession $held): void
+    {
+        if ($this->hasAdmittedSourceInterest($held) && !isset($this->sourceInterestQueries[$held])) {
+            $this->sourceInterestQueries[$held] = true;
+            Hilos::$cluster?->rtSyncSink()?->askRtSnapshotsFromNode($held);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact recipient, even without a writer
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Version being addressed
+     * @param string $json Encoded version shared by its recipients
+     * @return Generator<int, void, mixed, bool> Debt registration and whether this session remains a recipient
+     */
+    private function sendSourceInterestTopicFrameDelivery(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json,
+    ): Generator
+    {
+        $guard = $this->sourceInterestSessionGuard($held);
+        if (!$guard()) {
+            return false;
+        }
+        $picture = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture
+            : ($frame->change instanceof SourceInterestChange ? $frame->change->picture : null);
+        if (!$picture instanceof SourceInterestPicture) {
+            return false;
+        }
+        $sink = Hilos::$cluster?->rtSyncSink();
+        $attempt = $held->beginSourceInterestAdmission($frame->version, $frame instanceof PeerTopicSnapshotDTO);
+        foreach ($picture->rtCollections as $collectionKey) {
+            if (!$guard()) {
+                return false;
+            }
+            $held->visitSourceInterest($collectionKey);
+            $sink?->addressSourceInterest($held, $frame->version, [$collectionKey], $attempt->snapshot);
+            if ($sink !== null) {
+                yield;
+            }
+        }
+        if (!$guard()) {
+            return false;
+        }
+        try {
+            $admission = $this->sendPackedToSession($held, $frame, $json);
+        } catch (Throwable $failure) {
+            $admission = PeerSendAdmission::Refused;
+        }
+        if ($guard()) {
+            if ($admission === PeerSendAdmission::Accepted) {
+                $wasStale = $held->sourceInterestIsStale();
+                $held->acceptSourceInterest($attempt);
+                $confirmation = $sink?->rtCopyConfirmation();
+                if (!$wasStale && $held->sourceInterestIsStale() && $confirmation !== null) {
+                    yield from $confirmation->retireStaleSessionCues($held);
+                } elseif ($attempt->usable && $confirmation !== null) {
+                    foreach ($picture->rtCollections as $collectionKey) {
+                        if (!$guard()) {
+                            return false;
+                        }
+                        $repairs = $confirmation->takeDeferredRepairs($held, $collectionKey);
+                        foreach ($repairs as $resume) {
+                            $resume();
+                        }
+                        if ($repairs !== [] || $confirmation->hasDeferredHolderQueries($held, $collectionKey)) {
+                            $sink->noteRtInterestAdmissionProgress($held, $collectionKey, reconsideredRepair: $repairs !== []);
+                        }
+                        yield;
+                    }
+                }
+            } else {
+                $this->rtSnapshotDeadlines->refuseAdmission($attempt);
+                yield from $sink?->refuseSourceInterest($held, $frame->version, $picture->rtCollections) ?? [];
+            }
+        }
+        if (isset($failure)) {
+            throw $failure;
+        }
+        // Keep the subscription after a missed change so that a later version exposes the gap.
+        return $this->isCurrentPeerSession($held) && ($admission === PeerSendAdmission::Accepted || $frame instanceof PeerTopicChangeDTO);
+    }
+
+    /**
+     * @param PeerLink $link Link that carried the answer
+     * @param PeerSourceInterestAnsweredDTO $frame Version or repair disposition
      */
     public function onSourceInterestAnsweredReceived(PeerLink $link, PeerSourceInterestAnsweredDTO $frame): void
     {
-        $linkedNodeId = $link->remoteIdentity()?->nodeId;
-        if ($frame->nodeId !== $linkedNodeId) {
-            Logger::warning("Refusing an answer to this node's interest naming node '{$frame->nodeId}' on the link of '{$linkedNodeId}'");
+        $held = $link->nodeSession();
+        if ($held !== null && $frame->nodeId === $held->nodeId && $link->remoteIdentity()?->nodeId === $held->nodeId
+            && $this->isCurrentPeerSession($held)) {
+            $sink = Hilos::$cluster?->rtSyncSink();
+            if ($sink !== null) {
+                $sink->noteSourceInterestAnswered($held, $frame);
+            } elseif ($frame->repairId !== null) {
+                $held->takeRtSnapshotRepair($frame->repairId)?->answer(
+                    $frame->refused ? PeerRtSnapshotOutcome::ProducerRefused : PeerRtSnapshotOutcome::Answered,
+                );
+            }
+        }
+    }
 
+    /**
+     * @param PeerNodeSession $session Exact reader receiving the disposition
+     * @param int $version Reader interest version processed
+     * @param list<string> $refusedCollections Collections whose snapshots could not be taken
+     */
+    public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void
+    {
+        $this->sendSourceAnswer(
+            $session,
+            PeerSourceInterestAnsweredDTO::forVersion($this->localIdentity->nodeId, $version, $refusedCollections),
+        );
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact node that asked for the repair
+     * @param int $repairId Attempt that was served
+     * @param bool $refused Whether the snapshot could not be taken
+     */
+    public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void
+    {
+        $this->sendSourceAnswer($session, PeerSourceInterestAnsweredDTO::forRepair($this->localIdentity->nodeId, $repairId, $refused));
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact recipient of the answer behind the same stream's snapshots
+     * @param PeerSourceInterestAnsweredDTO $answer Final disposition
+     */
+    private function sendSourceAnswer(PeerNodeSession $session, PeerSourceInterestAnsweredDTO $answer): void
+    {
+        if ($this->isCurrentPeerSession($session)) {
+            $this->sendPackedToSession($session, $answer, $answer->toJson());
+        }
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $session Exact session taking the obligation
+     * @param string $collectionKey Collection owed
+     * @param ?int $version Version of the interest
+     * @param ?int $repairId Addressed repair
+     * @param ?PeerSourceInterestAdmission $admission Physical publication owing the collection
+     * @return PeerRtSnapshotWait Attempt registered on the master's deadline index
+     */
+    public function startRtSnapshotWait(
+        PeerNodeSession $session, string $collectionKey, ?int $version, ?int $repairId, ?PeerSourceInterestAdmission $admission = null,
+    ): PeerRtSnapshotWait {
+        return $this->rtSnapshotDeadlines->start($session, $collectionKey, $version, $repairId, $admission);
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $session Exact generation whose end just took effect
+     */
+    public function recordRtSnapshotEnd(PeerNodeSession $session): void
+    {
+        $this->rtSnapshotDeadlines->recordEnd($session->rtSnapshotEnd);
+    }
+
+    /**
+     * @return ?RtCopyConfirmation Master's gate shared by transport and worker snapshot admission
+     */
+    public function rtCopyConfirmation(): ?RtCopyConfirmation
+    {
+        return Hilos::$cluster?->rtSyncSink()?->rtCopyConfirmation();
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact session whose stream released its row holds
+     * @param string $collectionKey Collection restored by the stream
+     */
+    public function noteRtRowHoldRecovered(PeerNodeSession $session, string $collectionKey): void
+    {
+        $sink = Hilos::$cluster?->rtSyncSink();
+        if ($sink?->rtCopyConfirmation()?->forgetHeldRowsRepair($session, $collectionKey)) {
+            $sink->noteRtInterestAdmissionProgress($session, $collectionKey, reconsideredRepair: true);
+        }
+    }
+
+    /**
+     * @param string $collectionKey Read collection being considered for a repair
+     * @return bool Whether a remote snapshot can still fill a gap in its copy
+     */
+    public function needsRemoteRtSnapshot(string $collectionKey): bool
+    {
+        return Hilos::$cluster?->rtSyncSink()?->canQueryRtHolder($collectionKey, true) ?? true;
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact source of the missing area
+     * @param string $collectionKey Collection the repair owes
+     * @param int $repairId Coordinate already registered on the session
+     */
+    public function registerRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void
+    {
+        Hilos::$cluster?->rtSyncSink()?->noteRtSnapshotRepair($session, $collectionKey, $repairId);
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $session Exact recipient of a request already registered in the session
+     * @param string $collectionKey Collection whose area is missing
+     * @param int $repairId Registered attempt
+     */
+    public function sendRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void
+    {
+        $wait = $session->rtSnapshotRepair($repairId);
+        if (!$this->isCurrentPeerSession($session) || $wait === null) {
             return;
         }
-        Hilos::$cluster?->rtSyncSink()?->noteSourceInterestAnswered($frame->nodeId, $frame->announcement);
+        $confirmation = $this->rtCopyConfirmation();
+        $read = $confirmation?->readInterest($collectionKey);
+        $request = new PeerRtSnapshotRequestDTO($this->localIdentity->nodeId, $collectionKey, $repairId);
+        $admission = PeerSendAdmission::Refused;
+        try {
+            $admission = $this->sendPackedToSession(
+                $session, $request, $request->toJson(),
+                mayAdmit: function () use ($session, $wait, $collectionKey, $repairId, $confirmation, $read): bool {
+                    if ($session->rtSnapshotRepair($repairId) === $wait && $this->needsRemoteRtSnapshot($collectionKey)
+                        && ($confirmation === null || ($read !== null && $confirmation->readInterest($collectionKey) === $read
+                            && $session->hasAdmittedRtInterest($collectionKey, $read->version)))) {
+                        return true;
+                    }
+                    $session->cancelUnsentRtSnapshotRepair($wait);
+                    return false;
+                },
+            );
+        } finally {
+            if ($admission !== PeerSendAdmission::Accepted && $this->isCurrentPeerSession($session)
+                && $session->rtSnapshotRepair($repairId) === $wait) {
+                $session->takeRtSnapshotRepair($repairId)?->answer(PeerRtSnapshotOutcome::AdmissionRefused);
+            }
+        }
     }
 
     /**
-     * Answers one node's announcement of what it reads, in its turn behind every write and snapshot
-     * this node streamed to it before ({@see PeerLink::readsBehindRtWrites()}). A node no longer
-     * linked is skipped: its next link repeats the announcement, and that one is answered.
-     *
-     * Implements {@see RtSyncMesh}.
-     *
-     * @param string $nodeId Node whose announcement is answered
-     * @param int $announcement Number of the announcement
-     */
-    public function sendSourceInterestAnswered(string $nodeId, int $announcement): void
-    {
-        $this->activeLinkToNode($nodeId)?->sendFrame(new PeerSourceInterestAnsweredDTO($this->localIdentity->nodeId, $announcement));
-    }
-
-    /**
-     * Asks a node for one more snapshot of an RT collection through its live session, whichever link
-     * writes for it now ({@see PeerNodeSession::requestRtSnapshotAgain()}).
-     *
      * @param string $nodeId Node asked
      * @param string $collectionKey Collection whose snapshot was canceled
-     * @param bool $byLiveChange Whether a live change of the snapshot's area here canceled it
-     * @return bool Whether another snapshot of the collection is asked for and still to come; false with no live session
+     * @param bool $byLiveChange Whether a local change canceled its snapshot
+     * @return bool Whether the exact session still awaits a repair
      */
     public function requestRtSnapshotAgain(string $nodeId, string $collectionKey, bool $byLiveChange): bool
     {
@@ -5353,8 +5775,8 @@ final class PeerServer extends AbstractTlsServer implements
 
             return null;
         }
-        if ($operation instanceof RtSyncStreamOperation && $this->announcedInterestNumber > 0
-            && !in_array($operation->collectionKey, $this->announcedRtInterest, true)
+        if ($operation instanceof RtSyncStreamOperation && $this->sourceInterestPublished
+            && !in_array($operation->collectionKey, $this->localRtReaderInterest(), true)
             && DaemonManager::isHandedOverInSnapshot($operation->collectionKey)) {
             $settled(true, $origin);
 
@@ -5392,6 +5814,19 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         return null;
+    }
+
+    /** @return list<string> RT side of the current published reader picture */
+    public function localRtReaderInterest(): array
+    {
+        try {
+            $picture = $this->sourceInterestTopic->snapshot()->picture;
+        } catch (PeerTransportException $failure) {
+            Logger::warning("Could not read the local source interest: {$failure->getMessage()}");
+            return [];
+        }
+
+        return $picture instanceof SourceInterestPicture ? $picture->rtCollections : [];
     }
 
     /**
@@ -5501,11 +5936,9 @@ final class PeerServer extends AbstractTlsServer implements
      * into the RT stream of the session with that node: begun on one link, it goes on from the same
      * place on the link that replaces it.
      *
-     * Implements {@see RtSyncMesh}. Addressed rather than broadcast: only the joining node, or
-     * the one whose copy lost its base, is behind on this collection, and the others would be
-     * told to replace a copy that is already current. A node that is not linked is silently
-     * skipped — it cannot be behind on anything it is not connected for, and it will be offered
-     * the collection when it does join.
+     * Implements {@see RtSyncMesh}. Immediate callers address a node by id. Retained work
+     * captures its session and calls {@see streamRtSnapshotToSession()}. A session between
+     * writers can take the snapshot and carry it when its next writer attaches.
      *
      * A node that does not read the collection is skipped for a different reason, and it is the
      * one that makes the addressing whole (HIL-717): a copy sent there would be the last thing
@@ -5532,35 +5965,180 @@ final class PeerServer extends AbstractTlsServer implements
     ): void
     {
         $held = $this->sessions[$nodeId] ?? null;
-        if ($held === null || !isset($this->activeLinks[$nodeId]) || !$this->nodeReaderMap->holds($nodeId, SourceChange::KIND_RT, $collectionKey)) {
-            return;
+        if ($held !== null) {
+            $this->streamRtSnapshotToSession($held, $collectionKey, $scope, $partialOwner, $origin);
         }
+    }
 
-        $held->rtSyncStream()->sendSnapshot($collectionKey, $scope, $this->localIdentity->nodeId, $partialOwner, origin: $origin);
+    /**
+     * @param PeerNodeSession $session Exact recipient with current RT interest, including between writers
+     * @param string $collectionKey Collection being handed over
+     * @param RtSnapshotScope $scope Area this node owns
+     * @param bool $partialOwner Whether this node holds only part of the collection
+     * @param ?SignalDispatch $origin Causal operation
+     * @return PeerSendAdmission Whether the session took the snapshot
+     * @throws InvalidFormatException When a standalone row's set field is malformed
+     * @throws LogicException When the source's version pages have closed
+     */
+    public function streamRtSnapshotToSession(
+        PeerNodeSession $session,
+        string $collectionKey,
+        RtSnapshotScope $scope,
+        bool $partialOwner,
+        ?SignalDispatch $origin = null,
+    ): PeerSendAdmission {
+        if (!$this->nodeReaderMap->holds($session->nodeId, SourceChange::KIND_RT, $collectionKey)) {
+            return PeerSendAdmission::Refused;
+        }
+        return $this->streamAcceptedRtSnapshotToSession($session, $collectionKey, $scope, $partialOwner, $origin);
+    }
+
+    /**
+     * @internal A version or repair already accepted by the source FIFO uses the exact session's retained interest.
+     * @param PeerNodeSession $session Exact reader whose work was accepted
+     * @param string $collectionKey Collection being handed over
+     * @param RtSnapshotScope $scope Area this node owns
+     * @param bool $partialOwner Whether this node holds only part of the collection
+     * @param ?SignalDispatch $origin Causal operation
+     * @return PeerSendAdmission Whether the session took the snapshot
+     * @throws InvalidFormatException When a standalone row's set field is malformed
+     * @throws LogicException When the source's version pages have closed
+     */
+    public function streamAcceptedRtSnapshotToSession(
+        PeerNodeSession $session,
+        string $collectionKey,
+        RtSnapshotScope $scope,
+        bool $partialOwner,
+        ?SignalDispatch $origin,
+    ): PeerSendAdmission {
+        if (!$this->isCurrentPeerSession($session) || !isset($this->sourceInterestRtKeys[$session][$collectionKey])) {
+            return PeerSendAdmission::Refused;
+        }
+        $session->rtSyncStream()->sendSnapshot($collectionKey, $scope, $this->localIdentity->nodeId, $partialOwner, origin: $origin);
+        return PeerSendAdmission::Accepted;
     }
 
     /**
      * Asks one node for the collections this node holds nothing of.
      *
-     * Implements {@see RtSyncMesh}. Addressed at the peer whose handshake just completed, and
-     * sent after this node's interest and its own hand-over: the answer is filtered by the same
-     * reader map {@see streamRtSnapshotToNode()} consults, and a request that overtook the
-     * interest frame would reach a holder that has never heard this node reads the collection.
+     * Implements {@see RtSyncMesh}. The exact session takes the query after this node's interest.
+     * The holder filters its answer through the reader map filled by that picture.
      *
      * An empty list is not a frame. It would say nothing a holder could act on — it does not
      * know what this node is missing — and read generously it would ask for the whole runtime
      * of every peer.
      *
-     * @param string $nodeId Node being asked
+     * @param PeerNodeSession $session Exact recipient after its interest picture
      * @param list<string> $collectionKeys RT collections this node holds nothing of
+     * @param ?RtCopyConfirmation $firstCopy Shared admission of initial and first-confirmation queries
+     * @param ?list<RtHolderQuery> $queries Exact cues with their original selection conditions
      */
-    public function sendRtSnapshotQueryToNode(string $nodeId, array $collectionKeys): void
-    {
+    public function sendRtSnapshotQueryToNode(
+        PeerNodeSession $session, array $collectionKeys, ?RtCopyConfirmation $firstCopy = null, ?array $queries = null,
+    ): void {
+        if (!$this->isCurrentPeerSession($session)) {
+            return;
+        }
+        if ($queries !== null) {
+            $this->sendSelectedRtHolderQueries($session, $queries);
+            return;
+        }
+        if ($firstCopy !== null && !$this->sourceInterestTopic->serves($session)) {
+            return;
+        }
+        $collectionKeys = Hilos::$cluster?->rtSyncSink()?->rtCopiesAvailableForQuery($collectionKeys) ?? $collectionKeys;
+        if ($firstCopy !== null) {
+            $collectionKeys = array_values(array_filter($collectionKeys,
+                static fn (string $key): bool => $firstCopy->isRead($key) && $firstCopy->mayAskHolderOnFirstCopy($session, $key)));
+        }
         if ($collectionKeys === []) {
             return;
         }
 
-        $this->sendToNode($nodeId, new PeerRtSnapshotQueryDTO($this->localIdentity->nodeId, $collectionKeys));
+        $frame = new PeerRtSnapshotQueryDTO($this->localIdentity->nodeId, $collectionKeys);
+        if ($this->sendPackedToSession($session, $frame, $frame->toJson()) === PeerSendAdmission::Accepted) {
+            $firstCopy?->noteFirstHolderQuery($session, $collectionKeys);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact holder at this slot or on a deferred pass
+     * @param list<RtHolderQuery> $queries Original questions still owed at the slot
+     */
+    private function sendSelectedRtHolderQueries(PeerNodeSession $session, array $queries): void
+    {
+        $sink = Hilos::$cluster?->rtSyncSink();
+        $confirmation = $sink?->rtCopyConfirmation();
+        if ($confirmation === null) {
+            return;
+        }
+        $canAdmit = static fn (RtHolderQuery $query): bool => $sink->canQueryRtHolder($query->collectionKey, $query->evenHeld)
+            && $confirmation->admitsHolderQuery(
+                $session, $query, $session->hasAdmittedRtInterest($query->collectionKey, $query->read->version),
+            );
+        $ready = array_filter($queries, $canAdmit);
+        if ($ready === []) {
+            return;
+        }
+        $selected = [];
+        $first = [];
+        foreach ($ready as $query) {
+            $selected[] = $query->collectionKey;
+            if ($query->first) {
+                $first[] = $query->collectionKey;
+            }
+        }
+
+        $frame = new PeerRtSnapshotQueryDTO($this->localIdentity->nodeId, array_values(array_unique($selected)));
+        $this->sendPackedToSession(
+            $session, $frame, $frame->toJson(),
+            mayAdmit: function () use ($canAdmit, $ready, $confirmation, $session, $sink): bool {
+                if (!$this->isCurrentPeerSession($session)) {
+                    return false;
+                }
+                $stillReady = array_filter($ready, $canAdmit);
+                if (count($stillReady) === count($ready)) {
+                    return true;
+                }
+                // The packed names can no longer go together. Reconsider any surviving cues on the FIFO.
+                foreach ($stillReady as $query) {
+                    $confirmation->deferHolderQuery($session, $query);
+                    $sink->noteRtInterestAdmissionProgress($session, $query->collectionKey);
+                }
+                return false;
+            },
+            positionAssigned: static function () use ($confirmation, $session, $first): void {
+                $confirmation->noteFirstHolderQuery($session, $first);
+            },
+        );
+    }
+
+    /** @return Generator<int, int> Original session slots for a broad holder query */
+    public function rtHolderQuerySlots(): Generator
+    {
+        return ($this->sessionIndex ??= new SignalHoldIndex())->candidates();
+    }
+
+    /**
+     * @param Generator<int, int> $slots Original session slots captured before selection
+     * @param list<RtHolderQuery> $queries Selected cues, still to be checked at each slot
+     * @return Generator<int, void> One bounded group per admission visit
+     */
+    public function rtHolderQueryDelivery(Generator $slots, array $queries): Generator
+    {
+        if ($queries === []) {
+            return;
+        }
+        foreach ($this->walkSessionSlots($slots) as $session) {
+            yield;
+            if ($session === null) {
+                continue;
+            }
+            for ($offset = 0; $offset < count($queries) && $this->isCurrentPeerSession($session); $offset += self::RT_HOLDER_QUERY_KEYS_PER_FRAME) {
+                $this->sendSelectedRtHolderQueries($session, array_slice($queries, $offset, self::RT_HOLDER_QUERY_KEYS_PER_FRAME));
+                yield;
+            }
+        }
     }
 
     /**
@@ -5573,14 +6151,22 @@ final class PeerServer extends AbstractTlsServer implements
      * precise question would drop the very peer most likely to be able to answer.
      *
      * @param list<string> $collectionKeys RT collections this node holds nothing of
+     * @param ?RtCopyConfirmation $firstCopy Shared admission when this broadcast follows first confirmation
      */
-    public function broadcastRtSnapshotQuery(array $collectionKeys): void
+    public function broadcastRtSnapshotQuery(array $collectionKeys, ?RtCopyConfirmation $firstCopy = null): void
     {
         if ($collectionKeys === []) {
             return;
         }
 
-        $this->broadcastToNodes(new PeerRtSnapshotQueryDTO($this->localIdentity->nodeId, $collectionKeys));
+        $frame = new PeerRtSnapshotQueryDTO($this->localIdentity->nodeId, $collectionKeys);
+        if ($firstCopy === null) {
+            $this->broadcastToNodes($frame);
+            return;
+        }
+        $this->continueBroadcastDelivery($this->walkSessionFanout(
+            ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, null, $firstCopy,
+        ));
     }
 
     /**
@@ -5595,26 +6181,35 @@ final class PeerServer extends AbstractTlsServer implements
      * frame this class sends does: the local id lives on the transport, and the daemon above it
      * has no name of its own to give.
      *
-     * @param string $nodeId Node that asked for the collection
+     * @param PeerNodeSession $session Exact session that asked for the collection
      * @param ?string $originNodeId Node that wrote these rows, or null when this node wrote them
      * @param string $collectionKey RT collection the rows belong to
      * @param array<string, array<string, mixed>> $rows Rows by state id, as this node holds them
+     * @param bool $acceptedQuery Whether the offer answers the query currently at the head of the source FIFO
      */
     public function sendRtReplicaOfferToNode(
-        string $nodeId,
+        PeerNodeSession $session,
         ?string $originNodeId,
         string $collectionKey,
         array $rows,
+        bool $acceptedQuery = false,
     ): void {
-        if ($rows === [] || !$this->nodeReaderMap->holds($nodeId, SourceChange::KIND_RT, $collectionKey)) {
+        if ($rows === [] || !$this->isCurrentPeerSession($session)) {
+            return;
+        }
+        // Later topic work cannot change this query's retained position while it is being answered.
+        $reads = $acceptedQuery ? isset($this->sourceInterestRtKeys[$session][$collectionKey])
+            : $this->nodeReaderMap->holds($session->nodeId, SourceChange::KIND_RT, $collectionKey);
+        if (!$reads) {
             return;
         }
 
-        $this->sendToNode($nodeId, new PeerRtReplicaOfferDTO(
+        $frame = new PeerRtReplicaOfferDTO(
             $originNodeId ?? $this->localIdentity->nodeId,
             $collectionKey,
             $rows,
-        ));
+        );
+        $this->sendPackedToSession($session, $frame, $frame->toJson());
     }
 
     /**
@@ -5624,19 +6219,51 @@ final class PeerServer extends AbstractTlsServer implements
      * @param list<PeerRtClaimEntry> $claims What each agent of this node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      * @throws ClusterException When folding or publishing the picture fails
+     * @throws PeerTransportException When the existing picture has the wrong type
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
     public function announceRtClaims(array $claims, ?SignalDispatch $origin = null): void
+    {
+        $published = $this->rtClaimsTopic?->snapshot()->picture;
+        if (!$published instanceof RtClaimsPicture || !$published->matches($claims)) {
+            $this->publishRtClaims($claims, $origin);
+        }
+    }
+
+    /**
+     * @param list<PeerRtClaimEntry> $claims Complete local report
+     * @param SignalDispatch $origin Causal operation of the announcement
+     * @param Closure(): bool $isCurrent Whether the claim report is still the source's basis
+     * @return Generator<int, void> Compares and publishes the local report on the source FIFO
+     * @throws PeerTransportException When the existing picture has the wrong type
+     */
+    public function announceRtClaimsDelivery(array $claims, SignalDispatch $origin, Closure $isCurrent): Generator
+    {
+        do {
+            $published = $this->rtClaimsTopic?->snapshot()->picture;
+            $unchanged = $published instanceof RtClaimsPicture && (yield from $published->matchesDelivery($claims));
+            if (!$isCurrent()) {
+                return;
+            }
+        } while ($published !== $this->rtClaimsTopic?->snapshot()->picture);
+        if (!$unchanged) {
+            yield from $this->captureBroadcastDelivery(fn () => $this->publishRtClaims($claims, $origin));
+        }
+    }
+
+    /**
+     * @param list<PeerRtClaimEntry> $claims Changed local report
+     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @throws ClusterException When folding or publishing the picture fails
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishRtClaims(array $claims, ?SignalDispatch $origin): void
     {
         if ($this->peerOwnersRetired) {
             return;
         }
         try {
             if ($this->rtClaimsTopic !== null) {
-                $published = $this->rtClaimsTopic->snapshot()->picture;
-                if ($published instanceof RtClaimsPicture && $published->matches($claims)) {
-                    return;
-                }
                 Hilos::$cluster?->rtClaimSink()?->applyRemoteRtClaims($this->localIdentity->nodeId, $claims, $origin);
                 $this->rtClaimsTopic->change(new RtClaimsChange($claims));
                 return;
@@ -5758,76 +6385,110 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param PeerNodeSession $held Session identifying the owner of the picture
-     * @param PeerTopicSnapshotDTO $frame First complete picture on this session
-     * @throws PeerTransportException When the snapshot belongs to another copy
-     * @throws ClusterException When the addressed picture cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
-     * @throws EventLoopException When the executor cannot arm the stop deadline
+     * @param PeerNodeSession $held Exact owner on the numbered source FIFO
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or consecutive change
      */
-    private function acceptRtClaimsSnapshot(PeerNodeSession $held, PeerTopicSnapshotDTO $frame): void
+    private function queueRtClaimsFrame(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): void
     {
-        if (!$this->isCurrentPeerSession($held) || isset($this->rtClaimsCopies[$held])) {
+        $exact = $this->sourceInterestSessionGuard($held);
+        if (!$exact()) {
             return;
         }
-        $copy = new PeerTopicCopy(PeerTopicName::RtClaims, $held->nodeId);
-        $copy->applySnapshot($held, $frame);
-        $this->acceptRtClaimsPicture($held, $copy);
-    }
-
-    /**
-     * @param PeerNodeSession $held Session identifying the owner of the replacement
-     * @param PeerTopicChangeDTO $frame Received version of the owner's complete list
-     * @throws PeerTransportException When the change belongs to another copy
-     * @throws ClusterException When the addressed picture cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws InvalidFormatException When a tracked stop completion address is invalid
-     * @throws EventLoopException When the executor cannot arm the stop deadline
-     */
-    private function acceptRtClaimsChange(PeerNodeSession $held, PeerTopicChangeDTO $frame): void
-    {
-        $copy = $this->rtClaimsCopies[$held] ?? null;
-        if (!$this->isCurrentPeerSession($held) || !$copy?->fresh) {
+        $previous = $this->rtClaimsAdmissions[$held] ?? null;
+        if ($frame instanceof PeerTopicSnapshotDTO) {
+            if ($previous !== null) {
+                return;
+            }
+        } elseif (!is_int($previous) || $frame->version <= $previous) {
             return;
-        }
-        if ($copy->applyChange($held, $frame) instanceof RtClaimsChange) {
-            $this->acceptRtClaimsPicture($held, $copy);
-        } elseif (!$copy->fresh) {
+        } elseif ($frame->version !== $previous + 1) {
+            $this->rtClaimsAdmissions[$held] = false;
             $this->retireRtClaimsCopy($held);
+            Logger::warning("Peer topic {$frame->topic->value} from {$held->nodeId}: version {$frame->version} after {$previous}, "
+                . 'copy is stale until the next session');
+            return;
         }
+        $this->rtClaimsAdmissions[$held] = $frame->version;
+        $server = WeakReference::create($this);
+        $isCurrent = static fn (): bool => $exact() && is_int($server->get()?->rtClaimsAdmissions[$held] ?? null);
+        $this->queueSourceInterestWork(static function (SignalDispatch $dispatch) use ($server, $held, $frame, $isCurrent): Generator {
+            yield from $server->get()?->acceptRtClaimsFrame($held, $frame, $dispatch, $isCurrent) ?? [];
+        }, defer: true);
     }
 
     /**
-     * @param PeerNodeSession $held Session on which the version was accepted
-     * @param PeerTopicCopy $copy Copy holding that exact accepted picture
+     * @param PeerNodeSession $held Exact owner at this FIFO position
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Complete list at this version
+     * @param SignalDispatch $dispatch Causal operation of the observation
+     * @param Closure(): bool $isCurrent Exact session and FIFO binding
+     * @return Generator<int, void> Bounded preparation before committing the accepted version
+     * @throws PeerTransportException When the frame belongs to another copy
      * @throws ClusterException When the addressed picture cannot be published
      * @throws RandomException When session cleanup encounters an entropy refusal
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    private function acceptRtClaimsPicture(PeerNodeSession $held, PeerTopicCopy $copy): void
-    {
+    private function acceptRtClaimsFrame(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, SignalDispatch $dispatch, Closure $isCurrent,
+    ): Generator {
+        if (!$isCurrent()) {
+            return;
+        }
+        $copy = $this->rtClaimsCopies[$held] ?? null;
+        $basis = $copy?->version;
+        if ($frame instanceof PeerTopicSnapshotDTO) {
+            $picture = $frame->picture;
+            if ($copy !== null || !$picture instanceof RtClaimsPicture) {
+                return;
+            }
+        } elseif (!$copy?->fresh || !$frame->change instanceof RtClaimsChange || $frame->version <= $basis) {
+            return;
+        } elseif ($frame->version !== $basis + 1) {
+            $copy->applyChange($held, $frame);
+            if (!$copy->fresh) {
+                $this->retireRtClaimsCopy($held);
+            }
+            return;
+        } else {
+            $picture = $frame->change->picture;
+        }
+        foreach ($picture->prepareRepairCollections() as $_) {
+            if (!$isCurrent()) {
+                return;
+            }
+            yield;
+        }
+        if (!$isCurrent() || ($this->rtClaimsCopies[$held] ?? null) !== $copy
+            || ($copy !== null && (!$copy->fresh || $copy->version !== $basis))) {
+            return;
+        }
+        if ($frame instanceof PeerTopicSnapshotDTO) {
+            $copy = new PeerTopicCopy(PeerTopicName::RtClaims, $held->nodeId);
+            $copy->applySnapshot($held, $frame);
+        } else {
+            $copy->applyChange($held, $frame);
+        }
         unset($this->rtClaimsCopies[$held]);
         $this->rtClaimsCopies[$held] = $copy;
         if (!$held->announcedLeave) {
-            $this->applyRtClaimsObservation($held, $copy);
+            $this->applyRtClaimsObservation($held, $copy, $dispatch);
         }
     }
 
     /**
      * @param PeerNodeSession $held Exact owner of an available picture
      * @param PeerTopicCopy $copy Accepted claims, also reused after an announced leave
+     * @param ?SignalDispatch $origin Causal operation when the copy was accepted on the source FIFO
      * @throws ClusterException When the addressed picture cannot be published
      * @throws RandomException When session cleanup encounters an entropy refusal
      * @throws InvalidFormatException When a tracked stop completion address is invalid
      * @throws EventLoopException When the executor cannot arm the stop deadline
      */
-    private function applyRtClaimsObservation(PeerNodeSession $held, PeerTopicCopy $copy): void
+    private function applyRtClaimsObservation(PeerNodeSession $held, PeerTopicCopy $copy, ?SignalDispatch $origin = null): void
     {
         $observation = $this->observeRtClaims($held, $copy);
         Hilos::$cluster?->rtClaimSink()?->applyRemoteRtClaims(
-            $observation->nodeId, $observation->picture->claims, sourceCurrent: $observation->isCurrent,
+            $observation->nodeId, $observation->picture->claims, $origin, $observation->isCurrent,
         );
     }
 
@@ -5835,7 +6496,7 @@ final class PeerServer extends AbstractTlsServer implements
     private function retireRtClaimsTopic(PeerNodeSession $held): void
     {
         $this->rtClaimsTopic?->unsubscribe($held);
-        unset($this->rtClaimsTopicStarts[$held]);
+        unset($this->rtClaimsTopicStarts[$held], $this->rtClaimsAdmissions[$held]);
         $this->retireRtClaimsCopy($held);
         unset($this->rtClaimsCopies[$held]);
     }
@@ -5861,14 +6522,49 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function freshRtClaims(?string $nodeId = null): array
     {
+        if ($nodeId !== null) {
+            $held = $this->sessions[$nodeId] ?? null;
+            $copy = $held === null ? null : $this->freshRtClaimsCopy($held);
+
+            return $copy === null ? [] : [$this->observeRtClaims($held, $copy)];
+        }
         $observations = [];
-        foreach ($this->rtClaimsCopies as $held => $copy) {
-            if (($nodeId === null || $nodeId === $held->nodeId) && $copy->fresh
-                && $this->isCurrentPeerSession($held) && !$held->announcedLeave) {
-                $observations[] = $this->observeRtClaims($held, $copy);
+        foreach ($this->freshRtClaimsDelivery() as $observation) {
+            if ($observation !== null) {
+                $observations[] = $observation;
             }
         }
         return $observations;
+    }
+
+    /** @return Generator<int, ?RtClaimsObservation> One copy slot per step, in order of acceptance */
+    public function freshRtClaimsDelivery(): Generator
+    {
+        foreach ($this->rtClaimsCopies as $held => $copy) {
+            yield $copy->fresh && $this->isCurrentPeerSession($held) && !$held->announcedLeave ? $this->observeRtClaims($held, $copy) : null;
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact owner whose claim can supply a repair
+     * @return ?RtClaimsPicture Its current accepted picture, if still available
+     */
+    public function freshRtClaimPicture(PeerNodeSession $held): ?RtClaimsPicture
+    {
+        $picture = $this->freshRtClaimsCopy($held)?->picture;
+
+        return $picture instanceof RtClaimsPicture ? $picture : null;
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact owner of the copy
+     * @return ?PeerTopicCopy Fresh claims of the session if it still participates
+     */
+    private function freshRtClaimsCopy(PeerNodeSession $held): ?PeerTopicCopy
+    {
+        $copy = $this->rtClaimsCopies[$held] ?? null;
+
+        return $copy?->fresh && $this->isCurrentPeerSession($held) && !$held->announcedLeave ? $copy : null;
     }
 
     /**
@@ -6803,79 +7499,76 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Routes a linked node's request for one more snapshot of a collection to the local sink, so
-     * this node cuts its areas of the collection into the stream of the link to it.
-     *
-     * The asker is read off the frame, the way {@see onRtSnapshotQueryReceived()} reads it: the
-     * snapshot is addressed through the reader map, which is keyed by what a node calls itself. A
-     * request naming another node than the link's is refused: a node asks for its own copy alone,
-     * and the snapshots go into the stream of the node it names.
-     *
-     * @param PeerLink $link Link the request arrived on
-     * @param PeerRtSnapshotRequestDTO $frame Received RT-snapshot-request frame
+     * @param PeerLink $link Link that carried the request
+     * @param PeerRtSnapshotRequestDTO $frame Addressed request in the same session's source FIFO
      */
     public function onRtSnapshotRequestReceived(PeerLink $link, PeerRtSnapshotRequestDTO $frame): void
     {
-        $linkedNodeId = $link->remoteIdentity()?->nodeId;
-        if ($frame->nodeId !== $linkedNodeId) {
-            Logger::warning("Refusing a request for an RT snapshot naming node '{$frame->nodeId}' on the link of '{$linkedNodeId}'");
-
+        $held = $link->nodeSession();
+        if ($held === null || $frame->nodeId !== $held->nodeId || $link->remoteIdentity()?->nodeId !== $held->nodeId
+            || !$this->isCurrentPeerSession($held)) {
             return;
         }
-        $sink = Hilos::$cluster?->rtSyncSink();
-        if ($sink === null) {
-            Logger::warning("Dropping peer RT snapshot request from node '{$frame->nodeId}': no local RT sync sink registered");
-
-            return;
-        }
-
-        try {
-            $sink->answerRtSnapshotRequest($frame->nodeId, $frame->collectionKey);
-        } catch (Throwable $e) {
-            Logger::warning("Failed to answer peer RT snapshot request from node '{$frame->nodeId}': {$e->getMessage()}");
-        }
+        $guard = $this->sourceInterestSessionGuard($held);
+        $this->queueSourceInterestWork(static function (SignalDispatch $dispatch) use ($guard, $held, $frame): Generator {
+            yield;
+            if ($guard()) {
+                Hilos::$cluster?->rtSyncSink()?->answerRtSnapshotRequest($held, $frame->collectionKey, $frame->repairId, $dispatch);
+            }
+        }, defer: true);
     }
 
     /**
      * Routes a received request for a collection to the local sink so this node answers it.
      *
-     * The asker is read off the frame rather than off the link, the way {@see onRtSyncStreamReceived()}
-     * reads the origin: what a node calls itself is what the reader map is keyed by, and the
-     * answer is addressed through that map.
+     * The accepting session is the asker. Its query takes a place behind the interest
+     * picture in the source FIFO and keeps that session through preparation and delivery.
      *
      * @param PeerLink $link Link the request arrived on
      * @param PeerRtSnapshotQueryDTO $frame Received RT-snapshot-query frame
      */
     public function onRtSnapshotQueryReceived(PeerLink $link, PeerRtSnapshotQueryDTO $frame): void
     {
-        $sink = Hilos::$cluster?->rtSyncSink();
-        if ($sink === null) {
-            Logger::warning(
-                "Dropping peer RT snapshot query from node '{$frame->nodeId}': no local RT sync sink registered",
-            );
+        $held = $link->nodeSession();
+        if ($held === null || $frame->nodeId !== $held->nodeId || !$this->isCurrentPeerSession($held)) {
             return;
         }
-
-        try {
-            $sink->answerRtSnapshotQuery($frame->nodeId, $frame->collectionKeys);
-        } catch (Throwable $e) {
-            Logger::warning(
-                "Failed to answer peer RT snapshot query from node '{$frame->nodeId}': {$e->getMessage()}",
-            );
-        }
+        $guard = $this->sourceInterestSessionGuard($held);
+        $this->queueSourceInterestWork(static function () use ($guard, $held, $frame): Generator {
+            yield;
+            if (!$guard()) {
+                return;
+            }
+            $sink = Hilos::$cluster?->rtSyncSink();
+            if ($sink === null) {
+                Logger::warning("Dropping peer RT snapshot query from node '{$held->nodeId}': no local RT sync sink registered");
+                return;
+            }
+            try {
+                $delivery = $sink->answerRtSnapshotQuery($held, $frame->collectionKeys);
+                unset($sink);
+                yield from $delivery;
+            } catch (Throwable $failure) {
+                Logger::warning("Failed to answer peer RT snapshot query from node '{$held->nodeId}': {$failure->getMessage()}");
+            }
+        }, defer: true);
     }
 
     /**
      * Tops this node's copy of a collection up with the rows a holder offered.
      *
-     * The receiving twin of {@see sendRtReplicaOfferToNode()}, and it stops here exactly as
-     * {@see onRtSyncStreamReceived()} does: what arrives is applied and never announced on.
+     * The holder's session orders and owns the offer. The origin names whose rows it holds.
+     * The sink queues the apply behind the work already accepted from the RT stream.
      *
      * @param PeerLink $link Link the offer arrived on
      * @param PeerRtReplicaOfferDTO $frame Received RT-replica-offer frame
      */
     public function onRtReplicaOfferReceived(PeerLink $link, PeerRtReplicaOfferDTO $frame): void
     {
+        $held = $link->nodeSession();
+        if ($held === null || !$this->isCurrentPeerSession($held)) {
+            return;
+        }
         $sink = Hilos::$cluster?->rtSyncSink();
         if ($sink === null) {
             Logger::warning(
@@ -6885,7 +7578,7 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         try {
-            $sink->applyRemoteRtReplicaOffer($frame->originNodeId, $frame->collectionKey, $frame->rows);
+            $sink->applyRemoteRtReplicaOffer($held, $frame->originNodeId, $frame->collectionKey, $frame->rows);
         } catch (Throwable $e) {
             Logger::warning(
                 "Failed to apply peer RT replica offer from node '{$frame->originNodeId}': {$e->getMessage()}",
@@ -6916,6 +7609,63 @@ final class PeerServer extends AbstractTlsServer implements
             $signal,
             $pageRecoveryDeliveryId,
         ));
+    }
+
+    /**
+     * @internal Page outcomes use the exact writer boundary of the captured session.
+     * @param string $nodeId Holding node of the original connection
+     * @param string $acceptKey Original socket address
+     * @param SignalDTO $signal One application outcome phase
+     * @param ?string $deliveryId Original socket recovery token
+     * @param PeerFrameReply $reply First-writer or unwritten outcome
+     * @param Closure(): bool $current Application authority checked when the position is taken
+     * @param ?PeerPageAdmission $pageAdmission Original socket session, including for a completion without an admission id on the wire
+     * @return PeerSendAdmission Exact disposition, including a retained overflow
+     * @throws PeerTransportException When the recovery metadata is invalid for the signal
+     */
+    public function sendPageOutcomeToClientNode(
+        string $nodeId, string $acceptKey, SignalDTO $signal, ?string $deliveryId, PeerFrameReply $reply, Closure $current,
+        ?PeerPageAdmission $pageAdmission = null,
+    ): PeerSendAdmission {
+        if ($pageAdmission !== null && $this->pageDeliverySession($nodeId) !== $pageAdmission->session) {
+            return PeerSendAdmission::Refused;
+        }
+        $admissionId = $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE ? null : $pageAdmission?->id;
+        $frame = new PeerClientSignalDTO(
+            $this->localIdentity->nodeId, $nodeId, $acceptKey, $signal, $deliveryId, $reply, $admissionId,
+        );
+        return $this->sendExactPageFrame($nodeId, $frame, $reply, $current);
+    }
+
+    /**
+     * @param string $nodeId Remote destination
+     * @param PeerClientSignalDTO|PeerSignalDTO $frame Local application phase addressed to that node
+     * @param PeerFrameReply $reply Owner of the outcome if the send is skipped before numbering
+     * @param Closure(): bool $current Original application admission check
+     * @return PeerSendAdmission Transport disposition of the exact frame
+     */
+    private function sendExactPageFrame(
+        string $nodeId, PeerClientSignalDTO|PeerSignalDTO $frame, PeerFrameReply $reply, Closure $current,
+    ): PeerSendAdmission {
+        $session = $this->deliveryNodeId === $nodeId ? $this->deliverySession : ($this->sessions[$nodeId] ?? null);
+        if ($frame instanceof PeerClientSignalDTO) {
+            $reply->afterUnwritten(function () use ($nodeId, $session): void {
+                $current = $this->sessions[$nodeId] ?? null;
+                if ($current !== null && $current !== $session) {
+                    Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($nodeId);
+                }
+            });
+        }
+        $withdrawn = false;
+        $admission = $this->sendNodeFrame($nodeId, $frame, null, function () use ($nodeId, $session, $current, $reply, &$withdrawn): bool {
+            if (($this->sessions[$nodeId] ?? null) === $session && $current()) {
+                return true;
+            }
+            $withdrawn = true;
+            $reply->reportUnwritten($nodeId, null);
+            return false;
+        });
+        return $withdrawn ? PeerSendAdmission::Refused : $admission;
     }
 
     /**
@@ -6956,7 +7706,15 @@ final class PeerServer extends AbstractTlsServer implements
                     [...$signal->meta, PageHandoffIdentity::META_REPLY_NODE => $frame->originNodeId],
                 );
             }
-            $sink->deliverSignalToClient($frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId);
+            $sender = null;
+            if (PeerClientSignalDTO::admitsPageCorrelation($signal, $frame->acceptKey)
+                || $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE) {
+                $sender = $link->nodeSession();
+                if ($frame->pageAdmissionId !== null && ($sender === null || !$this->isCurrentPeerSession($sender, $link))) {
+                    return;
+                }
+            }
+            $sink->deliverSignalToClient($frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId, $frame->pageAdmissionId, $sender);
         } catch (Throwable $e) {
             Logger::warning("Failed to deliver peer client signal to '{$frame->acceptKey}': {$e->getMessage()}");
         }
@@ -7131,35 +7889,6 @@ final class PeerServer extends AbstractTlsServer implements
             $original = $link?->get();
             return $owner !== null && $original !== null && $slot !== null
                 && $owner->isCurrentClient($slot, $original) && ($owner->activeLinks[$nodeId] ?? null) === $original;
-        };
-    }
-
-    /**
-     * Captures the node's session before a retained hand-over of RT areas. What the hand-over sends
-     * goes into the session's RT stream and keeps its turn there through a change of link, so the
-     * guard holds across a replacement, unlike {@see self::nodeRouteGuard()}. It fails for good once
-     * that session ended or stood without a writer - at the moment it is asked, or at any moment since
-     * the capture ({@see PeerNodeSession::$writerLosses}): a session that resumes later is handed
-     * everything over on its handshake, and the rest of this hand-over would only follow it out of turn.
-     * A node with no working link at the capture is never valid.
-     *
-     * @param string $nodeId Original addressed node
-     * @return Closure(): bool Whether that exact session has carried the hand-over without a break so far
-     */
-    public function nodeSessionGuard(string $nodeId): Closure
-    {
-        $server = WeakReference::create($this);
-        $held = isset($this->activeLinks[$nodeId]) ? ($this->sessions[$nodeId] ?? null) : null;
-        $broken = $held === null;
-        $losses = $held?->writerLosses;
-        $held = $held === null ? null : WeakReference::create($held);
-        return static function () use ($server, $held, $losses, $nodeId, &$broken): bool {
-            if (!$broken) {
-                $original = $held?->get();
-                $broken = $original === null || $original->writer() === null || $original->writerLosses !== $losses
-                    || ($server->get()?->sessions[$nodeId] ?? null) !== $original;
-            }
-            return !$broken;
         };
     }
 
@@ -7413,6 +8142,7 @@ final class PeerServer extends AbstractTlsServer implements
         $picture = $frame->picture;
         if (!$held->announcedLeave) {
             $connections->applySnapshot($held->nodeId, $picture->acceptKeys);
+            Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId);
         }
     }
 
@@ -7433,6 +8163,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($change instanceof ConnectionsChange) {
             if (!$held->announcedLeave) {
                 $connections->applyDelta($held->nodeId, $change->opened, $change->closed);
+                Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId, $change->closed);
             }
         } elseif (!$copy->fresh) {
             $connections->forgetNode($held->nodeId);
@@ -7461,8 +8192,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * A node absent from the map reads nothing of this kind and is skipped, which is the same
      * answer the map gives for a node that has not spoken yet. That silence is not a gap: a node
-     * announces its interest as its handshake completes and again whenever it moves, and until it
-     * has, it holds no copy for a delta to land on anyway.
+     * publishes an initial interest picture on its session and changes it when the union moves.
      *
      * @param PeerDTO $frame Frame to deliver
      * @param string $kind Source kind of the collection, KIND_DB or KIND_RT of {@see SourceChange}
@@ -7531,60 +8261,122 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Reader interest cannot overtake a partial source answer. The cursor owns the frame,
-     * never its server or link; a new transport cannot inherit the original report.
-     *
-     * @param PeerLink $link Original inbound transport
-     * @param PeerSourceInterestDTO $frame Complete original interest report
-     * @return Closure(SignalDispatch): Generator<int, void> Private preparation by name, then one complete guarded report application
+     * @param PeerNodeSession $held Exact session whose topic work is accepted
+     * @return Closure(): bool Whether that session and the accepting FIFO still own the work, including between writers
      */
-    private function sourceInterestFrameDelivery(PeerLink $link, PeerSourceInterestDTO $frame): Closure
+    public function sourceInterestSessionGuard(PeerNodeSession $held): Closure
     {
         $server = WeakReference::create($this);
-        $slot = $this->peerSlots[$link] ?? null;
-        $nodeId = $link->remoteIdentity()?->nodeId;
         $binding = $this->sourceInterestDelivery === null ? null : WeakReference::create($this->sourceInterestDelivery);
-        $link = WeakReference::create($link);
-        $isCurrent = static function () use ($server, $slot, $nodeId, $link, $binding): bool {
+        return static function () use ($server, $held, $binding): bool {
             $owner = $server->get();
-            $original = $link->get();
-            return $owner !== null && $original !== null && $slot !== null && $nodeId !== null
-                && $binding?->get() !== null && $owner->sourceInterestDelivery === $binding->get()
-                && $owner->isCurrentClient($slot, $original)
-                && ($owner->activeLinks[$nodeId] ?? null) === $original;
-        };
-        $map = WeakReference::create($this->nodeReaderMap);
-        return static function (SignalDispatch $dispatch) use ($map, $frame, $isCurrent, $server): Generator {
-            yield;
-            if (!$isCurrent() || $map->get() === null) {
-                return;
-            }
-            $delivery = $map->get()->noteReportDelivery($frame->nodeId, $frame->rtCollections, $frame->dbCollections, $isCurrent);
-            $added = yield from $delivery;
-            $owner = $server->get();
-            if ($isCurrent() && $owner !== null) {
-                Hilos::$cluster?->rtSyncSink()?->answerSourceInterest(
-                    $frame->nodeId,
-                    $added[SourceChange::KIND_RT],
-                    $frame->announcement,
-                    $dispatch,
-                );
-            }
-            yield;
+            return $owner !== null && $owner->isCurrentPeerSession($held)
+                && ($binding === null || $binding->get() !== null && $owner->sourceInterestDelivery === $binding->get());
         };
     }
 
     /**
-     * DB interest changes filtering alone; new RT interest also hands the new collections over, and
-     * the announcement is answered behind that hand-over.
-     *
-     * @param PeerSourceInterestDTO $frame Complete reader-interest values in original source order
+     * @param Closure(SignalDispatch): Generator<int, void> $delivery Work accepted by the source FIFO
+     * @param bool $defer Whether admission leaves the first portion for the dispatch pass
      */
-    private function applySourceInterest(PeerSourceInterestDTO $frame): void
+    private function queueSourceInterestWork(Closure $delivery, bool $defer = false): void
     {
-        $this->nodeReaderMap->note($frame->nodeId, SourceChange::KIND_DB, $frame->dbCollections);
-        $added = $this->nodeReaderMap->note($frame->nodeId, SourceChange::KIND_RT, $frame->rtCollections);
-        Hilos::$cluster?->rtSyncSink()?->answerSourceInterest($frame->nodeId, $added, $frame->announcement);
+        if ($this->sourceInterestDelivery !== null) {
+            ($this->sourceInterestDelivery)($delivery, false, $defer);
+            return;
+        }
+        foreach ($delivery(new SignalDispatch(null, static function (): Generator {
+            yield from [];
+        })) as $_) {
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact source, retained across writer changes
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame Accepted wire fact, or null to restore the current filter
+     */
+    private function queueSourceInterest(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame): void
+    {
+        $guard = $this->sourceInterestSessionGuard($held);
+        if (!$guard()) {
+            return;
+        }
+        $server = WeakReference::create($this);
+        $this->queueSourceInterestWork(static function (SignalDispatch $dispatch) use ($server, $held, $frame, $guard): Generator {
+            yield;
+            $owner = $server->get();
+            if ($owner !== null && $guard()) {
+                yield from $owner->sourceInterestFrameDelivery($held, $frame, $dispatch, $guard);
+            }
+        }, defer: true);
+    }
+
+    /**
+     * @param PeerNodeSession $held Reader whose work reached the head of the FIFO
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame Version to apply, or null to restore after a leave
+     * @param SignalDispatch $dispatch Causal operation for the snapshots and answer
+     * @param Closure(): bool $isCurrent Exact generation and binding are still active
+     * @return Generator<int, void> Prepares both filter halves before publishing the version
+     * @throws PeerTransportException When a topic body cannot be applied to its copy
+     */
+    private function sourceInterestFrameDelivery(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO|null $frame, SignalDispatch $dispatch, Closure $isCurrent,
+    ): Generator {
+        $previous = $this->sourceInterestCopies[$held] ?? null;
+        if ($frame instanceof PeerTopicSnapshotDTO) {
+            if ($previous !== null) {
+                return;
+            }
+            $copy = new PeerTopicCopy(PeerTopicName::SourceInterest, $held->nodeId);
+            $copy->applySnapshot($held, $frame);
+        } elseif ($frame instanceof PeerTopicChangeDTO) {
+            $copy = $previous === null ? new PeerTopicCopy(PeerTopicName::SourceInterest, $held->nodeId) : clone $previous;
+            if ($copy->applyChange($held, $frame) === null) {
+                if (!$copy->fresh) {
+                    $this->sourceInterestCopies[$held] = $copy;
+                    unset($this->sourceInterestRtKeys[$held]);
+                    $this->nodeReaderMap->release($held->nodeId);
+                }
+                return;
+            }
+        } else {
+            $copy = $previous;
+        }
+        if (!$copy?->fresh || !$copy->picture instanceof SourceInterestPicture) {
+            return;
+        }
+        $picture = $copy->picture;
+        $added = [];
+        $rtKeys = [];
+        if ($frame !== null) {
+            $before = $this->sourceInterestRtKeys[$held] ?? [];
+            foreach ($picture->rtCollections as $collectionKey) {
+                if (!$isCurrent()) {
+                    return;
+                }
+                if (!isset($before[$collectionKey])) {
+                    $added[] = $collectionKey;
+                }
+                $rtKeys[$collectionKey] = true;
+                yield;
+            }
+        }
+        if (!$held->announcedLeave) {
+            yield from $this->nodeReaderMap->noteReportDelivery(
+                $held->nodeId,
+                $picture->rtCollections,
+                $picture->dbCollections,
+                static fn (): bool => $isCurrent() && !$held->announcedLeave,
+            );
+        }
+        if (!$isCurrent()) {
+            return;
+        }
+        $this->sourceInterestCopies[$held] = $copy;
+        if ($frame !== null) {
+            $this->sourceInterestRtKeys[$held] = $rtKeys;
+            Hilos::$cluster?->rtSyncSink()?->answerSourceInterest($held, $added, $copy->version, $dispatch);
+        }
     }
 
     /**
@@ -7660,10 +8452,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param Generator<int, int> $slots Original generation slots, each assigned once
      * @param PeerDTO $frame Shared numbered frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
+     * @param ?RtCopyConfirmation $firstCopy Shared admission for a first-confirmation query
      * @return Generator<int, void> One session visit per step after the initial yield
      */
-    private function walkSessionFanout(Generator $slots, PeerDTO $frame, ?callable $reaches): Generator
-    {
+    private function walkSessionFanout(
+        Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null,
+    ): Generator {
         $encoded = null;
         yield;
         foreach ($slots as $slot) {
@@ -7671,8 +8465,12 @@ final class PeerServer extends AbstractTlsServer implements
             $node = $held?->identity;
             if (!$this->peerOwnersRetired && $node !== null && ($this->sessions[$node->nodeId] ?? null) === $held
                 && ($reaches === null || $reaches($node))) {
-                $encoded ??= $frame->toJson();
-                $this->sendPackedToSession($held, $frame, $encoded);
+                if ($frame instanceof PeerRtSnapshotQueryDTO) {
+                    $this->sendRtSnapshotQueryToNode($held, $frame->collectionKeys, $firstCopy);
+                } else {
+                    $encoded ??= $frame->toJson();
+                    $this->sendPackedToSession($held, $frame, $encoded);
+                }
             }
             unset($held);
             yield;
@@ -7780,6 +8578,24 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         return $ids;
+    }
+
+    /** @return list<PeerNodeSession> Live recipients of an ownership change, including between writers */
+    public function rtSnapshotSessions(): array
+    {
+        return array_values(array_filter($this->sessions, $this->isCurrentPeerSession(...)));
+    }
+
+    /** @return Generator<int, ?PeerNodeSession> Exact original slots for a bounded ownership visit */
+    public function rtSnapshotSessionCandidates(): Generator
+    {
+        return $this->walkSessionSlots($this->rtHolderQuerySlots());
+    }
+
+    /** @return bool Whether ownership release can have an exact peer recipient */
+    public function hasRtSnapshotSessions(): bool
+    {
+        return $this->sessionIndex?->isEmpty() === false;
     }
 
     /**

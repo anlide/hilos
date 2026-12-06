@@ -374,9 +374,10 @@ process did not decide — an incoming sync or a snapshot. Their point mutations
 run inside `SourceChangeBus::whileApplyingRemote()`: announcements repair local
 views, but the outbound subscriber does not send them back to the network. The
 snapshot's whole-collection `clear()` stays silent and its caller clears the
-view cache explicitly. The row array `$this->states` belongs to `RtStates`
-alone: a concrete collection narrows a lookup by reading it, and writing it is
-what `add()`, `remove()` and `clear()` are for.
+view cache explicitly. `RtStates` owns the ordered row backing. A concrete
+collection narrows a lookup with `filterStates()`. Changes to membership go
+through `add()`, `remove()` and `clear()`. A snapshot import builds a backing
+in portions and installs it together with its selector and marks.
 
 Unmounted stores are outside that list. `HilosConnections::forUser()` builds a
 detached copy with `$stateCollection::init()` and fills it row by row: it holds

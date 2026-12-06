@@ -6,7 +6,13 @@ namespace Hilos\TruthSource;
 
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\RtMetadataRead;
+use Hilos\Core\Daemon\RtReplicaCohort;
+use Hilos\Core\Daemon\RtReplicaCohortRead;
+use Hilos\Core\Daemon\RtReplicaLossEpoch;
+use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Runtime\RtStaleness;
+use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use WeakReference;
 
 /**
@@ -61,6 +67,18 @@ final class RtReplicaOriginMap
     private int $collectionSequence = 0;
 
     private int $rowSequence = 0;
+
+    /** @var array<string, RtReplicaCohort> Revisioned admissions beside the live ordered reverse index */
+    private array $cohorts = [];
+
+    /** @var array<string, RtReplicaLossEpoch> Current open freshness episode of each origin */
+    private array $epochs = [];
+
+    /** @var array<string, RtReplicaLossEpoch> Router replicas, whose exact session can freeze the subject instead */
+    private array $routerEpochs = [];
+
+    /** @var array<string, RtStalenessBacking<RtReplicaLossEpoch>> Row freshness separately from origin membership */
+    private array $rowEpochs = [];
 
     /** @var array<string, WeakReference<RtReplicaConfirmation>> Only retained receipts keep these ordering tokens alive */
     private array $confirmations = [];
@@ -138,6 +156,11 @@ final class RtReplicaOriginMap
                 $this->rowsNeedingSort[$originNodeId][$collectionKey] = true;
             }
             $this->rowsByNode[$originNodeId][$collectionKey][$position] = $stateId;
+            ($this->cohorts[$originNodeId] ??= new RtReplicaCohort())->add($collectionKey, $stateId);
+            RtStaleness::keepReplicaMoment($this, $collectionKey, $stateId);
+            $epoch = $this->openEpoch($originNodeId, $collectionKey);
+            ($this->rowEpochs[$collectionKey] ??= new RtStalenessBacking())->write($stateId, $epoch);
+            RtStaleness::changeFreshnessOrigin($this, $collectionKey, $stateId, $epoch);
         }
     }
 
@@ -155,11 +178,89 @@ final class RtReplicaOriginMap
         }
         $position = $this->rowPositions[$collectionKey][$stateId];
         $this->removeNodeRow($nodeId, $collectionKey, $position);
+        RtStaleness::forgetReplicaMoment($this, $collectionKey);
+        $this->rowEpochs[$collectionKey]->write($stateId, null);
+        RtStaleness::changeFreshnessOrigin($this, $collectionKey, $stateId, null);
         unset($this->byCollection[$collectionKey][$stateId], $this->rowPositions[$collectionKey][$stateId],
             $this->rowAdmissions[$collectionKey][$stateId]);
         if ($this->byCollection[$collectionKey] === []) {
             unset($this->byCollection[$collectionKey], $this->rowPositions[$collectionKey],
-                $this->collectionPositions[$collectionKey], $this->rowAdmissions[$collectionKey]);
+                $this->collectionPositions[$collectionKey], $this->rowAdmissions[$collectionKey], $this->rowEpochs[$collectionKey]);
+        }
+    }
+
+    /**
+     * @param string $nodeId Exact departed session's node
+     * @return RtReplicaCohortRead Original collection and row membership even if ownership subsequently changes
+     */
+    public function captureCohort(string $nodeId): RtReplicaCohortRead
+    {
+        return ($this->cohorts[$nodeId] ?? null)?->capture() ?? new RtReplicaCohortRead();
+    }
+
+    /**
+     * @param string $nodeId Exact departed session's node
+     * @param float $at Local loss moment
+     * @param int $revision Process staleness revision of this loss
+     * @param bool $routerSubjectOnly Whether router freshness comes from the exact session's subject row
+     */
+    public function sealLossEpoch(string $nodeId, float $at, int $revision, bool $routerSubjectOnly): void
+    {
+        ($this->epochs[$nodeId] ?? null)?->seal($at, $revision);
+        unset($this->epochs[$nodeId]);
+        if (!$routerSubjectOnly && isset($this->routerEpochs[$nodeId])) {
+            $this->routerEpochs[$nodeId]->seal($at, $revision);
+            unset($this->routerEpochs[$nodeId]);
+        }
+    }
+
+    /**
+     * @param string $collection Collection whose marks were cut
+     * @return ?RtMetadataRead<RtReplicaLossEpoch> Original episodes of its current origin admissions
+     */
+    public function captureEpochs(string $collection): ?RtMetadataRead
+    {
+        return ($this->rowEpochs[$collection] ?? null)?->capture();
+    }
+
+    /**
+     * @param string $collection Replica collection whose physical moments are about to change
+     * @return bool Whether it still holds any replica admission
+     */
+    public function hasReplicaRows(string $collection): bool
+    {
+        return isset($this->rowEpochs[$collection]) && !$this->rowEpochs[$collection]->isEmpty();
+    }
+
+    /**
+     * @param string $collection Original collection of the replica
+     * @param string $id Exact replica row
+     * @return ?RtReplicaLossEpoch Current freshness episode
+     */
+    public function epoch(string $collection, string $id): ?RtReplicaLossEpoch
+    {
+        return ($this->rowEpochs[$collection] ?? null)?->current($id);
+    }
+
+    /**
+     * @return list<string> Collections with current replica admissions
+     */
+    public function replicaCollections(): array
+    {
+        return array_map(strval(...), array_keys($this->rowEpochs));
+    }
+
+    /**
+     * @param string $collection Collection whose row has just thawed
+     * @param string $id Exact confirmed replica
+     */
+    public function renewEpoch(string $collection, string $id): void
+    {
+        $node = $this->nodeOfRow($collection, $id);
+        if ($node !== null && $this->epoch($collection, $id)?->at !== null) {
+            $epoch = $this->openEpoch($node, $collection);
+            $this->rowEpochs[$collection]->write($id, $epoch);
+            RtStaleness::changeFreshnessOrigin($this, $collection, $id, $epoch);
         }
     }
 
@@ -229,12 +330,27 @@ final class RtReplicaOriginMap
     }
 
     /**
+     * @param string $node Origin of the confirmation
+     * @param string $collection Replica collection
+     * @return RtReplicaLossEpoch Open episode awaiting the origin's next applicable exact loss
+     */
+    private function openEpoch(string $node, string $collection): RtReplicaLossEpoch
+    {
+        if ($collection === StateHilosClusterNode::RT_COLLECTION) {
+            return $this->routerEpochs[$node] ??= new RtReplicaLossEpoch();
+        }
+
+        return $this->epochs[$node] ??= new RtReplicaLossEpoch();
+    }
+
+    /**
      * @param string $nodeId Previous origin losing this row
      * @param string $collectionKey Collection retaining its original outer position
      * @param int $position Original row position being removed from this origin
      */
     private function removeNodeRow(string $nodeId, string $collectionKey, int $position): void
     {
+        $this->cohorts[$nodeId]->remove($collectionKey, $this->rowsByNode[$nodeId][$collectionKey][$position]);
         unset($this->rowsByNode[$nodeId][$collectionKey][$position]);
         if ($this->rowsByNode[$nodeId][$collectionKey] !== []) {
             return;
@@ -243,7 +359,8 @@ final class RtReplicaOriginMap
             $this->collectionsByNode[$nodeId][$this->collectionPositions[$collectionKey]]);
         if ($this->rowsByNode[$nodeId] === []) {
             unset($this->rowsByNode[$nodeId], $this->collectionsByNode[$nodeId],
-                $this->rowsNeedingSort[$nodeId], $this->collectionsNeedingSort[$nodeId]);
+                $this->rowsNeedingSort[$nodeId], $this->collectionsNeedingSort[$nodeId], $this->cohorts[$nodeId],
+                $this->epochs[$nodeId], $this->routerEpochs[$nodeId]);
         } elseif (($this->rowsNeedingSort[$nodeId] ?? null) === []) {
             unset($this->rowsNeedingSort[$nodeId]);
         }

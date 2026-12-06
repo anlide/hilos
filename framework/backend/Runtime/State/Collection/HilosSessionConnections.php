@@ -33,8 +33,7 @@ abstract class HilosSessionConnections extends HilosConnections
             return [];
         }
 
-        return array_filter(
-            $this->states,
+        return $this->filterStates(
             static fn(HilosSessionConnection $connection): bool => $connection->sessionToken === $sessionToken,
         );
     }
@@ -49,8 +48,7 @@ abstract class HilosSessionConnections extends HilosConnections
      */
     public function findAllOnLanguage(int $languageId): array
     {
-        return array_filter(
-            $this->states,
+        return $this->filterStates(
             static fn(HilosSessionConnection $connection): bool => $connection->languageId === $languageId,
         );
     }

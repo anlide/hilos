@@ -11,6 +11,8 @@ use ReflectionFunction;
 use ReflectionMethod;
 use ReflectionProperty;
 use Random\RandomException;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
@@ -33,7 +35,6 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
@@ -108,7 +109,7 @@ final class PeerSessionResumeTest extends TestCase
 
     public function testRedialReplaysOnlyTheMissingSuffixBeforeBootstrap(): void
     {
-        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
+        $this->network->within('a', fn () => PeerSourceInterestFrames::publish($this->network->server('a'), ['orders'], []));
         $first = $this->network->link('a', 'b');
         $this->network->run();
         $first->cutAfter('a', count($first->deliveredFrames('a')) + 2);
@@ -132,7 +133,7 @@ final class PeerSessionResumeTest extends TestCase
         }
         self::assertSame(['1', '2', '3', '4', '5'], $this->delivered);
         $lines = $second->deliveredFrames('a');
-        self::assertSame(['peer_hello', 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_source_interest'],
+        self::assertSame(['peer_hello', 'peer_db_sync', 'peer_db_sync', 'peer_db_sync', 'peer_protected_mode_node_report'],
             array_map(ScriptedPeerTransport::frameType(...), array_slice($lines, 0, 5)));
         $replayed = [];
         foreach ($lines as $line) {
@@ -146,7 +147,7 @@ final class PeerSessionResumeTest extends TestCase
 
     public function testAcceptorResumesAFullWindowAcrossTwoWriterCuts(): void
     {
-        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
+        $this->network->within('a', fn () => PeerSourceInterestFrames::publish($this->network->server('a'), ['orders'], []));
         $first = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
         $this->network->run();
         $sender = $this->session('a', 'b');
@@ -163,7 +164,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertTrue($second->isCut());
         self::assertNull($sender->session->endReason());
         self::assertNull($sender->link());
-        self::assertSame($last + 1, $sender->session->counters()->sent);
+        self::assertSame($last, $sender->session->counters()->sent);
         self::assertSame($last, $sender->session->writtenThrough());
         self::assertSame($prefix, $sender->session->counters()->acknowledged);
         self::assertSame([], $this->delivered);
@@ -173,7 +174,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame($sender, $this->session('a', 'b'));
         self::assertFalse($third->isCut());
         self::assertSame($ids, $this->delivered);
-        $this->assertWindowAndBootstrap($third, $prefix, count($ids), ['peer_source_interest', 'peer_source_interest']);
+        $this->assertWindowAndBootstrap($third, $prefix, count($ids), []);
     }
 
     public function testDialerWithAFullResendWindowCanAnswerThePeerBootstrap(): void
@@ -182,20 +183,21 @@ final class PeerSessionResumeTest extends TestCase
         $sink = $this->createStub(RtSyncSink::class);
         $answers = [];
         $sink->method('answerSourceInterest')->willReturnCallback(
-            function (string $nodeId, array $added, int $number) use ($server, &$answers): void {
-                $server->sendSourceInterestAnswered($nodeId, $number);
+            function (PeerNodeSession $peer, array $added, int $number) use ($server, &$answers): void {
+                $server->sendSourceInterestAnswered($peer, $number, []);
                 $session = $this->session('a', 'b')->session;
                 $answers[] = [$session->counters()->acknowledged, $session->writtenThrough(), $session->counters()->sent];
             },
         );
         $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
-        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 1));
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders'], []));
         $first = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
         $this->network->run();
         $sender = $this->session('a', 'b');
         $prefix = $sender->session->writtenThrough();
         $ids = $this->cutWithFullResendWindow($first, 'b');
         $answers = [];
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders', 'next'], []));
         $second = $this->network->link('a', 'b', self::WINDOW_PART_BYTES);
         $this->network->run();
 
@@ -258,7 +260,7 @@ final class PeerSessionResumeTest extends TestCase
     /** The numbered wire suffix crosses the FIFO cap while the raw payloads leave bootstrap room. */
     public function testReplayAcrossTheNativeBufferLimitDrainsBeforeBootstrap(): void
     {
-        $this->network->within('a', fn () => $this->network->server('a')->announceSourceInterest(['orders'], [], 1));
+        $this->network->within('a', fn () => PeerSourceInterestFrames::publish($this->network->server('a'), ['orders'], []));
         $frames = $this->sessionFrameBudget() * 4;
         $freeBytes = 2048;
         $first = $this->network->link('a', 'b', $this->socketBufferLimit());
@@ -335,7 +337,12 @@ final class PeerSessionResumeTest extends TestCase
         $types = array_map(ScriptedPeerTransport::frameType(...), $second->deliveredFrames('a'));
         self::assertSame('peer_welcome', $types[0]);
         self::assertSame(array_fill(0, $frames, PeerDbSyncDTO::MESSAGE_TYPE), array_slice($types, 1, $frames));
-        self::assertContains('peer_source_interest', array_slice($types, 1 + $frames));
+        foreach (array_slice($second->deliveredFrames('a'), 1 + $frames) as $wire) {
+            $frame = PeerDTO::fromWire($wire);
+            if ($frame instanceof PeerTopicChangeDTO) {
+                self::assertNotSame(PeerTopicName::SourceInterest, $frame->topic);
+            }
+        }
         self::assertNotContains('peer_topic_snapshot', $types);
         self::assertSame($sender->session->writtenThrough(), $sender->session->counters()->acknowledged);
     }
@@ -536,9 +543,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame([
             PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $prefix->toJson())),
             PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 1, $ack, $this->fact('b-missing', origin: 'b')->toJson())),
-            PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 2, $ack, (new PeerSourceInterestDTO('b', [], [], 0))->toJson())),
             (new PeerSessionAckDTO($ack))->toJson(),
-            (new PeerSessionAckDTO($ack + 1))->toJson(),
             (new PeerProtectedModeNodeReportDTO(null, null, null, null, null))->toJson(),
         ], array_slice($new->deliveredFrames('b'), 1));
         self::assertSame([], $this->network->membership('a')->left);

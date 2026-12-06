@@ -41,6 +41,7 @@ use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
@@ -91,6 +92,7 @@ use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Pages\PageCatalogConstants;
 use Hilos\Files\HilosFiles;
 use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -530,12 +532,20 @@ final class AdminProductPageTest extends AdminProductsPageEnvironment
             // The worker publishes replica rows before marking the source ready. Use those two
             // steps directly because the staged snapshot publisher cannot run in a rollback scope.
             $apply = new ReflectionMethod(WorkerManager::class, 'handleRtSyncMessage');
+            $wereFrozen = RtStaleness::cut($source);
             RtWorkDriver::runSynchronously($apply->invoke($worker, new RtSyncCreatedSignalData($source, $slug, [
                 ProductViewerCount::slug => $slug,
                 ProductViewerCount::productId => $this->bulbs,
                 ProductViewerCount::viewerCount => 3,
             ])));
-            new ReflectionMethod(WorkerManager::class, 'publishRtSnapshotMarks')->invoke($worker, $source, [], []);
+            $finishPublication = new ReflectionMethod(WorkerManager::class, 'finishRtSnapshotPublication');
+            RtWorkDriver::runSynchronously($finishPublication->invoke(
+                $worker,
+                $source,
+                null,
+                $wereFrozen,
+                new RtStalenessBacking(),
+            ));
             self::releaseParkedWorkerFrames($worker);
 
             $cards = $this->sentCards(self::ADMIN_KEY);

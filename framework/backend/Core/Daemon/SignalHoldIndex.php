@@ -85,6 +85,25 @@ final class SignalHoldIndex
     }
 
     /**
+     * @param int $before Exclusive upper bound
+     * @return ?int Last current identity strictly below the bound
+     */
+    public function predecessor(int $before): ?int
+    {
+        $node = $this->root;
+        $identity = null;
+        while ($node !== null) {
+            if ($node->identity < $before) {
+                $identity = $node->identity;
+                $node = $node->right;
+            } else {
+                $node = $node->left;
+            }
+        }
+        return $identity;
+    }
+
+    /**
      * Each successor search follows O(log live identities) scalar branches. Deleted hash slots
      * cannot hide an unbounded walk inside next(), and canceled cursors retain no tree snapshot.
      *

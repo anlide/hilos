@@ -6,12 +6,16 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -19,11 +23,14 @@ use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
@@ -162,6 +169,66 @@ final class PeerSignalOutcomeTest extends TestCase
             new PeerRequestOutcome(DeliveryOutcome::Unknown),
             new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
         ], $this->outcomes);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAddressedPageOutcomeIsSettledAtTheFirstWriterOrReportedUnwritten(bool $written): void
+    {
+        $held = $this->session('a', 'b');
+        $this->pipe->hold('a');
+        if (!$written) {
+            $this->pipe->cut();
+            $this->network->run();
+        }
+        $reply = new PeerFrameReply(
+            PeerClientSignalDTO::MESSAGE_TYPE,
+            fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
+            fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::Unknown),
+        );
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'reader'), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::DELIVERY_COMPLETE), new WebSocketSignalData(new DeliveryCompleteSignalData('room', 'tab:1'),
+                targetAcceptKey: 'tab'));
+        $server = $this->network->server('a');
+        self::assertSame(PeerSendAdmission::Accepted, $this->network->within('a', fn () =>
+            $server->sendPageOutcomeToClientNode('b', 'tab', $signal, null, $reply, static fn (): bool => true)));
+        $position = $held->session->counters()->sent;
+        $this->network->run();
+        self::assertSame($written, $held->session->writtenThrough() === $position);
+        if ($written) {
+            $this->pipe->cut();
+            $this->network->run();
+        } else {
+            self::assertSame([], $this->outcomes);
+        }
+        $this->network->outlast('a', 'b');
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome($written ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered)], $this->outcomes);
+    }
+
+    public function testPageHandoffRelayStillOwnsItsOutcomeBeforeItsRtTurnTakesAPosition(): void
+    {
+        $held = $this->session('a', 'b');
+        $server = $this->network->server('a');
+        $server->setRtSyncStreamWake(static function (): void {});
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $reply = new PeerFrameReply(
+            PeerSignalDTO::MESSAGE_TYPE,
+            fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
+            fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::Unknown),
+        );
+        $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName('room'), new WebSocketPageSubscribeSignalDTO('tab', 'room', deliveryId: 'tab:1'));
+        $before = $held->session->counters()->sent;
+        self::assertSame(PeerSendAdmission::Accepted, $this->network->within('a', fn () =>
+            $server->sendPageRelayToNode('b', 'reader', '5', $signal, $reply, static fn (): bool => true)));
+        self::assertSame($before, $held->session->counters()->sent);
+        self::assertSame([], $this->outcomes);
+        $this->pipe->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->run();
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
     }
 
     public function testSessionRefusesAPermittedTurnWhenItsReconnectWindowHasElapsed(): void

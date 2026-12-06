@@ -137,7 +137,7 @@ final class PeerRequestOutcomeFrameTest extends TestCase
 
     public function testOutcomeFollowsTheControlReplyAfterWrites(): void
     {
-        $reply = new PeerSourceInterestAnsweredDTO('node-2', 1);
+        $reply = PeerSourceInterestAnsweredDTO::forVersion('node-2', 1, []);
         $delivery = new PeerRequestOutcomeDTO(17, DeliveryOutcome::Done, reply: $reply)->frameDelivery();
         $this->assertSame(DeliveryClass::Reliable, $delivery->deliveryClass);
         $this->assertSame(PeerLane::Control, $delivery->lane);

@@ -5,18 +5,23 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Generator;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Placement\PlacementState;
@@ -26,6 +31,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
+use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDelivery;
@@ -34,6 +40,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
+use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\State\Item\HilosSessionRotation;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
@@ -47,6 +54,7 @@ use Hilos\TruthSource\RtReplicaOriginMap;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use SplQueue;
 
 /**
  * The RT stream of a node session through a change of connection, on real peer servers over scripted
@@ -56,8 +64,7 @@ use RuntimeException;
  * went arrives in the order the old connection carried it: the writes ahead of the numbered frame sent
  * behind them, and a frame that waited behind a write still behind it.
  *
- * A cut still takes the node away until its session resumes, and the handshake of the connection that
- * resumes it still hands snapshots over; neither is this case's subject, and the sinks here hand none.
+ * The session retains interest and pending work while a cut leaves it without a writer.
  */
 final class PeerSessionRtStreamTest extends TestCase
 {
@@ -66,7 +73,7 @@ final class PeerSessionRtStreamTest extends TestCase
     private const string COLLECTION = 'orders';
 
     /** @var int Number of b's announcement of what it reads */
-    private const int ANNOUNCEMENT = 7;
+    private const int ANNOUNCEMENT = 2;
 
     private const string AGENT_TYPE = 'reader';
 
@@ -90,8 +97,8 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->network->addNode('b');
         $this->network->within('a', function (): void {
             $sink = $this->createStub(RtSyncSink::class);
-            $sink->method('answerSourceInterest')->willReturnCallback(function (string $nodeId, array $added, int $announcement): void {
-                $this->interestsAnswered[] = ['answerSourceInterest', $nodeId, $added, $announcement];
+            $sink->method('answerSourceInterest')->willReturnCallback(function (PeerNodeSession $session, array $added, int $announcement): void {
+                $this->interestsAnswered[] = ['answerSourceInterest', $session->nodeId, $added, $announcement];
             });
             Hilos::$cluster->registerRtSyncSink($sink);
         });
@@ -114,7 +121,7 @@ final class PeerSessionRtStreamTest extends TestCase
                 $this->applied[] = 'db ' . $signal->data->idString;
             });
             Hilos::$cluster->registerDbSyncSink($db);
-            $this->network->server('b')->announceSourceInterest([self::COLLECTION], [], self::ANNOUNCEMENT);
+            PeerSourceInterestFrames::publish($this->network->server('b'), [self::COLLECTION], []);
         });
     }
 
@@ -158,8 +165,7 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->assertAnsweredWithoutLoss([$first, $second], 1);
         self::assertSame([], $this->session('b', 'a')->rtSyncStream()->heldRows(self::COLLECTION));
         $this->assertNoSnapshotTraffic([$first, $second]);
-        self::assertSame([['answerSourceInterest', 'b', [], self::ANNOUNCEMENT]], $this->interestsAnswered,
-            'The repeat of what b reads adds nothing and is owed nothing: the replacement lost no write and no snapshot');
+        self::assertSame([], $this->interestsAnswered, 'The same session keeps its accepted interest across a replacement');
         self::assertTrue($stream->isIdle());
         self::assertSame([], $this->network->membership('a')->left);
         self::assertSame([], $this->network->membership('b')->left);
@@ -498,19 +504,95 @@ final class PeerSessionRtStreamTest extends TestCase
         self::assertCount(2, $told, 'A wait ended is never told again');
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheQueryWaitsForInterestAndKeepsItsOriginalSession(bool $restart): void
+    {
+        $this->network->link('b', 'a');
+        $this->network->run();
+        $original = $this->session('a', 'b');
+        $server = $this->network->server('a');
+        $queue = new SplQueue();
+        $server->setSourceInterestDelivery(static function (Closure $work) use ($queue): void {
+            $queue->enqueue($work(new SignalDispatch(null, static function (): Generator {
+                yield from [];
+            })));
+        });
+        $seen = [];
+        $this->network->within('a', function () use (&$seen): void {
+            $sink = $this->createStub(RtSyncSink::class);
+            $sink->method('answerSourceInterest')->willReturnCallback(static function () use (&$seen): void {
+                $seen[] = 'interest';
+            });
+            $sink->method('answerRtSnapshotQuery')->willReturnCallback(static function (PeerNodeSession $session) use (&$seen): Generator {
+                $seen[] = $session;
+                yield;
+            });
+            Hilos::$cluster->registerRtSyncSink($sink);
+        });
+        $this->network->within('b', function (): void {
+            $server = $this->network->server('b');
+            PeerSourceInterestFrames::publish($server, [self::COLLECTION, 'new-collection'], []);
+            self::assertTrue($server->sendToNode('a', new PeerRtSnapshotQueryDTO('b', ['new-collection'])));
+        });
+        $this->network->run();
+        self::assertSame([], $seen, 'The topic change is still waiting in the receive FIFO');
+
+        if ($restart) {
+            $this->network->restart('b');
+        }
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $current = $this->session('a', 'b');
+        $this->network->within('a', static function () use ($queue): void {
+            while (!$queue->isEmpty()) {
+                foreach ($queue->dequeue() as $_) {
+                }
+            }
+        });
+
+        if ($restart) {
+            self::assertNotSame($original, $current);
+            self::assertNotContains($original, $seen);
+            self::assertNotContains($current, $seen);
+        } else {
+            self::assertSame($original, $current);
+            self::assertSame(['interest', $original], $seen);
+        }
+    }
+
+    public function testAnOfferWaitsForTheStreamAcrossACut(): void
+    {
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $this->network->within('b', function (): void {
+            Hilos::$cluster->rtSyncSink()->method('applyRemoteRtReplicaOffer')->willReturnCallback(function (): void {
+                $this->applied[] = 'offer';
+            });
+        });
+        $first->hold('b');
+        $this->write($this->session('a', 'b')->rtSyncStream(), self::COLLECTION, 'large', $this->largeRow());
+        $this->send(new PeerRtReplicaOfferDTO('a', self::COLLECTION, ['offered' => ['id' => 'offered']]));
+        $this->network->run();
+        $first->cut();
+        $this->network->run();
+        self::assertSame([], $this->applied, 'The first link carried only the opening part');
+        $this->network->link('a', 'b');
+        $this->network->run();
+
+        self::assertSame(['rt large', 'offer'], $this->applied);
+    }
+
     /**
-     * The guard of a hand-over of RT areas is taken on the node's session and asked between the steps of the
-     * hand-over. A replacement of the session's link does not break it. A cut does, for good - also when the
-     * session has resumed on another link by the time the guard is asked: the handshake that resumed it handed
-     * everything over, and the rest of the old hand-over would only follow that out of turn.
+     * Ownership work can still queue snapshots while the session waits for a new writer.
      */
-    public function testAHandOverGuardFailsForGoodOnceItsSessionStoodWithoutAWriterBetweenTwoSteps(): void
+    public function testAnOwnershipRecipientSurvivesWriterLossUntilItsSessionEnds(): void
     {
         $first = $this->network->link('b', 'a');
         $this->network->run();
         $server = $this->network->server('a');
         $held = $this->session('a', 'b');
-        $guard = $this->network->within('a', static fn () => $server->nodeSessionGuard('b'));
+        $guard = $this->network->within('a', static fn () => $server->sourceInterestSessionGuard($held));
         self::assertTrue($guard());
 
         $second = $this->network->link('a', 'b');
@@ -522,11 +604,21 @@ final class PeerSessionRtStreamTest extends TestCase
         $second->cut();
         $this->network->run();
         self::assertNull($held->link());
-        $this->network->link('a', 'b');
+        self::assertTrue($guard());
+        self::assertSame([$held], $server->rtSnapshotSessions());
+        self::assertSame(PeerSendAdmission::Accepted, $this->network->within('a', static fn () =>
+            $server->streamRtSnapshotToSession($held, self::COLLECTION, RtSnapshotScope::whole(), false)));
+        $resumed = $this->network->link('a', 'b');
         $this->network->run();
         self::assertSame($held, $this->session('a', 'b'), 'The same session resumed on another link');
         self::assertNotNull($held->writer());
-        self::assertFalse($guard(), 'It stood without a writer since the guard was taken, though it has one again');
+        self::assertTrue($guard());
+        self::assertCount(1, $this->streamFrames($resumed, 'a'), 'The snapshot queued between writers is sent once');
+
+        $this->network->restart('b');
+        $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertNotSame($held, $this->session('a', 'b'));
         self::assertFalse($guard());
     }
 

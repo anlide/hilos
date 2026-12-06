@@ -135,10 +135,13 @@ final class PeerRtClaimsTopicTest extends TestCase
         $this->network->run();
         $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
-        self::assertSame([PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::RtClaims], array_column($snapshots, 'topic'));
-        self::assertSame(DeliveryClass::State, $snapshots[2]->frameDelivery()->deliveryClass);
-        self::assertSame(PeerLane::Control, $snapshots[2]->frameDelivery()->lane);
-        self::assertTrue(PeerLink::readsBehindRtWrites($snapshots[2]));
+        self::assertSame(
+            [PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::SourceInterest, PeerTopicName::RtClaims],
+            array_column($snapshots, 'topic'),
+        );
+        self::assertSame(DeliveryClass::State, $snapshots[3]->frameDelivery()->deliveryClass);
+        self::assertSame(PeerLane::Control, $snapshots[3]->frameDelivery()->lane);
+        self::assertTrue(PeerLink::readsBehindRtWrites($snapshots[3]));
 
         $claim = new PeerRtClaimEntry('owner', 'owner', null, ['rows']);
         $this->announce('a', [$claim]);
@@ -149,6 +152,36 @@ final class PeerRtClaimsTopicTest extends TestCase
             new PeerTopicChangeDTO(PeerTopicName::RtClaims, 2, new RtClaimsChange([$claim])),
             new PeerTopicChangeDTO(PeerTopicName::RtClaims, 3, new RtClaimsChange([])),
         ], $this->publications($pipe));
+    }
+
+    public function testIncomingClaimsPublishTheIndexWithEachAcceptedPicture(): void
+    {
+        $this->attachJudge();
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $this->drainJudge();
+        $server = $this->network->server('b');
+        [$session] = $server->rtSnapshotSessions();
+        $observed = [];
+        $sink = $this->createStub(RtClaimSink::class);
+        $sink->method('applyRemoteRtClaims')->willReturnCallback(static function () use ($server, $session, &$observed): void {
+            $observed[] = $server->freshRtClaimPicture($session);
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerRtClaimSink($sink));
+        $partial = array_map(static fn (int $number): string => 'partial-' . $number, range(1, 512));
+        $this->announce('a', [new PeerRtClaimEntry('owner', 'owner', null, ['rows', ...$partial], $partial)]);
+        $this->announce('a', [new PeerRtClaimEntry('owner', 'owner', null, ['labels'])]);
+        $this->network->run();
+        self::assertNull($server->freshRtClaimPicture($session));
+        $this->advanceRefusalEffect();
+        self::assertNull($server->freshRtClaimPicture($session));
+        self::assertSame([], $observed);
+
+        for ($batch = 0; $batch < 8 && count($observed) < 2; ++$batch) {
+            $this->drainJudge();
+        }
+        self::assertSame([['rows' => true], ['labels' => true]], array_column($observed, 'repairCollections'));
+        self::assertSame($observed[1], $server->freshRtClaimPicture($session));
     }
 
     public function testTheMissingChangeAndTheChangeWithoutAWriterReplayInOrder(): void

@@ -4,6 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Core\Daemon\RtCopyConfirmation;
+use Hilos\Core\Source\SourceChange;
+use ReflectionProperty;
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotOutcome;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
@@ -18,7 +25,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
@@ -120,37 +127,41 @@ final class PeerServerRtHandOverTest extends TestCase
         parent::tearDown();
     }
 
-    public function testACompletedHandshakeAsksTheDaemonToHandOverItsRt(): void
+    public function testTheInitialInterestPictureStartsTheHandOverForItsCollections(): void
     {
         $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $socket = $this->makeSocket();
-        $link = new PeerLink($socket, $server, $local, dialer: false, transport: new PlainSocketTransport($socket));
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
 
-        $server->onHandshakeComplete($link, NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []));
-
-        $this->assertSame(['node-b'], $sink->handedOverTo);
+        $this->assertSame([], $sink->interestsAnswered);
+        $this->feed($link, $far, PeerSourceInterestFrames::snapshot(['unitRows'], []));
+        $this->assertSame([['node-b', ['unitRows'], 1]], $sink->interestsAnswered);
     }
 
     /**
-     * The other direction of the same cue (HIL-823): the peer is asked for what this node holds
-     * nothing of, and asked after the hand-over rather than before it. The hand-over is the
-     * cheaper route to the same rows wherever an owner exists, and the answer to the request is
-     * filtered by the reader map the interest frame ahead of both fills in.
+     * The peer is asked for what this node holds nothing of after its interest picture.
+     * The picture tells the answering peer where to send the rows.
      */
     public function testACompletedHandshakeAlsoAsksThePeerForWhatThisNodeIsMissing(): void
     {
-        $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $socket = $this->makeSocket();
-        $link = new PeerLink($socket, $server, $local, dialer: false, transport: new PlainSocketTransport($socket));
-
-        $server->onHandshakeComplete($link, NodeIdentity::of('node-b', 'Node node-b', NodeRole::Master, []));
+        $sink = $this->registerSink($server);
+        PeerSourceInterestFrames::publish($server, ['unitRows'], []);
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
 
         $this->assertSame(['node-b'], $sink->askedOf);
-        $this->assertSame(['node-b'], $sink->handedOverTo, 'The hand-over is not replaced by the request');
+        $link->write();
+        $this->assertEquals([
+            PeerSourceInterestFrames::snapshot(['unitRows'], [], 2),
+            new PeerRtSnapshotQueryDTO('node-a', ['unitRows']),
+        ], array_slice($this->framesOf($far), -2));
+        $this->assertSame([], $sink->interestsAnswered);
     }
 
     /**
@@ -238,7 +249,7 @@ final class PeerServerRtHandOverTest extends TestCase
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
 
-        $this->feed($link, $far, new PeerRtSnapshotRequestDTO('node-b', 'unitRows'));
+        $this->feed($link, $far, new PeerRtSnapshotRequestDTO('node-b', 'unitRows', 1));
 
         $this->assertSame([['node-b', 'unitRows']], $sink->requested);
     }
@@ -258,7 +269,7 @@ final class PeerServerRtHandOverTest extends TestCase
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
 
-        $this->feed($link, $far, new PeerRtSnapshotRequestDTO('node-c', 'unitRows'));
+        $this->feed($link, $far, new PeerRtSnapshotRequestDTO('node-c', 'unitRows', 1));
 
         $this->assertSame([], $sink->requested);
     }
@@ -271,7 +282,7 @@ final class PeerServerRtHandOverTest extends TestCase
      * @throws SocketException When the pair under test refuses the queued frames
      * @throws HilosException When a queued frame refuses to become wire input
      */
-    public function testAHeldRowAsksTheLinkedNodeForOneSnapshotUntilOneArrives(): void
+    public function testAHeldRowAsksTheNodeForOneSnapshotUntilTheRepairIsAnswered(): void
     {
         $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
@@ -308,10 +319,14 @@ final class PeerServerRtHandOverTest extends TestCase
         }
         $refused('9');
         $link->write();
+        $this->assertNotContains(PeerRtSnapshotRequestDTO::MESSAGE_TYPE, $this->frameTypesOf($far), 'A snapshot does not settle the repair');
+        $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 1, false));
+        $refused('10');
+        $link->write();
         $requests = array_values(array_filter($this->frameTypesOf($far), static fn (string $type): bool => $type
             === PeerRtSnapshotRequestDTO::MESSAGE_TYPE));
-        $this->assertSame([PeerRtSnapshotRequestDTO::MESSAGE_TYPE], $requests, 'The snapshot answered the request; a new hold asks again');
-        RtStaleness::clear('unitRows', ['7', '8', '9']);
+        $this->assertSame([PeerRtSnapshotRequestDTO::MESSAGE_TYPE], $requests, 'The exact repair was answered, so a new hold asks again');
+        RtStaleness::clear('unitRows', ['7', '8', '9', '10']);
     }
 
     /**
@@ -373,10 +388,12 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->assertSame(0, $requests(), 'The second canceled in a row by a write here is not asked for again');
         $this->assertStringContainsString("A write here canceled the RT snapshot of unitRows from node 'node-b' twice in a row:"
             . ' two owners of its area', $logged);
+        $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 1, false));
         $held('8');
         $this->assertSame(1, $requests(), 'The next event asks');
         $snapshot();
         $this->assertSame(0, $requests(), 'The run goes on while writes here cancel the snapshots asked');
+        $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 2, false));
         $held('9');
         $this->assertSame(1, $requests());
         $snapshot();
@@ -387,7 +404,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $sink->cancellations = [true];
         $snapshot();
         $this->assertSame(1, $requests(), 'A publication ends the run as well');
-        RtStaleness::clear('unitRows', ['7', '8', '9']);
+        RtStaleness::clear('unitRows', ['7', '8', '9', '10']);
     }
 
     /**
@@ -449,7 +466,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $link->write();
         $this->drain($far);
 
-        $server->sendRtReplicaOfferToNode('node-b', 'node-c', 'unitRows', ['7' => ['id' => '7']]);
+        $server->sendRtReplicaOfferToNode($link->nodeSession(), 'node-c', 'unitRows', ['7' => ['id' => '7']]);
         $link->write();
 
         $this->assertSame([], $this->frameTypesOf($far));
@@ -474,7 +491,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $link->write();
         $this->drain($far);
 
-        $server->sendRtReplicaOfferToNode('node-b', null, 'unitRows', ['7' => ['id' => '7']]);
+        $server->sendRtReplicaOfferToNode($link->nodeSession(), null, 'unitRows', ['7' => ['id' => '7']]);
         $link->write();
 
         $frames = $this->framesOf($far);
@@ -553,11 +570,9 @@ final class PeerServerRtHandOverTest extends TestCase
     }
 
     /**
-     * The second handshake with a peer already in the registry - a reconnect, or the third node
-     * this one had only heard about. It merges no membership change, so a hand-over waiting on
-     * that change would never happen; this one does.
+     * A membership notification alone does not start a source hand-over.
      */
-    public function testAHandshakeWithAPeerAlreadyKnownHandsOverAllTheSame(): void
+    public function testMembershipNotificationsDoNotStartAnRtHandOver(): void
     {
         $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
@@ -569,7 +584,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $server->onHandshakeComplete($link, $remote);
         $server->onHandshakeComplete($link, $remote);
 
-        $this->assertSame(['node-b', 'node-b'], $sink->handedOverTo);
+        $this->assertSame([], $sink->interestsAnswered);
     }
 
     /**
@@ -719,7 +734,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->attach($server, $link);
         $this->handshake($link, $far);
         $this->declareInterest($server, $link);
-        $server->onSourceInterestReceived($link, new PeerSourceInterestDTO('node-b', [], [], 1));
+        $server->onTopicChangeReceived($link, PeerSourceInterestFrames::change([], [], 2));
         $link->write();
         $this->drain($far);
 
@@ -741,10 +756,11 @@ final class PeerServerRtHandOverTest extends TestCase
         $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $socket = $this->makeSocket();
-        $link = new PeerLink($socket, $server, $local, dialer: false, transport: new PlainSocketTransport($socket));
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
 
-        $server->onSourceInterestReceived($link, new PeerSourceInterestDTO('node-b', ['unitRows'], [], 1));
+        $server->onTopicSnapshotReceived($link, PeerSourceInterestFrames::snapshot(['unitRows'], []));
 
         $this->assertSame([['node-b', ['unitRows'], 1]], $sink->interestsAnswered);
     }
@@ -761,14 +777,111 @@ final class PeerServerRtHandOverTest extends TestCase
         $sink = $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $socket = $this->makeSocket();
-        $link = new PeerLink($socket, $server, $local, dialer: false, transport: new PlainSocketTransport($socket));
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
 
-        $server->onSourceInterestReceived($link, new PeerSourceInterestDTO('node-b', ['unitRows'], [], 1));
+        $server->onTopicSnapshotReceived($link, PeerSourceInterestFrames::snapshot(['unitRows'], []));
         $sink->interestsAnswered = [];
-        $server->onSourceInterestReceived($link, new PeerSourceInterestDTO('node-b', ['unitRows'], [], 2));
+        $server->onTopicChangeReceived($link, PeerSourceInterestFrames::change(['unitRows'], ['db'], 2));
 
         $this->assertSame([['node-b', [], 2]], $sink->interestsAnswered, 'Answered, with nothing to hand over');
+    }
+
+    public function testTheInterestFilterStaysStaleAfterAGapUntilANewSession(): void
+    {
+        $sink = $this->registerSink();
+        $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
+        $readers = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($server);
+
+        $this->feed($link, $far, PeerSourceInterestFrames::snapshot(['unitRows'], ['settings']));
+        $this->assertTrue($readers->holds('node-b', SourceChange::KIND_RT, 'unitRows'));
+        $this->assertTrue($readers->holds('node-b', SourceChange::KIND_DB, 'settings'));
+
+        $this->feed($link, $far, PeerSourceInterestFrames::change(['unitRows'], ['settings'], 3));
+        $this->feed($link, $far, PeerSourceInterestFrames::change(['unitRows'], ['settings'], 2));
+        $this->feed($link, $far, PeerSourceInterestFrames::snapshot(['unitRows'], ['settings'], 3));
+        $this->assertFalse($readers->holds('node-b', SourceChange::KIND_RT, 'unitRows'));
+        $this->assertFalse($readers->holds('node-b', SourceChange::KIND_DB, 'settings'));
+        $this->assertSame([['node-b', ['unitRows'], 1]], $sink->interestsAnswered);
+
+        $link->close();
+        PeerTestSession::outlast($server, 'node-b');
+        [$next, $nextFar] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $next);
+        $this->handshake($next, $nextFar);
+        $this->feed($next, $nextFar, PeerSourceInterestFrames::snapshot(['unitRows'], ['settings']));
+        $this->assertTrue($readers->holds('node-b', SourceChange::KIND_RT, 'unitRows'));
+        $this->assertTrue($readers->holds('node-b', SourceChange::KIND_DB, 'settings'));
+    }
+
+    public function testLiveAdmissionRefusalKeepsTheVersionDebt(): void
+    {
+        $confirmation = new RtCopyConfirmation();
+        $confirmation->awaitPeers(true);
+        $sink = $this->createMock(RtSyncSink::class);
+        $sink->method('addressSourceInterest')->willReturnCallback($confirmation->address(...));
+        $sink->expects(self::once())->method('refuseSourceInterest')->willReturnCallback(
+            static function (PeerNodeSession $session, int $version, array $collections) use ($confirmation): Generator {
+                yield from $confirmation->noteAnsweredDelivery($session, $version, $collections, admissionRefused: true);
+            },
+        );
+        Hilos::$cluster->registerRtSyncSink($sink);
+        $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
+        $link->write();
+        $this->drain($far);
+
+        // A nonfinite value accidentally retained in the local DB list fails JSON packing.
+        $collection = 'unitRows';
+        $server->announceSourceInterest(
+            new SourceInterestPicture([$collection], [NAN]),
+            static fn (?int $version) => $confirmation->announce([$collection], [$collection], $version),
+            static fn (int $version) => self::assertSame([], $confirmation->addressed($version)),
+        );
+        self::assertTrue($confirmation->isAwaited($collection));
+        self::assertSame(['node-b'], $server->linkedNodeIds());
+        $link->write();
+        self::assertSame('', $this->drain($far));
+    }
+
+    public function testTwoRepairsIssueDifferentIdsAndAnOlderAnswerCannotReleaseTheNewAttempt(): void
+    {
+        $this->registerSink();
+        $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
+        $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        [$link, $far] = $this->makeLinkedPair($server, $local);
+        $this->attach($server, $link);
+        $this->handshake($link, $far);
+        $link->write();
+        $this->drain($far);
+        $session = $link->nodeSession();
+        $session->requestRtSnapshot('unitRows');
+        $session->requestRtSnapshot('otherRows');
+        $session->requestRtSnapshotAgain('unitRows', false);
+        $link->write();
+
+        $requests = array_map(PeerDTO::fromWire(...), explode("\n", trim($this->drain($far))));
+        self::assertEquals([
+            new PeerRtSnapshotRequestDTO('node-a', 'unitRows', 1),
+            new PeerRtSnapshotRequestDTO('node-a', 'otherRows', 2),
+            new PeerRtSnapshotRequestDTO('node-a', 'unitRows', 3),
+        ], $requests);
+        $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 1, false));
+        $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 2, true));
+        $link->write();
+        $this->drain($far);
+        $session->requestRtSnapshot('unitRows');
+        $session->requestRtSnapshot('otherRows');
+        $link->write();
+        self::assertEquals(new PeerRtSnapshotRequestDTO('node-a', 'otherRows', 4), PeerDTO::fromWire(trim($this->drain($far))));
     }
 
     /**
@@ -786,7 +899,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->registerSink();
         $local = NodeIdentity::of('node-a', 'Node node-a', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $server->announceSourceInterest(['unitRows'], [], 1);
+        PeerSourceInterestFrames::publish($server, ['unitRows'], []);
 
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->attach($server, $link);
@@ -795,7 +908,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $link->write();
 
         $this->assertContains(
-            PeerSourceInterestDTO::MESSAGE_TYPE,
+            PeerTopicSnapshotDTO::MESSAGE_TYPE,
             $this->frameTypesOf($far),
             'A peer that linked up after the announcement hears it on its handshake',
         );
@@ -826,7 +939,7 @@ final class PeerServerRtHandOverTest extends TestCase
      */
     private function declareInterest(PeerServer $server, PeerLink $link): void
     {
-        $server->onSourceInterestReceived($link, new PeerSourceInterestDTO('node-b', ['unitRows'], [], 1));
+        $server->onTopicSnapshotReceived($link, PeerSourceInterestFrames::snapshot(['unitRows'], []));
     }
 
     /**
@@ -1007,13 +1120,15 @@ final class PeerServerRtHandOverTest extends TestCase
     /**
      * Registers a stand-in for the daemon's RT seam and hands it back.
      *
+     * @param ?PeerServer $queryTransport Transport to exercise for the initial query
      * @return RtSyncSink Sink recording the nodes it was asked to hand collections to
      */
-    private function registerSink(): RtSyncSink
+    private function registerSink(?PeerServer $queryTransport = null): RtSyncSink
     {
-        $sink = new class implements RtSyncSink {
-            /** @var list<string> Nodes this one was asked to hand its collections to */
-            public array $handedOverTo = [];
+        $sink = new class ($queryTransport) implements RtSyncSink {
+            public function __construct(private readonly ?PeerServer $queryTransport)
+            {
+            }
 
             /** @var list<string> Nodes this one was asked for what it is missing */
             public array $askedOf = [];
@@ -1065,6 +1180,11 @@ final class PeerServerRtHandOverTest extends TestCase
             public function captureRtSyncReceipt(string $originNodeId): RtReplicaConfirmation
             {
                 return new RtReplicaOriginMap()->captureConfirmation($originNodeId, new RtNodeSourceMap());
+            }
+
+            public function freezeRtSessionReplicas(PeerNodeSession $session, float $at): void
+            {
+                $session->confirmRtReplicaFreeze();
             }
 
             /** @var list<array{string, string}> Snapshot requests it was asked to answer, by node and collection */
@@ -1128,17 +1248,10 @@ final class PeerServerRtHandOverTest extends TestCase
              * @param string $nodeId Node that asked
              * @param string $collectionKey RT collection it asked about
              */
-            public function answerRtSnapshotRequest(string $nodeId, string $collectionKey): void
-            {
-                $this->requested[] = [$nodeId, $collectionKey];
-            }
-
-            /**
-             * @param string $nodeId Node this one can now reach
-             */
-            public function handOverRtSnapshots(string $nodeId): void
-            {
-                $this->handedOverTo[] = $nodeId;
+            public function answerRtSnapshotRequest(
+                PeerNodeSession $session, string $collectionKey, int $repairId, ?SignalDispatch $origin = null,
+            ): void {
+                $this->requested[] = [$session->nodeId, $collectionKey];
             }
 
             /**
@@ -1147,9 +1260,10 @@ final class PeerServerRtHandOverTest extends TestCase
              * @param int $announcement Number of the announcement
                      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
-            public function answerSourceInterest(string $nodeId, array $addedCollectionKeys, int $announcement, ?SignalDispatch $origin = null): void
-            {
-                $this->interestsAnswered[] = [$nodeId, $addedCollectionKeys, $announcement];
+            public function answerSourceInterest(
+                PeerNodeSession $session, array $addedCollectionKeys, int $version, ?SignalDispatch $origin = null,
+            ): void {
+                $this->interestsAnswered[] = [$session->nodeId, $addedCollectionKeys, $version];
             }
 
             /**
@@ -1157,48 +1271,103 @@ final class PeerServerRtHandOverTest extends TestCase
              * @param int $announcement Number of the announcement it answered
                      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
-            public function noteSourceInterestAnswered(string $nodeId, int $announcement, ?SignalDispatch $origin = null): void
+            public function noteSourceInterestAnswered(
+                PeerNodeSession $session, PeerSourceInterestAnsweredDTO $answer, ?SignalDispatch $origin = null,
+            ): void {
+                $this->answersNoted[] = [$session->nodeId, $answer->version];
+                if ($answer->repairId !== null) {
+                    $session->takeRtSnapshotRepair($answer->repairId)?->answer(
+                        $answer->refused ? PeerRtSnapshotOutcome::ProducerRefused : PeerRtSnapshotOutcome::Answered,
+                    );
+                }
+            }
+
+            public function addressSourceInterest(PeerNodeSession $session, int $version, array $collections, bool $snapshot): void
             {
-                $this->answersNoted[] = [$nodeId, $announcement];
+            }
+
+            public function beginSourceInterestSubscription(PeerNodeSession $session): void
+            {
+            }
+
+            public function finishSourceInterestSubscription(PeerNodeSession $session, SignalDispatch $dispatch): ?Generator
+            {
+                return null;
+            }
+
+            public function refuseSourceInterest(PeerNodeSession $session, int $version, array $collections): Generator
+            {
+                yield from [];
+            }
+
+            public function noteRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void
+            {
+            }
+
+            public function rtCopyConfirmation(): ?RtCopyConfirmation
+            {
+                return null;
+            }
+
+            public function noteRtInterestAdmissionProgress(
+                PeerNodeSession $session, string $collectionKey, bool $reconsideredRepair = false,
+            ): void
+            {
+            }
+
+            public function canQueryRtHolder(string $collectionKey, bool $evenHeld): bool
+            {
+                return true;
+            }
+
+            public function rtCopiesAvailableForQuery(array $collectionKeys): array
+            {
+                return $collectionKeys;
             }
 
             /**
-             * @param string $nodeId Node this one can now reach
+             * @param PeerNodeSession $session Exact recipient of the initial query
              */
-            public function askRtSnapshotsFromNode(string $nodeId): void
+            public function askRtSnapshotsFromNode(PeerNodeSession $session): void
             {
-                $this->askedOf[] = $nodeId;
+                $this->askedOf[] = $session->nodeId;
+                $this->queryTransport?->sendRtSnapshotQueryToNode($session, ['unitRows']);
             }
 
             /**
-             * @param string $nodeId Node that asked
+             * @param PeerNodeSession $session Exact session that asked
              * @param list<string> $collectionKeys RT collections it asked about
+             * @return Generator<int, void> The recorded query
              */
-            public function answerRtSnapshotQuery(string $nodeId, array $collectionKeys): void
+            public function answerRtSnapshotQuery(PeerNodeSession $session, array $collectionKeys): Generator
             {
-                $this->answered[] = [$nodeId, $collectionKeys];
+                $this->answered[] = [$session->nodeId, $collectionKeys];
+                yield;
             }
 
             /**
+             * @param PeerNodeSession $session Exact holder of the rows
              * @param string $originNodeId Id of the node that wrote these rows
              * @param string $collectionKey RT collection being topped up
              * @param array<string, array<string, mixed>> $rows Rows by state id
                      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
             public function applyRemoteRtReplicaOffer(
+                PeerNodeSession $session,
                 string $originNodeId,
                 string $collectionKey,
                 array $rows,
-        ?SignalDispatch $origin = null,
-    ): void {
+                ?SignalDispatch $origin = null,
+            ): void {
                 $this->offered[] = [$originNodeId, $collectionKey, $rows];
             }
 
             /**
              * @param string $nodeId Node that can no longer be reached
              * @param float $at Microtime of this node's clock when the link closed
+             * @param ?PeerNodeSession $ended Exact session that ended
              */
-            public function noteNodeUnreachable(string $nodeId, float $at): void
+            public function noteNodeUnreachable(string $nodeId, float $at, ?PeerNodeSession $ended = null): void
             {
                 $this->frozen[$nodeId] = $at;
             }

@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -36,15 +39,11 @@ interface RtSyncMesh
     public function broadcastRtSync(string $signalType, SignalDTO $signal, bool $partialOwner = false, ?SignalDispatch $origin = null): void;
 
     /**
-     * Names the nodes this one can hand something to right now.
+     * Captures the recipients of an ownership change, including sessions between writers.
      *
-     * Membership is the wrong answer here and the transport knows the right one: a node is a
-     * member from the moment a peer mentions it, which on a mesh of three is well before there
-     * is a link to it, and a frame sent then reaches nothing.
-     *
-     * @return list<string> Node ids behind a handshaked link, each named once
+     * @return list<PeerNodeSession> Exact live peer sessions
      */
-    public function linkedNodeIds(): array;
+    public function rtSnapshotSessions(): array;
 
     /**
      * Hands one area this node owns of an RT collection - the whole collection, or the rows or
@@ -72,14 +71,36 @@ interface RtSyncMesh
     ): void;
 
     /**
-     * Answers one node's announcement of what it reads, behind every write and snapshot this node
-     * streamed to it before: the node reads it as the word that the snapshots owed for the
-     * announcement are ahead of it.
-     *
-     * @param string $nodeId Node whose announcement is answered
-     * @param int $announcement Number of the announcement
+     * @param PeerNodeSession $session Exact recipient, including between writers
+     * @param string $collectionKey Collection being handed over
+     * @param RtSnapshotScope $scope Area this node owns
+     * @param bool $partialOwner Whether this node holds only part of the collection
+     * @param ?SignalDispatch $origin Causal operation
+     * @return PeerSendAdmission Whether the session took the snapshot
+     * @throws InvalidFormatException When a standalone row's set field is malformed
+     * @throws LogicException When the source's version pages have closed
      */
-    public function sendSourceInterestAnswered(string $nodeId, int $announcement): void;
+    public function streamRtSnapshotToSession(
+        PeerNodeSession $session,
+        string $collectionKey,
+        RtSnapshotScope $scope,
+        bool $partialOwner,
+        ?SignalDispatch $origin = null,
+    ): PeerSendAdmission;
+
+    /**
+     * @param PeerNodeSession $session Exact reader receiving the disposition
+     * @param int $version Reader interest version processed
+     * @param list<string> $refusedCollections Collections whose snapshots could not be taken
+     */
+    public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void;
+
+    /**
+     * @param PeerNodeSession $session Exact node that asked for the repair
+     * @param int $repairId Attempt that was served
+     * @param bool $refused Whether the snapshot could not be taken
+     */
+    public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void;
 
     /**
      * Asks one node for the collections this one holds nothing of.
@@ -90,10 +111,10 @@ interface RtSyncMesh
      * neighbours that hold every row of it. Sent on a completed handshake, addressed to the peer
      * that handshaked.
      *
-     * @param string $nodeId Node being asked
+     * @param PeerNodeSession $session Exact recipient after its interest picture
      * @param list<string> $collectionKeys RT collections this node holds nothing of, each named once
      */
-    public function sendRtSnapshotQueryToNode(string $nodeId, array $collectionKeys): void;
+    public function sendRtSnapshotQueryToNode(PeerNodeSession $session, array $collectionKeys): void;
 
     /**
      * Asks every linked node for the collections this one holds nothing of.
@@ -117,13 +138,13 @@ interface RtSyncMesh
      * node wrote itself name no origin and are signed by the transport, which is the only layer
      * that knows the local id — the same answer {@see RtReplicaOriginMap::nodeOfRow()} gives.
      *
-     * @param string $nodeId Node that asked for the collection
+     * @param PeerNodeSession $session Exact session that asked for the collection
      * @param ?string $originNodeId Node that wrote these rows, or null when this node wrote them
      * @param string $collectionKey RT collection the rows belong to
      * @param array<string, array<string, mixed>> $rows Rows by state id, as this node holds them
      */
     public function sendRtReplicaOfferToNode(
-        string $nodeId,
+        PeerNodeSession $session,
         ?string $originNodeId,
         string $collectionKey,
         array $rows,

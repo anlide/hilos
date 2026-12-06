@@ -17,6 +17,7 @@ enum PeerTopicName: string
     case BrowserConnections = 'browser_connections';
     case RtClaims = 'rt_claims';
     case RtClaimRefusals = 'rt_claim_refusals';
+    case SourceInterest = 'source_interest';
 
     /** @return class-string<PeerTopicPicture> The picture type on this topic */
     public function pictureClass(): string
@@ -27,6 +28,7 @@ enum PeerTopicName: string
             self::BrowserConnections => ConnectionsPicture::class,
             self::RtClaims => RtClaimsPicture::class,
             self::RtClaimRefusals => RtClaimRefusalsPicture::class,
+            self::SourceInterest => SourceInterestPicture::class,
         };
     }
 
@@ -39,6 +41,7 @@ enum PeerTopicName: string
             self::BrowserConnections => ConnectionsChange::class,
             self::RtClaims => RtClaimsChange::class,
             self::RtClaimRefusals => RtClaimRefusalsChange::class,
+            self::SourceInterest => SourceInterestChange::class,
         };
     }
 
@@ -60,7 +63,7 @@ enum PeerTopicName: string
             self::Membership => [PeerOrderGroup::Placement],
             self::Freeze => [PeerOrderGroup::ProtectedMode],
             self::RtClaimRefusals => [PeerOrderGroup::Agent],
-            self::BrowserConnections, self::RtClaims => [],
+            self::BrowserConnections, self::RtClaims, self::SourceInterest => [],
         };
     }
 }

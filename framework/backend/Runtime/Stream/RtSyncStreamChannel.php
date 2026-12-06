@@ -4,7 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\Stream;
 
+use Hilos\Core\Daemon\RtMetadataMap;
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalHoldIndex;
+use Hilos\Core\Daemon\RtStalenessBacking;
+use Hilos\Core\Daemon\RtStalenessRead;
 use Closure;
 use Generator;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -20,6 +25,7 @@ use LogicException;
 use Random\RandomException;
 use SplQueue;
 use Throwable;
+use WeakReference;
 
 /**
  * Both directions of the ordinary RT stream on one channel instance - a worker's link to its
@@ -130,11 +136,41 @@ final class RtSyncStreamChannel
      */
     private const int CLOSED_POSITIONS = self::WINDOW_OPERATIONS;
 
+    /** @var int A single detached thaw-ledger visit under process retirement */
+    private const int RETIRE_THAW_STEPS = 1;
+
     /** Stream id of this instance's sending direction */
     public readonly string $streamId;
 
     /** @var SplQueue<RtSyncStreamOperation|RtSyncStreamSnapshot> Operations taken and not begun */
     private SplQueue $outbox;
+
+    /** @var array<int, RtSyncStreamSnapshot> Cuts still open to metadata changes, by outgoing revision */
+    private array $unstartedSnapshots = [];
+
+    /** @var ?Closure(self): void Seals applicable replica loss cuts before an outgoing change */
+    private ?Closure $replicaFreezePreparation = null;
+
+    /** @var ?SplQueue<Closure(self): bool> Captured finite ranges awaiting loss reservation on this transport */
+    private ?SplQueue $replicaFreezeAdmissions = null;
+    private int $replicaFreezeAdmissionTail = 0;
+    private int $replicaFreezeAdmitted = 0;
+    private ?int $replicaFreezePumpTail = null;
+
+    /** @var ?RtMetadataMap<Closure(RtSyncStreamOperation|RtSyncStreamSnapshot): bool> Gates by loss position */
+    private ?RtMetadataMap $snapshotFreezeGuards = null;
+    private ?SignalHoldIndex $snapshotFreezePositions = null;
+    private ?int $lastCheckedFreeze = null;
+    private ?int $blockingFreeze = null;
+
+    /** @var ?SplQueue<Generator<int, void>> Unpacked worker notices blocking their original outgoing positions */
+    private ?SplQueue $freezeTurnPreparations = null;
+
+    /** Original worker's positions, allocated only on a master-to-worker link. */
+    private ?RtWorkerThawTurns $workerThawTurns = null;
+
+    private bool $workerOutgoingRetired = false;
+
     /** Revision of the last operation taken, which is that operation's position in the stream */
     private int $revision = 0;
     private ?RtSyncStreamEncoder $encoder = null;
@@ -143,12 +179,14 @@ final class RtSyncStreamChannel
     /** Revision of the operation the encoder cuts: the position its parts, or the skip in its place, go out under */
     private int $sendingRevision = 0;
     /**
-     * @var SplQueue<array{int, Closure(): void}> Frames of another kind not written yet, each with the revision of the
-     *      last operation taken before it, in the order the host wrote them
+     * @var SplQueue<array{0: int, 1: Closure, 2?: ?Closure(): bool, 3?: bool}> Host writes still waiting in turn order.
+     *      Prepared freezes have an admission predicate, and worker notices may spend the outgoing budget.
      */
     private SplQueue $behind;
     private int $sentPart = -1;
     private bool $awaitingNext = false;
+    /** Refused worker freeze notices owed before the current snapshot can send another part. */
+    private int $startedSnapshotHolds = 0;
     /**
      * @var array<int, int> Part each position written to its end waits an answer to, by revision, until it is
      *      answered: the final part of an operation sent whole, part zero of a skip
@@ -180,6 +218,8 @@ final class RtSyncStreamChannel
     private array $receipts = [];
     /** @var array<int, true> Positions accepted to their end - a final part, a skip - and not answered yet, by sequence */
     private array $unanswered = [];
+    /** @var array<int, array<string, RtStalenessBacking<float>>> Worker freeze notices received after accepted parts, by position */
+    private array $receivedFreezes = [];
     /**
      * @var array<int, RtSyncStreamFrame> Closing answer of each closed position among the last
      *      {@see self::CLOSED_POSITIONS} this end went past, by sequence
@@ -271,6 +311,10 @@ final class RtSyncStreamChannel
         ?SignalDispatch $origin = null,
     ): void
     {
+        if ($this->workerOutgoingRetired) {
+            return;
+        }
+        $this->observeReplicaFreezePreparation();
         // The revision is spent once the operation is built: the receiver waits for every position in turn.
         $this->outbox->enqueue(RtSyncStreamOperation::fromSignalData($data, $this->revision + 1, $originNodeId, $partialOwner));
         ++$this->revision;
@@ -286,7 +330,7 @@ final class RtSyncStreamChannel
      * @param RtSnapshotScope $scope Rows the snapshot covers
      * @param ?string $originNodeId Peer node the rows come from, or null on worker IPC
      * @param bool $partialOwner Whether the origin holds only part of the right over the collection
-     * @param array<string, float> $staleRows Moments this end's copy of rows froze, by id; only a master's stream to its
+     * @param array<string, float>|RtStalenessRead $staleRows Moments this end's copy of rows froze, by id; only a master's stream to its
      *     worker carries any
      * @param ?int $announcement Number of the worker's interest report the snapshot answers; only a master's stream
      *     to its worker carries one
@@ -301,40 +345,349 @@ final class RtSyncStreamChannel
         RtSnapshotScope $scope,
         ?string $originNodeId = null,
         bool $partialOwner = false,
-        array $staleRows = [],
+        array|RtStalenessRead $staleRows = [],
         ?int $announcement = null,
         ?SignalDispatch $origin = null,
     ): void {
+        if ($this->workerOutgoingRetired) {
+            return;
+        }
+        $this->observeReplicaFreezePreparation();
         // The revision is spent once the snapshot is cut: the receiver waits for every position in turn.
-        $this->outbox->enqueue(
-            RtSyncStreamSnapshot::cut($this->revision + 1, $collectionKey, $scope, $originNodeId, $partialOwner, $staleRows, $announcement),
+        $snapshot = RtSyncStreamSnapshot::cut(
+            $this->revision + 1, $collectionKey, $scope, $originNodeId, $partialOwner, $staleRows, $announcement,
         );
+        $this->outbox->enqueue($snapshot);
         ++$this->revision;
+        $this->unstartedSnapshots[$this->revision] = $snapshot;
         $this->wakeUp($origin);
     }
 
+    /** @return int Last position taken in this direction, whether written or still queued */
+    public function outgoingRevision(): int
+    {
+        return $this->revision;
+    }
+
     /**
-     * Includes an immediate freeze in snapshots whose first part has not left this link, without changing their row cuts.
+     * Includes a freeze in snapshots whose first part has not left this link, without changing their row cuts.
      *
      * @internal Only the master-to-worker sender carries freshness metadata.
      *
      * @param string $collectionKey Collection whose rows froze
      * @param array<string, float> $staleRows Effective moments of the announced rows, by id
+     * @param int $afterRevision Last position before these rows' thaw, or zero when no thaw separates the cut from the freeze
      * @throws LogicException When a queued snapshot has no sending cut
      */
-    public function includeStalenessInUnstartedSnapshots(string $collectionKey, array $staleRows): void
+    public function includeStalenessInUnstartedSnapshots(string $collectionKey, array $staleRows, int $afterRevision = 0): void
     {
         if ($staleRows === []) {
             return;
         }
         foreach ($this->outbox as $operation) {
-            if ($operation instanceof RtSyncStreamSnapshot && $operation->collectionKey === $collectionKey) {
+            if ($operation instanceof RtSyncStreamSnapshot && $operation->collectionKey === $collectionKey
+                && $operation->revision > $afterRevision) {
                 $operation->includeStaleRows($staleRows);
             }
         }
-        if ($this->sentPart < 0 && $this->sending instanceof RtSyncStreamSnapshot && $this->sending->collectionKey === $collectionKey) {
+        if ($this->sentPart < 0 && $this->sending instanceof RtSyncStreamSnapshot && $this->sending->collectionKey === $collectionKey
+            && $this->sending->revision > $afterRevision) {
             $this->sending->includeStaleRows($staleRows);
         }
+    }
+
+    /** @param ?Closure(self): void $prepare Original worker slot's outstanding replica loss preparations */
+    public function setReplicaFreezePreparation(?Closure $prepare): void
+    {
+        $this->replicaFreezePreparation = $prepare;
+    }
+
+    /** Seals original loss positions before an outgoing admission or continuation can move them. */
+    public function observeReplicaFreezePreparation(): void
+    {
+        $this->replicaFreezePreparation?->__invoke($this);
+    }
+
+    /** @param Closure(self): bool $advance One visit within the captured tail, true when it is exhausted */
+    public function queueReplicaFreezeAdmission(Closure $advance): void
+    {
+        ($this->replicaFreezeAdmissions ??= new SplQueue())->enqueue($advance);
+        ++$this->replicaFreezeAdmissionTail;
+    }
+
+    /** Advances the same captured admission whether the stream or the departure needs it next. */
+    public function advanceReplicaFreezeAdmission(): void
+    {
+        $admissions = $this->replicaFreezeAdmissions;
+        if ($admissions !== null && !$admissions->isEmpty() && $admissions->bottom()($this)) {
+            $admissions->dequeue();
+            ++$this->replicaFreezeAdmitted;
+        }
+    }
+
+    /**
+     * @param int $loss Exact loss reservation on this link
+     * @param Closure(RtSyncStreamOperation|RtSyncStreamSnapshot): bool $blocked Whether the part still owes preparation
+     */
+    public function holdFreezePreparation(int $loss, Closure $blocked): void
+    {
+        ($this->snapshotFreezeGuards ??= new RtMetadataMap())->put((string)$loss, $blocked);
+        ($this->snapshotFreezePositions ??= new SignalHoldIndex())->add($loss);
+    }
+
+    /** @param int $loss Exact loss whose snapshot preparation has finished */
+    public function releaseFreezePreparation(int $loss): void
+    {
+        $this->snapshotFreezeGuards?->forget((string)$loss);
+        $this->snapshotFreezePositions?->remove($loss);
+    }
+
+    /**
+     * @param string $collectionKey Collection affected by the original loss
+     * @param int $throughRevision Last cut already taken when the loss was recorded
+     * @param array<string, float> $marks Bounded batch of effective freeze times
+     * @param array<string, int> $afterThaw Positions preceding the thaw, when the freeze is for a newer episode
+     * @return Generator<int, void> One cut position per preparation step
+     * @throws LogicException When an outgoing snapshot has no sending cut
+     */
+    public function prepareFreezeMetadata(string $collectionKey, int $throughRevision, array $marks, array $afterThaw): Generator
+    {
+        $first = $this->sending instanceof RtSyncStreamSnapshot && $this->sentPart < 0
+            ? $this->sendingRevision : ($this->outbox->isEmpty() ? $this->revision + 1 : $this->outbox->bottom()->revision);
+        for ($position = $first; $position <= $throughRevision; ++$position) {
+            $snapshot = $this->unstartedSnapshots[$position] ?? null;
+            if ($snapshot !== null && $snapshot->collectionKey === $collectionKey) {
+                $applicable = [];
+                foreach ($marks as $stateId => $since) {
+                    if ($position > ($afterThaw[$stateId] ?? 0)) {
+                        $applicable[$stateId] = $since;
+                    }
+                }
+                $snapshot->includeStaleRows($applicable);
+            }
+            yield;
+        }
+    }
+
+    /**
+     * Reserve a freshness notice in the existing write turn. The preparation owner wakes the link when it is ready.
+     *
+     * @param Closure(): bool $ready Whether the visit has prepared all its notices for this turn
+     * @param Closure(): bool $write Writes one prepared notice and answers whether it was the last
+     */
+    public function reserveFreezeTurn(Closure $ready, Closure $write): void
+    {
+        $this->behind->enqueue([$this->revision, $write, $ready]);
+    }
+
+    /**
+     * The ordinary worker notice takes its turn before preparation yields. Incoming parts and
+     * answers can still advance. The outgoing encoder waits for the bounded metadata visits.
+     *
+     * @param Generator<int, void> $preparation Effect-free initial yield followed by bounded work
+     * @param Closure(): bool $write Writes one prepared notice and answers whether it was the last
+     * @throws LogicException When a segmented lease closed or a work protocol broke
+     * @throws InvalidFormatException When an RT preparation cannot be packed
+     * @throws InvalidArgumentException Never: a fresh allowance is valid
+     */
+    public function prepareFreezeTurn(Generator $preparation, Closure $write): void
+    {
+        if ($this->closed) {
+            return;
+        }
+        $finished = false;
+        $tracked = (static function () use ($preparation, &$finished): Generator {
+            yield from $preparation;
+            $finished = true;
+        })();
+        // The preparation queue keeps the captures. The reserved write can also be discarded after it.
+        $pending = WeakReference::create($tracked);
+        $this->reserveFreezeTurn(
+            static fn (): bool => $pending->get()?->valid() !== true,
+            static function () use (&$finished, $write): bool {
+                return !$finished || $write();
+            },
+        );
+        $this->freezeTurnPreparations ??= new SplQueue();
+        $this->freezeTurnPreparations->enqueue($tracked);
+        $this->wakeUp();
+    }
+
+    /**
+     * @internal
+     * @return RtWorkerThawTurns Queued positions and issued thaws of the original worker
+     */
+    public function workerThawTurns(): RtWorkerThawTurns
+    {
+        if ($this->workerThawTurns === null) {
+            $this->workerThawTurns = new RtWorkerThawTurns();
+            if ($this->closed) {
+                $this->workerThawTurns->close();
+            }
+        }
+
+        return $this->workerThawTurns;
+    }
+
+    /** @internal Ends worker positions with the physical link, allowing incoming work to finish separately. */
+    public function retireWorkerThawTurns(): void
+    {
+        $this->cancelFreezePreparations();
+        if ($this->workerThawTurns !== null) {
+            $this->workerThawTurns->close();
+            ($this->wake)?->__invoke($this, null);
+        }
+    }
+
+    /** Ends outgoing work on the original worker link and transfers its cuts and positions to the process. */
+    public function retireWorkerOutgoing(): void
+    {
+        if ($this->workerOutgoingRetired) {
+            return;
+        }
+        $this->workerOutgoingRetired = true;
+        $this->replicaFreezePreparation = null;
+        $this->cancelFreezePreparations();
+        RtNativeRetirement::retireQueue($this->outbox);
+        $this->outbox = new SplQueue();
+        RtNativeRetirement::retireQueue($this->behind);
+        $this->behind = new SplQueue();
+        RtNativeRetirement::retireQueue($this->answerWaits);
+        $this->answerWaits = new SplQueue();
+        RtNativeRetirement::detach($this->unstartedSnapshots);
+        $this->snapshotFreezeGuards = null;
+        $positions = $this->snapshotFreezePositions;
+        $this->snapshotFreezePositions = null;
+        if ($positions !== null && !$positions->isEmpty()) {
+            RtNativeRetirement::schedule(static function () use ($positions): bool {
+                $position = $positions->successor(null);
+                if ($position !== null) {
+                    $positions->remove($position);
+                }
+                return !$positions->isEmpty();
+            });
+        }
+        RtNativeRetirement::detach($this->kept);
+        RtNativeRetirement::detach($this->awaiting);
+        RtNativeRetirement::detach($this->awaitingOperations);
+        $cut = $this->sending === null ? [] : [$this->sending];
+        $encoder = $this->encoder;
+        $this->sending = null;
+        $this->encoder = null;
+        RtNativeRetirement::detach($cut);
+        if ($encoder !== null) {
+            RtNativeRetirement::schedule(static function () use ($encoder): bool {
+                $encoder->cancel();
+                return false;
+            });
+        }
+        $turns = $this->workerThawTurns;
+        if ($turns !== null) {
+            $turns->close();
+            RtNativeRetirement::schedule(static fn (): bool => $turns->retire(new RtWorkBudget(self::RETIRE_THAW_STEPS)));
+        }
+        $this->close();
+    }
+
+    /**
+     * The receiving worker has lost its daemon link. Transfer the import and unread input to
+     * the process release pass, including the last reader of an unpublished candidate.
+     */
+    public function retireWorkerInput(): void
+    {
+        $this->closed = true;
+        $this->receiving?->lose();
+        $input = [$this->delivering, $this->step, $this->receiving, $this->decoder];
+        $this->delivering = null;
+        $this->deliveringAnswer = null;
+        $this->step = null;
+        $this->decoder = null;
+        $this->endSnapshot();
+        RtNativeRetirement::detach($input);
+        RtNativeRetirement::detach($this->receivedFreezes);
+        RtNativeRetirement::retireQueue($this->incoming);
+        $this->incoming = new SplQueue();
+    }
+
+    /** @internal Releases unfinished ordinary freeze preparations when their host writes are abandoned. */
+    public function cancelFreezePreparations(): void
+    {
+        if ($this->replicaFreezeAdmissions !== null) {
+            RtNativeRetirement::retireQueue($this->replicaFreezeAdmissions);
+            $this->replicaFreezeAdmissions = null;
+            $this->replicaFreezeAdmitted = $this->replicaFreezeAdmissionTail;
+            $this->replicaFreezePumpTail = null;
+        }
+        if ($this->freezeTurnPreparations !== null) {
+            RtNativeRetirement::retireQueue($this->freezeTurnPreparations);
+            $this->freezeTurnPreparations = null;
+        }
+    }
+
+    /**
+     * @internal Only the master-to-worker sender holds a started cut for a separate freeze notice.
+     * @param string $collectionKey Collection whose freeze notice was refused
+     * @return ?int Exact position held, if its first part has left and its final part has yet to leave
+     */
+    public function holdStartedSnapshot(string $collectionKey): ?int
+    {
+        if ($this->sentPart < 0 || !$this->sending instanceof RtSyncStreamSnapshot || $this->sending->collectionKey !== $collectionKey) {
+            return null;
+        }
+        ++$this->startedSnapshotHolds;
+
+        return $this->sendingRevision;
+    }
+
+    /**
+     * @param int $position Position whose continuation needed the notice
+     * @return bool Whether that position can still send more parts
+     */
+    public function continuesHeldSnapshot(int $position): bool
+    {
+        return $this->sendingRevision === $position && $this->startedSnapshotHolds > 0 && $this->sending instanceof RtSyncStreamSnapshot;
+    }
+
+    /** @param int $position Exact position of a freeze notice delivered by the owner */
+    public function releaseStartedSnapshot(int $position): void
+    {
+        if ($this->continuesHeldSnapshot($position)) {
+            --$this->startedSnapshotHolds;
+        }
+    }
+
+    /**
+     * A standalone worker notice can arrive after a cut starts on the wire and before its head is decoded.
+     *
+     * @internal Worker IPC only.
+     * @param string $collectionKey Collection the notice freezes
+     * @param list<string> $stateIds Rows named by the notice
+     * @param float $since Moment the rows froze at the master
+     */
+    public function noteReceivedFreeze(string $collectionKey, array $stateIds, float $since): void
+    {
+        $positions = $this->unanswered;
+        if ($this->expectedPart > 0) {
+            $positions[$this->expectedSequence] = true;
+        }
+        foreach (array_keys($positions) as $position) {
+            $marks = $this->receivedFreezes[$position][$collectionKey] ??= new RtStalenessBacking();
+            foreach ($stateIds as $stateId) {
+                $current = $marks->current($stateId);
+                if ($current === null || $since < $current) {
+                    $marks->write($stateId, $since);
+                }
+            }
+        }
+    }
+
+    /**
+     * @param RtSyncStreamSnapshot $snapshot Worker snapshot about to publish at its IPC revision
+     * @return ?RtStalenessBacking<float> Original position's freezes, with a revision for publication recheck
+     */
+    public function receivedFreezesAfterCut(RtSyncStreamSnapshot $snapshot): ?RtStalenessBacking
+    {
+        return $this->receivedFreezes[$snapshot->revision][$snapshot->collectionKey] ?? null;
     }
 
     /**
@@ -350,15 +703,22 @@ final class RtSyncStreamChannel
      * an answer the channel is writing goes at once.
      *
      * @param Closure(): void $write Writes the frame
+     * @param bool $budgeted Whether this worker notice must spend an outgoing step, even at an empty turn
      */
-    public function writeInTurn(Closure $write): void
+    public function writeInTurn(Closure $write, bool $budgeted = false): void
     {
-        if ($this->emitting || ($this->behind->isEmpty() && $this->encoder === null && $this->outbox->isEmpty())) {
+        if (!$this->emitting) {
+            if ($this->workerOutgoingRetired) {
+                return;
+            }
+            $this->observeReplicaFreezePreparation();
+        }
+        if ($this->emitting || (!$budgeted && $this->behind->isEmpty() && $this->encoder === null && $this->outbox->isEmpty())) {
             $write();
 
             return;
         }
-        $this->behind->enqueue([$this->revision, $write]);
+        $this->behind->enqueue($budgeted ? [$this->revision, $write, null, true] : [$this->revision, $write]);
     }
 
     /**
@@ -369,9 +729,12 @@ final class RtSyncStreamChannel
      */
     public function releaseWaiting(): void
     {
+        $this->cancelFreezePreparations();
         while (!$this->behind->isEmpty()) {
-            [, $write] = $this->behind->dequeue();
-            $write();
+            $entry = $this->behind->dequeue();
+            if (!isset($entry[2])) {
+                $entry[1]();
+            }
         }
     }
 
@@ -385,6 +748,7 @@ final class RtSyncStreamChannel
      */
     public function takeUnsentWrites(): ?Closure
     {
+        $this->cancelFreezePreparations();
         if ($this->behind->isEmpty()) {
             return null;
         }
@@ -432,7 +796,8 @@ final class RtSyncStreamChannel
     public function close(): void
     {
         $this->closed = true;
-        if ($this->readsSnapshot() && $this->wake !== null) {
+        $this->retireWorkerThawTurns();
+        if ($this->workerThawTurns === null && $this->readsSnapshot() && $this->wake !== null) {
             ($this->wake)($this, null);
         }
     }
@@ -540,7 +905,9 @@ final class RtSyncStreamChannel
      */
     public function pump(RtWorkBudget $budget, ?SignalDispatch $origin = null): bool
     {
-        return $this->pumpIncoming($budget, $origin) || $this->pumpOutgoing($budget);
+        return $this->pumpIncoming($budget, $origin)
+            || $this->pumpOutgoing($budget)
+            || (!$this->workerOutgoingRetired && ($this->workerThawTurns?->retire($budget) ?? false));
     }
 
     /**
@@ -556,6 +923,15 @@ final class RtSyncStreamChannel
         $held = $this->heldRows($collectionKey);
         unset($this->heldRows[$collectionKey]);
         $this->markHeld($collectionKey, $held, null, $origin);
+    }
+
+    /** @param string $collectionKey Published worker snapshot whose replacement marks already account for the release */
+    public function releaseSnapshotHold(string $collectionKey): void
+    {
+        if (isset($this->heldRows[$collectionKey])) {
+            RtNativeRetirement::detach($this->heldRows[$collectionKey]);
+            unset($this->heldRows[$collectionKey]);
+        }
     }
 
     /**
@@ -660,6 +1036,7 @@ final class RtSyncStreamChannel
         if ($answer->streamId === $this->streamId && $this->encoder !== null && $this->awaitingNext
             && $answer->sequence === $this->sendingRevision && $answer->part === $this->sentPart
             && $status !== RtSyncStreamStatus::Applied) {
+            $this->observeReplicaFreezePreparation();
             $this->awaitingNext = false;
             unset($this->kept[$answer->sequence]);
             if ($status !== RtSyncStreamStatus::Next) {
@@ -675,6 +1052,7 @@ final class RtSyncStreamChannel
         }
         if ($answer->streamId === $this->streamId && ($this->awaiting[$answer->sequence] ?? null) === $answer->part
             && $status !== RtSyncStreamStatus::Next) {
+            $this->observeReplicaFreezePreparation();
             unset($this->awaiting[$answer->sequence], $this->awaitingOperations[$answer->sequence], $this->kept[$answer->sequence]);
             if ($status !== RtSyncStreamStatus::Applied && $status !== RtSyncStreamStatus::Skipped) {
                 Logger::warning("An RT stream operation was not applied: {$status->value} [sequence={$answer->sequence}]");
@@ -715,6 +1093,7 @@ final class RtSyncStreamChannel
                 if ($this->closed && $this->incoming->isEmpty() && $this->readsSnapshot()) {
                     // The rest of the snapshot will never come: its staging cancels what it staged.
                     $this->receiving->lose();
+                    $this->retireReceivedFreezes($this->receiving->revision);
                     $this->endSnapshot();
                     continue;
                 }
@@ -779,8 +1158,42 @@ final class RtSyncStreamChannel
      */
     private function pumpOutgoing(RtWorkBudget $budget): bool
     {
+        if ($this->workerOutgoingRetired || $this->workerThawTurns?->isClosed() === true) {
+            return false;
+        }
+        if ($this->replicaFreezePumpTail === null) {
+            $this->observeReplicaFreezePreparation();
+            $this->replicaFreezePumpTail = $this->replicaFreezeAdmissionTail;
+        }
+        while ($this->replicaFreezeAdmitted < $this->replicaFreezePumpTail) {
+            if ($budget->take() === null) {
+                return true;
+            }
+            $this->advanceReplicaFreezeAdmission();
+        }
+        $this->replicaFreezePumpTail = null;
+        while (($preparations = $this->freezeTurnPreparations) !== null && !$preparations->isEmpty()) {
+            if ($this->closed) {
+                return false;
+            }
+            if ($budget->take() === null) {
+                return true;
+            }
+            $preparation = $preparations->bottom();
+            $preparation->next();
+            if (!$preparation->valid()) {
+                $preparations->dequeue();
+            }
+            unset($preparation);
+        }
         while (true) {
-            $this->writeBehind();
+            if ($this->replicaFreezeAdmitted < $this->replicaFreezeAdmissionTail) {
+                return true;
+            }
+            $behind = $this->writeBehind($budget);
+            if ($behind !== null) {
+                return $behind;
+            }
             if (!$this->canWrite()) {
                 return false;
             }
@@ -793,9 +1206,25 @@ final class RtSyncStreamChannel
                 $this->sendingRevision = $operation->revision;
                 $this->encoder = new RtSyncStreamEncoder($operation);
                 $this->sentPart = -1;
+                $this->startedSnapshotHolds = 0;
+                $this->lastCheckedFreeze = null;
+                $this->blockingFreeze = null;
             }
-            if ($this->awaitingNext) {
+            if ($this->awaitingNext || $this->startedSnapshotHolds > 0) {
                 return false;
+            }
+            while (($loss = $this->snapshotFreezePositions?->successor($this->lastCheckedFreeze)) !== null) {
+                if ($loss === $this->blockingFreeze) {
+                    return false;
+                }
+                if ($budget->take() === null) {
+                    return true;
+                }
+                if ($this->snapshotFreezeGuards->get((string)$loss)($this->sending)) {
+                    $this->blockingFreeze = $loss;
+                    return false;
+                }
+                $this->lastCheckedFreeze = $loss;
             }
             try {
                 $bytes = $this->encoder->nextPart($budget);
@@ -803,6 +1232,7 @@ final class RtSyncStreamChannel
                 $this->encoder = null;
                 $this->sending = null;
                 if ($this->sentPart < 0) {
+                    unset($this->unstartedSnapshots[$this->sendingRevision]);
                     Logger::warning('An RT stream operation cannot be written and is dropped before its first part; a skip takes'
                         . " its sequence {$this->sendingRevision}: " . $unwritable->getMessage());
                     $this->writeSkip();
@@ -834,6 +1264,9 @@ final class RtSyncStreamChannel
     private function writePart(bool $final, string $bytes): void
     {
         $part = ++$this->sentPart;
+        if ($part === 0) {
+            unset($this->unstartedSnapshots[$this->sendingRevision]);
+        }
         $frame = RtSyncStreamFrame::part($this->streamId, $this->sendingRevision, $part, $final, $bytes);
         $this->kept[$this->sendingRevision] = new RtSyncStreamKeptFrame($frame, $this->mark === null ? null : ($this->mark)());
         if ($final) {
@@ -891,11 +1324,13 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Writes the frames of another kind whose turn came: every operation taken before each of them
-     * is out to its final part, or dropped. Ready callbacks run in the order the host wrote them.
-     * Afterward, rethrows the first RandomException if one was raised, otherwise the first callback failure.
+     * Writes ready callbacks in order. A prepared freeze packs its notices before entering this half of the pass.
+     *
+     * @param RtWorkBudget $budget Structural allowance of this outgoing pass
+     * @return ?bool True for more budget, false for a parked freeze, null when ready callbacks are complete
+     * @throws Throwable The first callback failure, with entropy failures taking priority
      */
-    private function writeBehind(): void
+    private function writeBehind(RtWorkBudget $budget): ?bool
     {
         $unsent = match (true) {
             $this->encoder !== null => $this->sendingRevision,
@@ -904,10 +1339,25 @@ final class RtSyncStreamChannel
         };
         $failure = null;
         $randomFailure = null;
+        $wait = null;
         while (!$this->behind->isEmpty() && $this->behind->bottom()[0] < $unsent) {
-            [, $write] = $this->behind->dequeue();
+            $entry = $this->behind->bottom();
+            $ready = $entry[2] ?? null;
+            if ($ready !== null && !$ready()) {
+                $wait = false;
+                break;
+            }
+            if (($ready !== null || ($entry[3] ?? false)) && $budget->take() === null) {
+                $wait = true;
+                break;
+            }
+            if ($ready === null) {
+                $this->behind->dequeue();
+            }
             try {
-                $write();
+                if ($entry[1]() === true && $ready !== null) {
+                    $this->behind->dequeue();
+                }
             } catch (RandomException $raised) {
                 $randomFailure ??= $raised;
             } catch (Throwable $raised) {
@@ -918,6 +1368,7 @@ final class RtSyncStreamChannel
         if ($failure !== null) {
             throw $failure;
         }
+        return $wait;
     }
 
     /**
@@ -1198,6 +1649,7 @@ final class RtSyncStreamChannel
             $this->passPosition();
         }
         unset($this->receipts[$part->sequence]);
+        $this->retireReceivedFreezes($part->sequence);
         if ($this->readsSnapshot()) {
             $this->receiving->lose();
             $this->endSnapshot();
@@ -1334,10 +1786,20 @@ final class RtSyncStreamChannel
     {
         $answer = RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, $status);
         unset($this->unanswered[$part->sequence]);
+        $this->retireReceivedFreezes($part->sequence);
         if ($part->sequence >= $this->expectedSequence - self::CLOSED_POSITIONS) {
             $this->closingAnswers[$part->sequence] = $answer;
         }
         $this->emit($answer);
+    }
+
+    /** @param int $position Incoming position whose post-cut notices ended */
+    private function retireReceivedFreezes(int $position): void
+    {
+        if (isset($this->receivedFreezes[$position])) {
+            RtNativeRetirement::detach($this->receivedFreezes[$position]);
+            unset($this->receivedFreezes[$position]);
+        }
     }
 
     /**

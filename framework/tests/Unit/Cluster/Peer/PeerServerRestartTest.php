@@ -5,12 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
@@ -67,13 +67,16 @@ final class PeerServerRestartTest extends TestCase
             $placement->onBecameLeader(1000.0, term: 8);
 
             $sink = $this->createStub(RtSyncSink::class);
-            foreach (['noteNodeUnreachable', 'noteNodeReachable', 'handOverRtSnapshots', 'askRtSnapshotsFromNode'] as $method) {
+            foreach (['noteNodeUnreachable', 'noteNodeReachable'] as $method) {
                 $sink->method($method)->willReturnCallback(function (string $nodeId) use ($method): void {
                     $this->calls[] = [$method, $nodeId];
                 });
             }
-            $sink->method('answerSourceInterest')->willReturnCallback(function (string $nodeId, array $keys, int $number): void {
-                $this->calls[] = ['answerSourceInterest', $nodeId, $keys, $number];
+            $sink->method('askRtSnapshotsFromNode')->willReturnCallback(function (PeerNodeSession $session): void {
+                $this->calls[] = ['askRtSnapshotsFromNode', $session->nodeId];
+            });
+            $sink->method('answerSourceInterest')->willReturnCallback(function (PeerNodeSession $session, array $keys, int $number): void {
+                $this->calls[] = ['answerSourceInterest', $session->nodeId, $keys, $number];
             });
             Hilos::$cluster->registerRtSyncSink($sink);
         });
@@ -103,7 +106,7 @@ final class PeerServerRestartTest extends TestCase
         $this->network->restart('b', silently: true);
         self::assertSame([], $this->network->membership('a')->left);
         self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
-        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders'], []));
         $atClose = [];
         $membership = $this->network->membership('a');
         $old->afterCut(static function () use ($membership, &$atClose): void {
@@ -130,8 +133,8 @@ final class PeerServerRestartTest extends TestCase
         self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
         self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
         self::assertSame([
-            ['noteNodeUnreachable', 'b'], ['noteNodeReachable', 'b'], ['handOverRtSnapshots', 'b'], ['askRtSnapshotsFromNode', 'b'],
-            ['answerSourceInterest', 'b', ['orders'], 7],
+            ['noteNodeUnreachable', 'b'], ['noteNodeReachable', 'b'], ['askRtSnapshotsFromNode', 'b'],
+            ['answerSourceInterest', 'b', ['orders'], 2],
         ], $this->calls);
         self::assertIsString($messages);
         preg_match_all('/Peer (?:restarted: b|left: b \(\w+\)|joined: b role=master)/', $messages, $matches);
@@ -159,7 +162,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['a'], $this->network->server('b')->linkedNodeIds());
         self::assertSame([], $this->network->membership('a')->left);
         self::assertSame(['b'], $this->network->membership('a')->joined);
-        self::assertSame([['answerSourceInterest', 'b', [], 0]], $this->calls);
+        self::assertSame([], $this->calls);
         foreach (['p2', 'p3'] as $pipe) {
             self::assertNotContains("{$pipe} a>b peer_topic_snapshot", $this->network->journal());
             self::assertNotContains("{$pipe} a>b peer_placement_query", $this->network->journal());
@@ -179,12 +182,12 @@ final class PeerServerRestartTest extends TestCase
         $this->network->link('a', 'b');
         $this->network->run();
         $this->network->restart('b', silently: true);
-        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders'], []));
         $pipe = $this->network->link($dialer, $acceptor);
         $this->relay($pipe, $dialer, $acceptor); // hello
         $this->relay($pipe, $acceptor, $dialer); // welcome and the acceptor's bootstrap in one read
         $this->relay($pipe, $dialer, $acceptor); // the dialer's bootstrap follows the welcome
-        self::assertContains(['answerSourceInterest', 'b', ['orders'], 7], $this->calls);
+        self::assertContains(['answerSourceInterest', 'b', ['orders'], 2], $this->calls);
     }
 
     /** The acceptor, switched to the restarted dialer on its hello, dispatches an interest read together with its bootstrap. */
@@ -196,11 +199,11 @@ final class PeerServerRestartTest extends TestCase
         $pipe = $this->network->link('b', 'a');
         $this->relay($pipe, 'b', 'a'); // hello
         $this->relay($pipe, 'a', 'b'); // welcome
-        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['prior'], [], 6));
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['prior'], []));
         $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->write());
         $this->network->within('a', fn () => $this->endpoint($pipe, 'a')->read());
-        self::assertContains(['answerSourceInterest', 'b', ['prior'], 6], $this->calls);
-        self::assertSame(4, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
+        self::assertContains(['answerSourceInterest', 'b', ['prior'], 2], $this->calls);
+        self::assertSame(5, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
             'Membership snapshot, freeze snapshot, node change and interest');
     }
 
@@ -416,7 +419,7 @@ final class PeerServerRestartTest extends TestCase
     /** An RT recovery refusal still takes the unchanged peer identity offline before its new join. */
     public function testFailedRtDepartureStillPublishesTheMembershipTransition(): void
     {
-        $this->network->within('b', fn () => $this->network->server('b')->announceSourceInterest(['orders'], [], 7));
+        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders'], []));
         $first = $this->network->link('a', 'b');
         $this->network->run();
         $a = $this->network->server('a');

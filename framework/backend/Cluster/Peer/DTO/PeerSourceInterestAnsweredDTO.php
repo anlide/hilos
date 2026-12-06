@@ -7,95 +7,101 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Core\Daemon\RtCopyConfirmation;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
-/**
- * Frame a node sends back to a node whose announcement of what it reads it has applied: every
- * snapshot it owed the reader for the collections that announcement added is in the stream ahead
- * of this frame.
- *
- * Sent for every announcement received, one that added nothing included, and in its turn behind
- * the writes streamed to the reader before it, so the reader reads it behind the snapshots it
- * answers for. The reader's copy of a collection it started reading waits for this frame from
- * every node the announcement reached ({@see RtCopyConfirmation}); a node that owns nothing of the
- * collection answers all the same, and its answer is the word that there is nothing to wait for.
- */
+/** Disposition of one interest version or one addressed repair, ordered behind the snapshots taken for it. */
 final class PeerSourceInterestAnsweredDTO extends PeerDTO
 {
-    /** @var string Wire message type for the answer to an interest frame */
     public const string MESSAGE_TYPE = 'peer_source_interest_answered';
-
-    /** @var string Payload key: id of the node that answers */
     public const string FIELD_NODE_ID = 'nodeId';
+    public const string FIELD_VERSION = 'version';
+    public const string FIELD_REFUSED_COLLECTIONS = 'refusedCollections';
+    public const string FIELD_REFUSED = 'refused';
 
-    /** @var string Payload key: number of the announcement it answers */
-    public const string FIELD_ANNOUNCEMENT = 'announcement';
-
-    /**
-     * @param string $nodeId Id of the node that answers
-     * @param int $announcement Number of the announcement it answers
-     */
-    public function __construct(
+    /** @param ?list<string> $refusedCollections RT collections this version could not be served for */
+    private function __construct(
         public readonly string $nodeId,
-        public readonly int $announcement,
+        public readonly ?int $version,
+        public readonly ?array $refusedCollections,
+        public readonly ?int $repairId,
+        public readonly ?bool $refused,
     ) {
     }
 
     /**
-     * Returns the wire message type of this frame.
-     *
-     * @return string Message type
+     * @param string $nodeId Node sending the answer
+     * @param int $version Topic version received
+     * @param list<string> $refusedCollections Collections whose snapshots could not be taken
+     * @return self Disposition of this picture
      */
+    public static function forVersion(string $nodeId, int $version, array $refusedCollections): self
+    {
+        return new self($nodeId, $version, $refusedCollections, null, null);
+    }
+
+    /**
+     * @param string $nodeId Node sending the answer
+     * @param int $repairId Exact repair request received
+     * @param bool $refused Whether the repair could not be served
+     * @return self Disposition of this repair
+     */
+    public static function forRepair(string $nodeId, int $repairId, bool $refused): self
+    {
+        return new self($nodeId, null, null, $repairId, $refused);
+    }
+
+    /** @return string Wire message type */
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
     }
 
-    /**
-     * @return PeerFrameDelivery Delivery of the source interest answered frame
-     */
+    /** @return PeerFrameDelivery Session order behind RT snapshots */
     public static function delivery(): PeerFrameDelivery
     {
         return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: []);
     }
 
-    /**
-     * Serializes the answer to its wire array.
-     *
-     * @return array<string, mixed> Frame payload
-     */
+    /** @return array<string, mixed> Exactly one answer form on the wire */
     public function toArray(): array
     {
-        return [
-            self::TYPE => self::MESSAGE_TYPE,
-            self::FIELD_NODE_ID => $this->nodeId,
-            self::FIELD_ANNOUNCEMENT => $this->announcement,
-        ];
+        return [self::TYPE => self::MESSAGE_TYPE, self::FIELD_NODE_ID => $this->nodeId] + (
+            $this->version !== null
+                ? [self::FIELD_VERSION => $this->version, self::FIELD_REFUSED_COLLECTIONS => $this->refusedCollections]
+                : [PeerRtSnapshotRequestDTO::FIELD_REPAIR_ID => $this->repairId, self::FIELD_REFUSED => $this->refused]
+        );
     }
 
     /**
-     * Restores an answer from its wire array. Both fields are refused when absent: the node id is
-     * who is struck off the wait, and the number is which announcement the answer covers.
-     *
-     * @param array<string, mixed> $data Frame payload
+     * @param array<string, mixed> $data Answer read from the wire
      * @return static Restored answer
-     * @throws PeerTransportException When the node id or the announcement number is missing
+     * @throws PeerTransportException When the fields do not form either answer
      */
     public static function fromArray(array $data): static
     {
-        $nodeId = $data[self::FIELD_NODE_ID] ?? null;
-        if (!is_string($nodeId) || $nodeId === '') {
-            throw new PeerTransportException('Peer source interest answer is missing the node id');
+        try {
+            $nodeId = self::requireString($data, self::FIELD_NODE_ID);
+            $versionAnswer = array_key_exists(self::FIELD_VERSION, $data) || array_key_exists(self::FIELD_REFUSED_COLLECTIONS, $data);
+            $repairAnswer = array_key_exists(PeerRtSnapshotRequestDTO::FIELD_REPAIR_ID, $data) || array_key_exists(self::FIELD_REFUSED, $data);
+            if ($nodeId === '' || $versionAnswer === $repairAnswer) {
+                throw new PeerTransportException('Peer source interest answer must identify its sender and exactly one exchange');
+            }
+            if ($versionAnswer) {
+                $version = self::requireInt($data, self::FIELD_VERSION);
+                if ($version < PeerTopicSnapshotDTO::FIRST_VERSION) {
+                    throw new PeerTransportException('Peer source interest answer needs a positive version');
+                }
+                return new static($nodeId, $version, SourceInterestPicture::collectionList($data, self::FIELD_REFUSED_COLLECTIONS), null, null);
+            }
+            $repairId = self::requireInt($data, PeerRtSnapshotRequestDTO::FIELD_REPAIR_ID);
+            if ($repairId < PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID) {
+                throw new PeerTransportException('Peer source interest answer needs a positive repair id');
+            }
+            return new static($nodeId, null, null, $repairId, self::requireBool($data, self::FIELD_REFUSED));
+        } catch (InvalidFormatException $e) {
+            throw new PeerTransportException($e->getMessage(), previous: $e);
         }
-        $announcement = $data[self::FIELD_ANNOUNCEMENT] ?? null;
-        if (!is_int($announcement) || $announcement < 0) {
-            throw new PeerTransportException('Peer source interest answer is missing the announcement number');
-        }
-
-        return new static(
-            nodeId: $nodeId,
-            announcement: $announcement,
-        );
     }
 }

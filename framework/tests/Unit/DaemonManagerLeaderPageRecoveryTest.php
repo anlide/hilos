@@ -19,6 +19,7 @@ use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Http\RequestQueryParams;
@@ -33,6 +34,8 @@ use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\SignalDispatcherFixture;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -122,6 +125,69 @@ final class DaemonManagerLeaderPageRecoveryTest extends TestCase
         $this->assertFrame('tab', $params);
         $this->tick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testNewLeaderWaitsForTheOriginalPageFreeze(): void
+    {
+        $params = ['room' => '42'];
+        $this->subscribe('tab', params: $params);
+        $this->subscribe('completed', params: $params);
+        $this->tick();
+        $this->assertFrame('tab', $params);
+        $this->assertFrame('completed', $params);
+        $dispatcher = SignalDispatcherFixture::owner($this->manager);
+        $pending = new PendingPageDelivery('tab', 'picture', 'received', $params, 'leader', 'first');
+        $dispatcher->recordPendingPageDelivery($pending);
+        $dispatcher->pendingPageIndex()->holdNodeRecovery('first');
+        $this->consensus->onHeartbeat(new PeerHeartbeatDTO(4, 'other', true));
+        $this->tick();
+        $this->assertFrame('completed', $params);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        self::assertSame($pending, $dispatcher->pendingPageIndex()->get('tab', 'received'));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLateLeaderVisitUsesTheAddressCapturedBeforeCompletion(bool $reassigned): void
+    {
+        $this->tick();
+        for ($index = 0; $index < 64; ++$index) {
+            $this->server->attach(new LeaderPageRecoveryClient('empty-' . $index));
+        }
+        $this->subscribe('tab', params: ['room' => '42']);
+        $dispatcher = SignalDispatcherFixture::owner($this->manager);
+        $pages = $dispatcher->pendingPageIndex();
+        $dispatcher->recordPendingPageDelivery(new PendingPageDelivery('tab', 'picture', 'received', ['room' => '42'], 'leader', 'first'));
+
+        $this->consensus->onHeartbeat(new PeerHeartbeatDTO(4, 'other', true));
+        $this->tick();
+        self::assertTrue($this->loop->hasReadyWork());
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        if ($reassigned) {
+            $dispatcher->recordPendingPageDelivery(new PendingPageDelivery('tab', 'picture', 'received', ['room' => '42'], 'leader', 'other'));
+        }
+        $pages->remove('tab', 'received');
+        $pages->holdNodeRecovery('first');
+        $this->tick();
+
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testQueuedLeaderControlIgnoresAReplacementWithTheSameParams(): void
+    {
+        $params = ['room' => '42'];
+        $this->subscribe('tab', params: $params);
+        $this->tick();
+        $control = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($control);
+        Hilos::$sr->subscribeToPage('picture', new WebSocketPageSubscribeSignalDTO('tab', 'picture', $params, deliveryId: 'replacement'));
+        $dispatcher = SignalDispatcherFixture::owner($this->manager);
+        $replacement = new PendingPageDelivery('tab', 'picture', 'replacement', $params, 'leader', 'other');
+        $dispatcher->recordPendingPageDelivery($replacement);
+        $stale = new ReflectionMethod(DaemonManager::class, 'isStalePageRecovery');
+        self::assertTrue($stale->invoke($this->manager, SignalDispatcherFixture::direct($control), $control));
+        self::assertSame($replacement, $dispatcher->pendingPageIndex()->get('tab', 'replacement'));
     }
 
     public function testTheSourceBecomingLeaderAlsoRestoresItsLocalViewers(): void

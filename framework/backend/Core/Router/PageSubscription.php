@@ -35,6 +35,9 @@ final class PageSubscription
     /** First record of this registration at its serving address. */
     private ?self $servingRegistration = null;
 
+    /** Original page return generation, retained across parameter updates at this address. */
+    private ?self $pageReturnRegistration = null;
+
     /**
      * @param string $page Page identifier the client is subscribed to
      * @param array<string, mixed> $params Route params from the subscribe signal
@@ -79,6 +82,7 @@ final class PageSubscription
             $this->handoffServingNode,
             $this->socketDeliveryId,
         );
+        $updated->pageReturnRegistration = $this->pageReturnRegistration ?? $this;
         $updated->admittedIdentity = $this->admittedIdentity;
         $updated->retainedForRestart = $this->retainedForRestart;
         $updated->awaitingIdentityConfirmation = $this->awaitingIdentityConfirmation;
@@ -101,6 +105,9 @@ final class PageSubscription
             $this->page, $this->params, $agentType, $agentIndex, $agentNode, $this->deliveryId, $this->handoffServingNode, $this->socketDeliveryId,
         );
         $bound->awaitingFirstAnswer = $this->awaitingFirstAnswer;
+        if ($this->agentType === $agentType && $this->agentIndex === $agentIndex && $this->agentNode === $agentNode) {
+            $bound->pageReturnRegistration = $this->pageReturnRegistration ?? $this;
+        }
         if ($this->deliveryId === null) {
             $bound->registration = $this->registration ?? $this;
             if ($this->agentType === null
@@ -129,6 +136,15 @@ final class PageSubscription
     public function isSameServingRegistration(self $other): bool
     {
         return ($this->servingRegistration ?? $this) === ($other->servingRegistration ?? $other);
+    }
+
+    /**
+     * @param self $other Current record for this connection
+     * @return bool Whether the page has continuously used the same serving registration
+     */
+    public function isSamePageReturnRegistration(self $other): bool
+    {
+        return ($this->pageReturnRegistration ?? $this) === ($other->pageReturnRegistration ?? $other);
     }
 
     /**

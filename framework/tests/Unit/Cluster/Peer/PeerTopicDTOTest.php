@@ -39,6 +39,8 @@ use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Cluster\Peer\Topic\SourceInterestChange;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -214,6 +216,14 @@ final class PeerTopicDTOTest extends TestCase
      */
     public static function topicBodies(): iterable
     {
+        yield 'empty source interest snapshot' => [
+            PeerTopicName::SourceInterest, new SourceInterestPicture([], []), 'source_interest',
+            ['rtCollections' => [], 'dbCollections' => []], false, [],
+        ];
+        yield 'source interest replacement' => [
+            PeerTopicName::SourceInterest, new SourceInterestChange(new SourceInterestPicture(['rows', '0'], ['rows'])), 'source_interest',
+            ['rtCollections' => ['rows', '0'], 'dbCollections' => ['rows']], false, [],
+        ];
         yield 'connections snapshot' => [
             PeerTopicName::BrowserConnections, new ConnectionsPicture(['tab-a']), 'browser_connections', ['acceptKeys' => ['tab-a']], false, [],
         ];
@@ -251,6 +261,24 @@ final class PeerTopicDTOTest extends TestCase
         yield 'RT claim refusals change' => [
             PeerTopicName::RtClaimRefusals, new RtClaimRefusalsChange([$refusal]), 'rt_claim_refusals', $refusals, true, [PeerOrderGroup::Agent],
         ];
+    }
+
+    public function testSourceInterestNormalizesEachCollectionListInReportOrder(): void
+    {
+        $picture = SourceInterestPicture::fromArray([
+            'rtCollections' => ['rows', '', 17, '0', 'rows', 'connections'],
+            'dbCollections' => ['rows', '0'],
+        ]);
+        self::assertSame(['rows', '0', 'connections'], $picture->rtCollections);
+        self::assertSame(['rows', '0'], $picture->dbCollections);
+    }
+
+    #[TestWith([['dbCollections' => []]])]
+    #[TestWith([['rtCollections' => [], 'dbCollections' => ['name' => 'rows']]])]
+    public function testSourceInterestNeedsBothCompleteLists(array $picture): void
+    {
+        $this->expectException(PeerTransportException::class);
+        SourceInterestPicture::fromArray($picture);
     }
 
     /**

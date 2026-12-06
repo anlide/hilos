@@ -2048,6 +2048,22 @@ class SignalRouter
         return $this->subscriptions->pageSubscriptionRecords();
     }
 
+    /** @return int Last admitted page registration incarnation */
+    public function pageSubscriptionWatermark(): int
+    {
+        return $this->subscriptions->pageSubscriptionWatermark();
+    }
+
+    /**
+     * @param string $acceptKey Connection of one original pending request
+     * @param int $through Last registration incarnation visible to the original report
+     * @return ?PageSubscription Original registration while unchanged
+     */
+    public function pageSubscriptionThrough(string $acceptKey, int $through): ?PageSubscription
+    {
+        return $this->subscriptions->pageSubscriptionThrough($acceptKey, $through);
+    }
+
     /**
      * @param string $nodeId Requested node whose membership changed
      * @return Generator<int, int> Original indexed subscription slots, excluding later navigation

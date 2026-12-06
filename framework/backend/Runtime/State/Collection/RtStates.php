@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Runtime\State\Collection;
 
 use ArrayAccess;
+use Closure;
 use Countable;
 use Generator;
+use Hilos\Core\Daemon\RtMetadataRead;
+use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException as FrameworkLogicException;
@@ -61,8 +64,8 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     /** @var class-string<RtState> */
     public const string STATE_CLASS = '';
 
-    /** @var array<string, T> state ID => RtState map */
-    protected array $states = [];
+    /** @var RtStalenessBacking<T> Ordered local row membership shared with staged generations */
+    private RtStalenessBacking $states;
 
     /** @var ?string Name this collection is mounted under, or null while it is not mounted */
     private ?string $collectionName = null;
@@ -94,6 +97,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     protected function __construct()
     {
+        $this->states = new RtStalenessBacking();
     }
 
     /**
@@ -179,12 +183,13 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     public function add(RtState $state): void
     {
         $this->rememberId($state->getId());
-        if (!isset($this->states[$state->getId()])) {
+        $previous = $this->states->current($state->getId());
+        if ($previous === null) {
             RtMembershipVersion::advance($this, $state->getId());
         }
         $carried = $state->carriedRow();
-        $this->writeVersion($state->getId(), $this->states[$state->getId()] ?? null, $state, $carried);
-        $this->states[$state->getId()] = $state;
+        $this->writeVersion($state->getId(), $previous, $state, $carried);
+        $this->states->write($state->getId(), $state);
         if ($this->collectionName === null) {
             return;
         }
@@ -213,13 +218,13 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     public function remove(string $id): void
     {
-        $previous = $this->states[$id] ?? null;
+        $previous = $this->states->current($id);
         $this->rememberId($id);
         if ($previous !== null) {
             RtMembershipVersion::advance($this, $id);
         }
         $this->writeVersion($id, $previous, null);
-        unset($this->states[$id]);
+        $this->states->write($id, null);
         if ($this->collectionName === null) {
             return;
         }
@@ -243,7 +248,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
         if ($id === null) {
             return false;
         }
-        return isset($this->states[$id]);
+        return $this->states->current($id) !== null;
     }
 
     /**
@@ -257,7 +262,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
         if ($id === null) {
             return null;
         }
-        return $this->states[$id] ?? null;
+        return $this->states->current($id);
     }
 
     /**
@@ -279,17 +284,17 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
             $import->cancel();
         }
         $this->rememberAll();
-        if ($this->states !== []) {
+        if (!$this->states->isEmpty()) {
             RtMembershipVersion::advance($this);
         }
-        if ($this->versions !== null && $this->states !== []) {
+        if ($this->versions !== null && !$this->states->isEmpty()) {
             $changes = [];
-            foreach ($this->states as $id => $state) {
+            foreach ($this->states->currentEntries() as $id => $state) {
                 $changes[] = [(string)$id, $state, null, null];
             }
             $this->writeVersions($changes);
         }
-        $this->states = [];
+        $this->states = new RtStalenessBacking();
         $this->snapshotEpoch++;
     }
 
@@ -302,7 +307,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     public function toArray(bool $idAsIndex = true): array
     {
         $result = [];
-        foreach ($this->states as $id => $state) {
+        foreach ($this->states->currentEntries() as $id => $state) {
             if ($idAsIndex) {
                 $result[$id] = $state->toArray();
             } else {
@@ -319,9 +324,10 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     public function first(): ?RtState
     {
-        $keys = array_keys($this->states);
-        $firstKey = $keys[0] ?? null;
-        return $firstKey !== null ? $this->states[$firstKey] : null;
+        foreach ($this->states->currentEntries() as $state) {
+            return $state;
+        }
+        return null;
     }
 
     /**
@@ -331,9 +337,11 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     public function last(): ?RtState
     {
-        $keys = array_keys($this->states);
-        $lastKey = end($keys);
-        return $lastKey !== false ? $this->states[$lastKey] : null;
+        $last = null;
+        foreach ($this->states->currentEntries() as $state) {
+            $last = $state;
+        }
+        return $last;
     }
 
     // ==================== ArrayAccess ====================
@@ -349,7 +357,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
         if ($offset === null) {
             return false;
         }
-        return isset($this->states[$offset]);
+        return $this->states->current((string)array_key_first([$offset => true])) !== null;
     }
 
     /**
@@ -364,7 +372,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
         if ($offset === null) {
             return null;
         }
-        return $this->states[$offset] ?? null;
+        return $this->states->current((string)array_key_first([$offset => true]));
     }
 
     /**
@@ -417,7 +425,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     public function count(): int
     {
-        return count($this->states);
+        return $this->states->count();
     }
 
     // ==================== IteratorAggregate ====================
@@ -435,7 +443,11 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     public function keys(): array
     {
-        return array_map(strval(...), array_keys($this->states));
+        $keys = [];
+        foreach ($this->states->currentEntries() as $id => $_) {
+            $keys[] = (string)$id;
+        }
+        return $keys;
     }
 
     /**
@@ -479,11 +491,11 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      * rows as they stand, a detached candidate selector branched from the committed one, and the
      * root the row handles read a published generation through. From now until the generation
      * closes, every committed row change is handed to it as well ({@see RtSnapshotImport::noteLive()}).
-     * Constant work: the map is shared copy-on-write and the selector branched at its root. Taken
+     * Constant work: the read pins the map's original positions and the selector branches at its root. Taken
      * outside any transaction, so the map and the committed selector agree.
      *
      * @param RtSnapshotImport $import Generation being staged
-     * @return array{array<string, T>, RtVersionStore, RtRowRoot} Rows, candidate selector and resolution root
+     * @return array{RtMetadataRead<T>, RtVersionStore, RtRowRoot} Rows, candidate selector and resolution root
      * @throws LogicException When the selector's lease has closed
      */
     public function openStaging(RtSnapshotImport $import): array
@@ -492,7 +504,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
         $this->stagings[$import] = true;
         $this->rowRoot ??= new RtRowRoot();
 
-        return [$this->states, ($this->versions ??= new RtVersionStore(RtRowArena::process()))->branch(), $this->rowRoot];
+        return [$this->states->capture(), ($this->versions ??= new RtVersionStore(RtRowArena::process()))->branch(), $this->rowRoot];
     }
 
     /**
@@ -540,13 +552,13 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      * incarnation cancels it too, at its next advance ({@see RtSnapshotImport::isCurrent()}). The
      * publishing generation closes its own staging first.
      *
-     * @param array<string, T> $states Rows of the generation, in their order
+     * @param RtStalenessBacking<T> $states Rows of the generation, in their order
      * @param RtVersionStore $versions Its selector, already holding every change of the generation
      * @param WeakMap<RtRowBinding, array{RtRowDescriptor, RtRowDescriptor}> $generation Values and baselines of kept rows
      * @param bool $whole Whether the generation replaces the whole source
      * @throws LogicException When the previous generation is not settled yet
      */
-    public function installStaged(array $states, RtVersionStore $versions, WeakMap $generation, bool $whole): void
+    public function installStaged(RtStalenessBacking $states, RtVersionStore $versions, WeakMap $generation, bool $whole): void
     {
         foreach ($this->openStagings(true) as $outdated) {
             $outdated->cancel();
@@ -588,12 +600,27 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     public function getIterator(): Generator
     {
         foreach ($this->keys() as $key) {
-            $state = $this->states[$key] ?? null;
+            $state = $this->states->current($key);
             if ($state === null) {
                 continue;
             }
             yield $key => $state;
         }
+    }
+
+    /**
+     * @param Closure(T): bool $matches Predicate for the subclass's typed lookup
+     * @return array<string, T> Matching rows in collection order
+     */
+    protected function filterStates(Closure $matches): array
+    {
+        $rows = [];
+        foreach ($this->states->currentEntries() as $id => $row) {
+            if ($matches($row)) {
+                $rows[$id] = $row;
+            }
+        }
+        return $rows;
     }
 
     /**
@@ -607,16 +634,14 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
      */
     private function rememberId(string $id): void
     {
-        $held = $this->states[$id] ?? null;
+        $held = $this->states->current($id);
         Database::onRollback(function () use ($id, $held): void {
-            $replaced = $this->states[$id] ?? null;
+            $replaced = $this->states->current($id);
             if (($held === null) !== ($replaced === null)) {
                 RtMembershipVersion::advance($this, $id);
             }
-            if ($held === null) {
-                unset($this->states[$id]);
-            } else {
-                $this->states[$id] = $held;
+            $this->states->write($id, $held);
+            if ($held !== null) {
                 self::$holders[$held] = WeakReference::create($this);
             }
             $this->announceRestored($id, $held, $replaced);
@@ -626,8 +651,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     /**
      * Remembers the whole map, for a rollback to put it back after a wipe.
      *
-     * The map is copied lazily: its first change after this pays for one copy. The step tells the
-     * mirrors about every id whose instance it changed.
+     * A clear switches away from the original map. The step tells the mirrors about each restored id.
      */
     private function rememberAll(): void
     {
@@ -637,11 +661,11 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
             $this->states = $map;
             RtMembershipVersion::advance($this);
             $this->snapshotEpoch++;
-            foreach ($map as $state) {
+            foreach ($map->currentEntries() as $state) {
                 self::$holders[$state] = WeakReference::create($this);
             }
-            foreach (array_keys($map + $replaced) as $id) {
-                $this->announceRestored((string)$id, $map[$id] ?? null, $replaced[$id] ?? null);
+            foreach (array_keys($map->rows() + $replaced->rows()) as $id) {
+                $this->announceRestored((string)$id, $map->current((string)$id), $replaced->current((string)$id));
             }
         });
     }
@@ -662,7 +686,7 @@ abstract class RtStates implements IteratorAggregate, ArrayAccess, Countable
     public static function noteCommittedRow(RtState $state, array|RtRowValues|null $carried = null): void
     {
         $holder = isset(self::$holders[$state]) ? self::$holders[$state]->get() : null;
-        if ($holder !== null && ($holder->states[$state->getId()] ?? null) === $state) {
+        if ($holder !== null && $holder->states->current($state->getId()) === $state) {
             $holder->writeVersion($state->getId(), $state, $state, $carried);
         }
     }

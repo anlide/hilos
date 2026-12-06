@@ -5,15 +5,62 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
+use Hilos\Utils\Logger;
+use Throwable;
 
 /** An existing waiter's refusal, captured without the request payload. */
-final readonly class PeerFrameReply
+final class PeerFrameReply
 {
+    private ?Closure $afterUnwritten = null;
+
     /**
      * @param string $frameType Packed DTO type of the position that owns this reply
      * @param Closure(string, ?string): void $refuse Answers for the destination and the leader known at session end
+     * @param ?Closure(): void $offered Settles the application phase on the first handoff to a writer
      */
-    public function __construct(public string $frameType, public Closure $refuse)
+    public function __construct(
+        public readonly string $frameType,
+        private ?Closure $refuse,
+        private ?Closure $offered = null,
+    ) {
+    }
+
+    /** @param Closure(): void $wake Route fact that may have arrived before the application returned the phase */
+    public function afterUnwritten(Closure $wake): void
     {
+        $this->afterUnwritten = $wake;
+    }
+
+    /** Runs only when the session first hands this position to its writer. */
+    public function reportOffered(): void
+    {
+        $offered = $this->offered;
+        $this->offered = null;
+        $this->refuse = null;
+        $this->afterUnwritten = null;
+        try {
+            $offered?->__invoke();
+        } catch (Throwable $failure) {
+            Logger::warning("Peer frame handoff failed for {$this->frameType}: {$failure->getMessage()}");
+        }
+    }
+
+    /**
+     * @param string $nodeId Original destination
+     * @param ?string $leaderId Leader at session end
+     */
+    public function reportUnwritten(string $nodeId, ?string $leaderId): void
+    {
+        $refuse = $this->refuse;
+        $wake = $this->afterUnwritten;
+        $this->offered = null;
+        $this->refuse = null;
+        $this->afterUnwritten = null;
+        try {
+            $refuse?->__invoke($nodeId, $leaderId);
+            $wake?->__invoke();
+        } catch (Throwable $failure) {
+            Logger::warning("Peer frame refusal failed for {$nodeId}: {$failure->getMessage()}");
+        }
     }
 }

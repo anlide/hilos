@@ -4,7 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\Stream;
 
+use Closure;
 use Generator;
+use Hilos\Core\Daemon\RtNativeRetirement;
+use Hilos\Core\Daemon\RtStalenessBacking;
+use Hilos\Core\Daemon\RtStalenessRead;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\Row\RtRowKind;
@@ -82,6 +86,12 @@ final class RtSyncStreamSnapshot
     /** Local metadata revision, independent of the stream and the pinned row cut */
     private int $staleRowsRevision = 0;
 
+    /** @var array<string, float> Effective notices for this cut, separate from the shared base marks */
+    private array $staleOverrides = [];
+
+    /** @var list<string|int> Identities absent from the base, in notice order */
+    private array $staleAdditions = [];
+
     /**
      * @param int $revision Sender's committed revision in the stream's domain, from one
      * @param string $collectionKey Collection key
@@ -91,7 +101,7 @@ final class RtSyncStreamSnapshot
      * @param bool $partialOwner Whether the origin holds only part of the right over the collection
      * @param ?int $announcement Number of the worker's interest report the snapshot answers, which the worker
      *     publishes it for; null on a peer link
-     * @param array<string, float> $staleRows Moments the sender's copy of rows froze, by id; complete on the
+     * @param array<string, float>|RtStalenessRead $staleRows Moments the sender's copy of rows froze, by id; complete on the
      *     receiving end once the snapshot is whole
      * @param ?RtSnapshotExport $cut Sending end: the read of the cut, null on the receiving end
      * @param ?RtSyncStreamDecoder $decoder Receiving end: the reader its rows come out of, null on the sending end
@@ -105,13 +115,20 @@ final class RtSyncStreamSnapshot
         public readonly ?string $originNodeId,
         public readonly bool $partialOwner,
         public readonly ?int $announcement,
-        private array $staleRows,
+        private array|RtStalenessRead $staleRows,
         private readonly ?RtSnapshotExport $cut,
         private readonly ?RtSyncStreamDecoder $decoder,
     ) {
         if ($revision < 1) {
             throw new InvalidFormatException('An RT stream revision starts at one');
         }
+    }
+
+    /** The process retires outgoing overlays even after the channel has closed. */
+    public function __destruct()
+    {
+        RtNativeRetirement::detach($this->staleOverrides);
+        RtNativeRetirement::detach($this->staleAdditions);
     }
 
     /**
@@ -122,7 +139,7 @@ final class RtSyncStreamSnapshot
      * @param RtSnapshotScope $scope Rows the snapshot covers
      * @param ?string $originNodeId Peer node the rows come from, or null on worker IPC
      * @param bool $partialOwner Whether the origin holds only part of the right over the collection
-     * @param array<string, float> $staleRows Moments this end's copy of rows froze, by id
+     * @param array<string, float>|RtStalenessRead $staleRows Moments this end's copy of rows froze, by id
      * @param ?int $announcement Number of the worker's interest report the snapshot answers; null on a peer link
      * @return self Snapshot to stream, its rows still in the cut
      * @throws InvalidFormatException When a standalone row's set field is malformed or the revision is not positive
@@ -134,7 +151,7 @@ final class RtSyncStreamSnapshot
         RtSnapshotScope $scope,
         ?string $originNodeId,
         bool $partialOwner,
-        array $staleRows,
+        array|RtStalenessRead $staleRows,
         ?int $announcement = null,
     ): self {
         $cut = RtSnapshot::capture($collectionKey, $scope);
@@ -224,7 +241,52 @@ final class RtSyncStreamSnapshot
     /** @return array<string, float> Moments the sender's copy of rows froze, by id; complete once the snapshot is whole */
     public function staleRows(): array
     {
-        return $this->staleRows;
+        if ($this->staleRows instanceof RtStalenessRead) {
+            $rows = [];
+            RtRowValues::completed($this->encodeStaleRows($this->staleRowsRevision, static function (string $id, float $since) use (&$rows): void {
+                $rows[$id] = $since;
+            }));
+            return $rows;
+        }
+        return $this->staleOverrides === [] ? $this->staleRows : array_replace($this->staleRows, $this->staleOverrides);
+    }
+
+    /**
+     * @internal
+     * @param int $revision Original metadata of the current encoder attempt
+     * @param Closure(string, float): void $emit Emits one effective mark
+     * @return Generator<int, RtWork, int, void> Budgeted read of the sending metadata
+     */
+    public function encodeStaleRows(int $revision, Closure $emit): Generator
+    {
+        $emitBase = function (string $id, float $since) use ($revision, $emit): void {
+            if ($revision === $this->staleRowsRevision) {
+                $emit($id, $this->staleOverrides[$id] ?? $since);
+            }
+        };
+        if ($this->staleRows instanceof RtStalenessRead) {
+            $marks = $this->staleRows->visit($emitBase);
+            while ($revision === $this->staleRowsRevision && $marks->valid()) {
+                $marks->send(yield $marks->current());
+            }
+        } else {
+            foreach ($this->staleRows as $id => $since) {
+                yield new RtWork();
+                if ($revision !== $this->staleRowsRevision) {
+                    return;
+                }
+                $emitBase((string)$id, $since);
+            }
+        }
+        // A paused encoder must not borrow the mutable additions array across a metadata revision.
+        for ($position = 0; $revision === $this->staleRowsRevision && $position < count($this->staleAdditions); ++$position) {
+            yield new RtWork();
+            if ($revision !== $this->staleRowsRevision) {
+                return;
+            }
+            $id = $this->staleAdditions[$position];
+            $emit((string)$id, $this->staleOverrides[$id]);
+        }
     }
 
     /**
@@ -240,10 +302,15 @@ final class RtSyncStreamSnapshot
         }
         $changed = false;
         foreach ($staleRows as $id => $since) {
-            if (($this->staleRows[$id] ?? null) !== $since) {
-                $this->staleRows[$id] = $since;
-                $changed = true;
+            $base = $this->staleRows instanceof RtStalenessRead ? $this->staleRows->since((string)$id) : ($this->staleRows[$id] ?? null);
+            if (($this->staleOverrides[$id] ?? $base) === $since) {
+                continue;
             }
+            if (!isset($this->staleOverrides[$id]) && $base === null) {
+                $this->staleAdditions[] = $id;
+            }
+            $this->staleOverrides[$id] = $since;
+            $changed = true;
         }
         if ($changed) {
             ++$this->staleRowsRevision;
@@ -299,7 +366,7 @@ final class RtSyncStreamSnapshot
         if ($values[self::FIELD_ROWS]->reader()->kind() !== RtRowKind::Map || !$values[self::FIELD_ROWS]->isEmptyMap()) {
             throw new InvalidFormatException('An RT stream snapshot hands its rows over as they are read');
         }
-        $staleRows = [];
+        $staleRows = new RtStalenessBacking();
         $reader = self::map($values[self::FIELD_STALE_ROWS])->reader();
         $cursor = $reader->entries();
         while (($entry = yield from $cursor->advance()) !== null) {
@@ -309,9 +376,9 @@ final class RtSyncStreamSnapshot
             if (!is_int($since) && !is_float($since)) {
                 throw new InvalidFormatException('An RT stream snapshot marks a stale row with a moment');
             }
-            $staleRows[(string)$id] = (float)$since;
+            $staleRows->write((string)$id, (float)$since);
         }
-        $this->staleRows = $staleRows;
+        $this->staleRows = new RtStalenessRead($staleRows->capture(), null, 0);
         $this->receipt = $receipt;
         $this->whole = true;
     }

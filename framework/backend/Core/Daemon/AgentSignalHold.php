@@ -72,6 +72,9 @@ final class AgentSignalHold
 
     public readonly ?string $deliveryId;
 
+    /** Original remote page address selected when this hold first parked. */
+    public ?int $remotePageSourceId = null;
+
     /**
      * @param int $id Monotonic owner-local identity, never reused
      * @param ParkedAgentSignal $parked Newly blocked envelope

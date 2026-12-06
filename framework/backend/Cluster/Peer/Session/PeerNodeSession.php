@@ -8,6 +8,8 @@ use Closure;
 use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
+use Hilos\Core\Daemon\RtReadInterest;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
@@ -26,6 +28,7 @@ use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
+use stdClass;
 use Throwable;
 use WeakMap;
 use WeakReference;
@@ -55,6 +58,8 @@ use WeakReference;
  */
 final class PeerNodeSession
 {
+    public const float RT_SNAPSHOT_ANSWER_TIMEOUT_SECONDS = 30.0;
+
     public readonly PeerSession $session;
     /** @var WeakMap<PeerRequestReply, Closure(): void> Withdraws deferred demand on the exact session's end */
     public readonly WeakMap $deferredReplies;
@@ -66,9 +71,8 @@ final class PeerNodeSession
     /** Invalidates callbacks from both a previous cut and a previous loop binding. */
     public private(set) int $disconnectGeneration = 0;
     /**
-     * Times the session was left without a writer: its link cut or closed with no other in its place. A replacement
-     * of the link by another is none. Work that must not straddle such a break compares the count it began under
-     * ({@see PeerServer::nodeSessionGuard()}): the session may have a writer again by the time it looks.
+     * Times the session lost its writer with no other in its place, reported on the peer session row.
+     * A live replacement does not increment it.
      */
     public private(set) int $writerLosses = 0;
     /**
@@ -83,6 +87,12 @@ final class PeerNodeSession
     public ?int $leavingPosition = null;
     /** Placement finished the initial handshake on this session, including its leader's rejoin query. */
     public bool $placementHandshakeComplete = false;
+    /** Receiver's loss moment, recorded before any other end observer runs. */
+    public private(set) ?float $rtReplicaLossAt = null;
+    /** The master and its original worker recipients have all taken the freeze. */
+    public private(set) bool $rtReplicasFrozen = false;
+    public readonly PeerRtSnapshotEnd $rtSnapshotEnd;
+
     /**
      * The session owes a re-read of its database copies until its first full hand-over completes
      * ({@see PeerServer::onHandshakeComplete()}). The debt expires if the session ends first.
@@ -97,20 +107,35 @@ final class PeerNodeSession
     private ?RtSyncStreamChannel $rtSyncStream = null;
     /** Whether the session ended or the master retired it: the stream takes no more, and nothing waits for it */
     private bool $rtSyncStreamClosed = false;
+    private ?PeerSourceInterestAdmission $sourceInterestAttempt = null;
+    private ?PeerSourceInterestAdmission $admittedSourceInterest = null;
+    private bool $tookSourceInterestPicture = false;
+    private bool $sourceInterestStale = false;
+    /** @var array<string, true> Names visited in the current physical publication */
+    private array $sourceInterestVisited = [];
+    /** @var array<string, true> Names in the recipient's last usable picture */
+    private array $admittedSourceInterestKeys = [];
+    /** @var array<string, PeerRtSnapshotWait> Latest repair per collection, including a wait that timed out */
+    private array $rtSnapshotRepairs = [];
+    /** @var array<int, string> Collections indexed by their current session-wide repair id */
+    private array $rtSnapshotRepairCollections = [];
+    private int $nextRtSnapshotRepair = PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID;
     /**
-     * @var array<string, true> RT collections the node was asked one more snapshot of, until a snapshot of the
-     *      collection reaches the stream's host ({@see self::requestRtSnapshot()})
-     */
-    private array $rtSnapshotsAsked = [];
-    /**
-     * @var array<string, true> RT collections whose last snapshot from the node a live change here canceled,
+     * @var array<string, RtReadInterest|true> Reading during which a live change here canceled this node's last snapshot,
      *      until one of them is published ({@see self::requestRtSnapshotAgain()})
      */
     private array $rtSnapshotsContested = [];
+    /** @var array<string, stdClass> Exact hold periods reported by the stream */
+    private array $rtRowHolds = [];
     /** @var array<string, int> Frames naming each agent that wait for their turn behind the stream's writes, until written */
     private array $waitingInTurn = [];
     /** Placement queries and topic frames that a following Stop must not overtake. */
     private int $waitingPlacementTurns = 0;
+
+    /** @var array<int, PeerFrameReply> Application outcomes still waiting to take a position */
+    private array $unsentTurnReplies = [];
+
+    private int $turnReplySequence = 0;
 
     /**
      * @param PeerServer $server Peer server of this node: the ports of the session's RT stream
@@ -129,9 +154,13 @@ final class PeerNodeSession
         PeerCleanup $cleanup = new PeerCleanup(),
     ) {
         $this->deferredReplies = new WeakMap();
+        $this->rtSnapshotEnd = new PeerRtSnapshotEnd();
         $this->session = new PeerSession(
             fn () => ($this->delivery)(),
-            fn (PeerSessionEndReason $reason, PeerSessionRemainder $leftover) => $ended($this, $reason, $leftover),
+            function (PeerSessionEndReason $reason, PeerSessionRemainder $leftover) use ($ended): void {
+                $this->server->recordRtSnapshotEnd($this);
+                $ended($this, $reason, $leftover);
+            },
             cleanup: $cleanup,
         );
     }
@@ -152,6 +181,7 @@ final class PeerNodeSession
         } finally {
             $this->session->retire();
             $this->releaseDeferredReplies();
+            $this->endRtSnapshotRepairs();
             $this->link = null;
             while (($link = $this->boundLink()) !== null) {
                 $link->releaseSessionBinding();
@@ -301,8 +331,9 @@ final class PeerNodeSession
      * @param Closure(): void $write Checks the writer and admits or refuses the turn at release
      * @param list<string> $agentIds Agents named by the frame
      * @param bool $placementTurn Whether a following Stop must not overtake the frame
+     * @param ?PeerFrameReply $reply Application outcome while no position owns it yet
      */
-    public function writeInTurn(Closure $write, array $agentIds = [], bool $placementTurn = false): void
+    public function writeInTurn(Closure $write, array $agentIds = [], bool $placementTurn = false, ?PeerFrameReply $reply = null): void
     {
         if ($this->rtSyncStream === null) {
             $write();
@@ -315,7 +346,15 @@ final class PeerNodeSession
         if ($placementTurn) {
             ++$this->waitingPlacementTurns;
         }
-        $this->rtSyncStream->writeInTurn(function () use ($write, $agentIds, $placementTurn): void {
+        $replyId = null;
+        if ($reply !== null) {
+            $replyId = ++$this->turnReplySequence;
+            $this->unsentTurnReplies[$replyId] = $reply;
+        }
+        $this->rtSyncStream->writeInTurn(function () use ($write, $agentIds, $placementTurn, $replyId): void {
+            if ($replyId !== null) {
+                unset($this->unsentTurnReplies[$replyId]);
+            }
             foreach ($agentIds as $agentId) {
                 if (--$this->waitingInTurn[$agentId] === 0) {
                     unset($this->waitingInTurn[$agentId]);
@@ -380,60 +419,285 @@ final class PeerNodeSession
     }
 
     /**
-     * Asks the node for one more snapshot of an RT collection whose last snapshot was canceled here
-     * before its publication ({@see self::requestRtSnapshot()}). A live change of the area that cancels
-     * the second snapshot in a row is a writer here every cut of that node misses - a second owner of
-     * the area - and asking again would only be canceled again: that one is not asked again, and the
-     * next event asks (a hold, a hand-over), as after a refusal. A publication of the collection's
-     * snapshot ends the run ({@see self::recoverRtSyncStream()}), and so does a cancellation for another
-     * cause. The run is the session's and outlives a change of link. Between connections nothing is asked
-     * and nothing is to come of this call: the link that continues the session hands the collection over on
-     * its handshake.
+     * A cancellation replaces only the current repair for its collection. Two consecutive
+     * cancellations by local writes leave the next attempt to a new regular repair event.
      *
      * @param string $collectionKey Collection whose snapshot was canceled
-     * @param bool $byLiveChange Whether a live change of the snapshot's area here canceled it
-     * @return bool Whether another snapshot of the collection is asked for and still to come
+     * @param bool $byLiveChange Whether a local change to the area canceled this snapshot
+     * @return bool Whether a repair of this collection is still outstanding
      */
     public function requestRtSnapshotAgain(string $collectionKey, bool $byLiveChange): bool
     {
-        if ($this->writer() === null) {
-            return false;
+        $wait = $this->prepareRtSnapshotRepair($collectionKey, retry: $byLiveChange);
+        if ($wait !== null) {
+            $this->server->sendRtSnapshotRepair($this, $collectionKey, $wait->repairId);
         }
-        if ($byLiveChange && isset($this->rtSnapshotsContested[$collectionKey])) {
+
+        $active = $this->rtSnapshotRepairs[$collectionKey] ?? null;
+
+        return $active !== null && $active->outcome === null;
+    }
+
+    /**
+     * @param string $collectionKey Collection whose canceled import needs a new attempt
+     * @param bool $byLiveChange Whether a local change canceled the snapshot
+     * @param RtReadInterest|true $read Current reading, or a standalone stream without a master gate
+     * @return bool Whether the retry limit permits taking a new repair
+     */
+    private function admitsRtSnapshotRetry(string $collectionKey, bool $byLiveChange, RtReadInterest|true $read): bool
+    {
+        if ($byLiveChange && ($this->rtSnapshotsContested[$collectionKey] ?? null) === $read) {
             Logger::warning("A write here canceled the RT snapshot of {$collectionKey} from node '{$this->nodeId}'"
                 . ' twice in a row: two owners of its area; another is asked for on the next event only');
 
             return false;
         }
         if ($byLiveChange) {
-            $this->rtSnapshotsContested[$collectionKey] = true;
+            $this->rtSnapshotsContested[$collectionKey] = $read;
         } else {
             unset($this->rtSnapshotsContested[$collectionKey]);
         }
-        $this->requestRtSnapshot($collectionKey);
-
-        return isset($this->rtSnapshotsAsked[$collectionKey]);
+        $previous = $this->rtSnapshotRepairs[$collectionKey] ?? null;
+        if ($previous !== null) {
+            $previous->expireIfDue();
+            $previous->finish(PeerRtSnapshotOutcome::Superseded);
+            $this->takeRtSnapshotRepair($previous->repairId);
+        }
+        return true;
     }
 
     /**
-     * Asks the node for one more snapshot of an RT collection, this node's copy of its rows having lost
-     * its base: the stream holds a row of it after refusing its operation, or a snapshot of it was
-     * canceled before its publication. One request waits per collection, until a snapshot of it reaches
-     * the stream's host, through a change of link as well. Between connections nothing is asked: the
-     * link that continues the session hands the collection over on its handshake. A node that owns
-     * nothing of the collection any more answers with no snapshot, and the request goes on waiting until
-     * the next hand-over of the collection in this session.
+     * Registers the repair before admission. A snapshot carries no repair coordinate.
+     * An elapsed attempt leaves its coordinate usable until the next repair for this collection.
      *
      * @param string $collectionKey Collection to ask a snapshot of
      */
     public function requestRtSnapshot(string $collectionKey): void
     {
-        $writer = $this->writer();
-        if (isset($this->rtSnapshotsAsked[$collectionKey]) || $writer === null) {
+        $wait = $this->prepareRtSnapshotRepair($collectionKey);
+        if ($wait !== null) {
+            $this->server->sendRtSnapshotRepair($this, $collectionKey, $wait->repairId);
+        }
+    }
+
+    /**
+     * Reserves the exact wait before any repair in an ownership change can reach its writer.
+     *
+     * @param string $collectionKey Collection to ask a snapshot of
+     * @param ?Closure(PeerNodeSession): bool $claim Revalidates a selected remote claim if it has to wait for interest
+     * @param ?bool $retry Whether an import was canceled by a live change, absent for a regular repair
+     * @return ?PeerRtSnapshotWait New wait still to send, if admission permits one
+     */
+    public function prepareRtSnapshotRepair(
+        string $collectionKey, ?Closure $claim = null, ?bool $retry = null,
+    ): ?PeerRtSnapshotWait {
+        if ($this->rtSyncStreamClosed || $this->session->endReason() !== null || !$this->server->needsRemoteRtSnapshot($collectionKey)) {
+            return null;
+        }
+        $confirmation = $this->server->rtCopyConfirmation();
+        if ($confirmation !== null) {
+            $read = $confirmation->readInterest($collectionKey);
+            if ($read === null) {
+                return null;
+            }
+            if ($this->sourceInterestIsStale()) {
+                $confirmation->markUnserviceableCopy($this, $collectionKey);
+                return null;
+            }
+            if ($claim !== null && $confirmation->versionCoversRelease($this, $collectionKey)) {
+                return null;
+            }
+            if (!$this->hasAdmittedRtInterest($collectionKey, $read->version)) {
+                $session = WeakReference::create($this);
+                $cause = match (true) {
+                    $retry !== null => PeerRtSnapshotRepairCause::CanceledImport,
+                    $claim !== null => PeerRtSnapshotRepairCause::ClaimRelease,
+                    default => PeerRtSnapshotRepairCause::HeldRows,
+                };
+                $hold = $this->rtRowHolds[$collectionKey] ?? null;
+                $confirmation->deferRepair($this, $collectionKey, $cause, static function () use (
+                    $session, $confirmation, $collectionKey, $read, $cause, $claim, $retry, $hold,
+                ): void {
+                    $peer = $session->get();
+                    if ($peer === null || $confirmation->readInterest($collectionKey) !== $read
+                        || !$peer->server->needsRemoteRtSnapshot($collectionKey) || ($claim !== null && !$claim($peer))
+                        || ($cause === PeerRtSnapshotRepairCause::HeldRows
+                            && ($hold === null || ($peer->rtRowHolds[$collectionKey] ?? null) !== $hold))) {
+                        return;
+                    }
+                    $wait = $peer->prepareRtSnapshotRepair($collectionKey, $claim, $retry);
+                    if ($wait !== null) {
+                        $peer->server->sendRtSnapshotRepair($peer, $collectionKey, $wait->repairId);
+                    }
+                });
+
+                return null;
+            }
+        }
+        if ($retry !== null && !$this->admitsRtSnapshotRetry($collectionKey, $retry, $read ?? true)) {
+            return null;
+        }
+        $previous = $this->rtSnapshotRepairs[$collectionKey] ?? null;
+        if ($previous !== null) {
+            $previous->expireIfDue();
+            if ($previous->outcome === null) {
+                $this->server->registerRtSnapshotRepair($this, $collectionKey, $previous->repairId);
+                return null;
+            }
+            $this->takeRtSnapshotRepair($previous->repairId);
+        }
+        $repairId = $this->nextRtSnapshotRepair++;
+        $wait = $this->rtSnapshotRepairs[$collectionKey] = $this->startRtSnapshotWait($collectionKey, repairId: $repairId);
+        $this->rtSnapshotRepairCollections[$repairId] = $collectionKey;
+        $this->server->registerRtSnapshotRepair($this, $collectionKey, $repairId);
+
+        return $wait;
+    }
+
+    /**
+     * @param int $version Version about to visit this session
+     * @param bool $snapshot Whether it starts the recipient's topic
+     * @return PeerSourceInterestAdmission Fact shared by this physical attempt's waits
+     */
+    public function beginSourceInterestAdmission(int $version, bool $snapshot): PeerSourceInterestAdmission
+    {
+        $this->sourceInterestVisited = [];
+
+        return $this->sourceInterestAttempt = new PeerSourceInterestAdmission($version, $snapshot);
+    }
+
+    /** @param string $collectionKey Interest named in the current physical publication */
+    public function visitSourceInterest(string $collectionKey): void
+    {
+        $this->sourceInterestVisited[$collectionKey] = true;
+    }
+
+    /**
+     * @param PeerSourceInterestAdmission $attempt Publication accepted into the stream
+     */
+    public function acceptSourceInterest(PeerSourceInterestAdmission $attempt): void
+    {
+        if ($this->sourceInterestStale || ($attempt->snapshot && $this->tookSourceInterestPicture)) {
+            $attempt->settle(false, null);
             return;
         }
-        $this->rtSnapshotsAsked[$collectionKey] = true;
-        $writer->sendRtSnapshotRequest($collectionKey);
+        $this->tookSourceInterestPicture = $this->tookSourceInterestPicture || $attempt->snapshot;
+        $usable = $attempt->snapshot || $this->admittedSourceInterest?->version === $attempt->version - 1;
+        $attempt->settle($usable, null);
+        $this->sourceInterestStale = !$usable;
+        $this->admittedSourceInterest = $usable ? $attempt : null;
+        $this->admittedSourceInterestKeys = $usable ? $this->sourceInterestVisited : [];
+    }
+
+    /** @return bool Whether a re-sent initial picture would already have a copy at the recipient */
+    public function tookSourceInterestPicture(): bool
+    {
+        return $this->tookSourceInterestPicture;
+    }
+
+    /** @return bool Whether a known version gap permanently prevents this generation from serving its interest */
+    public function sourceInterestIsStale(): bool
+    {
+        return $this->sourceInterestStale;
+    }
+
+    /** @return ?PeerSourceInterestAdmission Latest physical attempt on this session */
+    public function sourceInterestAttempt(): ?PeerSourceInterestAdmission
+    {
+        return $this->sourceInterestAttempt;
+    }
+
+    /**
+     * @param string $collectionKey Collection the recipient must already know it is serving
+     * @param ?int $sinceVersion Version that began the current period of interest
+     * @return bool Whether the recipient will have this interest at the next position
+     */
+    public function hasAdmittedRtInterest(string $collectionKey, ?int $sinceVersion): bool
+    {
+        $admitted = $this->admittedSourceInterest;
+
+        return $admitted !== null && ($sinceVersion === null || $admitted->version >= $sinceVersion)
+            && isset($this->admittedSourceInterestKeys[$collectionKey]);
+    }
+
+    /**
+     * @param string $collectionKey Collection owed
+     * @param ?int $version Version of the interest
+     * @param ?int $repairId Addressed repair
+     * @param ?PeerSourceInterestAdmission $admission Physical publication owing the collection
+     * @return PeerRtSnapshotWait Local wait registered before the session takes the frame
+     */
+    public function startRtSnapshotWait(
+        string $collectionKey, ?int $version = null, ?int $repairId = null, ?PeerSourceInterestAdmission $admission = null,
+    ): PeerRtSnapshotWait {
+        return $this->server->startRtSnapshotWait($this, $collectionKey, $version, $repairId, $admission);
+    }
+
+    /**
+     * @param int $repairId Exact coordinate on this session
+     * @return ?PeerRtSnapshotWait Latest repair matching that coordinate
+     */
+    public function rtSnapshotRepair(int $repairId): ?PeerRtSnapshotWait
+    {
+        $collectionKey = $this->rtSnapshotRepairCollections[$repairId] ?? null;
+
+        return $collectionKey === null ? null : $this->rtSnapshotRepairs[$collectionKey];
+    }
+
+    /**
+     * @param int $repairId Exact coordinate on this session
+     * @return ?PeerRtSnapshotWait Matching repair before removing its indexes
+     */
+    public function takeRtSnapshotRepair(int $repairId): ?PeerRtSnapshotWait
+    {
+        $wait = $this->rtSnapshotRepair($repairId);
+        if ($wait !== null) {
+            unset($this->rtSnapshotRepairCollections[$repairId], $this->rtSnapshotRepairs[$wait->collectionKey]);
+        }
+
+        return $wait;
+    }
+
+    /** @param PeerRtSnapshotWait $wait Reserved repair that could never reach this session's writer */
+    public function cancelUnsentRtSnapshotRepair(PeerRtSnapshotWait $wait): void
+    {
+        if ($this->session->endReason() === null && $this->rtSnapshotRepair($wait->repairId) === $wait) {
+            $this->takeRtSnapshotRepair($wait->repairId);
+            $wait->expireIfDue();
+            $wait->finish(PeerRtSnapshotOutcome::Superseded);
+            $this->server->rtCopyConfirmation()?->forgetUnsentRepair($this, $wait);
+        }
+    }
+
+    /** Release remaining repair coordinates after the generation's replica freeze. */
+    public function endRtSnapshotRepairs(): void
+    {
+        foreach ($this->endRtSnapshotRepairsDelivery() as $_) {
+        }
+    }
+
+    /** @return Generator<int, void> One remaining repair coordinate per retirement step */
+    public function endRtSnapshotRepairsDelivery(): Generator
+    {
+        $repairs = $this->rtSnapshotRepairs;
+        $this->rtSnapshotRepairs = [];
+        $this->rtSnapshotRepairCollections = [];
+        foreach ($repairs as $wait) {
+            $wait->finish(PeerRtSnapshotOutcome::SessionEnded);
+            yield;
+        }
+    }
+
+    /** @param float $at First loss of this generation's replica receipts */
+    public function noteRtReplicaLoss(float $at): void
+    {
+        $this->rtReplicaLossAt ??= $at;
+    }
+
+    /** Records successful completion of the original replica freeze. */
+    public function confirmRtReplicaFreeze(): void
+    {
+        $this->rtReplicasFrozen = true;
     }
 
     /**
@@ -449,6 +713,27 @@ final class PeerNodeSession
         $this->waitingPlacementTurns = 0;
 
         return $this->rtSyncStream?->takeUnsentWrites();
+    }
+
+    /**
+     * @param ?string $leaderId Leader associated with the end of the session
+     * @return ?Closure(): bool Bounded report of application outcomes without a numbered position
+     */
+    public function takeUnsentTurnReplies(?string $leaderId): ?Closure
+    {
+        $replies = $this->unsentTurnReplies;
+        $this->unsentTurnReplies = [];
+        if ($replies === []) {
+            return null;
+        }
+        $nodeId = $this->nodeId;
+        return static function () use ($nodeId, $leaderId, &$replies): bool {
+            $id = array_key_first($replies);
+            $reply = $replies[$id];
+            unset($replies[$id]);
+            $reply->reportUnwritten($nodeId, $leaderId);
+            return $replies !== [];
+        };
     }
 
     /**
@@ -610,12 +895,7 @@ final class PeerNodeSession
                 ?RtReplicaConfirmation $receipt = null,
                 ?SignalDispatch $origin = null,
             ) use ($session, $server, $nodeId): ?Generator {
-                $owner = $session->get();
-                if ($owner !== null && $operation instanceof RtSyncStreamSnapshot) {
-                    unset($owner->rtSnapshotsAsked[$operation->collectionKey]);
-                }
-
-                return $server->onRtSyncStreamReceived($nodeId, $operation, $settled, $receipt, $origin, $owner);
+                return $server->onRtSyncStreamReceived($nodeId, $operation, $settled, $receipt, $origin, $session->get());
             },
             $server->rtSyncStreamWake(),
             receipt: static fn (): ?RtReplicaConfirmation => $server->rtSyncReceipt($nodeId),
@@ -632,14 +912,27 @@ final class PeerNodeSession
                 } else {
                     RtStaleness::mark($collectionKey, $stateIds, $since);
                 }
-                if ($since !== null) {
-                    $session->get()?->requestRtSnapshot($collectionKey);
-                }
+                $session->get()?->noteRtRowHold($collectionKey, $since);
             },
             hasWriter: static fn (): bool => $session->get()?->writer() !== null,
             // A part is written only to the session's writer, so the session is there to be asked; zero is a mark of its own.
             mark: static fn (): int => $session->get()?->session->admittedThrough()
                 ?? throw new LogicException("The RT stream of the session to '{$nodeId}' wrote a part after its session was gone"),
         );
+    }
+
+    /**
+     * @param string $collectionKey Collection affected by the stream
+     * @param ?float $since Hold timestamp, absent when the stream released the rows
+     */
+    private function noteRtRowHold(string $collectionKey, ?float $since): void
+    {
+        if ($since !== null) {
+            $this->rtRowHolds[$collectionKey] ??= new stdClass();
+            $this->requestRtSnapshot($collectionKey);
+            return;
+        }
+        unset($this->rtRowHolds[$collectionKey]);
+        $this->server->noteRtRowHoldRecovered($this, $collectionKey);
     }
 }

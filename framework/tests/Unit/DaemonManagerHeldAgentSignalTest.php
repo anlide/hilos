@@ -14,9 +14,11 @@ use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalMesh;
+use Hilos\Cluster\ClientLocation;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
@@ -69,6 +71,7 @@ use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\Destination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Core\Router\Destination\UnknownAgentDestination;
@@ -1031,6 +1034,88 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         yield 'compact address already agrees' => [true];
     }
 
+    #[TestWith(['before peer lookup'])]
+    #[TestWith(['after peer lookup'])]
+    #[TestWith(['local worker'])]
+    public function testPlacementPageKeepsItsOriginalSourceAcrossAWorkerFreeze(string $release): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        [$placement] = $this->recoveringPlacement($manager);
+        $locations = $this->createStub(ClientLocation::class);
+        $locations->method('nodeFor')->willReturn(self::OTHER_NODE);
+        Hilos::$cluster->registerClientLocation($locations);
+        $agent = HeldAgentSignalTestRouter::ORDERED_AGENT;
+        [$peer, $link, $reader] = $this->peerRecoveryRoute($manager);
+        try {
+            $firstNode = 'first-host';
+            $this->acceptRecoveryView($placement, self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 2,
+                [$firstNode => [new PeerPlacedAgentEntry($agent, null)]], [
+                    new PlacementRecord($agent, null, $firstNode, PlacementState::Placing,
+                        placementId: new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 2)),
+                ]);
+            $request = new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, 'room', deliveryId: 'original');
+            $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                new SignalName('room'), $request);
+            $deliver = new ReflectionMethod(DaemonManager::class, 'deliverToAgentDestination');
+            $sent = $deliver->invoke($manager, SignalDispatcherFixture::direct($signal), $manager->workerServer,
+                $peer, new RemoteAgentDestination($firstNode, $agent, null), $signal);
+            self::assertSame(AgentDeliveryOutcome::Held, $sent);
+            $dispatcher = SignalDispatcherFixture::owner($manager);
+            $pages = $dispatcher->pendingPageIndex();
+            $pending = $pages->get(self::ACCEPT_KEY, 'original');
+            self::assertSame($firstNode, $pending?->nodeId);
+            $holds = $manager->agentSignalHolds();
+            $id = $holds->getWatermark();
+            self::assertSame($pages->sourceId($pending), $holds->get($id)?->remotePageSourceId);
+            $manager->drainQueue();
+            if ($release === 'local worker') {
+                $order = new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 3);
+                PlaceRequestFixture::receive($placement, self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $order));
+                $manager->workerServer->seatAgentUnderWay($agent);
+                $manager->reportStarted($agent);
+                $manager->workerServer->reportPlacementWorkerStarted($agent, $order);
+                self::assertEquals(AgentLocation::here(), $placement->startedPlacementRecovery($agent, $holds->get($id)->parked->recovery));
+            } else {
+                $this->acceptRecoveryAddress($placement, $agent, self::OTHER_NODE, 3);
+            }
+            if ($release === 'after peer lookup') {
+                $holds->release($id);
+                $this->advanceToRecoveryAddressYield(
+                    new ReflectionMethod(SignalDispatcher::class, 'advanceReleasedSignal'), $dispatcher, $manager, $peer,
+                );
+            }
+            $boundary = $pages->holdNodeRecovery($firstNode);
+            $candidates = $pages->recoveryCandidates(nodeId: $firstNode);
+            $manager->drainQueue();
+            self::assertSame($pending, $pages->get(self::ACCEPT_KEY, 'original'));
+            self::assertSame($id, $holds->pageDeliveryHold($pending)?->id);
+            self::assertFalse($link->hasPendingWrite());
+            self::assertSame([], $manager->workerServer->deliveries);
+
+            $pages->releaseNodeRecovery($firstNode, $boundary);
+            $walk = new ReflectionMethod(DaemonManager::class, 'walkPendingPageRecovery');
+            foreach ($walk->invoke($manager, SignalDispatcherFixture::direct(), $candidates, false, true) as $_) {
+            }
+            self::assertSame($pending, $pages->get(self::ACCEPT_KEY, 'original'));
+            self::assertFalse($link->hasPendingWrite());
+            $manager->drainQueue();
+            self::assertNull($pages->get(self::ACCEPT_KEY, 'original'));
+            self::assertNull($holds->get($id));
+            $link->write();
+            $wire = new PlainSocketTransport($reader)->read(65536);
+            self::assertIsString($wire);
+            $frames = array_map(PeerDTO::fromWire(...), explode("\n", trim($wire)));
+            self::assertCount(1, $frames);
+            [$recovery] = $frames;
+            self::assertInstanceOf(PeerClientSignalDTO::class, $recovery);
+            self::assertSame(SignalConstants::PAGE_RESUBSCRIBE, $recovery->signal->signalName->getName());
+            self::assertSame('original', $recovery->signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null);
+        } finally {
+            $link->close();
+            socket_close($reader);
+        }
+    }
+
     public function testSuspendedRecoveryCannotOvertakeItsPredecessorAfterTwoAddressChanges(): void
     {
         $manager = new HeldAgentSignalTestManager();
@@ -1243,8 +1328,9 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
             if ($duringLookup) {
                 $candidates = array_filter(iterator_to_array($index->recoveryCandidates([$agent]), false), is_int(...));
                 self::assertCount(1, $candidates);
-                $lookup = new ReflectionMethod(DaemonManager::class, 'pendingPageRecoveryCandidate')->invoke(
-                    $manager, new SignalDispatch(null, static function (): Generator { yield; }), reset($candidates), true,
+                $remoteStops = [];
+                $lookup = new ReflectionMethod(DaemonManager::class, 'pendingPageRecoveryCandidate')->invokeArgs(
+                    $manager, [new SignalDispatch(null, static function (): Generator { yield; }), reset($candidates), true, false, &$remoteStops],
                 );
                 self::assertTrue($lookup->valid());
             }

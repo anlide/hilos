@@ -34,6 +34,26 @@ final readonly class PageSubscriptionContext
         return Hilos::$sr === $this->router && $this->router->pageSubscription($this->acceptKey) === $this->subscription;
     }
 
+    /** @return ?PageSubscription Same open registration and serving generation, allowing a route parameter update */
+    public function currentRecoveryRegistration(): ?PageSubscription
+    {
+        $original = $this->subscription;
+        if ($original === null || Hilos::$sr !== $this->router) {
+            return null;
+        }
+        $current = $this->router->pageSubscription($this->acceptKey);
+        if ($current === null || $original->page !== $current->page || $original->agentType !== $current->agentType
+            || $original->agentIndex !== $current->agentIndex || $original->agentNode !== $current->agentNode
+            || $original->admittedIdentity != $current->admittedIdentity || !$current->admitsPageAnswer($this->acceptKey)) {
+            return null;
+        }
+        if ($original->socketDeliveryId === null ? !$original->isSameServingRegistration($current)
+            : ($original->socketDeliveryId !== $current->socketDeliveryId || !$original->isSamePageReturnRegistration($current))) {
+            return null;
+        }
+        return $current;
+    }
+
     /** @return bool Whether a queued fan-out frame still belongs to its original admitted subscription */
     public function admitsQueuedSignal(): bool
     {

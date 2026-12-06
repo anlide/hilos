@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Generator;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Daemon\PendingPageEntry;
 use Hilos\Core\Daemon\PendingPageIndex;
+use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use PHPUnit\Framework\TestCase;
+use ReflectionFunction;
+use ReflectionProperty;
 use WeakReference;
 
 /** Indexed selection must preserve original per-connection attempt order and exact address lifetimes. */
@@ -18,6 +22,9 @@ final class PendingPageIndexTest extends TestCase
 
     private PendingPageIndex $index;
 
+    /** @var list<Generator<int, void>> Deferred retirement steps */
+    private array $retirements = [];
+
     protected function setUp(): void
     {
         $this->index = new PendingPageIndex(
@@ -25,6 +32,9 @@ final class PendingPageIndexTest extends TestCase
             function (PendingPageEntry $entry): void {
                 unset($this->payloads[$entry->acceptKey][$entry->deliveryId]);
             },
+            new DeliveryCleanup(function (Generator $cleanup): void {
+                $this->retirements[] = $cleanup;
+            }),
         );
     }
 
@@ -104,6 +114,55 @@ final class PendingPageIndexTest extends TestCase
             }
         }
         self::assertSame(['remote'], $tokens);
+    }
+
+    public function testMembershipCaptureKeepsOnlyARevisionWhileAnotherSocketCompletes(): void
+    {
+        for ($slot = 0; $slot < 96; ++$slot) {
+            $this->record('other-' . $slot, 'p', 'first', $slot);
+        }
+        $this->record('viewer', 'p', 'update', 96, 'node-B');
+        $through = $this->index->sourceWatermark();
+        $capture = $this->index->captureRegistrationAddresses();
+        self::assertSame(['capture'], array_keys(new ReflectionFunction($capture)->getStaticVariables()));
+
+        $this->index->remove('other-95', 'first');
+        self::assertNull($this->index->last('other-95'));
+        $this->index->remove('viewer', 'update');
+        $this->record('viewer', 'p', 'next', 97, 'node-C');
+        $address = iterator_to_array($capture('viewer', 'p', $through))[0];
+        self::assertSame('node-B', $address->nodeId);
+        self::assertSame('update', $address->deliveryId);
+        $latest = $this->index->captureRegistrationAddresses();
+        self::assertSame([null, 'next'], array_map(
+            static fn ($visit): ?string => $visit?->deliveryId,
+            iterator_to_array($latest('viewer', 'p', $this->index->sourceWatermark())),
+        ));
+
+        $history = new ReflectionProperty(PendingPageIndex::class, 'capturedRetirements');
+        self::assertCount(2, $history->getValue($this->index));
+        unset($capture);
+        self::assertCount(1, $this->retirements);
+        $retirement = $this->retirements[0];
+        self::assertTrue($retirement->valid());
+        $retirement->next();
+        self::assertCount(1, $history->getValue($this->index));
+        $retirement->next();
+        self::assertSame([], $history->getValue($this->index));
+        self::assertSame('next', $this->index->last('viewer')->deliveryId);
+    }
+
+    public function testTheOriginalCaptureRemembersASelectionReplacedBeforeItsVisit(): void
+    {
+        $this->record('viewer', 'p', 'update', 1, 'node-B');
+        $through = $this->index->sourceWatermark();
+        $capture = $this->index->captureRegistrationAddresses();
+        $this->record('viewer', 'p', 'update', 2, 'node-C');
+        $this->index->remove('viewer', 'update');
+        [$original] = iterator_to_array($capture('viewer', 'p', $through));
+        self::assertSame('node-B', $original->nodeId);
+        self::assertGreaterThan($through, $original->replacedAt);
+        self::assertNull($this->index->get('viewer', 'update'));
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Core\Daemon\PendingPageDelivery;
+use Hilos\Core\Daemon\PendingPageRefusalSource;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -29,6 +30,7 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 
 /**
  * What a browser is told when the node serving its page cannot be reached (HIL-668).
@@ -156,6 +158,9 @@ final class DaemonManagerUnreachableSubscriptionTest extends TestCase
             self::assertSame('room', $refusal->data->data->page);
             self::assertSame('node_unreachable', $refusal->data->data->errorCode);
             self::assertSame(HttpConstants::HTTP_SERVICE_UNAVAILABLE, $refusal->data->data->httpCode);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertInstanceOf(PendingPageRefusalSource::class, $refusal->signalSource);
+            $refusal->signalSource->admitError();
             $completion = Hilos::$sr->getNextQueuedSignal();
             self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
             self::assertSame('sub', $completion->data->data->deliveryId);
@@ -176,6 +181,51 @@ final class DaemonManagerUnreachableSubscriptionTest extends TestCase
             $completion = Hilos::$sr->getNextQueuedSignal();
             self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
             self::assertSame('update', $completion->data->data->deliveryId);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        });
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testUnwrittenPeerPositionKeepsItsOutcomeBehindBothFreezeBoundaries(bool $update, bool $newerFirst): void
+    {
+        $manager = new DaemonManagerUnreachableSubscriptionTestManager();
+        PeerWaiterScenario::run($manager, function (PeerWaiterScenario $peer) use ($manager, $update, $newerFirst): void {
+            $peer->cut();
+            $pending = $this->sendTrackedPage($manager, $peer, 'held', update: $update);
+            $pages = SignalDispatcherFixture::owner($manager)->pendingPageIndex();
+            $older = $pages->holdNodeRecovery('b');
+            $olderCandidates = $pages->recoveryCandidates(nodeId: 'b');
+            $newer = $pages->holdNodeRecovery('b');
+            $newerCandidates = $pages->recoveryCandidates(nodeId: 'b');
+            $peer->end();
+            $peer->network->run();
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame($pending, $pages->get('ak-1', 'held'));
+            $walk = new ReflectionMethod(DaemonManager::class, 'walkPendingPageRecovery');
+            $departures = $newerFirst ? [[$newer, $newerCandidates], [$older, $olderCandidates]]
+                : [[$older, $olderCandidates], [$newer, $newerCandidates]];
+            foreach ($departures as $position => [$boundary, $candidates]) {
+                $pages->releaseNodeRecovery('b', $boundary);
+                foreach ($walk->invoke($manager, SignalDispatcherFixture::direct(), $candidates, false, true) as $_) {
+                }
+                if ($position === 0) {
+                    self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                    self::assertSame($pending, $pages->get('ak-1', 'held'));
+                }
+            }
+            if (!$update) {
+                $refusal = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame('node_unreachable', $refusal?->data->data->errorCode);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                self::assertInstanceOf(PendingPageRefusalSource::class, $refusal->signalSource);
+                $refusal->signalSource->admitError();
+            }
+            $completion = Hilos::$sr->getNextQueuedSignal();
+            self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion?->signalName->getName());
+            self::assertSame('held', $completion->data->data->deliveryId);
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         });
     }

@@ -65,7 +65,6 @@ use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadAcceptedDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -73,6 +72,7 @@ use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
@@ -320,7 +320,7 @@ final class PeerLink extends AbstractClient
             || $frame instanceof PeerCommandReplyDTO || $frame instanceof PeerPageAccessReassessDTO
             || $frame instanceof PeerPlacementVerdictDTO
             || $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerPlacementQueryDTO
-            || $frame instanceof PeerSourceInterestAnsweredDTO;
+            || $frame instanceof PeerSourceInterestAnsweredDTO || $frame instanceof PeerRtReplicaOfferDTO;
     }
 
     /**
@@ -709,7 +709,13 @@ final class PeerLink extends AbstractClient
             } else {
                 $this->queueOutbound($ready->json, $budgeted);
             }
-            return $this->shouldClose || $this->sessionEnded() ? PeerSendAdmission::Refused : PeerSendAdmission::Accepted;
+            if ($this->shouldClose || $this->sessionEnded()) {
+                return PeerSendAdmission::Refused;
+            }
+            if ($ready->slot instanceof PeerFrameReply) {
+                $ready->slot->reportOffered();
+            }
+            return PeerSendAdmission::Accepted;
         } catch (InvalidArgumentException | SessionLogicException $failure) {
             Logger::warning("Peer session write refused: {$failure->getMessage()}");
             $this->dropForEndedSession();
@@ -844,9 +850,17 @@ final class PeerLink extends AbstractClient
         $topic = self::topicOf($frame);
         $rtTopic = $topic === PeerTopicName::RtClaims || $topic === PeerTopicName::RtClaimRefusals;
         $admission = PeerSendAdmission::Accepted;
-        $write = static function () use ($server, $held, $rtTopic, $turn, $positionAssigned, $mayAdmit, $original, &$admission): void {
+        $reply = ($frame instanceof PeerClientSignalDTO || ($frame instanceof PeerSignalDTO && $frame->placementRecoveryRelay))
+            && $turn->slot instanceof PeerFrameReply ? $turn->slot : null;
+        $returned = false;
+        $write = static function () use (
+            $server, $held, $rtTopic, $turn, $positionAssigned, $mayAdmit, $original, $reply, &$admission, &$returned,
+        ): void {
             $admission = PeerSendAdmission::Refused;
             if ($held->session->endReason() !== null) {
+                if ($returned) {
+                    $reply?->reportUnwritten($held->nodeId, null);
+                }
                 return;
             }
             $writer = $held->writer();
@@ -869,8 +883,13 @@ final class PeerLink extends AbstractClient
                     $server->refuseTopicAdmission($held);
                 }
             }
-            if ($admission === PeerSendAdmission::Refused && $turn->request !== null) {
-                $server->refuseRequestAdmission($held, $turn->request);
+            if ($admission === PeerSendAdmission::Refused) {
+                if ($turn->request !== null) {
+                    $server->refuseRequestAdmission($held, $turn->request);
+                }
+                if ($returned) {
+                    $reply?->reportUnwritten($held->nodeId, null);
+                }
             }
         };
         $orderedTopic = self::isOrderedTopic($topic);
@@ -878,7 +897,9 @@ final class PeerLink extends AbstractClient
             $orderedTopic ? $server->membershipWrite($held, $write) : $write,
             self::agentIdsOf($frame),
             $orderedTopic || $frame instanceof PeerPlacementQueryDTO,
+            $reply,
         );
+        $returned = true;
         return $admission;
     }
 
@@ -1672,7 +1693,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerUploadAcceptedDTO, $frame instanceof PeerUploadReleaseDTO => $this->onUploadControl($frame),
             $frame instanceof PeerRtSyncStreamDTO => $this->onRtSyncStream($frame),
             $frame instanceof PeerDbSyncDTO => $this->onDbSync($frame),
-            $frame instanceof PeerSourceInterestDTO => $this->onSourceInterest($frame),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnswered($frame),
             $frame instanceof PeerRtSnapshotQueryDTO => $this->onRtSnapshotQuery($frame),
             $frame instanceof PeerRtSnapshotRequestDTO => $this->onRtSnapshotRequest($frame),
@@ -2067,17 +2087,6 @@ final class PeerLink extends AbstractClient
     }
 
     /**
-     * Writes the request for one more snapshot of an RT collection to the linked node
-     * ({@see PeerNodeSession::requestRtSnapshot()}).
-     *
-     * @param string $collectionKey Collection to ask a snapshot of
-     */
-    public function sendRtSnapshotRequest(string $collectionKey): void
-    {
-        $this->sendFrame(new PeerRtSnapshotRequestDTO($this->localIdentity->nodeId, $collectionKey));
-    }
-
-    /**
      * Hands a received DB replica to the server for the rows this node holds to be updated.
      *
      * @param PeerDbSyncDTO $frame Incoming DB sync frame
@@ -2124,18 +2133,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('RT replica offer');
         $this->server->onRtReplicaOfferReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received list of the collections a node reads to the server's map of readers.
-     *
-     * @param PeerSourceInterestDTO $frame Incoming reader-interest frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onSourceInterest(PeerSourceInterestDTO $frame): void
-    {
-        $this->requireHandshaked('source interest');
-        $this->server->onSourceInterestReceived($this, $frame);
     }
 
     /**

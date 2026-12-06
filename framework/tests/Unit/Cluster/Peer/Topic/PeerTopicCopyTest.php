@@ -263,6 +263,23 @@ final class PeerTopicCopyTest extends TestCase
         self::assertEquals($publisher->snapshot()->picture, $this->copy->picture);
     }
 
+    public function testSynchronousSnapshotAdmissionKeepsTheSameSessionFromSubscribingTwice(): void
+    {
+        $versions = [];
+        $send = function (PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame) use (&$publisher, &$versions): bool {
+            $versions[] = $frame->version;
+            if ($frame instanceof PeerTopicSnapshotDTO) {
+                $publisher->subscribe($session);
+            }
+            return true;
+        };
+        $publisher = new PeerTopicPublisher(PeerTopicName::Membership, new MembershipPicture([], null, null), $send);
+        $publisher->subscribe($this->owner);
+        $publisher->change(new MembershipChange(new MembershipLeadershipClaim(1, true)));
+
+        self::assertSame([1, 2], $versions);
+    }
+
     public function testSnapshotAdmissionCanPublishAChangeOrLoseItsExactSession(): void
     {
         $next = $this->session('owner', 'next');

@@ -24,6 +24,8 @@ final class PeerTopicPublisher
     private int $version = PeerTopicSnapshotDTO::FIRST_VERSION;
     /** @var WeakMap<PeerNodeSession, int> Snapshot version already covered on each session */
     private readonly WeakMap $recipients;
+    /** @var WeakMap<PeerNodeSession, true> Snapshot admissions currently on the stack */
+    private readonly WeakMap $subscribing;
     /** @var SplQueue<Generator<int, void, mixed, ?Throwable>> Recipient walks in version order */
     private readonly SplQueue $pending;
     /** A snapshot admission or change fan-out on the stack keeps newer changes waiting. */
@@ -33,8 +35,9 @@ final class PeerTopicPublisher
      * @param PeerTopicName $topic Topic published by this node
      * @param PeerTopicPicture|Closure(): PeerTopicPicture $picture Initial picture, or the owner's current picture
      *        when the same source already maintains it before publishing each change
-     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): bool $send Admits to the exact session;
-     *        returns true if the frame was accepted and the session is still current after admission
+     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): (bool|Generator<int, void, mixed, bool>) $send
+     *        Admits to the exact session and reports whether to keep it as a recipient. An initial snapshot must be admitted
+     *        to start the subscription.
      * @param ?Closure(): iterable<?PeerNodeSession> $candidates Captures a finite roster when the version is assigned
      * @param ?Closure(Generator<int, void>): void $continueDelivery Runs or retains the walk in the master's broadcast FIFO
      */
@@ -46,6 +49,7 @@ final class PeerTopicPublisher
         private readonly ?Closure $continueDelivery = null,
     ) {
         $this->recipients = new WeakMap();
+        $this->subscribing = new WeakMap();
         $this->pending = new SplQueue();
     }
 
@@ -66,19 +70,34 @@ final class PeerTopicPublisher
      */
     public function subscribe(PeerNodeSession $session): void
     {
-        if (isset($this->recipients[$session])) {
+        foreach ($this->subscribeDelivery($session) as $_) {
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $session New session to receive the snapshot and every later change
+     * @return Generator<int, void> The snapshot's admission, before the session becomes a recipient
+     * @throws PeerTransportException When the initial picture belongs to another topic
+     * @throws Throwable When the sender fails
+     */
+    public function subscribeDelivery(PeerNodeSession $session): Generator
+    {
+        if (isset($this->recipients[$session]) || isset($this->subscribing[$session])) {
             return;
         }
         $snapshot = $this->snapshot();
         $snapshotFailure = null;
+        $this->subscribing[$session] = true;
         ++$this->sending;
         try {
-            if (($this->send)($session, $snapshot, $snapshot->toJson())) {
+            $accepted = yield from $this->sendDelivery($session, $snapshot, $snapshot->toJson());
+            if ($accepted && isset($this->subscribing[$session])) {
                 $this->recipients[$session] = $snapshot->version;
             }
         } catch (Throwable $raised) {
             $snapshotFailure = $raised;
         } finally {
+            unset($this->subscribing[$session]);
             --$this->sending;
         }
         try {
@@ -92,6 +111,19 @@ final class PeerTopicPublisher
     }
 
     /**
+     * @param PeerNodeSession $session Exact recipient of the publication
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Publication being admitted
+     * @param string $encoded Encoded publication, shared by recipients of a change
+     * @return Generator<int, void, mixed, bool> Admission work and whether the recipient remains subscribed
+     * @throws Throwable When the sender fails
+     */
+    private function sendDelivery(PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $encoded): Generator
+    {
+        $result = ($this->send)($session, $frame, $encoded);
+        return $result instanceof Generator ? yield from $result : $result;
+    }
+
+    /**
      * @param PeerNodeSession $session Exact recipient
      * @return bool Whether the snapshot already acquired a position or its ordered turn
      */
@@ -100,19 +132,27 @@ final class PeerTopicPublisher
         return isset($this->recipients[$session]);
     }
 
+    /** @return bool Whether a new version is owed to an existing subscriber */
+    public function hasRecipients(): bool
+    {
+        return count($this->recipients) > 0;
+    }
+
     /** @param PeerNodeSession $session Session whose copy is no longer served */
     public function unsubscribe(PeerNodeSession $session): void
     {
-        unset($this->recipients[$session]);
+        unset($this->recipients[$session], $this->subscribing[$session]);
     }
 
     /**
      * @param PeerTopicChange $change Fact changed by the owner
+     * @param ?Closure(int): void $begin Registers the version before any recipient can answer
+     * @param ?Closure(int): (void|Generator<int, void>) $complete Settles addressing after the original roster has been visited
      * @return PeerTopicChangeDTO Version assigned to this publication, even when its delivery awaits the current fan-out
      * @throws PeerTransportException When the change or picture belongs to another topic
      * @throws Throwable When the sender fails
      */
-    public function change(PeerTopicChange $change): PeerTopicChangeDTO
+    public function change(PeerTopicChange $change, ?Closure $begin = null, ?Closure $complete = null): PeerTopicChangeDTO
     {
         $frame = new PeerTopicChangeDTO($this->topic, $this->version + 1, $change);
         if ($this->picture instanceof PeerTopicPicture) {
@@ -120,7 +160,13 @@ final class PeerTopicPublisher
         }
         $this->version = $frame->version;
         $candidates = $this->candidates === null ? null : ($this->candidates)();
-        $this->pending->enqueue($this->deliverChange($frame, $candidates));
+        $this->pending->enqueue($this->deliverChange($frame, $candidates, $complete));
+        ++$this->sending;
+        try {
+            $begin?->__invoke($frame->version);
+        } finally {
+            --$this->sending;
+        }
         $this->drain();
         return $frame;
     }
@@ -187,9 +233,10 @@ final class PeerTopicPublisher
     /**
      * @param PeerTopicChangeDTO $frame Version shared by the original recipients
      * @param ?iterable<?PeerNodeSession> $candidates Original session slots, or null for a synchronous publisher
+     * @param ?Closure(int): (void|Generator<int, void>) $complete Settles addressing, including slots already ended
      * @return Generator<int, void, mixed, ?Throwable> One visit per step, returning the first or fatal send failure
      */
-    private function deliverChange(PeerTopicChangeDTO $frame, ?iterable $candidates): Generator
+    private function deliverChange(PeerTopicChangeDTO $frame, ?iterable $candidates, ?Closure $complete): Generator
     {
         $encoded = null;
         $failure = null;
@@ -198,7 +245,8 @@ final class PeerTopicPublisher
             if ($floor !== null && $floor < $frame->version) {
                 try {
                     $encoded ??= $frame->toJson();
-                    if (!(($this->send)($session, $frame, $encoded)) && ($this->recipients[$session] ?? null) === $floor) {
+                    $accepted = yield from $this->sendDelivery($session, $frame, $encoded);
+                    if (!$accepted && ($this->recipients[$session] ?? null) === $floor) {
                         $this->unsubscribe($session);
                     }
                 } catch (Throwable $raised) {
@@ -211,6 +259,10 @@ final class PeerTopicPublisher
                 }
             }
             yield;
+        }
+        $completion = $complete?->__invoke($frame->version);
+        if ($completion instanceof Generator) {
+            yield from $completion;
         }
         return $failure;
     }

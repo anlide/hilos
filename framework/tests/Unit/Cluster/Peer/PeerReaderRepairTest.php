@@ -6,28 +6,47 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
+use EventBase;
 use Generator;
+use Hilos\Cluster\ClientLocation;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Placement\AgentLocation;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotOutcome;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Cluster\RtSyncMesh;
+use Hilos\Cluster\WorkerPlacement;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\PendingPageDelivery;
+use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -35,10 +54,12 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Interest\SourceReaderMap;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Runtime\RtSnapshot;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
@@ -49,16 +70,24 @@ use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\AbstractClient;
+use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Unit\DaemonManagerRtSyncPeerTestRtContext;
+use Hilos\Tests\Unit\DaemonManagerRtSyncPeerTestWorkerServer;
 use Hilos\Tests\Unit\ReaderNativeAgents;
+use LogicException;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
+use RuntimeException;
 use Socket;
 use SplQueue;
 
@@ -89,15 +118,15 @@ final class PeerReaderRepairTest extends TestCase
     #[TestWith([false, true])]
     #[TestWith([true, false])]
     #[TestWith([true, true])]
-    public function testOnlineReplacementRepairsBothDirectionsWithFreshCompleteReports(bool $empty, bool $preparing): void
+    public function testAcceptedInterestSurvivesWriterReplacementInBothDirections(bool $empty, bool $preparing): void
     {
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         // L1 was dialed by B; the preferred L2 is dialed by A.
         [$oldA, $oldB] = $this->connect($a, $b, false);
         $initial = $empty ? ['retired'] : [];
-        $a->announceSourceInterest($initial, $initial, 1);
-        $b->announceSourceInterest($initial, $initial, 1);
+        PeerSourceInterestFrames::publish($a, $initial, $initial);
+        PeerSourceInterestFrames::publish($b, $initial, $initial);
         $this->relay($oldA, $oldB);
         $this->relay($oldB, $oldA);
         $mapA = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($a);
@@ -113,11 +142,12 @@ final class PeerReaderRepairTest extends TestCase
         }
         $rt = $empty ? [] : ['rows', 'second'];
         $db = $empty ? [] : ['records', 'second-db'];
-        $a->announceSourceInterest($rt, $db, 2);
-        $b->announceSourceInterest($rt, $db, 2);
-        // The membership snapshot, freeze snapshot, and membership change take the first three positions in each direction.
-        self::assertEquals([new PeerSessionAckDTO(4), new PeerSourceInterestDTO('node-a', $rt, $db, 2)], $this->relay($oldA, $oldB));
-        self::assertEquals([new PeerSourceInterestDTO('node-b', $rt, $db, 2), new PeerSessionAckDTO(5)], $this->relay($oldB, $oldA));
+        PeerSourceInterestFrames::publish($a, $rt, $db);
+        PeerSourceInterestFrames::publish($b, $rt, $db);
+        $change = PeerSourceInterestFrames::change($rt, $db, $empty ? 3 : 2);
+        // The membership snapshot, freeze snapshot, membership change and interest snapshot take the first four positions in each direction.
+        self::assertEquals($empty ? [new PeerSessionAckDTO(5), $change] : [$change], $this->relay($oldA, $oldB));
+        self::assertEquals([$change, new PeerSessionAckDTO($empty ? 6 : 5)], $this->relay($oldB, $oldA));
         $oldCursors = [];
         foreach ($queues as $queue) {
             self::assertCount(1, $queue);
@@ -137,7 +167,7 @@ final class PeerReaderRepairTest extends TestCase
         $this->assertReport($mapA, 'node-b', $initial, $initial);
         $this->assertReport($mapB, 'node-a', $initial, $initial);
 
-        [$newA, $newB] = $this->connect($a, $b, true, $rt, $db, afterRepairA: [new PeerSessionAckDTO(6)]);
+        [$newA, $newB] = $this->connect($a, $b, true);
         self::assertTrue($oldA[0]->shouldClose(), 'The side that dialed the winner closes the replaced link');
         self::assertTrue($oldB[0]->isReplaced());
         self::assertFalse($oldB[0]->shouldClose(), 'The side that switched first waits for that close');
@@ -145,25 +175,14 @@ final class PeerReaderRepairTest extends TestCase
             $cursor->runPortion(256);
             self::assertFalse($cursor->hasWork());
         }
-        $this->assertReport($mapA, 'node-b', $initial, $initial);
-        $this->assertReport($mapB, 'node-a', $initial, $initial);
-        // Only actual new-link reports may publish the replacement's reader map.
         foreach ($queues as $queue) {
-            self::assertCount(1, $queue, 'Each endpoint must receive one fresh replacement report without a union change');
-            $delivery = $queue->dequeue();
-            $cursor = new SignalDispatch(null, static fn(): Generator => $delivery);
-            $cursor->runPortion(256);
-            self::assertFalse($cursor->hasWork());
+            self::assertCount(0, $queue, 'The same session takes no replacement picture');
         }
         $this->assertReport($mapA, 'node-b', $rt, $db);
         $this->assertReport($mapB, 'node-a', $rt, $db);
         foreach ([[$a, $newA], [$b, $newB]] as [$server, $route]) {
             $server->streamRtSnapshotToNode($server === $a ? 'node-b' : 'node-a', $empty ? 'retired' : 'rows', RtSnapshotScope::whole(), false);
             $frames = $this->take($route);
-            if ($route === $newB) {
-                // A acknowledged B's repeat behind its repair; B reads A's repeat on the relay that carried it.
-                self::assertEquals(new PeerSessionAckDTO(6), array_shift($frames));
-            }
             self::assertCount($empty ? 0 : 1, $frames, 'Interest filters must stop retired delivery and admit expanded delivery');
             foreach ($frames as $frame) {
                 self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frame);
@@ -179,19 +198,173 @@ final class PeerReaderRepairTest extends TestCase
         $b->removeSourceInterestDelivery($bindings[1]);
     }
 
+    public function testAnAcceptedVersionStillTakesItsSnapshotWhenTheReaderAnnouncesLeave(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $a = $this->server('node-a');
+        $b = $this->server('node-b');
+        [$oldA, $oldB] = $this->connect($a, $b, false);
+        $held = $oldA[0]->nodeSession();
+        $owner = new ReaderRepairManager();
+        new ReflectionProperty(DaemonManager::class, 'servers')->setValue($owner, [$a]);
+        $owner->getAgentManagerDaemon()->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO(
+            'owner', [$collection], keysByCollection: [$collection => ['s0']],
+        ));
+        $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+        $runtime->configure();
+        Hilos::$rt = $runtime;
+        RtSnapshot::replace($collection, ['s0' => ['id' => 's0', 'name' => 'small']]);
+        Hilos::$cluster->registerRtSyncSink($owner);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($owner, $loop);
+        $this->phase($owner, 'attachSignalDispatchEventLoop');
+        try {
+            $busy = true;
+            SignalDispatcherFixture::queue($owner, static function () use (&$busy): Generator {
+                while ($busy) {
+                    yield;
+                }
+            });
+            PeerSourceInterestFrames::publish($b, [$collection], ['records']);
+            $this->relay($oldB, $oldA);
+            new ReflectionMethod(PeerServer::class, 'onNodeLeaving')->invoke($a, $held, null);
+            $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($a);
+            $busy = false;
+            $this->drainManager($owner);
+            $this->assertReport($map, 'node-b', [], []);
+            $delivered = array_values(array_filter($this->take($oldA),
+                static fn (PeerDTO $frame): bool => !$frame instanceof PeerSessionAckDTO));
+            self::assertCount(2, $delivered);
+            self::assertInstanceOf(PeerRtSyncStreamDTO::class, $delivered[0]);
+            self::assertTrue($delivered[0]->frame->final);
+            self::assertEquals(PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []), $delivered[1]);
+
+            $this->phase($owner, 'attachRtOwnershipEventLoop');
+            $owner->getAgentManagerDaemon()->handleRtSourceReleased(new WorkerRtSourceReleasedDTO('owner'));
+            $owner->getAgentManagerDaemon()->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('owner', [$collection]));
+            $this->phase($owner, 'dispatchRtOwnership');
+            $this->drainManager($owner);
+            $ownership = $this->relay($oldA, $oldB);
+            self::assertFalse(array_any($ownership, static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO));
+
+            [$newA] = $this->connect($a, $b, true, array_merge($delivered, $ownership));
+            self::assertSame($held, $newA[0]->nodeSession());
+            $this->drainManager($owner);
+            $this->assertReport($map, 'node-b', [$collection], ['records']);
+            self::assertSame([], $this->take($newA));
+        } finally {
+            $this->phase($owner, 'discardSignalDispatch');
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAnAcceptedHolderQueryRetainsItsOriginGroupsThroughLeave(bool $betweenGroups): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $a = $this->server('node-a');
+        $b = $this->server('node-b');
+        [$routeA, $routeB] = $this->connect($a, $b, false);
+        $held = $routeA[0]->nodeSession();
+        $owner = new ReaderRepairManager();
+        $owner->registerServer($a);
+        $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+        $runtime->configure();
+        Hilos::$rt = $runtime;
+        $rows = ['d' => ['id' => 'd', 'name' => 'Ada'], 'e' => ['id' => 'e', 'name' => 'Grace']];
+        RtSnapshot::replace($collection, $rows);
+        $origins = $owner->getAgentManagerDaemon()->rtReplicaOriginMap();
+        $origins->note('node-d', $collection, ['d']);
+        $origins->note('node-e', $collection, ['e']);
+        Hilos::$cluster->registerRtSyncSink($owner);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($owner, $loop);
+        $this->phase($owner, 'attachSignalDispatchEventLoop');
+        try {
+            PeerSourceInterestFrames::publish($b, [$collection], []);
+            $b->sendRtSnapshotQueryToNode($routeB[0]->nodeSession(), [$collection]);
+            $this->relay($routeB, $routeA);
+            $leave = static fn () => new ReflectionMethod(PeerServer::class, 'onNodeLeaving')->invoke($a, $held, null);
+            if ($betweenGroups) {
+                $offered = 0;
+                $a->setPeerRefusalFactory(static function (PeerDTO $frame) use ($leave, &$offered): null {
+                    if ($frame instanceof PeerRtReplicaOfferDTO && ++$offered === 2) {
+                        $leave();
+                    }
+
+                    return null;
+                });
+            } else {
+                $leave();
+            }
+            $this->drainManager($owner);
+
+            $frames = $this->take($routeA);
+            $offers = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerRtReplicaOfferDTO));
+            self::assertEquals([
+                new PeerRtReplicaOfferDTO('node-d', $collection, ['d' => $rows['d']]),
+                new PeerRtReplicaOfferDTO('node-e', $collection, ['e' => $rows['e']]),
+            ], $offers);
+            $a->sendRtReplicaOfferToNode($held, 'node-d', $collection, ['d' => $rows['d']]);
+            self::assertSame([], $this->take($routeA), 'A new offer observes the current reader filter');
+        } finally {
+            $this->phase($owner, 'discardSignalDispatch');
+            $loop->close();
+        }
+    }
+
+    public function testAnAcceptedVersionTakesItsSnapshotBeforeTheNextVersionExposesAMissedPublication(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $owner = $this->scriptedReader($network, $loop);
+            $owner->getAgentManagerDaemon()->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('owner', [$collection]));
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($owner));
+            $network->run();
+
+            $network->within('a', static function () use ($network, $collection): void {
+                $peer = $network->server('a');
+                [$session] = $peer->rtSnapshotSessions();
+                PeerSourceInterestFrames::publish($peer, [$collection], []);
+                $nextPosition = $session->session->nextPosition();
+                // A nonfinite value in the local report cannot be admitted for delivery.
+                PeerSourceInterestFrames::publish($peer, [$collection], [NAN]);
+                self::assertSame($nextPosition, $session->session->nextPosition());
+                PeerSourceInterestFrames::publish($peer, [$collection], ['records']);
+                self::assertSame($nextPosition + 1, $session->session->nextPosition());
+            });
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($owner));
+            $network->run();
+
+            $delivered = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO
+                    || $frame instanceof PeerSourceInterestAnsweredDTO && $frame->version === 2));
+            self::assertCount(2, $delivered);
+            self::assertInstanceOf(PeerRtSyncStreamDTO::class, $delivered[0]);
+            self::assertTrue($delivered[0]->frame->final);
+            self::assertEquals(PeerSourceInterestAnsweredDTO::forVersion('b', 2, []), $delivered[1]);
+            $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($network->server('b'));
+            $this->assertReport($map, 'a', [], []);
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
     /**
-     * The owner's answer to the reader's announcement waits behind a snapshot whose next part the old
-     * link never wrote: the replacement leaves it where it stands in the session's stream, and it goes
-     * to the new link behind the snapshot it waited for. The reader's repeat on the new link is an
-     * ordinary announcement either way: it names nothing new, hands nothing over, and its answer takes
-     * its turn behind the same snapshot. What the old link did write and the reader did not confirm is
-     * written again in the order the old link wrote it.
+     * The original answer belongs to the stream and follows the last snapshot part across a writer change.
      *
-     * @param bool $waiting Whether the snapshot ahead of the answer spans several parts, so the answer waits
+     * @param bool $waiting Whether the snapshot ahead of the answer spans several parts
      */
     #[TestWith([true])]
     #[TestWith([false])]
-    public function testAReplacementKeepsAWaitingAnswerInItsPlaceAndItsRepeatIsAnsweredOrdinarily(bool $waiting): void
+    public function testAReplacementKeepsTheOriginalAnswerInItsPlace(bool $waiting): void
     {
         $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
         $a = $this->server('node-a');
@@ -206,8 +379,8 @@ final class PeerReaderRepairTest extends TestCase
         $name = $waiting ? str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES) : 'small';
         RtSnapshot::replace($collection, ['s0' => ['id' => 's0', 'name' => $name], 's1' => ['id' => 's1', 'name' => $name]]);
         Hilos::$cluster->registerRtSyncSink($owner);
-        $a->announceSourceInterest([$collection], [], 2);
-        $b->announceSourceInterest([$collection], [], 2);
+        PeerSourceInterestFrames::publish($a, [$collection], []);
+        PeerSourceInterestFrames::publish($b, [$collection], []);
         $this->take($oldA);
 
         $this->relay($oldB, $oldA);
@@ -218,17 +391,14 @@ final class PeerReaderRepairTest extends TestCase
             $queue->enqueue($delivery(SignalDispatcherFixture::direct()));
         };
         $a->setSourceInterestDelivery($binding);
-        $answer = new PeerSourceInterestAnsweredDTO('node-a', 2);
-        $written = [new PeerSourceInterestDTO('node-a', [$collection], [], 2), $before[0]];
+        $answer = PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []);
+        $written = [PeerSourceInterestFrames::change([$collection], [], 2), $before[0]];
         if (!$waiting) {
             $written[] = $answer;
         }
-        $new = $this->connect($a, $b, true, [$collection], [], $written, afterRepairA: [new PeerSessionAckDTO(5)]);
+        $new = $this->connect($a, $b, true, $written);
         $drained = $this->take($oldA);
-        self::assertCount(1, $queue, 'The repeat on the new link waits for its delivery');
-        $delivery = $queue->dequeue();
-        $cursor = new SignalDispatch(null, static fn(): Generator => $delivery);
-        $cursor->runPortion(256);
+        self::assertCount(0, $queue, 'The replacement does not repeat the interest');
         $after = $this->take($new[0]);
         $a->removeSourceInterestDelivery($binding);
 
@@ -239,12 +409,12 @@ final class PeerReaderRepairTest extends TestCase
         self::assertSame([], $drained, 'The replaced link writes nothing more');
         if (!$waiting) {
             self::assertEquals([$answer], $answers($before));
-            self::assertEquals([$answer], $after, 'The repeat hands nothing over and is answered at once');
+            self::assertSame([], $after, 'No second answer is written');
             return;
         }
         self::assertSame([], $answers($before), 'The answer waits behind the snapshot\'s next part');
         self::assertSame([], $answers($drained), 'The old link does not write it');
-        self::assertSame([], $after, 'The repeat hands nothing over, and its answer waits behind the same snapshot');
+        self::assertSame([], $after, 'The answer waits behind the outstanding snapshot parts');
         $stream = $new[0][0]->rtSyncStream();
         $part = $before[0]->frame;
         $rest = [];
@@ -257,8 +427,7 @@ final class PeerReaderRepairTest extends TestCase
                 [$next->frame->streamId, $next->frame->sequence, $next->frame->part], 'From the part it stood at');
             $part = $next->frame;
         }
-        self::assertEquals([$answer, $answer], $rest,
-            'What waited behind the snapshot follows its last part in its order, the answer to the repeat last');
+        self::assertEquals([$answer], $rest, 'The original answer follows the last part');
     }
 
     /**
@@ -266,8 +435,7 @@ final class PeerReaderRepairTest extends TestCase
      * snapshot that is queued, cut, or one part in. The stream is the same one on the new link: the
      * snapshot goes on from where it stood, under its own position and cut, the interest answer and
      * the delta follow it in their places, and the delta outlives its source's ownership of the area.
-     * The reader's repeat names nothing new and recovers nothing, and the delta's wait ends with its
-     * own answer.
+     * The delta's wait ends with its own answer.
      *
      * @param ?int $stage Null for no snapshot, zero for queued, one for a consumed cut, two for a first part
      */
@@ -283,8 +451,8 @@ final class PeerReaderRepairTest extends TestCase
         $a->setRtSyncStreamWake(static function (): void {
         });
         [$oldA, $oldB] = $this->connect($a, $b, false);
-        $a->announceSourceInterest([$collection], [], 2);
-        $b->announceSourceInterest([$collection], [], 2);
+        PeerSourceInterestFrames::publish($a, [$collection], []);
+        PeerSourceInterestFrames::publish($b, [$collection], []);
         $this->relay($oldA, $oldB);
         $this->relay($oldB, $oldA);
         $owner = new ReaderRepairManager();
@@ -304,7 +472,7 @@ final class PeerReaderRepairTest extends TestCase
         $stream = $oldA[0]->rtSyncStream();
         if ($stage !== null) {
             $stream->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-a');
-            $a->sendSourceInterestAnswered('node-b', 2);
+            $a->sendSourceInterestAnswered($oldA[0]->nodeSession(), 2, []);
         }
         if ($stage === 1) {
             self::assertTrue($stream->pump(new RtWorkBudget(128, 4096)));
@@ -337,9 +505,9 @@ final class PeerReaderRepairTest extends TestCase
         };
         $a->setSourceInterestDelivery($binding);
         // The part the reader did not confirm is written again; nothing else of the stream moves.
-        $new = $this->connect($a, $b, true, [$collection], [], $before, afterRepairA: [new PeerSessionAckDTO(5)]);
+        $new = $this->connect($a, $b, true, $before);
         self::assertSame($stream, $new[0][0]->rtSyncStream(), 'The stream belongs to the session, not to its link');
-        self::assertCount(1, $queue, 'The repeated interest waits for its delivery');
+        self::assertCount(0, $queue, 'The accepted interest remains with the session');
         $closed = [$oldA[0]->getSocket(), $oldB[0]->getSocket()];
         $oldA[0]->close();
         $oldB[0]->close();
@@ -386,25 +554,13 @@ final class PeerReaderRepairTest extends TestCase
             self::assertSame(RtSyncStreamSnapshot::SIGNAL_TYPE, $snapshot[RtSyncStreamOperation::FIELD_SIGNAL_TYPE]);
             self::assertCount(count($rows), $snapshot[RtSyncStreamSnapshot::FIELD_ROWS],
                 'The snapshot is the one queued before the replacement, not a fresh cut');
-            self::assertEquals(new PeerSourceInterestAnsweredDTO('node-a', 2), $written[count($written) - 2],
+            self::assertEquals(PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []), $written[count($written) - 2],
                 'The interest answer keeps its place: behind the snapshot and ahead of the delta');
         }
 
-        $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('owner', [$collection]));
-        RtSnapshot::replace($collection, ['s0' => ['id' => 's0', 'name' => 'fresh base']]);
-        $delivery = $queue->dequeue();
-        $cursor = new SignalDispatch(null, static fn(): Generator => $delivery);
-        $cursor->runPortion(256);
-        self::assertFalse($cursor->hasWork());
         $a->removeSourceInterestDelivery($binding);
-        while ($stream->pump(new RtWorkBudget())) {
-        }
-        $repeated = $this->take($new[0]);
-        self::assertSame([], array_filter($repeated, $isPart), 'The repeat names nothing new: no snapshot recovers what was never lost');
-        self::assertEquals([new PeerSourceInterestAnsweredDTO('node-a', 2)], array_values(array_filter(
-            $repeated, static fn (PeerDTO $frame): bool => $frame instanceof PeerSourceInterestAnsweredDTO,
-        )));
-        self::assertFalse($answered, 'Neither the replacement nor the repeat answers the delta');
+        self::assertSame([], $this->take($new[0]), 'No replacement interest or answer is written');
+        self::assertFalse($answered, 'The delta still waits for its own answer');
         if ($stage !== null) {
             $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, count($parts) - 1, RtSyncStreamStatus::Applied));
             self::assertFalse($answered, 'The snapshot\'s answer is not the delta\'s');
@@ -417,10 +573,9 @@ final class PeerReaderRepairTest extends TestCase
      * The owner's snapshot the reader asked for is one part in when the link is replaced, with an
      * earlier snapshot still unconfirmed: both parts are written again among the session's own frames
      * in the order the old link wrote them, the snapshot goes on on the new link from the part it
-     * stood at, and the reader's repeat of its announcement hands nothing over - its answer follows
-     * the snapshot's last part.
+     * stood at. The repair answer follows the snapshot's last part.
      */
-    public function testASnapshotBegunOnTheOldLinkGoesOnOnTheNewOneAndTheRepeatHandsNothingOver(): void
+    public function testARepairSnapshotBegunOnTheOldLinkGoesOnOnTheNewWriter(): void
     {
         $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
         $a = $this->server('node-a');
@@ -434,11 +589,11 @@ final class PeerReaderRepairTest extends TestCase
         Hilos::$rt = $runtime;
         RtSnapshot::replace($collection, ['s0' => ['id' => 's0', 'name' => 'small']]);
         Hilos::$cluster->registerRtSyncSink($owner);
-        $a->announceSourceInterest([$collection], [], 2);
-        $b->announceSourceInterest([$collection], [], 2);
+        PeerSourceInterestFrames::publish($a, [$collection], []);
+        PeerSourceInterestFrames::publish($b, [$collection], []);
         $this->take($oldA);
         $this->relay($oldB, $oldA);
-        $answer = new PeerSourceInterestAnsweredDTO('node-a', 2);
+        $answer = PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []);
         $answers = static fn (array $frames): array => array_values(array_filter(
             $frames,
             static fn (PeerDTO $frame): bool => $frame instanceof PeerSourceInterestAnsweredDTO,
@@ -449,10 +604,10 @@ final class PeerReaderRepairTest extends TestCase
 
         $name = str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES);
         RtSnapshot::replace($collection, ['s0' => ['id' => 's0', 'name' => $name], 's1' => ['id' => 's1', 'name' => $name]]);
-        $oldB[0]->nodeSession()->requestRtSnapshot($collection);
+        $this->requestFromIndependentReader($oldB[0]->nodeSession(), $collection);
         $this->relay($oldB, $oldA);
         $asked = $this->take($oldA);
-        self::assertEquals(new PeerSessionAckDTO(5), array_pop($asked));
+        self::assertEquals(new PeerSessionAckDTO(6), array_pop($asked));
         self::assertCount(1, $asked);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $asked[0]);
         self::assertFalse($asked[0]->frame->final, 'The snapshot asked for waits for its next part');
@@ -461,20 +616,17 @@ final class PeerReaderRepairTest extends TestCase
             $queue->enqueue($delivery(SignalDispatcherFixture::direct()));
         };
         $a->setSourceInterestDelivery($binding);
-        $new = $this->connect($a, $b, true, [$collection], [], [
-            new PeerSourceInterestDTO('node-a', [$collection], [], 2),
+        $new = $this->connect($a, $b, true, [
+            PeerSourceInterestFrames::change([$collection], [], 2),
             $first[0],
             $answer,
             $asked[0],
-        ], afterRepairA: [new PeerSessionAckDTO(6)]);
-        self::assertCount(1, $queue, 'The repeat on the new link waits for its delivery');
-        $delivery = $queue->dequeue();
-        $cursor = new SignalDispatch(null, static fn(): Generator => $delivery);
-        $cursor->runPortion(256);
+        ]);
+        self::assertCount(0, $queue, 'The replacement introduces no extra interest delivery');
         $after = $this->take($new[0]);
         $a->removeSourceInterestDelivery($binding);
 
-        self::assertSame([], $after, 'The repeat hands nothing over, and its answer waits behind the snapshot');
+        self::assertSame([], $after, 'The repair answer waits behind its snapshot');
         $stream = $new[0][0]->rtSyncStream();
         $part = $asked[0]->frame;
         $rest = [];
@@ -487,18 +639,17 @@ final class PeerReaderRepairTest extends TestCase
                 [$next->frame->streamId, $next->frame->sequence, $next->frame->part], 'From the part it stood at');
             $part = $next->frame;
         }
-        self::assertEquals([$answer], $rest, 'The answer to the repeat follows the snapshot\'s last part');
+        self::assertEquals([PeerSourceInterestAnsweredDTO::forRepair('node-a', 1, false)], $rest,
+            'The addressed answer follows the last part');
     }
 
     /**
      * The owner reads the reader's request for one more snapshot on the old link, and its work waits in
      * the owner's FIFO while the link is replaced: the work finds the node's session the one it began
-     * under, so the snapshot is cut and goes to the new link by the session's stream. The reader's
-     * repeat of its announcement is read on the new link at once, the request's work still waiting
-     * ahead of it: it hands nothing over and is only answered - behind that snapshot, its answer taking
-     * its turn in the owner's FIFO behind the work queued before it.
+     * under. That session cuts the snapshot after the work ahead of it finishes and writes the
+     * repair answer behind the snapshot.
      */
-    public function testAHandOverThatFoundItsLinkReplacedGoesOnByTheSessionAndTheRepeatHandsNothingOver(): void
+    public function testAnAcceptedRepairWaitsForItsSessionEvenAcrossAReplacement(): void
     {
         $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
         $a = $this->server('node-a');
@@ -517,12 +668,12 @@ final class PeerReaderRepairTest extends TestCase
         $this->phase($owner, 'attachSignalDispatchEventLoop');
         $isPart = static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSyncStreamDTO;
         try {
-            $a->announceSourceInterest([$collection], [], 2);
-            $b->announceSourceInterest([$collection], [], 2);
+            PeerSourceInterestFrames::publish($a, [$collection], []);
+            PeerSourceInterestFrames::publish($b, [$collection], []);
             $this->take($oldA);
             $this->relay($oldB, $oldA);
             $this->drainManager($owner);
-            $answer = new PeerSourceInterestAnsweredDTO('node-a', 2);
+            $answer = PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []);
             $first = $this->take($oldA);
             $handedOver = array_values(array_filter($first, $isPart));
             self::assertCount(1, $handedOver);
@@ -535,19 +686,19 @@ final class PeerReaderRepairTest extends TestCase
                     yield;
                 }
             });
-            $oldB[0]->nodeSession()->requestRtSnapshot($collection);
+            $this->requestFromIndependentReader($oldB[0]->nodeSession(), $collection);
             $this->relay($oldB, $oldA);
-            self::assertEquals([new PeerSessionAckDTO(5)], $this->take($oldA), 'The work of the request waits in the FIFO');
-            $new = $this->connect($a, $b, true, [$collection], [], [
-                new PeerSourceInterestDTO('node-a', [$collection], [], 2),
+            self::assertEquals([new PeerSessionAckDTO(6)], $this->take($oldA), 'The work of the request waits in the FIFO');
+            $new = $this->connect($a, $b, true, [
+                PeerSourceInterestFrames::change([$collection], [], 2),
                 $handedOver[0],
                 $answer,
-            ], afterRepairA: [new PeerSessionAckDTO(6)]);
-            self::assertSame([], $this->take($new[0]), 'The repeat\'s answer waits behind the request\'s work');
+            ]);
+            self::assertSame([], $this->take($new[0]), 'The repair waits for the FIFO head');
             $busy = false;
             $this->drainManager($owner);
             $worked = $this->take($new[0]);
-            // The last frame the FIFO wrote stands for the repeat's answer; everything ahead of it is the request's.
+            // The FIFO writes the repair response behind the snapshot.
             $asked = array_slice($worked, 0, -1);
             $after = array_slice($worked, -1);
             $old = $this->take($oldA);
@@ -564,18 +715,1628 @@ final class PeerReaderRepairTest extends TestCase
         $decoder = new RtSyncStreamDecoder();
         RtWorkDriver::runSynchronously($decoder->feed($asked[0]->frame->data));
         self::assertSame($collection, RtWorkDriver::runSynchronously(RtSyncStreamSnapshot::read($decoder))->collectionKey);
-        self::assertEquals([$answer], $after,
-            'The repeat owes no hand-over: it is answered behind the snapshot the reader asked for, and nothing else is written');
+        self::assertEquals([PeerSourceInterestAnsweredDTO::forRepair('node-a', 1, false)], $after,
+            'The addressed answer follows the snapshot on the same session');
+    }
+
+    public function testRepairsQueuedWithoutAWriterExpireIndependentlyAndOnlyTheLatestAnswerConfirms(): void
+    {
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $other = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $now = 10.0;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $network->addNode('a');
+            $network->addNode('b', rtSnapshotNow: static function () use (&$now): float {
+                return $now;
+            });
+            $a = $network->server('a');
+            $b = $network->server('b');
+            $reader = new ReaderRepairManager();
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([$rows, $other], [], null);
+            $network->within('b', static function () use ($reader, $b, $rows, $other): void {
+                Hilos::$cluster->registerRtSyncSink($reader);
+                PeerSourceInterestFrames::publish($b, [$rows, $other], []);
+            });
+
+            $first = $network->link('a', 'b');
+            $network->run();
+            [$session] = $b->rtSnapshotSessions();
+            $first->cut();
+            $network->run();
+            self::assertNull($session->writer());
+            $firstId = PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID;
+            $otherId = $firstId + 1;
+            $network->within('b', static function () use ($session, $rows, $other): void {
+                $session->requestRtSnapshot($rows);
+                $session->requestRtSnapshot($other);
+            });
+            $initial = $session->rtSnapshotRepair($firstId);
+            $second = $session->rtSnapshotRepair($otherId);
+            self::assertSame($rows, $initial->collectionKey);
+            self::assertSame($other, $second->collectionKey);
+            self::assertSame(40.0, $initial->deadline);
+            self::assertSame(40.0, $second->deadline);
+
+            $now = 39.9;
+            $resumed = $network->link('a', 'b');
+            $network->run();
+            self::assertSame([$session], $b->rtSnapshotSessions());
+            self::assertNull($initial->outcome);
+            self::assertNull($second->outcome);
+            $requests = static fn (): array => array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), $resumed->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotRequestDTO,
+            ));
+            self::assertEquals([
+                new PeerRtSnapshotRequestDTO('b', $rows, $firstId),
+                new PeerRtSnapshotRequestDTO('b', $other, $otherId),
+            ], $requests());
+
+            $now = 40.0;
+            $deadlines = new ReflectionProperty(PeerServer::class, 'rtSnapshotDeadlines')->getValue($b);
+            $deadlines->bind($loop);
+            $network->within('b', $loop->runOnce(...));
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $initial->outcome);
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $second->outcome);
+            self::assertSame([], $reader->rtCopiesAvailableForQuery([$rows, $other]));
+            self::assertCount(2, $requests(), 'Expiry does not enqueue a repair');
+
+            $replacementId = $otherId + 1;
+            $network->within('b', static fn () => $session->requestRtSnapshot($rows));
+            $network->run();
+            self::assertEquals(new PeerRtSnapshotRequestDTO('b', $rows, $replacementId), $requests()[2]);
+            $replacement = $session->rtSnapshotRepair($replacementId);
+            [$producer] = $a->rtSnapshotSessions();
+            $network->within('a', static function () use ($a, $producer, $firstId, $otherId): void {
+                $a->sendRtRepairAnswered($producer, $firstId, false);
+                $a->sendRtRepairAnswered($producer, $otherId, false);
+            });
+            $network->run();
+            self::assertSame([$other], $reader->rtCopiesAvailableForQuery([$rows, $other]));
+            self::assertSame($replacement, $session->rtSnapshotRepair($replacementId));
+            self::assertNull($replacement->outcome);
+
+            $network->within('a', static fn () => $a->sendRtRepairAnswered($producer, $replacementId, true));
+            $network->run();
+            self::assertSame(PeerRtSnapshotOutcome::ProducerRefused, $replacement->outcome);
+            self::assertNull($session->rtSnapshotRepair($replacementId));
+            self::assertTrue($confirmation->isAwaited($rows));
+            $network->within('b', static fn () => $session->requestRtSnapshot($rows));
+            $network->run();
+            $lastId = $replacementId + 1;
+            self::assertEquals(new PeerRtSnapshotRequestDTO('b', $rows, $lastId), $requests()[3]);
+            $network->within('a', static fn () => $a->sendRtRepairAnswered($producer, $lastId, false));
+            $network->run();
+            self::assertNull($session->rtSnapshotRepair($lastId));
+            self::assertSame([$rows, $other], $reader->rtCopiesAvailableForQuery([$rows, $other]));
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $initial->outcome);
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $second->outcome);
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testAStableInterestFollowsAChangeOfFullOwnership(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $now = 10.0;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop, static function () use (&$now): float {
+                return $now;
+            });
+            $agents = $reader->getAgentManagerDaemon();
+            $confirmation = $agents->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([$collection], [$collection], null);
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('b');
+            [$session] = $server->rtSnapshotSessions();
+            $network->within('b', fn () => $this->drainManager($reader));
+            self::assertFalse($confirmation->admits($collection, 1, 1));
+            $now = 40.0;
+            new ReflectionProperty(PeerServer::class, 'rtSnapshotDeadlines')->getValue($server)->advance();
+
+            $network->within('b', function () use ($agents, $reader, $collection): void {
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('local-owner', [$collection]));
+                $this->phase($reader, 'dispatchRtOwnership');
+            });
+            self::assertTrue($confirmation->admits($collection, 2, 1));
+
+            $network->within('a', static function () use ($network, $collection): void {
+                $network->server('a')->announceRtClaims([new PeerRtClaimEntry('owner', 'owner', null, [$collection])]);
+            });
+            $network->run();
+            $network->within('b', function () use ($reader, $agents, $server): void {
+                $this->drainManager($reader);
+                self::assertCount(1, $server->freshRtClaims('a'));
+                $agents->handleRtSourceReleased(new WorkerRtSourceReleasedDTO('local-owner'));
+                $this->phase($reader, 'dispatchRtOwnership');
+                $this->drainManager($reader);
+            });
+            $network->run();
+            self::assertNull($session->rtSnapshotRepair(PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID));
+            self::assertFalse($confirmation->admits($collection, 3, 1));
+            self::assertSame([], array_filter(
+                array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotRequestDTO,
+            ));
+
+            $network->addNode('c');
+            $network->link('c', 'b');
+            $network->run();
+            $new = array_find($server->rtSnapshotSessions(), static fn ($peer): bool => $peer->nodeId === 'c');
+            self::assertNotNull($new);
+            $network->within('b', function () use ($reader, $session, $collection, $confirmation, $new): void {
+                $reader->noteSourceInterestAnswered($session, PeerSourceInterestAnsweredDTO::forVersion('a', 2, []));
+                $this->drainManager($reader);
+                self::assertFalse($confirmation->admits($collection, 4, 1));
+                $reader->noteSourceInterestAnswered($new, PeerSourceInterestAnsweredDTO::forVersion('c', 2, []));
+                $this->drainManager($reader);
+                self::assertTrue($confirmation->admits($collection, 4, 1));
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testLocalClaimReleaseUsesTheChangeThatIntroducesTheCollection(bool $afterSlot, bool $partial): void
+    {
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $collection = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $pipe = $network->link('a', 'b');
+            if ($partial) {
+                $network->addNode('c');
+                $network->link('c', 'b');
+            }
+            $network->run();
+            $network->within('a', static function () use ($network, $collection, $partial): void {
+                $network->server('a')->announceRtClaims([
+                    new PeerRtClaimEntry('owner', 'owner', null, [$collection], $partial ? [$collection] : []),
+                ]);
+            });
+            $network->run();
+            $server = $network->server('b');
+            [$session, $other] = $server->rtSnapshotSessions() + [1 => null];
+            $network->within('b', function () use ($reader, $agents, $gate, $server, $rows, $collection, $afterSlot, $session, $other): void {
+                $this->drainManager($reader);
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('local-owner', [$collection]));
+                $this->phase($reader, 'dispatchRtOwnership');
+
+                $walk = $server->captureBroadcastDelivery(static fn () => $server->announceSourceInterest(
+                    new SourceInterestPicture([$rows, $collection], []),
+                    static fn (?int $version) => $gate->announce([$rows, $collection], [], $version),
+                    static fn (int $version) => $gate->addressed($version),
+                ));
+                if ($afterSlot) {
+                    while ($walk->valid() && ($other === null || !$session->hasAdmittedRtInterest($collection, 3))) {
+                        $walk->next();
+                    }
+                    self::assertTrue($session->hasAdmittedRtInterest($collection, 3));
+                    self::assertFalse($other?->hasAdmittedRtInterest($collection, 3) ?? false);
+                }
+                $agents->handleRtSourceReleased(new WorkerRtSourceReleasedDTO('local-owner'));
+                $this->phase($reader, 'dispatchRtOwnership');
+                self::assertFalse($gate->admits($collection, 9, 1));
+                while ($walk->valid()) {
+                    $walk->next();
+                }
+            });
+            $network->run();
+            $frames = array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotRequestDTO
+                    || $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::SourceInterest,
+            ));
+            self::assertEquals([PeerSourceInterestFrames::change([$rows, $collection], [], 3)], $frames);
+            $answer = PeerSourceInterestAnsweredDTO::forVersion('a', 3, []);
+            $network->within('b', function () use ($reader, $session, $answer, $other, $gate, $collection): void {
+                $reader->noteSourceInterestAnswered($session, $answer);
+                $this->drainManager($reader);
+                if ($other !== null) {
+                    self::assertFalse($gate->admits($collection, 9, 1));
+                    $reader->noteSourceInterestAnswered($other, PeerSourceInterestAnsweredDTO::forVersion($other->nodeId, $answer->version, []));
+                    $this->drainManager($reader);
+                }
+            });
+            self::assertTrue($gate->admits($collection, 9, 1));
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAFreshClaimantsInitialPictureConfirmsTheCopyAfterLocalRelease(bool $addressing): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $probe = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $picture = [$collection];
+        if ($addressing) {
+            $picture[] = $probe;
+            foreach (range(1, 1024) as $number) {
+                $picture[] = 'copy-' . $number;
+            }
+        }
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $confirmation = $agents->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $network->within('b', function () use ($reader, $agents, $collection): void {
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('local-owner', [$collection]));
+                $this->phase($reader, 'dispatchRtOwnership');
+            });
+            self::assertTrue($confirmation->admits($collection, 1, 1));
+            if ($addressing) {
+                $confirmation->announce([$collection, $probe], [$probe], null);
+                $network->within('b', static fn () => PeerSourceInterestFrames::publish($network->server('b'), $picture, []));
+            }
+
+            $network->within('a', static function () use ($network, $collection): void {
+                $network->server('a')->announceRtClaims([new PeerRtClaimEntry('owner', 'owner', null, [$collection])]);
+            });
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('b');
+            [$session] = $server->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $agents, $server, $session, $addressing, $probe, $confirmation): void {
+                if ($addressing) {
+                    $incomplete = new ReflectionProperty($confirmation, 'incomplete');
+                    for ($portion = 0; $portion < 16 && !isset($incomplete->getValue($confirmation)[$probe][$session]); ++$portion) {
+                        $this->phase($reader, 'dispatchSignals');
+                    }
+                    self::assertNotNull($incomplete->getValue($confirmation)[$probe][$session] ?? null,
+                        'The pilot collection follows the locally owned one');
+                    self::assertFalse($server->hasAdmittedSourceInterest($session), 'The rest of the picture is still being addressed');
+                }
+                $agents->handleRtSourceReleased(new WorkerRtSourceReleasedDTO('local-owner'));
+                $this->phase($reader, 'dispatchRtOwnership');
+            });
+            self::assertFalse($confirmation->admits($collection, 2, 1), 'Addressing holds the first worker snapshot');
+
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            self::assertCount(1, $server->freshRtClaims('a'));
+            $initial = [];
+            foreach ($pipe->deliveredFrames('b') as $wire) {
+                $frame = PeerDTO::fromWire($wire);
+                if ($frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::SourceInterest
+                    || $frame instanceof PeerRtSnapshotRequestDTO) {
+                    $initial[] = $frame;
+                }
+            }
+            $version = $addressing ? 3 : 2;
+            self::assertEquals([PeerSourceInterestFrames::snapshot($picture, [], $version)], $initial);
+            self::assertFalse($confirmation->admits($collection, 2, 1), 'The admitted picture owes an answer');
+            $network->within('b', function () use ($reader, $session, $version): void {
+                $reader->noteSourceInterestAnswered($session, PeerSourceInterestAnsweredDTO::forVersion('a', $version, []));
+                $this->drainManager($reader);
+            });
+            self::assertTrue($confirmation->admits($collection, 2, 1));
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    #[TestWith([true, 1])]
+    #[TestWith([true, 2])]
+    public function testSessionEndFreezesReplicasBeforeTheWaitingWorkerSnapshotDuringARegistryRefusal(
+        bool $hasRows, int $refusedVisits = 0,
+    ): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([$collection], [$collection], null);
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $pool = new DaemonManagerRtSyncPeerTestWorkerServer();
+            $worker = $pool->addWorker();
+            $follower = $refusedVisits > 0 ? $pool->addWorker($worker->getWorkerIndex() + 1) : null;
+            $duringFreeze = new PendingPageDelivery('third-browser', 'room', 'during-freeze', [], 'owner', 'a');
+            $network->within('b', function () use ($reader, $pool, $worker, $collection, $hasRows, $follower, $refusedVisits, $duringFreeze): void {
+                $reader->registerServer($pool);
+                $agents = $reader->getAgentManagerDaemon();
+                new ReflectionProperty(WorkerClient::class, 'agentManager')->setValue($worker, $agents);
+                new ReflectionMethod(WorkerClient::class, 'handleWorkerSourceInterestMessage')
+                    ->invoke($worker, new WorkerSourceInterestDTO([$collection], [], 1));
+                $worker->beforeFreeze = static function () use ($reader, $refusedVisits, $duringFreeze): void {
+                    static $visits = 0;
+                    if ($visits === 0) {
+                        SignalDispatcherFixture::owner($reader)->recordPendingPageDelivery($duringFreeze);
+                    }
+                    if (++$visits <= $refusedVisits) {
+                        throw new LogicException('The worker cut could not take the freeze');
+                    }
+                };
+                if ($hasRows) {
+                    $reader->applyRemoteRtSync('a', SignalTypeConstants::RT_SYNC_CREATED, new SignalDTO(
+                        new SignalSource(SignalSource::RT),
+                        new SignalType(SignalTypeConstants::RT_SYNC_CREATED),
+                        new SignalName(SignalConstants::RT_SYNC_CREATED),
+                        new RtSyncCreatedSignalData($collection, 'x', ['id' => 'x', 'name' => 'Ada']),
+                    ));
+                    $this->drainManager($reader);
+                    self::assertArrayHasKey('x', RtSnapshot::rows($collection));
+                }
+                self::assertSame([], $worker->snapshotAnnouncements());
+                self::assertNull(RtStaleness::staleSince($collection, 'x'));
+                if ($follower !== null) {
+                    $agents->handleSourceInterest(new WorkerSourceInterestDTO([$collection], [], 1), $follower->getWorkerIndex());
+                }
+                $pool->forgetFrames();
+            });
+            $pipe->cut();
+            $network->run();
+            $network->within('b', function () use (
+                $network, $reader, $worker, $collection, $hasRows, $confirmation, $follower, $refusedVisits, $duringFreeze,
+            ): void {
+                $dispatcher = SignalDispatcherFixture::owner($reader);
+                $pending = new PendingPageDelivery('browser', 'room', 'before-loss', [], 'owner', 'a');
+                $dispatcher->recordPendingPageDelivery($pending);
+                // Membership configuration can refuse while the already registered RT sink is still available.
+                putenv('CLUSTER_ENABLED=false');
+                try {
+                    $network->outlast('b', 'a');
+                } finally {
+                    putenv('CLUSTER_ENABLED=true');
+                }
+                $later = new PendingPageDelivery('another-browser', 'room', 'after-loss', [], 'owner', 'a');
+                $dispatcher->recordPendingPageDelivery($later);
+                self::assertSame($pending, $dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                $this->drainManager($reader);
+                if ($follower !== null) {
+                    self::assertSame([$collection], $follower->frozenCollections());
+                }
+                if ($refusedVisits === 2) {
+                    gc_collect_cycles();
+                    self::assertNotNull(RtStaleness::staleSince($collection, 'x'));
+                    self::assertSame([], $worker->frozenCollections());
+                    self::assertSame([], $worker->snapshotAnnouncements());
+                    self::assertSame([], $follower->snapshotAnnouncements());
+                    self::assertTrue($confirmation->isAwaited($collection));
+                    self::assertSame($pending, $dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                    self::assertSame([], $network->server('b')->rtSnapshotSessions());
+                    return;
+                }
+                self::assertNull($dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                self::assertSame($later, $dispatcher->pendingPageIndex()->get($later->acceptKey, $later->deliveryId));
+                if ($hasRows) {
+                    self::assertSame($duringFreeze, $dispatcher->pendingPageIndex()->get($duringFreeze->acceptKey, $duringFreeze->deliveryId));
+                    self::assertNotNull(RtStaleness::staleSince($collection, 'x'));
+                    self::assertSame([$collection], $worker->frozenCollections());
+                    $sent = new ReflectionProperty($worker, 'written')->getValue($worker);
+                    self::assertSame(WorkerConstants::MESSAGE_RT_STALENESS, json_decode($sent[0], true)[WorkerDTO::TYPE]);
+                }
+                self::assertSame([1], $worker->snapshotAnnouncements());
+                self::assertSame([[$worker::SNAPSHOT, $hasRows ? ['x'] : []]], $worker->streamed());
+                self::assertFalse($confirmation->isAwaited($collection));
+                self::assertSame([], $network->server('b')->rtSnapshotSessions());
+            });
+        } finally {
+            $network->close();
+            RtStaleness::clear($collection, ['x']);
+            RtStaleness::clear(StateHilosClusterNode::RT_COLLECTION, ['a']);
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    public function testAnUnfinishedReplicaFreezeHoldsNewCutsAndOnlyTheOriginalPageAttempts(bool $replaceWorker, bool $membership): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $independent = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        $now = 10.0;
+        try {
+            $reader = $this->scriptedReader($network, $loop, static function () use (&$now): float {
+                return $now;
+            });
+            $confirmation = $reader->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([$collection, $independent], [$collection], null);
+            $b = $network->server('b');
+            $original = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            [$ended] = $b->rtSnapshotSessions();
+            $pool = new DaemonManagerRtSyncPeerTestWorkerServer();
+            $worker = $pool->addWorker();
+            $healthy = $pool->addWorker($worker->getWorkerIndex() + 1);
+            $pending = new PendingPageDelivery('browser', 'room', 'before-loss', [], 'owner', 'a', handoff: true);
+            $pending->awaitsRecovery = !$membership;
+            $later = new PendingPageDelivery('another-browser', 'room', 'after-loss', [], 'owner', 'a', handoff: true);
+            $later->awaitsRecovery = true;
+            $dispatcher = SignalDispatcherFixture::owner($reader);
+            $refuseFreeze = true;
+            [$lossAt, $oldWait] = $network->within('b', function () use (
+                $network, $original, $reader, $confirmation, $ended, $pool, $worker, $healthy, $dispatcher, $pending, $collection,
+                $replaceWorker, $membership, &$refuseFreeze,
+            ): array {
+                Hilos::$cluster->registerClientSignalSink($reader);
+                if ($membership) {
+                    Hilos::$cluster->registerMembershipObserver($reader);
+                }
+                $placement = $this->createStub(WorkerPlacement::class);
+                $placement->method('locate')->willReturn(AgentLocation::onNode('a'));
+                Hilos::$cluster->registerWorkerPlacement($placement);
+                $locations = $this->createStub(ClientLocation::class);
+                $locations->method('nodeFor')->willReturn('a');
+                Hilos::$cluster->registerClientLocation($locations);
+                $reader->registerServer($pool);
+                $reader->applyRemoteRtSync('a', SignalTypeConstants::RT_SYNC_CREATED, new SignalDTO(
+                    new SignalSource(SignalSource::RT),
+                    new SignalType(SignalTypeConstants::RT_SYNC_CREATED),
+                    new SignalName(SignalConstants::RT_SYNC_CREATED),
+                    new RtSyncCreatedSignalData($collection, 'x', ['id' => 'x', 'name' => 'Ada']),
+                ));
+                $version = $ended->sourceInterestAttempt()?->version;
+                self::assertNotNull($version);
+                $reader->noteSourceInterestAnswered($ended, PeerSourceInterestAnsweredDTO::forVersion('a', $version, []));
+                $this->drainManager($reader);
+                self::assertFalse($confirmation->isAwaited($collection));
+                $cut = SignalDispatcherFixture::queue($reader, static function (): Generator {
+                    yield;
+                });
+                $this->reportFreezeTestInterest($reader, $worker, $collection, 1, $cut);
+                $reader->getAgentManagerDaemon()->handleSourceInterest(
+                    new WorkerSourceInterestDTO([$collection], [], 1), $healthy->getWorkerIndex(),
+                );
+                $worker->beforeFreeze = static function () use (&$refuseFreeze): void {
+                    if ($refuseFreeze) {
+                        throw new LogicException('The worker cut could not take the freeze');
+                    }
+                };
+                self::assertSame([], $worker->snapshotAnnouncements());
+                $dispatcher->recordPendingPageDelivery($pending);
+                $oldWait = null;
+                if ($replaceWorker) {
+                    $oldWait = $ended->startRtSnapshotWait($collection, repairId: 1);
+                    $confirmation->reopen($ended, $oldWait);
+                    $confirmation->beginInitialAddress($ended);
+                }
+                $original->cut();
+                $network->run();
+                $network->outlast('b', 'a');
+                return [$ended->rtReplicaLossAt, $oldWait];
+            });
+            $now = 41.0;
+            $newReader = $pool->addWorker($healthy->getWorkerIndex() + 1);
+            $network->within('b', function () use ($reader, $loop, $worker, $newReader, $confirmation, $collection, $independent, $lossAt): void {
+                $this->reportFreezeTestInterest($reader, $newReader, $collection, 7);
+                self::assertTrue($confirmation->isAwaited($collection), 'A confirmed copy still owes the original worker freeze');
+                self::assertTrue($confirmation->isRead($independent));
+                self::assertTrue($confirmation->isAwaited($independent));
+                $this->drainManager($reader, refreshRtShare: true);
+                self::assertFalse($confirmation->isAwaited($independent));
+                self::assertTrue($confirmation->isAwaited($collection));
+                self::assertSame($lossAt, RtStaleness::staleSince($collection, 'x'));
+                $timer = $this->fireReplicaFreezeRetry($reader, $loop);
+                self::assertNotNull($timer->getDeadline(), 'A continuing refusal parks on the timer');
+                self::assertSame([1], $worker->snapshotAnnouncements());
+                self::assertSame([['x' => $lossAt]], $worker->snapshotStaleness);
+                self::assertSame([], $worker->frozenCollections());
+                self::assertSame([], $newReader->snapshotAnnouncements());
+            });
+
+            $network->outlast('a', 'b');
+            $dispatcher->recordPendingPageDelivery($later);
+            $next = $network->link('a', 'b');
+            $network->run();
+            $current = $network->within('b', function () use (
+                $reader, $b, $ended, $collection, $confirmation, $dispatcher, $pending, $later, $replaceWorker,
+            ): PeerNodeSession {
+                [$current] = $b->rtSnapshotSessions();
+                self::assertNotSame($ended, $current);
+                self::assertTrue($b->hasActiveLinkToNode('a'));
+                $this->drainManager($reader);
+                if (!$replaceWorker) {
+                    $this->confirmFreezeTestInterest($reader, $current);
+                }
+                self::assertTrue($confirmation->isAwaited($collection));
+                self::assertSame($pending, $dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                self::assertNull($dispatcher->pendingPageIndex()->get($later->acceptKey, $later->deliveryId));
+                return $current;
+            });
+            $network->run();
+            self::assertSame([$later->deliveryId], $this->recoveredPageAttempts($next));
+            $next->cut();
+            $network->run();
+            $rebound = new PendingPageDelivery('another-browser', 'room', 'during-rebind', [], 'owner', 'a', handoff: true);
+            $rebound->awaitsRecovery = true;
+            $dispatcher->recordPendingPageDelivery($rebound);
+            $resumed = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', function () use (
+                $reader, $loop, $pool, $worker, $healthy, $newReader, $confirmation, $collection, $dispatcher, $pending, $rebound,
+                $replaceWorker, $lossAt, $oldWait, $current, &$refuseFreeze,
+            ): void {
+                $this->drainManager($reader);
+                self::assertSame($pending, $dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                self::assertNull($dispatcher->pendingPageIndex()->get($rebound->acceptKey, $rebound->deliveryId));
+                $currentWorker = $worker;
+                if ($replaceWorker) {
+                    $pool->removeClient($worker);
+                    $currentWorker = $pool->addWorker($worker->getWorkerIndex());
+                    $this->reportFreezeTestInterest($reader, $currentWorker, $collection, 8);
+                    $reader->getAgentManagerDaemon()->releaseReaderInterestOfWorker($worker->getWorkerIndex(), $worker);
+                }
+                $refuseFreeze = false;
+                $timer = $this->fireReplicaFreezeRetry($reader, $loop);
+                if ($oldWait !== null) {
+                    self::assertSame(PeerRtSnapshotOutcome::SessionEnded, $oldWait->outcome);
+                    self::assertTrue($confirmation->isAwaited($collection), 'The new generation still owes its own answer');
+                    self::assertSame([], $currentWorker->snapshotAnnouncements());
+                    $this->confirmFreezeTestInterest($reader, $current);
+                }
+                self::assertFalse($confirmation->isAwaited($collection));
+                self::assertNull($dispatcher->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId));
+                self::assertSame([$collection], $healthy->frozenCollections());
+                self::assertSame($replaceWorker ? [] : [$collection], $worker->frozenCollections());
+                self::assertSame([7], $newReader->snapshotAnnouncements());
+                self::assertSame($replaceWorker ? [8] : [1], $currentWorker->snapshotAnnouncements());
+                self::assertSame(['x' => $lossAt], $currentWorker->snapshotStaleness[0]);
+                if ($replaceWorker) {
+                    self::assertSame([1], $worker->snapshotAnnouncements());
+                }
+                self::assertNull($timer->getDeadline());
+            });
+            $network->run();
+            self::assertSame([$rebound->deliveryId, $pending->deliveryId], $this->recoveredPageAttempts($resumed));
+        } finally {
+            $network->close();
+            RtStaleness::clear($collection, ['x']);
+            RtStaleness::clear(StateHilosClusterNode::RT_COLLECTION, ['a']);
+            $loop->close();
+        }
+    }
+
+    #[TestWith(['live'])]
+    #[TestWith(['credit'])]
+    #[TestWith(['departed'])]
+    #[TestWith(['replaced'])]
+    #[TestWith(['loop detached'])]
+    #[TestWith(['rearm'])]
+    public function testAnUnarmedReplicaFreezeRetryWaitsForItsWorker(string $workerState): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $original = $network->link('a', 'b');
+            $network->run();
+            [$ended] = $network->server('b')->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $network, $loop, $original, $ended, $collection, $workerState): void {
+                $pool = new DaemonManagerRtSyncPeerTestWorkerServer();
+                $reader->registerServer($pool);
+                $worker = $pool->addWorker();
+                $this->reportFreezeTestInterest($reader, $worker, $collection, 1);
+                $reader->applyRemoteRtSync('a', SignalTypeConstants::RT_SYNC_CREATED, new SignalDTO(
+                    new SignalSource(SignalSource::RT),
+                    new SignalType(SignalTypeConstants::RT_SYNC_CREATED),
+                    new SignalName(SignalConstants::RT_SYNC_CREATED),
+                    new RtSyncCreatedSignalData($collection, 'x', ['id' => 'x', 'name' => 'Ada']),
+                ));
+                $this->drainManager($reader, refreshRtShare: true);
+                $visits = 0;
+                $refuse = true;
+                $worker->beforeFreeze = static function () use (&$visits, &$refuse): void {
+                    ++$visits;
+                    if ($refuse) {
+                        throw new LogicException('The worker cut could not take the freeze');
+                    }
+                };
+                $original->cut();
+                $network->run();
+                $end = static fn () => $network->outlast('b', 'a');
+                if ($workerState === 'rearm') {
+                    $end();
+                } else {
+                    $this->withUnavailableNativeTimers($loop, $end);
+                }
+                self::assertSame(2, $visits);
+                $timer = new ReflectionProperty(DaemonManager::class, 'rtReplicaFreezeTimer')->getValue($reader);
+                self::assertInstanceOf(EventLoopTimer::class, $timer);
+                if ($workerState === 'rearm') {
+                    self::assertNotNull($timer->getDeadline());
+                    $timer->armAt(0.0);
+                    $loop->tick();
+                    $this->withUnavailableNativeTimers($loop, function () use ($reader): void {
+                        $this->drainManager($reader, refreshRtShare: true);
+                    });
+                    self::assertSame(3, $visits);
+                }
+                self::assertNull($timer->getDeadline());
+                if ($workerState === 'loop detached') {
+                    $ready = new ReflectionProperty(DaemonManager::class, 'rtReplicaFreezeWake')->getValue($reader);
+                    self::assertInstanceOf(ReadyWork::class, $ready);
+                    $this->phase($reader, 'detachSignalDispatchEventLoop');
+                    self::assertTrue($ready->isClosed());
+                    $loop->tick();
+                    $this->drainManager($reader, refreshRtShare: true);
+                    self::assertSame(2, $visits);
+                    self::assertFalse($ended->rtReplicasFrozen);
+                    return;
+                }
+                $refuse = !in_array($workerState, ['live', 'rearm'], true);
+                for ($pass = 0; $pass < 4; ++$pass) {
+                    $loop->tick();
+                    $this->withUnavailableNativeTimers($loop, function () use ($reader): void {
+                        $this->drainManager($reader, refreshRtShare: true);
+                    });
+                }
+                self::assertSame($workerState === 'rearm' ? 4 : 3, $visits, 'An unarmed timer leaves one runnable fallback pass');
+                self::assertNull($timer->getDeadline());
+                if ($workerState === 'credit') {
+                    self::assertFalse($ended->rtReplicasFrozen);
+                    $refuse = false;
+                    $reader->wakeRtSyncStream($worker->rtSyncStream());
+                    $loop->tick();
+                    $this->drainManager($reader, refreshRtShare: true);
+                    self::assertSame(4, $visits);
+                } elseif ($refuse) {
+                    self::assertFalse($ended->rtReplicasFrozen);
+                    new ReflectionProperty(AbstractClient::class, 'transport')
+                        ->setValue($worker, $this->createStub(SocketTransportInterface::class));
+                    $pool->dropClient($worker);
+                    $replacement = $workerState === 'replaced' ? $pool->addWorker($worker->getWorkerIndex()) : null;
+                    $loop->tick();
+                    $this->drainManager($reader, refreshRtShare: true);
+                    self::assertSame(3, $visits);
+                    self::assertSame([], $replacement?->frozenCollections() ?? []);
+                }
+                self::assertTrue($ended->rtReplicasFrozen);
+            });
+        } finally {
+            $network->close();
+            RtStaleness::clear($collection, ['x']);
+            RtStaleness::clear(StateHilosClusterNode::RT_COLLECTION, ['a']);
+            $loop->close();
+        }
+    }
+
+    /**
+     * The timer allocation goes to an unavailable native base. Ready work always polls its original live base.
+     *
+     * @param EventLoop $loop Master loop whose next timer arm should fail
+     * @param Closure(): void $work Portions that may arm timers without polling the base
+     */
+    private function withUnavailableNativeTimers(EventLoop $loop, Closure $work): void
+    {
+        $base = new ReflectionProperty(EventLoop::class, 'base');
+        $original = $loop->getEventBase();
+        $unavailable = new EventBase();
+        $unavailable->free();
+        $base->setValue($loop, $unavailable);
+        set_error_handler(static function (int $level, string $message): bool {
+            if (str_contains($message, 'event has no event_base set') || str_contains($message, 'Failed deletting event')) {
+                return true;
+            }
+            throw new RuntimeException($message);
+        });
+        try {
+            $work();
+        } finally {
+            restore_error_handler();
+            $base->setValue($loop, $original);
+        }
+    }
+
+    /**
+     * @param ReaderRepairManager $reader Master taking the original worker freeze forward
+     * @param EventLoop $loop Native loop owning the retry wake
+     * @return EventLoopTimer Timer whose next deadline is observable after the pass
+     */
+    private function fireReplicaFreezeRetry(ReaderRepairManager $reader, EventLoop $loop): EventLoopTimer
+    {
+        $timer = new ReflectionProperty(DaemonManager::class, 'rtReplicaFreezeTimer')->getValue($reader);
+        self::assertInstanceOf(EventLoopTimer::class, $timer);
+        $timer->armAt(0.0);
+        $loop->runOnce();
+        $this->drainManager($reader, refreshRtShare: true);
+        return $timer;
+    }
+
+    /**
+     * @param ReaderRepairManager $reader Master that owes the workers a first snapshot
+     * @param PeerNodeSession $session Live peer whose initial version was just addressed
+     */
+    private function confirmFreezeTestInterest(ReaderRepairManager $reader, PeerNodeSession $session): void
+    {
+        $version = $session->sourceInterestAttempt()?->version;
+        self::assertNotNull($version);
+        $reader->noteSourceInterestAnswered($session, PeerSourceInterestAnsweredDTO::forVersion('a', $version, []));
+        $this->drainManager($reader, refreshRtShare: true);
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Physical writer carrying the peer recovery control
+     * @return list<string> Exact page tokens for which that writer delivered recovery
+     */
+    private function recoveredPageAttempts(ScriptedPeerPipe $pipe): array
+    {
+        $recovered = [];
+        foreach ($pipe->deliveredFrames('b') as $wire) {
+            $frame = PeerDTO::fromWire($wire);
+            if ($frame instanceof PeerClientSignalDTO && $frame->pageRecoveryDeliveryId !== null) {
+                $recovered[] = $frame->pageRecoveryDeliveryId;
+            }
+        }
+        return $recovered;
+    }
+
+    /**
+     * @param ReaderRepairManager $reader Master receiving a real worker interest report
+     * @param WorkerClient $worker The report's physical connection
+     * @param string $collection Collection it will read
+     * @param int $announcement Position of the report on that connection
+     * @param ?SignalDispatch $cut When set, the first cut waits for the scheduled stream pump
+     */
+    private function reportFreezeTestInterest(
+        ReaderRepairManager $reader, WorkerClient $worker, string $collection, int $announcement, ?SignalDispatch $cut = null,
+    ): void {
+        $worker->setRtSyncStreamWake(static fn (RtSyncStreamChannel $channel, ?SignalDispatch $origin) =>
+            $reader->wakeRtSyncStream($channel, $origin ?? $cut));
+        new ReflectionProperty(WorkerClient::class, 'agentManager')->setValue($worker, $reader->getAgentManagerDaemon());
+        new ReflectionMethod(WorkerClient::class, 'handleWorkerSourceInterestMessage')
+            ->invoke($worker, new WorkerSourceInterestDTO([$collection], [], $announcement));
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReaderRetirementKeepsTheNextWorkerSubscriptionAtTheSameIndex(bool $replacement): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $confirmation = $reader->rtCopyConfirmation();
+            $pool = new DaemonManagerRtSyncPeerTestWorkerServer();
+            $oldWorker = $pool->addWorker();
+            $worker = $replacement ? $pool->addWorker() : $oldWorker;
+            $network->within('b', function () use ($reader, $confirmation, $agents, $pool, $oldWorker, $worker, $collection, $replacement): void {
+                $reader->registerServer($pool);
+                $report = new ReflectionMethod(WorkerClient::class, 'handleWorkerSourceInterestMessage');
+                $manager = new ReflectionProperty(WorkerClient::class, 'agentManager');
+                $manager->setValue($oldWorker, $agents);
+                $manager->setValue($worker, $agents);
+                $confirmation->awaitPeers(true);
+                $confirmation->announce([], [], null);
+                $confirmation->announce([$collection], [$collection], 2);
+                $oldReading = $confirmation->readInterest($collection);
+                $report->invoke($oldWorker, new WorkerSourceInterestDTO([$collection], [], 7));
+                $removed = $confirmation->prepareAnnouncement([], []);
+                $removed->valid();
+                ($removed->getReturn())(3, false);
+
+                if (!$replacement) {
+                    $report->invoke($worker, new WorkerSourceInterestDTO([], [], 8));
+                }
+                $newReport = $replacement ? 1 : 9;
+                $report->invoke($worker, new WorkerSourceInterestDTO([$collection], [], $newReport));
+                if ($replacement) {
+                    $agents->releaseReaderInterestOfWorker($oldWorker->getWorkerIndex(), $oldWorker);
+                }
+                foreach ($confirmation->retireReading($collection, $oldReading) as $_) {
+                }
+                $confirmation->announce([$collection], [], null);
+                $ready = new ReflectionMethod(DaemonManager::class, 'sendConfirmedRtCopies');
+                $ready->invoke($reader, [$collection, $collection]);
+                $this->drainManager($reader);
+                self::assertSame([$newReport], $worker->snapshotAnnouncements());
+                if ($replacement) {
+                    self::assertSame([], $oldWorker->snapshotAnnouncements());
+                }
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testAMultipartInterestAnswerCanFinishAfterItsDeadlineAndWriterChange(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $now = 10.0;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop, static function () use (&$now): float {
+                return $now;
+            });
+            $a = $network->server('a');
+            $b = $network->server('b');
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([], [], null);
+            $network->within('b', static fn () => PeerSourceInterestFrames::publish($b, [], []));
+            $first = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            [$held] = $b->rtSnapshotSessions();
+            $version = null;
+            $network->within('b', static function () use ($b, $confirmation, $collection, &$version): void {
+                $b->announceSourceInterest(
+                    new SourceInterestPicture([$collection], []),
+                    static function (?int $number) use ($confirmation, $collection, &$version): void {
+                        $version = $number;
+                        $confirmation->announce([$collection], [$collection], $number);
+                    },
+                    static fn (int $number) => $confirmation->addressed($number),
+                );
+            });
+            $network->run();
+            self::assertIsInt($version);
+            self::assertTrue($confirmation->isAwaited($collection));
+            self::assertFalse(array_any($first->deliveredFrames('a'),
+                static fn (string $wire): bool => PeerDTO::fromWire($wire) instanceof PeerSourceInterestAnsweredDTO));
+
+            $opened = false;
+            $reader->staging = static function () use (&$opened): void {
+                $opened = true;
+            };
+            $first->hold('b');
+            $network->within('a', static function () use ($a, $collection, $version): void {
+                $rows = ['first' => ['id' => 'first', 'name' => 'The first row']];
+                for ($row = 0; $row < 16; ++$row) {
+                    $rows['row-' . $row] = ['id' => 'row-' . $row, 'name' => str_repeat('x', 2048)];
+                }
+                RtSnapshot::replace($collection, $rows);
+                [$session] = $a->rtSnapshotSessions();
+                $a->streamRtSnapshotToSession($session, $collection, RtSnapshotScope::whole(), false);
+                $a->sendSourceInterestAnswered($session, $version, []);
+            });
+            for ($round = 0; $round < 16 && !$opened; ++$round) {
+                $network->run();
+                $network->within('b', fn () => $this->drainManager($reader, refreshRtShare: true));
+            }
+            self::assertTrue($opened, 'The incoming snapshot is still staging when its writer goes away');
+            $first->cut();
+            $network->run();
+            self::assertNull($held->writer());
+            $incomplete = new ReflectionProperty($confirmation, 'incomplete')->getValue($confirmation);
+            $wait = $incomplete[$collection][$held];
+            $now = 40.0;
+            $deadlines = new ReflectionProperty(PeerServer::class, 'rtSnapshotDeadlines')->getValue($b);
+            $deadlines->bind($loop);
+            $network->within('b', $loop->runOnce(...));
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $wait->outcome);
+            self::assertFalse($confirmation->admits($collection, 9, 1));
+            $network->within('b', static fn () => self::assertSame([], RtSnapshot::rows($collection)));
+
+            $next = $network->link('a', 'b');
+            for ($round = 0; $round < 16 && $confirmation->isAwaited($collection); ++$round) {
+                $network->run();
+                $network->within('b', fn () => $this->drainManager($reader, refreshRtShare: true));
+            }
+            self::assertSame([$held], $b->rtSnapshotSessions());
+            self::assertFalse($confirmation->isAwaited($collection));
+            self::assertTrue($confirmation->admits($collection, 10, 1));
+            self::assertSame(PeerRtSnapshotOutcome::TimedOut, $wait->outcome);
+            $network->within('b', static fn () => self::assertCount(17, RtSnapshot::rows($collection)));
+            $delivered = array_map(PeerDTO::fromWire(...), $next->deliveredFrames('a'));
+            self::assertContainsEquals(PeerSourceInterestAnsweredDTO::forVersion('a', $version, []), $delivered);
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testInitialAddressingAndItsAnswerAdvanceInSourceFifoPortions(): void
+    {
+        $collections = array_map(static fn (int $number): string => 'copy-' . $number, range(1, 1024));
+        $last = $collections[array_key_last($collections)];
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $b = $network->server('b');
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce($collections, $collections, null);
+            $network->within('b', static fn () => PeerSourceInterestFrames::publish($b, $collections, []));
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $incomplete = new ReflectionProperty($confirmation, 'incomplete');
+            self::assertSame([], $incomplete->getValue($confirmation), 'Activation only admits the subscription');
+            self::assertFalse($confirmation->admits($last, 3, 1), 'Unaddressed collections still hold their first snapshot');
+            $network->within('b', fn () => $this->phase($reader, 'dispatchSignals'));
+            self::assertLessThan(count($collections), count($incomplete->getValue($confirmation)));
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+
+            $pictures = array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::SourceInterest);
+            self::assertCount(1, $pictures);
+            $picture = reset($pictures);
+            self::assertSame($collections, $picture->picture->rtCollections);
+            self::assertCount(count($collections), $incomplete->getValue($confirmation));
+
+            $a = $network->server('a');
+            $network->within('a', static function () use ($a, $picture): void {
+                [$session] = $a->rtSnapshotSessions();
+                $a->sendSourceInterestAnswered($session, $picture->version, []);
+            });
+            $network->run();
+            self::assertCount(count($collections), $incomplete->getValue($confirmation), 'The socket only admits the answer');
+            $network->within('b', fn () => $this->phase($reader, 'dispatchSignals'));
+            self::assertTrue($confirmation->isAwaited($last));
+            $network->within('b', fn () => $this->drainManager($reader));
+            self::assertFalse($confirmation->isAwaited($last));
+            self::assertSame([], $incomplete->getValue($confirmation));
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testABroadcastQueryRechecksEachCollectionAtThePeersTurn(): void
+    {
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $other = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $link = $network->link('a', 'b');
+            $network->run();
+            $b = $network->server('b');
+            [$session] = $b->rtSnapshotSessions();
+            $network->within('b', static function () use ($b, $reader, $session, $rows, $other): void {
+                $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+                $confirmation->awaitPeers(true);
+                $confirmation->announce([$rows, $other], [], null);
+                $walk = $b->captureBroadcastDelivery(static fn () => $b->broadcastRtSnapshotQuery([$rows, $other]));
+                $session->requestRtSnapshot($rows);
+                foreach ($walk as $_) {
+                }
+            });
+            $network->run();
+            $queries = array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), $link->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotQueryDTO,
+            ));
+            self::assertEquals([new PeerRtSnapshotQueryDTO('b', [$other])], $queries);
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAnInitialAndFirstConfirmationQueryTogetherAskEachHolderOnce(bool $broadFirst): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([$collection], [$collection], null);
+            $network->addNode('c');
+            $a = $network->link('a', 'b');
+            $c = $network->link('c', 'b');
+            $network->run();
+            $b = $network->server('b');
+            $sessions = [];
+            foreach ($b->rtSnapshotSessions() as $session) {
+                $sessions[$session->nodeId] = $session;
+            }
+
+            $network->within('b', function () use ($b, $sessions, $reader, $confirmation, $collection, $broadFirst): void {
+                $this->drainManager($reader);
+                $confirmation->noteAnswered($sessions['a'], 2, []);
+                $confirmation->noteAnswered($sessions['c'], 2, []);
+                self::assertFalse($confirmation->isAwaited($collection));
+                $read = $confirmation->readInterest($collection);
+                $broad = static function () use ($b, $collection, $read): void {
+                    foreach ($b->rtHolderQueryDelivery($b->rtHolderQuerySlots(), [new RtHolderQuery($collection, $read, true, true)]) as $_) {
+                    }
+                };
+                if ($broadFirst) {
+                    $broad();
+                }
+                $b->sendRtSnapshotQueryToNode($sessions['a'], [], queries: [new RtHolderQuery($collection, $read, true, false)]);
+                if (!$broadFirst) {
+                    $broad();
+                }
+            });
+            $network->run();
+            foreach ([$a, $c] as $pipe) {
+                $queries = array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                    static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotQueryDTO);
+                self::assertEquals([new PeerRtSnapshotQueryDTO('b', [$collection])], array_values($queries));
+            }
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testOverlappingReadyPassesSendTheSameOrdinaryCueOnlyOnce(bool $reblockAtPack): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $gate->announce([$collection], [$collection], null);
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('b');
+            [$session] = $server->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $gate, $server, $session, $collection, $reblockAtPack): void {
+                $gate->noteFirstHolderQuery($session, [$collection]);
+                $this->drainManager($reader);
+                $cue = new RtHolderQuery($collection, $gate->readInterest($collection), false, false);
+                $server->sendRtSnapshotQueryToNode($session, [], queries: [$cue]);
+                self::assertTrue($gate->hasDeferredHolderQueries($session, $collection));
+                $gate->noteAnswered($session, 2, []);
+                if ($reblockAtPack) {
+                    $server->setPeerRefusalFactory(static function (PeerDTO $frame) use ($gate, $session): null {
+                        if ($frame instanceof PeerRtSnapshotQueryDTO) {
+                            $gate->beginInitialAddress($session);
+                        }
+                        return null;
+                    });
+                }
+
+                $first = $gate->queueDeferredHolderQueriesDelivery([$collection]);
+                $first->current();
+                $first->next();
+                $second = $gate->queueDeferredHolderQueriesDelivery([$collection]);
+                foreach ([$second, $first] as $pass) {
+                    while ($pass->valid()) {
+                        $pass->next();
+                    }
+                    foreach ($pass->getReturn() as $holder => $queries) {
+                        $server->sendRtSnapshotQueryToNode($holder, [], queries: $queries);
+                    }
+                }
+                if ($reblockAtPack) {
+                    self::assertTrue($gate->hasDeferredHolderQueries($session, $collection));
+                    $server->setPeerRefusalFactory(static fn (): null => null);
+                    SignalDispatcherFixture::queue(
+                        $reader, static fn (SignalDispatch $dispatch): Generator => $reader->finishSourceInterestSubscription($session, $dispatch),
+                    );
+                    $this->drainManager($reader);
+                }
+            });
+            $network->run();
+            $queries = array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotQueryDTO);
+            self::assertEquals([new PeerRtSnapshotQueryDTO('b', [$collection])], array_values($queries));
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testFullLocalOwnershipKeepsReadersReadyWhileThePeerHasOlderInterest(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $network->link('a', 'b');
+            $network->run();
+            [$session] = $network->server('b')->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $agents, $gate, $session, $collection): void {
+                $this->drainManager($reader);
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('local-owner', [$collection]));
+                $this->phase($reader, 'dispatchRtOwnership');
+                $gate->announce([$collection], [], null);
+                $session->requestRtSnapshot($collection);
+                $session->requestRtSnapshotAgain($collection, byLiveChange: true);
+                self::assertTrue($gate->admits($collection, 9, 1));
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testInterestAdmissionLeavesTheReadyWalkToTheDispatchPortions(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('b');
+            [$session] = $server->rtSnapshotSessions();
+            $cueCount = 128;
+            $packed = 0;
+            $server->setPeerRefusalFactory(static function (PeerDTO $frame) use (&$packed): null {
+                if ($frame instanceof PeerRtSnapshotQueryDTO) {
+                    ++$packed;
+                }
+                return null;
+            });
+            $network->within('b', function () use ($reader, $gate, $server, $session, $collection, $loop, $cueCount, &$packed): void {
+                $gate->noteFirstHolderQuery($session, [$collection]);
+                $this->drainManager($reader);
+                $gate->requireRemoteCopies([$collection]);
+                $gate->noteAnswered($session, 2, []);
+                $gate->beginInitialAddress($session);
+                $read = $gate->readInterest($collection);
+                for ($i = 0; $i < $cueCount; ++$i) {
+                    $server->sendRtSnapshotQueryToNode($session, [], queries: [new RtHolderQuery($collection, $read, false, false)]);
+                }
+                foreach ($gate->finishInitialAddress($session) as $_) {
+                }
+                $reader->noteRtInterestAdmissionProgress($session, $collection);
+                self::assertTrue($gate->hasDeferredHolderQueries($session, $collection));
+                self::assertSame(0, $packed);
+                $this->phase($reader, 'dispatchSignals');
+                self::assertTrue($this->phase($reader, 'hasRunnableSignalDispatch'));
+
+                $independent = false;
+                $work = $loop->createReadyWork(static function () use (&$independent): void {
+                    $independent = true;
+                });
+                $work->markReady();
+                $loop->tick();
+                self::assertTrue($independent);
+                self::assertLessThan($cueCount, $packed);
+                $work->close();
+
+                $gate->beginInitialAddress($session);
+                $this->drainManager($reader);
+                self::assertTrue($gate->hasDeferredHolderQueries($session, $collection));
+                self::assertSame(0, $packed);
+                foreach ($gate->finishInitialAddress($session) as $_) {
+                }
+                $reader->noteRtInterestAdmissionProgress($session, $collection);
+                $this->drainManager($reader);
+                self::assertSame($cueCount, $packed);
+                self::assertFalse($gate->hasDeferredHolderQueries($session, $collection));
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testClaimReleaseRegistersTheSelectedRepairsAndRechecksOnlyPostponedClaims(bool $postponed): void
+    {
+        $collections = array_map(static fn (int $number): string => 'release-' . $number, range(1, 96));
+        $selected = $collections[0];
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $server = $network->server('b');
+            $network->addNode('c');
+            foreach (['a', 'c'] as $holder) {
+                $network->link($holder, 'b');
+            }
+            $network->run();
+            $sessions = $server->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $agents, $gate, $server, $collections, $postponed): void {
+                $this->drainManager($reader);
+                if (!$postponed) {
+                    PeerSourceInterestFrames::publish($server, $collections, []);
+                }
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO('local-owner', $collections));
+                $this->phase($reader, 'dispatchRtOwnership');
+                $gate->announce($collections, [], null);
+            });
+            foreach (['a', 'c'] as $holder) {
+                $network->within($holder, static fn () => $network->server($holder)->announceRtClaims([
+                    new PeerRtClaimEntry('owner', 'owner', null, $collections),
+                ]));
+            }
+            $network->run();
+            $packed = [];
+            $server->setPeerRefusalFactory(static function (PeerDTO $frame) use ($sessions, $collections, $postponed, &$packed): null {
+                if (!$frame instanceof PeerRtSnapshotRequestDTO) {
+                    return null;
+                }
+                if (!$postponed && $packed === []) {
+                    foreach ($sessions as $session) {
+                        $last = PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID + count($collections) - 1;
+                        self::assertNotNull($session->rtSnapshotRepair($last), 'Every selected repair is registered before the first send');
+                    }
+                }
+                $packed[] = $frame->collectionKey;
+                return null;
+            });
+            $network->within('b', function () use ($reader, $agents, $gate, $collections, $postponed, &$packed): void {
+                $this->drainManager($reader);
+                $agents->handleRtSourceReleased(new WorkerRtSourceReleasedDTO('local-owner'));
+                $this->phase($reader, 'dispatchRtOwnership');
+                foreach ($collections as $collection) {
+                    self::assertTrue($gate->isAwaited($collection));
+                }
+                self::assertSame([], $packed);
+                $this->phase($reader, 'dispatchSignals');
+                self::assertSame([], $packed, 'The first ownership portion is still preparing the cohort');
+                if (!$postponed) {
+                    for ($portion = 0; $portion < 64 && $packed === []; ++$portion) {
+                        $this->phase($reader, 'dispatchSignals');
+                    }
+                    self::assertNotEmpty($packed);
+                    self::assertLessThan(count($collections) * 2, count($packed));
+                }
+                $this->drainManager($reader);
+            });
+            if ($postponed) {
+                $network->within('a', static fn () => $network->server('a')->announceRtClaims([
+                    new PeerRtClaimEntry('owner', 'owner', null, [$selected]),
+                ]));
+                $network->within('c', static fn () => $network->server('c')->announceRtClaims([]));
+                $network->run();
+                $network->within('b', function () use ($reader, $gate, $server, $collections, $selected): void {
+                    $this->drainManager($reader);
+                    PeerSourceInterestFrames::publish($server, $collections, []);
+                    self::assertTrue($gate->isAwaited($selected));
+                    self::assertFalse($gate->isAwaited($collections[1]));
+                });
+                self::assertSame([$selected], $packed);
+            } else {
+                self::assertSame([...$collections, ...$collections], $packed);
+            }
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testInterruptedReleaseLeavesTheNextReleaseBehindItsOwnBarrier(bool $afterBarrierCommit): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $agents = $reader->getAgentManagerDaemon();
+            $confirmation = $reader->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $server = $network->server('b');
+            $network->link('a', 'b');
+            $network->run();
+            [$session] = $server->rtSnapshotSessions();
+            $localClaim = new WorkerRtSourceRegisteredDTO('local-owner', [$collection]);
+            $release = new WorkerRtSourceReleasedDTO('local-owner');
+            $network->within('b', function () use ($reader, $agents, $session, $localClaim): void {
+                $this->drainManager($reader);
+                $reader->noteSourceInterestAnswered($session, PeerSourceInterestAnsweredDTO::forVersion('a', 2, []));
+                $this->drainManager($reader);
+                $this->phase($reader, 'attachRtOwnershipEventLoop');
+                $agents->handleRtSourceRegistered($localClaim);
+                $this->phase($reader, 'dispatchRtOwnership');
+                $this->drainManager($reader);
+            });
+            $network->within('a', static fn () => $network->server('a')->announceRtClaims([
+                new PeerRtClaimEntry('owner', 'owner', null, [$collection]),
+            ]));
+            $network->run();
+
+            $attempts = [];
+            if ($afterBarrierCommit) {
+                $reader->offering = static fn () => $agents->handleRtSourceRegistered($localClaim);
+            }
+            $server->setPeerRefusalFactory(static function (PeerDTO $frame) use (
+                $session, $agents, $localClaim, &$attempts, $afterBarrierCommit,
+            ): null {
+                if ($frame instanceof PeerRtSnapshotRequestDTO) {
+                    $attempts[] = $session->rtSnapshotRepair($frame->repairId);
+                    if (!$afterBarrierCommit && count($attempts) === 1) {
+                        $agents->handleRtSourceRegistered($localClaim);
+                    }
+                }
+                return null;
+            });
+            $network->within('b', function () use ($reader, $agents, $confirmation, $session, $collection, $release, &$attempts): void {
+                $this->drainManager($reader);
+                $agents->handleRtSourceReleased($release);
+                $this->phase($reader, 'dispatchRtOwnership');
+                $this->drainManager($reader);
+                self::assertCount(1, $attempts);
+                self::assertTrue($confirmation->admits($collection, 1, 1));
+
+                $this->phase($reader, 'dispatchRtOwnership');
+                $this->drainManager($reader);
+                $agents->handleRtSourceReleased($release);
+                self::assertFalse($confirmation->admits($collection, 2, 1));
+                self::assertNotNull($attempts[0]);
+                self::assertSame(PeerRtSnapshotOutcome::Superseded, $attempts[0]->outcome);
+                self::assertNull($session->rtSnapshotRepair($attempts[0]->repairId));
+
+                $this->phase($reader, 'dispatchRtOwnership');
+                $this->drainManager($reader);
+                self::assertCount(2, $attempts);
+                self::assertNotNull($attempts[1]);
+                self::assertTrue($confirmation->isAwaited($collection));
+                $reader->noteSourceInterestAnswered($session, PeerSourceInterestAnsweredDTO::forRepair('a', $attempts[1]->repairId, false));
+                $this->drainManager($reader);
+                self::assertTrue($confirmation->admits($collection, 2, 1));
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    public function testAGapFinishesDeferredQueriesAndRepairsForTheOldSession(): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $server = $network->server('b');
+            $network->link('a', 'b');
+            $network->run();
+            [$session] = $server->rtSnapshotSessions();
+            $network->within('b', function () use ($reader, $gate, $server, $session, $collection): void {
+                $this->drainManager($reader);
+                PeerSourceInterestFrames::publish($server, [], []);
+                $gate->announce([$collection], [], null);
+                $position = $session->session->nextPosition();
+                // The local packer refuses a report it cannot encode, leaving the subscriber in place.
+                PeerSourceInterestFrames::publish($server, [$collection], [NAN]);
+                self::assertSame($position, $session->session->nextPosition());
+                $read = $gate->readInterest($collection);
+                $server->sendRtSnapshotQueryToNode($session, [], queries: [new RtHolderQuery($collection, $read, false, false)]);
+                $session->requestRtSnapshot($collection);
+                self::assertTrue($gate->hasDeferredHolderQueries($session, $collection));
+                self::assertTrue($gate->isAwaited($collection));
+
+                foreach (['records', 'settings', 'users'] as $dbCollection) {
+                    PeerSourceInterestFrames::publish($server, [$collection], [$dbCollection]);
+                    $server->sendRtSnapshotQueryToNode($session, [], queries: [new RtHolderQuery($collection, $read, false, false)]);
+                    self::assertFalse($gate->hasDeferredHolderQueries($session, $collection));
+                    self::assertTrue($gate->isAwaited($collection));
+                }
+                self::assertNull($session->session->endReason());
+                self::assertNull($session->rtSnapshotRepair(PeerRtSnapshotRequestDTO::FIRST_REPAIR_ID));
+            });
+            $network->restart('a');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            [$replacement] = $server->rtSnapshotSessions();
+            self::assertNotSame($session, $replacement);
+            $network->within('b', function () use ($reader, $replacement, $gate): void {
+                $reader->noteSourceInterestAnswered($replacement, PeerSourceInterestAnsweredDTO::forVersion(
+                    'a', $replacement->sourceInterestAttempt()->version, [],
+                ));
+                $this->drainManager($reader);
+            });
+            $network->run();
+            self::assertTrue($gate->admits($collection, 9, 1));
+            $queries = array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotQueryDTO);
+            self::assertEquals([new PeerRtSnapshotQueryDTO('b', [$collection])], array_values($queries));
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false, false, 'keep'])]
+    #[TestWith([false, true, 'keep'])]
+    #[TestWith([true, false, 'keep'])]
+    #[TestWith([true, true, 'keep'])]
+    #[TestWith([false, false, 'filled'])]
+    #[TestWith([true, false, 'unread'])]
+    #[TestWith([false, false, 'ended'])]
+    public function testBroadHolderQueryKeepsItsCuePastAnotherSessionsBarrier(bool $first, bool $between, string $next): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $gate = $reader->rtCopyConfirmation();
+            $gate->awaitPeers(true);
+            $gate->announce([$collection], [$collection], null);
+            $network->within('b', static fn () => RtSnapshot::replace(
+                $collection, ['own' => ['id' => 'own', 'name' => 'Other origin']],
+            ));
+            $network->addNode('c');
+            $network->link('a', 'b');
+            $holder = $network->link('c', 'b');
+            $network->run();
+            $server = $network->server('b');
+            [$firstSlot, $secondSlot] = $server->rtSnapshotSessions();
+            $queries = static fn (): array => array_values(array_filter(
+                array_map(PeerDTO::fromWire(...), $holder->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotQueryDTO,
+            ));
+            $network->within('b', function () use ($reader, $server, $gate, $collection, $first, $between, $firstSlot, $secondSlot): void {
+                $this->drainManager($reader);
+                $gate->noteAnswered($firstSlot, 2, []);
+                $gate->noteAnswered($secondSlot, 2, []);
+                if (!$first) {
+                    RtSnapshot::replace($collection, []);
+                }
+                if ($between) {
+                    $opened = false;
+                    $server->setPeerRefusalFactory(static function (PeerDTO $frame) use ($gate, $firstSlot, &$opened): null {
+                        if (!$opened && $frame instanceof PeerRtSnapshotQueryDTO) {
+                            $opened = true;
+                            $gate->beginInitialAddress($firstSlot);
+                        }
+
+                        return null;
+                    });
+                } else {
+                    $gate->beginInitialAddress($firstSlot);
+                }
+                new ReflectionMethod(DaemonManager::class, 'queueBroadRtHolderQuery')->invoke($reader, $server, [$collection], null, $first);
+                $this->drainManager($reader);
+            });
+            $network->run();
+            self::assertSame([], $queries());
+
+            $network->within('b', function () use ($gate, $reader, $firstSlot, $secondSlot, $collection, $next): void {
+                if ($next === 'filled') {
+                    RtSnapshot::replace($collection, ['new' => ['id' => 'new', 'name' => 'New local row']]);
+                } elseif ($next === 'unread') {
+                    $gate->announce([], [], null);
+                } elseif ($next === 'ended') {
+                    $secondSlot->session->end(PeerSessionEndReason::PeerEnded);
+                }
+                SignalDispatcherFixture::queue(
+                    $reader, static fn (SignalDispatch $dispatch): Generator => $reader->finishSourceInterestSubscription($firstSlot, $dispatch),
+                );
+                $this->drainManager($reader);
+            });
+            $network->run();
+            self::assertEquals($next === 'keep' ? [new PeerRtSnapshotQueryDTO('b', [$collection])] : [], $queries());
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith(['answer'])]
+    #[TestWith(['end'])]
+    #[TestWith(['refusal'])]
+    public function testSourceInterestRegistersBeforeCountingTheRecipientAsAddressed(string $event): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $b = $network->server('b');
+            $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $confirmation->announce([], [], null);
+            $network->within('b', static fn () => PeerSourceInterestFrames::publish($b, [], []));
+            $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            [$session] = $b->rtSnapshotSessions();
+            $failure = new RuntimeException('The local packer could not prepare the frame');
+            $beforeAddressed = null;
+            $confirmed = null;
+            $b->setPeerRefusalFactory(static function (PeerDTO $frame) use ($confirmation, $session, $collection, $event, $failure): null {
+                if (!$frame instanceof PeerTopicChangeDTO || $frame->topic !== PeerTopicName::SourceInterest) {
+                    return null;
+                }
+                if ($event === 'answer') {
+                    self::assertSame([], $confirmation->noteAnswered($session, $frame->version, []));
+                } elseif ($event === 'end') {
+                    $session->session->end(PeerSessionEndReason::PeerEnded);
+                } else {
+                    throw $failure;
+                }
+                self::assertFalse($confirmation->admits($collection, 9, 1));
+
+                return null;
+            });
+            try {
+                $network->within('b', static function () use ($b, $confirmation, $collection, &$beforeAddressed, &$confirmed): void {
+                    $b->announceSourceInterest(
+                        new SourceInterestPicture([$collection], []),
+                        static fn (?int $version) => $confirmation->announce([$collection], [$collection], $version),
+                        static function (int $version) use ($confirmation, $collection, &$beforeAddressed, &$confirmed): void {
+                            $beforeAddressed = $confirmation->admits($collection, 9, 1);
+                            $confirmed = $confirmation->addressed($version);
+                        },
+                    );
+                });
+                self::assertNotSame('refusal', $event);
+            } catch (ClusterException $raised) {
+                self::assertSame('refusal', $event);
+                self::assertSame($failure, $raised->getPrevious());
+            }
+            self::assertFalse($beforeAddressed);
+            self::assertSame($event === 'answer' ? [$collection] : [], $confirmed);
+            if ($event === 'end') {
+                self::assertFalse($confirmation->admits($collection, 10, 1));
+                $network->within('b', fn () => $this->drainManager($reader));
+            }
+            self::assertSame($event !== 'refusal', $confirmation->admits($collection, 10, 1));
+            self::assertSame($event === 'end' ? [] : [$session], $b->rtSnapshotSessions());
+        } finally {
+            $network->close();
+            $loop->close();
+        }
     }
 
     /**
      * The reader's staging of a snapshot that came on the old link is canceled by a write of its area
      * here once the link was replaced: the snapshot is refused and asked for again on the new link -
-     * the replaced one writes nothing more - and the copy awaits the owner once more, under an
-     * announcement made behind the request. With no link to the owner left, nothing is asked, and
-     * nothing is to come.
+     * the same session carries the addressed repair, including while it waits for a new writer.
      */
-    public function testASnapshotCanceledOnceItsLinkWasReplacedIsAskedForOnTheNewLink(): void
+    #[TestWith(['keep'])]
+    #[TestWith(['remove'])]
+    #[TestWith(['add-again'])]
+    public function testASnapshotCanceledOnceItsLinkWasReplacedChecksTheOriginalReading(string $interest): void
     {
         $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
         $a = $this->server('node-a');
@@ -594,24 +2355,31 @@ final class PeerReaderRepairTest extends TestCase
         new ReflectionProperty(DaemonManager::class, 'servers')->setValue($reader, [$b]);
         $confirmation = $reader->getAgentManagerDaemon()->rtCopyConfirmation();
         $confirmation->awaitPeers(true);
-        $confirmation->announce([], []);
-        $announcement = $confirmation->announce([$collection], [$collection]);
-        $confirmation->addressed($announcement, ['node-a']);
-        $a->announceSourceInterest([$collection], [], 2);
-        $b->announceSourceInterest([$collection], [], $announcement);
+        $confirmation->announce([$collection], [$collection], 2);
+        $confirmation->address($oldB[0]->nodeSession(), 2, [$collection], false);
+        $confirmation->addressed(2);
+        PeerSourceInterestFrames::publish($a, [$collection], []);
+        PeerSourceInterestFrames::publish($b, [$collection], []);
         $this->take($oldA);
         $this->take($oldB);
         $oldA[0]->rtSyncStream()->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-a');
         $snapshot = $this->relay($oldA, $oldB);
         self::assertCount(1, $snapshot);
         // The reader took the snapshot and has not applied it: its part is written again, and read in silence.
-        $new = $this->connect($a, $b, true, [$collection], [],
-            [new PeerSourceInterestDTO('node-a', [$collection], [], 2), $snapshot[0]],
-            [new PeerSourceInterestDTO('node-b', [$collection], [], $announcement)],
-            [new PeerSessionAckDTO(5)],
+        $new = $this->connect($a, $b, true,
+            [PeerSourceInterestFrames::change([$collection], [], 2), $snapshot[0]],
+            [PeerSourceInterestFrames::change([$collection], [], 2)],
         );
         Hilos::$cluster->registerRtSyncSink($reader);
-        $reader->staging = static function () use ($runtime): void {
+        $session = $new[1][0]->nodeSession();
+        $previous = new ReflectionProperty($confirmation, 'incomplete')->getValue($confirmation)[$collection][$session];
+        $reader->staging = static function () use ($runtime, $confirmation, $collection, $interest): void {
+            if ($interest !== 'keep') {
+                $confirmation->announce([], [], null);
+                if ($interest === 'add-again') {
+                    $confirmation->announce([$collection], [], null);
+                }
+            }
             $runtime->rows->remove('s1');
         };
 
@@ -620,19 +2388,155 @@ final class PeerReaderRepairTest extends TestCase
         $reader->wakeRtSyncStream($stream);
 
         $part = $snapshot[0]->frame;
-        self::assertEquals([
-            // B reads A's replay on the new link at once and acknowledges it.
+        $expected = [
             new PeerSessionAckDTO(5),
             new PeerRtSyncStreamDTO(RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Refused)),
-            new PeerRtSnapshotRequestDTO('node-b', $collection),
-            new PeerSourceInterestDTO('node-b', [$collection], [], $announcement + 1),
-        ], $this->take($new[1]), 'Answered and asked for on the new link, and announced behind the request');
+        ];
+        if ($interest === 'keep') {
+            $expected[] = new PeerRtSnapshotRequestDTO('node-b', $collection, 1);
+        }
+        self::assertEquals($expected, $this->take($new[1]));
+        if ($interest !== 'keep') {
+            self::assertSame(PeerRtSnapshotOutcome::InterestRemoved, $previous->outcome);
+            self::assertNull($session->rtSnapshotRepair(1));
+            if ($interest === 'remove') {
+                $confirmation->announce([$collection], [], null);
+            }
+            self::assertTrue($session->requestRtSnapshotAgain($collection, true));
+            self::assertEquals([new PeerRtSnapshotRequestDTO('node-b', $collection, 1)], $this->take($new[1]));
+        }
         self::assertSame([], array_filter($this->take($oldB), static fn (PeerDTO $frame): bool => $frame instanceof PeerRtSnapshotRequestDTO),
             'The old link asks nothing');
         self::assertTrue($confirmation->isAwaited($collection), 'The copy awaits the owner once more');
         // The new link goes too; its socket is left to the tear-down.
         new ReflectionMethod(PeerLink::class, 'onClose')->invoke($new[1][0]);
-        self::assertFalse($b->requestRtSnapshotAgain('node-a', $collection, false), 'Without a link to the owner nothing is to come');
+        self::assertTrue($b->requestRtSnapshotAgain('node-a', $collection, false), 'The exact session takes a repair even without its writer');
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSameOriginOfferFollowsMultipartSnapshotDispositionAcrossACut(bool $refused): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $first = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            $first->hold('b');
+
+            $opened = false;
+            $reader->staging = static function () use (&$opened, $reader, $refused, $collection): void {
+                $opened = true;
+                if ($refused) {
+                    // This row changes owners before its part of the snapshot arrives.
+                    $reader->getAgentManagerDaemon()->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO(
+                        'new-owner', [$collection], keysByCollection: [$collection => ['last']],
+                    ));
+                }
+            };
+            $patch = ['top-up' => ['id' => 'top-up', 'name' => 'from the holder']];
+            $network->within('a', static function () use ($network, $collection, $patch): void {
+                $server = $network->server('a');
+                $rows = ['first' => ['id' => 'first', 'name' => 'snapshot']];
+                for ($row = 0; $row < 16; ++$row) {
+                    $rows['row-' . $row] = ['id' => 'row-' . $row, 'name' => str_repeat('x', 2048)];
+                }
+                $rows['last'] = ['id' => 'last', 'name' => 'previous owner'];
+                RtSnapshot::replace($collection, $rows);
+                [$session] = $server->rtSnapshotSessions();
+                $server->streamRtSnapshotToSession($session, $collection, RtSnapshotScope::whole(), false);
+                $server->sendRtReplicaOfferToNode($session, null, $collection, $patch);
+            });
+            for ($round = 0; $round < 16 && !$opened; ++$round) {
+                $network->run();
+                $network->within('b', fn () => $this->phase($reader, 'dispatchSignalsWithinBudget'));
+            }
+            self::assertTrue($opened, 'The opening part reached staging before the cut');
+            $network->within('b', static fn () => self::assertSame([], RtSnapshot::rows($collection)));
+            $first->cut();
+            $network->run();
+            $second = $network->link('a', 'b');
+            for ($round = 0; $round < 16; ++$round) {
+                $network->run();
+                $network->within('b', fn () => $this->phase($reader, 'dispatchSignalsWithinBudget'));
+            }
+            $network->run();
+            $answers = [];
+            foreach ($second->deliveredFrames('b') as $wire) {
+                $frame = PeerDTO::fromWire($wire);
+                if ($frame instanceof PeerRtSyncStreamDTO && $frame->frame->isAnswer()) {
+                    $answers[] = $frame->frame->status;
+                }
+            }
+            self::assertContains($refused ? RtSyncStreamStatus::Refused : RtSyncStreamStatus::Applied, $answers);
+            $network->within('b', static function () use ($collection, $patch, $refused): void {
+                if ($refused) {
+                    self::assertSame($patch, RtSnapshot::rows($collection), 'The offer runs after refused staging has closed');
+                } else {
+                    self::assertSame('snapshot', RtSnapshot::row($collection, 'first')['name']);
+                    self::assertNull(RtSnapshot::row($collection, 'top-up'), 'The completed snapshot speaks for its origin');
+                }
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testQueuedOfferUsesItsHolderSessionAcrossAChangeOfWriter(bool $restart): void
+    {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        try {
+            $reader = $this->scriptedReader($network, $loop);
+            $first = $network->link('a', 'b');
+            $network->run();
+            $network->within('b', fn () => $this->drainManager($reader));
+            $network->run();
+            $held = $network->server('b')->rtSnapshotSessions()[0];
+            $network->within('b', static function () use ($reader): void {
+                SignalDispatcherFixture::queue($reader, static function (): Generator {
+                    yield;
+                    for ($step = 0; $step < 256; ++$step) {
+                        yield;
+                    }
+                });
+            });
+            $patch = ['top-up' => ['id' => 'top-up', 'name' => 'from another origin']];
+            $network->within('a', static function () use ($network, $collection, $patch): void {
+                $server = $network->server('a');
+                [$session] = $server->rtSnapshotSessions();
+                $server->sendRtReplicaOfferToNode($session, 'node-c', $collection, $patch);
+            });
+            $network->run();
+            self::assertContainsEquals(
+                new PeerRtReplicaOfferDTO('node-c', $collection, $patch),
+                array_map(PeerDTO::fromWire(...), $first->deliveredFrames('a')),
+            );
+            $network->within('b', static fn () => self::assertSame([], RtSnapshot::rows($collection)));
+            $first->cut();
+            $network->run();
+            if ($restart) {
+                $network->restart('a');
+            }
+            $network->link('a', 'b');
+            $network->run();
+            self::assertSame(!$restart, $held === $network->server('b')->rtSnapshotSessions()[0]);
+            $network->within('b', function () use ($reader, $collection, $patch, $restart): void {
+                $this->drainManager($reader);
+                self::assertSame($restart ? [] : $patch, RtSnapshot::rows($collection));
+            });
+        } finally {
+            $network->close();
+            $loop->close();
+        }
     }
 
     /** Native completion and real peer filters reproduce the partial operation owner's lost-delta window. */
@@ -661,6 +2565,7 @@ final class PeerReaderRepairTest extends TestCase
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($reader, $loop);
         $this->phase($reader, 'attachSignalDispatchEventLoop');
+        Hilos::$cluster->registerRtSyncSink($reader);
         $this->phase($reader, 'attachReaderInterestEventLoop');
         try {
             $this->nativeReport($loop, $reader, new WorkerSourceInterestDTO(array_fill(0, 2048, 'old'), ['old-db'], 1));
@@ -710,18 +2615,18 @@ final class PeerReaderRepairTest extends TestCase
             $this->drainManager($reader);
             self::assertSame(['x' => ['id' => 'x', 'name' => 'v1']], RtSnapshot::rows($collection),
                 'The query after the fresh interest must obtain the update that the old interest filtered');
-            self::assertEquals([new PeerSessionAckDTO(3), new PeerSourceInterestDTO('node-a', ['old'], ['old-db'], 1)], $first,
+            self::assertEquals([new PeerSessionAckDTO(4), PeerSourceInterestFrames::change(['old'], ['old-db'], 2)], $first,
                 'A collection whose copy waits for the answer is not asked about on the move');
-            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 1)], $earlyOffers,
+            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 2, [])], $earlyOffers,
                 'The partial owner answers without a future-scope row');
             self::assertEquals([
-                new PeerSessionAckDTO(4),
+                new PeerSessionAckDTO(5),
                 new PeerRtSnapshotQueryDTO('node-a', ['old']),
-                new PeerSourceInterestDTO('node-a', [$collection], ['future-db'], 2),
+                PeerSourceInterestFrames::change([$collection], ['future-db'], 3),
             ], $second);
-            self::assertEquals([new PeerSourceInterestAnsweredDTO('node-b', 2)], $answers,
+            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 3, [])], $answers,
                 'Its automatic whole hand-over remains empty');
-            self::assertEquals([new PeerSessionAckDTO(5), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
+            self::assertEquals([new PeerSessionAckDTO(6), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
                 'The query waits for its own interest and for the answer to it');
             self::assertEquals([new PeerRtReplicaOfferDTO('node-b', $collection, ['x' => ['id' => 'x', 'name' => 'v1']])], $offers,
                 'The partial owner answers the query');
@@ -781,7 +2686,24 @@ final class PeerReaderRepairTest extends TestCase
         foreach ($this->previousValues as $key => $value) {
             putenv($key . ($value === false ? '' : '=' . $value));
         }
+        // Collect the scripted managers' cycles after the test releases its local references.
+        gc_collect_cycles();
         parent::tearDown();
+    }
+
+    private function requestFromIndependentReader(PeerNodeSession $session, string $collection): void
+    {
+        $producer = Hilos::$cluster;
+        Hilos::$cluster = new ClusterContext();
+        try {
+            $reader = new ReaderRepairManager();
+            $reader->rtCopyConfirmation()->awaitPeers(true);
+            $reader->rtCopyConfirmation()->announce([$collection], [], null);
+            Hilos::$cluster->registerRtSyncSink($reader);
+            $session->requestRtSnapshot($collection);
+        } finally {
+            Hilos::$cluster = $producer;
+        }
     }
 
     /**
@@ -798,22 +2720,16 @@ final class PeerReaderRepairTest extends TestCase
      * @param PeerServer $a First endpoint
      * @param PeerServer $b Second endpoint
      * @param bool $replacement Whether the preferred A-dialed duplicate replaces B's stream
-     * @param list<string> $rt Last complete writer RT values
-     * @param list<string> $db Last complete writer DB values
-     * @param list<PeerDTO> $beforeRepairA Exact replay and transferred frames before A's fresh repair
-     * @param list<PeerDTO> $beforeRepairB Exact replay before B's fresh repair
-     * @param list<PeerDTO> $afterRepairA Receipts A writes behind its repair: its new link parses B's repeat at once
+     * @param list<PeerDTO> $beforeRepairA Exact replay of the dialer
+     * @param list<PeerDTO> $beforeRepairB Exact replay of the acceptor
      * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Independent sockets, relayed byte for byte
      */
     private function connect(
         PeerServer $a,
         PeerServer $b,
         bool $replacement,
-        array $rt = [],
-        array $db = [],
         array $beforeRepairA = [],
         array $beforeRepairB = [],
-        array $afterRepairA = [],
     ): array {
         $first = $this->link($a, 'node-a', 'node-b', $replacement);
         $second = $this->link($b, 'node-b', 'node-a', !$replacement);
@@ -826,14 +2742,30 @@ final class PeerReaderRepairTest extends TestCase
         self::assertInstanceOf(PeerWelcomeDTO::class, $welcome[0], 'No repair frame may precede the welcome');
         self::assertTrue($welcome[0]->keepNew);
         if ($replacement) {
-            self::assertEquals([...$beforeRepairB, new PeerSourceInterestDTO('node-b', $rt, $db, 2)], array_slice($welcome, 1),
-                'Replay precedes the fresh complete repair, without roster or full hand-over');
-            self::assertEquals([...$beforeRepairA, new PeerSourceInterestDTO('node-a', $rt, $db, 2), ...$afterRepairA],
-                $this->relay($dialer, $acceptor), 'The outgoing endpoint transfers its waiting frames and repairs only after receiving the welcome');
+            $this->assertReplay($beforeRepairB, array_slice($welcome, 1), $acceptor[0]->nodeSession()->session->receivedThrough());
+            $this->assertReplay($beforeRepairA, $this->relay($dialer, $acceptor), $dialer[0]->nodeSession()->session->receivedThrough());
         } else {
             $this->relay($dialer, $acceptor);
         }
         return [$first, $second];
+    }
+
+    /**
+     * @param list<PeerDTO> $expected Replay material under the original positions
+     * @param list<PeerDTO> $actual Frames the new writer emitted
+     * @param int $ack Receive position when this writer sent its replay
+     */
+    private function assertReplay(array $expected, array $actual, int $ack): void
+    {
+        $frames = [];
+        foreach ($actual as $frame) {
+            if ($frame instanceof PeerSessionAckDTO) {
+                self::assertSame($ack, $frame->acknowledged);
+            } else {
+                $frames[] = $frame;
+            }
+        }
+        self::assertEquals($expected, $frames, 'The replacement replays only the original session frames');
     }
 
     /**
@@ -934,10 +2866,42 @@ final class PeerReaderRepairTest extends TestCase
         }
     }
 
-    /** @param ReaderRepairManager $manager Actual source FIFO owner */
-    private function drainManager(ReaderRepairManager $manager): void
+    /**
+     * @param ScriptedPeerNetwork $network Network of the snapshot sender and its reader
+     * @param EventLoop $loop Native loop supplying the reader's dispatch ticket
+     * @param ?Closure(): float $rtSnapshotNow Controlled RT answer clock of the reader
+     * @return ReaderRepairManager Actual source FIFO with a worker reading the fixture collection
+     */
+    private function scriptedReader(ScriptedPeerNetwork $network, EventLoop $loop, ?Closure $rtSnapshotNow = null): ReaderRepairManager
     {
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        foreach (['a', 'b'] as $node) {
+            $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+            $runtime->configure();
+            $network->addNode($node, router: new SignalRouter(), rt: $runtime, rtSnapshotNow: $node === 'b' ? $rtSnapshotNow : null);
+        }
+        $reader = new ReaderRepairManager();
+        $network->within('b', function () use ($network, $reader, $loop, $collection): void {
+            $reader->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO([$collection], [], 1), 0);
+            $reader->getAgentManagerDaemon()->rtCopyConfirmation()->announce([$collection], [], null);
+            PeerSourceInterestFrames::publish($network->server('b'), [$collection], []);
+            Hilos::$cluster->registerRtSyncSink($reader);
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($reader, $loop);
+            $network->registerMaster('b', $reader);
+            $this->phase($reader, 'attachSignalDispatchEventLoop');
+        });
+        return $reader;
+    }
+
+    /**
+     * @param ReaderRepairManager $manager Actual source FIFO owner
+     * @param bool $refreshRtShare Whether this walk pumps the RT stream before yielding to the scripted network
+     */
+    private function drainManager(ReaderRepairManager $manager, bool $refreshRtShare = false): void
+    {
+        $work = $refreshRtShare ? new ReflectionProperty(DaemonManager::class, 'rtWork')->getValue($manager) : null;
         for ($portion = 0; $portion < 4096 && $this->phase($manager, 'hasRunnableSignalDispatch'); ++$portion) {
+            $work?->beginPass();
             $this->phase($manager, 'dispatchSignals');
         }
         self::assertFalse($this->phase($manager, 'hasRunnableSignalDispatch'));
@@ -959,6 +2923,23 @@ final class ReaderRepairManager extends DaemonManager
 {
     /** @var ?Closure(): void What happens on this node once, as a staging asks for its first work on a snapshot's rows */
     public ?Closure $staging = null;
+    /** @var ?Closure(): void What happens once when a committed ownership transition offers its areas */
+    public ?Closure $offering = null;
+
+    /**
+     * @param ?RtSyncMesh $mesh Current snapshot transport
+     * @param PeerNodeSession $session Exact reader being offered areas
+     * @param ?list<string> $onlyCollectionKeys Restricted offer, absent for all collections
+     * @param ?SignalDispatch $origin Causal operation of the offer
+     */
+    protected function sendRtSnapshotsToNode(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, ?array $onlyCollectionKeys = null, ?SignalDispatch $origin = null,
+    ): void {
+        $offering = $this->offering;
+        $this->offering = null;
+        $offering?->__invoke();
+        parent::sendRtSnapshotsToNode($mesh, $session, $onlyCollectionKeys, $origin);
+    }
 
     /**
      * Stages a snapshot as the master does, letting {@see $staging} happen once meanwhile.

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -31,12 +32,20 @@ interface ClientSignalSink
      * @param string $acceptKey Accept key of the connection to deliver to
      * @param SignalDTO $signal Signal to write to that connection
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
+     * @param ?string $pageAdmissionId Original socket admission echoed by the serving master
+     * @param ?PeerNodeSession $sender Authenticated logical peer session of the page return
      * @throws InvalidFormatException When the delivery window or recovery parameters are malformed
      * @throws InvalidArgumentException When the terminal recovery signal cannot be named
      * @throws EventLoopException When the socket deadline cannot be rearmed after cancellation
      * @throws Throwable When the exact abandoned hold fails to dispose
      */
-    public function deliverSignalToClient(string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null): void;
+    public function deliverSignalToClient(
+        string $acceptKey,
+        SignalDTO $signal,
+        ?string $pageRecoveryDeliveryId = null,
+        ?string $pageAdmissionId = null,
+        ?PeerNodeSession $sender = null,
+    ): void;
 
     /**
      * Fans one signal forwarded from another node out to the browsers this node holds.
@@ -106,4 +115,13 @@ interface ClientSignalSink
      * @param string $nodeId Node this one can now reach
      */
     public function recoverPeerPageHandoffs(string $nodeId): void;
+
+    /**
+     * @param string $nodeId Peer whose current browser connection picture supplied routes
+     * @param list<string> $closed Original connection keys explicitly closed by that peer
+     */
+    public function recoverPeerPageReturns(string $nodeId, array $closed = []): void;
+
+    /** @param PeerNodeSession $session Ended socket-master generation whose return authority expired */
+    public function retirePeerPageReturns(PeerNodeSession $session): void;
 }

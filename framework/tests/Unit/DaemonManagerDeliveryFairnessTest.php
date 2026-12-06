@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Generator;
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClusterContext;
@@ -192,7 +193,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                         yield;
                     }
                     yield from $walk->invoke(
-                        new ReflectionMethod(DaemonManager::class, 'signalDispatcher')->invoke($manager), $dispatch, $workers, null);
+                        new ReflectionMethod(DaemonManager::class, 'signalDispatcher')->invoke($manager), $dispatch, $workers, null, null);
                 }, $hold->parked);
             $holds->begin($older, $state->released);
             unset($hold);
@@ -1017,6 +1018,7 @@ final class DeliveryFairnessPeerSink implements AgentSignalSink
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
         ?PeerRequestReply $peerReply = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): void
     {
         TestCase::assertSame(DeliveryFairnessAgentDaemon::AGENT_TYPE, $agentType);

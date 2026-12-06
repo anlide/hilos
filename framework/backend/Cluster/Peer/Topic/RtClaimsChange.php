@@ -11,9 +11,12 @@ use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 /** Replaces all claims previously asserted by this topic owner. */
 final class RtClaimsChange extends BaseDTO implements PeerTopicChange
 {
+    public readonly RtClaimsPicture $picture;
+
     /** @param list<PeerRtClaimEntry> $claims All claims currently asserted by this node */
     public function __construct(public readonly array $claims)
     {
+        $this->picture = new RtClaimsPicture($claims);
     }
 
     /** @return array<string, mixed> Replacement RT claims on the wire */

@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Tests\Unit\Cluster\Peer\PeerSourceInterestFrames;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
@@ -15,6 +19,7 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
+use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\RtRowValues;
 use LogicException;
@@ -27,7 +32,6 @@ use Hilos\Runtime\RtRowCodec;
 use Hilos\Runtime\RtSnapshot;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
-use ReflectionClass;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Leadership;
@@ -39,9 +43,9 @@ use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
-use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
-use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotDeadlines;
+use Hilos\Cluster\Peer\Session\PeerRtSnapshotOutcome;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\NodeIdentity;
@@ -62,6 +66,7 @@ use Hilos\Core\Agent\Daemon\DaemonNodeAgentDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\RtReplicaOfferBuild;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -1422,7 +1427,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $collection->add(DaemonManagerRtSyncPeerTestState::fromRow(['id' => self::ROW_ID, 'name' => 'Ada']));
         $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::ROWS]);
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame(
             [[
@@ -1457,7 +1462,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::ROWS => [self::ROW_ID]],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame(
             [[
@@ -1486,7 +1491,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $rotations->add(StateHilosSessionRotation::create(self::TICKET, 'session-token', [], 0.0));
         $daemon->noteOwnAgent('session_agent', [StateHilosSessionRotation::RT_COLLECTION]);
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -1509,7 +1514,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [StateHilosSessionRotation::RT_COLLECTION => [self::TICKET]],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -1533,7 +1538,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::ROWS],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -1553,7 +1558,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::ROWS => [self::ROW_ID]],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame(
             [[
@@ -1590,7 +1595,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::SET_ROWS => '42'],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame(
             [[
@@ -1626,7 +1631,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::SET_ROWS => '42'],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([[
             'nodeId' => 'node-c',
@@ -1655,7 +1660,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::SET_ROWS => '42'],
         );
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -1680,7 +1685,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         );
         $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::SET_ROWS]);
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertCount(1, $daemon->mesh->snapshots);
         $this->assertSame(['a', 'b'], array_keys($daemon->mesh->snapshots[0]['rows']));
@@ -1692,7 +1697,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon = new DaemonManagerRtSyncPeerTestManager();
         $daemon->mountCollection();
 
-        $daemon->handshaked('node-c');
+        $daemon->sendOwnedSnapshots('node-c');
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -2024,6 +2029,145 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         );
     }
 
+    public function testExactLossIsVisibleAtTheTailBeforeItsPhysicalMark(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $tail = 'last-original-replica';
+        for ($offset = 0; $offset < RtWorkBudget::DEFAULT_STEPS; ++$offset) {
+            $daemon->originMap()->note(self::REMOTE_NODE, $collection, ['replica-' . $offset]);
+        }
+        $daemon->originMap()->note(self::REMOTE_NODE, $collection, [$tail]);
+        $before = RtStaleness::cut($collection);
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT, $session);
+
+            self::assertSame(self::FROZE_AT, RtStaleness::staleSince($collection, $tail));
+            self::assertSame(self::FROZE_AT, RtStaleness::cut($collection)->since($tail));
+            self::assertNull($before->since($tail));
+            $backing = new ReflectionProperty(RtStaleness::class, 'frozen')->getValue();
+            self::assertNull(($backing[$collection] ?? null)?->current($tail));
+            self::assertFalse($session->rtReplicasFrozen);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
+    public function testEarlyReplicaCutsSurviveLaterConfirmationsAndTheNextExactLoss(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $first = $daemon->mesh->session(self::REMOTE_NODE);
+        $second = new PeerNodeSession($daemon->peerServer, self::REMOTE_NODE, '0000000000000002', 'test-start', static fn () => null);
+        for ($offset = 0; $offset < RtWorkBudget::DEFAULT_STEPS; ++$offset) {
+            $daemon->originMap()->note(self::REMOTE_NODE, $collection, ['replica-' . $offset]);
+        }
+        $daemon->receive($daemon->rtSyncCreated('before the first end'));
+        $daemon->receive($daemon->rtSyncCreated('from the original owner', self::NEIGHBOUR_ROW_ID));
+        $receipt = $daemon->captureRtSyncReceipt(self::REMOTE_NODE);
+        $worker = $daemon->workerServer->worker();
+        $worker->forgetFrames();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $confirmation = $daemon->getAgentManagerDaemon()->rtCopyConfirmation();
+            $confirmation->awaitPeers(true);
+            $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT, $first);
+            $firstCut = RtStaleness::cut($collection);
+            self::assertTrue($confirmation->isAwaited($collection));
+            self::assertSame([], $worker->stalenessFrames());
+            $apply = new ReflectionMethod(DaemonManager::class, 'directSignalDispatch')->invoke($daemon, null);
+            $late = $daemon->rtSyncCreated('arrived before the loss', 'late');
+            $daemon->applyRemoteRtSync(self::REMOTE_NODE, SignalTypeConstants::RT_SYNC_CREATED, $late, receipt: $receipt, origin: $apply);
+            $fresh = $daemon->rtSyncCreated('new confirmation from the same origin');
+            $daemon->applyRemoteRtSync(
+                self::REMOTE_NODE, SignalTypeConstants::RT_SYNC_CREATED, $fresh,
+                receipt: $daemon->captureRtSyncReceipt(self::REMOTE_NODE), origin: $apply,
+            );
+            $moved = $daemon->rtSyncCreated('new owner', self::NEIGHBOUR_ROW_ID);
+            $daemon->applyRemoteRtSync('node-c', SignalTypeConstants::RT_SYNC_CREATED, $moved, origin: $apply);
+            $freshCut = RtStaleness::cut($collection);
+            self::assertSame(self::FROZE_AT, RtStaleness::staleSince($collection, 'late'));
+            self::assertNull(RtStaleness::staleSince($collection, self::ROW_ID));
+            self::assertNull(RtStaleness::staleSince($collection, self::NEIGHBOUR_ROW_ID));
+            self::assertSame(self::FROZE_AT, $firstCut->since(self::ROW_ID));
+            self::assertSame(self::FROZE_AT, $firstCut->since(self::NEIGHBOUR_ROW_ID));
+            self::assertNull($firstCut->since('late'));
+
+            $secondAt = self::FROZE_AT + 1.0;
+            $daemon->noteNodeUnreachable(self::REMOTE_NODE, $secondAt, $second);
+            $secondCut = RtStaleness::cut($collection);
+            self::assertSame($secondAt, RtStaleness::staleSince($collection, self::ROW_ID));
+            self::assertNull(RtStaleness::staleSince($collection, self::NEIGHBOUR_ROW_ID));
+            self::assertNull($freshCut->since(self::ROW_ID));
+
+            $daemon->applyRemoteRtSync(self::REMOTE_NODE, SignalTypeConstants::RT_SYNC_CREATED, $fresh, origin: $apply);
+            for ($step = 0; $step < RtWorkBudget::DEFAULT_STEPS && $confirmation->isAwaited($collection); ++$step) {
+                $daemon->dispatch();
+            }
+            self::assertTrue($first->rtReplicasFrozen);
+            self::assertTrue($second->rtReplicasFrozen);
+            self::assertFalse($confirmation->isAwaited($collection));
+            self::assertNull(RtStaleness::staleSince($collection, self::ROW_ID));
+            self::assertNull(RtStaleness::staleSince($collection, self::NEIGHBOUR_ROW_ID));
+            self::assertSame('node-c', $daemon->originMap()->nodeOfRow($collection, self::NEIGHBOUR_ROW_ID));
+            self::assertSame(self::FROZE_AT, $firstCut->since(self::ROW_ID));
+            self::assertSame($secondAt, $secondCut->since(self::ROW_ID));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
+    public function testAConfirmationHereCannotSettleARefusedFreezeBeforeTheWorkerThaws(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $worker = $daemon->workerServer->worker();
+        $daemon->receive($daemon->rtSyncCreated('before the loss'));
+        $worker->forgetFrames();
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $worker->beforeFreeze = static function (): void {
+                throw new LogicException('Could not write the freeze');
+            };
+            try {
+                $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT, $session);
+                self::fail('Both initial freeze visits should be refused');
+            } catch (LogicException $refusal) {
+                self::assertSame('Could not write the freeze', $refusal->getMessage());
+            }
+            $worker->rtSyncStream()->reserveFreezeTurn(static fn (): bool => false, static fn (): bool => true);
+            $fresh = $daemon->rtSyncCreated('confirmed here while the worker is waiting');
+            $apply = new ReflectionMethod(DaemonManager::class, 'directSignalDispatch')->invoke($daemon, null);
+            $daemon->applyRemoteRtSync(self::REMOTE_NODE, SignalTypeConstants::RT_SYNC_CREATED, $fresh, origin: $apply);
+            self::assertNull(RtStaleness::staleSince($collection, self::ROW_ID));
+            self::assertSame([], $worker->stalenessFrames());
+            self::assertFalse($session->rtReplicasFrozen);
+
+            $worker->beforeFreeze = null;
+            new ReflectionMethod(DaemonManager::class, 'queueRtReplicaFreezeRetry')->invoke($daemon);
+            $daemon->dispatch();
+            self::assertSame([self::FROZE_AT], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+            self::assertTrue($session->rtReplicasFrozen);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
     /**
      * A frame about a frozen row IS freshness, whoever sends it — which is the case a node dying
      * for good produces: the leader re-places its fleet agents onto another node, that node
@@ -2173,6 +2317,92 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->noteNodeReachable(self::REMOTE_NODE);
 
         $this->assertNull(RtStaleness::staleSince(StateHilosClusterNode::RT_COLLECTION, self::REMOTE_NODE));
+    }
+
+    #[TestWith([4, false])]
+    #[TestWith([128, false])]
+    #[TestWith([4, true])]
+    #[TestWith([128, true])]
+    public function testAWorkerAdmissionCapturesItsLossTailBeforeVisitingTheOriginalSlot(int $losses, bool $credit): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $stream = $daemon->workerServer->worker()->rtSyncStream();
+        if ($credit) {
+            $stream->send($daemon->rtSyncCreated('before the loss tail')->data);
+            while ($stream->pump(new RtWorkBudget())) {
+            }
+        }
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            for ($position = 0; $position < $losses; ++$position) {
+                $nodeId = 'losing-' . $position;
+                for ($row = 0; $row < RtWorkBudget::DEFAULT_STEPS; ++$row) {
+                    $daemon->originMap()->note($nodeId, $collection, ["replica-{$position}-{$row}"]);
+                }
+                $daemon->noteNodeUnreachable($nodeId, self::FROZE_AT, $daemon->mesh->session($nodeId));
+            }
+            $departures = new ReflectionProperty(DaemonManager::class, 'rtReplicaPreparing')->getValue($daemon);
+            self::assertCount($losses, $departures);
+            $preparedWorkers = static fn (): int => array_sum(array_map(static fn ($departure): int => count($departure->workers), $departures));
+            self::assertSame(0, $preparedWorkers());
+            if ($credit) {
+                $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Applied));
+            } else {
+                $stream->send($daemon->rtSyncCreated('after the loss tail')->data);
+            }
+            self::assertSame(0, $preparedWorkers(), 'The admission keeps its original revision without visiting any loss');
+            self::assertTrue($stream->pump(new RtWorkBudget(1)));
+            self::assertSame(1, $preparedWorkers(), 'One structural step visits one original loss');
+            self::assertSame(1, $stream->outgoingRevision());
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
+    public function testARejoinBeforeTheOriginalWorkerVisitKeepsTheRouterRowFresh(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        Hilos::$rt->mountFeatureRuntime([]);
+        $router = StateHilosClusterNode::RT_COLLECTION;
+        $daemon->workerReads($router);
+        $worker = $daemon->workerServer->worker();
+        $daemon->dispatch();
+        $worker->rtSyncStream();
+        $worker->forgetFrames();
+        $origins = $daemon->originMap();
+        for ($offset = 0; $offset < RtWorkBudget::DEFAULT_STEPS; ++$offset) {
+            $origins->note(self::REMOTE_NODE, DaemonManagerRtSyncPeerTestRtContext::ROWS, ['replica-' . $offset]);
+        }
+        $origins->note(self::REMOTE_NODE, $router, [self::REMOTE_NODE]);
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT, $session);
+            self::assertFalse($session->rtReplicasFrozen);
+            self::assertSame(self::FROZE_AT, RtStaleness::staleSince($router, self::REMOTE_NODE));
+            self::assertSame([], $worker->stalenessFrames());
+
+            $daemon->noteNodeReachable(self::REMOTE_NODE);
+            self::assertNull(RtStaleness::staleSince($router, self::REMOTE_NODE));
+            self::assertSame([null], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+            for ($pass = 0; $pass < RtWorkBudget::DEFAULT_STEPS && !$session->rtReplicasFrozen; ++$pass) {
+                $daemon->dispatch();
+            }
+            self::assertTrue($session->rtReplicasFrozen);
+            self::assertSame([null], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+            self::assertNull(RtStaleness::staleSince($router, self::REMOTE_NODE));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
     }
 
     /**
@@ -2601,7 +2831,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             $daemon->dispatch();
             self::assertSame([], $daemon->mesh->snapshotQueries, 'A portion cannot publish an incomplete union');
             self::assertSame([], $daemon->mesh->snapshotQueriesByNode);
-            for ($portion = 0; $portion < 320; $portion++) {
+            for ($portion = 0; $portion < 1024; $portion++) {
                 $daemon->dispatch();
             }
             self::assertSame([$names], $daemon->mesh->snapshotQueries);
@@ -2776,11 +3006,11 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                     yield;
                 }
             });
-            $daemon->handshaked('node-c');
+            $daemon->sendOwnedSnapshots('node-c');
             $this->assertSame([], $daemon->mesh->snapshots);
             $this->assertSame($serializations, $states->get('255')->serializations);
             $daemon->applyRemoteRtSync(self::REMOTE_NODE, SignalTypeConstants::RT_SYNC_DELETED, $daemon->rtSyncDeleted('0'), true);
-            $daemon->handshaked('node-c');
+            $daemon->sendOwnedSnapshots('node-c');
             $this->assertNotNull($states->get('0'));
             for ($portion = 0; $portion < 160; $portion++) {
                 $daemon->dispatch();
@@ -2809,7 +3039,8 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         }
         $current = true;
         $route = static function () use (&$current): bool { return $current; };
-        $delivery = new RtReplicaOfferBuild($daemon->mesh, 'node-c', $daemon->getAgentManagerDaemon()->rtNodeSourceMap()->sourceReports(),
+        $delivery = new RtReplicaOfferBuild($daemon->mesh, $daemon->mesh->session('node-c'),
+            $daemon->getAgentManagerDaemon()->rtNodeSourceMap()->sourceReports(),
             $daemon->getAgentManagerDaemon()->rtReplicaOriginMap(), [new RtSnapshotRead(DaemonManagerRtSyncPeerTestRtContext::ROWS)],
             new RtWorkScheduler(), $route)->delivery();
         $dispatch = new SignalDispatch(null, static fn() => $delivery);
@@ -2833,7 +3064,8 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             [DaemonManagerRtSyncPeerTestRtContext::ROWS => ['own']]);
         $origins = $daemon->getAgentManagerDaemon()->rtReplicaOriginMap();
         $work = new RtWorkScheduler();
-        $build = new RtReplicaOfferBuild($daemon->mesh, 'node-c', $daemon->getAgentManagerDaemon()->rtNodeSourceMap()->sourceReports(),
+        $build = new RtReplicaOfferBuild($daemon->mesh, $daemon->mesh->session('node-c'),
+            $daemon->getAgentManagerDaemon()->rtNodeSourceMap()->sourceReports(),
             $origins, [new RtSnapshotRead(DaemonManagerRtSyncPeerTestRtContext::ROWS)], $work);
         $daemon->noteOwnAgent('owner', []);
         $origins->note('node-d', DaemonManagerRtSyncPeerTestRtContext::ROWS, ['moved']);
@@ -3026,7 +3258,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $collection->add(DaemonManagerRtSyncPeerTestState::fromRow(['id' => self::ROW_ID, 'name' => 'Ada']));
         $daemon->noteOwnAgent('owner', [DaemonManagerRtSyncPeerTestRtContext::ROWS, DaemonManagerRtSyncPeerTestRtContext::SET_ROWS]);
 
-        $daemon->answerRtSnapshotRequest(self::REMOTE_NODE, DaemonManagerRtSyncPeerTestRtContext::ROWS);
+        $daemon->answerRtSnapshotRequest($daemon->mesh->session(self::REMOTE_NODE), DaemonManagerRtSyncPeerTestRtContext::ROWS, 1);
 
         $this->assertSame([[
             'nodeId' => self::REMOTE_NODE,
@@ -3229,6 +3461,46 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         }
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSnapshotInputKeepsOneLocalClaimBasis(bool $temporaryClaimOfItsRow): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $collectionKey = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $other = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $row = self::NEIGHBOUR_ROW_ID;
+        $daemon->mountCollection();
+        $daemon->receive($daemon->rtSyncCreated('before the cut', $row));
+        if (!$temporaryClaimOfItsRow) {
+            $daemon->noteOwnAgent('unrelated', [$collectionKey], [$collectionKey], [$collectionKey => [self::OWN_ROW_ID]]);
+        }
+        $daemon->staging = static function (Generator $staging) use ($daemon, $collectionKey, $other, $row, $temporaryClaimOfItsRow): Generator {
+            $portion = 0;
+            while ($staging->valid()) {
+                $work = $staging->current();
+                if ($work instanceof RtWork && $work->bytes > 0) {
+                    ++$portion;
+                    if ($temporaryClaimOfItsRow && $portion === 1) {
+                        $daemon->noteOwnAgent('temporary', [$collectionKey], [$collectionKey], [$collectionKey => [$row]]);
+                    } elseif ($temporaryClaimOfItsRow && $portion === 2) {
+                        $daemon->noteOwnAgent('temporary', []);
+                    } elseif (!$temporaryClaimOfItsRow) {
+                        $daemon->noteOwnAgent(
+                            'unrelated', [$collectionKey, $other], [$collectionKey, $other],
+                            [$collectionKey => [self::OWN_ROW_ID], $other => [(string)$portion]],
+                        );
+                    }
+                }
+                $staging->send(yield $work);
+            }
+        };
+        $daemon->receiveSnapshot($collectionKey, [$row => ['id' => $row, 'name' => 'from the cut']]);
+
+        self::assertSame([!$temporaryClaimOfItsRow], $daemon->snapshotAnswers);
+        self::assertSame($temporaryClaimOfItsRow ? [false] : [], $daemon->snapshotsAskedAgain);
+        self::assertSame($temporaryClaimOfItsRow ? 'before the cut' : 'from the cut', RtSnapshot::row($collectionKey, $row)['name']);
+    }
+
     /**
      * Another node's snapshot of its own area of the collection, published while this one still
      * arrives in parts, leaves this one staging: nothing of it was built on what that publication
@@ -3296,7 +3568,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $collection = $daemon->mountCollection();
         $collection->add(DaemonManagerRtSyncPeerTestState::fromRow(['id' => self::ROW_ID, 'name' => 'Ada']));
 
-        $daemon->answerRtSnapshotRequest(self::REMOTE_NODE, DaemonManagerRtSyncPeerTestRtContext::ROWS);
+        $daemon->answerRtSnapshotRequest($daemon->mesh->session(self::REMOTE_NODE), DaemonManagerRtSyncPeerTestRtContext::ROWS, 1);
 
         $this->assertSame([], $daemon->mesh->snapshots);
     }
@@ -3679,7 +3951,6 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         }
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerRtSyncSink($daemon);
-        $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
@@ -3693,7 +3964,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                         yield;
                     }
                 });
-            $this->acceptRtFrame($daemon, $link, $door, 'accepted', $existing);
+            $this->acceptRtFrame($daemon, $door, 'accepted', $existing);
             self::assertLessThan(512, $head);
             $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
             $daemon->noteNodeReachable(self::REMOTE_NODE);
@@ -3711,7 +3982,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                     self::assertNotNull($frame[WorkerRtStalenessMessageDTO::FIELD_SINCE], 'Old accepted data must issue no worker thaw');
                 }
             }
-            $this->acceptRtFrame($daemon, $link, 'delta', 'confirmed later', true);
+            $this->acceptRtFrame($daemon, 'delta', 'confirmed later', true);
             for ($portion = 0; $portion < 8; $portion++) {
                 $daemon->dispatch();
             }
@@ -3729,6 +4000,219 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         }
     }
 
+    public function testTheLossAfterHandoverPublicationFollowsItsWorkerWriteAndThaw(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $states = $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $daemon->receive($daemon->rtSyncCreated('before the handover'));
+        $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
+        $worker = $daemon->workerServer->worker();
+        $worker->forgetFrames();
+        $lossAt = self::FROZE_AT + 1.0;
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+        $endedAtPublication = false;
+        $daemon->staging = function (Generator $staging) use ($daemon, $worker, $states, $session, $lossAt, &$endedAtPublication): Generator {
+            while ($staging->valid()) {
+                if (!$endedAtPublication && $states->get(self::ROW_ID)?->name === 'confirmed by the handover') {
+                    self::assertSame([], $worker->frameTypes(), 'The published row and its thaw are still owed to this worker');
+                    $daemon->noteNodeUnreachable(self::REMOTE_NODE, $lossAt, $session);
+                    self::assertFalse($session->rtReplicasFrozen);
+                    self::assertSame([], $worker->frameTypes(), 'The second loss follows the promised row and thaw');
+                    $endedAtPublication = true;
+                }
+                $staging->send(yield $staging->current());
+            }
+        };
+        $daemon->receiveSnapshot($collection, [self::ROW_ID => ['id' => self::ROW_ID, 'name' => 'confirmed by the handover']]);
+        $daemon->dispatch();
+        self::assertTrue($endedAtPublication);
+        self::assertTrue($session->rtReplicasFrozen);
+        self::assertSame([true], $daemon->snapshotAnswers);
+        self::assertSame([
+            SignalTypeConstants::RT_SYNC_DELETED,
+            SignalTypeConstants::RT_SYNC_CREATED,
+            WorkerConstants::MESSAGE_RT_STALENESS,
+            WorkerConstants::MESSAGE_RT_STALENESS,
+        ], $worker->frameTypes());
+        self::assertSame([null, $lossAt], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+        self::assertSame($lossAt, RtStaleness::staleSince($collection, self::ROW_ID));
+    }
+
+    public function testALargePublishedHandoverRegistersLossPromisesInPortionsBeforeWorkerWrites(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $states = $daemon->mountCollection();
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $worker = $daemon->workerServer->worker();
+        $worker->onOperation = static function (RtSyncStreamOperation $operation) use ($worker): void {
+            $stream = $worker->rtSyncStream();
+            $stream->receive(RtSyncStreamFrame::ack($stream->streamId, $operation->revision, 0, RtSyncStreamStatus::Applied));
+        };
+        $rows = [];
+        for ($offset = 0; $offset < RtWorkBudget::DEFAULT_STEPS + 16; ++$offset) {
+            $id = 'published-' . $offset;
+            $daemon->receive($daemon->rtSyncCreated('before publication', $id));
+            $rows[$id] = ['id' => $id, 'name' => 'confirmed by the handover'];
+        }
+        $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
+        $worker->forgetFrames();
+        $lossAt = self::FROZE_AT + 1.0;
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $observed = false;
+            $head = array_key_first($rows);
+            $count = count($rows);
+            $daemon->staging = function (Generator $stage) use (
+                $daemon, $worker, $collection, $states, $session, $lossAt, $count, $head, &$observed,
+            ): Generator {
+                while ($stage->valid()) {
+                    if (!$observed && $states->get($head)?->name === 'confirmed by the handover') {
+                        $daemon->noteNodeUnreachable(self::REMOTE_NODE, $lossAt, $session);
+                        $departures = new ReflectionProperty(DaemonManager::class, 'rtReplicaDepartures')->getValue($daemon);
+                        $departure = $departures[$session];
+                        self::assertGreaterThan(0, $departure->pendingHandoverThaws);
+                        self::assertLessThan($count, $departure->pendingHandoverThaws);
+                        self::assertFalse($session->rtReplicasFrozen);
+                        self::assertSame([], $worker->frameTypes());
+
+                        $independent = new RtSyncStreamChannel(
+                            static function (RtSyncStreamFrame $frame) use ($departure, $count, &$observed): void {
+                                self::assertLessThan($count, $departure->pendingHandoverThaws);
+                                self::assertSame(1, $frame->sequence);
+                                $observed = true;
+                            },
+                            static fn (): null => null,
+                            static function (): void {},
+                        );
+                        $independent->send(new RtSyncCreatedSignalData($collection, 'independent-row', ['name' => 'another link']));
+                        $daemon->wakeRtSyncStream($independent);
+                        $daemon->dispatch();
+                        self::assertTrue($observed);
+                        self::assertSame([], $worker->frameTypes());
+                    }
+                    $stage->send(yield $stage->current());
+                }
+            };
+            $daemon->receiveSnapshot($collection, $rows);
+            for ($step = 0; $step < $count * 8 && !$session->rtReplicasFrozen; ++$step) {
+                $daemon->dispatch();
+            }
+            self::assertTrue($observed);
+            self::assertTrue($session->rtReplicasFrozen, 'The last original worker visit must release the departed session');
+            self::assertSame([true], $daemon->snapshotAnswers);
+            $freshness = $worker->stalenessFrames();
+            self::assertCount(2 * count($rows), $freshness);
+            $tail = array_slice($freshness, -2);
+            self::assertSame([null, $lossAt], array_column($tail, WorkerRtStalenessMessageDTO::FIELD_SINCE));
+            self::assertSame($lossAt, RtStaleness::staleSince($collection, array_key_last($rows)));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
+    public function testPublishedHandoverReservesOriginalTurnsBeforePlacingWorkerVisitsInPortions(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $states = $daemon->mountCollection();
+        $server = $daemon->workerServer;
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $leaving = $server->worker();
+        $survivors = [$server->addWorker($leaving->getWorkerIndex() + 1), $server->addWorker($leaving->getWorkerIndex() + 2)];
+        $server->setRtSyncStreamWake($daemon->wakeRtSyncStream(...));
+        foreach ([$leaving, ...$survivors] as $worker) {
+            $daemon->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO([$collection], [], 1), $worker->getWorkerIndex());
+            $worker->onOperation = static function (RtSyncStreamOperation $operation) use ($worker): void {
+                $stream = $worker->rtSyncStream();
+                $stream->receive(RtSyncStreamFrame::ack($stream->streamId, $operation->revision, 0, RtSyncStreamStatus::Applied));
+            };
+        }
+        $daemon->receive($daemon->rtSyncCreated('before publication'));
+        $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
+        $server->forgetFrames();
+        $first = $daemon->mesh->session(self::REMOTE_NODE);
+        $second = new PeerNodeSession($daemon->peerServer, self::REMOTE_NODE, '0000000000000002', 'test-start', static fn () => null);
+        $lossAt = self::FROZE_AT + 1.0;
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $replacement = null;
+            $daemon->staging = function (Generator $stage) use (
+                $daemon, $states, $server, $collection, $leaving, $survivors, $first, $second, $lossAt, &$replacement,
+            ): Generator {
+                $departures = null;
+                while ($stage->valid()) {
+                    if ($departures === null && $states->get(self::ROW_ID)?->name === 'published') {
+                        $daemon->noteNodeUnreachable(self::REMOTE_NODE, $lossAt, $first);
+                        $daemon->noteNodeUnreachable(self::REMOTE_NODE, $lossAt + 1.0, $second);
+                        $departures = new ReflectionProperty(DaemonManager::class, 'rtReplicaDepartures')->getValue($daemon);
+                    }
+                    if ($replacement === null && $departures !== null && !$departures[$first]->visits->isEmpty()) {
+                        self::assertSame(1, $departures[$first]->visits->count());
+                        self::assertTrue($departures[$second]->visits->isEmpty(), 'The current step places only the first original visit');
+                        self::assertSame(1, $departures[$first]->pendingHandoverThaws);
+                        self::assertSame(1, $departures[$second]->pendingHandoverThaws);
+                        self::assertFalse($first->rtReplicasFrozen);
+                        self::assertFalse($second->rtReplicasFrozen);
+                        $leaving->rtSyncStream()->close();
+                        $server->removeClient($leaving);
+                        $replacement = $server->addWorker($leaving->getWorkerIndex());
+
+                        $cut = 1;
+                        $later = new RtSyncCreatedSignalData($collection, self::ROW_ID, ['id' => self::ROW_ID, 'name' => 'confirmed later']);
+                        $thaw = new WorkerRtStalenessMessageDTO($collection, [self::ROW_ID], null);
+                        foreach ($survivors as $worker) {
+                            $stream = $worker->rtSyncStream();
+                            $stream->sendSnapshot($collection, RtSnapshotScope::whole(), staleRows: [self::ROW_ID => $lossAt], announcement: $cut);
+                            $stream->send($later);
+                            $worker->sendRtStaleness($thaw, $thaw->toJson());
+                            self::assertFalse($stream->pump(new RtWorkBudget()), 'Only completion of preparation can open the reserved turn');
+                            self::assertSame([], $worker->snapshotAnnouncements());
+                            self::assertSame([null], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+                        }
+                        $replacement->rtSyncStream()->send($later);
+                        self::assertSame([SignalTypeConstants::RT_SYNC_CREATED], $replacement->frameTypes(), 'New slot has its own ready turn');
+                    }
+                    $stage->send(yield $stage->current());
+                }
+            };
+            $daemon->receiveSnapshot($collection, [self::ROW_ID => ['id' => self::ROW_ID, 'name' => 'published']]);
+            for ($step = 0; $step < 32 && (!$first->rtReplicasFrozen || !$second->rtReplicasFrozen); ++$step) {
+                $daemon->dispatch();
+            }
+            self::assertInstanceOf(
+                DaemonManagerRtSyncPeerTestWorkerClient::class, $replacement, 'The source yields with a prefix of worker visits placed',
+            );
+            self::assertTrue($first->rtReplicasFrozen);
+            self::assertTrue($second->rtReplicasFrozen);
+            self::assertSame([true], $daemon->snapshotAnswers);
+            self::assertSame([SignalTypeConstants::RT_SYNC_CREATED], $replacement->frameTypes());
+            self::assertNotContains($lossAt, array_column($leaving->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+            foreach ($survivors as $worker) {
+                self::assertSame([
+                    SignalTypeConstants::RT_SYNC_DELETED,
+                    SignalTypeConstants::RT_SYNC_CREATED,
+                    WorkerConstants::MESSAGE_RT_STALENESS,
+                    WorkerConstants::MESSAGE_RT_STALENESS,
+                    WorkerConstants::MESSAGE_RT_STALENESS,
+                    SignalTypeConstants::RT_SYNC_CREATED,
+                    WorkerConstants::MESSAGE_RT_STALENESS,
+                ], $worker->frameTypes());
+                self::assertSame([null, $lossAt, $lossAt, null], array_column($worker->stalenessFrames(), WorkerRtStalenessMessageDTO::FIELD_SINCE));
+                self::assertSame([1], $worker->snapshotAnnouncements());
+                self::assertSame([[self::ROW_ID => $lossAt]], $worker->snapshotStaleness);
+            }
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
+    }
+
     /** @param string $replacement Runtime/source replacement or a new receipt after reconnection */
     #[TestWith(['runtime'])]
     #[TestWith(['origins'])]
@@ -3741,7 +4225,6 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $states = $daemon->mountCollection();
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerRtSyncSink($daemon);
-        $link = new ReflectionClass(PeerLink::class)->newInstanceWithoutConstructor();
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
@@ -3752,7 +4235,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                     yield;
                 }
             });
-            $this->acceptRtFrame($daemon, $link, 'delta', 'old source', false);
+            $this->acceptRtFrame($daemon, 'delta', 'old source', false);
             $daemon->noteNodeUnreachable(self::REMOTE_NODE, self::FROZE_AT);
             if ($replacement === 'runtime') {
                 Hilos::$rt = new DaemonManagerRtSyncPeerTestRtContext();
@@ -3778,7 +4261,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                 self::assertSame('old source', $states->get(self::ROW_ID)?->name);
                 self::assertSame(self::FROZE_AT, RtStaleness::staleSince(DaemonManagerRtSyncPeerTestRtContext::ROWS, self::ROW_ID));
             }
-            $this->acceptRtFrame($daemon, $link, 'snapshot', 'new confirmation', false);
+            $this->acceptRtFrame($daemon, 'snapshot', 'new confirmation', false);
             for ($portion = 0; $portion < 8; $portion++) {
                 $daemon->dispatch();
             }
@@ -3954,12 +4437,15 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
 
         $daemon->announceInterest();
 
-        $this->assertSame([1], $daemon->mesh->announcementNumbers);
+        $this->assertSame([2], $daemon->mesh->announcementNumbers);
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
         $this->assertFalse($confirmation->isAwaited(StateHilosSessionRotation::RT_COLLECTION), 'No snapshot hands the store over');
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
-        $daemon->noteNodeUnreachable('node-c', self::FROZE_AT);
+        $daemon->noteNodeUnreachable('node-c', self::FROZE_AT, $daemon->mesh->session('node-c'));
         $this->assertFalse($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
     }
 
@@ -3984,7 +4470,10 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $this->assertSame([], $confirmation->takeWaitingWorkers(StateHilosSessionRotation::RT_COLLECTION),
             'A collection no snapshot hands over is handed to its reader on the first announcement');
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
 
         $this->assertSame([], $confirmation->takeWaitingWorkers(DaemonManagerRtSyncPeerTestRtContext::ROWS),
             'The reader that waited is handed its first snapshot once the copy is confirmed');
@@ -4005,8 +4494,137 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->askForMissing();
         $this->assertSame([], $daemon->mesh->snapshotQueries);
 
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
         $this->assertSame([[DaemonManagerRtSyncPeerTestRtContext::ROWS]], $daemon->mesh->snapshotQueries);
+    }
+
+    /** A handshake does not ask a holder while the collection still awaits its owner. */
+    public function testAnInitialQuerySkipsACollectionWaitingForAnAnswer(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $daemon->mesh->linked = [self::REMOTE_NODE];
+        $daemon->announceInterest();
+
+        $daemon->askOnHandshake(self::REMOTE_NODE);
+
+        self::assertSame([], $daemon->mesh->snapshotQueriesByNode);
+    }
+
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    public function testAnInitialHolderQueryWaitsForItsSessionAndTheOtherCopies(bool $late, bool $holderAnsweredFirst): void
+    {
+        $now = 10.0;
+        $daemon = new DaemonManagerRtSyncPeerTestManager(static function () use (&$now): float {
+            return $now;
+        });
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $collection = $daemon->mountCollection();
+        $daemon->announceInterest();
+        $daemon->mesh->linked = [self::REMOTE_NODE, 'node-c'];
+        $holder = $daemon->mesh->session(self::REMOTE_NODE);
+        $other = $daemon->mesh->session('node-c');
+        $daemon->addressSourceInterest($holder, 2, [$rows], true);
+        $daemon->addressSourceInterest($other, 2, [$rows], true);
+        $empty = PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []);
+        if ($holderAnsweredFirst) {
+            $daemon->noteSourceInterestAnswered($holder, $empty);
+        }
+        $daemon->askOnHandshake(self::REMOTE_NODE);
+        self::assertSame([], $daemon->mesh->snapshotQueriesByNode);
+
+        if ($late) {
+            $now = 40.0;
+            new ReflectionProperty(PeerServer::class, 'rtSnapshotDeadlines')->getValue($daemon->peerServer)->advance();
+        }
+        $daemon->noteSourceInterestAnswered($holder, $empty);
+        self::assertSame([], $daemon->mesh->snapshotQueriesByNode, 'The other copy still owes an answer');
+        $daemon->noteSourceInterestAnswered($other, PeerSourceInterestAnsweredDTO::forVersion('node-c', 2, []));
+        $daemon->noteSourceInterestAnswered($holder, $empty);
+
+        self::assertSame([['nodeId' => self::REMOTE_NODE, 'collectionKeys' => [$rows]]], $daemon->mesh->snapshotQueriesByNode);
+        self::assertSame([], $daemon->mesh->snapshotQueries);
+        $daemon->applyRemoteRtReplicaOffer($holder, 'node-outside', $rows, [
+            self::ROW_ID => ['id' => self::ROW_ID, 'name' => 'The holder copy'],
+        ]);
+        self::assertTrue($collection->has(self::ROW_ID));
+    }
+
+    public function testAnExpiredCopyKeepsRowsAndWaitingWorkersUntilTheSecondOwnersLateAnswer(): void
+    {
+        $now = 10.0;
+        $daemon = new DaemonManagerRtSyncPeerTestManager(static function () use (&$now): float {
+            return $now;
+        });
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $collection = $daemon->mountCollection();
+        $daemon->mesh->linked = [self::REMOTE_NODE, 'node-c'];
+        $daemon->announceInterest();
+        $worker = $daemon->workerServer->worker();
+        new ReflectionProperty(WorkerClient::class, 'agentManager')->setValue($worker, $daemon->getAgentManagerDaemon());
+        $interest = static function (array $keys, int $announcement) use ($worker): void {
+            new ReflectionMethod(WorkerClient::class, 'handleWorkerSourceInterestMessage')
+                ->invoke($worker, new WorkerSourceInterestDTO($keys, [], $announcement));
+        };
+        $interest([], 2);
+        $interest([$rows], 3);
+        $daemon->receiveSnapshot($rows, [self::ROW_ID => ['id' => self::ROW_ID, 'name' => 'Ada']], [self::ROW_ID]);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
+        $confirmation = $daemon->getAgentManagerDaemon()->rtCopyConfirmation();
+        $deadlines = new ReflectionProperty(PeerServer::class, 'rtSnapshotDeadlines')->getValue($daemon->peerServer);
+        [$silent] = array_values(new ReflectionProperty(PeerRtSnapshotDeadlines::class, 'active')->getValue($deadlines));
+        self::assertSame('node-c', $silent->nodeId);
+        $daemon->workerServer->forgetFrames();
+
+        $now = 15.0;
+        $deadlines->advance();
+        self::assertNull($silent->outcome);
+        self::assertSame([], $worker->snapshotAnnouncements());
+        $now = 39.999;
+        $deadlines->advance();
+        self::assertNull($silent->outcome);
+        $now = 40.0;
+        $deadlines->advance();
+        self::assertSame(PeerRtSnapshotOutcome::TimedOut, $silent->outcome);
+        self::assertSame([], $daemon->workerServer->frameTypes(), 'Expiry sends no worker message');
+        self::assertSame([2], $daemon->mesh->announcementNumbers);
+        self::assertTrue($collection->has(self::ROW_ID));
+        self::assertFalse($confirmation->admits($rows, DaemonManagerRtSyncPeerTestWorkerClient::WORKER_INDEX + 1, 1));
+        $interest([], 4);
+        $interest([$rows], 5);
+        $daemon->askOnHandshake('node-c');
+        $daemon->askForMissing();
+        self::assertSame([], $daemon->mesh->snapshotQueries);
+        self::assertSame([], $daemon->mesh->snapshotQueriesByNode);
+        $daemon->receiveOffer('node-c', ['from-holder' => ['id' => 'from-holder', 'name' => 'The holder copy']]);
+        self::assertFalse($collection->has('from-holder'));
+        self::assertSame([], $worker->snapshotAnnouncements());
+
+        $daemon->receiveSnapshot(
+            $rows,
+            [self::NEIGHBOUR_ROW_ID => ['id' => self::NEIGHBOUR_ROW_ID, 'name' => 'Grace']],
+            [self::NEIGHBOUR_ROW_ID],
+            originNodeId: 'node-c',
+        );
+        self::assertSame([], $worker->snapshotAnnouncements(), 'Publication alone does not confirm the copy');
+        $late = PeerSourceInterestAnsweredDTO::forVersion('node-c', 2, []);
+        $daemon->noteSourceInterestAnswered($daemon->mesh->session('node-c'), $late);
+        $daemon->noteSourceInterestAnswered($daemon->mesh->session('node-c'), $late);
+        self::assertSame(PeerRtSnapshotOutcome::TimedOut, $silent->outcome);
+        self::assertSame([5], $worker->snapshotAnnouncements());
+        $delivered = $worker->streamed();
+        self::assertSame([SignalTypeConstants::RT_SYNC_CREATED, self::NEIGHBOUR_ROW_ID], $delivered[0]);
+        self::assertSame(DaemonManagerRtSyncPeerTestWorkerClient::SNAPSHOT, $delivered[1][0]);
+        self::assertEqualsCanonicalizing([self::ROW_ID, self::NEIGHBOUR_ROW_ID], $delivered[1][1]);
+        self::assertSame([[$rows]], $daemon->mesh->snapshotQueries);
     }
 
     /**
@@ -4025,8 +4643,11 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             DaemonManagerRtSyncPeerTestRtContext::ROWS,
             [self::NEIGHBOUR_ROW_ID => ['id' => self::NEIGHBOUR_ROW_ID, 'name' => 'Ada']],
         );
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
-        $daemon->noteSourceInterestAnswered('node-d', 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
+        $daemon->noteSourceInterestAnswered($daemon->mesh->session('node-d'), PeerSourceInterestAnsweredDTO::forVersion('node-d', 2, []));
 
         $this->assertFalse($collection->has(self::ROW_ID));
         $this->assertTrue($collection->has(self::NEIGHBOUR_ROW_ID));
@@ -4053,18 +4674,23 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->staging = null;
         $confirmation = $daemon->getAgentManagerDaemon()->rtCopyConfirmation();
 
-        $this->assertSame([1, 2], $daemon->mesh->announcementNumbers);
-        $this->assertSame($daemon->mesh->interests[0], $daemon->mesh->interests[1], 'The same list, announced again');
+        $this->assertSame([2], $daemon->mesh->announcementNumbers, 'The repair does not republish the reader interest');
         $this->assertSame([1], $daemon->announcementsBeforeAsking, 'The request goes out ahead of the announcement');
 
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
 
         $daemon->receiveSnapshot(DaemonManagerRtSyncPeerTestRtContext::ROWS, self::rowsInParts());
         $this->assertTrue($collection->has('s0'));
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS), 'The publication ends no wait');
 
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 2);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forRepair(self::REMOTE_NODE, 1, false),
+        );
         $this->assertFalse($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
         $this->assertSame([[DaemonManagerRtSyncPeerTestRtContext::ROWS]], $daemon->mesh->snapshotQueries,
             'Confirmed for the first time, a snapshot published or not: its holders are asked');
@@ -4086,8 +4712,11 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
             DaemonManagerRtSyncPeerTestRtContext::ROWS,
             [self::NEIGHBOUR_ROW_ID => ['id' => self::NEIGHBOUR_ROW_ID, 'name' => 'Ada']],
         );
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
-        $daemon->noteSourceInterestAnswered('node-x', 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
+        $daemon->noteSourceInterestAnswered($daemon->mesh->session('node-x'), PeerSourceInterestAnsweredDTO::forVersion('node-x', 2, []));
 
         $this->assertSame([[DaemonManagerRtSyncPeerTestRtContext::ROWS]], $daemon->mesh->snapshotQueries,
             'Asked though the copy holds rows');
@@ -4112,8 +4741,11 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->mesh->linked = [self::REMOTE_NODE, 'node-y'];
         $daemon->announceInterest();
         $daemon->receiveSnapshot(DaemonManagerRtSyncPeerTestRtContext::ROWS, [], [self::ROW_ID]);
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
-        $daemon->noteSourceInterestAnswered('node-y', 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
+        $daemon->noteSourceInterestAnswered($daemon->mesh->session('node-y'), PeerSourceInterestAnsweredDTO::forVersion('node-y', 2, []));
 
         $this->assertSame([true], $daemon->snapshotAnswers, 'The empty snapshot of the node\'s own rows is published');
         $daemon->receiveOffer('node-y', ['y1' => ['id' => 'y1', 'name' => 'Grace']]);
@@ -4150,7 +4782,10 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $interest([$rows], 5);
         $interest([$rows, DaemonManagerRtSyncPeerTestRtContext::SET_ROWS], 6);
         $this->assertSame([3], $worker->snapshotAnnouncements(), 'The worker waits with the copy');
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
         new ReflectionMethod(WorkerClient::class, 'handleWorkerRtSnapshotRequestMessage')->invoke($worker, new WorkerRtSnapshotRequestDTO($rows));
 
         $this->assertSame([3, 5, 6], $worker->snapshotAnnouncements());
@@ -4186,7 +4821,11 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $worker->onOperation = static function () use ($daemon, $worker): void {
             $worker->onOperation = null;
             SignalDispatcherFixture::owner($daemon)->queueSignalEffect(static function (SignalDispatch $dispatch) use ($daemon): Generator {
-                $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1, $dispatch);
+                $daemon->noteSourceInterestAnswered(
+                    $daemon->mesh->session(self::REMOTE_NODE),
+                    PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+                    $dispatch,
+                );
                 yield;
             }, null);
             SignalDispatcherFixture::owner($daemon)->markReady();
@@ -4357,7 +4996,10 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $daemon->receiveSnapshot(DaemonManagerRtSyncPeerTestRtContext::ROWS, self::rowsInParts());
         $daemon->staging = null;
         $confirmation = $daemon->getAgentManagerDaemon()->rtCopyConfirmation();
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 1);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forVersion(self::REMOTE_NODE, 2, []),
+        );
         $reader = DaemonManagerRtSyncPeerTestWorkerClient::WORKER_INDEX + 1;
         $this->assertFalse($confirmation->admits(DaemonManagerRtSyncPeerTestRtContext::ROWS, $reader, 1), 'The new reader waits');
 
@@ -4398,11 +5040,14 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
 
         $this->assertNotContains(true, $daemon->snapshotAnswers, 'Neither snapshot is published');
         $this->assertSame($givenUp === 'canceled again' ? [true, true] : [true], $daemon->snapshotsAskedAgain);
-        $this->assertSame([1, 2], $daemon->mesh->announcementNumbers, 'Only the request is followed by an announcement');
+        $this->assertSame([2], $daemon->mesh->announcementNumbers, 'The repair does not republish the reader interest');
         $this->assertTrue($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS), 'No snapshot given up ends the wait');
         $this->assertFalse($confirmation->admits(DaemonManagerRtSyncPeerTestRtContext::ROWS, $reader + 1, 1));
 
-        $daemon->noteSourceInterestAnswered(self::REMOTE_NODE, 2);
+        $daemon->noteSourceInterestAnswered(
+            $daemon->mesh->session(self::REMOTE_NODE),
+            PeerSourceInterestAnsweredDTO::forRepair(self::REMOTE_NODE, 1, false),
+        );
         $this->assertFalse($confirmation->isAwaited(DaemonManagerRtSyncPeerTestRtContext::ROWS));
         $this->assertSame([], $confirmation->takeWaitingWorkers(DaemonManagerRtSyncPeerTestRtContext::ROWS),
             'The readers that waited were handed their first snapshot');
@@ -4423,12 +5068,37 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         ));
         $daemon->writeOwnRow(self::OWN_ROW_ID, 'Hedy');
 
-        $daemon->answerSourceInterest(self::REMOTE_NODE, ['elsewhere'], 4);
+        $daemon->answerSourceInterest($daemon->mesh->session(self::REMOTE_NODE), ['elsewhere'], 4);
         $this->assertSame([], $daemon->mesh->snapshots, 'A collection the announcement did not add is not handed over');
-        $daemon->answerSourceInterest(self::REMOTE_NODE, [DaemonManagerRtSyncPeerTestRtContext::ROWS], 5);
+        $daemon->answerSourceInterest($daemon->mesh->session(self::REMOTE_NODE), [DaemonManagerRtSyncPeerTestRtContext::ROWS], 5);
 
         $this->assertCount(1, $daemon->mesh->snapshots);
-        $this->assertSame([[self::REMOTE_NODE, 4], [self::REMOTE_NODE, 5]], $daemon->mesh->interestAnswers);
+        $this->assertSame([[self::REMOTE_NODE, 4, []], [self::REMOTE_NODE, 5, []]], $daemon->mesh->interestAnswers);
+    }
+
+    public function testTheProducerAnswersForEmptyAndRefusedAreasInSnapshotOrder(): void
+    {
+        $daemon = new DaemonManagerRtSyncPeerTestManager();
+        $daemon->mountCollection();
+        $daemon->mountSetCollection();
+        $rows = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $sets = DaemonManagerRtSyncPeerTestRtContext::SET_ROWS;
+        $empty = 'readWithoutAnOwner';
+        $daemon->noteOwnAgent('owner', [$rows, $sets]);
+        $daemon->writeOwnRow(self::OWN_ROW_ID, 'Hedy');
+        $daemon->mesh->refusedSnapshotCollection = $sets;
+        $session = $daemon->mesh->session(self::REMOTE_NODE);
+
+        $daemon->answerSourceInterest($session, [$rows, $sets, $empty], 4);
+        $daemon->answerRtSnapshotRequest($session, $empty, 1);
+        $daemon->answerRtSnapshotRequest($session, $sets, 2);
+
+        self::assertEquals([
+            $rows,
+            PeerSourceInterestAnsweredDTO::forVersion(self::LOCAL_NODE, 4, [$sets]),
+            PeerSourceInterestAnsweredDTO::forRepair(self::LOCAL_NODE, 1, false),
+            PeerSourceInterestAnsweredDTO::forRepair(self::LOCAL_NODE, 2, true),
+        ], $daemon->mesh->snapshotDelivery);
     }
 
     /**
@@ -4443,7 +5113,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerRtSyncSink($daemon);
         try {
-            $daemon->peerServer->announceSourceInterest(['elsewhere'], [], 1);
+            PeerSourceInterestFrames::publish($daemon->peerServer, ['elsewhere'], []);
             $signal = $daemon->rtSyncCreated('late');
             $this->assertInstanceOf(RtSyncSignalDataInterface::class, $signal->data);
             $answers = [];
@@ -4465,14 +5135,12 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
 
     /**
      * @param DaemonManagerRtSyncPeerTestManager $daemon Real local sink and retained source FIFO
-     * @param PeerLink $link Typed peer callback context of the offer door; it does not inspect the link
      * @param string $door RT source door to exercise
      * @param string $name Accepted row content
      * @param bool $existing Whether a delta updates an existing row
      */
     private function acceptRtFrame(
         DaemonManagerRtSyncPeerTestManager $daemon,
-        PeerLink $link,
         string $door,
         string $name,
         bool $existing,
@@ -4489,8 +5157,7 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                 static fn (): RtReplicaConfirmation => $daemon->captureRtSyncReceipt(self::REMOTE_NODE),
             );
         } elseif ($door === 'offer') {
-            $frame = new PeerRtReplicaOfferDTO(self::REMOTE_NODE, DaemonManagerRtSyncPeerTestRtContext::ROWS, $rows);
-            $daemon->peerServer->onRtReplicaOfferReceived($link, PeerRtReplicaOfferDTO::fromArray($frame->toArray()));
+            $daemon->receiveOffer(self::REMOTE_NODE, $rows);
         } else {
             $signal = $existing ? new SignalDTO(new SignalSource(SignalSource::RT), new SignalType(SignalTypeConstants::RT_SYNC_UPDATED),
                 new SignalName(SignalConstants::RT_SYNC_UPDATED),
@@ -4588,11 +5255,12 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
     /** @var ?Closure(RtSyncStreamFrame): RtSyncStreamFrame Rewrites each part of the next snapshots on its way, null to leave it */
     public ?Closure $rewritesParts = null;
 
-    public function __construct()
+    /** @param ?Closure(): float $rtSnapshotNow Controlled clock of the master, when a test needs it */
+    public function __construct(?Closure $rtSnapshotNow = null)
     {
         parent::__construct();
 
-        $this->mesh = new DaemonManagerRtSyncPeerTestMesh();
+        $this->mesh = new DaemonManagerRtSyncPeerTestMesh($this);
         $this->workerServer = new DaemonManagerRtSyncPeerTestWorkerServer();
         $this->workerServer->addWorker();
         $this->registerServer($this->workerServer);
@@ -4608,6 +5276,7 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
             [],
             PeerTestTls::unread(),
             PeerTestMarkers::shared(),
+            rtSnapshotNow: $rtSnapshotNow,
         );
         $this->registerServer($this->peerServer);
     }
@@ -4677,7 +5346,7 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
      */
     public function askOnHandshake(string $nodeId): void
     {
-        $this->askRtSnapshotsFromNode($nodeId);
+        $this->askRtSnapshotsFromNode($this->mesh->session($nodeId));
     }
 
     /**
@@ -4688,7 +5357,17 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
      */
     public function answerQuery(string $nodeId, array $collectionKeys): void
     {
-        $this->answerRtSnapshotQuery($nodeId, $collectionKeys);
+        $session = $this->mesh->session($nodeId);
+        $work = function () use ($session, $collectionKeys): Generator {
+            yield;
+            yield from $this->answerRtSnapshotQuery($session, $collectionKeys);
+        };
+        if (SignalDispatcherFixture::owner($this)->isAttached()) {
+            SignalDispatcherFixture::queue($this, $work);
+            return;
+        }
+        foreach ($work() as $_) {
+        }
     }
 
     /**
@@ -4703,7 +5382,7 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
         array $rows,
         string $collectionKey = DaemonManagerRtSyncPeerTestRtContext::ROWS,
     ): void {
-        $this->applyRemoteRtReplicaOffer($originNodeId, $collectionKey, $rows);
+        $this->applyRemoteRtReplicaOffer($this->mesh->session('node-c'), $originNodeId, $collectionKey, $rows);
     }
 
     /**
@@ -5026,9 +5705,14 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
                     function (): void {
                         $this->recoveredAfterFrames[] = count($this->workerServer->frameTypes());
                     },
-                    function (bool $byLiveChange): bool {
+                    function (bool $byLiveChange) use ($originNodeId, $collectionKey): bool {
                         $this->snapshotsAskedAgain[] = $byLiveChange;
                         $this->announcementsBeforeAsking[] = count($this->mesh->announcementNumbers);
+                        if ($this->asksAgain) {
+                            $session = $this->mesh->session($originNodeId);
+                            $session->requestRtSnapshotAgain($collectionKey, $byLiveChange);
+                            $this->noteRtSnapshotRepair($session, $collectionKey, count($this->snapshotsAskedAgain));
+                        }
 
                         return $this->asksAgain;
                     },
@@ -5096,13 +5780,13 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
     }
 
     /**
-     * Reports a link to another node, the way the transport does once it handshakes.
+     * Drives the ownership snapshot path against the recording mesh.
      *
      * @param string $nodeId Node this one can now reach
      */
-    public function handshaked(string $nodeId): void
+    public function sendOwnedSnapshots(string $nodeId): void
     {
-        $this->handOverRtSnapshots($nodeId);
+        $this->sendRtSnapshotsToNode($this->mesh, $this->mesh->session($nodeId));
     }
 
     /**
@@ -5154,7 +5838,7 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
     /**
      * Reports a node joining the mesh, through the daemon's own membership hook.
      *
-     * @param string $nodeId Node that joined
+     * @param PeerNodeSession $session Exact reader receiving the snapshot
      */
     public function nodeJoined(string $nodeId): void
     {
@@ -5212,17 +5896,15 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
      * @param ?RtSyncMesh $mesh Peer server this node found, or null off-cluster
      * @param string $nodeId Node that joined
      * @param ?list<string> $onlyCollectionKeys The collections whose areas go, or null for every collection
-     * @param ?int $answering Number of the node's announcement the hand-over answers, or null when it answers none
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
     protected function sendRtSnapshotsToNode(
         ?RtSyncMesh $mesh,
-        string $nodeId,
+        PeerNodeSession $session,
         ?array $onlyCollectionKeys = null,
-        ?int $answering = null,
         ?SignalDispatch $origin = null,
     ): void {
-        parent::sendRtSnapshotsToNode($mesh === null ? null : $this->mesh, $nodeId, $onlyCollectionKeys, $answering, $origin);
+        parent::sendRtSnapshotsToNode($mesh === null ? null : $this->mesh, $session, $onlyCollectionKeys, $origin);
     }
 
     /**
@@ -5230,12 +5912,15 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
      * given on {@see broadcastRtSyncToPeers()}.
      *
      * @param ?RtSyncMesh $mesh Peer server this node found, or null off-cluster
-     * @param string $nodeId Node being asked
+     * @param PeerNodeSession $session Exact peer being asked
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?list<RtHolderQuery> $deferred Original cues postponed on an earlier pass, or null for initial selection
      */
-    protected function sendRtSnapshotQueryToNode(?RtSyncMesh $mesh, string $nodeId, ?SignalDispatch $origin = null): void
+    protected function sendRtSnapshotQueryToNode(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, ?SignalDispatch $origin = null, ?array $deferred = null,
+    ): void
     {
-        parent::sendRtSnapshotQueryToNode($mesh === null ? null : $this->mesh, $nodeId, $origin);
+        parent::sendRtSnapshotQueryToNode($mesh === null ? null : $this->mesh, $session, $origin, $deferred);
     }
 
     /**
@@ -5251,17 +5936,10 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
         parent::askHoldersOfConfirmedRtCopies($mesh === null ? null : $this->mesh, $collections, $origin);
     }
 
-    /**
-     * Redirects the announcement made once a canceled snapshot is asked for again to the recording
-     * mesh, for the reason given on {@see broadcastRtSyncToPeers()}.
-     *
-     * @param ?SourceInterestMesh $mesh Peer server of this node, or null off-cluster
-     * @param int $announcement Number of the announcement the reopened wait awaits the answer to
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     */
-    protected function reannounceReaderInterest(?SourceInterestMesh $mesh, int $announcement, ?SignalDispatch $origin = null): void
-    {
-        parent::reannounceReaderInterest($mesh === null ? null : $this->mesh, $announcement, $origin);
+    protected function serveRtInterest(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, array $collections, ?int $version, ?int $repairId, ?SignalDispatch $origin,
+    ): void {
+        parent::serveRtInterest($mesh === null ? null : $this->mesh, $session, $collections, $version, $repairId, $origin);
     }
 
     /**
@@ -5269,13 +5947,13 @@ final class DaemonManagerRtSyncPeerTestManager extends DaemonManager
      * given on {@see broadcastRtSyncToPeers()}.
      *
      * @param ?RtSyncMesh $mesh Peer server this node found, or null off-cluster
-     * @param string $nodeId Node that asked
+     * @param PeerNodeSession $session Exact peer that asked
      * @param list<string> $collectionKeys RT collections it asked about
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @return Generator<int, void> The prepared offer
      */
-    protected function sendRtReplicaOffersToNode(?RtSyncMesh $mesh, string $nodeId, array $collectionKeys, ?SignalDispatch $origin = null): void
+    protected function sendRtReplicaOffersToNode(?RtSyncMesh $mesh, PeerNodeSession $session, array $collectionKeys): Generator
     {
-        parent::sendRtReplicaOffersToNode($mesh === null ? null : $this->mesh, $nodeId, $collectionKeys, $origin);
+        return parent::sendRtReplicaOffersToNode($mesh === null ? null : $this->mesh, $session, $collectionKeys);
     }
 
     /**
@@ -5356,6 +6034,21 @@ final class DaemonManagerRtSyncPeerTestOpaqueSignalData implements SignalDataInt
  */
 final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, SourceInterestMesh
 {
+    /** @var array<string, PeerNodeSession> Generations represented by the stand-in mesh */
+    private array $sessions = [];
+
+    public function __construct(private readonly DaemonManagerRtSyncPeerTestManager $manager)
+    {
+    }
+
+    public function session(string $nodeId): PeerNodeSession
+    {
+        return $this->sessions[$nodeId] ??= new PeerNodeSession(
+            $this->manager->peerServer, $nodeId, '0000000000000001', 'test-start', static fn () => null,
+        );
+    }
+
+
     /** @var list<string> Nodes this stand-in reports a live link to */
     public array $linked = [];
 
@@ -5390,46 +6083,55 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
     /** @var list<int> Numbers of the announcements made to the mesh, in order */
     public array $announcementNumbers = [];
 
-    /** @var list<array{string, int}> Answers to another node's announcements, in order */
+    /** @var list<array{string, int, list<string>}> Answers to another node's announcements, in order */
     public array $interestAnswers = [];
 
-    /**
-     * @param list<string> $rtCollections RT collections the announcing node reads
-     * @param list<string> $dbCollections DB collections the announcing node reads
-     * @param int $announcement Number of the announcement
-     * @return list<string> The nodes this stand-in reports a live link to
-     */
-    public function announceSourceInterest(array $rtCollections, array $dbCollections, int $announcement): array
-    {
-        $this->interests[] = $rtCollections;
-        $this->dbInterests[] = $dbCollections;
-        $this->announcementNumbers[] = $announcement;
+    /** @var list<array{string, int, bool}> Repair dispositions */
+    public array $repairAnswers = [];
 
-        return $this->linked;
+    /** @var list<string|PeerSourceInterestAnsweredDTO> Accepted snapshots and full answers, in send order */
+    public array $snapshotDelivery = [];
+
+    public ?string $refusedSnapshotCollection = null;
+
+    public function announceSourceInterest(SourceInterestPicture $picture, Closure $begin, Closure $complete): void
+    {
+        $version = count($this->announcementNumbers) + 2;
+        $begin($version);
+        $this->interests[] = $picture->rtCollections;
+        $this->dbInterests[] = $picture->dbCollections;
+        $this->announcementNumbers[] = $version;
+        foreach ($this->linked as $nodeId) {
+            $this->manager->addressSourceInterest($this->session($nodeId), $version, $picture->rtCollections, false);
+        }
+        $completion = $complete($version);
+        if ($completion instanceof Generator) {
+            foreach ($completion as $_) {
+            }
+        }
     }
 
-    /**
-     * Names the lists announced last once more, as the peer server does; a copy awaits nothing before an announcement.
-     *
-     * @param int $announcement Number of the announcement
-     * @return list<string> The nodes this stand-in reports a live link to
-     */
-    public function reannounceSourceInterest(int $announcement): array
-    {
-        return $this->announceSourceInterest(
-            $this->interests[array_key_last($this->interests)],
-            $this->dbInterests[array_key_last($this->dbInterests)],
-            $announcement,
-        );
+    public function streamRtSnapshotToSession(
+        PeerNodeSession $session, string $collectionKey, RtSnapshotScope $scope, bool $partialOwner, ?SignalDispatch $origin = null,
+    ): PeerSendAdmission {
+        if ($collectionKey === $this->refusedSnapshotCollection) {
+            return PeerSendAdmission::Refused;
+        }
+        $this->streamRtSnapshotToNode($session->nodeId, $collectionKey, $scope, $partialOwner, $origin);
+        $this->snapshotDelivery[] = $collectionKey;
+        return PeerSendAdmission::Accepted;
     }
 
-    /**
-     * @param string $nodeId Node whose announcement is answered
-     * @param int $announcement Number of the announcement
-     */
-    public function sendSourceInterestAnswered(string $nodeId, int $announcement): void
+    public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void
     {
-        $this->interestAnswers[] = [$nodeId, $announcement];
+        $this->interestAnswers[] = [$session->nodeId, $version, $refusedCollections];
+        $this->snapshotDelivery[] = PeerSourceInterestAnsweredDTO::forVersion(DaemonManagerRtSyncPeerTest::LOCAL_NODE, $version, $refusedCollections);
+    }
+
+    public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void
+    {
+        $this->repairAnswers[] = [$session->nodeId, $repairId, $refused];
+        $this->snapshotDelivery[] = PeerSourceInterestAnsweredDTO::forRepair(DaemonManagerRtSyncPeerTest::LOCAL_NODE, $repairId, $refused);
     }
 
     /** @var list<DaemonManagerRtSyncPeerTestAnnouncement> Facts offered to the mesh, in order */
@@ -5450,11 +6152,11 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
     }
 
     /**
-     * @return list<string> Nodes this stand-in has been told are reachable
+     * @return list<PeerNodeSession> Sessions represented by this stand-in
      */
-    public function linkedNodeIds(): array
+    public function rtSnapshotSessions(): array
     {
-        return $this->linked;
+        return array_map($this->session(...), $this->linked);
     }
 
     /**
@@ -5508,16 +6210,16 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
      * ({@see PeerServer::sendRtSnapshotQueryToNode()}). The offer below has no such guard on
      * purpose: there, staying silent is the DAEMON's rule, so a case must be able to see it break.
      *
-     * @param string $nodeId Node being asked
+     * @param PeerNodeSession $session Exact peer being asked
      * @param list<string> $collectionKeys RT collections the asking node holds nothing of
      */
-    public function sendRtSnapshotQueryToNode(string $nodeId, array $collectionKeys): void
+    public function sendRtSnapshotQueryToNode(PeerNodeSession $session, array $collectionKeys): void
     {
         if ($collectionKeys === []) {
             return;
         }
 
-        $this->snapshotQueriesByNode[] = ['nodeId' => $nodeId, 'collectionKeys' => $collectionKeys];
+        $this->snapshotQueriesByNode[] = ['nodeId' => $session->nodeId, 'collectionKeys' => $collectionKeys];
     }
 
     /**
@@ -5533,19 +6235,19 @@ final class DaemonManagerRtSyncPeerTestMesh implements RtClaimMesh, RtSyncMesh, 
     }
 
     /**
-     * @param string $nodeId Node that asked for the collection
+     * @param PeerNodeSession $session Exact peer that asked for the collection
      * @param ?string $originNodeId Node that wrote these rows, or null when the sender wrote them
      * @param string $collectionKey RT collection the rows belong to
      * @param array<string, array<string, mixed>> $rows Rows by state id
      */
     public function sendRtReplicaOfferToNode(
-        string $nodeId,
+        PeerNodeSession $session,
         ?string $originNodeId,
         string $collectionKey,
         array $rows,
     ): void {
         $this->replicaOffers[] = [
-            'nodeId' => $nodeId,
+            'nodeId' => $session->nodeId,
             'originNodeId' => $originNodeId,
             'collectionKey' => $collectionKey,
             'rows' => $rows,
@@ -5599,11 +6301,16 @@ final class DaemonManagerRtSyncPeerTestWorkerServer extends WorkerServer
     }
 
     /**
-     * Adds the one worker these cases fan out to.
+     * @param int $index Worker slot
+     * @return DaemonManagerRtSyncPeerTestWorkerClient Added transport
      */
-    public function addWorker(): void
+    public function addWorker(int $index = DaemonManagerRtSyncPeerTestWorkerClient::WORKER_INDEX): DaemonManagerRtSyncPeerTestWorkerClient
     {
-        $this->addClient(new DaemonManagerRtSyncPeerTestWorkerClient());
+        $worker = new DaemonManagerRtSyncPeerTestWorkerClient();
+        $worker->setWorkerIndex($index);
+        $this->addClient($worker);
+        $this->attachClient($worker);
+        return $worker;
     }
 
     /**
@@ -5681,6 +6388,10 @@ final class DaemonManagerRtSyncPeerTestWorkerClient extends WorkerClient
 
     /** @var ?Closure(RtSyncStreamOperation): void Called once this end read each streamed operation */
     public ?Closure $onOperation = null;
+    /** @var ?Closure(): void Fault of this worker's freeze visit, if any */
+    public ?Closure $beforeFreeze = null;
+    /** @var list<array<string, float>> Freshness metadata received with each snapshot */
+    public array $snapshotStaleness = [];
 
     /** @var list<string> Raw frames the daemon wrote to this link, in order */
     private array $written = [];
@@ -5704,6 +6415,22 @@ final class DaemonManagerRtSyncPeerTestWorkerClient extends WorkerClient
     public function isRegistered(): bool
     {
         return true;
+    }
+
+    /**
+     * @param WorkerRtStalenessMessageDTO $staleness Rows frozen or thawed
+     * @param string $message Original packed frame
+     * @param bool $replicaDeparture Whether this is an ordered departure mark
+     * @param bool $preserveThaws Whether this mark follows existing confirming writes
+     */
+    public function sendRtStaleness(
+        WorkerRtStalenessMessageDTO $staleness, string $message, bool $replicaDeparture = false, bool $preserveThaws = false,
+    ): void
+    {
+        if ($staleness->since !== null) {
+            $this->beforeFreeze?->__invoke();
+        }
+        parent::sendRtStaleness($staleness, $message, $replicaDeparture, $preserveThaws);
     }
 
     /**
@@ -5732,6 +6459,7 @@ final class DaemonManagerRtSyncPeerTestWorkerClient extends WorkerClient
                                     $rowIds = [...$rowIds, ...$rows->ids];
                                 }
                             }
+                            $this->snapshotStaleness[] = $operation->staleRows();
                             $this->streamed[] = [self::SNAPSHOT, $rowIds];
                             $settled(true);
                         })();

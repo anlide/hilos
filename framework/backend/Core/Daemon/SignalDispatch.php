@@ -7,6 +7,7 @@ namespace Hilos\Core\Daemon;
 use Closure;
 use Generator;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Constants\SignalConstants;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\Destination;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -76,6 +77,9 @@ final class SignalDispatch
     public bool $placementRecoveryRelay = false;
 
     public bool $linkBoundUpload = false;
+
+    /** Selected page address from before a peer's synchronous admission attempt. */
+    public ?int $remotePageRefusalSourceId = null;
 
     public ?PeerRequestReply $peerReply = null;
 
@@ -345,6 +349,12 @@ final class SignalDispatch
             } catch (Throwable $reportFailure) {
                 $failure ??= $reportFailure;
             }
+        }
+        $source = $this->signal?->signalSource;
+        if ($source instanceof PendingPageRefusalSource) {
+            $source->finishDispatch($this->signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE);
+        } elseif ($source instanceof PendingPageRecoverySource) {
+            $source->finishDispatch();
         }
         try {
             $this->cleanup?->resumeRetirements($this->retirements, $this);

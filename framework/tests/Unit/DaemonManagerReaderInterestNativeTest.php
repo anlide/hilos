@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -15,7 +18,7 @@ use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
+use Hilos\Tests\Unit\Cluster\Peer\PeerSourceInterestFrames;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\RtSyncMesh;
 use Hilos\Cluster\SourceInterestMesh;
@@ -79,7 +82,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->invoke('runGuardedIteration', microtime(true));
         $this->drain();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['7', '0'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['7', '0'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
         self::assertSame(['connections', 'interest', 'missing'], $this->manager->order);
@@ -120,11 +123,10 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         self::assertTrue($this->manager->getAgentManagerDaemon()->hasChangedReaderInterest());
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
-            new PeerSourceInterestDTO('local', [], [], 2),
-            new PeerRtSnapshotQueryDTO('local', []),
-        ], $this->manager->mesh->frames, 'The port records even an empty query invocation without filtering');
+            PeerSourceInterestFrames::change([], [], 3),
+        ], $this->manager->mesh->frames, 'The mesh sends holder queries only for nonempty selections');
         self::assertSame(2, $this->manager->announcements);
         self::assertSame(2, $this->manager->queries);
         self::assertFalse($this->invoke('hasRunnableReaderInterest'));
@@ -143,13 +145,13 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         self::assertTrue($this->manager->getAgentManagerDaemon()->hasChangedReaderInterest());
         $this->phases();
         $this->drain();
-        self::assertEquals(new PeerSourceInterestDTO('local', ['old'], ['old-db'], 1), $this->manager->mesh->frames[0]);
+        self::assertEquals(PeerSourceInterestFrames::change(['old'], ['old-db'], 2), $this->manager->mesh->frames[0]);
         self::assertTrue($this->invoke('hasRunnableReaderInterest'), 'Later completion survives draining the first sends');
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', ['old'], ['old-db'], 1),
+            PeerSourceInterestFrames::change(['old'], ['old-db'], 2),
             new PeerRtSnapshotQueryDTO('local', ['old']),
-            new PeerSourceInterestDTO('local', ['future'], ['future-db'], 2),
+            PeerSourceInterestFrames::change(['future'], ['future-db'], 3),
             new PeerRtSnapshotQueryDTO('local', ['future']),
         ], $this->manager->mesh->frames);
     }
@@ -170,10 +172,9 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->drain();
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['old-db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['old-db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
-            new PeerSourceInterestDTO('local', [], ['future-db'], 2),
-            new PeerRtSnapshotQueryDTO('local', []),
+            PeerSourceInterestFrames::change([], ['future-db'], 3),
         ], $this->manager->mesh->frames);
         self::assertSame(2, $this->manager->announcements);
         self::assertSame(2, $this->manager->queries);
@@ -232,9 +233,9 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         self::assertTrue($this->invoke('hasRunnableReaderInterest'));
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', $runtime, array_map(static fn(int $position): string => 'database-' . $position, range(0, 511)), 1),
+            PeerSourceInterestFrames::change($runtime, array_map(static fn(int $position): string => 'database-' . $position, range(0, 511)), 2),
             new PeerRtSnapshotQueryDTO('local', $runtime),
-            new PeerSourceInterestDTO('local', $runtime, $database, 2),
+            PeerSourceInterestFrames::change($runtime, $database, 3),
             new PeerRtSnapshotQueryDTO('local', $runtime),
         ], $this->manager->mesh->frames);
         self::assertSame(2, $this->manager->announcements);
@@ -259,7 +260,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->invoke('dispatchMissingRtCollections');
         $this->drain();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
         self::assertSame(1, $this->manager->announcements);
@@ -283,7 +284,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->nativeReport(new WorkerSourceInterestDTO([ReaderNativeRuntime::EMPTY], ['current-db'], 1), 4);
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['current-db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['current-db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
     }
@@ -303,8 +304,8 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $old->handleSourceInterest(new WorkerSourceInterestDTO(array_fill(0, 2048, 'escaped'), [], 1), 3);
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', ['old'], ['old-db'], 1),
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['new-db'], 1),
+            PeerSourceInterestFrames::change(['old'], ['old-db'], 2),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['new-db'], 3),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
         self::assertSame(1, $this->manager->queries, 'The old announced receiver cannot query through its replacement');
@@ -313,10 +314,10 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         self::assertTrue($this->invoke('hasRunnableSignalDispatch'));
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', ['old'], ['old-db'], 1),
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['new-db'], 1),
+            PeerSourceInterestFrames::change(['old'], ['old-db'], 2),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['new-db'], 3),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['native-db'], 2),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['native-db'], 4),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
     }
@@ -333,7 +334,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->settle();
         self::assertTrue($old->hasChangedReaderInterest(), 'An older FIFO cohort still belongs to its original live owner');
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['current-db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['current-db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
         self::assertFalse($this->invoke('hasRunnableReaderInterest'));
@@ -356,7 +357,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         $this->invoke('attachReaderInterestEventLoop');
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
         self::assertSame(1, $this->manager->announcements);
@@ -383,7 +384,7 @@ final class DaemonManagerReaderInterestNativeTest extends TestCase
         self::assertFalse($this->manager->getAgentManagerDaemon()->hasChangedReaderInterest());
         $this->settle();
         self::assertEquals([
-            new PeerSourceInterestDTO('local', [ReaderNativeRuntime::EMPTY], ['db'], 1),
+            PeerSourceInterestFrames::change([ReaderNativeRuntime::EMPTY], ['db'], 2),
             new PeerRtSnapshotQueryDTO('local', [ReaderNativeRuntime::EMPTY]),
         ], $this->manager->mesh->frames);
     }
@@ -597,6 +598,7 @@ final class ReaderNativeManager extends DaemonManager
 {
     public readonly ReaderNativeMesh $mesh;
     public int $announcements = 0;
+    /** Number of entries into the missing-collection phase, including empty selections. */
     public int $queries = 0;
     /** @var list<string> Every relevant main-phase entry */
     public array $order = [];
@@ -718,35 +720,32 @@ final class ReaderNativeMesh implements SourceInterestMesh, RtSyncMesh
     /** @var list<object> Every physical output in order */
     public array $frames = [];
 
-    /**
-     * @param list<string> $rtCollections Complete ordered runtime union
-     * @param list<string> $dbCollections Complete ordered database union
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nobody: these cases are about the order of the obligations, not about a copy waiting
-     */
-    public function announceSourceInterest(array $rtCollections, array $dbCollections, int $announcement): array
-    {
-        $this->frames[] = new PeerSourceInterestDTO('local', $rtCollections, $dbCollections, $announcement);
+    private int $version = 1;
 
-        return [];
+    public function announceSourceInterest(SourceInterestPicture $picture, Closure $begin, Closure $complete): void
+    {
+        $version = ++$this->version;
+        $begin($version);
+        $this->frames[] = PeerSourceInterestFrames::change($picture->rtCollections, $picture->dbCollections, $version);
+        $completion = $complete($version);
+        if ($completion instanceof Generator) {
+            foreach ($completion as $_) {
+            }
+        }
     }
 
-    /**
-     * Not exercised here: these cases cancel no snapshot.
-     *
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nobody
-     */
-    public function reannounceSourceInterest(int $announcement): array
-    {
-        return [];
+    public function streamRtSnapshotToSession(
+        PeerNodeSession $session, string $collectionKey, RtSnapshotScope $scope, bool $partialOwner, ?SignalDispatch $origin = null,
+    ): PeerSendAdmission {
+        $this->streamRtSnapshotToNode($session->nodeId, $collectionKey, $scope, $partialOwner, $origin);
+        return PeerSendAdmission::Accepted;
     }
 
-    /**
-     * @param string $nodeId Original addressee
-     * @param int $announcement Number of the announcement answered
-     */
-    public function sendSourceInterestAnswered(string $nodeId, int $announcement): void
+    public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void
+    {
+    }
+
+    public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void
     {
     }
 
@@ -756,10 +755,10 @@ final class ReaderNativeMesh implements SourceInterestMesh, RtSyncMesh
         $this->frames[] = new PeerRtSnapshotQueryDTO('local', $collectionKeys);
     }
 
-    /** @return list<string> One live peer */
-    public function linkedNodeIds(): array
+    /** @return list<PeerNodeSession> This fixture does not exercise ownership snapshots */
+    public function rtSnapshotSessions(): array
     {
-        return ['remote'];
+        return [];
     }
 
     /**
@@ -792,21 +791,21 @@ final class ReaderNativeMesh implements SourceInterestMesh, RtSyncMesh
     }
 
     /**
-     * @param string $nodeId Original peer
+     * @param PeerNodeSession $session Original peer session
      * @param array $collectionKeys Actual requested keys
      */
-    public function sendRtSnapshotQueryToNode(string $nodeId, array $collectionKeys): void
+    public function sendRtSnapshotQueryToNode(PeerNodeSession $session, array $collectionKeys): void
     {
-        $this->frames[] = new PeerRtSnapshotQueryDTO($nodeId, $collectionKeys);
+        $this->frames[] = new PeerRtSnapshotQueryDTO($session->nodeId, $collectionKeys);
     }
 
     /**
-     * @param string $nodeId Original peer
+     * @param PeerNodeSession $session Original peer session
      * @param ?string $originNodeId Original writer
      * @param string $collectionKey Original collection
      * @param array $rows Actual offered rows
      */
-    public function sendRtReplicaOfferToNode(string $nodeId, ?string $originNodeId, string $collectionKey, array $rows): void
+    public function sendRtReplicaOfferToNode(PeerNodeSession $session, ?string $originNodeId, string $collectionKey, array $rows): void
     {
         throw new RuntimeException('Unexpected replica offer');
     }

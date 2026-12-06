@@ -74,6 +74,7 @@ use ReflectionMethod;
 use ReflectionProperty;
 use WeakReference;
 
+require_once __DIR__ . '/DaemonManagerLeaderPageRecoveryTest.php';
 require_once __DIR__ . '/SignalRouterPerInstancePageRoutingTest.php';
 require_once __DIR__ . '/ConnectionRosterReconcilerTest.php';
 
@@ -321,6 +322,9 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         $peer = NodeIdentity::of('node-B', 'Node node-B', NodeRole::Master, []);
         Hilos::$cluster->registry()->recordPeer($peer, microtime(true));
         $manager = $this->manager();
+        $server = new LeaderPageRecoveryServer();
+        $manager->registerServer($server);
+        $server->attach(new LeaderPageRecoveryClient(self::ACCEPT_KEY));
         $this->queueSubscribe(PerInstanceNodePage::PAGE, ['nodeId' => 'node-B']);
         $manager->drainQueue();
         $this->assertSame('node-B', Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentNode);
@@ -328,6 +332,7 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
 
         Hilos::$cluster->registry()->markOffline('node-B', microtime(true));
         $manager->onNodeLeft(ClusterNode::fromIdentity($peer, false, microtime(true)));
+        $manager->drainQueue();
         $this->assertSame(PerInstanceFallbackAgent::AGENT_TYPE, Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentType);
         $this->assertContains(
             SignalTypeConstants::PAGE_SUBSCRIBE . '@' . PerInstanceFallbackAgent::AGENT_TYPE,
@@ -336,6 +341,7 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
 
         Hilos::$cluster->registry()->recordPeer($peer, microtime(true));
         $manager->onNodeJoined(ClusterNode::fromIdentity($peer, true, microtime(true)));
+        $manager->drainQueue();
         $this->assertSame('node-B', Hilos::$sr->pageSubscription(self::ACCEPT_KEY)->agentNode);
         $this->assertContains(
             SignalTypeConstants::PAGE_SUBSCRIBE . '@node-B/' . PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE,
@@ -350,8 +356,11 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
         Hilos::$cluster->registry()->recordPeer($peer, microtime(true));
         $manager = $this->manager();
         Hilos::$sr = new PerInstanceIndexOnlyTestRouter();
+        $server = new LeaderPageRecoveryServer();
+        $manager->registerServer($server);
         for ($index = 0; $index < 260; $index++) {
             $acceptKey = 'node-viewer-' . $index;
+            $server->attach(new LeaderPageRecoveryClient($acceptKey));
             Hilos::$sr->subscribeToPage(PerInstanceNodePage::PAGE,
                 new WebSocketPageSubscribeSignalDTO($acceptKey, PerInstanceNodePage::PAGE, ['nodeId' => 'node-B']));
             Hilos::$sr->bindPageAgent($acceptKey, PerInstanceNodePage::PAGE, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'node-B');
@@ -364,9 +373,11 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
             new WebSocketPageSubscribeSignalDTO('node-viewer-259', PerInstanceChatPage::PAGE, ['chatId' => 'replacement']));
         Hilos::$sr->bindPageAgent('node-viewer-259', PerInstanceChatPage::PAGE, PerInstanceChatPage::SUBSCRIPTION_AGENT_TYPE, 'replacement');
         $replacement = Hilos::$sr->pageSubscription('node-viewer-259');
-        for ($portion = 0; $portion < 256; $portion++) {
+        $state = SignalDispatcherFixture::owner($manager)->retainedState();
+        for ($portion = 0; $portion < 256 && $state->effects !== []; $portion++) {
             $manager->drainQueue();
         }
+        self::assertSame([], $state->effects);
         self::assertSame($replacement, Hilos::$sr->pageSubscription('node-viewer-259'));
         self::assertSame(PerInstanceFallbackAgent::AGENT_TYPE, Hilos::$sr->pageSubscription('node-viewer-258')->agentType);
         self::assertSame(array_map(static fn(int $index): string => 'node-viewer-' . $index, range(0, 258)),
@@ -431,15 +442,23 @@ final class DaemonManagerPerInstanceSubscriptionTest extends TestCase
     {
         $this->enableCluster();
         $manager = $this->manager();
+        $server = new LeaderPageRecoveryServer();
+        $manager->registerServer($server);
         foreach (['first', 'second'] as $acceptKey) {
+            $server->attach(new LeaderPageRecoveryClient($acceptKey));
             Hilos::$sr->subscribeToPage(PerInstanceNodePage::PAGE,
                 new WebSocketPageSubscribeSignalDTO($acceptKey, PerInstanceNodePage::PAGE, ['nodeId' => 'node-B']));
             Hilos::$sr->bindPageAgent($acceptKey, PerInstanceNodePage::PAGE, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'node-B');
         }
         $reference = WeakReference::create(Hilos::$sr->pageSubscription('first'));
+        $router = Hilos::$sr;
+        $candidates = $router->nodePageCandidates('node-B');
+        $pages = SignalDispatcherFixture::owner($manager)->pendingPageIndex();
+        $watermark = $pages->sourceWatermark();
+        $addresses = $pages->captureRegistrationAddresses();
         $dispatch = new SignalDispatch(null, static fn(SignalDispatch $dispatch): Generator =>
             new ReflectionClass(DaemonManager::class)->getMethod('nodePageReroute')->invoke(
-                $manager, $dispatch, Hilos::$sr, 'node-B', Hilos::$sr->nodePageCandidates('node-B'),
+                $manager, $dispatch, $router, 'node-B', $candidates, $watermark, $addresses,
             ));
         $advance = new ReflectionClass(SignalDispatcher::class)->getMethod('runSignalPortion');
         $advance->invoke(new ReflectionClass(DaemonManager::class)->getMethod('signalDispatcher')->invoke($manager), $dispatch, 2);

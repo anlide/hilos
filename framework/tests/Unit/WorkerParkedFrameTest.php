@@ -277,22 +277,20 @@ final class WorkerParkedFrameTest extends TestCase
     }
 
     /**
-     * The wait for the state keeps its five seconds, measured from the start that parked: still
-     * waiting short of them, refused past them - well inside the ten a worker gets to connect,
-     * which is the master's wait before this one and does not stretch it (HIL-1671).
+     * The worker starts its own five-second clock when the first start parks.
+     * A second start for that consumer leaves the deadline of the parked head in place.
      */
     public function testAStartWhoseStateNeverArrivesIsRefusedOnTheDeadlineAsItWasBefore(): void
     {
-        $askedFrom = microtime(true);
         $this->manager->handleDaemonMessage(new AgentStartDTO(WorkerParkedFrameTestReader::AGENT_TYPE));
+        [$since] = array_values(new ReflectionProperty(WorkerManager::class, 'parkedSince')->getValue($this->manager));
         $this->manager->handleDaemonMessage(new AgentStartDTO(WorkerParkedFrameTestReader::AGENT_TYPE));
-        $askedBy = microtime(true);
 
-        $this->manager->pass($askedFrom + self::DATA_WAIT_SECONDS - self::DATA_WAIT_MARGIN_SECONDS);
+        $this->manager->pass($since + self::DATA_WAIT_SECONDS - self::DATA_WAIT_MARGIN_SECONDS);
         $this->assertSame([], $this->manager->failures, 'Short of five seconds the start still waits for its state.');
         $this->assertTrue(SourceInterestRegistry::isDeclared(SourceChange::KIND_RT, WorkerParkedFrameTestReader::COLLECTION));
 
-        $this->manager->pass($askedBy + self::DATA_WAIT_SECONDS + self::DATA_WAIT_MARGIN_SECONDS);
+        $this->manager->pass($since + self::DATA_WAIT_SECONDS);
 
         $this->assertNull($this->manager->agent(WorkerParkedFrameTestReader::AGENT_TYPE));
         $this->assertCount(1, $this->manager->failures);
@@ -304,7 +302,7 @@ final class WorkerParkedFrameTest extends TestCase
         $this->assertCount(1, $this->manager->client->sentOf(WorkerAgentStartFailedDTO::class));
 
         // Released once: a later pass has nothing left to refuse.
-        $this->manager->pass($askedBy + 2 * self::DATA_WAIT_SECONDS);
+        $this->manager->pass($since + 2 * self::DATA_WAIT_SECONDS);
         $this->assertCount(1, $this->manager->failures);
     }
 
@@ -325,12 +323,16 @@ final class WorkerParkedFrameTest extends TestCase
             SourceInterestRegistry::register(SourceChange::KIND_DB, 'unitBootstrapShared', self::BOOTSTRAP_CONSUMER);
             SourceInterestRegistry::register(SourceChange::KIND_DB, 'unitBootstrapAlpha', self::BOOTSTRAP_CONSUMER);
             $this->manager->handleDaemonMessage(new WorkerRegisteredDTO(1));
-            $askedBy = microtime(true);
+            [$since] = array_values(new ReflectionProperty(WorkerManager::class, 'parkedSince')->getValue($this->manager));
 
             SourceInterestRegistry::markReady(SourceChange::KIND_RT, 'unitBootstrapReady');
             SourceInterestRegistry::markReady(SourceChange::KIND_DB, 'unitBootstrapShared');
-            $log = $this->captureLogs(function () use ($askedBy): void {
-                $this->manager->pass($askedBy + self::DATA_WAIT_SECONDS + self::DATA_WAIT_MARGIN_SECONDS);
+            $early = $this->captureLogs(function () use ($since): void {
+                $this->manager->pass($since + self::DATA_WAIT_SECONDS - self::DATA_WAIT_MARGIN_SECONDS);
+            });
+            self::assertStringNotContainsString('Source interest: gave up', $early);
+            $log = $this->captureLogs(function () use ($since): void {
+                $this->manager->pass($since + self::DATA_WAIT_SECONDS);
             });
 
             $missing = preg_quote('rt [unitBootstrapShared], db [unitBootstrapZeta, unitBootstrapAlpha]', '/');

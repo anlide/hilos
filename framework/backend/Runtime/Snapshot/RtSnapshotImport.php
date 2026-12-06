@@ -6,6 +6,10 @@ namespace Hilos\Runtime\Snapshot;
 
 use Closure;
 use Generator;
+use Hilos\Core\Daemon\RtMetadataMap;
+use Hilos\Core\Daemon\RtMetadataRead;
+use Hilos\Core\Daemon\RtNativeRetirement;
+use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException as FrameworkLogicException;
@@ -35,6 +39,7 @@ use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
 use LogicException;
+use SplQueue;
 use Throwable;
 use WeakMap;
 use WeakReference;
@@ -108,34 +113,34 @@ final class RtSnapshotImport
 
     private bool $inputFinished = false;
 
-    /** @var list<array{string, RtRowValues, int}> Appended rows not prepared yet, with the reserve each frees */
-    private array $input = [];
+    /** @var SplQueue<array{string, RtRowValues, int}> Appended rows not prepared yet, with the reserve each frees */
+    private SplQueue $input;
 
     private int $reserved = 0;
 
-    /** @var list<RtMutation> Later changes not applied yet */
-    private array $deltas = [];
+    /** @var SplQueue<RtMutation> Later changes not applied yet */
+    private SplQueue $deltas;
 
-    /** @var list<array{string, ?RtState, ?RtState, ?RtRowValues, int}> Committed live changes not carried yet */
-    private array $history = [];
+    /** @var SplQueue<array{string, ?RtState, ?RtState, ?RtRowValues, int}> Committed live changes not carried yet */
+    private SplQueue $history;
 
     private int $historyBytes = 0;
 
-    /** @var array<string, array{?RtState, ?RtRowValues}> Restored row and its values per id, nulls for a deletion */
-    private array $staged = [];
+    /** @var RtStalenessBacking<array{?RtState, ?RtRowValues}> Restored rows in input order, including deletions */
+    private RtStalenessBacking $staged;
 
-    /** @var array<string, true> Rows of the scope missing from the cut that may not be swept: they stay as they live */
-    private array $unswept = [];
+    /** @var RtMetadataMap<true> Rows of the scope missing from the cut that may not be swept */
+    private RtMetadataMap $unswept;
 
     private ?RtWorkDriver $step = null;
 
-    /** @var ?array<string, RtState> Rows of the source at the staging point, null until the candidate is begun */
-    private ?array $live = null;
+    /** @var ?RtMetadataRead<RtState> Rows of the source at the staging point, null until the candidate is begun */
+    private ?RtMetadataRead $live = null;
 
     private bool $merged = false;
 
-    /** @var array<string, RtState> Rows of the candidate, in their order */
-    private array $candidate = [];
+    /** @var RtStalenessBacking<RtState> Rows of the candidate, in their order */
+    private RtStalenessBacking $candidate;
 
     private ?RtVersionStore $versions = null;
 
@@ -151,19 +156,25 @@ final class RtSnapshotImport
     /** Draft of a standalone item, null for a collection or nothing to publish */
     private ?RtState $draft = null;
 
-    /** @var array<string, RtRowValues> Rows that arrived, by id; after publication, those not announced yet */
-    private array $arrived = [];
+    /** @var RtStalenessBacking<RtRowValues> Rows that arrived, by id; after publication, those not announced yet */
+    private RtStalenessBacking $arrived;
 
-    /** @var array<string, RtRowValues> Rows swept, with the values they had, by id; after publication, those not announced yet */
-    private array $swept = [];
+    /** @var RtStalenessBacking<RtRowValues> Rows swept, with their former values; after publication, those not announced yet */
+    private RtStalenessBacking $swept;
 
-    /** @var array<string, float> Stale marks of the source as they stand once published, by id */
-    private array $stale = [];
+    /** Marks prepared beside the staged rows. */
+    private ?RtStalenessBacking $stale = null;
 
     /** Revision of the source's marks {@see self::$stale} was prepared at, null when it is to be prepared */
     private ?int $staleRevision = null;
 
+    /** Last logical loss already included in the prepared marks or checked against them */
+    private ?int $staleLossRevision = null;
+
     private ?Closure $whenPublished = null;
+
+    /** @var ?Closure(string): void Observation of the live row before preparing its staged replacement */
+    private ?Closure $beforeRowReplacement = null;
 
     private bool $canceledByLiveChange = false;
 
@@ -190,6 +201,14 @@ final class RtSnapshotImport
         private readonly ?Closure $maySweep = null,
         private readonly bool $liveChangeCancels = false,
     ) {
+        $this->input = new SplQueue();
+        $this->deltas = new SplQueue();
+        $this->history = new SplQueue();
+        $this->staged = new RtStalenessBacking();
+        $this->candidate = new RtStalenessBacking();
+        $this->arrived = new RtStalenessBacking();
+        $this->swept = new RtStalenessBacking();
+        $this->unswept = new RtMetadataMap();
         $this->basis = new RtSnapshotBasis();
         $this->acceptKey = ExecutionContext::currentAcceptKey();
         $this->requestId = ExecutionContext::currentRequestId();
@@ -238,7 +257,7 @@ final class RtSnapshotImport
         $this->reserved += $portion->bytes;
         $last = count($portion->ids) - 1;
         foreach ($portion->ids as $position => $id) {
-            $this->input[] = [$id, $portion->values[$position]->retain(RtRowRole::Candidate), $position === $last ? $portion->bytes : 0];
+            $this->input->enqueue([$id, $portion->values[$position]->retain(RtRowRole::Candidate), $position === $last ? $portion->bytes : 0]);
         }
     }
 
@@ -262,7 +281,7 @@ final class RtSnapshotImport
             return;
         }
         if ($this->retainHistory(RtRowPage::OVERHEAD_BYTES + $delta->values()->rootIn($delta->arena)->logicalBytes)) {
-            $this->deltas[] = $delta;
+            $this->deltas->enqueue($delta);
             $this->status = RtSnapshotStatus::Building;
         }
     }
@@ -296,9 +315,18 @@ final class RtSnapshotImport
         }
         $bytes = RtRowPage::OVERHEAD_BYTES + ($values?->rootIn(RtRowArena::process())->logicalBytes ?? 0);
         if ($this->retainHistory($bytes)) {
-            $this->history[] = [$id, $previous, $next, $values?->retain(RtRowRole::Ordinary), $bytes];
+            $this->history->enqueue([$id, $previous, $next, $values?->retain(RtRowRole::Ordinary), $bytes]);
             $this->status = RtSnapshotStatus::Building;
         }
+    }
+
+    /**
+     * @internal Runs on the usual preparation budget for a row this import replaces or sweeps.
+     * @param Closure(string): void $observe Reads the still-published row
+     */
+    public function beforeRowReplacement(Closure $observe): void
+    {
+        $this->beforeRowReplacement = $observe;
     }
 
     /**
@@ -309,9 +337,8 @@ final class RtSnapshotImport
      * that walks or keeps them does so on its own account. Not run for a generation that is never
      * published.
      *
-     * @param Closure(array<string, RtRowValues>, array<string, RtRowValues>): void $settle Takes the rows that
-     *     arrived and those swept, each by id with its values; the maps are announced from afterwards, so
-     *     it lets go of them before it returns
+     * @param Closure(iterable<string, RtRowValues>, iterable<string, RtRowValues>): void $settle Reads the rows
+     *     that arrived and those swept by id, finishing both walks before it returns
      */
     public function whenPublished(Closure $settle): void
     {
@@ -379,11 +406,12 @@ final class RtSnapshotImport
      * canceled instead, and one that took a change since it was ready is building again; the next
      * {@see self::advance()} tells which.
      *
+     * @param ?RtStalenessBacking<float> $receivedMarks Prepared worker IPC marks already rechecked at this publication
      * @throws FrameworkLogicException When the generation is not ready, or a transaction is open
      * @throws LogicException When a lease or the previous generation's settling broke
      * @throws TestRollbackRefusedException When a test rollback scope is closing
      */
-    public function publish(): void
+    public function publish(?RtStalenessBacking $receivedMarks = null): void
     {
         if ($this->status !== RtSnapshotStatus::Ready) {
             throw new FrameworkLogicException('Only a ready RT snapshot generation can be published');
@@ -410,15 +438,18 @@ final class RtSnapshotImport
             $collection->closeStaging($this);
             $collection->installStaged($this->candidate, $this->versions, $this->generation, $this->scope->isWhole());
             Hilos::$rt?->getRtCollection($this->collectionKey)?->clearCache();
-            RtStaleness::install($this->collectionKey, $this->stale);
+            RtStaleness::install(
+                $this->collectionKey, $receivedMarks ?? $this->stale, preservesFreshness: $receivedMarks === null && !$this->scope->isWhole(),
+            );
         } else {
             $this->publishItem();
+            if ($receivedMarks !== null) {
+                RtStaleness::install($this->collectionKey, $receivedMarks);
+            }
         }
         $this->status = RtSnapshotStatus::Published;
-        reset($this->swept);
-        reset($this->arrived);
         if ($this->whenPublished !== null) {
-            ($this->whenPublished)($this->arrived, $this->swept);
+            ($this->whenPublished)($this->arrived->currentEntries(), $this->swept->currentEntries());
         }
         $this->releaseCandidate();
     }
@@ -438,6 +469,19 @@ final class RtSnapshotImport
         if (!$this->isClosed() && $this->status !== RtSnapshotStatus::Published) {
             $this->close(RtSnapshotStatus::Canceled);
         }
+    }
+
+    /** Ends the host's reading pass, releasing announcements still held after publication. */
+    public function retire(): void
+    {
+        if ($this->status !== RtSnapshotStatus::Published) {
+            $this->cancel();
+            return;
+        }
+        $this->step?->cancel();
+        $this->step = null;
+        $this->arrived = new RtStalenessBacking();
+        $this->swept = new RtStalenessBacking();
     }
 
     /**
@@ -460,37 +504,40 @@ final class RtSnapshotImport
 
             return null;
         }
-        if ($this->input !== []) {
-            return $this->prepareInput(...array_shift($this->input));
+        if (!$this->input->isEmpty()) {
+            return $this->prepareInput(...$this->input->dequeue());
         }
         if (!$this->inputFinished) {
             return null;
         }
         if ($this->item !== null) {
-            if ($this->deltas !== []) {
-                return $this->prepareDelta(array_shift($this->deltas));
+            if (!$this->deltas->isEmpty()) {
+                return $this->prepareDelta($this->deltas->dequeue());
             }
 
             return $this->draft === null && !$this->merged ? $this->prepareItem() : null;
         }
         if (!$this->merged) {
-            if ($this->deltas !== []) {
-                return $this->prepareDelta(array_shift($this->deltas));
+            if (!$this->deltas->isEmpty()) {
+                return $this->prepareDelta($this->deltas->dequeue());
             }
 
             return $this->merge($collection);
         }
-        if ($this->deltas !== []) {
-            return $this->prepareDelta(array_shift($this->deltas));
+        if (!$this->deltas->isEmpty()) {
+            return $this->prepareDelta($this->deltas->dequeue());
         }
-        if ($this->history !== []) {
-            return $this->carry(...array_shift($this->history));
+        if (!$this->history->isEmpty()) {
+            return $this->carry(...$this->history->dequeue());
         }
         if (!$collection->isSettled()) {
             return self::settleOne($collection);
         }
-        if ($this->staleRevision !== RtStaleness::revision($this->collectionKey)) {
+        if ($this->staleRevision !== RtStaleness::materializedRevision($this->collectionKey)) {
             return $this->prepareStale();
+        }
+        if ($this->staleLossRevision !== RtStaleness::lossRevision()) {
+            return $this->checkLaterReplicaLosses();
         }
 
         return null;
@@ -500,21 +547,18 @@ final class RtSnapshotImport
      * Takes the next row off one of the generation's maps, in the map's own order, and announces
      * it; the map lets go of it as it does.
      *
-     * @param array<string, RtRowValues> $rows Swept or arrived rows not announced yet, positioned at the next
+     * @param RtStalenessBacking<RtRowValues> $rows Swept or arrived rows not announced yet
      * @param bool $created Whether they arrived rather than were swept
      * @return ?Generator<int, RtWork, int, void> Its announcement, null when the map is done
      */
-    private function announceNext(array &$rows, bool $created): ?Generator
+    private function announceNext(RtStalenessBacking $rows, bool $created): ?Generator
     {
-        $id = key($rows);
-        if ($id === null) {
+        $entry = $rows->takeFirst();
+        if ($entry === null) {
             return null;
         }
-        $values = current($rows);
-        next($rows);
-        unset($rows[$id]);
 
-        return $this->announce($created, (string)$id, $values);
+        return $this->announce($created, ...$entry);
     }
 
     /**
@@ -527,13 +571,25 @@ final class RtSnapshotImport
     private function prepareStale(): Generator
     {
         yield new RtWork();
-        $this->staleRevision = RtStaleness::revision($this->collectionKey);
-        $this->stale = [];
-        foreach (RtStaleness::staleRows($this->collectionKey) as $id => $since) {
-            yield new RtWork();
-            if (!isset($this->swept[$id])) {
-                $this->stale[$id] = $since;
+        $this->staleRevision = RtStaleness::materializedRevision($this->collectionKey);
+        $this->staleLossRevision = RtStaleness::lossRevision();
+        $stale = new RtStalenessBacking();
+        yield from RtStaleness::cut($this->collectionKey)->visit(function (string $id, float $since) use ($stale): void {
+            if ($this->swept->current($id) === null) {
+                $stale->write($id, $since);
             }
+        });
+        $this->stale = $stale;
+    }
+
+    /** @return Generator<int, RtWork, int, void> One later loss checked per step without rebuilding for unrelated collections */
+    private function checkLaterReplicaLosses(): Generator
+    {
+        $through = RtStaleness::lossRevision();
+        if (yield from RtStaleness::hasUnmaterializedLossSince($this->collectionKey, $this->staleLossRevision, $through)) {
+            $this->staleRevision = null;
+        } else {
+            $this->staleLossRevision = $through;
         }
     }
 
@@ -598,11 +654,12 @@ final class RtSnapshotImport
      */
     private function stage(string $id, ?RtState $restored, ?RtRowValues $values): void
     {
-        if (($this->staged[$id][0] ?? null) === null) {
+        $previous = $this->staged->current($id);
+        if ($previous !== null && $previous[0] === null) {
             // A row created again after its removal goes to the end, as it does at the source.
-            unset($this->staged[$id]);
+            $this->staged->write($id, null);
         }
-        $this->staged[$id] = [$restored, $values];
+        $this->staged->write($id, [$restored, $values]);
     }
 
     /**
@@ -624,29 +681,36 @@ final class RtSnapshotImport
         [$this->live, $this->versions, $this->root] = $collection->openStaging($this);
         $this->batch = $this->versions->begin();
         $this->generation = new WeakMap();
-        foreach ($this->live as $id => $row) {
+        foreach ($this->live->entries() as $entry) {
             yield new RtWork();
-            $id = (string)$id;
-            $this->candidate[$id] = $row;
+            if ($entry === null) {
+                continue;
+            }
+            [$id, $row] = $entry;
+            $this->candidate->write($id, $row);
             $setKey = self::setKeyOf($row);
             if (!$this->covers($id, $setKey)) {
                 continue;
             }
-            if (array_key_exists($id, $this->staged)) {
-                [$restored, $values] = $this->staged[$id];
-                unset($this->staged[$id]);
+            $staged = $this->staged->current($id);
+            if ($staged !== null) {
+                [$restored, $values] = $staged;
+                $this->staged->write($id, null);
                 yield from $this->place($id, $restored, $values);
             } elseif ($this->maySweep === null || ($this->maySweep)($id, $setKey)) {
                 yield from $this->place($id, null, null);
             } else {
-                $this->unswept[$id] = true;
+                $this->unswept->put($id, true);
             }
         }
-        foreach ($this->staged as $id => [$restored, $values]) {
+        foreach ($this->staged->capture()->entries() as $staged) {
             yield new RtWork();
-            yield from $this->place((string)$id, $restored, $values);
+            if ($staged !== null) {
+                [$id, [$restored, $values]] = $staged;
+                yield from $this->place($id, $restored, $values);
+            }
         }
-        $this->staged = [];
+        $this->staged = new RtStalenessBacking();
         $this->merged = true;
     }
 
@@ -664,32 +728,37 @@ final class RtSnapshotImport
      */
     private function place(string $id, ?RtState $restored, ?RtRowValues $values): Generator
     {
+        if ($this->beforeRowReplacement !== null) {
+            yield new RtWork();
+            ($this->beforeRowReplacement)($id);
+        }
         $collection = $this->collection?->get();
-        $current = $this->candidate[$id] ?? null;
-        unset($this->arrived[$id], $this->unswept[$id]);
+        $current = $this->candidate->current($id);
+        $this->arrived->write($id, null);
+        $this->unswept->forget($id);
         $this->staleRevision = null;
         if ($restored === null) {
             if ($current !== null) {
-                unset($this->candidate[$id]);
+                $this->candidate->write($id, null);
                 $previous = yield from $this->changeVersion($id, null, null, false);
-                if ($previous !== null && $current === ($this->live[$id] ?? null)) {
-                    $this->swept[$id] = $previous;
+                if ($previous !== null && $current === $this->live?->value($id)) {
+                    $this->swept->write($id, $previous);
                 }
             }
 
             return;
         }
-        $kept = $current !== null && $current === ($this->live[$id] ?? null) && $current::class === $restored::class;
+        $kept = $current !== null && $current === $this->live?->value($id) && $current::class === $restored::class;
         if ($kept) {
             $current->stageSnapshotValues($restored, $this->root, $this->generation);
         } else {
             // A row standing as itself reads its resident values through the root too, until settled.
             $restored->stageSnapshotValues($restored, $this->root, $this->generation);
             $collection?->holdStaged($restored);
-            $this->candidate[$id] = $restored;
+            $this->candidate->write($id, $restored);
         }
-        unset($this->swept[$id]);
-        $this->arrived[$id] = $values;
+        $this->swept->write($id, null);
+        $this->arrived->write($id, $values);
         yield from $this->changeVersion($id, self::setKeyOf($restored), $values, $kept);
     }
 
@@ -710,14 +779,10 @@ final class RtSnapshotImport
     {
         yield new RtWork();
         $this->historyBytes -= $bytes;
-        if ($this->covers($id, self::setKeyOf($next ?? $previous)) && !isset($this->unswept[$id])) {
+        if ($this->covers($id, self::setKeyOf($next ?? $previous)) && $this->unswept->get($id) === null) {
             return;
         }
-        if ($next === null) {
-            unset($this->candidate[$id]);
-        } else {
-            $this->candidate[$id] = $next;
-        }
+        $this->candidate->write($id, $next);
         yield from $this->changeVersion($id, $next === null ? null : self::setKeyOf($next), $values, $previous !== null && $previous === $next);
     }
 
@@ -768,7 +833,7 @@ final class RtSnapshotImport
         if ($item === null) {
             return;
         }
-        [$restored, $values] = $this->staged[$item->getId()] ?? [null, null];
+        [$restored, $values] = $this->staged->current($item->getId()) ?? [null, null];
         if ($restored === null) {
             return;
         }
@@ -780,7 +845,7 @@ final class RtSnapshotImport
         $full = yield from $out->finish();
         yield from $codec->restore($full->reader());
         $this->draft = $draft;
-        $this->arrived[$item->getId()] = $values;
+        $this->arrived->write($item->getId(), $values);
     }
 
     /**
@@ -888,9 +953,10 @@ final class RtSnapshotImport
     /** @return bool Whether everything up to publication is done and nothing is pending */
     private function isComplete(): bool
     {
-        return $this->inputFinished && $this->input === [] && $this->deltas === [] && $this->history === [] && $this->step === null
+        return $this->inputFinished && $this->input->isEmpty() && $this->deltas->isEmpty() && $this->history->isEmpty() && $this->step === null
             && ($this->item !== null ? $this->merged : $this->merged && ($this->collection?->get()?->isSettled() ?? false)
-                && $this->staleRevision === RtStaleness::revision($this->collectionKey));
+                && $this->staleRevision === RtStaleness::materializedRevision($this->collectionKey)
+                && $this->staleLossRevision === RtStaleness::lossRevision());
     }
 
     /** @return bool Whether the runtime, the mount and the whole-source incarnation staged into still answer */
@@ -936,14 +1002,16 @@ final class RtSnapshotImport
         $this->status = $status;
         $this->step?->cancel();
         $this->step = null;
-        $this->input = [];
+        RtNativeRetirement::retireQueue($this->input);
+        $this->input = new SplQueue();
         $this->reserved = 0;
-        $this->deltas = [];
-        $this->history = [];
+        RtNativeRetirement::retireQueue($this->deltas);
+        $this->deltas = new SplQueue();
+        RtNativeRetirement::retireQueue($this->history);
+        $this->history = new SplQueue();
         $this->historyBytes = 0;
-        $this->staged = [];
-        $this->arrived = [];
-        $this->swept = [];
+        $this->arrived = new RtStalenessBacking();
+        $this->swept = new RtStalenessBacking();
         $this->draft = null;
         $this->batch?->cancel();
         $this->collection?->get()?->closeStaging($this);
@@ -957,14 +1025,17 @@ final class RtSnapshotImport
     private function releaseCandidate(): void
     {
         $this->live = null;
-        $this->candidate = [];
-        $this->unswept = [];
+        $this->staged = new RtStalenessBacking();
+        $this->candidate = new RtStalenessBacking();
+        $this->unswept = new RtMetadataMap();
         $this->batch = null;
         $this->versions = null;
         $this->generation = null;
-        $this->stale = [];
+        $this->stale = null;
         $this->staleRevision = null;
+        $this->staleLossRevision = null;
         $this->draft = null;
+        $this->beforeRowReplacement = null;
     }
 
     /**

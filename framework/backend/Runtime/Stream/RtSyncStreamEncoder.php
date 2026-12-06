@@ -90,6 +90,14 @@ final class RtSyncStreamEncoder
         return $this->buffer === '' && $this->bytes !== null && !$this->bytes->valid();
     }
 
+    /** Breaks the suspended encoder's reference to its own cursor when its transport ends. */
+    public function cancel(): void
+    {
+        $this->bytes = null;
+        $this->budget = null;
+        $this->buffer = '';
+    }
+
     /**
      * @param RtSyncStreamOperation $operation Operation to write
      * @return Generator<int, RtWork, int, void> The object, in the sender's field order
@@ -188,14 +196,10 @@ final class RtSyncStreamEncoder
             $this->buffer = substr($this->buffer, 0, $checkpoint);
             $revision = $snapshot->staleRowsRevision();
             $separator = '{';
-            foreach ($snapshot->staleRows() as $id => $since) {
-                yield new RtWork();
-                if ($revision !== $snapshot->staleRowsRevision()) {
-                    continue 2;
-                }
-                $this->buffer .= $separator . self::quoted((string)$id) . ':' . self::scalar($since);
+            yield from $snapshot->encodeStaleRows($revision, function (string $id, float $since) use (&$separator): void {
+                $this->buffer .= $separator . self::quoted($id) . ':' . self::scalar($since);
                 $separator = ',';
-            }
+            });
             yield new RtWork();
         } while ($revision !== $snapshot->staleRowsRevision());
         $this->buffer .= ($separator === '{' ? '{}' : '}') . '}';

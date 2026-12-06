@@ -12,6 +12,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
@@ -33,7 +34,6 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -217,8 +217,8 @@ final class PeerBroadcastEncodingTest extends TestCase
 
         $toFirst = $this->sentTo($first);
         $payload = substr((PeerTestMembership::snapshot([$entry]))->toJson(), 1) . "\n";
-        $this->assertSame('{"seq":5,"ack":1,' . $payload, $toFirst);
-        $this->assertSame('{"seq":4,"ack":0,' . $payload, $this->sentTo($second));
+        $this->assertSame('{"seq":6,"ack":1,' . $payload, $toFirst);
+        $this->assertSame('{"seq":5,"ack":0,' . $payload, $this->sentTo($second));
         $restored = PeerDTO::fromWire(trim($toFirst));
         $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $restored);
         $this->assertSame('node-d', $restored->picture->nodes[0]->nodeId);
@@ -281,11 +281,21 @@ final class PeerBroadcastEncodingTest extends TestCase
             $announced[PeerTopicChangeDTO::FIELD_CHANGE][MembershipChange::FIELD_NODE],
             'It hears who joined and what that node is made of - whether it is alive, it sees for itself (HIL-1059)',
         );
+        $toJoining = $this->sentTo($joining);
         $this->assertSame(
             [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
-                PeerTopicChangeDTO::MESSAGE_TYPE],
-            $this->frameTypesOf($this->sentTo($joining)),
+                PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE],
+            $this->frameTypesOf($toJoining),
             'The joining peer takes the same membership version after its snapshot',
+        );
+        $this->assertSame(
+            [null, PeerTopicName::Membership->value, PeerTopicName::Freeze->value, PeerTopicName::Membership->value,
+                PeerTopicName::SourceInterest->value],
+            array_map(
+                static fn (string $line): ?string => json_decode($line, true)[PeerTopicSnapshotDTO::FIELD_TOPIC] ?? null,
+                explode("\n", rtrim($toJoining, "\n")),
+            ),
+            'The joining peer receives the freeze snapshot before the new member and the reader interest after it',
         );
     }
 
@@ -393,7 +403,7 @@ final class PeerBroadcastEncodingTest extends TestCase
         $network->addNode('b');
         $pipe = $network->link('a', 'b');
         $network->run();
-        $network->within('b', fn () => $network->server('b')->announceSourceInterest([], ['settings'], 1));
+        $network->within('b', fn () => PeerSourceInterestFrames::publish($network->server('b'), [], ['settings']));
         $network->run();
         $server = $network->server('a');
         $broadcast = function (string $id, ?string $collection) use ($server): void {
@@ -498,7 +508,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             $manager->getAgentManagerDaemon()->rtNodeSourceMap()->note('owner_' . $index, [$name]);
         }
         $manager->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO($names, [], 1), 0);
-        $server->onSourceInterestReceived($target[0], new PeerSourceInterestDTO('node-b', $names, [], 1));
+        $server->onTopicSnapshotReceived($target[0], PeerSourceInterestFrames::snapshot($names, []));
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
@@ -506,7 +516,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             $manager->claims($server);
             self::assertSame('', $this->sentTo($target), 'A partial claim fold is not a wire report');
             $manager->interest($server);
-            $manager->owned($server, 'node-b');
+            $manager->owned($server, $target[0]->nodeSession());
             self::assertSame('', $this->sentTo($target), 'Reader interest cannot overtake the older claim report');
             $ready = 0;
             $due = $loop->createReadyWork(static function () use (&$ready): void { $ready++; });
@@ -529,7 +539,7 @@ final class PeerBroadcastEncodingTest extends TestCase
                 $journal .= $fresh;
             }
             self::assertSame([
-                PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerSourceInterestDTO::MESSAGE_TYPE,
+                PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE,
                 ...array_fill(0, 130, self::SNAPSHOT_PART),
             ], $this->frameTypesOf($journal));
             $lines = explode("\n", rtrim($journal, "\n"));
@@ -539,7 +549,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             self::assertSame(PeerTopicName::RtClaims, $claims->topic);
             self::assertInstanceOf(RtClaimsPicture::class, $claims->picture);
             self::assertCount(130, $claims->picture->claims);
-            self::assertSame($names, $frames[1][PeerSourceInterestDTO::FIELD_RT_COLLECTIONS]);
+            self::assertSame($names, $frames[1]['change']['rtCollections']);
             self::assertSame('source_0', $this->snapshotOf($lines[2])[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
             self::assertSame('source_129', $this->snapshotOf($lines[131])[RtSyncStreamOperation::FIELD_COLLECTION_KEY]);
             self::assertSame([], $this->snapshotOf($lines[131])[RtSyncStreamSnapshot::FIELD_ROWS]);
@@ -552,7 +562,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             $state = $dispatcher->retainedState();
             $step = new ReflectionMethod(SignalDispatcher::class, 'advanceSignalEffect');
             $firstVisit = '';
-            for ($portion = 0; $portion < 512 && $firstVisit === '' && ($head = array_key_first($state->causalEffects)) !== null; $portion++) {
+            for ($portion = 0; $portion < 4096 && $firstVisit === '' && ($head = array_key_first($state->causalEffects)) !== null; $portion++) {
                 $step->invoke($dispatcher, $head);
                 $firstVisit = $this->sentTo($target);
             }
@@ -606,13 +616,16 @@ final class PeerBroadcastEncodingTest extends TestCase
             $names[] = 'missing-' . $index;
         }
         $manager->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO($names, [], 1), 0);
+        PeerSourceInterestFrames::publish($server, $names, []);
+        while ($this->sentTo($target) !== '') {
+        }
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
         $ready = 0;
         $due = $loop->createReadyWork(static function () use (&$ready): void { $ready++; });
         try {
-            $manager->query($server, 'node-b');
+            $manager->query($server, $target[0]->nodeSession());
             self::assertSame('', $this->sentTo($target), 'No partial query leaves the original effect');
             new ReflectionProperty(DaemonManager::class, 'shutdownStartTime')->setValue($manager, microtime(true));
             $manager->dispatch();
@@ -621,21 +634,23 @@ final class PeerBroadcastEncodingTest extends TestCase
             self::assertNotNull($prefix);
             self::assertFalse($prefix->complete);
             $manager->getAgentManagerDaemon()->handleSourceInterest(new WorkerSourceInterestDTO(['future'], [], 1), 0);
-            $manager->query($server, 'node-b');
+            PeerSourceInterestFrames::publish($server, ['future'], []);
+            $this->clearQueued($target);
+            $manager->query($server, $target[0]->nodeSession());
             self::assertSame('', $this->sentTo($target));
             $journal = '';
-            for ($portion = 0; $portion < 160; $portion++) {
+            for ($portion = 0; $portion < 640; $portion++) {
                 $due->markReady();
                 $loop->tick();
                 $manager->dispatch();
                 $journal .= $this->sentTo($target);
             }
-            self::assertSame(160, $ready, 'Native work runs between retained portions');
+            self::assertSame(640, $ready, 'Native work runs between retained portions');
             self::assertTrue($prefix->complete, 'The finite prefix ends after its original complete query');
-            self::assertSame([PeerRtSnapshotQueryDTO::MESSAGE_TYPE, PeerRtSnapshotQueryDTO::MESSAGE_TYPE], $this->frameTypesOf($journal));
+            $batches = [...array_chunk($names, PeerServer::RT_HOLDER_QUERY_KEYS_PER_FRAME), ['future']];
+            self::assertSame(array_fill(0, count($batches), PeerRtSnapshotQueryDTO::MESSAGE_TYPE), $this->frameTypesOf($journal));
             $frames = array_map(static fn(string $line): array => json_decode($line, true), explode("\n", rtrim($journal, "\n")));
-            self::assertSame($names, $frames[0][PeerRtSnapshotQueryDTO::FIELD_COLLECTION_KEYS]);
-            self::assertSame(['future'], $frames[1][PeerRtSnapshotQueryDTO::FIELD_COLLECTION_KEYS]);
+            self::assertSame($batches, array_column($frames, PeerRtSnapshotQueryDTO::FIELD_COLLECTION_KEYS));
         } finally {
             $due->close();
             new ReflectionMethod(DaemonManager::class, 'discardSignalDispatch')->invoke($manager);
@@ -649,7 +664,7 @@ final class PeerBroadcastEncodingTest extends TestCase
     {
         $server = $this->makeServer();
         $target = $this->linkTo($server, 'node-b', NodeRole::Master);
-        $server->onSourceInterestReceived($target[0], new PeerSourceInterestDTO('node-b', ['rows'], [], 1));
+        $server->onTopicSnapshotReceived($target[0], PeerSourceInterestFrames::snapshot(['rows'], []));
         $this->clearQueued($target);
         $pending = new SplQueue();
         $binding = static function (Closure $delivery) use ($pending): void { $pending->enqueue($delivery(SignalDispatcherFixture::direct())); };
@@ -661,7 +676,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             yield;
         });
         $snapshot->runPortion(1);
-        socket_write($target[1], $this->peerSession->lines($target[0], new PeerSourceInterestDTO('node-b', [], [], 1)));
+        socket_write($target[1], $this->peerSession->lines($target[0], PeerSourceInterestFrames::change([], [], 2)));
         $target[0]->read();
         self::assertCount(1, $pending);
         $snapshot->runPortion(64);
@@ -675,14 +690,14 @@ final class PeerBroadcastEncodingTest extends TestCase
         $server->removeSourceInterestDelivery($binding);
     }
 
-    public function testAReplacedPeerCannotInheritAnOlderQueuedReaderReport(): void
+    public function testAQueuedReaderReportFollowsItsSessionAcrossAWriterReplacement(): void
     {
         $server = $this->makeServer();
         $old = $this->linkTo($server, 'node-b', NodeRole::Master);
         $pending = new SplQueue();
         $binding = static function (Closure $delivery) use ($pending): void { $pending->enqueue($delivery(SignalDispatcherFixture::direct())); };
         $server->setSourceInterestDelivery($binding);
-        socket_write($old[1], $this->peerSession->lines($old[0], new PeerSourceInterestDTO('node-b', ['rows'], [], 1)));
+        socket_write($old[1], $this->peerSession->lines($old[0], PeerSourceInterestFrames::snapshot(['rows'], [])));
         $old[0]->read();
         self::assertCount(1, $pending);
         $replacement = $this->linkTo($server, 'node-b', NodeRole::Master);
@@ -691,8 +706,37 @@ final class PeerBroadcastEncodingTest extends TestCase
         $dispatch = new SignalDispatch(null, static fn() => $delivery);
         $dispatch->runPortion(64);
         $server->streamRtSnapshotToNode('node-b', 'rows', RtSnapshotScope::whole(), false);
-        self::assertSame('', $this->sentTo($replacement));
+        self::assertSame([self::SNAPSHOT_PART], $this->frameTypesOf($this->sentTo($replacement)));
         $server->removeSourceInterestDelivery($binding);
+    }
+
+    public function testAShortReaderPictureWaitsForTheGuardedDispatchPass(): void
+    {
+        $server = $this->makeServer();
+        $target = $this->linkTo($server, 'node-b', NodeRole::Master);
+        $previousRouter = Hilos::$sr;
+        $manager = new PeerSourceOrderTestManager();
+        $manager->registerServer($server);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        try {
+            $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($server);
+            $wire = $this->peerSession->lines($target[0], PeerSourceInterestFrames::snapshot(['rows'], ['records']));
+            self::assertSame(strlen($wire), socket_write($target[1], $wire));
+            $target[0]->read();
+            self::assertSame(1, $target[0]->nodeSession()->session->receivedThrough());
+            self::assertFalse($map->holds('node-b', SourceChange::KIND_RT, 'rows'));
+            self::assertFalse($map->holds('node-b', SourceChange::KIND_DB, 'records'));
+
+            $manager->dispatch();
+            self::assertTrue($map->holds('node-b', SourceChange::KIND_RT, 'rows'));
+            self::assertTrue($map->holds('node-b', SourceChange::KIND_DB, 'records'));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'discardSignalDispatch')->invoke($manager);
+            $loop->close();
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     /** The private map's partial preparation never leaves a process, so the unit drives the real native loop and socket journal. */
@@ -700,7 +744,7 @@ final class PeerBroadcastEncodingTest extends TestCase
     {
         $server = $this->makeServer();
         $target = $this->linkTo($server, 'node-b', NodeRole::Master);
-        $server->onSourceInterestReceived($target[0], new PeerSourceInterestDTO('node-b', ['old-rt'], ['old-db'], 1));
+        $server->onTopicSnapshotReceived($target[0], PeerSourceInterestFrames::snapshot(['old-rt'], ['old-db']));
         $this->clearQueued($target);
         $previousRouter = Hilos::$sr;
         $manager = new PeerSourceOrderTestManager();
@@ -718,7 +762,7 @@ final class PeerBroadcastEncodingTest extends TestCase
         $ready = 0;
         $due = $loop->createReadyWork(static function () use (&$ready): void { $ready++; });
         try {
-            $wire = $this->peerSession->lines($target[0], new PeerSourceInterestDTO('node-b', $rt, $db, 1));
+            $wire = $this->peerSession->lines($target[0], PeerSourceInterestFrames::change($rt, $db, 2));
             self::assertSame(strlen($wire), socket_write($target[1], $wire));
             $target[0]->read();
             self::assertTrue($map->holds('node-b', SourceChange::KIND_DB, 'old-db'));
@@ -769,7 +813,7 @@ final class PeerBroadcastEncodingTest extends TestCase
         }
     }
 
-    public function testAReportAlreadyPreparingCannotPublishForAReplacementPeerOrBinding(): void
+    public function testAReportAlreadyPreparingSurvivesOnlyTheWriterReplacement(): void
     {
         foreach ([false, true] as $replaceBinding) {
             $server = $this->makeServer();
@@ -777,7 +821,7 @@ final class PeerBroadcastEncodingTest extends TestCase
             $pending = new SplQueue();
             $binding = static function (Closure $delivery) use ($pending): void { $pending->enqueue($delivery(SignalDispatcherFixture::direct())); };
             $server->setSourceInterestDelivery($binding);
-            $server->onSourceInterestReceived($old[0], new PeerSourceInterestDTO('node-b', ['r-0', 'r-1'], ['d-0', 'd-1'], 1));
+            $server->onTopicSnapshotReceived($old[0], PeerSourceInterestFrames::snapshot(['r-0', 'r-1'], ['d-0', 'd-1']));
             $delivery = $pending->dequeue();
             $dispatch = new SignalDispatch(null, static fn() => $delivery);
             $dispatch->runPortion(6);
@@ -792,10 +836,10 @@ final class PeerBroadcastEncodingTest extends TestCase
             $dispatch->runPortion(64);
             self::assertFalse($dispatch->hasWork());
             $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($server);
-            self::assertFalse($map->holds('node-b', SourceChange::KIND_DB, 'd-0'));
-            self::assertFalse($map->holds('node-b', SourceChange::KIND_RT, 'r-0'));
+            self::assertSame(!$replaceBinding, $map->holds('node-b', SourceChange::KIND_DB, 'd-0'));
+            self::assertSame(!$replaceBinding, $map->holds('node-b', SourceChange::KIND_RT, 'r-0'));
             $server->streamRtSnapshotToNode('node-b', 'r-0', RtSnapshotScope::whole(), false);
-            self::assertSame('', $this->sentTo($replacement));
+            self::assertSame($replaceBinding ? [] : [self::SNAPSHOT_PART], $this->frameTypesOf($this->sentTo($replacement)));
         }
     }
 
@@ -1167,20 +1211,20 @@ final class PeerSourceOrderTestManager extends DaemonManager
 
     /**
      * @param PeerServer $server Actual peer transport carrying complete owned snapshots
-     * @param string $nodeId Original recipient
+     * @param PeerNodeSession $session Original recipient
      */
-    public function owned(PeerServer $server, string $nodeId): void
+    public function owned(PeerServer $server, PeerNodeSession $session): void
     {
-        $this->sendRtSnapshotsToNode($server, $nodeId);
+        $this->sendRtSnapshotsToNode($server, $session);
     }
 
     /**
      * @param PeerServer $server Actual peer transport carrying the complete query
-     * @param string $nodeId Original recipient
+     * @param PeerNodeSession $session Original recipient
      */
-    public function query(PeerServer $server, string $nodeId): void
+    public function query(PeerServer $server, PeerNodeSession $session): void
     {
-        $this->sendRtSnapshotQueryToNode($server, $nodeId);
+        $this->sendRtSnapshotQueryToNode($server, $session);
     }
 
     /** Advance the existing guarded master phase, without a second source driver. */

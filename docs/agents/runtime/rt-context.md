@@ -459,64 +459,73 @@ another node claims them, since either fact means nothing will keep them current
 here; the rows this node owns stay, as they are its own.
 
 **A new reader's copy is confirmed before its first snapshot.** The announcement
-of what a node reads is numbered, and every node it is written to answers that
-number behind the snapshots of its areas of the collections the announcement
-added, an answer with nothing behind it included. The copy waits for every such
-answer; a node whose session ends is struck out instead. A replacement of the link
-drops no answer: the RT stream is the node session's (`PeerNodeSession`), and it
-goes on on the new link from the same place - a part written to the old link and
-not answered is written again there, a write or a snapshot already begun is neither
-begun again nor canceled, and the answer behind a snapshot comes behind it. The
-node repeats its announcement on the new link, and the repeat is answered as an
-ordinary announcement: the replacement lost nothing the node was to read, and a
-second hand-over would only repeat what was delivered. A hand-over whose session
-ended, or stood without a link, since it was asked drops what is left of its walk
-and records nothing (`DaemonManager::sendRtSnapshotsToNode()`): the next link of
-the node hands everything over on its handshake. A snapshot this
-node is reading goes on when the link it came on closes - its rest comes on the
-session's next link - and only the end of the session gives it up, its staging
-canceled then. Between the two incoming connections nothing is applied twice or out
-of turn: the replaced connection parses nothing more, and what it carried comes again
-on the new one ahead of anything new
-([rt-state.md](rt-state.md#what-waits-behind-the-writes)).
-A snapshot canceled here and asked for again - through the node's session, on
-whichever link writes for it now - keeps its node awaited once more: the same
-list is announced again under the next number, behind the request, and the wait ends with the
-node's answer to it, which the node writes behind the snapshot the request asks
-for. Published or given up - canceled a second time, refused, lost, reaching for a
-second owner - no snapshot ends the wait itself, as none says which request it
-answers; the rows a given-up one left without a base keep their marks until the
-next event asks. The second cancellation in a row asks for nothing and announces
-nothing: the answer behind it is already on its way. Cancellations before the
-announcement goes out share it. On a
-mesh the wait starts before the first announcement: until it, the node reads
-nothing, so a worker that takes a collection up early waits for that
-announcement's answers like any later one. A worker that takes the collection up
-meanwhile is sent its snapshot once the copy is confirmed - the worker's own
-readiness is that publication, unchanged. The master hands a write to its
-workers' streams and to its own copy in one step, its own write as a peer's: the
-snapshot is cut from the copy, so nothing - a confirmation, an interest, a
-request for another snapshot - may come between the two. The worker's report of
-what it reads is numbered, and the master marks the snapshot it answers with by the report: the
-one that added the collection, at once or once the copy is confirmed, and the last
-one it read when the worker asks for another. The worker publishes a snapshot of a
-collection only for the report that added it or a later one, and passes over an
-older one without asking: it was cut for an interest that ended before it came,
-the master may have stopped keeping that copy, and the answer to the report that
-added the collection again is on its way.
+of what a node reads is the versioned peer topic `source_interest`. A fresh
+session takes the complete RT and DB picture. Each following version replaces
+both lists. The receiving master applies the picture and its reader filter for
+that exact session. A gap leaves the copy stale and withdraws the filter.
+After accepting a picture, each peer sends the snapshots of its own areas
+for newly added RT collections. It then sends `peer_source_interest_answered`
+for the accepted version, even when it had no snapshots to send. The answer
+reports any collections the peer could not serve.
+
+A writer change keeps the accepted picture, the snapshot walks and the
+answers. The session's RT stream resumes from the unanswered part and
+continues applying incoming snapshots in order. The replaced link stops
+parsing. A new session starts with its own picture and obligations. Ending
+the old session cancels its staging and clears its confirmations after
+freezing its replicas ([rt-state.md](rt-state.md#what-waits-behind-the-writes)).
+
+A canceled snapshot is asked for again by `peer_rt_snapshot_request` on
+the exact session. The request names the collection and a new `repairId`.
+The peer sends the repair answer behind the snapshot with that same id.
+The snapshot itself carries no id and cannot settle the attempt. A refusal
+leaves the copy incomplete and any row marks in place. A second consecutive
+cancellation by a local write leaves the next request to a regular repair
+event.
+
+On a mesh a worker can take a collection up before its first announcement
+has been addressed. The master holds its first snapshot through addressing
+and until every required peer confirmation is resolved. Each registered
+attempt has a 30-second monotonic limit, including time without a writer.
+The five-second wait of the worker's consumer runs independently. When an
+attempt expires, its terminal outcome is fixed. The live session still
+owes confirmation, so the master keeps the rows and still-current worker
+requests, withholds new snapshots and sends no separate IPC result.
+
+An exact late success can clear the debt after the preceding snapshots have
+been processed. When the remaining obligations are resolved, the master
+sends the waiting workers' snapshots. An expired repair frees its slot for
+the next regular event. Until a new repair replaces it, the expired
+`repairId` can still confirm the copy. Once replaced, it cannot settle the
+new repair. For the master's deadline and its effect on readiness, see
+[RT Snapshot Confirmation](../architecture/transport.md#rt-snapshot-confirmation).
+
+The master hands a write to its workers' streams and to its own copy in one
+step, its own write as a peer's. The snapshot is cut from the same copy, so
+confirmations, interests and snapshot requests cannot intervene. The worker's
+IPC `source_interest` report is numbered. The master marks its snapshot with
+the report that added the collection, or with the last report it read when
+the worker asks for another snapshot. The worker publishes a snapshot only
+for the report that added the collection or a later one. It passes over
+older snapshots because their interest already ended. The answer for the
+report that added the collection again is on its way.
 A collection owned here wholly, one no snapshot hands over, and everything
 off-cluster are confirmed at once. A confirmed copy with no rows is the owners'
-word that there is nothing; a node not linked when the announcement went has not
-answered, its rows are simply absent, and the handshake that links it later hands
-them over as usual. While the copy waits, the holders are not asked about it and
-a holder's offer of it is passed over, so a row an owner deleted is not brought
-back under a holder's name. A copy confirmed for the first time is asked about
-then, whatever rows it holds by now: the owners' snapshots carry nothing of a node
-whose session ended, and an owner short of an operation hands nothing over. Of what
-the holders offer, once a snapshot was published, a row a node linked now wrote is
-passed over - that node brings its own - and the rows of a node out of reach land;
-of a copy no snapshot came for, every origin lands. The wait has
-no timer: it ends with an answer or with the node's session, which silence bounds.
+word that there is nothing. A peer with no session at the announcement owes
+no answer. Its next session receives the current picture and can hand over
+its rows. While a copy is incomplete, it is excluded from holder queries and
+any offer for it is passed over. This prevents a holder from restoring a row
+the owner already deleted. The master queries holders after the first
+confirmation of an addressed copy even when it already holds rows. The
+owners' snapshots omit nodes whose sessions ended, and an owner short of an
+operation hands nothing over.
+
+The query follows the accepted interest picture on its exact session. A
+holder builds its offers for that session, and each offer follows the
+holder's preceding RT snapshots before the reader applies it. When a
+snapshot from an origin has been published and the origin is linked, that
+origin supplies its own rows. A holder can supply missing rows from an
+unreachable origin or from an origin that supplied no snapshot.
 
 **What travels is what an agent owns.** The node announces a write only for the
 collections its own agents registered, so a project's collection is replicated

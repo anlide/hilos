@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
 use Generator;
@@ -12,12 +13,15 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\HilosException;
 use LogicException as NativeLogicException;
+use Throwable;
 
 /**
  * Local port between the peer transport and the daemon's runtime state.
@@ -28,8 +32,8 @@ use LogicException as NativeLogicException;
  * seam exists for the same reason {@see AgentSignalSink} does — the transport must not reach
  * into the daemon, and a test supplies a fake so the transport runs without one.
  *
- * It carries one cue the other way, {@see handOverRtSnapshots()}, because only the transport
- * knows when a node became reachable and only the daemon knows what to send it.
+ * The transport starts the lookup for missing collections through {@see askRtSnapshotsFromNode()}
+ * after publishing this node's interest. The daemon knows which collections need holders.
  *
  * Replication is one-way and one hop: what arrives here is applied and never announced on.
  */
@@ -98,67 +102,96 @@ interface RtSyncSink
     ): Generator;
 
     /**
-     * Answers a linked node's request for one more snapshot of an RT collection: a snapshot of
-     * each area of it this node owns is cut into the stream of the link to that node, as at the
-     * hand-over; a node that owns nothing of it cuts none.
-     *
-     * @param string $nodeId Node that asked
-     * @param string $collectionKey RT collection it asked about
+     * @param PeerNodeSession $session Exact reader asking for the snapshot
+     * @param string $collectionKey RT collection whose area is missing
+     * @param int $repairId Exact attempt in that session
+     * @param ?SignalDispatch $origin Causal FIFO operation
      */
-    public function answerRtSnapshotRequest(string $nodeId, string $collectionKey): void;
+    public function answerRtSnapshotRequest(PeerNodeSession $session, string $collectionKey, int $repairId, ?SignalDispatch $origin = null): void;
 
     /**
-     * Answers a linked node's announcement of what it reads: a snapshot of each area this node owns
-     * of the collections the announcement added is cut into the stream of the link to that node, and
-     * the answer naming the announcement follows them there ({@see RtSyncMesh::sendSourceInterestAnswered()}),
-     * one that added nothing included.
-     *
-     * @param string $nodeId Node that announced
-     * @param list<string> $addedCollectionKeys RT collections the announcement added to what that node reads
-     * @param int $announcement Number of the announcement
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param PeerNodeSession $session Exact reader that published its interest
+     * @param list<string> $addedCollectionKeys RT collections newly read by that session
+     * @param int $version Version to answer after taking the snapshots
+     * @param ?SignalDispatch $origin Causal FIFO operation
      */
-    public function answerSourceInterest(string $nodeId, array $addedCollectionKeys, int $announcement, ?SignalDispatch $origin = null): void;
+    public function answerSourceInterest(PeerNodeSession $session, array $addedCollectionKeys, int $version, ?SignalDispatch $origin = null): void;
+
+    /** @param PeerNodeSession $session Exact recipient whose initial addressing was queued */
+    public function beginSourceInterestSubscription(PeerNodeSession $session): void;
 
     /**
-     * Takes a linked node's answer to this node's announcement of what it reads: the copies that
-     * waited for that node no longer do, and a copy nothing is awaited of any more is handed to the
-     * workers that took its collection up meanwhile.
-     *
-     * @param string $nodeId Node that answered
-     * @param int $announcement Number of the announcement it answered
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param PeerNodeSession $session Exact recipient whose initial addressing finished
+     * @param SignalDispatch $dispatch The subscription's source operation
+     * @return ?Generator<int, void> Waiting readers that can proceed when the addressing barrier lifts
      */
-    public function noteSourceInterestAnswered(string $nodeId, int $announcement, ?SignalDispatch $origin = null): void;
+    public function finishSourceInterestSubscription(PeerNodeSession $session, SignalDispatch $dispatch): ?Generator;
 
     /**
-     * Hands every RT collection this node owns to a node the mesh has just linked to.
-     *
-     * Called once per completed handshake, from the side that completed it, because that is the
-     * first moment a frame can actually reach the other node. Membership is the wrong cue: a
-     * node is a member as soon as a peer mentions it, which on a mesh of three is well before
-     * this node has any link to it - the hand-over would be sent into nothing, and the handshake
-     * that follows changes no membership and would never ask again.
-     *
-     * @param string $nodeId Node this one can now reach
+     * @param PeerNodeSession $session Exact recipient about to take a version
+     * @param int $version Version about to be written
+     * @param list<string> $collections RT interest advertised in the frame
+     * @param bool $snapshot Whether the session starts from this picture
      */
-    public function handOverRtSnapshots(string $nodeId): void;
+    public function addressSourceInterest(PeerNodeSession $session, int $version, array $collections, bool $snapshot): void;
+
+    /**
+     * @param PeerNodeSession $session Live recipient whose admission failed
+     * @param int $version Refused version
+     * @param list<string> $collections RT interest advertised in the frame
+     * @return Generator<int, void> Applies the refusal to the addressed debts
+     */
+    public function refuseSourceInterest(PeerNodeSession $session, int $version, array $collections): Generator;
+
+    /**
+     * @param PeerNodeSession $session Exact sender of the version or repair answer
+     * @param PeerSourceInterestAnsweredDTO $answer Outcome after preceding snapshots
+     * @param ?SignalDispatch $origin Causal FIFO operation
+     */
+    public function noteSourceInterestAnswered(PeerNodeSession $session, PeerSourceInterestAnsweredDTO $answer, ?SignalDispatch $origin = null): void;
+
+    /**
+     * @param PeerNodeSession $session Exact source of the missing area
+     * @param string $collectionKey Collection whose area is missing
+     * @param int $repairId Repair taken by that session before sending
+     */
+    public function noteRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void;
+
+    /**
+     * @param list<string> $collectionKeys Collections selected for a holder query
+     * @return list<string> Collections that can still be asked about at delivery
+     */
+    public function rtCopiesAvailableForQuery(array $collectionKeys): array;
+
+    /** @return ?RtCopyConfirmation Local master gate for exact peer work, when present */
+    public function rtCopyConfirmation(): ?RtCopyConfirmation;
+
+    /**
+     * @param string $collectionKey Collection to check again before sending a query
+     * @param bool $evenHeld Whether local rows leave the question applicable
+     * @return bool Whether this reader can still benefit from the requested rows
+     */
+    public function canQueryRtHolder(string $collectionKey, bool $evenHeld): bool;
+
+    /**
+     * @param PeerNodeSession $session Exact recipient now able to serve the interest
+     * @param string $collectionKey Collection whose deferred request was reconsidered
+     * @param bool $reconsideredRepair Whether a former repair barrier may now be open for other readers
+     */
+    public function noteRtInterestAdmissionProgress(PeerNodeSession $session, string $collectionKey, bool $reconsideredRepair = false): void;
 
     /**
      * Asks a node the mesh has just linked to for the collections this one holds nothing of.
      *
-     * The pair of {@see handOverRtSnapshots()}, called off the same completed handshake and for
-     * the same reason — the link is the first moment a frame can reach the other node. It runs
-     * after the hand-over rather than before it, because the answer is filtered by the reader
-     * map the interest frame ahead of it fills in; asked first, the request would arrive at a
-     * holder that has never heard this node reads anything.
+     * The initial query follows the session's source interest snapshot. The holder filters its
+     * offers through the reader map that the snapshot fills in.
      *
      * Which collections are missing is a question only the daemon can answer, so the transport
      * carries no list: it knows nothing of what this node holds.
      *
-     * @param string $nodeId Node this one can now reach
+     * @param PeerNodeSession $session Exact initial recipient after its interest snapshot
      */
-    public function askRtSnapshotsFromNode(string $nodeId): void;
+    public function askRtSnapshotsFromNode(PeerNodeSession $session): void;
 
     /**
      * Answers another node's request with the rows this one holds of the collections it named.
@@ -167,10 +200,14 @@ interface RtSyncSink
      * request that opens the right: the asker holds nothing, so nothing of its can be overwritten
      * by what comes back. A collection this node holds no rows of is passed over in silence.
      *
-     * @param string $nodeId Node that asked
+     * @param PeerNodeSession $session Exact session that asked
      * @param list<string> $collectionKeys RT collections it asked about
+     * @return Generator<int, void> Preparation and delivery in the query's FIFO position
+     * @throws InvalidArgumentException When the pass allowance refuses a request
+     * @throws InvalidFormatException When a stored row identity is malformed
+     * @throws NativeLogicException When a source's version pages closed under the read
      */
-    public function answerRtSnapshotQuery(string $nodeId, array $collectionKeys): void;
+    public function answerRtSnapshotQuery(PeerNodeSession $session, array $collectionKeys): Generator;
 
     /**
      * Tops this node's copy of one RT collection up with rows it does not hold.
@@ -184,13 +221,26 @@ interface RtSyncSink
      * claim is the symptom of a split truth source; an offer overlapping it is ordinary, since a
      * holder keeps replicas of rows this node writes.
      *
+     * @param PeerNodeSession $session Exact session of the holder offering these rows
      * @param string $originNodeId Id of the node that wrote these rows
      * @param string $collectionKey RT collection being topped up
      * @param array<string, array<string, mixed>> $rows Rows by state id, as the holder keeps them
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      * @throws HilosException Whatever the applied write of the missing rows raises
      */
-    public function applyRemoteRtReplicaOffer(string $originNodeId, string $collectionKey, array $rows, ?SignalDispatch $origin = null): void;
+    public function applyRemoteRtReplicaOffer(
+        PeerNodeSession $session, string $originNodeId, string $collectionKey, array $rows, ?SignalDispatch $origin = null,
+    ): void;
+
+    /**
+     * Captures receipt loss and freezes this copy before other end observers resume work. The sink
+     * confirms the session freeze once its original worker visits have finished.
+     *
+     * @param PeerNodeSession $session Exact session whose incoming receipts have ended
+     * @param float $at Receiver's loss moment
+     * @throws Throwable When an original worker visit refuses the freeze
+     */
+    public function freezeRtSessionReplicas(PeerNodeSession $session, float $at): void;
 
     /**
      * Tells the runtime that nothing more will arrive from a node until it links again.
@@ -209,16 +259,16 @@ interface RtSyncSink
      *
      * @param string $nodeId Node that can no longer be reached
      * @param float $at Microtime of this node's clock when the node's session ended
-     * @throws InvalidFormatException When a pending page recovery address is malformed
+     * @param ?PeerNodeSession $ended Exact generation whose debt the freeze completes, if there is one
+     * @throws Throwable When a legacy freeze or pending page recovery fails
      */
-    public function noteNodeUnreachable(string $nodeId, float $at): void;
+    public function noteNodeUnreachable(string $nodeId, float $at, ?PeerNodeSession $ended = null): void;
 
     /**
      * Tells the runtime that a node is reachable again, thawing its router row alone.
      *
-     * Called off the completed handshake, beside {@see handOverRtSnapshots()} and for the same
-     * reason: the link carries the hand-over that confirms replicas. The handshake itself
-     * thaws only the node's router row; replicas wait for a snapshot, delta, or holder offer.
+     * The completed handshake thaws only the node's router row. Replicas wait for a snapshot,
+     * delta, or holder offer.
      *
      * @param string $nodeId Node this one can reach again
      */

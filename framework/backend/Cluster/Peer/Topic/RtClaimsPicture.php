@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\Topic;
 
+use Generator;
 use Hilos\BaseDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
@@ -14,9 +15,37 @@ final class RtClaimsPicture extends BaseDTO implements PeerTopicPicture
 {
     public const string FIELD_CLAIMS = 'claims';
 
+    /** @var array<string, true> Collections eligible for a release-triggered repair, indexed once per immutable picture */
+    public private(set) array $repairCollections = [];
+
     /** @param list<PeerRtClaimEntry> $claims All claims currently asserted by this node */
     public function __construct(public readonly array $claims)
     {
+    }
+
+    /**
+     * Completes the incoming picture before its accepted version is published.
+     *
+     * @return Generator<int, void> One claim or collection name per step
+     */
+    public function prepareRepairCollections(): Generator
+    {
+        $collections = [];
+        foreach ($this->claims as $claim) {
+            $partial = [];
+            foreach ($claim->partialCollectionKeys as $collectionKey) {
+                $partial[$collectionKey] = true;
+                yield;
+            }
+            foreach ($claim->collectionKeys as $collectionKey) {
+                if (!isset($partial[$collectionKey])) {
+                    $collections[$collectionKey] = true;
+                }
+                yield;
+            }
+            yield;
+        }
+        $this->repairCollections = $collections;
     }
 
     /**
@@ -25,15 +54,46 @@ final class RtClaimsPicture extends BaseDTO implements PeerTopicPicture
      */
     public function matches(array $claims): bool
     {
-        if (count($this->claims) !== count($claims)) {
-            return false;
+        $comparison = $this->matchesDelivery($claims);
+        foreach ($comparison as $_) {
         }
-        foreach ($this->claims as $index => $entry) {
-            if ($entry->toArray() !== $claims[$index]->toArray()) {
+        return $comparison->getReturn();
+    }
+
+    /**
+     * @param list<PeerRtClaimEntry> $claims Complete ordered list to compare
+     * @return Generator<int, void, mixed, bool> Ordered comparison with one name or row key per step
+     */
+    public function matchesDelivery(array $claims): Generator
+    {
+        $next = self::comparisonValues($claims);
+        foreach (self::comparisonValues($this->claims) as $value) {
+            if (!$next->valid() || $value !== $next->current()) {
                 return false;
             }
+            $next->next();
+            yield;
         }
-        return true;
+        return !$next->valid();
+    }
+
+    /**
+     * @param list<PeerRtClaimEntry> $claims Values in wire order
+     * @return Generator<int, string|array{string, string, ?string, int, int, int}|array{string, int}>
+     *     Claim boundaries and individual scope keys
+     */
+    private static function comparisonValues(array $claims): Generator
+    {
+        foreach ($claims as $claim) {
+            yield [$claim->agentId, $claim->agentType, $claim->agentIndex,
+                count($claim->collectionKeys), count($claim->partialCollectionKeys), count($claim->keysByCollection)];
+            yield from $claim->collectionKeys;
+            yield from $claim->partialCollectionKeys;
+            foreach ($claim->keysByCollection as $collectionKey => $keys) {
+                yield [$collectionKey, count($keys)];
+                yield from $keys;
+            }
+        }
     }
 
     /**
@@ -46,7 +106,7 @@ final class RtClaimsPicture extends BaseDTO implements PeerTopicPicture
         if (!$change instanceof RtClaimsChange) {
             throw new PeerTransportException('RT claims picture requires an RT claims change');
         }
-        return new self($change->claims);
+        return $change->picture;
     }
 
     /** @return array<string, mixed> Complete RT claims on the wire */

@@ -9,6 +9,9 @@ final class PendingPageBucket
 {
     public bool $active = true;
 
+    /** Last selected address of any attempt in this page lifetime. */
+    public int $addressRevision = 0;
+
     public readonly SignalHoldIndex $identities;
 
     /** Starts a local page cohort with no pending attempts. */

@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
+use Hilos\Core\Daemon\RtNativeRetirement;
+use Hilos\Core\Daemon\RtReplicaFreezeVisit;
+use Hilos\Core\Daemon\RtReplicaFreezeWorker;
+use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -20,6 +25,7 @@ use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Runtime\Stream\RtWorkerThawTurns;
 use Hilos\Runtime\View\Actions\Collection\HilosProbeNotesActions;
 use Hilos\Runtime\View\Actions\Item\HilosProbeNoteActions;
 use Hilos\Runtime\View\Collection\HilosProbeNotes as ViewHilosProbeNotes;
@@ -32,10 +38,12 @@ use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use LogicException;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionProperty;
 use Socket;
+use WeakReference;
 
 /** The enqueue/encoder window lives inside a tick, so these cases drive its allowances directly. */
 final class WorkerClientRtStalenessTest extends TestCase
@@ -194,6 +202,529 @@ final class WorkerClientRtStalenessTest extends TestCase
         $this->assertSame($marks, $otherObjects[0][RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
     }
 
+    public function testTheStartedCutWaitsForItsNoticeWithoutPostingAnotherPump(): void
+    {
+        $source = new WorkerClientFreezeRtContext();
+        $source->configure();
+        $source->bindStateCollectionNames();
+        Hilos::$rt = $source;
+        $text = str_repeat(self::OLD_TEXT, RtSyncStreamFrame::MAX_PART_BYTES);
+        $source->notes->add(HilosProbeNote::create(self::ROW, self::NODE, $text));
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $stream->sendSnapshot(WorkerClientFreezeRtContext::NOTES, RtSnapshotScope::whole(), announcement: 1);
+        $this->pause($client, $stream, 'started');
+        $head = $this->messages($client)[0]->frame;
+        $position = $stream->holdStartedSnapshot(WorkerClientFreezeRtContext::NOTES);
+        $this->assertSame($head->sequence, $position);
+        $stream->sendSnapshot(self::OTHER, RtSnapshotScope::whole(), announcement: 2);
+        $stream->receive(RtSyncStreamFrame::ack($head->streamId, $head->sequence, $head->part, RtSyncStreamStatus::Next));
+        $this->assertFalse($stream->pump(new RtWorkBudget()), 'Only a new fact can continue the held position');
+        $this->assertCount(1, $this->messages($client), 'Neither X nor Y uses the credit while the notice is owed');
+
+        $freeze = new WorkerRtStalenessMessageDTO(WorkerClientFreezeRtContext::NOTES, [self::ROW], self::EFFECTIVE);
+        $client->sendRtStaleness($freeze, $freeze->toJson(), replicaDeparture: true);
+        $stream->releaseStartedSnapshot($position);
+        $objects = $this->drain($client, $stream);
+        $frames = $this->messages($client);
+        $this->assertInstanceOf(WorkerRtStalenessMessageDTO::class, $frames[1]);
+        $this->assertSame($head->sequence, $frames[2]->frame->sequence);
+        $this->assertSame([WorkerClientFreezeRtContext::NOTES, self::OTHER], array_column($objects, RtSyncStreamOperation::FIELD_COLLECTION_KEY));
+        $this->assertSame([1, 2], array_column($objects, RtSyncStreamSnapshot::FIELD_ANNOUNCEMENT));
+        $this->assertSame([], $objects[0][RtSyncStreamSnapshot::FIELD_STALE_ROWS], 'A started cut keeps its original metadata on the wire');
+    }
+
+    public function testOrderedFreezeSpansOnlyCutsAfterItsThawAndKeepsBothConfirmations(): void
+    {
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $stream->sendSnapshot($notes, RtSnapshotScope::whole(), staleRows: [self::ROW => self::OLD], announcement: 1);
+        $firstWrite = new RtSyncCreatedSignalData($notes, self::ROW, [HilosProbeNote::text => 'first confirmation']);
+        $secondWrite = new RtSyncCreatedSignalData($notes, self::ROW, [HilosProbeNote::text => 'second confirmation']);
+        $thaw = new WorkerRtStalenessMessageDTO($notes, [self::ROW], null);
+        $stream->send($firstWrite);
+        $client->sendRtStaleness($thaw, $thaw->toJson());
+        $stream->sendSnapshot($notes, RtSnapshotScope::whole(), announcement: 2);
+        $freeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW], self::EFFECTIVE);
+        $client->sendRtStaleness($freeze, $freeze->toJson(), preserveThaws: true);
+        $stream->send($secondWrite);
+        $client->sendRtStaleness($thaw, $thaw->toJson());
+
+        [$before, , $after] = $this->drain($client, $stream);
+        $this->assertSame([self::ROW => self::OLD], $before[RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+        $this->assertSame([self::ROW => self::EFFECTIVE], $after[RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+        $frames = array_map(static fn (WorkerDTO $dto): int|float|null =>
+            $dto instanceof WorkerRtSyncStreamDTO ? $dto->frame->sequence : $dto->since, $this->messages($client));
+        $this->assertSame([1, 2, null, 3, self::EFFECTIVE, 4, null], $frames);
+    }
+
+    public function testAnOrdinaryFreezeDoesNotAllocateItsWholeSubsetAtAdmission(): void
+    {
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $ids = [];
+        for ($index = 0; $index < 20_000; ++$index) {
+            $ids[] = 'row-' . $index;
+        }
+        RtStaleness::mark($notes, $ids, self::OLD);
+        $freeze = new WorkerRtStalenessMessageDTO($notes, $ids, self::EFFECTIVE);
+        $message = $freeze->toJson();
+
+        $before = memory_get_usage();
+        $client->sendRtStaleness($freeze, $message, preserveThaws: true);
+        $allocated = memory_get_usage() - $before;
+
+        self::assertLessThan(64 * 1024, $allocated, 'Admission needs a revision, not a second map over every id');
+        self::assertSame([], $this->messages($client));
+
+        for ($step = 0; $step < 128 && $this->messages($client) === []; ++$step) {
+            $budget = new RtWorkBudget(1);
+            self::assertTrue($stream->pump($budget));
+            self::assertSame(1, $budget->usedSteps());
+        }
+        $prefix = $this->messages($client);
+        self::assertCount(1, $prefix);
+        self::assertInstanceOf(WorkerRtStalenessMessageDTO::class, $prefix[0]);
+        $visited = count($prefix[0]->stateIds);
+        self::assertGreaterThan(0, $visited);
+        self::assertLessThan(count($ids), $visited);
+        self::assertSame(array_slice($ids, 0, $visited), $prefix[0]->stateIds);
+    }
+
+    public function testChangingOneQueuedThawDoesNotCopyTheExactFreezeQueue(): void
+    {
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::ROW, [HilosProbeNote::text => self::OLD_TEXT]));
+        $original = $stream->outgoingRevision();
+        $ids = [self::ROW];
+        for ($index = 0; $index < 20_000; ++$index) {
+            $ids[] = 'queued-' . $index;
+        }
+        $thaw = new WorkerRtStalenessMessageDTO($notes, $ids, null);
+        $client->sendRtStaleness($thaw, $thaw->toJson());
+        $capture = new RtReplicaFreezeWorker(1, $client, $stream, $original, $stream->workerThawTurns()->capture());
+        $freeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW], self::EFFECTIVE);
+        $freezeMessage = $freeze->toJson();
+        for ($reader = 0; $reader < 2048; ++$reader) {
+            $client->sendRtStaleness($freeze, $freezeMessage, preserveThaws: true);
+        }
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::ROW, [HilosProbeNote::text => self::OLD_TEXT]));
+        $later = new WorkerRtStalenessMessageDTO($notes, [self::ROW], null);
+        $message = $later->toJson();
+
+        $before = memory_get_usage();
+        $client->sendRtStaleness($later, $message);
+        $allocated = memory_get_usage() - $before;
+
+        self::assertSame($original, $capture->queuedThawRevision($notes, self::ROW));
+        self::assertLessThan(64 * 1024, $allocated, 'One row change must not copy the shared queue');
+        $turns = $stream->workerThawTurns();
+        $history = new ReflectionProperty(RtWorkerThawTurns::class, 'history')->getValue($turns);
+        $rows = iterator_to_array($history->values());
+        self::assertCount(1, $rows);
+        self::assertCount(1, iterator_to_array($rows[0][2]->values()), 'The change is stored once for all original readers');
+    }
+
+    public function testAFreezeTakesOneThawPositionBeforeResolvingItsAffectedRows(): void
+    {
+        $turns = new RtWorkerThawTurns();
+        self::assertFalse($turns->hasQueuedThaws());
+        for ($index = 0; $index < 8192; ++$index) {
+            $turns->enqueue('unrelated-' . $index, [self::ROW], 1);
+        }
+        self::assertTrue($turns->hasQueuedThaws());
+        $capture = $turns->capture();
+        $turns->cancel('unrelated-8191', [self::ROW]);
+        self::assertNull($capture->queuedRevision(self::OTHER, self::ROW));
+        self::assertSame(1, $capture->queuedRevision('unrelated-8191', self::ROW));
+    }
+
+    public function testExactAndOrdinaryReadersKeepTheirPositionsThroughLaterThawsAndCancellation(): void
+    {
+        $client = $this->worker();
+        $client->setWorkerIndex(1);
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $turns = $stream->workerThawTurns();
+        $ready = false;
+        $stream->reserveFreezeTurn(static function () use (&$ready): bool {
+            return $ready;
+        }, static fn (): bool => true);
+        $thaw = new WorkerRtStalenessMessageDTO($notes, [self::ROW], null);
+        $thawFrame = $thaw->toJson();
+        $empty = new RtReplicaFreezeWorker(1, $client, $stream, $stream->outgoingRevision(), $turns->capture());
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $zero = new RtReplicaFreezeWorker(1, $client, $stream, $stream->outgoingRevision(), $turns->capture());
+        $ordinary = $turns->capture();
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::ROW, [HilosProbeNote::text => self::OLD_TEXT]));
+        $unrelatedThaw = new WorkerRtStalenessMessageDTO(self::OTHER, [self::ROW], null);
+        $client->sendRtStaleness($unrelatedThaw, $unrelatedThaw->toJson());
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $first = $turns->capture();
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::LATE, [HilosProbeNote::text => self::OLD_TEXT]));
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $second = $turns->capture();
+        $immediateFreeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW], self::EFFECTIVE);
+        $client->sendRtStaleness($immediateFreeze, $immediateFreeze->toJson());
+        $afterCancel = $turns->capture();
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $beforeWrite = $turns->capture();
+        $ready = true;
+        $this->drain($client, $stream);
+
+        self::assertNull($empty->queuedThawRevision($notes, self::ROW));
+        self::assertNull($zero->queuedThawRevision(self::OTHER, self::ROW));
+        self::assertTrue($empty->hasWrittenLaterThaw($notes, self::ROW));
+        self::assertFalse($empty->hasWrittenLaterThaw($notes, self::LATE));
+        self::assertSame(0, $zero->queuedThawRevision($notes, self::ROW));
+        self::assertNull($zero->queuedThawRevision($notes, self::LATE));
+        self::assertSame(0, $ordinary->queuedRevision($notes, self::ROW));
+        self::assertSame(1, $first->queuedRevision($notes, self::ROW));
+        self::assertSame(2, $second->queuedRevision($notes, self::ROW));
+        self::assertNull($afterCancel->queuedRevision($notes, self::ROW));
+        self::assertSame(1, $afterCancel->queuedRevision(self::OTHER, self::ROW));
+        self::assertSame(2, $beforeWrite->queuedRevision($notes, self::ROW));
+        self::assertNull($turns->capture()->queuedRevision($notes, self::ROW));
+        self::assertSame([[$notes, $immediateFreeze->since], [self::OTHER, null], [$notes, null]], array_map(
+            static fn (WorkerRtStalenessMessageDTO $notice): array => [$notice->collectionKey, $notice->since],
+            array_values(array_filter($this->messages($client), static fn (WorkerDTO $frame): bool => $frame instanceof WorkerRtStalenessMessageDTO)),
+        ));
+
+        $empty->finishPreparation();
+        $zero->finishPreparation();
+        unset($ordinary);
+        $stream->pump(new RtWorkBudget());
+        self::assertSame(1, $first->queuedRevision($notes, self::ROW));
+        self::assertSame(2, $second->queuedRevision($notes, self::ROW));
+        unset($first, $second, $afterCancel, $beforeWrite);
+        $history = new ReflectionProperty(RtWorkerThawTurns::class, 'history');
+        self::assertFalse($history->getValue($turns)->isEmpty());
+        $budget = new RtWorkBudget(1);
+        self::assertTrue($stream->pump($budget));
+        self::assertSame(1, $budget->usedSteps());
+        self::assertFalse($history->getValue($turns)->isEmpty());
+        $stream->pump(new RtWorkBudget());
+        self::assertTrue($history->getValue($turns)->isEmpty());
+
+        $stream->reserveFreezeTurn(static fn (): bool => false, static fn (): bool => true);
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $original = new RtReplicaFreezeWorker(1, $client, $stream, $stream->outgoingRevision(), $turns->capture());
+        $client->sendRtStaleness($immediateFreeze, $immediateFreeze->toJson());
+        $client->close();
+        $replacement = $this->worker();
+        $replacement->setWorkerIndex(1);
+        self::assertNull($original->queuedThawRevision($notes, self::ROW));
+        self::assertNull($replacement->rtSyncStream()->workerThawTurns()->capture()->queuedRevision($notes, self::ROW));
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
+        self::assertTrue($history->getValue($turns)->isEmpty());
+    }
+
+    public function testOneIssuedThawSupersedesOnlyRefusalsAlreadyWatchingTheSameLinkAndRow(): void
+    {
+        $client = $this->worker();
+        $client->setWorkerIndex(1);
+        $stream = $client->rtSyncStream();
+        $server = new ReflectionProperty(WorkerClient::class, 'workerServer')->getValue($client);
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $freeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW, self::LATE], self::EFFECTIVE);
+        $frame = $freeze->toJson();
+        $visits = [];
+        for ($index = 0; $index < 10_000; ++$index) {
+            $visit = new RtReplicaFreezeVisit($server, 1, $client, $stream, $freeze, $frame);
+            $client->watchRefusedFreezeTurn($visit);
+            $visits[] = $visit;
+        }
+        $thaw = new WorkerRtStalenessMessageDTO($notes, [self::ROW], null);
+        $thawFrame = $thaw->toJson();
+        $before = memory_get_usage();
+        $client->sendRtStaleness($thaw, $thawFrame);
+        $allocated = memory_get_usage() - $before;
+
+        $firstWrite = $visits[0]->refusedThaws[self::ROW];
+        self::assertTrue($firstWrite->written);
+        foreach ($visits as $visit) {
+            self::assertSame($firstWrite, $visit->refusedThaws[self::ROW]);
+            self::assertFalse($visit->refusedThaws[self::LATE]->written);
+        }
+        self::assertLessThan(64 * 1024, $allocated, 'An issued thaw updates one shared position, independent of visits');
+
+        $newer = new RtReplicaFreezeVisit($server, 1, $client, $stream, $freeze, $frame);
+        $client->watchRefusedFreezeTurn($newer);
+        $client->forgetRefusedFreezeTurn($visits[0]);
+        $replacement = $this->worker();
+        $replacement->setWorkerIndex(1);
+        $replacementStream = $replacement->rtSyncStream();
+        $onReplacement = new RtReplicaFreezeVisit($server, 2, $replacement, $replacementStream, $freeze, $frame);
+        $replacement->watchRefusedFreezeTurn($onReplacement);
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::ROW, [HilosProbeNote::text => self::OLD_TEXT]));
+        $client->sendRtStaleness($thaw, $thawFrame);
+        self::assertFalse($newer->refusedThaws[self::ROW]->written, 'A queued thaw does not supersede a refused freeze');
+        $this->drain($client, $stream);
+        self::assertTrue($newer->refusedThaws[self::ROW]->written);
+        self::assertFalse($onReplacement->refusedThaws[self::ROW]->written);
+        foreach (array_slice($visits, 1) as $visit) {
+            $client->forgetRefusedFreezeTurn($visit);
+        }
+        $client->forgetRefusedFreezeTurn($newer);
+        self::assertTrue(new ReflectionProperty(RtWorkerThawTurns::class, 'writes')->getValue($stream->workerThawTurns())->isEmpty());
+    }
+
+    public function testDiscardingTheQueueOrClosingTheLinkReleasesAnUnfinishedFreeze(): void
+    {
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $freeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW, self::LATE], self::EFFECTIVE);
+        foreach (['queue', 'stream', 'link'] as $boundary) {
+            $client = $this->worker();
+            $stream = $client->rtSyncStream();
+            $client->sendRtStaleness($freeze, $freeze->toJson(), preserveThaws: true);
+            self::assertTrue($stream->pump(new RtWorkBudget(1)));
+            $this->assertFreezeCaptures($client, 1);
+
+            if ($boundary === 'queue') {
+                $discard = $stream->takeUnsentWrites();
+                self::assertNotNull($discard);
+                self::assertFalse($discard());
+            } elseif ($boundary === 'stream') {
+                $stream->close();
+            } else {
+                $client->close();
+            }
+            $this->assertFreezeCaptures($client, 1);
+            while (RtNativeRetirement::hasPending()) {
+                RtNativeRetirement::advance(new RtWorkBudget(1));
+            }
+            $this->assertFreezeCaptures($client, 0);
+            self::assertSame([], $this->messages($client));
+        }
+    }
+
+    public function testPhysicalWorkerCloseRetiresStartedAndQueuedCutsOnTheProcessShare(): void
+    {
+        $source = new WorkerClientFreezeRtContext();
+        $source->configure();
+        $source->bindStateCollectionNames();
+        Hilos::$rt = $source;
+        $source->notes->add(HilosProbeNote::create(self::ROW, self::NODE, str_repeat(self::OLD_TEXT, RtSyncStreamFrame::MAX_PART_BYTES)));
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        RtStaleness::mark($notes, [self::ROW], self::OLD);
+        $original = new ReflectionProperty(RtStaleness::class, 'frozen')->getValue()[$notes];
+        for ($position = 0; $position < 3; ++$position) {
+            $stream->sendSnapshot($notes, RtSnapshotScope::whole(), staleRows: RtStaleness::cut($notes));
+        }
+        $this->pause($client, $stream, 'started');
+        self::assertCount(3, $original->reads);
+        $freeze = new WorkerRtStalenessMessageDTO($notes, [self::ROW], self::OLD);
+        $client->sendRtStaleness($freeze, $freeze->toJson(), preserveThaws: true);
+        self::assertCount(4, $original->reads);
+        RtStaleness::install($notes, []);
+
+        $client->close();
+
+        self::assertTrue($stream->isIdle());
+        self::assertCount(4, $original->reads);
+        $budget = new RtWorkBudget(1);
+        RtNativeRetirement::advanceProcessShare($budget);
+        self::assertSame(1, $budget->usedSteps());
+        self::assertGreaterThan(0, count($original->reads));
+        while (RtNativeRetirement::processHasPending()) {
+            RtNativeRetirement::advanceProcessShare(new RtWorkBudget());
+        }
+        self::assertCount(0, $original->reads);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testASparseThawQueueRetainsItsOneLiveNoticeThroughWorkerClose(bool $keepFirst): void
+    {
+        $client = $this->worker();
+        $turns = $client->rtSyncStream()->workerThawTurns();
+        $notices = [];
+        for ($position = 0; $position < RtWorkBudget::DEFAULT_STEPS * 4; ++$position) {
+            $notices[$position] = $turns->enqueue(self::OTHER, [self::ROW], $position);
+        }
+        $old = $turns->capture();
+        $first = array_key_first($notices);
+        $last = array_key_last($notices);
+        $keep = $keepFirst ? $first : $last;
+        foreach ($notices as $position => $notice) {
+            if ($position !== $keep) {
+                self::assertSame([self::ROW], $turns->take(self::OTHER, [self::ROW], $notice));
+            }
+        }
+        self::assertSame($last, $old->queuedRevision(self::OTHER, self::ROW));
+        self::assertSame($keep, $turns->capture()->queuedRevision(self::OTHER, self::ROW));
+        $queued = new ReflectionProperty(RtWorkerThawTurns::class, 'queued')->getValue($turns);
+        $backing = WeakReference::create($queued->values()->current());
+        unset($queued);
+        $client->close();
+        $budget = new RtWorkBudget(1);
+        RtNativeRetirement::advanceProcessShare($budget);
+        self::assertSame(1, $budget->usedSteps());
+        self::assertNotNull($backing->get());
+        while (RtNativeRetirement::processHasPending()) {
+            RtNativeRetirement::advanceProcessShare(new RtWorkBudget());
+        }
+        self::assertNull($old->queuedRevision(self::OTHER, self::ROW));
+        self::assertTrue($backing->get() === null);
+    }
+
+    public function testABatchedOrderedFreezePreparesSeveralThawRevisionsBeforeTheirCutsAdvance(): void
+    {
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $stream->send(new RtSyncCreatedSignalData(self::OTHER, self::ROW, [HilosProbeNote::text => 'independent']));
+        $stream->pump(new RtWorkBudget());
+        $independent = $this->messages($client)[0]->frame;
+        self::assertTrue($independent->final);
+        $answered = false;
+        $stream->afterAnswered(static function () use (&$answered): void {
+            $answered = true;
+        });
+        $stream->send(new RtSyncCreatedSignalData(
+            self::OTHER, self::ROW, [HilosProbeNote::text => str_repeat(self::OLD_TEXT, RtSyncStreamFrame::MAX_PART_BYTES)],
+        ));
+        for ($step = 0; $step < self::MAX_PASSES && count($this->messages($client)) < 2; ++$step) {
+            $stream->pump(new RtWorkBudget());
+        }
+        $prefix = $this->messages($client);
+        self::assertCount(2, $prefix);
+        $head = $prefix[1]->frame;
+        self::assertFalse($head->final);
+
+        $halves = ['early' => [], 'late' => []];
+        foreach (array_keys($halves) as $group) {
+            for ($id = 0; $id < 36; ++$id) {
+                $halves[$group][] = $group . '-' . $id;
+            }
+        }
+        $all = [...$halves['early'], ...$halves['late']];
+        $reconfirmed = $all[array_key_last($all)];
+        $source = new WorkerClientFreezeRtContext();
+        $source->configure();
+        $source->bindStateCollectionNames();
+        Hilos::$rt = $source;
+        $source->notes->add(HilosProbeNote::create($reconfirmed, self::NODE, self::OLD_TEXT));
+        $original = $source->notes[$reconfirmed]->toArray();
+        $stream->sendSnapshot($notes, RtSnapshotScope::whole(), staleRows: array_fill_keys($all, self::OLD), announcement: 1);
+        $announcement = 1;
+        foreach ($halves as $ids) {
+            foreach ($ids as $id) {
+                $stream->send(new RtSyncCreatedSignalData($notes, $id, [HilosProbeNote::text => $id]));
+            }
+            $thaw = new WorkerRtStalenessMessageDTO($notes, $ids, null);
+            $client->sendRtStaleness($thaw, $thaw->toJson());
+            $stream->sendSnapshot($notes, RtSnapshotScope::whole(), announcement: ++$announcement);
+        }
+        $lastCut = $stream->outgoingRevision();
+        RtStaleness::mark($notes, [$reconfirmed], self::OLD);
+        $freeze = new WorkerRtStalenessMessageDTO($notes, $all, self::EFFECTIVE);
+        $client->sendRtStaleness($freeze, $freeze->toJson(), preserveThaws: true);
+        self::assertTrue($stream->pump(new RtWorkBudget(1)));
+        $this->assertFreezeCaptures($client, 1);
+        $stream->receive(RtSyncStreamFrame::ack($independent->streamId, $independent->sequence, $independent->part, RtSyncStreamStatus::Applied));
+        self::assertTrue($answered);
+        $stream->receive(RtSyncStreamFrame::ack($head->streamId, $head->sequence, $head->part, RtSyncStreamStatus::Next));
+
+        $source->notes->remove($reconfirmed);
+        $source->notes->add(HilosProbeNote::create($reconfirmed, self::NODE, 'confirmed during preparation'));
+        $current = $source->notes[$reconfirmed]->toArray();
+        RtStaleness::clear($notes, [$reconfirmed]);
+        $stream->send(new RtSyncCreatedSignalData($notes, $reconfirmed, $current));
+        $laterWrite = $stream->outgoingRevision();
+        $laterThaw = new WorkerRtStalenessMessageDTO($notes, [$reconfirmed], null);
+        $client->sendRtStaleness($laterThaw, $laterThaw->toJson());
+        $stream->sendSnapshot($notes, RtSnapshotScope::whole(), announcement: 4);
+
+        for ($step = 0; $step < 8; ++$step) {
+            $budget = new RtWorkBudget(1);
+            self::assertTrue($stream->pump($budget));
+            self::assertSame(1, $budget->usedSteps());
+            self::assertCount(2, $this->messages($client), 'Fresh credit cannot send the original cut before its preparation');
+        }
+        $incoming = new RtSyncStreamEncoder(RtSyncStreamOperation::fromSignalData(
+            new RtSyncCreatedSignalData(self::OTHER, 'incoming', [HilosProbeNote::text => 'independent']), 1,
+        ));
+        $incomingId = str_repeat('a', 32);
+        $stream->receive(RtSyncStreamFrame::part($incomingId, 1, 0, true, $incoming->nextPart(new RtWorkBudget())));
+        for ($step = 0; $step < 32 && count($this->messages($client)) === 2; ++$step) {
+            $stream->pump(new RtWorkBudget(8));
+        }
+        $prefix = $this->messages($client);
+        self::assertCount(3, $prefix);
+        self::assertSame($incomingId, $prefix[2]->frame->streamId);
+        self::assertSame(RtSyncStreamStatus::Applied, $prefix[2]->frame->status);
+        $this->assertFreezeCaptures($client, 1);
+
+        for ($step = 0; $step < self::MAX_PASSES && count($this->messages($client)) === 3; ++$step) {
+            $stream->pump(new RtWorkBudget(32));
+        }
+        self::assertCount(4, $this->messages($client), 'The preceding multipart write can resume once preparation is ready');
+        $this->assertFreezeCaptures($client, 0);
+
+        $objects = $this->drain($client, $stream);
+        $cuts = array_values(array_filter($objects, static fn (array $object): bool =>
+            $object[RtSyncStreamOperation::FIELD_SIGNAL_TYPE] === RtSyncStreamSnapshot::SIGNAL_TYPE));
+        self::assertSame([1, 2, 3, 4], array_column($cuts, RtSyncStreamSnapshot::FIELD_ANNOUNCEMENT));
+        self::assertSame($lastCut, $cuts[2][RtSyncStreamOperation::FIELD_REVISION]);
+        self::assertSame([$reconfirmed => $original], $cuts[2][RtSyncStreamSnapshot::FIELD_ROWS]);
+        self::assertSame(array_fill_keys($all, self::OLD), $cuts[0][RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+        self::assertSame(array_fill_keys($halves['early'], self::EFFECTIVE), $cuts[1][RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+        $moments = array_fill_keys($all, self::EFFECTIVE);
+        $moments[$reconfirmed] = self::OLD;
+        self::assertSame($moments, $cuts[2][RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+        self::assertSame($laterWrite + 1, $cuts[3][RtSyncStreamOperation::FIELD_REVISION]);
+        self::assertSame([$reconfirmed => $current], $cuts[3][RtSyncStreamSnapshot::FIELD_ROWS]);
+        self::assertSame([], $cuts[3][RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
+
+        $messages = $this->messages($client);
+        $thaws = array_keys(array_filter($messages, static fn (WorkerDTO $dto): bool =>
+            $dto instanceof WorkerRtStalenessMessageDTO && $dto->since === null));
+        self::assertCount(3, $thaws);
+        foreach (array_values($halves) as $index => $ids) {
+            $cut = $cuts[$index + 1][RtSyncStreamOperation::FIELD_REVISION];
+            $thaw = $thaws[$index];
+            self::assertSame($ids, $messages[$thaw]->stateIds);
+            self::assertSame($cut - 1, $messages[$thaw - 1]->frame->sequence);
+            self::assertSame($cut, $messages[$thaw + 1]->frame->sequence);
+        }
+
+        $tail = array_slice($messages, -7);
+        self::assertSame([$lastCut, self::EFFECTIVE, self::EFFECTIVE, self::EFFECTIVE, $laterWrite, null, $laterWrite + 1], array_map(
+            static fn (WorkerDTO $dto): int|float|null => $dto instanceof WorkerRtSyncStreamDTO ? $dto->frame->sequence : $dto->since,
+            $tail,
+        ));
+        $after = array_slice($tail, 1, 3);
+        $recovered = [];
+        foreach ($after as $notice) {
+            self::assertInstanceOf(WorkerRtStalenessMessageDTO::class, $notice);
+            self::assertSame(self::EFFECTIVE, $notice->since);
+            array_push($recovered, ...$notice->stateIds);
+        }
+        self::assertSame($all, $recovered);
+    }
+
+    /**
+     * @param WorkerClient $client Physical link that owns the pending thaw reads
+     * @param int $count Number of ordinary notices that still hold their captures
+     */
+    private function assertFreezeCaptures(WorkerClient $client, int $count): void
+    {
+        $notes = WorkerClientFreezeRtContext::NOTES;
+        $marks = new ReflectionProperty(RtStaleness::class, 'frozen')->getValue();
+        $thaws = new ReflectionProperty(RtWorkerThawTurns::class, 'captures')->getValue($client->rtSyncStream()->workerThawTurns());
+        self::assertCount($count, $marks[$notes]->reads ?? []);
+        self::assertCount($count, $thaws);
+    }
+
     /** @return WorkerClient Real sender on a socket pair; all stream work waits for the case */
     private function worker(): WorkerClient
     {
@@ -294,7 +825,7 @@ final class WorkerClientRtStalenessTest extends TestCase
             $messages = $this->messages($client);
             while ($read < count($messages)) {
                 $dto = $messages[$read++];
-                if (!$dto instanceof WorkerRtSyncStreamDTO) {
+                if (!$dto instanceof WorkerRtSyncStreamDTO || $dto->frame->isAnswer()) {
                     continue;
                 }
                 $part = $dto->frame;
@@ -320,6 +851,16 @@ final class WorkerClientRtStalenessTest extends TestCase
 /** Minimal roster; the test creates no agents. */
 final class WorkerClientFreezeAgentManager extends AgentManagerDaemon
 {
+    /**
+     * @param RtSyncStreamOperation $operation Independent worker write
+     * @param Closure(bool, ?SignalDispatch): void $settled Acknowledgement for the write
+     * @param ?SignalDispatch $origin Causal dispatch of the worker write, when present
+     */
+    public function handleWorkerRtSyncStream(RtSyncStreamOperation $operation, Closure $settled, ?SignalDispatch $origin = null): void
+    {
+        $settled(true, $origin);
+    }
+
     /**
      * @param string $agentType Unused agent type
      * @param ?string $agentIndex Unused instance

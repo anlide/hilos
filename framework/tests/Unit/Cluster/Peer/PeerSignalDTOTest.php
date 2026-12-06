@@ -5,16 +5,21 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -55,6 +60,32 @@ final class PeerSignalDTOTest extends TestCase
         $this->assertSame(SignalSource::AGENT, $parsed->signal->signalSource->getSource());
         $this->assertSame('chat_message', $parsed->signal->signalName->getName());
         $this->assertSame(['text' => 'hi'], $parsed->signal->data->toArray());
+        self::assertArrayNotHasKey('pageAdmissionId', $fields);
+    }
+
+    public function testPageAdmissionRoundTripsInBothPeerWrappers(): void
+    {
+        $request = new WebSocketPageSubscribeSignalDTO('browser-key', 'products', deliveryId: 'request-1');
+        $subscription = new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET),
+            new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName('products'),
+            $request,
+        );
+        $control = new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
+            new WebSocketSignalData(new PageResubscribeSignalData('products', []), targetAcceptKey: 'browser-key'),
+        );
+        $sent = new PeerSignalDTO('node-A', 'node-B', 'products_agent', null, $subscription, pageAdmissionId: 'opening-1');
+        $returned = new PeerClientSignalDTO('node-B', 'node-A', 'browser-key', $control, 'request-1', pageAdmissionId: 'opening-1');
+
+        self::assertSame($subscription->toArray(), $sent->toArray()['signal']);
+        self::assertEquals($control->toArray(), $returned->toArray()['signal']);
+        self::assertSame($sent->toArray(), PeerDTO::fromWire($sent->toJson())->toArray());
+        self::assertSame($returned->toJson(), PeerDTO::fromWire($returned->toJson())->toJson());
+        self::assertArrayNotHasKey('pageAdmissionId', (new PeerClientSignalDTO('node-B', 'node-A', 'browser-key', $control))->toArray());
     }
 
     public function testAForwardedWebSocketActionPreservesNumericTypes(): void

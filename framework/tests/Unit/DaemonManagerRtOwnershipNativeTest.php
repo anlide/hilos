@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\Daemon\SignalDispatch;
 use Closure;
 use Hilos\Cluster\ClientMesh;
@@ -317,7 +319,7 @@ final class DaemonManagerRtOwnershipNativeTest extends TestCase
         Hilos::$sr->queueRtSyncSignal(SignalConstants::RT_SYNC_UPDATED,
             new RtSyncUpdatedSignalData(OwnershipNativeRuntime::NAMED, 'a', ['text' => 'delivered']));
         $this->invoke('runGuardedIteration', microtime(true));
-        self::assertSame(['connections', 'ownership', 'offer', 'interest', 'missing', 'dispatch'], $this->manager->order);
+        self::assertSame(['connections', 'ownership', 'interest', 'missing', 'offer', 'dispatch'], $this->manager->order);
         self::assertSame(['a' => ['id' => 'a', 'owner' => 'owner', 'text' => 'Ada']], $this->peer->snapshots[1]->rows);
         self::assertFalse($this->get('shouldExit'), 'The actual manager guard completed');
     }
@@ -414,7 +416,7 @@ final class DaemonManagerRtOwnershipNativeTest extends TestCase
         $this->dispatch();
         self::assertSame([], $this->peer->snapshots, 'A late peer does not invent a local ownership change');
         self::assertCount(1, $this->peer->claims, 'The publisher starts from the current reports');
-        $this->manager->handOverRtSnapshots('remote');
+        $this->manager->answerSourceInterest($this->peer->session, [OwnershipNativeRuntime::NAMED], 1);
         self::assertEquals([new OwnershipNativeSnapshot('local', OwnershipNativeRuntime::NAMED,
             ['a' => ['id' => 'a', 'owner' => 'owner', 'text' => 'Ada']], ['a'])], $this->peer->snapshots);
         self::assertCount(1, $this->peer->claims);
@@ -507,11 +509,12 @@ final class DaemonManagerRtOwnershipNativeTest extends TestCase
             RtTruthSourceRegistry::registerDaemon($collection);
         }
         $this->loop = new EventLoop();
-        $this->manager = new OwnershipNativeManager();
-        $this->peer = $this->manager->mesh;
+        $peerServer = new PeerServer('127.0.0.1', 0, NodeIdentity::of('local', 'Local', NodeRole::Master, []), [],
+            PeerTestTls::unread(), PeerTestMarkers::shared());
+        $this->peer = new OwnershipNativePeer(new PeerNodeSession($peerServer, 'remote', '0000000000000001', 'start', static fn () => null));
+        $this->manager = new OwnershipNativeManager($this->peer);
         $this->set('eventLoop', $this->loop);
-        $this->set('servers', [new PeerServer('127.0.0.1', 0, NodeIdentity::of('local', 'Local', NodeRole::Master, []), [],
-            PeerTestTls::unread(), PeerTestMarkers::shared())]);
+        $this->set('servers', [$peerServer]);
         $this->invoke('attachRtOwnershipEventLoop');
     }
 
@@ -607,13 +610,10 @@ final class OwnershipNativeManager extends DaemonManager
     /** @var list<string> Actual main-phase invocation order */
     public array $order = [];
 
-    public readonly OwnershipNativePeer $mesh;
-
     /** Ordinary manager with an in-memory outbound port beside its actual registered source. */
-    public function __construct()
+    public function __construct(private readonly OwnershipNativePeer $mesh)
     {
         parent::__construct();
-        $this->mesh = new OwnershipNativePeer();
     }
 
     /** @param ?RtSyncMesh $mesh Actual registered peer */
@@ -634,19 +634,23 @@ final class OwnershipNativeManager extends DaemonManager
 
     /**
      * @param ?RtSyncMesh $mesh Actual registered snapshot port
-     * @param string $nodeId Original handover addressee
+     * @param PeerNodeSession $session Original hand-over addressee
      * @param ?list<string> $onlyCollectionKeys The collections whose areas go, or null for every collection
-     * @param ?int $answering Number of the node's announcement the hand-over answers, or null when it answers none
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
     protected function sendRtSnapshotsToNode(
         ?RtSyncMesh $mesh,
-        string $nodeId,
+        PeerNodeSession $session,
         ?array $onlyCollectionKeys = null,
-        ?int $answering = null,
         ?SignalDispatch $origin = null,
     ): void {
-        parent::sendRtSnapshotsToNode($mesh === null ? null : $this->mesh, $nodeId, $onlyCollectionKeys, $answering, $origin);
+        parent::sendRtSnapshotsToNode($mesh === null ? null : $this->mesh, $session, $onlyCollectionKeys, $origin);
+    }
+
+    protected function serveRtInterest(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, array $collections, ?int $version, ?int $repairId, ?SignalDispatch $origin,
+    ): void {
+        parent::serveRtInterest($mesh === null ? null : $this->mesh, $session, $collections, $version, $repairId, $origin);
     }
 
     /** @param ?ClientMesh $mesh Connection announcement port */
@@ -739,11 +743,22 @@ final class OwnershipNativeWorkers extends WorkerServer
 
 final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
 {
-    /**
-     * @param string $nodeId Node whose announcement is answered
-     * @param int $announcement Number of the announcement
-     */
-    public function sendSourceInterestAnswered(string $nodeId, int $announcement): void
+    public function __construct(public readonly PeerNodeSession $session)
+    {
+    }
+
+    public function streamRtSnapshotToSession(
+        PeerNodeSession $session, string $collectionKey, RtSnapshotScope $scope, bool $partialOwner, ?SignalDispatch $origin = null,
+    ): PeerSendAdmission {
+        $this->streamRtSnapshotToNode($session->nodeId, $collectionKey, $scope, $partialOwner, $origin);
+        return PeerSendAdmission::Accepted;
+    }
+
+    public function sendSourceInterestAnswered(PeerNodeSession $session, int $version, array $refusedCollections): void
+    {
+    }
+
+    public function sendRtRepairAnswered(PeerNodeSession $session, int $repairId, bool $refused): void
     {
     }
 
@@ -755,10 +770,10 @@ final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
     /** @var ?Closure(): void Actual snapshot publication observation */
     public ?Closure $snapshotSeen = null;
 
-    /** @return list<string> One established peer */
-    public function linkedNodeIds(): array
+    /** @return list<PeerNodeSession> One established peer */
+    public function rtSnapshotSessions(): array
     {
-        return ['remote'];
+        return [$this->session];
     }
 
     /**
@@ -823,10 +838,10 @@ final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
     }
 
     /**
-     * @param string $nodeId Peer
+     * @param PeerNodeSession $session Peer session
      * @param list<string> $collectionKeys Requested sources
      */
-    public function sendRtSnapshotQueryToNode(string $nodeId, array $collectionKeys): void
+    public function sendRtSnapshotQueryToNode(PeerNodeSession $session, array $collectionKeys): void
     {
     }
 
@@ -836,12 +851,12 @@ final class OwnershipNativePeer implements RtSyncMesh, RtClaimMesh
     }
 
     /**
-     * @param string $nodeId Peer
+     * @param PeerNodeSession $session Peer session
      * @param ?string $originNodeId Original writer
      * @param string $collectionKey Source
      * @param array<string, array<string, mixed>> $rows Actual offered copies
      */
-    public function sendRtReplicaOfferToNode(string $nodeId, ?string $originNodeId, string $collectionKey, array $rows): void
+    public function sendRtReplicaOfferToNode(PeerNodeSession $session, ?string $originNodeId, string $collectionKey, array $rows): void
     {
     }
 }

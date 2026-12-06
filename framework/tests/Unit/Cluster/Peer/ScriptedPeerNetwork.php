@@ -69,6 +69,7 @@ final class ScriptedPeerNetwork
      * @param ?SignalRouter $router Router for this incarnation
      * @param ?RtContext $rt Runtime for this incarnation
      * @param ?Closure(): int $requestNowMs Request clock for this node
+     * @param ?Closure(): float $rtSnapshotNow Monotonic RT answer clock for this node
      */
     public function addNode(
         string $nodeId,
@@ -77,11 +78,12 @@ final class ScriptedPeerNetwork
         ?SignalRouter $router = null,
         ?RtContext $rt = null,
         ?Closure $requestNowMs = null,
+        ?Closure $rtSnapshotNow = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
-        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs);
+        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow);
     }
 
     /**

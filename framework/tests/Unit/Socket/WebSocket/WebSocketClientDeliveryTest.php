@@ -9,6 +9,7 @@ use Closure;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
+use Hilos\Core\Daemon\BrowserDeliveryAdmission;
 use Hilos\Core\Daemon\ConnectionDropper;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Http\RequestQueryParams;
@@ -935,10 +936,10 @@ final class DeliveryTestClient extends WebSocketClient
         $this->acceptKey = 'delivery-' . spl_object_id($this);
     }
 
-    public function sendDeliveryFrame(DeliveryFrame $frame): void
+    public function admitDeliveryFrame(DeliveryFrame $frame): BrowserDeliveryAdmission
     {
         $this->prepared[] = $frame;
-        parent::sendDeliveryFrame($frame);
+        return parent::admitDeliveryFrame($frame);
     }
 
     /** @return int Bytes the outbound cap is held against */

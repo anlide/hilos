@@ -17,6 +17,7 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Collection\HilosProbeNotes;
 use Hilos\Runtime\State\Item\HilosProbeNote;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
+use Hilos\Runtime\Stream\RtSyncStreamEncoder;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
@@ -26,6 +27,7 @@ use Hilos\Runtime\View\Actions\Item\HilosProbeNoteActions;
 use Hilos\Runtime\View\Collection\HilosProbeNotes as ViewHilosProbeNotes;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * A snapshot of a collection travels as an operation of the ordinary RT stream: cut where the
@@ -121,6 +123,66 @@ final class RtSyncStreamSnapshotTest extends TestCase
         $this->exchange($sender, $this->receiver());
 
         $this->assertSame([5, null], $this->announcements);
+    }
+
+    public function testAddingOneMarkLeavesTheSharedBaseAllocatedOnlyOnce(): void
+    {
+        $this->mounted();
+        $base = [];
+        for ($index = 0; $index < 20_000; ++$index) {
+            $base['row-' . $index] = 1000.5;
+        }
+        $snapshot = RtSyncStreamSnapshot::cut(1, SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole(), null, false, $base);
+
+        $before = memory_get_usage();
+        $snapshot->includeStaleRows(['one-more' => 2000.5]);
+        $allocated = memory_get_usage() - $before;
+
+        $this->assertLessThan(64 * 1024, $allocated, 'A single mark must fit without allocating a second copy of the large map');
+        $this->assertArrayNotHasKey('one-more', $base);
+        $this->assertSame(2000.5, $snapshot->staleRows()['one-more']);
+
+        $encoder = new RtSyncStreamEncoder($snapshot);
+        $budget = new RtWorkBudget();
+        $this->assertNull($encoder->nextPart($budget), 'A large map takes more than one allowance to reach even its first part');
+        $this->assertSame(RtWorkBudget::DEFAULT_STEPS, $budget->usedSteps());
+    }
+
+    public function testTheEncoderRestartsBothMarkSetsWithinBudgetBeforeTheFirstPart(): void
+    {
+        $this->mounted();
+        $base = [];
+        $additional = [];
+        for ($index = 0; $index < 240; ++$index) {
+            $base['base-' . $index] = 1000.5;
+            $additional['new-' . $index] = 2000.5;
+        }
+        $snapshot = RtSyncStreamSnapshot::cut(1, SnapshotStreamRtContext::NOTES, RtSnapshotScope::whole(), null, false, $base, 7);
+        $snapshot->includeStaleRows($additional);
+        $encoder = new RtSyncStreamEncoder($snapshot);
+        $buffer = new ReflectionProperty(RtSyncStreamEncoder::class, 'buffer');
+        for ($pass = 0; $pass < 64 && !str_contains($buffer->getValue($encoder), '"new-0":'); ++$pass) {
+            $budget = new RtWorkBudget(8);
+            $this->assertNull($encoder->nextPart($budget), 'No part leaves while the pass is still visiting marks');
+            $this->assertSame(8, $budget->usedSteps());
+        }
+        $this->assertStringContainsString('"new-0":2000.5', $buffer->getValue($encoder));
+        $this->assertStringNotContainsString('"new-239":', $buffer->getValue($encoder));
+
+        $changed = ['base-0' => 3000.5, 'new-0' => 4000.5, 'last' => 5000.5];
+        $snapshot->includeStaleRows($changed);
+        $part = null;
+        for ($passes = 1; $passes <= 64 && $part === null; ++$passes) {
+            $part = $encoder->nextPart(new RtWorkBudget(8));
+        }
+        $this->assertGreaterThan(intdiv(count($base) + count($additional), 8), $passes);
+        $this->assertNotNull($part);
+        $this->assertTrue($encoder->isFinished());
+        $this->assertSame(1, substr_count($part, '"base-0":'));
+        $this->assertSame(1, substr_count($part, '"new-0":'));
+        $decoded = json_decode($part, true, flags: JSON_THROW_ON_ERROR);
+        $this->assertSame(7, $decoded[RtSyncStreamSnapshot::FIELD_ANNOUNCEMENT]);
+        $this->assertSame(array_replace($base, $additional, $changed), $decoded[RtSyncStreamSnapshot::FIELD_STALE_ROWS]);
     }
 
     /**

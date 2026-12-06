@@ -900,6 +900,24 @@ final class SubscriptionRegistry
         return $this->pages;
     }
 
+    /** @return int Last admitted page registration incarnation */
+    public function pageSubscriptionWatermark(): int
+    {
+        return $this->subscriptionSequence;
+    }
+
+    /**
+     * @param string $acceptKey Connection of one original pending request
+     * @param int $through Last admission visible when the stop was reported
+     * @return ?PageSubscription Original registration if it has not changed since that report
+     */
+    public function pageSubscriptionThrough(string $acceptKey, int $through): ?PageSubscription
+    {
+        $generation = $this->pageGenerations[$acceptKey] ?? null;
+
+        return $generation !== null && $generation <= $through ? $this->pages[$acceptKey] : null;
+    }
+
     /**
      * @param string $agentType Serving agent type
      * @param ?string $agentIndex Serving agent index, or null for an unindexed agent

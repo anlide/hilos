@@ -30,10 +30,12 @@ use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -254,6 +256,57 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
             $this->assertTrue(SourceInterestRegistry::isReady(SourceChange::KIND_RT, self::COLLECTION));
             $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO(self::COLLECTION, [self::SNAPSHOT_ROW], null));
             $this->assertNull(RtStaleness::staleSince(self::COLLECTION, self::SNAPSHOT_ROW), 'An ordinary subsequent thaw still clears the mark');
+        } finally {
+            $guard->setValue($worker, false);
+            Hilos::$rt = $previousRt;
+        }
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAFreezeInsideAMultipartSnapshotSurvivesItsPublication(bool $parked): void
+    {
+        $previousRt = Hilos::$rt;
+        Hilos::$rt = null;
+        $worker = new WorkerRtStalenessDeliveryTestManager();
+        $guard = new ReflectionProperty(WorkerManager::class, 'rtPassRunning');
+        try {
+            SourceInterestRegistry::register(SourceChange::KIND_RT, self::COLLECTION, SourceConsumer::agent('unit_rt_staleness:1'));
+            self::reported($worker);
+            $master = $this->master($parts);
+            $marks = [self::SNAPSHOT_ROW => self::FROZE_AT];
+            for ($row = 0; $row < 300; ++$row) {
+                $marks[str_repeat('x', 55) . $row] = self::FROZE_AT;
+            }
+            $master->sendSnapshot(self::COLLECTION, RtSnapshotScope::whole(), staleRows: $marks, announcement: self::REPORT);
+            $this->assertCount(1, $parts);
+            $first = array_shift($parts);
+            $this->assertFalse($first->final);
+            $guard->setValue($worker, true);
+            $head = new WorkerRtSyncStreamDTO($first);
+            $notice = new WorkerRtStalenessMessageDTO(self::COLLECTION, [self::SNAPSHOT_ROW, 'newly frozen'], self::FROZE_LATER);
+            if ($parked) {
+                $held = new ReflectionProperty(WorkerManager::class, 'heldForRtSyncStream');
+                $held->setValue($worker, [$head]);
+                $this->assertTrue(new ReflectionMethod(WorkerManager::class, 'waitsForRtSyncStream')->invoke($worker, $notice));
+                $held->setValue($worker, [$head, $notice]);
+                $next = new ReflectionMethod(WorkerManager::class, 'nextDaemonMessage');
+                $this->assertSame($head, $next->invoke($worker));
+                $worker->handleDaemonMessage($head);
+                $this->assertSame($notice, $next->invoke($worker), 'The parked notice goes through while its snapshot still needs parts');
+            } else {
+                $worker->handleDaemonMessage($head);
+            }
+            $worker->handleDaemonMessage($notice);
+            $guard->setValue($worker, false);
+            $this->deliver($worker, $parts);
+            $master->receive(RtSyncStreamFrame::ack($first->streamId, $first->sequence, $first->part, RtSyncStreamStatus::Next));
+            $this->assertCount(1, $parts);
+            $this->assertTrue($parts[0]->final);
+            $this->deliver($worker, $parts);
+            $this->assertTrue(SourceInterestRegistry::isReady(SourceChange::KIND_RT, self::COLLECTION));
+            $this->assertSame(self::FROZE_AT, RtStaleness::staleSince(self::COLLECTION, self::SNAPSHOT_ROW));
+            $this->assertSame(self::FROZE_LATER, RtStaleness::staleSince(self::COLLECTION, 'newly frozen'));
         } finally {
             $guard->setValue($worker, false);
             Hilos::$rt = $previousRt;

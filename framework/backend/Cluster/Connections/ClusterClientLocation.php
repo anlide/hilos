@@ -82,6 +82,15 @@ final class ClusterClientLocation implements ClientLocation
     }
 
     /**
+     * @param string $acceptKey Key from a peer's connection picture
+     * @return ?string Node currently reporting the socket in its picture
+     */
+    public function announcingNode(string $acceptKey): ?string
+    {
+        return $this->nodeByAcceptKey[$acceptKey] ?? null;
+    }
+
+    /**
      * Names the accept keys the index attributes to other nodes. An agent starting
      * on this node must keep their connection rows during roster reconciliation.
      *

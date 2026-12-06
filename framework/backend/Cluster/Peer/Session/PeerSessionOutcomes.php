@@ -97,11 +97,7 @@ final class PeerSessionOutcomes
                 $this->cursors->dequeue();
             }
             if (!$this->terminal && $reply !== null && $frame->outcome === DeliveryOutcome::NotDelivered) {
-                try {
-                    ($reply->refuse)($cursor->end->nodeId, $cursor->leaderId);
-                } catch (Throwable $failure) {
-                    Logger::warning("Peer frame refusal failed for {$cursor->end->nodeId}: {$failure->getMessage()}");
-                }
+                $reply->reportUnwritten($cursor->end->nodeId, $cursor->leaderId);
             }
             foreach ($this->listeners as $listener) {
                 if ($this->terminal) {

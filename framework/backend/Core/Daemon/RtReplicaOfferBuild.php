@@ -7,6 +7,7 @@ namespace Hilos\Core\Daemon;
 use Closure;
 use Generator;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\RtSyncMesh;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -39,26 +40,28 @@ final class RtReplicaOfferBuild
      * No SQL or shared runtime state: all progress belongs to this master's existing effect FIFO.
      *
      * @param RtSyncMesh $mesh Original transport
-     * @param string $nodeId Original asker
+     * @param PeerNodeSession $session Exact session that asked
      * @param RtSourceReports $claims Immutable claim values at admission
      * @param RtReplicaOriginMap $origins Canonical row origins
      * @param iterable<?RtSnapshotRead> $sources Source visits in request order, including duplicates and excluded names
      * @param RtWorkScheduler $work RT pass of the master FIFO portion this build's steps run in
      * @param ?Closure(): bool $route Route captured when the query entered the FIFO, absent for immediate capture
+     * @param bool $acceptedQuery Whether the build answers the current query in the source FIFO
      */
     public function __construct(
         RtSyncMesh $mesh,
-        private readonly string $nodeId,
+        private readonly PeerNodeSession $session,
         private readonly RtSourceReports $claims,
         RtReplicaOriginMap $origins,
         private readonly iterable $sources,
         private readonly RtWorkScheduler $work,
         ?Closure $route = null,
+        private readonly bool $acceptedQuery = false,
     ) {
         $this->mesh = WeakReference::create($mesh);
         $this->origins = WeakReference::create($origins);
         $this->originCutoff = $origins->admissionCutoff();
-        $this->route = $route ?? ($mesh instanceof PeerServer ? $mesh->nodeRouteGuard($nodeId) : static fn(): bool => true);
+        $this->route = $route ?? ($mesh instanceof PeerServer ? $mesh->sourceInterestSessionGuard($session) : static fn (): bool => true);
     }
 
     /**
@@ -77,8 +80,16 @@ final class RtReplicaOfferBuild
     public function delivery(): Generator
     {
         yield;
+        if (!($this->route)()) {
+            return;
+        }
         $plan = $this->claims->plan();
-        yield from $plan->build();
+        foreach ($plan->build() as $_) {
+            if (!($this->route)()) {
+                return;
+            }
+            yield;
+        }
         foreach ($this->sources as $source) {
             if ($this->mesh->get() === null || !($this->route)()) {
                 $source?->export->cancel();
@@ -127,7 +138,7 @@ final class RtReplicaOfferBuild
                 continue;
             }
             if ($ownRows !== [] && ($this->route)()) {
-                $this->mesh->get()?->sendRtReplicaOfferToNode($this->nodeId, null, $source->collectionKey, $ownRows);
+                $this->sendOffer(null, $source->collectionKey, $ownRows);
             }
             yield;
             foreach ($replicaRows as $origin => $rows) {
@@ -135,9 +146,24 @@ final class RtReplicaOfferBuild
                     return;
                 }
                 // PHP turns digit-like origin keys into integers; the wire still names a string.
-                $this->mesh->get()?->sendRtReplicaOfferToNode($this->nodeId, (string)$origin, $source->collectionKey, $rows);
+                $this->sendOffer((string)$origin, $source->collectionKey, $rows);
                 yield;
             }
+        }
+    }
+
+    /**
+     * @param ?string $origin Node that wrote the group, or null for local ownership
+     * @param string $collectionKey Collection containing the group
+     * @param array<string, array<string, mixed>> $rows Whole group to offer
+     */
+    private function sendOffer(?string $origin, string $collectionKey, array $rows): void
+    {
+        $mesh = $this->mesh->get();
+        if ($mesh instanceof PeerServer) {
+            $mesh->sendRtReplicaOfferToNode($this->session, $origin, $collectionKey, $rows, $this->acceptedQuery);
+        } else {
+            $mesh?->sendRtReplicaOfferToNode($this->session, $origin, $collectionKey, $rows);
         }
     }
 }

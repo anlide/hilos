@@ -28,9 +28,12 @@ use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
+use Hilos\Core\Daemon\BrowserDeliveryAdmission;
 use Hilos\Core\Daemon\ConnectionDropper;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\PageConnectionIdentity;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Core\Daemon\ProtectedModeAdmissionRecorder;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -291,6 +294,15 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** Latest admitted page intent, retained after its completion for the lifetime of this socket. */
     private ?string $latestPageDeliveryId = null;
 
+    /** @var array<string, PageReturnAdmission> Pending requests and the last request, keyed by peer admission */
+    private array $pageReturnAdmissions = [];
+
+    /** @var array<string, string> Pending request token to its current peer page admission */
+    private array $pageReturnIds = [];
+
+    /** Exact peer return authority of a synthetic subscribe for the same socket opening. */
+    private ?PageReturnAdmission $syntheticPageReturnAdmission = null;
+
     /** The accepted control may outlive its retired page token until a new request or leave. */
     private ?string $recoveryPage = null;
 
@@ -310,6 +322,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** This socket lost a scoped answer and needs a new one when its RT row is confirmed. */
     private bool $pageDeliveryIdentityLost = false;
+
+    private ?PageConnectionIdentity $pageConnectionIdentity = null;
 
     /** Only the terminal refusal may publish once the current attempt has expired. */
     private ?string $expiredPageDeliveryScope = null;
@@ -1827,6 +1841,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     {
         if ($this->pageDeliveryIdentity !== null && !$this->hasCurrentPageDeliveryIdentity()) {
             $this->pageDeliveryIdentityLost = true;
+            $this->clearPageReturnAdmissions();
         }
     }
 
@@ -1898,25 +1913,54 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param DeliveryFrame $frame Shared prepared application text
      * @throws InvalidStateException When handshake not completed
      * @throws InvalidFormatException When the effective window or a merged envelope is invalid
-     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     public function sendDeliveryFrame(DeliveryFrame $frame): void
+    {
+        $this->admitDeliveryFrame($frame);
+    }
+
+    /**
+     * @param DeliveryFrame $frame Exact addressed application outcome
+     * @return BrowserDeliveryAdmission Whether this socket took ownership and armed its next portion
+     * @throws InvalidStateException When the socket handshake has not completed
+     * @throws InvalidFormatException When the delivery window or merged envelope refuses admission
+     */
+    public function admitDeliveryFrame(DeliveryFrame $frame): BrowserDeliveryAdmission
     {
         // Check if handshake is completed
         if (!$this->handshakeCompleted) {
             throw new InvalidStateException("Cannot send frame: WebSocket handshake not completed");
         }
         if ($this->shouldClose || $this->terminalCloseFrame !== null) {
-            return;
+            return BrowserDeliveryAdmission::Ended;
         }
         $authority = $frame->recovery ? $this->recoveryDeliveryId() : $this->pagePublicationScope();
         if ($frame->pageDeliveryId !== null && $frame->pageDeliveryId !== $authority) {
-            return;
+            return BrowserDeliveryAdmission::Ended;
         }
 
         $this->effectiveDeliveryQueue()->enqueue($frame, $this->deliveryNowMs());
+        return $this->finishFrameAdmission();
+    }
+
+    /** @return BrowserDeliveryAdmission Socket ownership after the admitted frame is counted against the cap */
+    private function finishFrameAdmission(): BrowserDeliveryAdmission
+    {
         $this->enforceOutboundCap();
-        $this->rearmSocketWork();
+        return $this->shouldClose ? BrowserDeliveryAdmission::Ended : $this->wakeAcceptedSocketWork();
+    }
+
+    /** @return BrowserDeliveryAdmission Wake state of an operation already owned by this socket */
+    private function wakeAcceptedSocketWork(): BrowserDeliveryAdmission
+    {
+        try {
+            $this->rearmSocketWork();
+            return BrowserDeliveryAdmission::Accepted;
+        } catch (EventLoopException) {
+            // The guarded client portion retries the deadline and owns failure if it still cannot arm.
+            $this->markReady();
+            return BrowserDeliveryAdmission::AcceptedNeedsWake;
+        }
     }
 
     /**
@@ -1943,13 +1987,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param string $page Page holding the matching request
      * @param string $deliveryId Token whose terminal outcome was already decided
      * @throws InvalidFormatException When the effective delivery window is not positive
-     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     private function finishDelivery(string $page, string $deliveryId): void
     {
+        $queue = $this->effectiveDeliveryQueue();
         $this->forgetDeliveryRequest($page, $deliveryId);
-        $this->effectiveDeliveryQueue()->completeDelivery($deliveryId, $this->deliveryNowMs());
-        $this->rearmSocketWork();
+        $queue->completeDelivery($deliveryId, $this->deliveryNowMs());
+        $this->wakeAcceptedSocketWork();
     }
 
     /**
@@ -1957,7 +2001,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      *
      * @param string $page Page waiting for the terminal answer
      * @param string $deliveryId Original subscription token
-     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     public function releasePageDeliveryHold(string $page, string $deliveryId): void
     {
@@ -1967,7 +2010,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 $this->remotePageHandoffExpiry = null;
             }
             $this->deliveryQueue?->completeDelivery($deliveryId, $this->deliveryNowMs());
-            $this->rearmSocketWork();
+            $this->wakeAcceptedSocketWork();
         }
     }
 
@@ -2014,6 +2057,76 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     }
 
     /**
+     * @param string $page Addressed page
+     * @return ?string Exact live opening, including after the first request completed
+     */
+    public function pageOpeningId(string $page): ?string
+    {
+        return $this->subscribedPage === $page ? $this->subscriptionDeliveryId : null;
+    }
+
+    /**
+     * @param PageReturnAdmission $admission Return authority of the selected remote dispatch
+     */
+    public function rememberPageReturnAdmission(PageReturnAdmission $admission): void
+    {
+        $this->notePageReturnIdentityChanged();
+        if ($admission->deliveryId === null) {
+            $this->syntheticPageReturnAdmission = $admission;
+        } else {
+            $this->forgetPageReturnAdmission($admission->deliveryId);
+            $this->pageReturnIds[$admission->deliveryId] = $admission->peer->id;
+            $this->pageReturnAdmissions[$admission->peer->id] = $admission;
+        }
+    }
+
+    /**
+     * @param ?string $deliveryId Exact pending request, or null for a return beyond the token boundary
+     * @param ?string $admissionId Optional specified admission identifying a synthetic return
+     * @return ?PageReturnAdmission Original admission retained on this opening
+     */
+    public function pageReturnAdmission(?string $deliveryId, ?string $admissionId = null): ?PageReturnAdmission
+    {
+        $this->notePageReturnIdentityChanged();
+        if ($deliveryId === null && $admissionId !== null) {
+            $admission = $this->syntheticPageReturnAdmission?->peer->id === $admissionId
+                ? $this->syntheticPageReturnAdmission : ($this->pageReturnAdmissions[$admissionId] ?? null);
+        } else {
+            $deliveryId ??= $this->latestPageDeliveryId;
+            $id = $deliveryId === null ? null : ($this->pageReturnIds[$deliveryId] ?? null);
+            $admission = $id === null ? null : $this->pageReturnAdmissions[$id];
+        }
+        return $admission?->matchesIdentity($this->acceptKey) === true ? $admission : null;
+    }
+
+    /**
+     * @return PageConnectionIdentity Stable evidence for as long as both identity sources stay the same
+     */
+    public function pageConnectionIdentity(): PageConnectionIdentity
+    {
+        $handoff = PageHandoffIdentity::current($this->acceptKey);
+        $browser = Hilos::$browser?->connectionIdentity($this->acceptKey);
+        $current = $this->pageConnectionIdentity;
+        if ($current === null || $current->handoff != $handoff || $current->browser != $browser) {
+            $this->pageConnectionIdentity = new PageConnectionIdentity($handoff, $browser);
+        }
+        return $this->pageConnectionIdentity;
+    }
+
+    /** Retire the opening's admissions when its connection source ceases to confirm the same identity. */
+    public function notePageReturnIdentityChanged(): void
+    {
+        if ($this->pageConnectionIdentity !== null) {
+            $this->pageConnectionIdentity();
+        }
+        $lastId = array_key_last($this->pageReturnAdmissions);
+        $admission = $this->syntheticPageReturnAdmission ?? ($lastId === null ? null : $this->pageReturnAdmissions[$lastId]);
+        if ($admission !== null && !$admission->matchesIdentity($this->acceptKey)) {
+            $this->clearPageReturnAdmissions();
+        }
+    }
+
+    /**
      * Retire the page authority while admitting the one recovery control that replaces it.
      *
      * @param string $page Page leaving its current authority
@@ -2021,13 +2134,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param DeliveryFrame $frame Prepared page_resubscribe control with the ordinary browser payload
      * @throws InvalidStateException When the socket handshake is incomplete
      * @throws InvalidFormatException When the effective window or a merged envelope is invalid
-     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     public function sendPageRecovery(string $page, string $deliveryId, DeliveryFrame $frame): void
     {
-        if (!$this->isLatestPageDelivery($deliveryId) || $this->recoveryPage !== null) {
+        if (!$this->isLatestPageDelivery($deliveryId) || $this->recoveryPage !== null
+            || $this->shouldClose || $this->terminalCloseFrame !== null) {
             return;
         }
+        if (!$this->handshakeCompleted) {
+            throw new InvalidStateException("Cannot send frame: WebSocket handshake not completed");
+        }
+        $this->effectiveDeliveryQueue()->enqueue($frame->withRecoveryScope($deliveryId), $this->deliveryNowMs());
         if ($this->isCurrentPageSubscription($page, $deliveryId)) {
             $this->subscribedPage = null;
             $this->subscriptionDeliveryId = null;
@@ -2036,7 +2153,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->expiredPageDeliveryScope = null;
         }
         $this->recoveryPage = $page;
-        $this->sendDeliveryFrame($frame->withRecoveryScope($deliveryId));
+        $this->finishFrameAdmission();
     }
 
     /** @return ?string Current recovery control's request, even after its subscription authority ends */
@@ -2065,6 +2182,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $deliveryId = $this->acceptKey . ':' . ++$this->deliverySequence;
         $request = new WebSocketPageSubscribeSignalDTO($this->acceptKey, $page, $params, deliveryId: $deliveryId);
         $this->effectiveDeliveryQueue()->holdPageHandoff($deliveryId, $this->deliveryNowMs());
+        $this->clearPageReturnAdmissions();
         $this->rememberDeliveryRequest($page, $deliveryId, $request);
         $this->pendingSubscribe = $request;
         $this->subscriptionDeliveryId = $deliveryId;
@@ -2090,7 +2208,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      *
      * @param string $page Page named by the request
      * @param string $deliveryId Exact socket-minted request token
-     * @throws EventLoopException When the next protocol deadline cannot be armed
      */
     public function cancelDelivery(string $page, string $deliveryId): void
     {
@@ -2099,7 +2216,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
         $this->forgetDeliveryRequest($page, $deliveryId);
         $this->deliveryQueue?->cancelDelivery($deliveryId);
-        $this->rearmSocketWork();
+        $this->wakeAcceptedSocketWork();
     }
 
     /**
@@ -2135,6 +2252,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->deliveryCleanup ??= new DeliveryCleanup();
         if ($page === null || $page === $this->recoveryPage) {
             $this->recoveryPage = null;
+        }
+        $latest = $this->pageReturnAdmission(null);
+        if ($page === null || $page === $latest?->page || $page === $this->syntheticPageReturnAdmission?->page
+            || $page === $this->subscribedPage) {
+            $this->clearPageReturnAdmissions();
         }
         if ($page === null || $this->subscribedPage === $page || $this->subscriptionDeliveryId === null) {
             $this->remotePageHandoffAt = null;
@@ -2180,6 +2302,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         if ($this->pendingSubscribe?->deliveryId === $deliveryId) {
             $this->pendingSubscribe = null;
         }
+        if (!$this->isLatestPageDelivery($deliveryId)) {
+            $this->forgetPageReturnAdmission($deliveryId);
+        }
         if ($this->subscriptionDeliveryId === $deliveryId) {
             $this->remotePageHandoffAt = null;
             $this->remotePageHandoffExpiry = null;
@@ -2200,8 +2325,29 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->deliveryRequestLifetimes[$deliveryId] = $this->deliveryPageLifetimes[$page]
             ??= new DeliveryRequestLifetime($this->deliveryGeneration);
         $this->deliveryRequestPages[$page][$deliveryId] = true;
+        if ($this->latestPageDeliveryId !== null && !isset($this->deliveryRequests[$this->latestPageDeliveryId])) {
+            $this->forgetPageReturnAdmission($this->latestPageDeliveryId);
+        }
         $this->latestPageDeliveryId = $deliveryId;
         $this->recoveryPage = null;
+    }
+
+    /** @param string $deliveryId Original request that can no longer authorize a return */
+    private function forgetPageReturnAdmission(string $deliveryId): void
+    {
+        $id = $this->pageReturnIds[$deliveryId] ?? null;
+        if ($id !== null) {
+            unset($this->pageReturnIds[$deliveryId], $this->pageReturnAdmissions[$id]);
+        }
+    }
+
+    /** End every peer admission of the original socket opening. */
+    private function clearPageReturnAdmissions(): void
+    {
+        $this->deliveryCleanup ??= new DeliveryCleanup();
+        $this->deliveryCleanup->retire($this->pageReturnAdmissions);
+        $this->deliveryCleanup->retire($this->pageReturnIds);
+        $this->syntheticPageReturnAdmission = null;
     }
 
     /**

@@ -37,7 +37,6 @@ use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
-use Hilos\Cluster\Peer\DTO\PeerSourceInterestDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerDial;
@@ -193,7 +192,7 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame([], $observer->left);
 
-        $this->assertTrue($server->sendToNode('node-b', new PeerSourceInterestDTO('node-a', [], [], 1)));
+        $this->assertTrue($server->sendToNode('node-b', PeerSourceInterestFrames::snapshot([], [])));
         $this->assertSame([], $this->framesOf($this->drain($candidate, $candidateFar)));
         $this->assertCount(1, $this->framesOf($this->drain($old, $oldFar)));
     }
@@ -229,15 +228,15 @@ final class PeerServerMembershipTest extends TestCase
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
-        $server->announceSourceInterest(['readRt'], ['readDb'], 1);
+        PeerSourceInterestFrames::publish($server, ['readRt'], ['readDb']);
         [$old, $oldFar] = $this->linkTo($server, 'node-0');
         $this->drain($old, $oldFar);
-        $server->onSourceInterestReceived($old, new PeerSourceInterestDTO('node-0', ['unitRows'], [], 1));
+        $server->onTopicSnapshotReceived($old, PeerSourceInterestFrames::snapshot(['unitRows'], []));
         $this->drain($old, $oldFar);
 
-        $this->assertTrue($server->sendToNode('node-0', new PeerSourceInterestDTO('node-a', [], [], 1)));
+        $this->assertTrue($server->sendToNode('node-0', PeerSourceInterestFrames::snapshot([], [])));
         [$candidate, $candidateFar] = $this->acceptedFrom($server, 'node-0');
-        $this->assertTrue($server->sendToNode('node-0', new PeerSourceInterestDTO('node-a', [], [], 1)));
+        $this->assertTrue($server->sendToNode('node-0', PeerSourceInterestFrames::snapshot([], [])));
 
         $oldFrames = $this->framesOf($this->drain($old, $oldFar));
         $newFrames = $this->framesOf($this->drain($candidate, $candidateFar));
@@ -246,11 +245,10 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertFalse($old->shouldClose(), 'The acceptor waits for the dialer to close the old route');
         $this->assertInstanceOf(PeerWelcomeDTO::class, $newFrames[0]);
         $this->assertTrue($newFrames[0]->keepNew);
-        $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[1],
+        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[1],
             'The old route\'s frame was queued after the candidate claimed its prefix, and the session sends it again');
-        $this->assertEquals(new PeerSourceInterestDTO('node-a', ['readRt'], ['readDb'], 1), $newFrames[2]);
-        $this->assertEquals(new PeerSourceInterestDTO('node-a', [], [], 1), $newFrames[3]);
-        $this->assertCount(4, $newFrames, 'An online duplicate sends one targeted reader repair without a full hand-over');
+        $this->assertEquals(PeerSourceInterestFrames::snapshot([], []), $newFrames[2]);
+        $this->assertCount(3, $newFrames, 'An online duplicate replays the original frames and sends the later one');
         $this->assertSame([], array_filter($newFrames, static fn(PeerDTO $frame): bool =>
             $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::Membership));
 
@@ -264,7 +262,7 @@ final class PeerServerMembershipTest extends TestCase
         ));
         $this->assertTrue($online[0]->online);
         $server->broadcastToNodesHolding(
-            new PeerSourceInterestDTO('node-a', [], [], 1),
+            PeerSourceInterestFrames::snapshot([], []),
             SourceChange::KIND_RT,
             'unitRows',
         );
@@ -316,7 +314,7 @@ final class PeerServerMembershipTest extends TestCase
     {
         $observer = $this->registerObserver();
         $server = $this->makeServer();
-        $server->announceSourceInterest(['readRt'], ['readDb'], 1);
+        PeerSourceInterestFrames::publish($server, ['readRt'], ['readDb']);
         [$old, $oldFar] = $this->welcomedTo($server, 'node-b');
         $this->drain($old, $oldFar);
         $this->feed($old, $oldFar, PeerTestMembership::snapshot(), PeerTestMembership::change(2, new MembershipLeaving(null)));
@@ -333,8 +331,8 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertSame(['node-b'], $server->linkedNodeIds());
         $this->assertSame(['node-b'], $observer->joined);
         $this->assertSame(['node-b'], $observer->left);
-        $this->assertTrue($server->sendToNode('node-b', new PeerSourceInterestDTO('node-a', [], [], 1)));
-        $this->assertEquals([new PeerSessionAckDTO(2), new PeerSourceInterestDTO('node-a', [], [], 1)],
+        $this->assertTrue($server->sendToNode('node-b', PeerSourceInterestFrames::snapshot([], [])));
+        $this->assertEquals([new PeerSessionAckDTO(2), PeerSourceInterestFrames::snapshot([], [])],
             $this->framesOf($this->drain($old, $oldFar)));
     }
 
@@ -929,7 +927,7 @@ final class PeerServerMembershipTest extends TestCase
             Hilos::$cluster->registerMembershipObserver($membership);
             $registry = new ReflectionProperty(DaemonManager::class, 'rtClaimRegistry')->getValue($manager);
             $holdings = new ReflectionProperty(RtClusterClaimRegistry::class, 'byNode');
-            $server->announceSourceInterest(['readRt'], ['readDb'], 1);
+            PeerSourceInterestFrames::publish($server, ['readRt'], ['readDb']);
             $server->announceRtClaims([]);
             // A dial of the same dialer replaces its working route; an accepted dial of node-0, the smaller id, wins anyway.
             [$old, $oldFar] = $dialer ? $this->welcomedTo($server, 'node-0') : $this->linkTo($server, 'node-0');
@@ -947,7 +945,13 @@ final class PeerServerMembershipTest extends TestCase
             $this->assertSame('node-0', $connections->nodeFor('open-tab'));
             $this->assertEquals(['node-0' => [$claim]], $holdings->getValue($registry));
 
+            $server->onTopicSnapshotReceived($old, PeerSourceInterestFrames::snapshot(['readRt'], ['readDb']));
+            $readers = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($server);
+            $this->assertTrue($readers->holds('node-0', SourceChange::KIND_RT, 'readRt'));
+            $this->assertTrue($readers->holds('node-0', SourceChange::KIND_DB, 'readDb'));
             $this->feed($old, $oldFar, PeerTestMembership::change(2, new MembershipLeaving(null)));
+            $this->assertFalse($readers->holds('node-0', SourceChange::KIND_RT, 'readRt'));
+            $this->assertFalse($readers->holds('node-0', SourceChange::KIND_DB, 'readDb'));
             $this->assertFalse(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertNull($connections->nodeFor('open-tab'));
             $this->assertSame([], $holdings->getValue($registry));
@@ -965,15 +969,10 @@ final class PeerServerMembershipTest extends TestCase
                 $this->assertTrue($newFrames[0]->keepNew);
                 array_shift($newFrames);
             }
-            $this->assertSame([PeerSourceInterestDTO::MESSAGE_TYPE], array_map(
-                static fn(PeerDTO $frame): string => $frame->getType(),
-                $newFrames,
-            ));
-            $this->assertInstanceOf(PeerSourceInterestDTO::class, $newFrames[0]);
-            $this->assertSame('node-a', $newFrames[0]->nodeId);
-            $this->assertSame(['readRt'], $newFrames[0]->rtCollections);
-            $this->assertSame(['readDb'], $newFrames[0]->dbCollections);
+            $this->assertEquals([new PeerSessionAckDTO(4)], $newFrames, 'A resumed generation keeps its existing subscriptions');
             $this->assertSame('node-0', $candidate->remoteIdentity()?->nodeId);
+            $this->assertTrue($readers->holds('node-0', SourceChange::KIND_RT, 'readRt'));
+            $this->assertTrue($readers->holds('node-0', SourceChange::KIND_DB, 'readDb'));
             $this->assertSame($sessionId, $candidate->nodeSession()->id);
             $this->assertSame('node-0', $connections->nodeFor('open-tab'));
             $this->assertEquals(['node-0' => [$claim]], $holdings->getValue($registry));
@@ -987,10 +986,10 @@ final class PeerServerMembershipTest extends TestCase
             $this->closeLink($server, $old);
             $this->assertTrue(Hilos::$cluster->registry()->isOnline('node-0'));
             $this->assertSame(['node-0'], $server->linkedNodeIds());
-            $this->assertTrue($server->sendToNode('node-0', new PeerSourceInterestDTO('node-a', [], [], 1)));
+            $this->assertTrue($server->sendToNode('node-0', PeerSourceInterestFrames::snapshot([], [])));
             $routedFrames = $this->framesOf($this->drain($candidate, $candidateFar));
             $this->assertCount(1, $routedFrames);
-            $this->assertInstanceOf(PeerSourceInterestDTO::class, $routedFrames[0]);
+            $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $routedFrames[0]);
             $this->assertSame(['node-0', 'node-0'], $observer->joined);
             $this->assertSame(['node-0'], $observer->left);
             $log = (string)file_get_contents($logFile);

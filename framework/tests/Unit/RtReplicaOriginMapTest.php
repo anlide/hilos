@@ -166,6 +166,28 @@ final class RtReplicaOriginMapTest extends TestCase
         $this->assertNull($map->nodeOfRow('0', '0'));
     }
 
+    public function testCohortKeepsItsCollectionsAndRowsWhenTheLiveIndexChanges(): void
+    {
+        $map = new RtReplicaOriginMap();
+        $map->note(self::NODE, self::COLLECTION, ['moved', 'removed']);
+        $map->note(self::NODE, self::OTHER_COLLECTION, ['last']);
+        $first = $map->captureCohort(self::NODE);
+
+        $map->note(self::OTHER_NODE, self::COLLECTION, ['moved']);
+        $map->forget(self::COLLECTION, 'removed');
+        $second = $map->captureCohort(self::NODE);
+        $map->note(self::NODE, self::COLLECTION, ['later']);
+
+        self::assertTrue($first->contains(self::COLLECTION));
+        self::assertFalse($second->contains(self::COLLECTION));
+        self::assertSame(
+            [[self::COLLECTION, 'moved'], [self::COLLECTION, 'removed'], [self::OTHER_COLLECTION, 'last']],
+            iterator_to_array($first->rows()),
+        );
+        self::assertSame([null, null, [self::OTHER_COLLECTION, 'last']], iterator_to_array($second->rows()));
+        self::assertSame([self::COLLECTION => ['later'], self::OTHER_COLLECTION => ['last']], $map->rowsOfNode(self::NODE));
+    }
+
     public function testOriginAdmissionIsIndependentOfOlderRowPositionsAndNeverReturnsByAba(): void
     {
         $map = new RtReplicaOriginMap();

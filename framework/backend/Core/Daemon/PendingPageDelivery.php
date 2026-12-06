@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Placement\PlacementId;
 
 /** One process's delivery obligation to a selected agent; absent after completion or cancellation. */
@@ -11,6 +13,9 @@ final class PendingPageDelivery
 {
     /** A terminal handoff refusal waits for the selected address to become available again. */
     public bool $awaitsRecovery = false;
+
+    /** @var ?Closure(): void Transfers the original peer refusal to the socket owner after relay admission */
+    public ?Closure $releasePeerRefusal = null;
 
     /**
      * @param string $acceptKey Browser connection, local or addressed over the mesh
@@ -22,6 +27,7 @@ final class PendingPageDelivery
      * @param bool $handoff Whether the worker needs socket admission for this identity-routed subscription
      * @param ?PageHandoffIdentity $identity Expected connection row certified by the request
      * @param ?PlacementId $placementOrder Order stamped on a local send or proven by a relay
+     * @param ?PeerPageAdmission $pageAdmission Original socket authority of this local serving registration
      */
     public function __construct(
         public readonly string $acceptKey,
@@ -33,6 +39,7 @@ final class PendingPageDelivery
         public readonly bool $handoff = false,
         public readonly ?PageHandoffIdentity $identity = null,
         public ?PlacementId $placementOrder = null,
+        public readonly ?PeerPageAdmission $pageAdmission = null,
     ) {
     }
 }

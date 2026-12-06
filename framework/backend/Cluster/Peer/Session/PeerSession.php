@@ -390,13 +390,15 @@ final class PeerSession
             return null;
         }
         $sequence = $this->nextToWrite;
-        $envelope = PeerSessionEnvelope::numbered($sequence, $acknowledged, $this->outstanding->payload($sequence - $this->acknowledgedThrough - 1));
+        $payload = $this->outstanding->payload($sequence - $this->acknowledgedThrough - 1, $reply);
+        $envelope = PeerSessionEnvelope::numbered($sequence, $acknowledged, $payload);
         ++$this->nextToWrite;
         $this->lastAcknowledgementWritten = max($this->lastAcknowledgementWritten, $acknowledged);
         if ($sequence <= $this->writtenThrough) {
             ++$this->resent;
         } else {
             $this->writtenThrough = $sequence;
+            $reply?->reportOffered();
         }
         return $envelope;
     }

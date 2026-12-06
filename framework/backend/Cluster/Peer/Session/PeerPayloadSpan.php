@@ -183,14 +183,18 @@ final class PeerPayloadSpan
 
     /**
      * @param int $index Zero-based position
+     * @param ?PeerFrameReply $reply Receives the application outcome of this position when present
      * @return string Original payload at this position
      */
-    public function payload(int $index): string
+    public function payload(int $index, ?PeerFrameReply &$reply = null): string
     {
         if ($this->left === null) {
+            $slot = $this->frameIndex->slot($index);
+            $reply = $slot instanceof PeerFrameReply ? $slot : null;
             return $this->payloads[$index];
         }
-        return $index < $this->left->frames ? $this->left->payload($index) : $this->right->payload($index - $this->left->frames);
+        return $index < $this->left->frames
+            ? $this->left->payload($index, $reply) : $this->right->payload($index - $this->left->frames, $reply);
     }
 
     /**

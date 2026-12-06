@@ -325,8 +325,8 @@ final class ModerationAgentTest extends TestCase
     }
 
     /**
-     * A fresh allocator lets the image copy lower the process memory limit.
-     * PHPUnit allocator state is invisible to e2e, and the stand gateway emulates external services.
+     * Exercise the image worker's memory cap in a process with its own allocator.
+     * The browser and stand gateway cannot observe PHP restoring its process limit here.
      */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
@@ -358,10 +358,7 @@ final class ModerationAgentTest extends TestCase
         self::assertStringNotContainsString('unreadable', $request->messages[0]->content);
     }
 
-    /**
-     * A fresh allocator lets the image copy lower the process memory limit.
-     * PHPUnit allocator state is invisible to e2e, and the stand gateway emulates external services.
-     */
+    /** The image worker applies the same process memory cap to unreadable input. */
     #[RunInSeparateProcess]
     #[PreserveGlobalState(false)]
     public function testUnreadableIsOnlyALocalCopyFailureAndCleansUpTheCopy(): void

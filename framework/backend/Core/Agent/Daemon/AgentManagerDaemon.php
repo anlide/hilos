@@ -173,6 +173,8 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * owns, this one is keyed by worker and says where a frame is worth writing.
      */
     private ?SourceReaderMap $workerReaderMap = null;
+    /** @var array<int, WeakReference<WorkerClient>> Exact links holding the current worker reports */
+    private array $readerWorkerLinks = [];
 
     /**
      * @var ?array{rt: list<string>, db: list<string>} What this node reads that the mesh has not been told yet.
@@ -1297,14 +1299,23 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      *
      * @param WorkerSourceInterestDTO $dto DTO with every RT and DB collection that worker reads
      * @param int $workerIndex Index of the worker that reported
+     * @param ?WorkerClient $worker Original worker transport when the report came from IPC
      * @return array{rt: list<string>, db: list<string>} Collections that worker did not read before, keyed
      *     by the kind constants of {@see SourceChange}
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      */
-    public function handleSourceInterest(WorkerSourceInterestDTO $dto, int $workerIndex): array
+    public function handleSourceInterest(WorkerSourceInterestDTO $dto, int $workerIndex, ?WorkerClient $worker = null): array
     {
         $announced = $this->workerReaderMap()->unionPlan();
         $holderId = self::workerHolderId($workerIndex);
+        $previous = $this->readerWorkerLinks[$workerIndex] ?? null;
+        if ($worker !== null && $previous?->get() !== $worker) {
+            if ($previous !== null) {
+                $this->workerReaderMap()->release($holderId);
+                $this->rtCopyConfirmation()->forgetWorker($workerIndex);
+            }
+            $this->readerWorkerLinks[$workerIndex] = WeakReference::create($worker);
+        }
         $added = [
             SourceChange::KIND_RT => $this->workerReaderMap()->note(
                 $holderId,
@@ -1323,6 +1334,15 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     }
 
     /**
+     * @param WorkerClient $worker Link presenting a deferred snapshot request
+     * @return bool Whether that exact link still owns the worker's reader report
+     */
+    public function isCurrentReaderWorker(WorkerClient $worker): bool
+    {
+        return ($this->readerWorkerLinks[$worker->getWorkerIndex()] ?? null)?->get() === $worker;
+    }
+
+    /**
      * Drops what one worker read, because that worker is gone.
      *
      * Its own step next to {@see self::releaseRtSourcesOfWorker()} and not folded into it: a
@@ -1330,10 +1350,16 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * the two lists empty on the same event but neither implies the other.
      *
      * @param int $workerIndex Index of the worker whose link closed
+     * @param ?WorkerClient $worker Exact closing transport, when called from the worker link
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      */
-    public function releaseReaderInterestOfWorker(int $workerIndex): void
+    public function releaseReaderInterestOfWorker(int $workerIndex, ?WorkerClient $worker = null): void
     {
+        $current = $this->readerWorkerLinks[$workerIndex] ?? null;
+        if ($worker !== null && $current !== null && $current->get() !== $worker) {
+            return;
+        }
+        unset($this->readerWorkerLinks[$workerIndex]);
         $announced = $this->workerReaderMap()->unionPlan();
         $this->workerReaderMap()->release(self::workerHolderId($workerIndex));
         $this->rtCopyConfirmation()->forgetWorker($workerIndex);

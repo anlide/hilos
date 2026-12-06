@@ -11,7 +11,11 @@ use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -19,6 +23,7 @@ use Hilos\Cluster\Placement\PlacementPause;
 use Hilos\Cluster\Placement\PlacementProofMap;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentId;
@@ -33,6 +38,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
@@ -52,6 +58,7 @@ use Hilos\Core\Router\LocalClientSignalBatch;
 use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\Runtime\Row\RtRowArena;
@@ -1242,6 +1249,9 @@ class SignalDispatcher
             || $destination instanceof SessionClientsDestination) {
             if ($webSocketServer !== null) {
                 yield from $this->host->deliverSignalClient($dispatch, $webSocketServer, $destination);
+            } elseif ($destination instanceof WebSocketDestination
+                && ($signal->signalSource instanceof PendingPageRefusalSource || $signal->signalSource instanceof PendingPageRecoverySource)) {
+                $this->host->finishUnservedSignal($dispatch, false);
             }
             return;
         }
@@ -1351,28 +1361,37 @@ class SignalDispatcher
     }
 
     /**
-     * The stop effect already owns the local attempt. Only the resolved remote socket may
-     * decide whether its exact token still authorizes a page recovery.
+     * The serving ledger keeps its attempt until peer admission. The resolved remote socket
+     * decides whether the original token still authorizes a page recovery.
      *
      * @param ?PeerServer $peerServer Peer transport of the serving master
-     * @param SignalDTO $signal Addressed page recovery control
+     * @param SignalDTO $signal Addressed page recovery control or refusal phase
      * @param string $acceptKey Connection that admitted the attempt
-     * @param string $deliveryId Its original socket token
+     * @param ?string $deliveryId Original socket token for a control, absent for completion
+     * @param ?Closure(?string): void $retry Standalone return still owed if the socket route cannot take it
+     * @param ?Closure(): void $offered Application phase following the standalone return
+     * @param ?Closure(): bool $authority Original serving address of a standalone return
+     * @param ?PeerPageAdmission $pageAdmission Original socket session for every phase of its admitted return
      * @return Generator<int, void> Existing routing and one bounded peer delivery
      * @throws EnvException When destination placement reads invalid cluster configuration
      * @throws ClusterConfigurationException When a named-node route cannot read its local node
      * @throws InvalidArgumentException When a moderation kind directory is malformed
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      */
-    public function terminalPageRecoveryDelivery(?PeerServer $peerServer, SignalDTO $signal, string $acceptKey, string $deliveryId): Generator
-    {
+    public function terminalPageRecoveryDelivery(
+        ?PeerServer $peerServer, SignalDTO $signal, string $acceptKey, ?string $deliveryId,
+        ?Closure $retry = null, ?Closure $offered = null, ?Closure $authority = null, ?PeerPageAdmission $pageAdmission = null,
+    ): Generator {
         foreach (Hilos::$sr->destinationCandidates($signal) as $destination) {
             if ($destination instanceof RemoteClientDestination && $destination->acceptKey === $acceptKey) {
-                yield from $this->remoteClientSignalDelivery($peerServer, $destination, $signal, $deliveryId);
+                yield from $this->remoteClientSignalDelivery(
+                    $peerServer, $destination, $signal, $deliveryId, $retry, $offered, $authority, $pageAdmission,
+                );
                 return;
             }
             yield;
         }
+        $retry?->__invoke(null);
     }
 
     /**
@@ -1380,15 +1399,40 @@ class SignalDispatcher
      * @param RemoteClientDestination $destination Resolved socket address
      * @param SignalDTO $signal Addressed application signal
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal recovery
+     * @param ?Closure(?string): void $retry Standalone return whose application outcome remains owed
+     * @param ?Closure(): void $offered Application phase following the standalone return
+     * @param ?Closure(): bool $authority Original serving address of a standalone return
+     * @param ?PeerPageAdmission $pageAdmission Exact original socket session and its return admission
      * @return Generator<int, void> Bounded route lookup and one addressed send
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      */
     private function remoteClientSignalDelivery(
-        ?PeerServer $peerServer, RemoteClientDestination $destination, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null,
+        ?PeerServer $peerServer,
+        RemoteClientDestination $destination,
+        SignalDTO $signal,
+        ?string $pageRecoveryDeliveryId = null,
+        ?Closure $retry = null,
+        ?Closure $offered = null,
+        ?Closure $authority = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): Generator {
         $address = $signal->signalType->getType() . '/' . $signal->signalName->getName()
             . " -> node {$destination->nodeId} client {$destination->acceptKey}";
+        $source = $signal->signalSource;
+        if ($source instanceof PendingPageRefusalSource || $source instanceof PendingPageRecoverySource) {
+            $source->notePeer($destination->nodeId);
+        }
+        if ($source instanceof PendingPageRecoverySource && $signal->data instanceof WebSocketSignalData
+            && $signal->data->data instanceof PageResubscribeSignalData) {
+            $pageAdmission ??= $source->pageAdmission();
+            if ($pageAdmission !== null && $pageRecoveryDeliveryId === null
+                && is_string($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null)) {
+                // A queued control can outlive the request boundary. Its wrapper carries the opening proof.
+                $signal = new SignalDTO($source, $signal->signalType, $signal->signalName, $signal->data);
+            }
+        }
         if ($peerServer === null) {
+            $retry?->__invoke($destination->nodeId);
             SignalDelivery::of($signal)->logDrop("Peer client signal dropped: {$address} - no peer server", Logger::error(...));
             return;
         }
@@ -1396,16 +1440,48 @@ class SignalDispatcher
         $delivered = false;
         $abandoned = false;
         yield from $peerServer->addressedDelivery($destination->nodeId, function () use (
-            $peerServer, $destination, $signal, $pageRecoveryDeliveryId, &$delivered, &$abandoned,
+            $peerServer, $destination, $signal, $pageRecoveryDeliveryId, $source, $retry, $offered, $authority,
+            $pageAdmission, &$delivered, &$abandoned,
         ): void {
-            if ($destination->original !== null && !Hilos::$sr->isCurrentClientDestination($destination->original)) {
+            $current = static fn (): bool => ($destination->original === null || Hilos::$sr->isCurrentClientDestination($destination->original))
+                && ((!$source instanceof PendingPageRefusalSource && !$source instanceof PendingPageRecoverySource) || $source->isCurrent())
+                && Hilos::$cluster?->clientLocation()?->nodeFor($destination->acceptKey) === $destination->nodeId
+                && ($authority === null || $authority());
+            if (($destination->original !== null && !Hilos::$sr->isCurrentClientDestination($destination->original))
+                || (($retry !== null || $source instanceof PendingPageRefusalSource || $source instanceof PendingPageRecoverySource)
+                    && !$current())) {
+                $abandoned = true;
+                $retry?->__invoke($destination->nodeId);
+                return;
+            }
+            if ($source instanceof PendingPageRecoverySource) {
+                $reply = $source->peerReply();
+            } elseif ($source instanceof PendingPageRefusalSource) {
+                $reply = $source->peerReply($signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE);
+            } elseif ($retry !== null) {
+                $reply = new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, fn () => $retry($destination->nodeId), $offered);
+            } else {
+                $delivered = $peerServer->sendSignalToClientNode($destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId);
+                return;
+            }
+            if ($reply === null) {
                 $abandoned = true;
                 return;
             }
-            $delivered = $peerServer->sendSignalToClientNode($destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId);
+            $admission = $peerServer->sendPageOutcomeToClientNode(
+                $destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId, $reply, $current, $pageAdmission,
+            );
+            if ($admission === PeerSendAdmission::Refused) {
+                $reply->reportUnwritten($destination->nodeId, null);
+            } elseif ($source instanceof PendingPageRecoverySource) {
+                $source->finishPeerAdmission();
+            }
+            $delivered = $admission === PeerSendAdmission::Accepted;
         });
         if (!$delivered && !$abandoned) {
-            SignalDelivery::of($signal)->logDrop("Peer client signal dropped: {$address} - peer send refused");
+            $status = $retry !== null || $source instanceof PendingPageRefusalSource || $source instanceof PendingPageRecoverySource
+                ? 'pending' : 'dropped';
+            SignalDelivery::of($signal)->logDrop("Peer client signal {$status}: {$address} - peer send refused");
         }
     }
 
@@ -1581,10 +1657,15 @@ class SignalDispatcher
         if (!$hold->released || $hold->parked === null) {
             throw new LogicException('Agent signal hold has no released envelope');
         }
+        $pageSourceId = $hold->remotePageSourceId;
         $release = $hold->parked->nextOwner();
-        return new SignalDispatch($release->signal,
-            fn(SignalDispatch $dispatch): Generator => $this->walkReleasedAgentSignal($dispatch, $workerServer, $mesh),
-            $release, $this->signalDeliveryCleanup(), $release->localOnly ? null : $this->localAdmissionFailure($release->signal, $release->agentId));
+        return new SignalDispatch(
+            $release->signal,
+            fn(SignalDispatch $dispatch): Generator => $this->walkReleasedAgentSignal($dispatch, $workerServer, $mesh, $pageSourceId),
+            $release,
+            $this->signalDeliveryCleanup(),
+            $release->localOnly ? null : $this->localAdmissionFailure($release->signal, $release->agentId),
+        );
     }
 
     /**
@@ -1613,14 +1694,16 @@ class SignalDispatcher
      * @param SignalDispatch $dispatch Exact one-agent release lifetime
      * @param WorkerServer $workerServer Worker transport
      * @param ?AgentSignalMesh $mesh Existing peer port
+     * @param ?int $pageSourceId Original remote selection of a tracked page held for placement
      * @return Generator<int, void> One addressed attempt with bounded physical peer lookup
      * @throws EnvException When placement configuration is invalid
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws LogicException When an obligation cannot be parked again
      * @throws Throwable When physical delivery or predecessor cleanup fails
      */
-    private function walkReleasedAgentSignal(SignalDispatch $dispatch, WorkerServer $workerServer, ?AgentSignalMesh $mesh): Generator
-    {
+    private function walkReleasedAgentSignal(
+        SignalDispatch $dispatch, WorkerServer $workerServer, ?AgentSignalMesh $mesh, ?int $pageSourceId,
+    ): Generator {
         yield;
         $decision = $this->agentSignalHolds()->get($dispatch->heldId)?->presence->direct;
         if ($decision !== null) {
@@ -1658,7 +1741,7 @@ class SignalDispatcher
         ));
 
         if ($parked->recovery !== null) {
-            $outcome = yield from $this->walkPlacementRecovery($dispatch, $workerServer, $mesh, $parked, $agent);
+            $outcome = yield from $this->walkPlacementRecovery($dispatch, $workerServer, $mesh, $parked, $agent, $pageSourceId);
         } elseif ($parked->localOnly) {
             yield from $this->agentSignalPredecessors($dispatch, $workerServer, new AgentDestination($agent->type, $agent->index));
             $this->guardGroupOperation($dispatch);
@@ -1715,6 +1798,7 @@ class SignalDispatcher
      * @param ?AgentSignalMesh $mesh Outbound addressed peer port
      * @param ParkedAgentSignal $parked The same FIFO hold with its original replay basis
      * @param AgentId $agent Original addressed agent
+     * @param ?int $pageSourceId Original remote selection of this tracked page
      * @return Generator<int, void, void, AgentDeliveryOutcome> One confirmed delivery attempt, or the same hold parked again
      * @throws Throwable When predecessor, delivery or settlement work fails
      */
@@ -1724,6 +1808,7 @@ class SignalDispatcher
         ?AgentSignalMesh $mesh,
         ParkedAgentSignal $parked,
         AgentId $agent,
+        ?int $pageSourceId,
     ): Generator {
         $local = new AgentDestination($agent->type, $agent->index);
         yield from $this->agentSignalPredecessors($dispatch, $workers, $local);
@@ -1732,6 +1817,10 @@ class SignalDispatcher
             return AgentDeliveryOutcome::Delivered;
         }
 
+        $pageOutcome = $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
+        if ($pageOutcome !== null) {
+            return $pageOutcome;
+        }
         if ($this->signalHoldPlacement?->isPlacementRecoveryCanceled($parked->agentId, $parked->recovery) ?? false) {
             return AgentDeliveryOutcome::StartRefused;
         }
@@ -1759,9 +1848,14 @@ class SignalDispatcher
 
         $outcome = AgentDeliveryOutcome::Delivered;
         yield from $mesh->addressedDelivery($destination->nodeId,
-            function () use ($dispatch, $workers, $mesh, $parked, $agent, $destination, &$outcome): void {
+            function () use ($dispatch, $workers, $mesh, $parked, $agent, $destination, $pageSourceId, &$outcome): void {
                 $this->guardGroupOperation($dispatch);
                 if (!$dispatch->hasWork()) {
+                    return;
+                }
+                $pageOutcome = $this->placementPageRecoveryOutcome($dispatch, $parked, $pageSourceId);
+                if ($pageOutcome !== null) {
+                    $outcome = $pageOutcome;
                     return;
                 }
                 if ($this->signalHoldPlacement?->isPlacementRecoveryCanceled($parked->agentId, $parked->recovery) ?? false) {
@@ -1780,6 +1874,31 @@ class SignalDispatcher
                 $outcome = $this->host->deliverSignalAgent($dispatch, $workers, $mesh, $destination, $parked->signal);
             });
         return $outcome;
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Exact release about to use the replacement placement
+     * @param ParkedAgentSignal $parked Original FIFO obligation
+     * @param ?int $pageSourceId Original remote address of the tracked attempt
+     * @return ?AgentDeliveryOutcome Whether retirement or the original freeze owns this release
+     * @throws Throwable When the original hold cannot be parked again
+     */
+    private function placementPageRecoveryOutcome(SignalDispatch $dispatch, ParkedAgentSignal $parked, ?int $pageSourceId): ?AgentDeliveryOutcome
+    {
+        if ($pageSourceId === null) {
+            return null;
+        }
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->candidate($pageSourceId);
+        if ($pending === null) {
+            return AgentDeliveryOutcome::Delivered;
+        }
+        if (!$pages->holdsNodeRecovery($pending)) {
+            return null;
+        }
+        // The departure cursor owns this attempt. Polling a ready placement would only release it again.
+        $this->agentSignalHolds()->park($dispatch->heldId, $parked);
+        return AgentDeliveryOutcome::Held;
     }
 
     /**
@@ -1848,6 +1967,7 @@ class SignalDispatcher
             $this->signalDispatchRouter?->removeQueueWake($this->signalDispatchNotifier);
             $this->signalDispatchWorkerServer?->removeStopDispatchWake($this->signalDispatchNotifier);
             RtRowArena::process()->unbindPassWake($this->signalDispatchNotifier);
+            RtNativeRetirement::unbindWake($this->signalDispatchNotifier);
         }
         if ($this->sourceInterestDeliveryBinding !== null) {
             $this->signalDispatchPeerServer?->get()?->removeSourceInterestDelivery($this->sourceInterestDeliveryBinding);
@@ -2774,6 +2894,7 @@ class SignalDispatcher
                     unset($this->pendingPageDeliveries[$entry->acceptKey]);
                 }
             },
+            $this->deliveryCleanup(),
         );
     }
 
@@ -2801,6 +2922,7 @@ class SignalDispatcher
      * @param bool $ready Whether the start is reported and this admission only waits for predecessors
      * @param ?DirectSignalDecision $direct Original predecessor decision shared with a reserved IPC position
      * @param ?Closure(): void $requestPlacement Placement ask that can answer this wait synchronously
+     * @param ?PendingPageDelivery $selectedPage Exact address chosen by this placement admission
      * @return AgentDeliveryOutcome Held, or the terminal outcome already handled at admission
      * @throws LogicException When a retained obligation changes its addressed agent
      * @throws EnvException When held-agent discovery reads invalid placement configuration
@@ -2822,6 +2944,7 @@ class SignalDispatcher
         bool $ready = false,
         ?DirectSignalDecision $direct = null,
         ?Closure $requestPlacement = null,
+        ?PendingPageDelivery $selectedPage = null,
     ): AgentDeliveryOutcome {
         $payload = $signal->data;
         if ($dispatch !== null && !$dispatch->hasWork()
@@ -2881,7 +3004,13 @@ class SignalDispatcher
             if ($hold === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
-            if (!$hold->isParked() || $hold->parked !== $parked || $holds->awaitsWorkerLoss($hold)) {
+            if (!$hold->isParked() || $hold->parked !== $parked) {
+                return AgentDeliveryOutcome::Held;
+            }
+            if ($selectedPage !== null) {
+                $hold->remotePageSourceId = $selectedPage->nodeId === null ? null : $this->pendingPageIndex()->sourceId($selectedPage);
+            }
+            if ($holds->awaitsWorkerLoss($hold)) {
                 return AgentDeliveryOutcome::Held;
             }
             $hold->awaitingLocalStop = $parked->awaitingPlacement && $hold->agentSignal && $workers?->signalPlacementWaitsForStop($agentId) === true;
@@ -3041,6 +3170,7 @@ class SignalDispatcher
         });
         $this->signalDispatchNotifier = $this->signalDispatchWake->markReady(...);
         RtRowArena::process()->bindPassWake($this->signalDispatchNotifier);
+        RtNativeRetirement::bindWake($this->signalDispatchNotifier);
         $this->signalDispatchState();
         $this->bindSignalDispatchRouter();
         $owner = WeakReference::create($this);

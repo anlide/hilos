@@ -7,7 +7,10 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Core\Daemon\PageDeliveryRefusal;
+use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
@@ -53,6 +56,9 @@ final class PeerSignalDTO extends PeerDTO
     /** @var string Payload key for the single addressed recovery relay */
     public const string FIELD_PLACEMENT_RECOVERY_RELAY = 'placementRecoveryRelay';
 
+    /** @var string Peer-only admission for an original addressed page request */
+    public const string FIELD_PAGE_ADMISSION_ID = 'pageAdmissionId';
+
     /**
      * @param string $originNodeId Id of the node that resolved and sent the signal (trace only)
      * @param string $targetNodeId Id of the node the signal is addressed to
@@ -61,6 +67,8 @@ final class PeerSignalDTO extends PeerDTO
      * @param SignalDTO $signal Application signal to deliver on the target node
      * @param ?UploadMemoryReservationData $uploadReservation Pre-granted receiver window, omitted for ordinary signals
      * @param bool $placementRecoveryRelay Whether a prior receiver relayed this frame after recovery
+     * @param ?PeerFrameReply $localReply Application outcome owned by the sending session
+     * @param ?string $pageAdmissionId Socket admission of this original page request
      */
     public function __construct(
         public readonly string $originNodeId,
@@ -70,7 +78,19 @@ final class PeerSignalDTO extends PeerDTO
         public readonly SignalDTO $signal,
         public readonly ?UploadMemoryReservationData $uploadReservation = null,
         public readonly bool $placementRecoveryRelay = false,
+        public readonly ?PeerFrameReply $localReply = null,
+        public readonly ?string $pageAdmissionId = null,
     ) {
+    }
+
+    /**
+     * @param SignalDTO $signal Inner signal of the addressed request
+     * @return bool Whether it can carry the original socket's page admission
+     */
+    public static function admitsPageCorrelation(SignalDTO $signal): bool
+    {
+        $page = PageDeliveryRefusal::forSignal($signal);
+        return $page !== null && $page->identity === null && !isset($signal->meta[PageHandoffIdentity::META_PROOF]);
     }
 
     /**
@@ -130,6 +150,7 @@ final class PeerSignalDTO extends PeerDTO
             self::FIELD_SIGNAL => $this->signal->toArray(),
             ...($this->uploadReservation === null ? [] : ['uploadReservation' => $this->uploadReservation->toArray()]),
             ...($this->placementRecoveryRelay ? [self::FIELD_PLACEMENT_RECOVERY_RELAY => true] : []),
+            ...($this->pageAdmissionId === null ? [] : [self::FIELD_PAGE_ADMISSION_ID => $this->pageAdmissionId]),
         ];
     }
 
@@ -178,6 +199,14 @@ final class PeerSignalDTO extends PeerDTO
             throw new PeerTransportException('Peer signal carries a malformed inner signal: ' . $e->getMessage());
         }
 
+        $pageAdmissionId = null;
+        if (array_key_exists(self::FIELD_PAGE_ADMISSION_ID, $data)) {
+            $pageAdmissionId = $data[self::FIELD_PAGE_ADMISSION_ID];
+            if (!is_string($pageAdmissionId) || $pageAdmissionId === '' || $uploadReservation !== null
+                || $placementRecoveryRelay || !self::admitsPageCorrelation($signal)) {
+                throw new PeerTransportException('Peer signal has invalid page admission metadata');
+            }
+        }
         $agentIndex = $data[self::FIELD_AGENT_INDEX] ?? null;
 
         return new static(
@@ -188,6 +217,7 @@ final class PeerSignalDTO extends PeerDTO
             signal: $signal,
             uploadReservation: $uploadReservation,
             placementRecoveryRelay: $placementRecoveryRelay,
+            pageAdmissionId: $pageAdmissionId,
         );
     }
 

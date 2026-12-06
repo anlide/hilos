@@ -142,7 +142,6 @@ abstract class PeerDTO extends BaseDTO
             PeerUploadReleaseDTO::MESSAGE_TYPE => PeerUploadReleaseDTO::fromArray($data),
             PeerRtSyncStreamDTO::MESSAGE_TYPE => PeerRtSyncStreamDTO::fromArray($data),
             PeerDbSyncDTO::MESSAGE_TYPE => PeerDbSyncDTO::fromArray($data),
-            PeerSourceInterestDTO::MESSAGE_TYPE => PeerSourceInterestDTO::fromArray($data),
             PeerSourceInterestAnsweredDTO::MESSAGE_TYPE => PeerSourceInterestAnsweredDTO::fromArray($data),
             PeerRtSnapshotQueryDTO::MESSAGE_TYPE => PeerRtSnapshotQueryDTO::fromArray($data),
             PeerRtSnapshotRequestDTO::MESSAGE_TYPE => PeerRtSnapshotRequestDTO::fromArray($data),

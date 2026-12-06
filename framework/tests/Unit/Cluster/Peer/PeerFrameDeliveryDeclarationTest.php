@@ -46,7 +46,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertGreaterThanOrEqual(54, $count, 'Peer frame census is incomplete');
+        self::assertSame(53, $count, 'Concrete peer frame count changed');
     }
 
     /**

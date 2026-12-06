@@ -9,20 +9,7 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Socket\DeliveryClass;
 
-/**
- * Frame a node sends to the node at the other end of a link to ask for one more snapshot of an
- * RT collection: its copy of that node's rows lost its base.
- *
- * The link's stream refused one of the linked node's operations of the collection, and the row
- * it named is held until a snapshot of the collection is published here; or a snapshot of it was
- * canceled before its publication. The asked node answers by cutting a snapshot of each of its
- * areas of the collection into the stream of the same link, exactly as it hands them over when
- * the link comes up - behind every write it streamed there before. Nothing is answered here
- * besides that snapshot: a node that owns nothing of the collection cuts none.
- *
- * Asked once per link and collection until a snapshot of the collection arrives on the link,
- * and never by a timer: the next refusal or cancellation is the next reason to ask.
- */
+/** Requests a replacement snapshot, with an answer position in this session. */
 final class PeerRtSnapshotRequestDTO extends PeerDTO
 {
     /** @var string Wire message type for the RT-snapshot-request frame */
@@ -33,14 +20,18 @@ final class PeerRtSnapshotRequestDTO extends PeerDTO
 
     /** @var string Payload key: RT collection the snapshot is asked of */
     public const string FIELD_COLLECTION_KEY = 'collectionKey';
+    public const string FIELD_REPAIR_ID = 'repairId';
+    public const int FIRST_REPAIR_ID = 1;
 
     /**
      * @param string $nodeId Id of the node asking for the snapshot
      * @param string $collectionKey RT collection the snapshot is asked of
+     * @param int $repairId Exact operation in this direction of the session
      */
     public function __construct(
         public readonly string $nodeId,
         public readonly string $collectionKey,
+        public readonly int $repairId,
     ) {
     }
 
@@ -73,16 +64,16 @@ final class PeerRtSnapshotRequestDTO extends PeerDTO
             self::TYPE => self::MESSAGE_TYPE,
             self::FIELD_NODE_ID => $this->nodeId,
             self::FIELD_COLLECTION_KEY => $this->collectionKey,
+            self::FIELD_REPAIR_ID => $this->repairId,
         ];
     }
 
     /**
-     * Restores a snapshot request from its wire array. Both fields are refused when absent: the
-     * node id is the stream the snapshot is cut into, and the collection is all the request asks.
+     * Restores a snapshot request from its wire array.
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored snapshot request
-     * @throws PeerTransportException When the node id or the collection key is missing
+     * @throws PeerTransportException When a required field is missing or malformed
      */
     public static function fromArray(array $data): static
     {
@@ -96,9 +87,15 @@ final class PeerRtSnapshotRequestDTO extends PeerDTO
             throw new PeerTransportException('Peer RT snapshot request is missing the collection key');
         }
 
+        $repairId = $data[self::FIELD_REPAIR_ID] ?? null;
+        if (!is_int($repairId) || $repairId < self::FIRST_REPAIR_ID) {
+            throw new PeerTransportException('Peer RT snapshot request needs a positive repair id');
+        }
+
         return new static(
             nodeId: $nodeId,
             collectionKey: $collectionKey,
+            repairId: $repairId,
         );
     }
 }

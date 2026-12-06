@@ -72,6 +72,8 @@ final class RtNodeSourceMap
 
     /** Advances for every applied claim report or actual agent release, including identical re-reports. */
     private int $revision = 0;
+    /** @var array<string, int> Last change to a report's claim of each collection */
+    private array $collectionRevisions = [];
 
     /** @var array<string, int> Agent insertion positions, advanced on full release/rejoin */
     private array $reportPositions = [];
@@ -103,6 +105,18 @@ final class RtNodeSourceMap
             return;
         }
 
+        $previous = array_fill_keys($this->byAgent[$agentId] ?? [], true);
+        $next = array_fill_keys($collectionKeys, true);
+        $previousPartial = array_fill_keys($this->partialByAgent[$agentId] ?? [], true);
+        $nextPartial = array_fill_keys($partialCollectionKeys, true);
+        foreach ($previous + $next as $collectionKey => $_) {
+            if (isset($previous[$collectionKey]) !== isset($next[$collectionKey])
+                || isset($previousPartial[$collectionKey]) !== isset($nextPartial[$collectionKey])
+                || ($this->keysByAgent[$agentId][$collectionKey] ?? null) !== ($keysByCollection[$collectionKey] ?? null)
+                || ($this->setKeyByAgent[$agentId][$collectionKey] ?? null) !== ($setKeyByCollection[$collectionKey] ?? null)) {
+                $this->collectionRevisions[$collectionKey] = $this->revision + 1;
+            }
+        }
         $this->adjustAgentClaimCounts($agentId, false);
         $this->byAgent[$agentId] = $collectionKeys;
         $this->partialByAgent[$agentId] = $partialCollectionKeys;
@@ -125,6 +139,9 @@ final class RtNodeSourceMap
         if (!isset($this->byAgent[$agentId])) {
             return;
         }
+        foreach ($this->byAgent[$agentId] as $collectionKey) {
+            $this->collectionRevisions[$collectionKey] = $this->revision + 1;
+        }
         $this->adjustAgentClaimCounts($agentId, false);
         $this->reportSnapshot = $this->sourceReports()->withoutReport($this->reportPositions[$agentId]);
         unset(
@@ -141,6 +158,15 @@ final class RtNodeSourceMap
     public function revision(): int
     {
         return $this->revision;
+    }
+
+    /**
+     * @param string $collectionKey Collection whose local claim basis is retained by an import
+     * @return int Revision that changes even if the collection returns to the same claims later
+     */
+    public function collectionRevision(string $collectionKey): int
+    {
+        return $this->collectionRevisions[$collectionKey] ?? 0;
     }
 
     /**

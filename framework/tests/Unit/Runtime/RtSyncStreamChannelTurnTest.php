@@ -68,6 +68,25 @@ final class RtSyncStreamChannelTurnTest extends TestCase
         $this->assertSame(['final part 1.0', self::SIGNAL], $this->wire);
     }
 
+    public function testPreparedWorkerNoticesSpendOneStepAtTheirOriginalTurn(): void
+    {
+        $channel = $this->channel(static function (): void {});
+        foreach (['first', 'second', 'third'] as $label) {
+            $channel->writeInTurn(function () use ($label): void {
+                $this->wire[] = $label;
+            }, budgeted: true);
+        }
+        $channel->send(new RtSyncCreatedSignalData(self::COLLECTION, 'later', ['owner' => null]));
+        self::assertSame([], $this->wire);
+        self::assertTrue($channel->pump(new RtWorkBudget(1)));
+        self::assertSame(['first'], $this->wire);
+        self::assertTrue($channel->pump(new RtWorkBudget(1)));
+        self::assertSame(['first', 'second'], $this->wire);
+        while ($channel->pump(new RtWorkBudget())) {
+        }
+        self::assertSame(['first', 'second', 'third', 'final part 1.0'], $this->wire);
+    }
+
     /**
      * A snapshot is an operation of the stream like a write: a frame the host writes after the
      * snapshot was taken - the thaw of a row, a signal to an agent - goes behind its final part.

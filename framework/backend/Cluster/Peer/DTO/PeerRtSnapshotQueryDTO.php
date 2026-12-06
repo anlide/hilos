@@ -85,9 +85,7 @@ final class PeerRtSnapshotQueryDTO extends PeerDTO
      *
      * Both fields are refused when absent, and the list is refused when empty as well. The node
      * id is the address every answer is sent to, so a query with nobody behind it could only be
-     * dropped. The list is stricter here than the one {@see PeerSourceInterestDTO} reads, where
-     * an absent list legitimately says "this node reads nothing": there is no such statement to
-     * make here, because a node with nothing to ask for does not ask.
+     * dropped. A node with nothing to ask for omits the query.
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored snapshot query

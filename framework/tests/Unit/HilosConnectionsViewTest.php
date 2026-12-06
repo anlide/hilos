@@ -5,12 +5,14 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Generator;
+use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosConnections as StateHilosConnections;
 use Hilos\Runtime\State\Collection\HilosSessionConnections as StateHilosSessionConnections;
+use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\State\Item\HilosSessionConnection as StateHilosSessionConnection;
 use Hilos\Runtime\State\Item\RtState;
@@ -23,6 +25,7 @@ use Hilos\Runtime\View\Item\HilosConnection;
 use Hilos\Runtime\View\Item\HilosSessionConnection;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * Unit tests for the framework-owned view layer of connections (HIL-509).
@@ -90,6 +93,40 @@ final class HilosConnectionsViewTest extends TestCase
         $this->assertSame([], $connections->acceptKeysForSessionToken('no-such-token'));
         $this->assertSame([], $connections->acceptKeysForSessionToken(''));
         $this->assertCount(2, $connections->forUser(1));
+    }
+
+    public function testConnectionLookupsWalkOnlyLiveSlotsWhileStagingHoldsDeletedRows(): void
+    {
+        $state = SessionViewStates::init();
+        $original = [];
+        for ($position = 0; $position < 128; ++$position) {
+            $id = 'connection-' . $position;
+            $row = SessionViewConnection::create($id, 1, 'same-token', 10);
+            $state->add($row);
+            $original[] = [$id, $row];
+        }
+        $backing = new ReflectionProperty(RtStates::class, 'states')->getValue($state);
+        $cut = $backing->capture();
+        $live = new ReflectionProperty(RtStalenessBacking::class, 'liveSlots')->getValue($backing);
+        foreach ($original as [$id]) {
+            $state->remove($id);
+        }
+        self::assertSame([], $state->findAuthenticated());
+        self::assertSame(0, iterator_count($live->candidates()));
+        self::assertSame($original, iterator_to_array($cut->entries()));
+
+        $replacement = SessionViewConnection::create('connection-0', 2, 'new-token', 20);
+        $state->add($replacement);
+        self::assertSame(['connection-0' => $replacement], $state->findByUser(2));
+        self::assertSame(['connection-0' => $replacement], $state->findAllBySessionToken('new-token'));
+        self::assertSame(1, iterator_count($live->candidates()));
+        $new = SessionViewConnection::create('connection-90', 2, 'new-token', 20);
+        $state->add($new);
+        $next = SessionViewConnection::create('connection-2', 2, 'new-token', 20);
+        $state->add($next);
+        self::assertSame(['connection-0' => $replacement, 'connection-90' => $new, 'connection-2' => $next], $state->findAuthenticated());
+        self::assertSame(3, iterator_count($live->candidates()));
+        self::assertSame($original, iterator_to_array($cut->entries()));
     }
 
     public function testThreeTabsOfOneSessionCountOnceAcrossTokenRotation(): void

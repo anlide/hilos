@@ -11,6 +11,7 @@ use Hilos\Tests\Unit\PerInstanceTestRouter;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
@@ -455,8 +456,10 @@ final class DaemonManagerDeliveryTest extends TestCase
             Hilos::$sr->bindPageAgent($client->acceptKey, $page, PerInstanceNodePage::SUBSCRIPTION_AGENT_TYPE, null, 'former');
             $client->completeDelivery($page, $request->deliveryId);
             $peer->fillWindows();
+            $pages = SignalDispatcherFixture::owner($this->manager)->pendingPageIndex();
             $reroute = new ReflectionMethod(DaemonManager::class, 'nodePageReroute')->invoke(
                 $this->manager, SignalDispatcherFixture::direct(), Hilos::$sr, 'b', Hilos::$sr->nodePageCandidates('b'),
+                $pages->sourceWatermark(), $pages->captureRegistrationAddresses(),
             );
             iterator_to_array($reroute);
             $registration = Hilos::$sr->pageSubscription($client->acceptKey);
@@ -509,6 +512,7 @@ final class DaemonManagerDeliveryTest extends TestCase
     #[TestWith([false, false, 'completed'])]
     #[TestWith([true, false, 'pending'])]
     #[TestWith([true, true, 'replaced'])]
+    #[TestWith([false, false, 'offered'])]
     public function testUndeliveredRecoveryRelayReturnsToTheBrowserOwner(bool $update, bool $overflow, string $attempt): void
     {
         $client = $this->connect(null, 'g');
@@ -527,7 +531,15 @@ final class DaemonManagerDeliveryTest extends TestCase
             $browserRouter, $relay, $workers, $client, $request, $update, $overflow, $attempt,
         ): void {
             $peer->network->addNode('browser', router: $browserRouter);
-            $peer->network->within('browser', fn () => Hilos::$cluster->registerClientSignalSink($this->manager));
+            $returned = [];
+            $returnSink = $this->createMock(ClientSignalSink::class);
+            $returnSink->method('deliverSignalToClient')->willReturnCallback(function (
+                string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId,
+            ) use (&$returned): void {
+                $returned[] = $signal;
+                $this->manager->deliverSignalToClient($acceptKey, $signal, $pageRecoveryDeliveryId);
+            });
+            $peer->network->within('browser', static fn () => Hilos::$cluster->registerClientSignalSink($returnSink));
             $peer->network->link('browser', 'a');
             $peer->network->run();
             $locations = new ClusterClientLocation('a');
@@ -559,8 +571,27 @@ final class DaemonManagerDeliveryTest extends TestCase
             });
             $peer->network->run();
             self::assertSame(AgentDeliveryOutcome::Delivered, $admission);
-            self::assertNull(SignalDispatcherFixture::owner($relay)->pendingPageIndex()->get($client->acceptKey, $request->data->deliveryId));
+            $pages = SignalDispatcherFixture::owner($relay)->pendingPageIndex();
+            $pending = $pages->get($client->acceptKey, $request->data->deliveryId);
+            self::assertNotNull($pending);
+            $sourceId = $pages->sourceId($pending);
+            self::assertNotNull($sourceId);
             self::assertSame($overflow ? PeerSessionEndReason::ResendBufferFull : null, $peer->session->endReason());
+            if ($attempt === 'offered') {
+                $host = $this->createMock(AgentSignalSink::class);
+                $host->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(static function (
+                    string $type, ?string $index, SignalDTO $signal,
+                ) use ($request): void {
+                    self::assertSame($request->data->deliveryId, $signal->data->deliveryId);
+                });
+                $peer->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($host));
+                $peer->network->link('a', 'b');
+                $peer->network->run();
+                self::assertNull($pages->candidate($sourceId));
+                self::assertSame([], $returned);
+                self::assertTrue($client->isDeliveryPending('p', $request->data->deliveryId));
+                return;
+            }
             if (!$overflow) {
                 $peer->end();
             }
@@ -573,8 +604,32 @@ final class DaemonManagerDeliveryTest extends TestCase
                 $client->completeDelivery('p', $request->data->deliveryId);
             }
             $peer->network->run();
+            self::assertSame($pending, $pages->candidate($sourceId), 'The unwritten position has returned to the original relay source');
+            self::assertTrue($pages->hasNodeRefusal($sourceId));
+            self::assertSame([], $returned);
+            if (!$update) {
+                $error = Hilos::$sr->getNextQueuedSignal();
+                self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $error?->signalName->getName());
+                $dispatcher = SignalDispatcherFixture::owner($relay);
+                $dispatch = $dispatcher->createSignalDispatch($error, false, $workers, null, null, null, $peer->server);
+                while ($dispatch->hasWork()) {
+                    $dispatcher->runSignalPortion($dispatch, 1);
+                }
+                $peer->network->run();
+                self::assertCount(1, $returned);
+                self::assertSame(SignalConstants::SUBSCRIPTION_PAGE_ERROR, $returned[0]->signalName->getName());
+                self::assertSame($pending, $pages->candidate($sourceId), 'An admitted error still owes the original completion');
+                if ($attempt === 'pending') {
+                    self::assertTrue($client->isDeliveryPending('p', $request->data->deliveryId));
+                }
+            }
             new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($relay);
             $peer->network->run();
+            self::assertCount($update ? 1 : 2, $returned);
+            $completion = $returned[$update ? 0 : 1];
+            self::assertSame(SignalConstants::DELIVERY_COMPLETE, $completion->signalName->getName());
+            self::assertSame($request->data->deliveryId, $completion->data->data->deliveryId);
+            self::assertNull($pages->candidate($sourceId));
             self::assertFalse($client->isDeliveryPending('p', $request->data->deliveryId));
             self::assertNull(SignalDispatcherFixture::owner($this->manager)->pendingPageIndex()->get($client->acceptKey, $request->data->deliveryId));
             if ($attempt === 'replaced') {

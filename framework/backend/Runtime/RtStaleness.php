@@ -4,8 +4,20 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime;
 
+use Closure;
+use Generator;
+use Hilos\Core\Daemon\RtMetadataMap;
+use Hilos\Core\Daemon\RtReplicaLossEpoch;
+use Hilos\Core\Daemon\RtRowFreshness;
+use Hilos\Core\Daemon\RtStalenessBacking;
+use Hilos\Core\Daemon\RtStalenessCheckpoint;
+use Hilos\Core\Daemon\RtStalenessCheckpoints;
+use Hilos\Core\Daemon\RtStalenessRead;
+use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\View\Collection\HilosSessionRotations;
 use Hilos\TruthSource\RtReplicaOriginMap;
+use WeakReference;
 
 /**
  * Which RT rows this process holds a frozen copy of, and since when.
@@ -43,11 +55,151 @@ use Hilos\TruthSource\RtReplicaOriginMap;
  */
 final class RtStaleness
 {
-    /** @var array<string, array<string, float>> [collectionKey => [stateId => frozen since]] */
+    /** @var array<string, RtStalenessBacking<float>> Current process-local marks by collection */
     private static array $frozen = [];
 
-    /** @var array<string, int> How often each collection's marks changed, for a copy prepared beside them */
+    /** @var array<string, int> Point changes of the effective marks, for a copy prepared beside them */
     private static array $revisions = [];
+
+    /** @var array<string, int> Installed freshness generations, independent of physical mutations */
+    private static array $publications = [];
+
+    /** @var array<string, RtMetadataMap<WeakReference<RtRowFreshness>>> Local identity rows with a live admission */
+    private static array $freshness = [];
+
+    /** @var ?WeakReference<RtReplicaOriginMap> Master-local owner of logical freshness episodes */
+    private static ?WeakReference $origins = null;
+
+    private static ?RtStalenessCheckpoints $checkpoints = null;
+    private static int $revision = 0;
+    private static int $lossRevision = 0;
+    private static int $resetRevision = 0;
+
+    /**
+     * @param string $collection Confirmed connection collection
+     * @param string $id Exact connection row
+     * @param RtReplicaOriginMap $owner Owner of the current logical replica episode
+     * @return RtRowFreshness Witness of the currently confirmed row
+     */
+    public static function retainFreshness(string $collection, string $id, RtReplicaOriginMap $owner): RtRowFreshness
+    {
+        $rows = self::$freshness[$collection] ??= new RtMetadataMap();
+        $current = $rows->get($id)?->get();
+        if ($current?->isCurrent()) {
+            return $current;
+        }
+        $witness = new RtRowFreshness($collection, $id, self::publicationRevision($collection), $owner, $owner->epoch($collection, $id));
+        $rows->put($id, WeakReference::create($witness));
+        return $witness;
+    }
+
+    /**
+     * @param string $collection Connection collection
+     * @param string $id Exact row with a retired proof
+     * @param RtRowFreshness $witness Original watched episode
+     */
+    public static function releaseFreshness(string $collection, string $id, RtRowFreshness $witness): void
+    {
+        $rows = self::$freshness[$collection] ?? null;
+        $current = $rows?->get($id)?->get();
+        if ($current === null || $current === $witness) {
+            $rows?->forget($id);
+        }
+    }
+
+    /**
+     * @param RtReplicaOriginMap $owner Local owner making a point change of replica origin
+     * @param string $collection Replica collection
+     * @param string $id Exact replica row
+     * @param ?RtReplicaLossEpoch $epoch New confirming episode or removal
+     */
+    public static function changeFreshnessOrigin(RtReplicaOriginMap $owner, string $collection, string $id, ?RtReplicaLossEpoch $epoch): void
+    {
+        (self::$freshness[$collection] ?? null)?->get($id)?->get()?->changeOrigin($owner, $epoch);
+    }
+
+    /**
+     * @param string $collection Collection that provided the original proof
+     * @return int Generation of the whole installed copy
+     */
+    public static function publicationRevision(string $collection): int
+    {
+        return max(self::$publications[$collection] ?? 0, self::$resetRevision);
+    }
+
+    /**
+     * @internal Publishes the exact loss before its worker preparation or any departure observer.
+     * @param RtReplicaOriginMap $origins Owner of replica membership and freshness episodes
+     * @param string $nodeId Exact departed session's node
+     * @param float $at Local loss moment
+     * @param Closure(string): bool $covers Original collection membership
+     * @param bool $routerSubjectOnly Whether the router row is frozen by its subject
+     * @return RtStalenessCheckpoint Original effective moments through this loss
+     */
+    public static function beginReplicaLoss(
+        RtReplicaOriginMap $origins, string $nodeId, float $at, Closure $covers, bool $routerSubjectOnly = false,
+    ): RtStalenessCheckpoint {
+        self::$origins = WeakReference::create($origins);
+        self::$lossRevision = ++self::$revision;
+        $origins->sealLossEpoch($nodeId, $at, self::$lossRevision, $routerSubjectOnly);
+
+        return (self::$checkpoints ??= new RtStalenessCheckpoints())->open(self::$lossRevision, $covers);
+    }
+
+    /**
+     * @internal Retains an effective collection revision after its logical checkpoint is released.
+     * @param string $collection Original affected RT collection
+     * @param int $revision Exact loss revision
+     */
+    public static function coverReplicaLoss(string $collection, int $revision): void
+    {
+        self::$revisions[$collection] = max(self::$revisions[$collection] ?? 0, $revision);
+    }
+
+    /**
+     * @internal Preserve an original moment before a row changes origin.
+     * @param RtReplicaOriginMap $origins Owner changing an origin admission
+     * @param string $collection Replica collection
+     * @param string $id Exact replica row
+     */
+    public static function keepReplicaMoment(RtReplicaOriginMap $origins, string $collection, string $id): void
+    {
+        if (self::$origins?->get() === $origins) {
+            self::preserveCheckpoint($collection);
+            $since = $origins->epoch($collection, $id)?->since(self::$lossRevision);
+            if ($since !== null) {
+                self::materializeReplicaLoss($collection, $id, $since);
+            }
+        }
+    }
+
+    /**
+     * @internal Preserve versions before deleting an origin admission after its marks have been swept.
+     * @param RtReplicaOriginMap $origins Owner changing the origin admission
+     * @param string $collection Replica collection
+     */
+    public static function forgetReplicaMoment(RtReplicaOriginMap $origins, string $collection): void
+    {
+        if (self::$origins?->get() === $origins) {
+            self::preserveCheckpoint($collection);
+        }
+    }
+
+    /**
+     * @internal Transfers a still-current logical moment to the physical store.
+     * @param string $collection Original replica collection
+     * @param string $id Original replica row
+     * @param float $since Effective moment that already answers readers
+     */
+    public static function materializeReplicaLoss(string $collection, string $id, float $since): void
+    {
+        $backing = self::$frozen[$collection] ??= new RtStalenessBacking();
+        $held = $backing->current($id);
+        if ($held === null || $since < $held) {
+            self::preserveCheckpoint($collection);
+            $backing->write($id, $since);
+        }
+    }
 
     /**
      * Marks the named rows of a collection as frozen since a moment.
@@ -62,11 +214,19 @@ final class RtStaleness
      */
     public static function mark(string $collectionKey, array $stateIds, float $since): void
     {
+        if ($stateIds === []) {
+            return;
+        }
+        $backing = self::$frozen[$collectionKey] ??= new RtStalenessBacking();
         foreach ($stateIds as $stateId) {
-            $held = self::$frozen[$collectionKey][$stateId] ?? null;
+            $held = $backing->current($stateId);
             if ($held === null || $since < $held) {
-                self::$frozen[$collectionKey][$stateId] = $since;
-                self::$revisions[$collectionKey] = self::revision($collectionKey) + 1;
+                self::preserveCheckpoint($collectionKey);
+                if (($logical = self::$origins?->get()?->epoch($collectionKey, $stateId)?->at) === null || $since < $logical) {
+                    self::$revisions[$collectionKey] = ++self::$revision;
+                }
+                (self::$freshness[$collectionKey] ?? null)?->get($stateId)?->get()?->withdraw();
+                $backing->write($stateId, $since);
             }
         }
     }
@@ -79,32 +239,52 @@ final class RtStaleness
      */
     public static function clear(string $collectionKey, array $stateIds): void
     {
+        $backing = self::$frozen[$collectionKey] ?? null;
+        $origins = self::$origins?->get();
         foreach ($stateIds as $stateId) {
-            if (isset(self::$frozen[$collectionKey][$stateId])) {
-                unset(self::$frozen[$collectionKey][$stateId]);
-                self::$revisions[$collectionKey] = self::revision($collectionKey) + 1;
+            $physical = $backing?->current($stateId);
+            $logical = $origins?->epoch($collectionKey, $stateId)?->at;
+            if ($physical !== null || $logical !== null) {
+                self::preserveCheckpoint($collectionKey);
+                if ($physical !== null) {
+                    $backing->write($stateId, null);
+                }
+                $origins?->renewEpoch($collectionKey, $stateId);
+                self::$revisions[$collectionKey] = ++self::$revision;
             }
         }
-        if ((self::$frozen[$collectionKey] ?? []) === []) {
+        if ($backing !== null && $backing->isEmpty() && count($backing->reads) === 0) {
             unset(self::$frozen[$collectionKey]);
         }
     }
 
     /**
-     * Replaces a collection's marks whole, in one assignment rather than a row at a time: the
-     * marks a snapshot generation prepared beside its candidate, switched in with its rows.
+     * Switches the marks prepared beside a snapshot's rows. Native input builds its backing first.
      *
      * @param string $collectionKey RT collection the marks belong to
-     * @param array<string, float> $rows Frozen rows by state id, as {@see self::staleRows()} gives them
+     * @param array<string, float>|RtStalenessBacking<float> $rows Frozen rows or an already prepared storage generation
+     * @param bool $preservesFreshness Whether a scoped publication only carries existing marks forward or drops swept marks
      */
-    public static function install(string $collectionKey, array $rows): void
+    public static function install(string $collectionKey, array|RtStalenessBacking $rows, bool $preservesFreshness = false): void
     {
-        if ($rows === []) {
+        self::preserveCheckpoint($collectionKey);
+        if (is_array($rows)) {
+            $backing = new RtStalenessBacking();
+            foreach ($rows as $id => $since) {
+                $backing->write((string)$id, $since);
+            }
+        } else {
+            $backing = $rows;
+        }
+        if ($backing->isEmpty()) {
             unset(self::$frozen[$collectionKey]);
         } else {
-            self::$frozen[$collectionKey] = $rows;
+            self::$frozen[$collectionKey] = $backing;
         }
-        self::$revisions[$collectionKey] = self::revision($collectionKey) + 1;
+        self::$revisions[$collectionKey] = ++self::$revision;
+        if (!$preservesFreshness) {
+            self::$publications[$collectionKey] = self::$revision;
+        }
     }
 
     /**
@@ -114,7 +294,83 @@ final class RtStaleness
      */
     public static function revision(string $collectionKey): int
     {
-        return self::$revisions[$collectionKey] ?? 0;
+        $revision = self::materializedRevision($collectionKey);
+        return self::$checkpoints?->revision($collectionKey, $revision) ?? $revision;
+    }
+
+    /**
+     * @internal Combined with a loss position to recheck a prepared mark generation in portions.
+     * @param string $collectionKey Collection whose prepared marks are being verified
+     * @return int Latest point change, reset, or loss already materialized for this collection
+     */
+    public static function materializedRevision(string $collectionKey): int
+    {
+        return max(self::$revisions[$collectionKey] ?? 0, self::$resetRevision);
+    }
+
+    /** @internal @return int Latest replica loss in this process, before physical preparation */
+    public static function lossRevision(): int
+    {
+        return self::$lossRevision;
+    }
+
+    /**
+     * @internal
+     * @param string $collectionKey Collection whose prepared marks are being verified
+     * @param int $after Last loss already known to the cut
+     * @param int $through Last loss visible at the start of this verification
+     * @return Generator<int, RtWork, int, bool> Whether any of those losses affects these marks
+     */
+    public static function hasUnmaterializedLossSince(string $collectionKey, int $after, int $through): Generator
+    {
+        return self::$checkpoints !== null && (yield from self::$checkpoints->hasLossSince($collectionKey, $after, $through));
+    }
+
+    /**
+     * @internal
+     * @param string $collectionKey Collection of the admitted notice
+     * @return Closure(string): ?float Original mark by id, or null if it was fresh
+     */
+    public static function capture(string $collectionKey): Closure
+    {
+        return self::cut($collectionKey)->since(...);
+    }
+
+    /**
+     * @internal Captures values and membership in constant work.
+     * @param string $collectionKey Collection of the original marks
+     * @return RtStalenessRead Original revision, retained separately from the live store
+     */
+    public static function cut(string $collectionKey): RtStalenessRead
+    {
+        return new RtStalenessRead(
+            (self::$frozen[$collectionKey] ??= new RtStalenessBacking())->capture(),
+            (self::$checkpoints?->isOpen() ?? false) ? self::$origins?->get()?->captureEpochs($collectionKey) : null,
+            self::$lossRevision,
+        );
+    }
+
+    /**
+     * @internal Live point values interpreted at an original process cut with no subsequent point changes.
+     * @param string $collection Replica collection
+     * @param string $id Exact row
+     * @param int $throughLoss Last visible replica loss
+     * @return ?float Effective mark at the cut
+     */
+    public static function momentAt(string $collection, string $id, int $throughLoss): ?float
+    {
+        $physical = (self::$frozen[$collection] ?? null)?->current($id);
+        $logical = self::$origins?->get()?->epoch($collection, $id)?->since($throughLoss);
+        return $physical === null ? $logical : min($physical, $logical ?? $physical);
+    }
+
+    /** @param string $collection Collection about to change its values or backing */
+    private static function preserveCheckpoint(string $collection): void
+    {
+        if (self::$checkpoints?->isOpen() && ($collection === HilosClusterNode::RT_COLLECTION
+            || self::$origins?->get()?->hasReplicaRows($collection)) && self::$checkpoints->needs($collection)) {
+            self::$checkpoints->save($collection, self::cut($collection));
+        }
     }
 
     /**
@@ -130,11 +386,15 @@ final class RtStaleness
      */
     public static function staleSince(string $collectionKey, ?string $stateId = null): ?float
     {
-        $rows = self::$frozen[$collectionKey] ?? [];
         if ($stateId !== null) {
-            return $rows[$stateId] ?? null;
+            return self::momentAt($collectionKey, $stateId, self::$lossRevision);
         }
 
+        if (!(self::$checkpoints?->isOpen() ?? false)) {
+            return (self::$frozen[$collectionKey] ?? null)?->earliest();
+        }
+
+        $rows = self::staleRows($collectionKey);
         return $rows === [] ? null : min($rows);
     }
 
@@ -146,7 +406,16 @@ final class RtStaleness
      */
     public static function staleRows(string $collectionKey): array
     {
-        return self::$frozen[$collectionKey] ?? [];
+        if (!(self::$checkpoints?->isOpen() ?? false)) {
+            return (self::$frozen[$collectionKey] ?? null)?->rows() ?? [];
+        }
+        $rows = [];
+        foreach (self::cut($collectionKey)->visit(static function (string $id, float $since) use (&$rows): void {
+            $rows[$id] = $since;
+        }) as $_) {
+        }
+
+        return $rows;
     }
 
     /**
@@ -157,9 +426,14 @@ final class RtStaleness
     public static function staleCollections(): array
     {
         $collections = [];
-        foreach (self::$frozen as $collectionKey => $rows) {
-            if ($rows !== []) {
-                $collections[$collectionKey] = min($rows);
+        $keys = array_keys(self::$frozen);
+        if (self::$checkpoints?->isOpen()) {
+            $keys = array_unique([...$keys, ...self::$origins?->get()?->replicaCollections() ?? []]);
+        }
+        foreach ($keys as $collectionKey) {
+            $since = self::staleSince((string)$collectionKey);
+            if ($since !== null) {
+                $collections[$collectionKey] = $since;
             }
         }
 
@@ -176,8 +450,9 @@ final class RtStaleness
     public static function reset(): void
     {
         self::$frozen = [];
-        foreach (self::$revisions as $collectionKey => $revision) {
-            self::$revisions[$collectionKey] = $revision + 1;
-        }
+        self::$freshness = [];
+        self::$origins = null;
+        self::$checkpoints = null;
+        self::$resetRevision = ++self::$revision;
     }
 }

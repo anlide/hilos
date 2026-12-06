@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Runtime;
 
 use Generator;
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\Throttle\ThrottleScope;
 use Hilos\Backup\BackupConnectionMeta;
@@ -2028,7 +2029,9 @@ final class RtResumableSnapshotTest extends TestCase
             $announced = $this->announcements();
             $handed = [];
             $import = RtSnapshot::stage(ResumableSnapshotRtContext::NOTES, RtSnapshotScope::whole(), $cut->revision());
-            $import->whenPublished(static function (array $arrived, array $swept) use (&$handed): void {
+            $import->whenPublished(static function (iterable $arrived, iterable $swept) use (&$handed): void {
+                $arrived = iterator_to_array($arrived);
+                $swept = iterator_to_array($swept);
                 $types = array_values(array_unique(array_map(get_debug_type(...), [...$arrived, ...$swept])));
                 $handed[] = [array_keys($arrived), array_keys($swept), $types];
             });
@@ -2072,6 +2075,9 @@ final class RtResumableSnapshotTest extends TestCase
         $receiver = $this->mounted();
         $receiver->notes->add(HilosProbeNote::create('n1', 'node-a', 'stays'));
         $arena = RtRowArena::process();
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->drain($arena);
         $candidate = $arena->retention()->bytes(RtRowRole::Candidate);
         $valid = RtRowValues::fromNative([HilosProbeNote::noteId => 'n2', HilosProbeNote::nodeId => 'node-a', HilosProbeNote::text => 'fine']);
@@ -2095,6 +2101,9 @@ final class RtResumableSnapshotTest extends TestCase
             $this->assertStringContainsString('ready', $refused->getMessage());
         }
         unset($import);
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->drain($arena);
         $this->assertSame($candidate, $arena->retention()->bytes(RtRowRole::Candidate));
     }
@@ -2118,6 +2127,9 @@ final class RtResumableSnapshotTest extends TestCase
             $receiver->notes->add(HilosProbeNote::create($id, 'node-b', 'replica of ' . $id));
         }
         $arena = RtRowArena::process();
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->drain($arena);
         $candidate = $arena->retention()->bytes(RtRowRole::Candidate);
         $import = new RtSnapshotImport(
@@ -2143,6 +2155,9 @@ final class RtResumableSnapshotTest extends TestCase
         $late = RtOrdinaryAdmission::operation(TableMutationType::Delete, ResumableSnapshotRtContext::NOTES, $receiver->notes['b0'], null);
         $import->appendDelta($late);
         unset($import, $late);
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->assertGreaterThan(1, $this->drain($arena));
         $this->assertSame($candidate, $arena->retention()->bytes(RtRowRole::Candidate));
 
@@ -2168,6 +2183,9 @@ final class RtResumableSnapshotTest extends TestCase
         }
         $this->assertGreaterThan(3, $passes);
         unset($retry, $portions, $cut);
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->drain($arena);
         $this->assertSame($candidate, $arena->retention()->bytes(RtRowRole::Candidate));
         $this->assertSame('owner 1', $kept->text);
@@ -2198,8 +2216,8 @@ final class RtResumableSnapshotTest extends TestCase
             static fn (string $id): bool => str_starts_with($id, 'o'),
             static fn (string $id): bool => $id !== 'kept',
         );
-        $import->whenPublished(static function (array $arrived, array $swept) use (&$handed): void {
-            $handed = [array_keys($arrived), array_keys($swept)];
+        $import->whenPublished(static function (iterable $arrived, iterable $swept) use (&$handed): void {
+            $handed = [array_keys(iterator_to_array($arrived)), array_keys(iterator_to_array($swept))];
         });
         foreach ($this->portions($cut) as $portion) {
             $import->append($portion);

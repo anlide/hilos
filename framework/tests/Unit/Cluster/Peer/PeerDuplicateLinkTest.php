@@ -73,7 +73,7 @@ final class PeerDuplicateLinkTest extends TestCase
                 $this->applied[] = 'db ' . $signal->data->idString;
             });
             Hilos::$cluster->registerDbSyncSink($db);
-            $this->network->server('b')->announceSourceInterest([self::COLLECTION], [], 1);
+            PeerSourceInterestFrames::publish($this->network->server('b'), [self::COLLECTION], []);
         });
         $log = tempnam(sys_get_temp_dir(), 'peer-duplicate-link');
         self::assertIsString($log);

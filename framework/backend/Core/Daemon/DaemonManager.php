@@ -38,6 +38,7 @@ use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\Exception\EventLoopPollException;
+use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
@@ -49,6 +50,7 @@ use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeLifecycleState;
+use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
@@ -62,6 +64,10 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
+use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -121,6 +127,7 @@ use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupErrorCode;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\InvalidStateException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\MissingRequiredParameterException;
 use Hilos\Core\Exception\ProcessException;
@@ -238,6 +245,7 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
+use Hilos\Runtime\Stream\RtWorkerThawCapture;
 use Hilos\Runtime\RtMembershipVersion;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\RtStaleness;
@@ -253,6 +261,7 @@ use Hilos\TruthSource\RtClusterClaimRegistry;
 use Hilos\TruthSource\RtNodeSourceMap;
 use Hilos\TruthSource\RtReplicaOriginMap;
 use Hilos\TruthSource\RtReplicaConfirmation;
+use Hilos\TruthSource\RtSourcePlan;
 use Hilos\TruthSource\RtSourceReports;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -315,6 +324,7 @@ use Hilos\Utils\Logger;
 use Random\RandomException;
 use JsonException;
 use LogicException as NativeLogicException;
+use SplQueue;
 use Throwable;
 use WeakMap;
 use WeakReference;
@@ -388,6 +398,7 @@ abstract class DaemonManager extends BaseManager implements
     private const array MASTER_PROCESS_SIGNALS = [SIGTERM, SIGINT, SIGHUP];
 
     private const string SUBSCRIPTION_NODE_UNREACHABLE_CODE = 'node_unreachable';
+    private const string SUBSCRIPTION_NODE_UNREACHABLE_REASON = 'the node serving it is unreachable';
 
     /** @var string Error code a browser is answered with when the agent serving its page could not be started here */
     private const string SUBSCRIPTION_AGENT_UNAVAILABLE_CODE = 'agent_unavailable';
@@ -468,6 +479,12 @@ abstract class DaemonManager extends BaseManager implements
     /** Maximum sockets examined by the leader-page recovery walk in one master pass. */
     private const int LEADER_PAGE_RECOVERY_SOCKETS_PER_PASS = 64;
 
+    /** Bound the amount of freshness metadata added to an original cut in one step. */
+    private const int RT_FREEZE_ROWS_PER_BATCH = 32;
+    /** Maximum typical notice bytes before starting a separate batch. */
+    private const int RT_FREEZE_BYTES_PER_BATCH = 4096;
+    /** JSON escaping can require six bytes for a single source byte. */
+    private const int RT_FREEZE_MAX_ESCAPED_BYTES_PER_ID_BYTE = 6;
     /** Steps a staged snapshot generation takes for each unit of work it asks of its link stream's share */
     private const int RT_SNAPSHOT_STEPS_PER_WORK = 8;
     /** Logical bytes a staged snapshot generation asks of its link stream's share for each unit of work */
@@ -475,6 +492,8 @@ abstract class DaemonManager extends BaseManager implements
 
     /** Maximum dispatch time before returning to the iteration's I/O and due owners. */
     private const int SIGNAL_DISPATCH_BUDGET_NS = 2 * TimeConstants::NS_PER_MILLISECOND;
+    /** Delay before reconsidering a refused worker freeze visit. */
+    private const float RT_REPLICA_FREEZE_RETRY_SECONDS = 0.1;
 
     private const float CRON_FRAME_REANNOUNCE_SECONDS = 60.0;
     private const float STANDING_SAMPLE_SECONDS = 1.0;
@@ -679,6 +698,8 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var ?string What this node owned when it last offered its RT state; null before the first pass */
     private ?string $rtOwnershipSignature = null;
+    /** A readiness transition still needs reconciliation even if the offer signature returns to its old value. */
+    private bool $rtCopyOwnershipPending = false;
 
     private ?int $rtOwnershipReportRevision = null;
 
@@ -776,6 +797,13 @@ abstract class DaemonManager extends BaseManager implements
     /** Last available consensus fact observed by this source master. */
     private ?int $leaderPageRecoveryRevision = null;
 
+    /** Last selected page address when the epoch walk captured its viewer cohort. */
+    private int $leaderPageRecoverySourceWatermark = 0;
+
+    /** @var ?Closure(string, string, int): Generator<int, ?PendingPageRecoveryAddress> Addresses at the leader epoch fact */
+    private ?Closure $leaderPageRecoveryAddresses = null;
+
+
     private ?ClusterCoordinator $leaderPageRecoveryOwner = null;
 
     private ?Closure $leaderPageRecoveryWake = null;
@@ -814,6 +842,7 @@ abstract class DaemonManager extends BaseManager implements
      * own claims locally ahead of the peer replies.
      */
     private RtClusterClaimRegistry $rtClaimRegistry;
+    private ?int $rtClaimElectionPendingTerm = null;
 
     /** @var CommandReplyOrigins Node holding each console connection answered on this node */
     private readonly CommandReplyOrigins $commandReplyOrigins;
@@ -1015,6 +1044,31 @@ abstract class DaemonManager extends BaseManager implements
     private readonly RtWorkScheduler $rtWork;
     /** @var ?WeakMap<RtSyncStreamChannel, int> Wakes of each link stream whose pump is queued on this master's FIFO */
     private ?WeakMap $rtSyncStreamWakes = null;
+    /** @var array<string, array<string, RtReplicaHandoverThaw>> Published rows whose confirming IPC position is still owed */
+    private array $rtReplicaHandoverThaws = [];
+
+    /** @var array<int, RtReplicaDeparture> Original losses still registering interest in published writes */
+    private array $rtReplicaHandoverRegistrations = [];
+
+    /** @var array<int, RtReplicaDeparture> Original losses whose worker roster is still being prepared */
+    private array $rtReplicaPreparing = [];
+
+    private ?SignalHoldIndex $rtReplicaPreparationPositions = null;
+
+    /** Local sequence of exact worker freeze preparations on this master. */
+    private int $rtReplicaFreezeSequence = 0;
+    /** @var ?WeakMap<PeerNodeSession, RtReplicaDeparture> Original worker freeze and page cohort by exact peer session */
+    private ?WeakMap $rtReplicaDepartures = null;
+    /** @var ?SplQueue<RtReplicaDeparture> Departures with original visits left to retry */
+    private ?SplQueue $rtReplicaFreezeRetries = null;
+    private ?EventLoopTimer $rtReplicaFreezeTimer = null;
+    private ?ReadyWork $rtReplicaFreezeWake = null;
+    private bool $rtReplicaFreezeRetryQueued = false;
+    private bool $rtReplicaFreezeRetryRequested = false;
+    /** @var ?WeakMap<WorkerClient, RtSyncStreamChannel> Exact worker links with refused visits */
+    private ?WeakMap $rtReplicaFreezeWorkers = null;
+    /** @var ?WeakMap<RtSyncStreamChannel, int> Refused visits per stream */
+    private ?WeakMap $rtReplicaFreezeChannels = null;
     /**
      * @var array<string, array<string, int>> Snapshots linked nodes' streams stage here now, counted by RT collection
      *     and the node that cut them ({@see self::stageRemoteRtSnapshot()}); process-local copy machinery of the
@@ -1022,19 +1076,12 @@ abstract class DaemonManager extends BaseManager implements
      */
     private array $rtSnapshotsStaging = [];
     /**
-     * @var ?WeakMap<RtSnapshotImport, array{string, string}> Generations the linked nodes' snapshots stage here,
-     *     each with its RT collection and what this node claimed of the collection when it began
-     *     ({@see self::cancelRtStagingsCrossedByClaims()}); process-local copy machinery, each entry ending with
-     *     its generation
-     */
-    private ?WeakMap $rtSnapshotImports = null;
-    /**
      * @var array<string, RtSnapshotImport> Drops of this node's copy of RT collections, by collection, staged and
      *     published on this master's FIFO ({@see self::dropRtCopy()}); process-local copy machinery, each ending
      *     with its publication, or with the collection read here again
      */
     private array $rtCopyDrops = [];
-    /** @var array<string, array{Closure(string): bool, ?Closure(): bool}> Sweep and source guard for each staged copy drop */
+    /** @var array<string, array{Closure(string): bool, ?Closure(): bool, Closure(): bool}> Sweep and claim guards for each staged copy drop */
     private array $rtCopyDropSweeps = [];
 
     /**
@@ -1297,7 +1344,7 @@ abstract class DaemonManager extends BaseManager implements
                 $this->localSignalSender($signal, $localOnly), $signal->localSend, $signal);
         }
         if ($outcome === AgentDeliveryOutcome::RemoteUnreachable) {
-            $this->answerUnreachableSubscription($signal);
+            $this->answerRemotePageRefusal($signal, $dispatch?->remotePageRefusalSourceId);
             $this->refuseUndeliveredCommand($signal, self::COMMAND_NODE_UNREACHABLE_MESSAGE);
         } elseif ($outcome === AgentDeliveryOutcome::StartRefused) {
             $this->refuseSignalSender(
@@ -1339,6 +1386,10 @@ abstract class DaemonManager extends BaseManager implements
         }
         $signal = $dispatch->getSignal();
         if ($signal?->signalSource instanceof PageReassessmentSource && !$signal->signalSource->context->isCurrent()) {
+            return false;
+        }
+        $source = $signal?->signalSource;
+        if (($source instanceof PendingPageRefusalSource || $source instanceof PendingPageRecoverySource) && !$source->isCurrent()) {
             return false;
         }
         return !$dispatch->clientResolved || $signal === null
@@ -3681,6 +3732,11 @@ abstract class DaemonManager extends BaseManager implements
 
         if ($server instanceof WorkerServer) {
             $server->registerProtectedModeSourceBinding($this->protectedModeSourceBinding);
+            foreach ($server->clientCandidates() as $slot => $worker) {
+                if ($worker instanceof WorkerClient) {
+                    $this->watchWorkerReplicaFreezePreparations($server, $slot, $worker);
+                }
+            }
         }
         if ($server instanceof PeerServer) {
             $server->setPeerRefusalFactory($this->preparePeerRefusal(...));
@@ -3839,17 +3895,24 @@ abstract class DaemonManager extends BaseManager implements
             $this->policyDeclarations->noteChanged($agentId);
         }
         $recovery = $this->pendingPageIndex()->recoveryCandidates($agentIds);
+        $stopReturnsThrough = $this->pendingPageIndex()->sourceWatermark();
+        $stopRouter = Hilos::$sr;
+        $stopRegistrationThrough = $stopRouter?->pageSubscriptionWatermark();
         $watermark = $this->agentSignalHolds()->captureWorkerLoss($agentIds);
         $restartLosses = array_map($this->agentRestarts->captureAgentLoss(...), $agentIds);
         $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
-            $workerIndex, $isMonopolistic, $agentIds, $recovery, $watermark, $restartLosses,
+            $workerIndex, $isMonopolistic, $agentIds, $recovery, $watermark, $restartLosses, $stopRouter, $stopRegistrationThrough,
+            $stopReturnsThrough,
         ): Generator {
             yield;
             foreach ($restartLosses as $restartLoss) {
                 $restartLoss();
                 yield;
             }
-            yield from $this->walkPendingPageRecovery($dispatch, $recovery);
+            yield from $this->walkPendingPageRecovery(
+                $dispatch, $recovery, stopRouter: $stopRouter, stopRegistrationThrough: $stopRegistrationThrough,
+                stopReturnsThrough: $stopReturnsThrough, stoppedAgents: $agentIds,
+            );
             foreach ($agentIds as $agentId) {
                 yield from $this->refuseHeldSignalCandidates($dispatch, $this->agentSignalHolds()->agentCandidates($agentId, $watermark),
                     " the worker running agent {$agentId} went down before its start was reported", self::COMMAND_WORKER_LOST_MESSAGE,
@@ -3947,9 +4010,17 @@ abstract class DaemonManager extends BaseManager implements
         $this->wakeReadiness();
         $this->policyDeclarations->noteChanged($agentId);
         $recovery = $this->pendingPageIndex()->recoveryCandidates([$agentId]);
+        $stopReturnsThrough = $this->pendingPageIndex()->sourceWatermark();
+        $stopRouter = Hilos::$sr;
+        $stopRegistrationThrough = $stopRouter?->pageSubscriptionWatermark();
         $candidates = $this->agentSignalHolds()->agentCandidates($agentId);
-        $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use ($recovery, $candidates): Generator {
-            yield from $this->walkPendingPageRecovery($dispatch, $recovery, preservePlacementRecovery: true);
+        $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use (
+            $agentId, $recovery, $candidates, $stopRouter, $stopRegistrationThrough, $stopReturnsThrough,
+        ): Generator {
+            yield from $this->walkPendingPageRecovery(
+                $dispatch, $recovery, preservePlacementRecovery: true, stopRouter: $stopRouter,
+                stopRegistrationThrough: $stopRegistrationThrough, stopReturnsThrough: $stopReturnsThrough, stoppedAgents: [$agentId],
+            );
             yield from $this->releaseAgentSignalCandidates($dispatch, $candidates);
         }, $origin, workerLifecycle: true);
     }
@@ -4921,6 +4992,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $placementRecoveryRelay Whether a previous receiver relayed the frame
      * @param bool $linkBoundUpload Whether its upload reservation belongs to the inbound link
      * @param ?PeerRequestReply $peerReply Session-bound answer carried until local delivery ends
+     * @param ?PeerPageAdmission $pageAdmission Original socket admission authenticated by the transport
      * @throws InvalidArgumentException When a tracked subscription refusal cannot be named
      * @throws InvalidFormatException When the tracked delivery has an invalid completion address
      */
@@ -4931,7 +5003,12 @@ abstract class DaemonManager extends BaseManager implements
         bool $placementRecoveryRelay = false,
         bool $linkBoundUpload = false,
         ?PeerRequestReply $peerReply = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): void {
+        if ($pageAdmission !== null) {
+            $signal = new SignalDTO(new PeerPageRequestSource($signal->signalSource, $pageAdmission),
+                $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
+        }
         if ($this->signalDispatcher?->isAttached() ?? false) {
             $owner = WeakReference::create($this);
             $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use (
@@ -4966,6 +5043,15 @@ abstract class DaemonManager extends BaseManager implements
         $agentLabel = $agentIndex !== null ? "{$agentType} (index: {$agentIndex})" : $agentType;
 
         $request = $signal->data;
+        if ($signal->signalSource instanceof PeerPageRequestSource
+            && $signal->signalSource->admission->session->session->endReason() !== null) {
+            return;
+        }
+        if ($signal->signalSource instanceof PeerPageRequestSource
+            && $request instanceof WebSocketPageSubscribeSignalDTO && $request->deliveryId === null) {
+            $this->pendingPageIndex()->recordSyntheticPageAdmission($request->acceptKey, $request->page ?? $signalName,
+                $signal->signalSource->admission);
+        }
         if ($dispatch->placementRecoveryRelay
             && (($signalType === SignalTypeConstants::PAGE_SUBSCRIBE && $request instanceof WebSocketPageSubscribeSignalDTO)
                 || ($signalType === SignalTypeConstants::PAGE_UPDATE_SUBSCRIPTION && $request instanceof WebSocketPageUpdateSubscriptionSignalDTO))
@@ -5005,6 +5091,9 @@ abstract class DaemonManager extends BaseManager implements
             }
             SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signalType}/{$signalName}"
                 . " -> agent {$agentLabel} - no worker server");
+            if ($signal->signalSource instanceof PeerPageRequestSource) {
+                $this->trackPageDelivery($dispatch, $signal, new AgentDestination($agentType, $agentIndex));
+            }
             $this->answerStartRefusedSubscription($signal);
             return;
         }
@@ -6055,6 +6144,13 @@ abstract class DaemonManager extends BaseManager implements
             $server->dropClient($client);
             return;
         }
+        if ($server instanceof WorkerServer && $client instanceof WorkerClient) {
+            // AbstractServer attaches a new client after appending its monotonic transport slot.
+            $slot = array_key_last($server->getClients());
+            if ($slot !== null && $server->isCurrentClient($slot, $client)) {
+                $this->watchWorkerReplicaFreezePreparations($server, $slot, $client);
+            }
+        }
         $socket = $client->getSocket();
         if ($socket === null) {
             return;
@@ -6135,6 +6231,9 @@ abstract class DaemonManager extends BaseManager implements
         $client->detachEventLoop();
         if ($client instanceof WebSocketClient) {
             $this->cancelPendingPageDeliveries($this->directSignalDispatch(null), $client->acceptKey);
+        } elseif ($client instanceof WorkerClient && isset($this->rtReplicaFreezeWorkers[$client])) {
+            // The ready portion runs after dropClient has removed this exact slot.
+            $this->wakeUnarmedRtReplicaFreezeRetry();
         }
         $socket = $client->getSocket();
         if ($socket !== null) {
@@ -6239,12 +6338,24 @@ abstract class DaemonManager extends BaseManager implements
         $this->signalDispatcher()->attachEventLoop($this->eventLoop, $this->findWorkerServer(),
             $this->agentManagerDaemon, $peers);
         $this->wakeRetirementRemainder();
+        $this->armRtReplicaFreezeRetry();
     }
 
     /** Releases only dispatch native bindings, keeping its retained progress. */
     private function detachSignalDispatchEventLoop(): void
     {
+        $this->detachRtReplicaFreezeRetry();
         $this->signalDispatcher?->detachEventLoop();
+    }
+
+    /** Stops the native timer and fallback while leaving source FIFO progress to its owner. */
+    private function detachRtReplicaFreezeRetry(): void
+    {
+        $this->rtReplicaFreezeWake?->close();
+        $this->rtReplicaFreezeWake = null;
+        $this->rtReplicaFreezeRetryRequested = false;
+        $this->rtReplicaFreezeTimer?->close();
+        $this->rtReplicaFreezeTimer = null;
     }
 
     /** Moves the existing exclusive FIFO binding only when its actual source owner changes. */
@@ -6273,11 +6384,24 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function discardSignalDispatch(): void
     {
+        $this->rtReplicaFreezeRetries = null;
+        $this->rtReplicaPreparing = [];
+        $this->rtReplicaPreparationPositions = null;
+        $this->rtReplicaHandoverRegistrations = [];
+        $this->rtReplicaHandoverThaws = [];
+        $this->rtReplicaFreezeWorkers = null;
+        $this->rtReplicaDepartures = null;
+        $this->rtReplicaFreezeChannels = null;
         $failure = null;
+        try {
+            $this->detachRtReplicaFreezeRetry();
+        } catch (Throwable $disposalFailure) {
+            $failure = $disposalFailure;
+        }
         try {
             $this->signalDispatcher?->discard();
         } catch (Throwable $disposalFailure) {
-            $failure = $disposalFailure;
+            $failure ??= $disposalFailure;
         }
         try {
             $this->detachReHydrateEventLoop();
@@ -6289,7 +6413,7 @@ abstract class DaemonManager extends BaseManager implements
         } catch (Throwable $disposalFailure) {
             $failure ??= $disposalFailure;
         }
-        foreach (['leaderPageRecovery', 'leaderPageRecoveryBasisOwner',
+        foreach (['leaderPageRecovery', 'leaderPageRecoveryAddresses', 'leaderPageRecoveryBasisOwner',
             'leaderPageRecoveryBasisRouter', 'leaderPageRecoveryRevision', 'reHydrateContinuation', 'reHydrateContinuationRound'] as $field) {
             try {
                 $this->$field = null;
@@ -6332,8 +6456,8 @@ abstract class DaemonManager extends BaseManager implements
         do {
             $this->rtWork->beginPass();
             $this->dispatchSignals();
-            RtRowArena::process()->advanceRetirement($this->rtWork->budget(RtWorkLane::Retire));
-        } while (hrtime(true) < $deadline && ($this->hasRunnableSignalDispatch() || RtRowArena::process()->hasPendingRetirement()));
+            RtNativeRetirement::advanceProcessShare($this->rtWork->budget(RtWorkLane::Retire));
+        } while (hrtime(true) < $deadline && ($this->hasRunnableSignalDispatch() || RtNativeRetirement::processHasPending()));
         $this->wakeRetirementRemainder();
     }
 
@@ -6418,7 +6542,7 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function wakeRetirementRemainder(): void
     {
-        if (RtRowArena::process()->hasPendingRetirement()) {
+        if (RtNativeRetirement::processHasPending()) {
             $this->signalDispatcher?->markReady();
         }
     }
@@ -6430,10 +6554,11 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?RtReplicaConfirmation $rtConfirmation Original receipt interval
      * @param bool $workerLifecycle Whether a live master queues this worker or placement fact for dispatch
      * @param ?PeerRequestReply $peerReply Original answer owned by this addressed delivery effect
+     * @param bool $defer Whether admission leaves the first portion for the dispatch pass
      */
     private function queueSignalEffectInDispatch(
         Closure $work, ?SignalDispatch $origin, ?string $peerApplyContext = null, ?RtReplicaConfirmation $rtConfirmation = null,
-        bool $workerLifecycle = false, ?PeerRequestReply $peerReply = null,
+        bool $workerLifecycle = false, ?PeerRequestReply $peerReply = null, bool $defer = false,
     ): void {
         $effect = $this->signalDispatcher()->queueSignalEffect(
             $work, $origin, $peerApplyContext, $rtConfirmation, $workerLifecycle,
@@ -6443,7 +6568,7 @@ abstract class DaemonManager extends BaseManager implements
             $cursor = WeakReference::create($effect);
             $peerReply->onSignalWithdrawal(static fn () => $cursor->get()?->cancel());
         }
-        if (($origin === null || $origin->isDirect()) && (!$workerLifecycle || !$this->signalDispatcher()->isAttached())) {
+        if (!$defer && ($origin === null || $origin->isDirect()) && (!$workerLifecycle || !$this->signalDispatcher()->isAttached())) {
             $this->signalDispatcher()->advanceInitialSignalEffect($effect);
         }
         $this->signalDispatcher?->markReady();
@@ -6514,6 +6639,8 @@ abstract class DaemonManager extends BaseManager implements
         if ($this->isAbandonedPageDelivery($dispatch, $signal) || $this->isStalePageRecovery($dispatch, $signal)) {
             return SignalDispatchPhase::Terminal;
         }
+        $signal = $this->bindPageCompletionOutcome($dispatch, $signal);
+        $dispatch->replaceSignal($signal);
         $this->acceptPageDeliveryControl($dispatch, $signal);
 
         if ($signal->signalType->getType() === SignalTypeConstants::UPLOAD_CREDIT_REQUEST) {
@@ -6556,8 +6683,8 @@ abstract class DaemonManager extends BaseManager implements
             $thawed = [];
             if ($signal->data instanceof RtSyncSignalDataInterface
                 && $signal->data->collectionKey !== StateHilosClusterNode::RT_COLLECTION) {
-                $this->agentManagerDaemon->rtReplicaOriginMap()->forget($signal->data->collectionKey, $signal->data->stateId);
                 $thawed = $this->liftStaleness($signal->data->collectionKey, [$signal->data->stateId]);
+                $this->agentManagerDaemon->rtReplicaOriginMap()->forget($signal->data->collectionKey, $signal->data->stateId);
             }
             if ($signal->data instanceof RtSyncSignalDataInterface) {
                 // The workers' streams and this master's copy take an RT write in one step, as a
@@ -6711,6 +6838,13 @@ abstract class DaemonManager extends BaseManager implements
         $signalName = $signal->signalName->getName();
         $signalType = $signal->signalType->getType();
 
+        if (!$hasDestination && $signal->signalSource instanceof PendingPageRecoverySource && $signal->signalSource->isCurrent()) {
+            $signal->signalSource->complete();
+        }
+        if (!$hasDestination && $signal->signalSource instanceof PendingPageRefusalSource && $signal->signalSource->isCurrent()) {
+            $signal->signalSource->complete();
+        }
+
         if (!$hasDestination && $signalType === SignalTypeConstants::GROUP_SUBSCRIBE) {
             $this->refuseUnservedGroupSubscription($signal, $signalName);
         }
@@ -6854,7 +6988,8 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($destination instanceof WebSocketDestination && isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
             $target = yield from $this->clientLookup($dispatch, $server, $destination->acceptKey);
-            if ($target?->getClient() !== null && Hilos::$sr->isCurrentClientDestination($destination)) {
+            if ($target?->getClient() !== null && Hilos::$sr->isCurrentClientDestination($destination)
+                && (!$signal->signalSource instanceof PendingPageRefusalSource || $signal->signalSource->isCurrent())) {
                 $this->sendSignalToWebSocketClient($dispatch, $server, $signal, $destination->acceptKey);
             }
             return;
@@ -7084,6 +7219,9 @@ abstract class DaemonManager extends BaseManager implements
      */
     public function wakeRtSyncStream(RtSyncStreamChannel $channel, ?SignalDispatch $origin = null): void
     {
+        if ($origin === null && $this->rtReplicaFreezeTimer !== null && isset($this->rtReplicaFreezeChannels[$channel])) {
+            $this->wakeUnarmedRtReplicaFreezeRetry();
+        }
         $this->rtSyncStreamWakes ??= new WeakMap();
         $wakes = ($this->rtSyncStreamWakes[$channel] ?? 0) + 1;
         $this->rtSyncStreamWakes[$channel] = $wakes;
@@ -7148,6 +7286,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $kind Source kind of the collection the frame belongs to, or null when it belongs to none
      * @param ?string $collectionKey Collection the frame belongs to, or null when it belongs to none
      * @param ?int $exceptWorkerIndex Worker the frame is not written to, or null to write to every worker
+     * @param bool $preserveThaws Whether a freeze follows confirming writes already queued for its rows
      */
     private function writeFrameToWorkers(
         WorkerServer $workerServer,
@@ -7155,8 +7294,9 @@ abstract class DaemonManager extends BaseManager implements
         ?string $kind = null,
         ?string $collectionKey = null,
         ?int $exceptWorkerIndex = null,
+        bool $preserveThaws = false,
     ): void {
-        foreach ($this->workerFrameDelivery($workerServer, $dto, $kind, $collectionKey, $exceptWorkerIndex) as $_) {
+        foreach ($this->workerFrameDelivery($workerServer, $dto, $kind, $collectionKey, $exceptWorkerIndex, $preserveThaws) as $_) {
         }
     }
 
@@ -7169,6 +7309,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $kind Source kind, or null for an unfiltered announcement
      * @param ?string $collectionKey Source collection, or null for an unfiltered announcement
      * @param ?int $exceptWorkerIndex Worker that already applied the announcement
+     * @param bool $preserveThaws Whether a freeze follows confirming writes already queued for its rows
      * @return Generator<int, void> Effect-free initial yield, then one physical visit per step
      */
     private function workerFrameDelivery(
@@ -7177,8 +7318,9 @@ abstract class DaemonManager extends BaseManager implements
         ?string $kind = null,
         ?string $collectionKey = null,
         ?int $exceptWorkerIndex = null,
+        bool $preserveThaws = false,
     ): Generator {
-        return $this->walkWorkerFrame($server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex);
+        return $this->walkWorkerFrame($server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex, $preserveThaws);
     }
 
     /**
@@ -7187,6 +7329,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $kind Source kind, or null for every worker
      * @param ?string $collectionKey Source collection, or null for every worker
      * @param ?int $exceptWorkerIndex Excluded worker index
+     * @param bool $preserveThaws Whether a freeze follows a confirming write already queued for its rows
      * @return Generator<int, void> One bounded physical visit after the initial yield
      */
     private function walkWorkerFrame(
@@ -7195,6 +7338,7 @@ abstract class DaemonManager extends BaseManager implements
         ?string $kind,
         ?string $collectionKey,
         ?int $exceptWorkerIndex,
+        bool $preserveThaws,
     ): Generator {
         $frame = null;
         yield;
@@ -7207,8 +7351,7 @@ abstract class DaemonManager extends BaseManager implements
                     // Pages re-decide against the worker's RT copy, so the writes streamed to it before go first.
                     $client->sendInTurn($frame);
                 } elseif ($dto instanceof WorkerRtStalenessMessageDTO) {
-                    // A thaw goes behind the write that lifted the mark, a freeze at once.
-                    $client->sendRtStaleness($dto, $frame);
+                    $client->sendRtStaleness($dto, $frame, preserveThaws: $preserveThaws);
                 } else {
                     $client->send($frame);
                     if ($dto instanceof WorkerDbReReadMessageDTO) {
@@ -7265,11 +7408,13 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * @param ?SignalDispatch $origin Explicit causal owner, or null for a root
      * @param Closure(SignalDispatch): Generator<int, void> $work One finite source operation on the existing effect FIFO
+     * @param bool $defer Whether admission leaves the first portion for the dispatch pass
+     * @param bool $inheritCause Whether worker readiness carries the source operation currently running
      */
-    private function dispatchSourceWork(Closure $work, ?SignalDispatch $origin): void
+    private function dispatchSourceWork(Closure $work, ?SignalDispatch $origin, bool $defer = false, bool $inheritCause = false): void
     {
         if ($this->signalDispatcher?->isAttached() ?? false) {
-            $this->queueSignalEffectInDispatch($work, $origin);
+            $this->queueSignalEffectInDispatch($work, $origin, workerLifecycle: $inheritCause, defer: $defer);
             return;
         }
         foreach ($work($origin ?? $this->directSignalDispatch(null)) as $_) {
@@ -7399,47 +7544,38 @@ abstract class DaemonManager extends BaseManager implements
      * rows. The receiver sweeps only missing rows it received from this sender. An empty scope
      * sends nothing: it would sweep nothing.
      *
-     * Each area is a snapshot cut into the stream of the link to that node
-     * ({@see RtSyncMesh::streamRtSnapshotToNode()}): cut when the stream takes it, so every write
+     * Each area is a snapshot cut into the exact reader's session stream
+     * ({@see RtSyncMesh::streamRtSnapshotToSession()}): cut when the stream takes it, so every write
      * of this node streamed there before reaches the node ahead of it and every later one behind
      * it, and its rows are read out of the cut as its parts are written. The walk of the claims is
      * the work of this master's FIFO, one area per step.
      *
-     * An answer to the node's announcement of what it reads goes behind the areas it owed, when the
-     * hand-over answers one ({@see RtSyncMesh::sendSourceInterestAnswered()}): the node reads it as
-     * the word that they are ahead of it.
-     *
-     * The walk goes to the session the node had when the hand-over was asked for
-     * ({@see PeerServer::nodeSessionGuard()}). A replacement of the session's link does not break it:
-     * the areas and the answer go into the session's RT stream, which carries on to the new link and
-     * keeps their turn. A walk whose session ended or stood without a link meanwhile drops what is
-     * left and records nothing: the next link of the node hands everything over on its handshake.
+     * Ownership changes require no interest or repair answer. Their snapshot admission still
+     * checks the exact session and its reader filter.
      *
      * Protected for the reason {@see broadcastRtSyncToPeers()} is: it is how a subclass sees
      * what this node hands over.
      *
      * @param ?RtSyncMesh $mesh Peer server of this node, or null off-cluster
-     * @param string $nodeId Node the collections go to
+     * @param PeerNodeSession $session Exact reader the collections go to
      * @param ?list<string> $onlyCollectionKeys The collections whose areas go, or null for every collection
-     * @param ?int $answering Number of the node's announcement the hand-over answers, or null when it answers none
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      */
     protected function sendRtSnapshotsToNode(
         ?RtSyncMesh $mesh,
-        string $nodeId,
+        PeerNodeSession $session,
         ?array $onlyCollectionKeys = null,
-        ?int $answering = null,
         ?SignalDispatch $origin = null,
     ): void {
         if ($mesh === null) {
             return;
         }
 
-        $route = $mesh instanceof PeerServer ? $mesh->nodeSessionGuard($nodeId) : static fn(): bool => true;
+        $route = $mesh instanceof PeerServer ? $mesh->sourceInterestSessionGuard($session) : static fn (): bool => true;
         $mesh = WeakReference::create($mesh);
         $claims = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
         $work = static function (SignalDispatch $dispatch) use (
-            $mesh, $claims, $nodeId, $route, $onlyCollectionKeys, $answering,
+            $mesh, $claims, $session, $route, $onlyCollectionKeys,
         ): Generator {
             yield;
             if ($mesh->get() === null || !$route()) {
@@ -7447,7 +7583,7 @@ abstract class DaemonManager extends BaseManager implements
             }
             $stream = static function (string $collectionKey, RtSnapshotScope $scope, bool $partialOwner) use (
                 $mesh,
-                $nodeId,
+                $session,
                 $route,
                 $onlyCollectionKeys,
                 $dispatch,
@@ -7456,13 +7592,10 @@ abstract class DaemonManager extends BaseManager implements
                     || !self::isHandedOverInSnapshot($collectionKey) || $scope->isEmpty() || !$route()) {
                     return;
                 }
-                $mesh->get()?->streamRtSnapshotToNode($nodeId, $collectionKey, $scope, $partialOwner, $dispatch);
+                $mesh->get()?->streamRtSnapshotToSession($session, $collectionKey, $scope, $partialOwner, $dispatch);
             };
             if ($onlyCollectionKeys !== []) {
                 yield from self::streamOwnedRtAreas($claims, $stream);
-            }
-            if ($answering !== null && $route()) {
-                $mesh->get()?->sendSourceInterestAnswered($nodeId, $answering);
             }
         };
         $this->dispatchSourceWork($work, $origin);
@@ -7494,77 +7627,248 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Answers a linked node's request for one more snapshot of a collection: its copy of the rows
-     * this node owns there lost its base. Implements {@see RtSyncSink}. The areas this node owns of
-     * the collection are cut into the stream of the link to it as the hand-over cuts them
-     * ({@see self::sendRtSnapshotsToNode()}); a node that owns nothing of it cuts none, and one
-     * that stopped reading it is passed over by the transport.
-     *
-     * @param string $nodeId Node that asked
-     * @param string $collectionKey RT collection it asked about
+     * @param PeerNodeSession $session Exact reader asking for the snapshot
+     * @param string $collectionKey RT collection whose area is missing
+     * @param int $repairId Exact attempt in that session
+     * @param ?SignalDispatch $origin Causal FIFO operation
      */
-    public function answerRtSnapshotRequest(string $nodeId, string $collectionKey): void
+    public function answerRtSnapshotRequest(PeerNodeSession $session, string $collectionKey, int $repairId, ?SignalDispatch $origin = null): void
     {
-        $this->sendRtSnapshotsToNode($this->findPeerServer(), $nodeId, [$collectionKey]);
+        $this->serveRtInterest($this->findPeerServer(), $session, [$collectionKey], null, $repairId, $origin);
     }
 
     /**
-     * Answers a linked node's announcement of what it reads. Implements {@see RtSyncSink}. The areas
-     * this node owns of the collections the announcement added are cut into the stream of the link to
-     * it as the hand-over cuts them ({@see self::sendRtSnapshotsToNode()}), and the answer follows
-     * them there - one that added nothing, or added only what this node owns nothing of, included:
-     * the node's copy of a collection it started reading waits for that answer from every node the
-     * announcement reached ({@see RtCopyConfirmation}).
-     *
-     * @param string $nodeId Node that announced
-     * @param list<string> $addedCollectionKeys RT collections the announcement added to what that node reads
-     * @param int $announcement Number of the announcement
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param PeerNodeSession $session Exact reader that published its interest
+     * @param list<string> $addedCollectionKeys RT collections newly read by that session
+     * @param int $version Version to answer after taking the snapshots
+     * @param ?SignalDispatch $origin Causal FIFO operation
      */
-    public function answerSourceInterest(string $nodeId, array $addedCollectionKeys, int $announcement, ?SignalDispatch $origin = null): void
+    public function answerSourceInterest(PeerNodeSession $session, array $addedCollectionKeys, int $version, ?SignalDispatch $origin = null): void
     {
-        $this->sendRtSnapshotsToNode($this->findPeerServer(), $nodeId, $addedCollectionKeys, $announcement, $origin);
+        $this->serveRtInterest($this->findPeerServer(), $session, $addedCollectionKeys, $version, null, $origin);
     }
 
     /**
-     * Takes a linked node's answer to this node's announcement of what it reads. Implements
-     * {@see RtSyncSink}. Read in this master's effect queue behind the work queued before it, so the
-     * snapshots the node streamed ahead of the answer are published here first; then the node is struck
-     * off what the copies await, and a copy awaited of nobody any more goes to the workers that took
-     * its collection up meanwhile ({@see self::sendConfirmedRtCopies()}).
-     *
-     * @param string $nodeId Node that answered
-     * @param int $announcement Number of the announcement it answered
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?RtSyncMesh $mesh Outbound snapshot and answer port
+     * @param PeerNodeSession $session Reader whose snapshots and answer share a session stream
+     * @param list<string> $collections Collections newly read or explicitly requested
+     * @param ?int $version Version processed when this is a topic answer
+     * @param ?int $repairId Addressed attempt when this is a repair answer
+     * @param ?SignalDispatch $origin The operation which accepted the report or request
      */
-    public function noteSourceInterestAnswered(string $nodeId, int $announcement, ?SignalDispatch $origin = null): void
-    {
-        if ($origin !== null) {
-            $this->noteSourceInterestAnsweredInDispatch($origin, $nodeId, $announcement);
+    protected function serveRtInterest(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, array $collections, ?int $version, ?int $repairId, ?SignalDispatch $origin,
+    ): void {
+        if ($mesh === null) {
             return;
         }
-        if ($this->signalDispatcher?->isAttached() ?? false) {
-            $owner = WeakReference::create($this);
-            $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use ($owner, $nodeId, $announcement): Generator {
-                $owner->get()?->noteSourceInterestAnsweredInDispatch($dispatch, $nodeId, $announcement);
+        $route = $mesh instanceof PeerServer ? $mesh->sourceInterestSessionGuard($session) : static fn (): bool => true;
+        $mesh = WeakReference::create($mesh);
+        $claims = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
+        $work = static function (SignalDispatch $dispatch) use (
+            $mesh, $session, $route, $claims, $collections, $version, $repairId,
+        ): Generator {
+            yield;
+            if (!$route()) {
+                return;
+            }
+            $needed = [];
+            foreach ($collections as $collectionKey) {
+                if (!$route()) {
+                    return;
+                }
+                $needed[$collectionKey] = true;
                 yield;
-            }, null);
+            }
+            $refused = [];
+            $failedCollections = [];
+            $stream = static function (string $collectionKey, RtSnapshotScope $scope, bool $partialOwner) use (
+                $mesh, $session, $route, $needed, $dispatch, &$refused, &$failedCollections,
+            ): void {
+                if (!isset($needed[$collectionKey]) || !self::isHandedOverInSnapshot($collectionKey) || $scope->isEmpty() || !$route()) {
+                    return;
+                }
+                try {
+                    $transport = $mesh->get();
+                    $admission = $transport instanceof PeerServer
+                        ? $transport->streamAcceptedRtSnapshotToSession($session, $collectionKey, $scope, $partialOwner, $dispatch)
+                        : $transport?->streamRtSnapshotToSession($session, $collectionKey, $scope, $partialOwner, $dispatch);
+                    if ($admission === PeerSendAdmission::Accepted) {
+                        return;
+                    }
+                } catch (RandomException $fatal) {
+                    throw $fatal;
+                } catch (Throwable $failure) {
+                    Logger::warning("Could not prepare peer RT snapshot of {$collectionKey} for {$session->nodeId}: {$failure->getMessage()}");
+                }
+                if (!isset($failedCollections[$collectionKey])) {
+                    $failedCollections[$collectionKey] = true;
+                    $refused[] = $collectionKey;
+                }
+            };
+            if ($collections !== []) {
+                foreach (self::streamOwnedRtAreas($claims, $stream) as $_) {
+                    if (!$route()) {
+                        return;
+                    }
+                    yield;
+                }
+            }
+            if ($route()) {
+                if ($version !== null) {
+                    $mesh->get()?->sendSourceInterestAnswered($session, $version, $refused);
+                } elseif ($repairId !== null) {
+                    $mesh->get()?->sendRtRepairAnswered($session, $repairId, $refused !== []);
+                }
+            }
+        };
+        // Finish serving this accepted picture or repair before the next source version can retire its filter.
+        if ($origin?->effectId !== null) {
+            $origin->continueAfterStep($work($origin));
             return;
         }
-        $this->noteSourceInterestAnsweredInDispatch($this->directSignalDispatch(null), $nodeId, $announcement);
+        $this->dispatchSourceWork($work, $origin);
+    }
+
+    /** @param PeerNodeSession $session Exact recipient whose initial addressing was queued */
+    public function beginSourceInterestSubscription(PeerNodeSession $session): void
+    {
+        $this->agentManagerDaemon->rtCopyConfirmation()->beginInitialAddress($session);
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact recipient whose initial addressing finished
+     * @param SignalDispatch $dispatch The subscription's source operation
+     * @return Generator<int, void> Waiting readers that can proceed when the addressing barrier lifts
+     */
+    public function finishSourceInterestSubscription(PeerNodeSession $session, SignalDispatch $dispatch): Generator
+    {
+        $confirmed = yield from $this->agentManagerDaemon->rtCopyConfirmation()->finishInitialAddress($session);
+        yield from $this->sendConfirmedRtCopiesDelivery($confirmed, $dispatch);
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact recipient about to take a version
+     * @param int $version Version about to be written
+     * @param list<string> $collections RT interest advertised in the frame
+     * @param bool $snapshot Whether the session starts from this picture
+     */
+    public function addressSourceInterest(PeerNodeSession $session, int $version, array $collections, bool $snapshot): void
+    {
+        $this->agentManagerDaemon->rtCopyConfirmation()->address(
+            $session, $version, array_values(array_filter($collections, self::isHandedOverInSnapshot(...))), $snapshot,
+        );
+    }
+
+    /** @return RtCopyConfirmation Owning master's exact RT confirmation gate */
+    public function rtCopyConfirmation(): RtCopyConfirmation
+    {
+        return $this->agentManagerDaemon->rtCopyConfirmation();
+    }
+
+    /**
+     * @param string $collectionKey Collection about to be asked of a holder
+     * @param bool $evenHeld Whether local rows leave the question applicable
+     * @return bool Whether current local scope and presence still leave a gap
+     */
+    public function canQueryRtHolder(string $collectionKey, bool $evenHeld): bool
+    {
+        return self::isHandedOverInSnapshot($collectionKey) && !$this->agentManagerDaemon->rtNodeSourceMap()->ownsFully($collectionKey)
+            && ($evenHeld || !RtSnapshot::hasRows($collectionKey));
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact admitted recipient
+     * @param string $collectionKey Collection whose deferred request was reconsidered
+     * @param bool $reconsideredRepair Whether the admission may also unblock the collection's other readers
+     */
+    public function noteRtInterestAdmissionProgress(PeerNodeSession $session, string $collectionKey, bool $reconsideredRepair = false): void
+    {
+        if ($session->session->endReason() === null && !$this->rtCopyConfirmation()->isAwaited($collectionKey)) {
+            $owner = WeakReference::create($this);
+            $holder = $reconsideredRepair ? null : $session;
+            $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $collectionKey, $holder): Generator {
+                yield from $owner->get()?->sendConfirmedRtCopiesDelivery([$collectionKey], $dispatch, $holder) ?? [];
+            }, null, defer: true, inheritCause: true);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $session Live recipient whose admission failed
+     * @param int $version Refused version
+     * @param list<string> $collections RT interest advertised in the frame
+     * @return Generator<int, void> Applies a local refusal over the session's exact version debts
+     */
+    public function refuseSourceInterest(PeerNodeSession $session, int $version, array $collections): Generator
+    {
+        yield from $this->agentManagerDaemon->rtCopyConfirmation()->noteAnsweredDelivery(
+            $session, $version, $collections, admissionRefused: true,
+        );
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact sender of the version or repair answer
+     * @param PeerSourceInterestAnsweredDTO $answer Outcome after preceding snapshots
+     * @param ?SignalDispatch $origin Causal FIFO operation
+     */
+    public function noteSourceInterestAnswered(PeerNodeSession $session, PeerSourceInterestAnsweredDTO $answer, ?SignalDispatch $origin = null): void
+    {
+        $owner = WeakReference::create($this);
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $session, $answer): Generator {
+            yield from $owner->get()?->noteSourceInterestAnsweredInDispatch($dispatch, $session, $answer) ?? [];
+        }, $origin, defer: true);
     }
 
     /**
      * @param SignalDispatch $dispatch Exact operation executing this apply
-     * @param string $nodeId Node that answered
-     * @param int $announcement Number of the announcement it answered
+     * @param PeerNodeSession $session Original generation that answered
+     * @param PeerSourceInterestAnsweredDTO $answer Version or repair outcome after staging preceding snapshots
+     * @return Generator<int, void> Bounded exact debt settlement and worker delivery
      */
     private function noteSourceInterestAnsweredInDispatch(
         SignalDispatch $dispatch,
-        string $nodeId,
-        int $announcement,
-    ): void {
-        $this->sendConfirmedRtCopies($this->agentManagerDaemon->rtCopyConfirmation()->noteAnswered($nodeId, $announcement), $dispatch);
+        PeerNodeSession $session,
+        PeerSourceInterestAnsweredDTO $answer,
+    ): Generator {
+        if ($session->session->endReason() !== null) {
+            return;
+        }
+        $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
+        if ($answer->version !== null && $answer->refusedCollections !== null) {
+            $confirmed = yield from $confirmation->noteAnsweredDelivery($session, $answer->version, $answer->refusedCollections);
+            yield from $this->sendConfirmedRtCopiesDelivery($confirmed, $dispatch);
+        } elseif ($answer->repairId !== null && $answer->refused !== null) {
+            $repair = $session->takeRtSnapshotRepair($answer->repairId);
+            if ($repair !== null) {
+                yield from $this->sendConfirmedRtCopiesDelivery(
+                    $confirmation->noteRepairAnswered($session, $repair, $answer->refused),
+                    $dispatch,
+                );
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact source of the missing area
+     * @param string $collectionKey Collection whose area is missing
+     * @param int $repairId Repair taken by that session before sending
+     */
+    public function noteRtSnapshotRepair(PeerNodeSession $session, string $collectionKey, int $repairId): void
+    {
+        $repair = $session->rtSnapshotRepair($repairId);
+        if ($repair !== null && self::isHandedOverInSnapshot($collectionKey)
+            && !$this->agentManagerDaemon->rtNodeSourceMap()->ownsFully($collectionKey)) {
+            $this->agentManagerDaemon->rtCopyConfirmation()->reopen($session, $repair);
+        }
+    }
+
+    /**
+     * @param list<string> $collectionKeys Collections selected for a holder query
+     * @return list<string> Collections with no missing owner confirmation
+     */
+    public function rtCopiesAvailableForQuery(array $collectionKeys): array
+    {
+        return $this->agentManagerDaemon->rtCopyConfirmation()->availableForQuery($collectionKeys);
     }
 
     /**
@@ -7577,21 +7881,73 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function sendConfirmedRtCopies(array $collectionKeys, ?SignalDispatch $origin = null): void
     {
+        if ($collectionKeys !== []) {
+            $owner = WeakReference::create($this);
+            $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $collectionKeys): Generator {
+                yield from $owner->get()?->sendConfirmedRtCopiesDelivery($collectionKeys, $dispatch) ?? [];
+            }, $origin, defer: true);
+        }
+    }
+
+    /**
+     * @param list<string> $collectionKeys Collections whose copy was confirmed
+     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?PeerNodeSession $holder Exact unblocked holder when global readiness has not changed
+     * @return Generator<int, void> Prepares holder queries and visits waiting worker routes in portions
+     */
+    private function sendConfirmedRtCopiesDelivery(array $collectionKeys, ?SignalDispatch $origin, ?PeerNodeSession $holder = null): Generator
+    {
+        if ($collectionKeys === []) {
+            return;
+        }
         $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
-        $first = $confirmation->takeFirstConfirmed($collectionKeys);
+        $first = [];
+        if ($holder === null) {
+            foreach ($collectionKeys as $collectionKey) {
+                if (!$confirmation->isAwaited($collectionKey)) {
+                    array_push($first, ...$confirmation->takeFirstConfirmed([$collectionKey]));
+                }
+                yield;
+            }
+        }
+        $mesh = $this->findPeerServer();
         if ($first !== []) {
-            $this->askHoldersOfConfirmedRtCopies($this->findPeerServer(), $first, $origin);
+            $this->askHoldersOfConfirmedRtCopies($mesh, $first, $origin);
+        }
+        $queries = yield from $confirmation->queueDeferredHolderQueriesDelivery($collectionKeys, $holder);
+        foreach ($queries as $session => $readyQueries) {
+            foreach ($readyQueries as $query) {
+                $this->sendRtSnapshotQueryToNode($mesh, $session, $origin, [$query]);
+                yield;
+            }
+        }
+        if ($holder !== null) {
+            return;
         }
         $workerServer = $this->findWorkerServer();
         foreach ($collectionKeys as $collectionKey) {
+            yield;
+            if (!$confirmation->isRead($collectionKey) || $confirmation->isAwaited($collectionKey)) {
+                continue;
+            }
+            $reading = $confirmation->readInterest($collectionKey);
             $waiting = $confirmation->takeWaitingWorkers($collectionKey);
             if ($waiting === [] || $workerServer === null) {
                 continue;
             }
             foreach ($workerServer->clientCandidates() as $client) {
-                if ($client instanceof WorkerClient && isset($waiting[$client->getWorkerIndex()])) {
-                    $client->sendConfirmedRtSnapshot($collectionKey, $waiting[$client->getWorkerIndex()], $origin);
+                if ($confirmation->readInterest($collectionKey) !== $reading) {
+                    break;
                 }
+                if ($client instanceof WorkerClient) {
+                    $worker = $client->getWorkerIndex();
+                    $request = $waiting[$worker] ?? null;
+                    if ($request !== null && $request->belongsTo($client) && $client->awaitsRtSnapshotFor($collectionKey, $request->announcement)
+                        && $confirmation->admits($collectionKey, $worker, $request->announcement, $client)) {
+                        $client->sendConfirmedRtSnapshot($collectionKey, $request->announcement, $origin);
+                    }
+                }
+                yield;
             }
         }
     }
@@ -7618,6 +7974,10 @@ abstract class DaemonManager extends BaseManager implements
             $identityPage = null;
         }
         $identityBefore = $identityPage === null ? null : PageHandoffIdentity::current($identityPage->acceptKey);
+        $identitySocket = $signal->data instanceof RtSyncSignalDataInterface
+            && $signal->data->collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()
+                ? $this->findWebSocketServer()?->clientTarget($signal->data->stateId)?->getClient() : null;
+        $identitySocket?->notePageReturnIdentityChanged();
         match ($signalType) {
             SignalTypeConstants::DB_SYNC_CREATED => DbSyncApplicator::applyCreated(
                 self::syncSignalData($signal->data, DbSyncCreatedSignalData::class),
@@ -7653,6 +8013,7 @@ abstract class DaemonManager extends BaseManager implements
         }
         if ($signal->data instanceof RtSyncSignalDataInterface) {
             $this->signalDispatcher?->onIdentitySourceChanged($signal->data->collectionKey, $signal->data->stateId);
+            $identitySocket?->notePageReturnIdentityChanged();
         }
         $identityAfter = $identityPage === null ? null : PageHandoffIdentity::current($identityPage->acceptKey);
         if ($identityPage !== null && $identityAfter !== null && $identityBefore != $identityAfter) {
@@ -7826,8 +8187,8 @@ abstract class DaemonManager extends BaseManager implements
         if ($stateId !== null) {
             $originMap = $this->agentManagerDaemon->rtReplicaOriginMap();
             if ($carriedType === SignalTypeConstants::RT_SYNC_DELETED) {
-                $originMap->forget($syncData->collectionKey, $stateId);
                 $thawed = $this->liftStaleness($syncData->collectionKey, [$stateId]);
+                $originMap->forget($syncData->collectionKey, $stateId);
             } else {
                 $originMap->note($originNodeId, $syncData->collectionKey, [$stateId]);
                 $thawed = $this->confirmRemoteRtRows($dispatch, $syncData->collectionKey, [$stateId], $receipt);
@@ -7854,6 +8215,100 @@ abstract class DaemonManager extends BaseManager implements
     public function captureRtSyncReceipt(string $originNodeId): RtReplicaConfirmation
     {
         return $this->agentManagerDaemon->rtReplicaOriginMap()->captureConfirmation($originNodeId, $this->agentManagerDaemon->rtNodeSourceMap());
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact live generation that just ended
+     * @param float $at Local loss moment before any end observer can resume an import
+     * @throws Throwable When an original worker still cannot take the freeze after the other visits
+     */
+    public function freezeRtSessionReplicas(PeerNodeSession $session, float $at): void
+    {
+        $departure = $this->captureRtReplicaDeparture($session, $at);
+        $this->prepareRtReplicaDeparture($departure);
+        if ($departure->preparation === null && $departure->visits->isEmpty() && $departure->pendingHandoverThaws === 0) {
+            $session->confirmRtReplicaFreeze();
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact ended generation
+     * @param float $at Local loss moment before any end observer sees it
+     * @return RtReplicaDeparture Original row, copy and selected-page boundaries, taken without walking them
+     */
+    private function captureRtReplicaDeparture(PeerNodeSession $session, float $at): RtReplicaDeparture
+    {
+        $pages = $this->pendingPageIndex();
+        $boundary = $pages->holdNodeRecovery($session->nodeId);
+        $recovery = $pages->recoveryCandidates(nodeId: $session->nodeId);
+        $origins = $this->agentManagerDaemon->rtReplicaOriginMap();
+        $origins->loseConfirmations($session->nodeId, $at);
+        $cohort = $origins->captureCohort($session->nodeId);
+        if ($session->identity !== null) {
+            $cohort->includeRouterRow($session->nodeId);
+            RtStaleness::mark(StateHilosClusterNode::RT_COLLECTION, [$session->nodeId], $at);
+        }
+        $marks = RtStaleness::beginReplicaLoss($origins, $session->nodeId, $at, $cohort->contains(...), $session->identity !== null);
+        $departure = new RtReplicaDeparture($session, $origins, $cohort, $origins->admissionCutoff(), $at, $marks, $pages, $boundary, $recovery);
+        $this->rtReplicaDepartures ??= new WeakMap();
+        $this->rtReplicaDepartures[$session] = $departure;
+        $confirmation = $this->rtCopyConfirmation();
+        $owner = WeakReference::create($this);
+        $confirmation->observeReplicaFreezeReadiness(
+            static fn (string $collection, int $through) => $owner->get()?->queueReplicaFreezeReadiness($collection, $through),
+        );
+        $confirmation->holdReplicaFreeze($session, $cohort);
+        $server = $this->findWorkerServer();
+        $lastSlot = $server === null ? null : array_key_last($server->getClients());
+        if ($lastSlot !== null) {
+            $loss = ++$this->rtReplicaFreezeSequence;
+            $departure->workerServer = $server;
+            $departure->lastWorkerSlot = $lastSlot;
+            $departure->lossSequence = $loss;
+            $this->rtReplicaPreparing[$loss] = $departure;
+            ($this->rtReplicaPreparationPositions ??= new SignalHoldIndex())->add($loss);
+            if ($this->rtReplicaHandoverThaws !== []) {
+                $departure->handoverRegistration = $this->registerRtReplicaHandoverLoss($departure);
+                $this->rtReplicaHandoverRegistrations[$loss] = $departure;
+            }
+        }
+
+        return $departure;
+    }
+
+    /**
+     * @param string $collection First-copy address waiting for an exact readiness check
+     * @param int $through Original loss tail at the request
+     */
+    private function queueReplicaFreezeReadiness(string $collection, int $through): void
+    {
+        $confirmation = $this->rtCopyConfirmation();
+        $check = $confirmation->checkReplicaFreezeReadiness($collection, $through, queued: true);
+        if (!($this->signalDispatcher?->isAttached() ?? false)) {
+            foreach ($check as $_) {
+            }
+            return;
+        }
+        $this->dispatchSourceWork(function (SignalDispatch $dispatch) use ($collection, $check, $confirmation): Generator {
+            yield from $this->advanceReplicaFreezeReadiness($check);
+            if ($this->rtCopyConfirmation() === $confirmation && !$confirmation->isAwaited($collection)) {
+                yield from $this->sendConfirmedRtCopiesDelivery([$collection], $dispatch);
+            }
+        }, null, defer: true);
+    }
+
+    /**
+     * @param Generator<int, void> $check Original finite loss positions
+     * @return Generator<int, void> A share of the ordinary RT budget between event-loop turns
+     */
+    private function advanceReplicaFreezeReadiness(Generator $check): Generator
+    {
+        while ($check->valid()) {
+            while ($this->rtWork->budget(RtWorkLane::Ordinary)->take() === null) {
+                yield;
+            }
+            $check->next();
+        }
     }
 
     /**
@@ -8055,12 +8510,9 @@ abstract class DaemonManager extends BaseManager implements
      *
      * A snapshot canceled here and asked for again leaves the copy awaiting its node once more
      * ({@see RtCopyConfirmation::reopen()}): an answer the node already sent behind it does not cover
-     * what the cancellation left out. The wait ends with the node's answer to the announcement made
-     * after the request ({@see self::reannounceReaderInterest()}), which the node writes behind the
-     * snapshot the request asks for - published, canceled a second time, refused, lost or reaching for
-     * what an agent here owns, the answer behind it comes all the same, and the rows it left without a
-     * base stay with their marks until the next event asks. No snapshot ends the wait itself: none
-     * says which request it answers.
+     * what the cancellation left out. The addressed answer follows the requested snapshot. It
+     * names the exact attempt even when the import is canceled again or refused. Rows left
+     * without a base keep their marks until the next confirming event.
      *
      * The publication writes down the origin of the rows that arrived and forgets that of the rows
      * swept, confirms the arrived rows as of the receipt of the snapshot's final part, and names the
@@ -8141,17 +8593,24 @@ abstract class DaemonManager extends BaseManager implements
 
             return;
         }
-        $ownSetKeys = $sourceMap->claimedSetKeys($collectionKey);
+        $claimsCurrent = $this->rtClaimScopeGuard($sourceMap, $collectionKey);
+        $ownSetKeys = array_fill_keys($sourceMap->claimedSetKeys($collectionKey), true);
         $import = RtSnapshot::stage(
             $collectionKey,
             $snapshot->scope,
             $snapshot->cutRevision,
             leavesOut: static fn (string $stateId, ?string $setKey): bool => $sourceMap->owns($collectionKey, $stateId)
-                || in_array($setKey, $ownSetKeys, true),
+                || ($setKey !== null && isset($ownSetKeys[$setKey])),
             maySweep: static fn (string $stateId): bool => $originMap->nodeOfRow($collectionKey, $stateId) === $originNodeId,
             liveChangeCancels: true,
         );
-        $this->watchRtClaimsUnder($import, $collectionKey);
+        if (!$snapshot->scope->isWhole() && $collectionKey === Hilos::$rt?->connectionsRegistry()?->getCollectionName()) {
+            // Observe the still-live identity before a later publication can restore an older value.
+            $import->beforeRowReplacement(function (string $id): void {
+                $this->findWebSocketServer()?->clientTarget($id)?->getClient()?->notePageReturnIdentityChanged();
+            });
+        }
+        $read = $confirmation->readInterest($collectionKey);
         // A generation for a source this process does not hold is canceled from its start, and one
         // for a collection this node no longer reads is canceled here: its copy is being dropped.
         $held = $confirmation->isRead($collectionKey) && $import->advance(new RtWorkBudget(0, 0)) !== RtSnapshotStatus::Canceled;
@@ -8172,18 +8631,22 @@ abstract class DaemonManager extends BaseManager implements
                 yield new RtWork();
                 continue;
             }
-            foreach ($rows->ids as $stateId) {
-                if ($sourceMap->ownsFully($collectionKey, $stateId)) {
-                    $import->cancel();
-                    self::refuseSplitRtSnapshot($collectionKey, $originNodeId, $settled);
+            if ($claimsCurrent()) {
+                foreach ($rows->ids as $stateId) {
+                    if ($sourceMap->ownsFully($collectionKey, $stateId)) {
+                        $import->cancel();
+                        self::refuseSplitRtSnapshot($collectionKey, $originNodeId, $settled);
 
-                    return;
+                        return;
+                    }
                 }
-            }
-            if ($held) {
-                array_push($carried, ...$rows->ids);
-                $import->append($rows);
-                yield from self::prepareStagedRtSnapshot($import);
+                if ($held) {
+                    array_push($carried, ...$rows->ids);
+                    $import->append($rows);
+                    yield from self::prepareStagedRtSnapshot($import, $claimsCurrent);
+                }
+            } else {
+                $import->cancel();
             }
         }
         if (!$held) {
@@ -8194,21 +8657,27 @@ abstract class DaemonManager extends BaseManager implements
         $import->finishInput();
         $receipt = $snapshot->receipt();
         $receipt = $receipt instanceof RtReplicaConfirmation ? $receipt : null;
-        $wereFrozen = [];
+        $wasFrozen = null;
         $wereHeld = [];
         $published = null;
-        $import->whenPublished(function (array $arrived, array $swept) use (
+        $import->whenPublished(function (iterable $arrived, iterable $swept) use (
             $collectionKey,
             $originNodeId,
             $originMap,
             $receipt,
             $origin,
-            &$wereFrozen,
+            &$wasFrozen,
             &$wereHeld,
             &$published,
         ): void {
-            $arrivedIds = array_map(strval(...), array_keys($arrived));
-            $sweptIds = array_map(strval(...), array_keys($swept));
+            $arrivedIds = [];
+            $sweptIds = [];
+            foreach ($arrived as $stateId => $_) {
+                $arrivedIds[] = (string)$stateId;
+            }
+            foreach ($swept as $stateId => $_) {
+                $sweptIds[] = (string)$stateId;
+            }
             $replacedIds = array_values(array_filter($arrivedIds, static fn (string $stateId): bool => isset($wereHeld[$stateId])));
             $originMap->note($originNodeId, $collectionKey, $arrivedIds);
             foreach ($sweptIds as $stateId) {
@@ -8217,21 +8686,32 @@ abstract class DaemonManager extends BaseManager implements
             // The publication installed the marks less those of the rows it swept, so the swept rows
             // that thawed are named by the marks taken right before it.
             $thawed = [
-                ...array_values(array_filter($sweptIds, static fn (string $stateId): bool => isset($wereFrozen[$stateId]))),
+                ...array_values(array_filter($sweptIds, static fn (string $stateId): bool => $wasFrozen($stateId) !== null)),
                 ...$this->confirmRemoteRtRows($origin, $collectionKey, $arrivedIds, $receipt),
             ];
-            $published = [$arrivedIds, [...$sweptIds, ...$replacedIds], $thawed];
+            $thaws = [];
+            foreach ($thawed as $stateId) {
+                $thaws[$stateId] = $this->rtReplicaHandoverThaws[$collectionKey][$stateId] = new RtReplicaHandoverThaw($collectionKey, $stateId);
+            }
+            $published = [$arrivedIds, [...$sweptIds, ...$replacedIds], $thaws];
         });
+        $mayPublish = fn (): bool => $claimsCurrent() && $confirmation->isRead($collectionKey)
+            && $confirmation->readInterest($collectionKey) === $read && ($receipt === null || $receipt->isCurrent($originMap, $sourceMap));
         while (true) {
             $granted = yield new RtWork(self::RT_SNAPSHOT_BYTES_PER_WORK);
+            if ($published === null && !$mayPublish()) {
+                $status = RtSnapshotStatus::Canceled;
+                break;
+            }
             $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, $granted);
             $status = $import->advance($budget);
             if ($status === RtSnapshotStatus::Ready) {
-                if ($receipt !== null && !$receipt->isCurrent($originMap, $sourceMap)) {
+                yield from $this->finishRtReplicaHandoverRegistrations();
+                if (!$mayPublish()) {
                     $status = RtSnapshotStatus::Canceled;
                     break;
                 }
-                $wereFrozen = RtStaleness::staleRows($collectionKey);
+                $wasFrozen = RtStaleness::capture($collectionKey);
                 $wereHeld = array_flip(RtSnapshot::heldKeys($collectionKey, $carried));
                 $import->publish();
             } elseif ($status !== RtSnapshotStatus::Building
@@ -8250,41 +8730,48 @@ abstract class DaemonManager extends BaseManager implements
             }
             $byLiveChange = $import->wasCanceledByLiveChange();
             Logger::warning("The RT snapshot of {$collectionKey} from node '{$originNodeId}' was canceled "
-                . ($byLiveChange ? 'by a write of its area here' : 'before its publication') . '; its session asks for another');
-            // The node's answer to the announcement may already be on its way behind this snapshot,
-            // and it would confirm a copy this cancellation left without the node's area: the copy
-            // awaits the node's answer to an announcement made behind the request instead. With no
-            // request - the second cancellation in a row - the answer to the first one's announcement
-            // is behind this very snapshot.
-            if ($askAgain($byLiveChange) === true) {
-                $reopened = $confirmation->reopen($collectionKey, $originNodeId);
-                if ($reopened !== null) {
-                    $this->reannounceReaderInterest($this->findPeerServer(), $reopened, $origin);
-                }
+                . ($byLiveChange ? 'by a write of its area here' : 'before its publication'));
+            // A cancellation from a retired period of reading cannot open a repair for its successor.
+            if ($confirmation->isRead($collectionKey) && $confirmation->readInterest($collectionKey) === $read) {
+                $askAgain($byLiveChange);
             }
 
             return;
         }
-        [$arrivedIds, $droppedIds, $thawed] = $published;
+        [$arrivedIds, $droppedIds, $thaws] = $published;
         $this->signalDispatcher?->onIdentitySourceChanged($collectionKey);
         if ($collectionKey === StateHilosUpload::RT_COLLECTION) {
             $this->uploadMemory?->onUploadsChanged();
         }
         $workerServer = $this->findWorkerServer();
         if ($workerServer !== null) {
+            $arrived = array_fill_keys($arrivedIds, true);
             foreach ($droppedIds as $stateId) {
                 yield new RtWork();
+                yield from $this->finishRtReplicaHandoverRegistrations();
                 $this->streamRtSyncToWorkers($workerServer, new RtSyncDeletedSignalData($collectionKey, $stateId), $origin);
+                if (isset($thaws[$stateId]) && !isset($arrived[$stateId])) {
+                    yield from $this->finishRtReplicaHandoverThaw($thaws[$stateId], $workerServer, $origin);
+                    unset($thaws[$stateId]);
+                }
             }
             foreach ($arrivedIds as $stateId) {
                 yield new RtWork();
+                yield from $this->finishRtReplicaHandoverRegistrations();
                 $row = RtSnapshot::row($collectionKey, $stateId);
                 if ($row !== null) {
                     $this->streamRtSyncToWorkers($workerServer, new RtSyncCreatedSignalData($collectionKey, $stateId, $row), $origin);
                 }
+                if (isset($thaws[$stateId])) {
+                    yield from $this->finishRtReplicaHandoverThaw($thaws[$stateId], $workerServer, $origin);
+                    unset($thaws[$stateId]);
+                }
             }
         }
-        $this->thawOnWorkers($collectionKey, $thawed);
+        foreach ($thaws as $thaw) {
+            yield from $this->finishRtReplicaHandoverRegistrations();
+            yield from $this->finishRtReplicaHandoverThaw($thaw, null, $origin);
+        }
         // The snapshot is a base again for the rows of it whose streamed operation this node refused:
         // the link's later operations of them are applied, and their copy here thaws (H4).
         $recover();
@@ -8293,64 +8780,18 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Notes a generation staging into an RT collection here with what this node claims of the
-     * collection as it begins: the rows it claims are left out of the generation as it stages, so a
-     * claim that moves meanwhile cancels it ({@see self::cancelRtStagingsCrossedByClaims()}).
+     * Keeps the same local selection from the first input visit through the publication.
+     * A claim that was taken and released between visits still invalidates the candidate.
      *
-     * @param RtSnapshotImport $import Generation that begins staging
-     * @param string $collectionKey RT collection it stages into
+     * @param RtNodeSourceMap $sourceMap Original owner of the master's local claims
+     * @param string $collectionKey Collection being staged
+     * @return Closure(): bool Whether the original local selection still applies
      */
-    private function watchRtClaimsUnder(RtSnapshotImport $import, string $collectionKey): void
+    private function rtClaimScopeGuard(RtNodeSourceMap $sourceMap, string $collectionKey): Closure
     {
-        $this->rtSnapshotImports ??= new WeakMap();
-        $this->rtSnapshotImports[$import] = [$collectionKey, $this->rtClaimSignature($collectionKey)];
-    }
-
-    /**
-     * @param string $collectionKey RT collection to describe
-     * @return string What this node claims of it - the whole, rows by key, sets - in a form two claims compare by
-     */
-    private function rtClaimSignature(string $collectionKey): string
-    {
-        $map = $this->agentManagerDaemon->rtNodeSourceMap();
-
-        return serialize([
-            $map->owns($collectionKey),
-            $map->ownsFully($collectionKey),
-            $map->keyScopedCollections()[$collectionKey] ?? null,
-            $map->claimedSetKeys($collectionKey),
-        ]);
-    }
-
-    /**
-     * Cancels the generations staging here whose collection this node claims otherwise than when they
-     * began: one carrying a row an agent of this node has claimed since would publish the other
-     * node's row over this node's own - two owners of it. A linked node's snapshot is asked for
-     * again as every canceled one is ({@see self::stageRemoteRtSnapshot()}); a drop of the copy is
-     * staged anew ({@see self::dropRtCopy()}). Run on the guarded ownership pass, which a new report
-     * of what the agents here claim wakes, whether the head of the FIFO is busy or not.
-     */
-    private function cancelRtStagingsCrossedByClaims(): void
-    {
-        $crossed = [];
-        foreach ($this->rtSnapshotImports ?? [] as $import => [$collectionKey, $signature]) {
-            if ($this->rtClaimSignature($collectionKey) !== $signature) {
-                $crossed[] = [$import, $collectionKey];
-            }
-        }
-        foreach ($crossed as [$import, $collectionKey]) {
-            unset($this->rtSnapshotImports[$import]);
-            if (($this->rtCopyDrops[$collectionKey] ?? null) === $import) {
-                [$maySweep, $sourceCurrent] = $this->rtCopyDropSweeps[$collectionKey];
-                if ($sourceCurrent === null || $sourceCurrent()) {
-                    $this->dropRtCopy($collectionKey, $maySweep, sourceCurrent: $sourceCurrent);
-                } else {
-                    $import->cancel();
-                }
-            } else {
-                $import->cancel();
-            }
-        }
+        $revision = $sourceMap->collectionRevision($collectionKey);
+        return fn (): bool => $sourceMap === $this->agentManagerDaemon->rtNodeSourceMap()
+            && $revision === $sourceMap->collectionRevision($collectionKey);
     }
 
     /**
@@ -8372,15 +8813,20 @@ abstract class DaemonManager extends BaseManager implements
      * is free for the next portion.
      *
      * @param RtSnapshotImport $import Generation staging a snapshot
+     * @param Closure(): bool $claimsCurrent Whether the input still has its original selection
      * @return Generator<int, RtWork, int, void> Its preparation, one unit of work per request
      * @throws NativeLogicException When a page lease or the selector broke under the generation
      * @throws InvalidArgumentException Never: the allowances are not negative
      * @throws HilosException Whatever the generation's preparation raises past its own refusals
      */
-    private static function prepareStagedRtSnapshot(RtSnapshotImport $import): Generator
+    private static function prepareStagedRtSnapshot(RtSnapshotImport $import, Closure $claimsCurrent): Generator
     {
         do {
             $granted = yield new RtWork(self::RT_SNAPSHOT_BYTES_PER_WORK);
+            if (!$claimsCurrent()) {
+                $import->cancel();
+                return;
+            }
             $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, $granted);
             $import->advance($budget);
         } while (self::isRtWorkSpent($budget));
@@ -8435,33 +8881,42 @@ abstract class DaemonManager extends BaseManager implements
      * hands nothing over (HIL-696) - even beside another node's snapshot of its own area of the same
      * collection - and its rows have no other way here.
      *
+     * @param PeerNodeSession $session Exact session of the holder offering these rows
      * @param string $originNodeId Id of the node that wrote these rows
      * @param string $collectionKey RT collection being topped up
      * @param array<string, array<string, mixed>> $rows Rows by state id, as the holder keeps them
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      * @throws HilosException Whatever the write of the missing rows raises
      */
-    public function applyRemoteRtReplicaOffer(string $originNodeId, string $collectionKey, array $rows, ?SignalDispatch $origin = null): void
-    {
-        if ($origin !== null) {
-            $this->applyRemoteRtReplicaOfferInDispatch($origin, $originNodeId, $collectionKey, $rows);
-            return;
-        }
+    public function applyRemoteRtReplicaOffer(
+        PeerNodeSession $session, string $originNodeId, string $collectionKey, array $rows, ?SignalDispatch $origin = null,
+    ): void {
         if ($this->signalDispatcher?->isAttached() ?? false) {
             $owner = WeakReference::create($this);
             $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use (
-                $owner, $originNodeId, $collectionKey, $rows,
+                $owner, $session, $originNodeId, $collectionKey, $rows,
             ): Generator {
-                $owner->get()?->applyRemoteRtReplicaOfferInDispatch($dispatch, $originNodeId, $collectionKey, $rows);
-                yield;
-            }, null, peerApplyContext: "RT replica offer from node '{$originNodeId}'", rtConfirmation: $this->captureRtSyncReceipt($originNodeId));
+                if ($session->session->endReason() !== null || ($daemon = $owner->get()) === null) {
+                    return;
+                }
+                $confirmation = $daemon->rtCopyConfirmation();
+                while (($through = $confirmation->uncheckedReplicaFreezeTail($collectionKey)) !== null) {
+                    yield from $daemon->advanceReplicaFreezeReadiness($confirmation->checkReplicaFreezeReadiness($collectionKey, $through));
+                    if ($session->session->endReason() !== null || $daemon->rtCopyConfirmation() !== $confirmation) {
+                        return;
+                    }
+                }
+                $daemon->applyRemoteRtReplicaOfferInDispatch($dispatch, $session, $originNodeId, $collectionKey, $rows);
+            }, $origin, peerApplyContext: "RT replica offer from node '{$originNodeId}'",
+                rtConfirmation: $this->captureRtSyncReceipt($originNodeId), defer: true);
             return;
         }
-        $this->applyRemoteRtReplicaOfferInDispatch($this->directSignalDispatch(null), $originNodeId, $collectionKey, $rows);
+        $this->applyRemoteRtReplicaOfferInDispatch($origin ?? $this->directSignalDispatch(null), $session, $originNodeId, $collectionKey, $rows);
     }
 
     /**
      * @param SignalDispatch $dispatch Exact operation executing this apply
+     * @param PeerNodeSession $session Original holder, retained across writer changes
      * @param string $originNodeId Id of the node that wrote these rows
      * @param string $collectionKey RT collection being topped up
      * @param array<string, array<string, mixed>> $rows Rows by state id, as the holder keeps them
@@ -8469,11 +8924,13 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function applyRemoteRtReplicaOfferInDispatch(
         SignalDispatch $dispatch,
+        PeerNodeSession $session,
         string $originNodeId,
         string $collectionKey,
         array $rows,
     ): void {
-        if ($this->agentManagerDaemon->workerReaderMap()->holders(SourceChange::KIND_RT, $collectionKey) === []) {
+        if ($session->session->endReason() !== null
+            || $this->agentManagerDaemon->workerReaderMap()->holders(SourceChange::KIND_RT, $collectionKey) === []) {
             return;
         }
         // The same node's snapshot of the collection stages here: it carries these very rows, and
@@ -8481,8 +8938,7 @@ abstract class DaemonManager extends BaseManager implements
         if (isset($this->rtSnapshotsStaging[$collectionKey][$originNodeId])) {
             return;
         }
-        // The copy waits for its owners' snapshots: a holder's row the owner deleted would land under
-        // the holder's name, which no snapshot of the owner sweeps.
+        // While an owner confirmation is missing, a holder can bring back a row the owner has deleted.
         $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
         if ($confirmation->isAwaited($collectionKey)) {
             return;
@@ -8677,7 +9133,6 @@ abstract class DaemonManager extends BaseManager implements
         $this->rtOwnershipWork?->cancel();
         $this->rtOwnershipDue = false;
         try {
-            $this->cancelRtStagingsCrossedByClaims();
             $mesh = $this->findPeerServer();
             $this->sendRtClaims($mesh);
             $this->offerRtSnapshotsOnOwnershipChange($mesh);
@@ -8693,10 +9148,9 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Offers this node's RT state to every linked peer when what it owns has just changed.
      *
-     * The hand-over hangs off the handshake ({@see handOverRtSnapshots()}), which answers "a node
-     * appeared" and cannot answer the other order: an OWNER appearing while the nodes are already
-     * linked. Both orders are ordinary. An agent registers seconds after its node joined, and a
-     * placed agent moves to a node that has been in the mesh all along.
+     * The initial source interest picture covers a new reader. This path covers an owner
+     * appearing while the readers' sessions already exist, including between writers. An agent
+     * can register after its node joined or move to a node already in the mesh.
      *
      * Without this, that second order loses the row for good. The very first write of a row is
      * a CREATE, and it is announced only if the master already knows its collection is owned here
@@ -8719,15 +9173,88 @@ abstract class DaemonManager extends BaseManager implements
     protected function offerRtSnapshotsOnOwnershipChange(?RtSyncMesh $mesh): void
     {
         $map = $this->agentManagerDaemon->rtNodeSourceMap();
+        $agents = WeakReference::create($this->agentManagerDaemon);
+        $peer = $mesh instanceof PeerServer ? WeakReference::create($mesh) : null;
+        $this->rtCopyConfirmation()->observeLocalOwnership(
+            static fn (string $key): ?bool => self::isHandedOverInSnapshot($key) ? $agents->get()?->rtNodeSourceMap()->ownsFully($key) : null,
+            $peer === null ? null : static fn (): bool => $peer->get()?->hasRtSnapshotSessions() ?? false,
+        );
         $reportRevision = $map->revision();
         $membershipRevision = RtMembershipVersion::current();
         $sameRuntime = Hilos::$rt === null ? $this->rtOwnershipRuntime === null : $this->rtOwnershipRuntime?->get() === Hilos::$rt;
-        if ($this->rtOwnershipSourceMap?->get() === $map && $this->rtOwnershipReportRevision === $reportRevision
+        if (!$this->rtCopyOwnershipPending && $this->rtOwnershipSourceMap?->get() === $map && $this->rtOwnershipReportRevision === $reportRevision
             && $this->rtOwnershipMembershipRevision === $membershipRevision && $sameRuntime) {
             return;
         }
-        $runtime = Hilos::$rt === null ? null : WeakReference::create(Hilos::$rt);
-        $scoped = $map->keyScopedCollections();
+        $owner = WeakReference::create($this);
+        $transport = $mesh === null ? null : WeakReference::create($mesh);
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport): Generator {
+            yield from $owner->get()?->publishRtOwnership($transport, $dispatch) ?? [];
+        }, null, defer: true);
+    }
+
+    /**
+     * @param ?WeakReference<RtSyncMesh> $transport Snapshot transport captured on the guarded pass
+     * @param SignalDispatch $dispatch Causal operation of the ownership transition
+     * @return Generator<int, void> Builds the local claim view, then visits the exact original recipients
+     */
+    private function publishRtOwnership(?WeakReference $transport, SignalDispatch $dispatch): Generator
+    {
+        $map = $this->agentManagerDaemon->rtNodeSourceMap();
+        $reportRevision = $map->revision();
+        $membershipRevision = RtMembershipVersion::current();
+        $runtime = Hilos::$rt;
+        $current = fn (): bool => $map === $this->agentManagerDaemon->rtNodeSourceMap() && $reportRevision === $map->revision()
+            && $runtime === Hilos::$rt && $membershipRevision === RtMembershipVersion::current();
+        $plan = $map->sourceReports()->plan();
+        yield from $plan->build();
+        $signature = yield from self::rtOwnershipSignature($plan);
+        if (!$current()) {
+            $this->rtOwnershipDue = true;
+            $this->rtOwnershipWork?->markReady();
+            return;
+        }
+        if ($transport !== null && $transport->get() === null) {
+            return;
+        }
+        $mesh = $transport?->get();
+        $sessions = $mesh instanceof PeerServer ? $mesh->rtSnapshotSessionCandidates() : ($mesh?->rtSnapshotSessions() ?? []);
+        if ($this->rtCopyOwnershipPending || $signature !== $this->rtOwnershipSignature) {
+            $this->rtCopyOwnershipPending = true;
+            yield from $this->refreshRtCopyOwnership($mesh, $plan, $current, $dispatch);
+        }
+        if ($signature !== $this->rtOwnershipSignature) {
+            foreach ($sessions as $session) {
+                yield;
+                if (!$current()) {
+                    $this->rtOwnershipDue = true;
+                    $this->rtOwnershipWork?->markReady();
+                    return;
+                }
+                if ($session !== null) {
+                    $this->sendRtSnapshotsToNode($mesh, $session);
+                }
+            }
+        }
+        if ($current()) {
+            $this->rtCopyOwnershipPending = false;
+            $this->rtOwnershipSignature = $signature;
+            $this->rtOwnershipSourceMap = WeakReference::create($map);
+            $this->rtOwnershipRuntime = $runtime === null ? null : WeakReference::create($runtime);
+            $this->rtOwnershipReportRevision = $reportRevision;
+            $this->rtOwnershipMembershipRevision = $membershipRevision;
+        } else {
+            $this->rtOwnershipDue = true;
+            $this->rtOwnershipWork?->markReady();
+        }
+    }
+
+    /**
+     * @param RtSourcePlan $plan Complete ordered scopes of one report basis
+     * @return Generator<int, void, mixed, string> Scope and row presence signature, built one name at a time
+     */
+    private static function rtOwnershipSignature(RtSourcePlan $plan): Generator
+    {
         // Which of the claimed rows this node can actually answer for, and not what is in them.
         // A claim is made when an agent registers; the row it claims is written a moment later,
         // and between the two an offer carries nothing for that key. Keyed on claims alone, the
@@ -8741,24 +9268,144 @@ abstract class DaemonManager extends BaseManager implements
         // is born by ordinary work, and moving the signature on each birth would be a snapshot of
         // the set per write. Every moment a neighbour could have missed a birth - the handshake,
         // a new reader's interest, a change of ownership - hands the set over on its own.
-        $held = [];
-        foreach ($scoped as $collectionKey => $scopeKeys) {
-            $held[$collectionKey] = RtSnapshot::heldKeys($collectionKey, $scopeKeys);
+        $signature = hash_init('sha256');
+        foreach ($plan->fullyOwnedCollections as $collectionKey) {
+            hash_update($signature, serialize($collectionKey));
+            yield;
         }
-
-        $signature = json_encode([$map->fullyOwnedCollections(), $scoped, $held, $map->setScopedCollections()]);
-        if ($signature !== $this->rtOwnershipSignature) {
-            foreach ($mesh?->linkedNodeIds() ?? [] as $nodeId) {
-                $this->sendRtSnapshotsToNode($mesh, $nodeId);
+        foreach ([$plan->keyScopes, $plan->setScopes] as $axis => $scopes) {
+            hash_update($signature, serialize($axis));
+            foreach ($scopes as $collectionKey => $keys) {
+                hash_update($signature, serialize([$collectionKey, count($keys)]));
+                yield;
+                foreach ($keys as $key) {
+                    hash_update($signature, serialize($key));
+                    if ($axis === 0) {
+                        hash_update($signature, serialize(RtSnapshot::heldKeys($collectionKey, [$key]) !== []));
+                    }
+                    yield;
+                }
             }
         }
+        return hash_final($signature);
+    }
 
-        // Complete only after every existing offer door returns; a failed prefix remains owed.
-        $this->rtOwnershipSignature = $signature;
-        $this->rtOwnershipSourceMap = WeakReference::create($map);
-        $this->rtOwnershipRuntime = $runtime;
-        $this->rtOwnershipReportRevision = $reportRevision;
-        $this->rtOwnershipMembershipRevision = $membershipRevision;
+    /**
+     * Moves the readiness gate with effective full ownership while the reader picture stays in place.
+     * Live remote claims supply the addressed repairs for a collection that was wholly owned here.
+     *
+     * @param ?RtSyncMesh $mesh Current snapshot transport
+     * @param RtSourcePlan $plan Effective local claims
+     * @param Closure(): bool $current Whether the captured ownership basis still applies
+     * @param SignalDispatch $dispatch Original ownership transition
+     * @return Generator<int, void> Local cleanup and registration of the complete release cohort
+     */
+    private function refreshRtCopyOwnership(?RtSyncMesh $mesh, RtSourcePlan $plan, Closure $current, SignalDispatch $dispatch): Generator
+    {
+        $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
+        if (!$confirmation->awaitsPeers()) {
+            return;
+        }
+        $eligible = [];
+        foreach ($confirmation->readInterests() as $key => $_) {
+            yield;
+            if (!isset($plan->fullWholeClaims[$key]) && self::isHandedOverInSnapshot((string)$key)) {
+                $eligible[] = (string)$key;
+            }
+        }
+        if (!$current()) {
+            return;
+        }
+        $local = yield from $confirmation->useLocalCopiesDelivery($plan->fullyOwnedCollections);
+        if (!$current()) {
+            return;
+        }
+        $this->sendConfirmedRtCopies($local, $dispatch);
+        $remote = yield from $confirmation->requireRemoteCopiesDelivery($eligible);
+        if ($mesh instanceof PeerServer && $remote !== []) {
+            yield from $this->repairRtCopiesAfterLocalRelease($mesh, $remote, $current, $dispatch);
+        } elseif ($current()) {
+            foreach ($remote as $key) {
+                yield;
+                if (!$current()) {
+                    return;
+                }
+                $confirmation->finishLocalRelease($key);
+            }
+            $this->sendConfirmedRtCopies($remote, $dispatch);
+        }
+    }
+
+    /**
+     * Registers every exact source before the first repair can answer or end a session inline.
+     *
+     * @param PeerServer $mesh Owner of the current claims and their sessions
+     * @param list<string> $collections Collections that lost full local ownership
+     * @param Closure(): bool $current Whether the captured ownership basis still applies
+     * @param SignalDispatch $dispatch Original ownership transition
+     * @return Generator<int, void> One claim candidate, registration or send per step
+     */
+    private function repairRtCopiesAfterLocalRelease(
+        PeerServer $mesh, array $collections, Closure $current, SignalDispatch $dispatch,
+    ): Generator {
+        $repairs = [];
+        $released = [];
+        $confirmation = $this->rtCopyConfirmation();
+        foreach ($collections as $collectionKey) {
+            $released[$collectionKey] = true;
+            yield;
+        }
+        $transport = WeakReference::create($mesh);
+        foreach ($mesh->rtSnapshotSessionCandidates() as $session) {
+            yield;
+            if (!$current()) {
+                break;
+            }
+            if ($session === null) {
+                continue;
+            }
+            $picture = $mesh->freshRtClaimPicture($session);
+            if ($picture === null) {
+                continue;
+            }
+            foreach ($collections as $collectionKey) {
+                yield;
+                if (!$current()) {
+                    break 2;
+                }
+                if (!isset($picture->repairCollections[$collectionKey]) || $mesh->freshRtClaimPicture($session) !== $picture) {
+                    continue;
+                }
+                $wait = $session->prepareRtSnapshotRepair($collectionKey, claim: static fn (PeerNodeSession $peer): bool =>
+                    isset($transport->get()?->freshRtClaimPicture($peer)?->repairCollections[$collectionKey]));
+                if ($wait !== null) {
+                    $repairs[] = [$session, $wait, $confirmation->readInterest($collectionKey)];
+                }
+            }
+        }
+        $failure = null;
+        foreach ($repairs as [$session, $wait, $read]) {
+            yield;
+            if ($failure === null && $current() && $confirmation->readInterest($wait->collectionKey) === $read
+                && $this->canQueryRtHolder($wait->collectionKey, true) && $session->rtSnapshotRepair($wait->repairId) === $wait
+                && isset($mesh->freshRtClaimPicture($session)?->repairCollections[$wait->collectionKey])) {
+                try {
+                    $mesh->sendRtSnapshotRepair($session, $wait->collectionKey, $wait->repairId);
+                } catch (Throwable $raised) {
+                    $failure = $raised;
+                }
+            } else {
+                $session->cancelUnsentRtSnapshotRepair($wait);
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+        $finish = yield from $confirmation->prepareLocalRelease($released);
+        if ($current()) {
+            $finish();
+            $this->sendConfirmedRtCopies($collections, $dispatch);
+        }
     }
 
     /**
@@ -8786,19 +9433,20 @@ abstract class DaemonManager extends BaseManager implements
         $source = $this->rtClaimsSourceMap;
         $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport, $source, $reports): Generator {
             $claims = yield from self::buildRtClaims($reports);
-            yield from self::sourceBroadcastDelivery(
-                $transport,
-                static function (RtClaimMesh $mesh, SignalDispatch $dispatch) use ($owner, $transport, $source, $reports, $claims): void {
-                    $daemon = $owner->get();
-                    $map = $source->get();
-                    if ($daemon !== null && !$daemon->shouldExit && $transport === $daemon->rtClaimsMesh
-                        && $map !== null && $map === $daemon->agentManagerDaemon->rtNodeSourceMap() && $reports === $map->sourceReports()
-                        && (!$mesh instanceof PeerServer || $mesh === $daemon->findPeerServer())) {
-                        $mesh->announceRtClaims($claims, $dispatch);
-                    }
-                },
-                $dispatch,
-            );
+            $current = static function () use ($owner, $source, $reports, $transport): bool {
+                $daemon = $owner->get();
+                $map = $source->get();
+                $mesh = $transport->get();
+                return $daemon !== null && !$daemon->shouldExit && $transport === $daemon->rtClaimsMesh
+                    && $map !== null && $map === $daemon->agentManagerDaemon->rtNodeSourceMap() && $reports === $map->sourceReports()
+                    && (!$mesh instanceof PeerServer || $mesh === $daemon->findPeerServer());
+            };
+            $mesh = $transport->get();
+            if ($mesh instanceof PeerServer) {
+                yield from $mesh->announceRtClaimsDelivery($claims, $dispatch, $current);
+            } elseif ($current()) {
+                $mesh?->announceRtClaims($claims, $dispatch);
+            }
         }, null);
     }
 
@@ -8833,11 +9481,11 @@ abstract class DaemonManager extends BaseManager implements
         if ($mesh === null || $term === null) {
             return;
         }
+        $this->rtClaimElectionPendingTerm = $term;
         $nodeId = Hilos::$cluster?->localNodeId() ?? StateHilosClusterNode::STANDALONE_NODE_ID;
-        $replay = $mesh->freshRtClaims();
         $transport = WeakReference::create($mesh);
         $owner = WeakReference::create($this);
-        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport, $nodeId, $replay, $term): Generator {
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $transport, $nodeId, $term): Generator {
             // A change during the portioned assembly restarts preparation within this same turn.
             while (true) {
                 $daemon = $owner->get();
@@ -8864,7 +9512,11 @@ abstract class DaemonManager extends BaseManager implements
             }
 
             $displaced = $daemon->rtClaimRegistry->publishLocalElectionReport($nodeId, $claims);
-            $delivery = $mesh->captureBroadcastDelivery(static fn () => $mesh->announceRtClaims($claims, $dispatch));
+            $daemon->rtClaimElectionPendingTerm = null;
+            $current = static fn (): bool => $owner->get()?->rtClaimAuthorityTerm() === $term
+                && $owner->get()?->findPeerServer() === $transport->get();
+            $delivery = $mesh->announceRtClaimsDelivery($claims, $dispatch, $current);
+            $replay = $mesh->freshRtClaimsDelivery();
             unset($daemon, $mesh, $map);
             yield from $delivery;
             foreach ($replay as $observation) {
@@ -8873,7 +9525,9 @@ abstract class DaemonManager extends BaseManager implements
                 if ($daemon === null || $daemon->rtClaimAuthorityTerm() !== $term) {
                     break;
                 }
-                $daemon->applyRemoteRtClaims($observation->nodeId, $observation->picture->claims, $dispatch, $observation->isCurrent);
+                if ($observation !== null) {
+                    $daemon->applyRemoteRtClaims($observation->nodeId, $observation->picture->claims, $dispatch, $observation->isCurrent);
+                }
                 unset($daemon);
             }
             // Release the prior local entries in later steps of the same effect.
@@ -9018,8 +9672,15 @@ abstract class DaemonManager extends BaseManager implements
         if ($sourceCurrent === null ? $this->nodeHasLeftTheMesh($nodeId) : !$sourceCurrent()) {
             return;
         }
-        $this->dropRtCopiesClaimedElsewhere($claims, $dispatch, $sourceCurrent);
-        if ($term === null || $term !== $this->rtClaimAuthorityTerm() || ($sourceCurrent !== null && !$sourceCurrent())) {
+        $drops = $this->dropRtCopiesClaimedElsewhere($claims, $dispatch, $sourceCurrent);
+        if ($dispatch->effectId !== null) {
+            $dispatch->continueAfterStep($drops);
+        } else {
+            foreach ($drops as $_) {
+            }
+        }
+        if ($term === null || $term === $this->rtClaimElectionPendingTerm || $term !== $this->rtClaimAuthorityTerm()
+            || ($sourceCurrent !== null && !$sourceCurrent())) {
             return;
         }
         $this->rtClaimRegistry->fold($nodeId, $claims, $term);
@@ -9131,22 +9792,28 @@ abstract class DaemonManager extends BaseManager implements
      * @param list<PeerRtClaimEntry> $claims What each agent of the claiming node owns
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
      * @param ?Closure(): bool $sourceCurrent Freshness of the exact copy that supplied the claims
-     * @param ?list<string> $onlyCollections Newly unread collections, or null to consider every claim
+     * @param ?array<string, true> $onlyCollections Newly unread collections, or null to consider every claim
+     * @return Generator<int, void> One claim or collection considered for sweeping per step
      */
     private function dropRtCopiesClaimedElsewhere(
         array $claims,
         ?SignalDispatch $origin = null,
         ?Closure $sourceCurrent = null,
         ?array $onlyCollections = null,
-    ): void {
+    ): Generator {
         $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
         if (!$confirmation->awaitsPeers()) {
             return;
         }
         $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
         foreach ($claims as $claim) {
+            yield;
             foreach ($claim->collectionKeys as $collectionKey) {
-                if (($onlyCollections !== null && !in_array($collectionKey, $onlyCollections, true))
+                yield;
+                if ($sourceCurrent !== null && !$sourceCurrent()) {
+                    return;
+                }
+                if (($onlyCollections !== null && !isset($onlyCollections[$collectionKey]))
                     || $confirmation->isRead($collectionKey) || $sourceMap->owns($collectionKey)
                     || !self::isHandedOverInSnapshot($collectionKey) || !RtSnapshot::hasRows($collectionKey)) {
                     continue;
@@ -9165,12 +9832,14 @@ abstract class DaemonManager extends BaseManager implements
                     }
                     // Stage only when this version's sweep takes its turn. A later accepted
                     // version can otherwise replace the staging before the earlier sweep runs.
-                    $drop = $daemon->stageRtCopyDrop($collectionKey, $daemon->linkedOriginSweep(
+                    $drop = yield from $daemon->stageRtCopyDrop($collectionKey, $daemon->linkedOriginSweep(
                         $collectionKey,
                         static fn (string $stateId): bool => $claimedKeys === null || in_array($stateId, $claimedKeys, true),
                     ), $sourceCurrent);
                     unset($daemon);
-                    yield from self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch);
+                    if ($drop !== null) {
+                        yield from self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch);
+                    }
                 }, $origin);
             }
         }
@@ -9363,118 +10032,113 @@ abstract class DaemonManager extends BaseManager implements
         $this->readerInterestQueryOwner = WeakReference::create($this->agentManagerDaemon);
         $this->readerInterestQueryMap = WeakReference::create($this->agentManagerDaemon->workerReaderMap());
 
-        $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
-        $wasRead = $confirmation->readCollections();
-        $announcement = $this->moveRtCopies($reads[SourceChange::KIND_RT], $mesh !== null, $origin);
-        if ($mesh === null) {
-            $this->sendConfirmedRtCopies($confirmation->addressed($announcement, []), $origin);
-
-            return;
-        }
-
         $owner = WeakReference::create($this);
-        $mesh = WeakReference::create($mesh);
-        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($mesh, $owner, $reads, $announcement, $wasRead): Generator {
-            $addressed = null;
-            yield from self::sourceBroadcastDelivery(
-                $mesh,
-                static function (SourceInterestMesh $transport) use ($reads, $announcement, &$addressed): void {
-                    $addressed = $transport->announceSourceInterest($reads[SourceChange::KIND_RT], $reads[SourceChange::KIND_DB], $announcement);
-                },
-                $dispatch,
-            );
-            $manager = $owner->get();
-            if ($manager === null) {
-                return;
-            }
-            $confirmation = $manager->agentManagerDaemon->rtCopyConfirmation();
-            $manager->sendConfirmedRtCopies($confirmation->addressed($announcement, $addressed ?? []), $dispatch);
-            $unread = array_values(array_diff($wasRead, $reads[SourceChange::KIND_RT]));
-            foreach ($unread as $collectionKey) {
-                if (!$confirmation->isRead($collectionKey) && self::isHandedOverInSnapshot($collectionKey)) {
-                    $manager->dropRtCopy($collectionKey, $manager->linkedOriginSweep($collectionKey), $dispatch);
-                }
-            }
-            $transport = $mesh->get();
-            if ($unread !== [] && $transport instanceof PeerServer) {
-                foreach ($transport->freshRtClaims() as $observation) {
-                    $manager->dropRtCopiesClaimedElsewhere($observation->picture->claims, $dispatch, $observation->isCurrent, $unread);
-                }
-            }
-        }, $origin);
+        $mesh = $mesh === null ? null : WeakReference::create($mesh);
+        $readerMap = $this->readerInterestQueryMap;
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($mesh, $owner, $readerMap, $reads): Generator {
+            yield from $owner->get()?->publishReaderInterest($mesh, $readerMap, new SourceInterestPicture(
+                $reads[SourceChange::KIND_RT], $reads[SourceChange::KIND_DB],
+            ), $dispatch) ?? [];
+        }, $origin, defer: true);
     }
 
     /**
-     * Tells the mesh once more what this node reads, under the next number, once a snapshot canceled
-     * here was asked for again and the copy awaits its node anew ({@see RtCopyConfirmation::reopen()}).
-     * The list is the one announced last, so the nodes it reaches add nothing and answer it with no
-     * snapshot ({@see self::answerSourceInterest()}); the asked node answers it behind the snapshot the
-     * request asks for. That is why it goes through this master's FIFO and not at once: the request
-     * is written to the link before, and the asked node queues the snapshot it owes ahead of the answer.
-     * An announcement taken meanwhile in the ordinary way goes out behind the request too, and this one
-     * is not taken then ({@see RtCopyConfirmation::reannounce()}), so several cancellations before the
-     * FIFO reaches it make one announcement. Not through the change of the interest
-     * ({@see AgentManagerDaemon::consumeChangedReaderInterest()}): what this node reads did not change.
-     *
-     * Protected for the reason {@see announceReaderInterest()} is: it is how a subclass sees what this
-     * node tells the mesh.
-     *
-     * @param ?SourceInterestMesh $mesh Peer server of this node, or null off-cluster
-     * @param int $announcement Number of the announcement the reopened wait awaits the answer to
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?WeakReference<SourceInterestMesh> $mesh Publisher, absent off-cluster
+     * @param WeakReference<SourceReaderMap> $readerMap Reader source that delivered the pair
+     * @param SourceInterestPicture $picture Complete pair in report order
+     * @param SignalDispatch $dispatch Causal operation of the announcement
+     * @return Generator<int, void> Preparation, atomic publication and retirement of withdrawn reading
+     * @throws PeerTransportException When comparing the current source topic encounters a different topic
      */
-    protected function reannounceReaderInterest(?SourceInterestMesh $mesh, int $announcement, ?SignalDispatch $origin = null): void
-    {
+    private function publishReaderInterest(
+        ?WeakReference $mesh, WeakReference $readerMap, SourceInterestPicture $picture, SignalDispatch $dispatch,
+    ): Generator {
+        $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
+        $transport = $mesh?->get();
+        $unchanged = $transport instanceof PeerServer ? (yield from $transport->compareSourceInterest($picture)) : null;
+        do {
+            $previous = $confirmation->readInterests();
+            $basis = $confirmation->readRevision();
+            $source = $this->agentManagerDaemon->rtNodeSourceMap();
+            $revision = $source->revision();
+            $added = [];
+            $awaiting = [];
+            $full = [];
+            foreach ($picture->rtCollections as $collectionKey) {
+                if (!isset($previous[$collectionKey])) {
+                    $added[] = $collectionKey;
+                    if ($mesh !== null && self::isHandedOverInSnapshot($collectionKey)) {
+                        if ($source->ownsFully($collectionKey)) {
+                            $full[$collectionKey] = true;
+                        } else {
+                            $awaiting[$collectionKey] = true;
+                        }
+                    }
+                }
+                yield;
+            }
+            $publish = yield from $confirmation->prepareAnnouncement($picture->rtCollections, $awaiting, $full);
+            if ($readerMap->get() !== $this->agentManagerDaemon->workerReaderMap()
+                || $confirmation !== $this->agentManagerDaemon->rtCopyConfirmation()
+                || ($mesh !== null && $mesh->get() === null)) {
+                return;
+            }
+        } while ($basis !== $confirmation->readRevision() || $source !== $this->agentManagerDaemon->rtNodeSourceMap()
+            || $revision !== $source->revision());
+
         if ($mesh === null) {
-            return;
-        }
-        $owner = WeakReference::create($this);
-        $mesh = WeakReference::create($mesh);
-        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($mesh, $owner, $announcement): Generator {
+            $confirmation->awaitPeers(false);
+            $publish(null, false);
+        } else {
             yield from self::sourceBroadcastDelivery(
                 $mesh,
-                static function (SourceInterestMesh $transport) use ($owner, $announcement): void {
-                    $number = $owner->get()?->agentManagerDaemon->rtCopyConfirmation()->reannounce($announcement);
-                    if ($number !== null) {
-                        $transport->reannounceSourceInterest($number);
+                function (SourceInterestMesh $transport) use ($picture, $publish, $confirmation, $dispatch, $unchanged): void {
+                    $hasRecipients = !$transport instanceof PeerServer || $transport->hasSourceInterestRecipients();
+                    $begin = static function (?int $version) use ($confirmation, $publish, $hasRecipients): void {
+                        $confirmation->awaitPeers(true);
+                        $publish($version, $hasRecipients);
+                    };
+                    $complete = function (int $version) use ($confirmation, $dispatch): Generator {
+                        $confirmed = yield from $confirmation->addressedDelivery($version);
+                        yield from $this->sendConfirmedRtCopiesDelivery($confirmed, $dispatch);
+                    };
+                    if ($transport instanceof PeerServer) {
+                        $transport->announceSourceInterest($picture, $begin, $complete, $unchanged);
+                    } else {
+                        $transport->announceSourceInterest($picture, $begin, $complete);
                     }
                 },
                 $dispatch,
             );
-        }, $origin);
-    }
-
-    /**
-     * Takes the collections an announcement of what this node reads names into the confirmation of
-     * this node's copies ({@see RtCopyConfirmation::announce()}), and cancels the drop of a copy whose
-     * collection is read again. A collection the announcement adds waits for the nodes it reaches
-     * unless there are none to wait for: off-cluster, owned here wholly, or never handed over in a
-     * snapshot - those are handed to the workers waiting for them at once.
-     *
-     * @param list<string> $reads RT collections the announcement names
-     * @param bool $meshed Whether the announcement goes to a mesh
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
-     * @return int Number of the announcement
-     */
-    private function moveRtCopies(array $reads, bool $meshed, ?SignalDispatch $origin = null): int
-    {
-        $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
-        $confirmation->awaitPeers($meshed);
-        $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
-        $added = array_values(array_diff($reads, $confirmation->readCollections()));
-        $awaiting = [];
+        }
+        $this->sendConfirmedRtCopies($added, $dispatch);
         foreach ($added as $collectionKey) {
+            yield;
             $drop = $this->rtCopyDrops[$collectionKey] ?? null;
             unset($this->rtCopyDrops[$collectionKey], $this->rtCopyDropSweeps[$collectionKey]);
             $drop?->cancel();
-            if ($meshed && self::isHandedOverInSnapshot($collectionKey) && !$sourceMap->ownsFully($collectionKey)) {
-                $awaiting[] = $collectionKey;
+        }
+        $unread = [];
+        foreach ($previous as $collectionKey => $reading) {
+            yield;
+            $collectionKey = (string)$collectionKey;
+            yield from $confirmation->retireReading($collectionKey, $reading);
+            if ($mesh !== null && !$confirmation->isRead($collectionKey) && self::isHandedOverInSnapshot($collectionKey)) {
+                $unread[$collectionKey] = true;
+                $this->dropRtCopy($collectionKey, $this->linkedOriginSweep($collectionKey), $dispatch);
             }
         }
-        $announcement = $confirmation->announce($reads, $awaiting);
-        $this->sendConfirmedRtCopies(array_values(array_diff($added, $awaiting)), $origin);
-
-        return $announcement;
+        $transport = $mesh?->get();
+        if ($unread !== [] && $transport instanceof PeerServer) {
+            foreach ($transport->freshRtClaimsDelivery() as $observation) {
+                yield;
+                if ($observation !== null) {
+                    yield from $this->dropRtCopiesClaimedElsewhere(
+                        $observation->picture->claims, $dispatch, $observation->isCurrent, $unread,
+                    );
+                }
+            }
+        }
     }
 
     /**
@@ -9499,11 +10163,16 @@ abstract class DaemonManager extends BaseManager implements
         ?SignalDispatch $origin = null,
         ?Closure $sourceCurrent = null,
     ): void {
-        $drop = $this->stageRtCopyDrop($collectionKey, $maySweep, $sourceCurrent);
+        ($this->rtCopyDrops[$collectionKey] ?? null)?->cancel();
         $owner = WeakReference::create($this);
         $this->dispatchSourceWork(
-            static fn(SignalDispatch $dispatch): Generator => self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch),
-            $origin,
+            static function (SignalDispatch $dispatch) use ($owner, $collectionKey, $maySweep, $sourceCurrent): Generator {
+                $drop = yield from $owner->get()?->stageRtCopyDrop($collectionKey, $maySweep, $sourceCurrent) ?? [];
+                if ($drop !== null) {
+                    yield from self::rtCopyDropWork($owner, $collectionKey, $drop, $dispatch);
+                }
+            },
+            $origin, defer: true,
         );
     }
 
@@ -9511,31 +10180,38 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $collectionKey Collection whose unread rows may be dropped
      * @param Closure(string): bool $maySweep Whether the drop sweeps this row
      * @param ?Closure(): bool $sourceCurrent Freshness of a claim that prompted the drop
-     * @return RtSnapshotImport Exact staged drop to advance in the caller's turn
+     * @return Generator<int, void, mixed, ?RtSnapshotImport> Prepared drop if the read and claim guards still apply
      */
-    private function stageRtCopyDrop(string $collectionKey, Closure $maySweep, ?Closure $sourceCurrent): RtSnapshotImport
+    private function stageRtCopyDrop(string $collectionKey, Closure $maySweep, ?Closure $sourceCurrent): Generator
     {
+        do {
+            $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
+            $claimsCurrent = $this->rtClaimScopeGuard($sourceMap, $collectionKey);
+            $plan = $sourceMap->sourceReports()->plan();
+            yield from $plan->build();
+            if ($this->rtCopyConfirmation()->isRead($collectionKey) || ($sourceCurrent !== null && !$sourceCurrent())) {
+                return null;
+            }
+        } while (!$claimsCurrent());
         ($this->rtCopyDrops[$collectionKey] ?? null)?->cancel();
-        $sourceMap = $this->agentManagerDaemon->rtNodeSourceMap();
         $originMap = $this->agentManagerDaemon->rtReplicaOriginMap();
-        $ownSetKeys = $sourceMap->claimedSetKeys($collectionKey);
+        $ownSetKeys = $plan->setClaims[$collectionKey] ?? [];
         $drop = RtSnapshot::stage(
             $collectionKey,
             RtSnapshotScope::whole(),
             0,
             leavesOut: static fn (string $stateId, ?string $setKey): bool => $sourceMap->owns($collectionKey, $stateId)
-                || in_array($setKey, $ownSetKeys, true),
+                || ($setKey !== null && isset($ownSetKeys[$setKey])),
             maySweep: $maySweep,
         );
-        $drop->whenPublished(static function (array $arrived, array $swept) use ($originMap, $collectionKey): void {
-            foreach (array_keys($swept) as $stateId) {
+        $drop->whenPublished(static function (iterable $arrived, iterable $swept) use ($originMap, $collectionKey): void {
+            foreach ($swept as $stateId => $_) {
                 $originMap->forget($collectionKey, (string)$stateId);
             }
         });
         $drop->finishInput();
-        $this->watchRtClaimsUnder($drop, $collectionKey);
         $this->rtCopyDrops[$collectionKey] = $drop;
-        $this->rtCopyDropSweeps[$collectionKey] = [$maySweep, $sourceCurrent];
+        $this->rtCopyDropSweeps[$collectionKey] = [$maySweep, $sourceCurrent, $claimsCurrent];
         return $drop;
     }
 
@@ -9557,7 +10233,12 @@ abstract class DaemonManager extends BaseManager implements
     ): Generator {
         do {
             yield;
-        } while ($owner->get()?->advanceRtCopyDrop($collectionKey, $drop, $origin) ?? false);
+            $daemon = $owner->get();
+            if ($daemon === null) {
+                return;
+            }
+            $more = $daemon->advanceRtCopyDrop($collectionKey, $drop, $origin);
+        } while ($more);
     }
 
     /**
@@ -9576,9 +10257,9 @@ abstract class DaemonManager extends BaseManager implements
         if (($this->rtCopyDrops[$collectionKey] ?? null) !== $drop) {
             return false;
         }
-        [$maySweep, $sourceCurrent] = $this->rtCopyDropSweeps[$collectionKey];
-        $current = $sourceCurrent === null || $sourceCurrent();
-        if (!$current) {
+        [$maySweep, $sourceCurrent, $claimsCurrent] = $this->rtCopyDropSweeps[$collectionKey];
+        $current = !$this->rtCopyConfirmation()->isRead($collectionKey) && ($sourceCurrent === null || $sourceCurrent());
+        if (!$current || !$claimsCurrent()) {
             $drop->cancel();
         }
         $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, self::RT_SNAPSHOT_BYTES_PER_WORK);
@@ -9688,25 +10369,7 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        $mesh = WeakReference::create($mesh);
-        $confirmation = WeakReference::create($this->agentManagerDaemon->rtCopyConfirmation());
-        $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $work = static function (SignalDispatch $dispatch) use ($mesh, $confirmation, $collections, $reports): Generator {
-            return self::missingRtCollectionsDelivery(
-                $reports,
-                (static function () use ($collections, $confirmation): Generator {
-                    foreach ($collections as $collectionKey) {
-                        yield $confirmation->get()?->isAwaited($collectionKey) === true ? null : $collectionKey;
-                    }
-                })(),
-                static function (array $missing) use ($mesh, $dispatch): Generator {
-                    yield from self::sourceBroadcastDelivery($mesh, static function (RtSyncMesh $transport) use ($missing): void {
-                        $transport->broadcastRtSnapshotQuery($missing);
-                    }, $dispatch);
-                },
-            );
-        };
-        $this->dispatchSourceWork($work, $origin);
+        $this->queueBroadRtHolderQuery($mesh, $collections, $origin, first: false);
     }
 
     /**
@@ -9731,20 +10394,63 @@ abstract class DaemonManager extends BaseManager implements
         if ($mesh === null) {
             return;
         }
+        $this->queueBroadRtHolderQuery($mesh, $collections, $origin, first: true);
+    }
+
+    /**
+     * @param RtSyncMesh $mesh Original transport
+     * @param list<string> $collections Names from the original reader pair or first confirmation
+     * @param ?SignalDispatch $origin Causal operation, or null for independent work
+     * @param bool $first Whether this cue is the first confirmation
+     */
+    private function queueBroadRtHolderQuery(RtSyncMesh $mesh, array $collections, ?SignalDispatch $origin, bool $first): void
+    {
+        $confirmation = $this->rtCopyConfirmation();
+        $slots = $mesh instanceof PeerServer ? $mesh->rtHolderQuerySlots() : null;
+        $firstReads = $first ? $confirmation->readInterests() : null;
         $mesh = WeakReference::create($mesh);
+        $confirmation = WeakReference::create($confirmation);
         $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $work = static function (SignalDispatch $dispatch) use ($mesh, $collections, $reports): Generator {
+        $work = static function (
+            SignalDispatch $dispatch,
+        ) use ($mesh, $confirmation, $collections, $reports, $first, $slots, $firstReads): Generator {
+            $reads = $firstReads ?? $confirmation->get()?->readInterests() ?? [];
             return self::missingRtCollectionsDelivery(
                 $reports,
                 $collections,
-                static function (array $missing) use ($mesh, $dispatch): Generator {
-                    if ($missing !== []) {
-                        yield from self::sourceBroadcastDelivery($mesh, static function (RtSyncMesh $transport) use ($missing): void {
-                            $transport->broadcastRtSnapshotQuery($missing);
-                        }, $dispatch);
+                $confirmation,
+                static function (array $missing) use ($mesh, $confirmation, $dispatch, $slots, $reads, $first): Generator {
+                    if ($missing === []) {
+                        return;
                     }
+                    if ($slots !== null) {
+                        $queries = [];
+                        foreach ($missing as $key) {
+                            $queries[] = new RtHolderQuery($key, $reads[$key], $first, $first);
+                            yield;
+                        }
+                        $transport = $mesh->get();
+                        if ($transport instanceof PeerServer) {
+                            $delivery = $transport->rtHolderQueryDelivery($slots, $queries);
+                            unset($transport);
+                            yield from $delivery;
+                        }
+                        return;
+                    }
+                    yield from self::sourceBroadcastDelivery(
+                        $mesh,
+                        static function (RtSyncMesh $transport) use ($confirmation, $missing): void {
+                            $available = $confirmation->get()?->availableForQuery($missing) ?? [];
+                            if ($available !== []) {
+                                $transport->broadcastRtSnapshotQuery($available);
+                            }
+                        },
+                        $dispatch,
+                    );
                 },
-                evenHeld: true,
+                evenHeld: $first,
+                admit: $slots === null ? null : static fn (string $key): bool => isset($reads[$key])
+                    && ($first || $confirmation->get()?->awaitsFirstConfirmation($key) === false),
             );
         };
         $this->dispatchSourceWork($work, $origin);
@@ -9771,22 +10477,27 @@ abstract class DaemonManager extends BaseManager implements
      *
      * @param RtSourceReports $claims Original finite ownership basis
      * @param iterable<?string> $collections Original reader names; null pays for a duplicate or holder transition
+     * @param WeakReference<RtCopyConfirmation> $confirmation Owner of local copy readiness
      * @param Closure(list<string>): Generator<int, void> $send Existing complete query and its physical delivery
      * @param bool $evenHeld Whether a collection this node holds rows of is asked about all the same
+     * @param ?Closure(string): bool $admit Whether an addressed query may select an otherwise eligible collection
      * @return Generator<int, void> One name/presence visit per step, followed by the whole query
      */
     private static function missingRtCollectionsDelivery(
         RtSourceReports $claims,
         iterable $collections,
+        WeakReference $confirmation,
         Closure $send,
         bool $evenHeld = false,
+        ?Closure $admit = null,
     ): Generator {
         $plan = $claims->plan();
         yield from $plan->build();
         $missing = [];
         foreach ($collections as $collectionKey) {
             if ($collectionKey !== null && self::isHandedOverInSnapshot($collectionKey) && !isset($plan->fullWholeClaims[$collectionKey])
-                && ($evenHeld || !RtSnapshot::hasRows($collectionKey))) {
+                && ($evenHeld || !RtSnapshot::hasRows($collectionKey))
+                && ($admit !== null ? $admit($collectionKey) : $confirmation->get()?->isAwaited($collectionKey) === false)) {
                 $missing[] = $collectionKey;
             }
             yield;
@@ -9889,39 +10600,20 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Hands this node's own RT collections to a node the peer transport has just linked to.
-     *
-     * Implements {@see RtSyncSink}. The transport calls it off the completed handshake rather
-     * than off the join, because a join only says the other node is a member of the mesh -
-     * learned, on three nodes and up, from a third node long before there is a link to send
-     * anything over. Nothing re-asks later: the handshake that finally opens the link merges no
-     * membership change, so a hand-over hung off the join would simply never happen there.
-     *
-     * @param string $nodeId Node this one can now reach
-     */
-    public function handOverRtSnapshots(string $nodeId): void
-    {
-        $this->sendRtSnapshotsToNode($this->findPeerServer(), $nodeId);
-    }
-
-    /**
      * Asks a node that just linked for the RT collections this one reads and holds nothing of.
      *
-     * Implements {@see RtSyncSink}. The pair of {@see handOverRtSnapshots()} and the answer to
-     * the case that one cannot reach (HIL-823): while a node's fleet of workers is being
-     * replaced, the collection its rows belong to is claimed by nobody, so every neighbour holds
-     * a full copy and none of them offers it. The node with the empty copy asks instead, and any
-     * holder may answer.
+     * Implements {@see RtSyncSink}. While a node's fleet of workers is being replaced,
+     * a collection may have no owner. The node with the empty copy asks and any holder may answer.
      *
-     * Sent last of what a handshake produces, behind this node's interest and its own hand-over,
-     * because the answer is filtered by the reader map that interest fills in — see
+     * Sent after the new session's source interest snapshot. The answer is filtered by the
+     * reader map that the interest fills in. See
      * {@see PeerServer::sendRtReplicaOfferToNode()}.
      *
-     * @param string $nodeId Node this one can now reach
+     * @param PeerNodeSession $session Exact initial recipient after its interest snapshot
      */
-    public function askRtSnapshotsFromNode(string $nodeId): void
+    public function askRtSnapshotsFromNode(PeerNodeSession $session): void
     {
-        $this->sendRtSnapshotQueryToNode($this->findPeerServer(), $nodeId);
+        $this->sendRtSnapshotQueryToNode($this->findPeerServer(), $session);
     }
 
     /**
@@ -9931,31 +10623,87 @@ abstract class DaemonManager extends BaseManager implements
      * this node asks the mesh for.
      *
      * @param ?RtSyncMesh $mesh Peer server of this node, or null off-cluster
-     * @param string $nodeId Node being asked
+     * @param PeerNodeSession $session Exact initial recipient after its interest snapshot
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @param ?list<RtHolderQuery> $deferred Original cues postponed on an earlier pass, or null for initial selection
      */
-    protected function sendRtSnapshotQueryToNode(?RtSyncMesh $mesh, string $nodeId, ?SignalDispatch $origin = null): void
-    {
+    protected function sendRtSnapshotQueryToNode(
+        ?RtSyncMesh $mesh, PeerNodeSession $session, ?SignalDispatch $origin = null, ?array $deferred = null,
+    ): void {
         if ($mesh === null) {
             return;
         }
-        $route = $mesh instanceof PeerServer ? $mesh->nodeRouteGuard($nodeId) : static fn(): bool => true;
+        $gate = $this->rtCopyConfirmation();
+        $guard = $mesh instanceof PeerServer ? $mesh->sourceInterestSessionGuard($session) : static fn (): bool => true;
+        $owned = WeakReference::create($this);
         $mesh = WeakReference::create($mesh);
+        $wireInterest = $mesh->get() instanceof PeerServer && $mesh->get()->rtCopyConfirmation() === $gate;
+        $send = static function (array $queries, array $names = []) use ($mesh, $session, $owned, $guard, $wireInterest): void {
+            if (!$guard()) {
+                return;
+            }
+            $transport = $mesh->get();
+            if ($transport instanceof PeerServer && $wireInterest) {
+                $transport->sendRtSnapshotQueryToNode($session, [], queries: $queries);
+                return;
+            }
+            $manager = $owned->get();
+            $confirmation = $manager?->rtCopyConfirmation();
+            $names = array_values(array_filter($names, static fn (string $key): bool => $manager?->canQueryRtHolder($key, false)
+                && $confirmation?->isAwaited($key) === false));
+            foreach ($queries as $query) {
+                if ($manager?->canQueryRtHolder($query->collectionKey, $query->evenHeld)
+                    && $confirmation?->admitsHolderQuery($session, $query, interestAdmitted: true)) {
+                    $names[] = $query->collectionKey;
+                }
+            }
+            if ($names !== []) {
+                $transport?->sendRtSnapshotQueryToNode($session, $names);
+            }
+        };
+        if ($deferred !== null) {
+            $this->dispatchSourceWork(static function () use ($send, $deferred): Generator {
+                yield;
+                $send($deferred);
+            }, $origin, defer: true);
+            return;
+        }
+        $transport = $mesh->get();
+        $bounded = $transport instanceof PeerServer;
+        $collections = $transport instanceof PeerServer ? $transport->localRtReaderInterest()
+            : $this->agentManagerDaemon->workerReaderMap()->collectionCandidates(SourceChange::KIND_RT);
         $reports = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $collections = $this->agentManagerDaemon->workerReaderMap()->collectionCandidates(SourceChange::KIND_RT);
-        $work = static function (SignalDispatch $dispatch) use ($mesh, $nodeId, $route, $collections, $reports): Generator {
+        $reads = $gate->readInterests();
+        $gate = WeakReference::create($gate);
+        $work = static function () use ($collections, $reports, $gate, $reads, $wireInterest, $send, $bounded): Generator {
             return self::missingRtCollectionsDelivery(
                 $reports,
                 $collections,
-                static function (array $missing) use ($mesh, $nodeId, $route): Generator {
-                    if ($route()) {
-                        $mesh->get()?->sendRtSnapshotQueryToNode($nodeId, $missing);
+                $gate,
+                static function (array $missing) use ($reads, $wireInterest, $send, $bounded): Generator {
+                    $queries = [];
+                    $names = [];
+                    foreach ($missing as $key) {
+                        if (isset($reads[$key])) {
+                            $queries[] = new RtHolderQuery($key, $reads[$key], first: true, evenHeld: false);
+                        } elseif (!$wireInterest) {
+                            $names[] = $key;
+                        }
+                        if ($bounded && count($queries) + count($names) === PeerServer::RT_HOLDER_QUERY_KEYS_PER_FRAME) {
+                            $send($queries, $names);
+                            $queries = [];
+                            $names = [];
+                        }
+                        yield;
                     }
-                    yield;
+                    if ($queries !== [] || $names !== []) {
+                        $send($queries, $names);
+                    }
                 },
+                admit: static fn (string $key): bool => !$wireInterest || isset($reads[$key]),
             );
         };
-        $this->dispatchSourceWork($work, $origin);
+        $this->dispatchSourceWork($work, $origin, defer: true);
     }
 
     /**
@@ -9963,12 +10711,16 @@ abstract class DaemonManager extends BaseManager implements
      *
      * Implements {@see RtSyncSink}.
      *
-     * @param string $nodeId Node that asked
+     * @param PeerNodeSession $session Exact session that asked
      * @param list<string> $collectionKeys RT collections it asked about
+     * @return Generator<int, void> Preparation and delivery at the query's FIFO position
+     * @throws InvalidArgumentException When the pass allowance refuses a request
+     * @throws InvalidFormatException When a stored row identity is malformed
+     * @throws NativeLogicException When a source's version pages closed under the read
      */
-    public function answerRtSnapshotQuery(string $nodeId, array $collectionKeys): void
+    public function answerRtSnapshotQuery(PeerNodeSession $session, array $collectionKeys): Generator
     {
-        $this->sendRtReplicaOffersToNode($this->findPeerServer(), $nodeId, $collectionKeys);
+        return $this->sendRtReplicaOffersToNode($this->findPeerServer(), $session, $collectionKeys);
     }
 
     /**
@@ -9995,38 +10747,34 @@ abstract class DaemonManager extends BaseManager implements
      * this node hands over.
      *
      * @param ?RtSyncMesh $mesh Peer server of this node, or null off-cluster
-     * @param string $nodeId Node that asked
+     * @param PeerNodeSession $session Exact session that asked
      * @param list<string> $collectionKeys RT collections it asked about
-     * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @return Generator<int, void> One source transition, portion or whole origin send per step
+     * @throws InvalidArgumentException When the pass allowance refuses a request
+     * @throws InvalidFormatException When a stored row identity is malformed
+     * @throws NativeLogicException When a source's version pages closed under the read
      */
-    protected function sendRtReplicaOffersToNode(?RtSyncMesh $mesh, string $nodeId, array $collectionKeys, ?SignalDispatch $origin = null): void
+    protected function sendRtReplicaOffersToNode(?RtSyncMesh $mesh, PeerNodeSession $session, array $collectionKeys): Generator
     {
         if ($mesh === null) {
-            return;
+            return $this->emptySignalDelivery();
         }
 
-        $route = $mesh instanceof PeerServer ? $mesh->nodeRouteGuard($nodeId) : static fn(): bool => true;
-        $mesh = WeakReference::create($mesh);
-        $claims = $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports();
-        $origins = WeakReference::create($this->agentManagerDaemon->rtReplicaOriginMap());
-        $rtWork = $this->rtWork;
-        $work = static function (SignalDispatch $dispatch) use ($mesh, $claims, $origins, $nodeId, $collectionKeys, $route, $rtWork): Generator {
-            $transport = $mesh->get();
-            $originMap = $origins->get();
-            if ($transport === null || $originMap === null || !$route()) {
-                return;
+        $basis = new RtSnapshotBasis();
+        $sources = (static function () use ($collectionKeys, $basis): Generator {
+            foreach ($collectionKeys as $collectionKey) {
+                yield self::isHandedOverInSnapshot($collectionKey) ? new RtSnapshotRead($collectionKey, basis: $basis) : null;
             }
-            $basis = new RtSnapshotBasis();
-            $sources = (static function () use ($collectionKeys, $basis): Generator {
-                foreach ($collectionKeys as $collectionKey) {
-                    yield self::isHandedOverInSnapshot($collectionKey) ? new RtSnapshotRead($collectionKey, basis: $basis) : null;
-                }
-            })();
-            $delivery = new RtReplicaOfferBuild($transport, $nodeId, $claims, $originMap, $sources, $rtWork, $route)->delivery();
-            unset($transport, $originMap);
-            yield from $delivery;
-        };
-        $this->dispatchSourceWork($work, $origin);
+        })();
+        return new RtReplicaOfferBuild(
+            $mesh,
+            $session,
+            $this->agentManagerDaemon->rtNodeSourceMap()->sourceReports(),
+            $this->agentManagerDaemon->rtReplicaOriginMap(),
+            $sources,
+            $this->rtWork,
+            acceptedQuery: true,
+        )->delivery();
     }
 
     /**
@@ -10046,50 +10794,918 @@ abstract class DaemonManager extends BaseManager implements
      * (HIL-876). This master writes that row itself, out of its own registry observation, so no
      * origin map mentions it - and it is stale all the same, because what the mark answers is
      * whether the row's SUBJECT can still be heard from, and the subject is the node that just
-     * went away. The mark goes on unconditionally, exactly as it does for the replicas: a node
-     * this one held a link to is in the registry, and therefore in the published collection.
+     * went away. A session whose writer certified the node can freeze its router row even if
+     * the registry cannot be read during departure.
      *
-     * The node is struck out of what this node's copies wait for ({@see RtCopyConfirmation}): it
-     * will answer no announcement any more, and the copy of a collection nothing else is awaited of
-     * goes to the workers that took it up meanwhile, behind the marks written here.
+     * The exact session's waits are settled after the marks and ahead of independent page recovery.
      *
      * @param string $nodeId Node that can no longer be reached
      * @param float $at Microtime of this node's clock when the node's session ended
-     * @throws InvalidFormatException When the recovery page or params are malformed
+     * @param ?PeerNodeSession $ended Exact generation whose debt the freeze completes, if there is one
+     * @throws Throwable When freezing a departure outside the peer port fails, or the recovery request is malformed
      */
-    public function noteNodeUnreachable(string $nodeId, float $at): void
+    public function noteNodeUnreachable(string $nodeId, float $at, ?PeerNodeSession $ended = null): void
     {
-        $this->agentManagerDaemon->rtReplicaOriginMap()->loseConfirmations($nodeId, $at);
-        $this->recoverPendingPageDeliveries(nodeId: $nodeId);
-        $workerServer = $this->findWorkerServer();
-        foreach ($this->agentManagerDaemon->rtReplicaOriginMap()->rowsOfNode($nodeId) as $collectionKey => $stateIds) {
-            RtStaleness::mark($collectionKey, $stateIds, $at);
-            if ($workerServer !== null) {
-                $this->writeFrameToWorkers(
-                    $workerServer,
-                    new WorkerRtStalenessMessageDTO($collectionKey, $stateIds, $at),
-                    SourceChange::KIND_RT,
-                    $collectionKey,
+        if ($ended === null) {
+            $this->agentManagerDaemon->rtReplicaOriginMap()->loseConfirmations($nodeId, $at);
+            $this->freezeRtReplicas($this->rtReplicaRowsToFreeze($nodeId, true), $at);
+            $this->recoverPendingPageDeliveries(nodeId: $nodeId);
+            return;
+        }
+        if ($ended->rtReplicaLossAt === null) {
+            $ended->noteRtReplicaLoss($at);
+            $this->freezeRtSessionReplicas($ended, $at);
+        }
+        $departure = $this->rtReplicaDepartures[$ended] ?? null;
+        if ($ended->rtReplicasFrozen && $departure !== null) {
+            $this->finishRtReplicaDeparture($departure);
+        }
+    }
+
+    /** @param RtReplicaDeparture $departure Original departure whose worker freezes are complete */
+    private function finishRtReplicaDeparture(RtReplicaDeparture $departure): void
+    {
+        $ended = $departure->session;
+        unset($this->rtReplicaDepartures[$ended]);
+        $owner = WeakReference::create($this);
+        $confirmation = $this->rtCopyConfirmation();
+        $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $confirmation, $ended, $departure): Generator {
+            $confirmed = yield from $confirmation->noteUnreachableDelivery($ended);
+            $addressed = yield from $confirmation->finishInitialAddress($ended);
+            $frozen = yield from $confirmation->finishReplicaFreeze($ended);
+            yield from $ended->endRtSnapshotRepairsDelivery();
+            $daemon = $owner->get();
+            if ($daemon !== null && $daemon->rtCopyConfirmation() === $confirmation) {
+                $departure->pages->releaseNodeRecovery($ended->nodeId, $departure->pageBoundary);
+                $daemon->queueSignalEffectInDispatch(
+                    static fn (SignalDispatch $effect): Generator => $daemon->walkPendingPageRecovery(
+                        $effect, $departure->pageCandidates, retryRefused: true,
+                    ),
+                    $dispatch,
+                    defer: true,
                 );
+                yield from $daemon->sendConfirmedRtCopiesDelivery(array_merge($confirmed, $addressed, $frozen), $dispatch);
+            }
+        }, null, defer: true);
+    }
+
+    /**
+     * @param string $nodeId Origin whose replica rows have lost their live producer
+     * @param bool $freezeRouter Whether this generation represents the node's router row
+     * @return array<string, list<string>> Original replica rows to freeze
+     */
+    private function rtReplicaRowsToFreeze(string $nodeId, bool $freezeRouter): array
+    {
+        $frozen = $this->agentManagerDaemon->rtReplicaOriginMap()->rowsOfNode($nodeId);
+        if ($freezeRouter) {
+            $frozen[StateHilosClusterNode::RT_COLLECTION] = [$nodeId];
+        }
+        return $frozen;
+    }
+
+    /**
+     * @param array<string, list<string>> $frozen Rows captured at the original loss
+     * @param float $at Local loss moment carried by the existing unaddressed freeze
+     * @throws Throwable When an original worker still cannot take its freeze
+     */
+    private function freezeRtReplicas(array $frozen, float $at): void
+    {
+        foreach ($frozen as $collectionKey => $stateIds) {
+            RtStaleness::mark((string)$collectionKey, $stateIds, $at);
+        }
+        $workerServer = $this->findWorkerServer();
+        if ($workerServer === null) {
+            return;
+        }
+        $retry = new SplQueue();
+        $legacyMarks = [];
+        $legacyFrames = [];
+        foreach ($workerServer->clientCandidates() as $slot => $client) {
+            if (!$client instanceof WorkerClient) {
+                continue;
+            }
+            foreach ($frozen as $collectionKey => $stateIds) {
+                if (!$workerServer->isCurrentClient($slot, $client)
+                    || !$this->workerReadsCollection($client, SourceChange::KIND_RT, (string)$collectionKey)) {
+                    continue;
+                }
+                $mark = $legacyMarks[$collectionKey] ??= new WorkerRtStalenessMessageDTO((string)$collectionKey, $stateIds, $at);
+                $frame = $legacyFrames[$collectionKey] ??= $mark->toJson();
+                try {
+                    $client->sendRtStaleness($mark, $frame);
+                } catch (Throwable) {
+                    $retry->enqueue(new RtReplicaFreezeVisit($workerServer, $slot, $client, null, $mark, $frame));
+                }
             }
         }
+        $visits = $this->retryRtReplicaFreezeVisits($retry);
+        foreach ($visits as $_) {
+        }
+        $failure = $visits->getReturn();
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
 
-        // A step of its own rather than a row added to the loop above: the origin map answers for
-        // replicas, and teaching it about a collection this node publishes itself would be the
-        // one place where it stopped meaning what its name says.
-        RtStaleness::mark(StateHilosClusterNode::RT_COLLECTION, [$nodeId], $at);
-        if ($workerServer !== null) {
-            $this->writeFrameToWorkers(
-                $workerServer,
-                new WorkerRtStalenessMessageDTO(StateHilosClusterNode::RT_COLLECTION, [$nodeId], $at),
-                SourceChange::KIND_RT,
-                StateHilosClusterNode::RT_COLLECTION,
+    /**
+     * @param RtReplicaDeparture $departure Session owning the original visit cohort
+     * @throws Throwable When the original first or second visit fails
+     */
+    private function prepareRtReplicaDeparture(RtReplicaDeparture $departure): void
+    {
+        $preparation = $this->prepareRtReplicaFreezeVisits($departure, $departure->workerServer?->clientCandidates());
+        $departure->preparation = $preparation;
+        $attached = $this->signalDispatcher?->isAttached() ?? false;
+        $budget = new RtWorkBudget();
+        while ((!$attached || $budget->take() !== null) && $preparation->valid()) {
+            $preparation->next();
+        }
+        if ($preparation->valid()) {
+            $this->queueRtReplicaDepartureRetry($departure);
+            $this->queueRtReplicaFreezeRetry();
+            return;
+        }
+        $departure->preparation = null;
+
+        if ($attached && $departure->visits->count() > RtWorkBudget::DEFAULT_STEPS - $budget->usedSteps()) {
+            $this->queueRtReplicaDepartureRetry($departure);
+            $this->queueRtReplicaFreezeRetry();
+            return;
+        }
+        $visits = $this->retryRtReplicaFreezeVisits($departure->visits);
+        foreach ($visits as $_) {
+            $budget->take();
+        }
+        if (!$departure->visits->isEmpty() || $departure->pendingHandoverThaws > 0) {
+            $this->queueRtReplicaDepartureRetry($departure);
+        }
+        $failure = $visits->getReturn();
+        if ($failure !== null) {
+            $this->armRtReplicaFreezeRetry();
+            throw $failure;
+        }
+    }
+
+    /**
+     * The published handover does not replace or release its promises before an earlier
+     * loss has registered against them. Both owners can advance the same finite cursor.
+     *
+     * @return Generator<int, RtWork, int, void> One registration step per structural allowance
+     */
+    private function finishRtReplicaHandoverRegistrations(): Generator
+    {
+        while ($this->rtReplicaHandoverRegistrations !== []) {
+            yield new RtWork();
+            $this->advanceRtReplicaHandoverRegistration();
+        }
+    }
+
+    /** Advances the earliest loss by one registration step, including an exhausted cursor. */
+    private function advanceRtReplicaHandoverRegistration(): void
+    {
+        $loss = array_key_first($this->rtReplicaHandoverRegistrations);
+        if ($loss === null) {
+            return;
+        }
+        $departure = $this->rtReplicaHandoverRegistrations[$loss];
+        $registration = $departure->handoverRegistration;
+        $registration->next();
+        if (!$registration->valid()) {
+            $departure->handoverRegistration = null;
+            unset($this->rtReplicaHandoverRegistrations[$loss]);
+        }
+    }
+
+    /**
+     * @param RtReplicaDeparture $departure Loss registered against the original published rows
+     * @return Generator<int, void> Effect-free admission, then one original position per step
+     */
+    private function registerRtReplicaHandoverLoss(RtReplicaDeparture $departure): Generator
+    {
+        yield;
+        foreach ($departure->cohort->rows() as $row) {
+            if ($row !== null) {
+                [$collection, $id] = $row;
+                $thaw = $this->rtReplicaHandoverThaws[$collection][$id] ?? null;
+                if ($thaw !== null) {
+                    $thaw->losses[] = [$departure, $departure->moment($collection, $id)];
+                    $roster = $departure->workerServer;
+                    $slots = $thaw->lastWorkerSlots ??= new WeakMap();
+                    $slots[$roster] = max($slots[$roster] ?? $departure->lastWorkerSlot, $departure->lastWorkerSlot);
+                    ++$departure->pendingHandoverThaws;
+                    $departure->handoverRows[$collection][$id] = true;
+                }
+            }
+            yield;
+        }
+    }
+
+    /**
+     * @param WorkerServer $server Roster owning the worker
+     * @param int $slot The worker's monotonic transport slot
+     * @param WorkerClient $worker Exact physical recipient
+     */
+    private function watchWorkerReplicaFreezePreparations(WorkerServer $server, int $slot, WorkerClient $worker): void
+    {
+        $owner = WeakReference::create($this);
+        $link = WeakReference::create($worker);
+        $observed = $this->rtReplicaFreezeSequence;
+        $worker->setRtReplicaFreezePreparation(static function (RtSyncStreamChannel $channel) use ($owner, $server, $slot, $link, &$observed): void {
+            $daemon = $owner->get();
+            if ($daemon === null || $daemon->rtReplicaFreezeSequence === $observed) {
+                return;
+            }
+            $worker = $link->get();
+            if ($worker !== null && $server->isCurrentClient($slot, $worker)) {
+                $daemon->observeWorkerReplicaFreezePreparations($server, $slot, $link, $channel, $observed);
+            }
+            $observed = $daemon->rtReplicaFreezeSequence;
+        });
+    }
+
+    /**
+     * Seal the current loss tail and the link's positions before credit or a new write can move them.
+     * The ordered turn follows thaws admitted earlier to this same physical link.
+     *
+     * @param WorkerServer $server Roster owning the outgoing stream
+     * @param int $slot Original slot of the exact transport
+     * @param WeakReference<WorkerClient> $link Physical worker link
+     * @param RtSyncStreamChannel $channel Its original outgoing direction
+     * @param int $observed Last previously observed loss sequence
+     */
+    private function observeWorkerReplicaFreezePreparations(
+        WorkerServer $server, int $slot, WeakReference $link, RtSyncStreamChannel $channel, int $observed,
+    ): void {
+        $through = $this->rtReplicaPreparationPositions?->lastIdentity();
+        if ($through === null || $through <= $observed) {
+            return;
+        }
+        $owner = WeakReference::create($this);
+        $revision = $channel->outgoingRevision();
+        $turns = $channel->workerThawTurns();
+        $thaws = $turns->capture();
+        $ordered = $turns->hasQueuedThaws() ? new RtMetadataMap() : null;
+        $end = 0;
+        $scanned = false;
+        $channel->queueReplicaFreezeAdmission(static function (RtSyncStreamChannel $channel) use (
+            $owner, $server, $slot, $link, $revision, $thaws, $through, $ordered, &$observed, &$end, &$scanned,
+        ): bool {
+            $daemon = $owner->get();
+            $client = $link->get();
+            $loss = $daemon?->rtReplicaPreparationPositions?->successor($observed);
+            if ($loss === null || $loss > $through || $client === null || !$server->isCurrentClient($slot, $client)) {
+                return $scanned = true;
+            }
+            $observed = $loss;
+            $departure = $daemon->rtReplicaPreparing[$loss];
+            if ($departure->workerServer === $server && $slot <= $departure->lastWorkerSlot && !isset($departure->workers[$slot])) {
+                $worker = $daemon->reserveWorkerReplicaFreeze($departure, $slot, $client, $channel, $revision, $thaws);
+                if ($ordered !== null) {
+                    $ordered->put((string)++$end, WeakReference::create($worker));
+                }
+            }
+            return $scanned = $loss === $through;
+        });
+        if ($ordered !== null) {
+            $next = 1;
+            $channel->reserveFreezeTurn(
+                static function () use ($ordered, &$next, &$end, &$scanned): bool {
+                    return $next > $end ? $scanned : ($ordered->get((string)$next)?->get()?->isPrepared() ?? true);
+                },
+                static function () use ($owner, $ordered, &$next, &$end, &$scanned): bool {
+                    if ($next <= $end) {
+                        $worker = $ordered->get((string)$next)?->get();
+                        if ($worker !== null && !$worker->ordered->isEmpty()) {
+                            $owner->get()?->sendReplicaFreezeInTurn($worker->ordered->dequeue());
+                        }
+                        if ($worker === null || $worker->ordered->isEmpty()) {
+                            $ordered->forget((string)$next++);
+                        }
+                    }
+                    return $scanned && $next > $end;
+                },
             );
         }
+    }
 
-        // Nothing more will come from it, so the copies that waited for its answer wait no more.
-        // Last, so the first snapshot a waiting worker is sent carries the marks written above.
-        $this->sendConfirmedRtCopies($this->agentManagerDaemon->rtCopyConfirmation()->noteUnreachable($nodeId));
+    /**
+     * @param RtReplicaDeparture $departure Original loss that covers this slot
+     * @param int $slot Exact original worker slot
+     * @param WorkerClient $client Physical worker link in that slot
+     * @param RtSyncStreamChannel $channel Outgoing stream of the physical worker
+     * @param int $revision Original revision before any later outgoing admission
+     * @param RtWorkerThawCapture $thaws Original view of preceding queued thaws
+     * @return RtReplicaFreezeWorker Exact old turn and still-unprepared cuts
+     */
+    private function reserveWorkerReplicaFreeze(
+        RtReplicaDeparture $departure, int $slot, WorkerClient $client, RtSyncStreamChannel $channel, int $revision, RtWorkerThawCapture $thaws,
+    ): RtReplicaFreezeWorker {
+        $cohort = $departure->cohort;
+        $worker = new RtReplicaFreezeWorker($slot, $client, $channel, $revision, $thaws);
+        $departure->workers[$slot] = $worker;
+        $channel->holdFreezePreparation($departure->lossSequence,
+            static fn (RtSyncStreamOperation|RtSyncStreamSnapshot $operation): bool => $cohort->contains($operation->collectionKey)
+                && ($operation instanceof RtSyncStreamSnapshot || $operation->revision > $revision));
+
+        return $worker;
+    }
+
+    /** @param RtReplicaDeparture $departure Original departure with remaining preparation or visits */
+    private function queueRtReplicaDepartureRetry(RtReplicaDeparture $departure): void
+    {
+        if (!$departure->retryQueued) {
+            $departure->retryQueued = true;
+            $this->rtReplicaFreezeRetries ??= new SplQueue();
+            $this->rtReplicaFreezeRetries->enqueue($departure);
+        }
+    }
+
+    /**
+     * @param RtReplicaDeparture $departure Original session owning the work
+     * @param ?Generator<int, ?ClientInterface> $workers Original roster slots, absent with no original links
+     * @return Generator<int, void> Bounded batch preparation and original worker visits
+     * @throws Throwable When the frames or queued cut cannot be prepared
+     */
+    private function prepareRtReplicaFreezeVisits(RtReplicaDeparture $departure, ?Generator $workers): Generator
+    {
+        yield;
+        while ($departure->handoverRegistration !== null) {
+            $this->advanceRtReplicaHandoverRegistration();
+            yield;
+        }
+        $batches = [];
+        try {
+            yield from $this->prepareRtReplicaFreezeBatches($departure, $workers !== null, $batches);
+            $departure->releaseRows();
+            $server = $departure->workerServer;
+            foreach ($workers ?? [] as $slot => $client) {
+                if (!$client instanceof WorkerClient || !$server->isCurrentClient($slot, $client)) {
+                    yield;
+                    continue;
+                }
+                $channel = $client->rtSyncStream();
+                $channel->observeReplicaFreezePreparation();
+                while (!isset($departure->workers[$slot]) && $server->isCurrentClient($slot, $client)) {
+                    $channel->advanceReplicaFreezeAdmission();
+                    yield;
+                }
+                if (!$server->isCurrentClient($slot, $client)) {
+                    continue;
+                }
+                $worker = $departure->workers[$slot];
+                foreach ($batches as [$mark, $frame]) {
+                    if (!$server->isCurrentClient($worker->slot, $worker->client)) {
+                        break;
+                    }
+                    if ($this->workerReadsCollection($worker->client, SourceChange::KIND_RT, $mark->collectionKey)) {
+                        yield from $this->visitWorkerReplicaFreeze($departure, $server, $worker, $mark, $frame);
+                    }
+                    yield;
+                }
+                $worker->finishPreparation();
+                $worker->channel->releaseFreezePreparation($departure->lossSequence);
+                if ($server->isCurrentClient($worker->slot, $worker->client)) {
+                    $this->wakeRtSyncStream($worker->channel);
+                }
+                yield;
+            }
+        } finally {
+            RtNativeRetirement::detach($batches);
+            RtNativeRetirement::detach($departure->handoverRows);
+            unset($this->rtReplicaPreparing[$departure->lossSequence]);
+            $this->rtReplicaPreparationPositions?->remove($departure->lossSequence);
+        }
+    }
+
+    /**
+     * @param RtReplicaDeparture $departure Owner of the original row and mark cut
+     * @param bool $pack Whether any original worker can use a notice
+     * @param list<array{WorkerRtStalenessMessageDTO, string}> $batches Prepared notices shared by all workers
+     * @return Generator<int, void> One original row or bounded encoding per step
+     * @throws InvalidFormatException When an original notice cannot be packed
+     */
+    private function prepareRtReplicaFreezeBatches(RtReplicaDeparture $departure, bool $pack, array &$batches): Generator
+    {
+        $collection = null;
+        $groups = [];
+        $count = 0;
+        $bytes = 0;
+        foreach ($departure->cohort->rows() as $row) {
+            if ($row !== null) {
+                [$key, $id] = $row;
+                $since = $departure->moment($key, $id);
+                $departure->materialize($key, $id, $since);
+                if ($pack && !isset($departure->handoverRows[$key][$id])) {
+                    if ($key !== $collection || $count >= self::RT_FREEZE_ROWS_PER_BATCH || $bytes >= self::RT_FREEZE_BYTES_PER_BATCH) {
+                        yield from $this->packRtReplicaFreezeBatches($collection, $groups, $batches);
+                        $groups = [];
+                        $count = 0;
+                        $bytes = 0;
+                        $collection = $key;
+                    }
+                    $moment = sprintf('%.17h', $since);
+                    $groups[$moment] ??= [$since, []];
+                    $groups[$moment][1][] = $id;
+                    ++$count;
+                    $bytes += self::RT_FREEZE_MAX_ESCAPED_BYTES_PER_ID_BYTE * strlen($id);
+                }
+            }
+            yield;
+        }
+        yield from $this->packRtReplicaFreezeBatches($collection, $groups, $batches);
+    }
+
+    /**
+     * @param ?string $collection Original affected RT collection, absent in an empty batch
+     * @param array<string, array{float, list<string>}> $groups Bounded groups of ids with identical effective moments
+     * @param list<array{WorkerRtStalenessMessageDTO, string}> $batches Prepared notices shared by all workers
+     * @return Generator<int, void> One bounded encoding step per group
+     * @throws InvalidFormatException When an original notice cannot be packed
+     */
+    private function packRtReplicaFreezeBatches(?string $collection, array $groups, array &$batches): Generator
+    {
+        foreach ($groups as [$since, $ids]) {
+            $mark = new WorkerRtStalenessMessageDTO($collection, $ids, $since);
+            $batches[] = [$mark, $mark->toJson()];
+            yield;
+        }
+    }
+
+    /**
+     * @param RtReplicaDeparture $departure Original departure retaining any refused notice
+     * @param WorkerServer $server Owner of the physical worker roster
+     * @param RtReplicaFreezeWorker $worker Exact captured slot, link and original stream turn
+     * @param WorkerRtStalenessMessageDTO $mark Bounded group sharing an effective time
+     * @param string $frame Packed original group shared by the workers
+     * @return Generator<int, void> A bounded cut preparation or one addressed transport visit per step
+     * @throws InvalidFormatException When a worker-specific subset cannot be packed
+     * @throws NativeLogicException When a queued snapshot has no sending cut
+     */
+    private function visitWorkerReplicaFreeze(
+        RtReplicaDeparture $departure, WorkerServer $server, RtReplicaFreezeWorker $worker,
+        WorkerRtStalenessMessageDTO $mark, string $frame,
+    ): Generator {
+        $groups = [[], []];
+        $marks = [];
+        $afterThaw = [];
+        foreach ($mark->stateIds as $id) {
+            if ($worker->hasWrittenLaterThaw($mark->collectionKey, $id)) {
+                continue;
+            }
+            $thaw = $worker->queuedThawRevision($mark->collectionKey, $id);
+            if ($thaw !== null) {
+                $afterThaw[$id] = $thaw;
+            }
+            $groups[(int)($thaw !== null)][] = $id;
+            $marks[$id] = $mark->since;
+        }
+        yield from $worker->channel->prepareFreezeMetadata($mark->collectionKey, $worker->revision, $marks, $afterThaw);
+        foreach ($groups as $ordered => $ids) {
+            $ids = array_values(array_filter($ids, static fn (string $id): bool => !$worker->hasWrittenLaterThaw($mark->collectionKey, $id)));
+            if ($ids === [] || !$server->isCurrentClient($worker->slot, $worker->client)) {
+                continue;
+            }
+            $notice = $ids === $mark->stateIds ? $mark : new WorkerRtStalenessMessageDTO($mark->collectionKey, $ids, $mark->since);
+            $visit = new RtReplicaFreezeVisit(
+                $server, $worker->slot, $worker->client, $worker->channel, $notice, $notice === $mark ? $frame : $notice->toJson(),
+            );
+            if ($ordered === 0) {
+                try {
+                    $worker->client->sendRtStaleness($notice, $visit->frame, replicaDeparture: true);
+                    yield;
+                    continue;
+                } catch (Throwable) {
+                    $visit->heldSnapshot = $worker->channel->holdStartedSnapshot($mark->collectionKey);
+                    $worker->client->watchRefusedFreezeTurn($visit);
+                }
+            } else {
+                $visit->waitsForTurn = true;
+                $worker->ordered->enqueue($visit);
+            }
+            $this->retainRtReplicaFreezeVisit($departure, $visit);
+            yield;
+        }
+    }
+
+    /**
+     * @param RtReplicaDeparture $departure Departed session owning the unfinished visit
+     * @param RtReplicaFreezeVisit $visit Exact transport and notice to keep
+     */
+    private function retainRtReplicaFreezeVisit(RtReplicaDeparture $departure, RtReplicaFreezeVisit $visit): void
+    {
+        $this->rtReplicaFreezeWorkers ??= new WeakMap();
+        $this->rtReplicaFreezeWorkers[$visit->client] = $visit->channel;
+        $this->rtReplicaFreezeChannels ??= new WeakMap();
+        $this->rtReplicaFreezeChannels[$visit->channel] = ($this->rtReplicaFreezeChannels[$visit->channel] ?? 0) + 1;
+        $departure->visits->enqueue($visit);
+    }
+
+    /**
+     * @param RtReplicaHandoverThaw $thaw Promise to release after the published row's write is taken
+     * @param ?WorkerServer $server Live worker server, absent when there were no writes to queue
+     * @param SignalDispatch $origin Operation owning the original handover
+     * @return Generator<int, RtWork, int, void> One visit admission or departure debt per step after reserving the turns
+     * @throws InvalidFormatException When a notice cannot be packed
+     */
+    private function finishRtReplicaHandoverThaw(RtReplicaHandoverThaw $thaw, ?WorkerServer $server, SignalDispatch $origin): Generator
+    {
+        $collection = $thaw->collectionKey;
+        $id = $thaw->stateId;
+        if (($this->rtReplicaHandoverThaws[$collection][$id] ?? null) === $thaw) {
+            unset($this->rtReplicaHandoverThaws[$collection][$id]);
+            if ($this->rtReplicaHandoverThaws[$collection] === []) {
+                unset($this->rtReplicaHandoverThaws[$collection]);
+            }
+        }
+        if ($thaw->losses === []) {
+            $this->thawOnWorkers($collection, [$id]);
+            return;
+        }
+        $frames = [];
+        $turns = new SplQueue();
+        if ($server !== null) {
+            $this->reserveRtReplicaHandoverTurns($thaw, $server, new WorkerRtStalenessMessageDTO($collection, [$id], null), $turns, $frames);
+        }
+        foreach ($thaw->lastWorkerSlots as $roster => $_) {
+            if ($roster !== $server) {
+                $this->reserveRtReplicaHandoverTurns($thaw, $roster, null, $turns, $frames);
+            }
+        }
+        while (!$turns->isEmpty()) {
+            [$channel, $preparation] = $turns->dequeue();
+            yield from $preparation;
+            $this->wakeRtSyncStream($channel, $origin);
+            yield new RtWork();
+        }
+        foreach ($thaw->losses as [$departure]) {
+            yield new RtWork();
+            --$departure->pendingHandoverThaws;
+            $this->queueRtReplicaDepartureRetry($departure);
+        }
+        if ($this->signalDispatcher?->isAttached() ?? false) {
+            $this->queueRtReplicaFreezeRetry();
+        } else {
+            foreach ($this->retryRtReplicaFreezes($origin, false) as $_) {
+            }
+        }
+    }
+
+    /**
+     * Reserve each original link's freeze turn in the same pass that admits the thaw.
+     * A later confirming write can take its position while visits are being prepared.
+     *
+     * @param RtReplicaHandoverThaw $thaw Original publication and its exact losses
+     * @param WorkerServer $server Owner of the monotonic worker slots
+     * @param ?WorkerRtStalenessMessageDTO $notice Thaw to send on the roster that took the write
+     * @param SplQueue<array{RtSyncStreamChannel, Generator}> $turns Original reservations to prepare on the source FIFO
+     * @param array<string, array{WorkerRtStalenessMessageDTO, string}> $frames Freeze frames shared across the original links
+     * @throws InvalidFormatException When the thaw cannot be packed
+     * @throws NativeLogicException When a queued snapshot has no sending cut
+     * @throws InvalidArgumentException Never: a fresh thaw needs no negative allowance
+     */
+    private function reserveRtReplicaHandoverTurns(
+        RtReplicaHandoverThaw $thaw, WorkerServer $server, ?WorkerRtStalenessMessageDTO $notice, SplQueue $turns, array &$frames,
+    ): void {
+        $owner = WeakReference::create($this);
+        $message = null;
+        $lastSlot = $thaw->lastWorkerSlots[$server] ?? null;
+        foreach ($server->clientCandidates() as $slot => $client) {
+            if ($notice === null && ($lastSlot === null || $slot > $lastSlot)) {
+                break;
+            }
+            if (!$client instanceof WorkerClient || !$server->isCurrentClient($slot, $client)
+                || !$this->workerReadsCollection($client, SourceChange::KIND_RT, $thaw->collectionKey)) {
+                continue;
+            }
+            if ($notice !== null) {
+                $client->sendRtStaleness($notice, $message ??= $notice->toJson());
+            }
+            if ($lastSlot === null || $slot > $lastSlot) {
+                continue;
+            }
+            $channel = $client->rtSyncStream();
+            $channel->observeReplicaFreezePreparation();
+            $ordered = new SplQueue();
+            $preparation = $this->prepareRtReplicaHandoverTurn($thaw, $server, $slot, $client, $channel, $ordered, $frames);
+            $channel->reserveFreezeTurn(static fn (): bool => !$preparation->valid(), static function () use ($owner, $ordered): bool {
+                if (!$ordered->isEmpty()) {
+                    $owner->get()?->sendReplicaFreezeInTurn($ordered->dequeue());
+                }
+                return $ordered->isEmpty();
+            });
+            $turns->enqueue([$channel, $preparation]);
+        }
+    }
+
+    /**
+     * @param RtReplicaHandoverThaw $thaw Original row and its retained losses
+     * @param WorkerServer $server Owner of the original slot
+     * @param int $slot Worker slot that took the turn
+     * @param WorkerClient $client Exact physical connection at admission
+     * @param RtSyncStreamChannel $channel Exact outgoing stream
+     * @param SplQueue<RtReplicaFreezeVisit> $ordered Notices owed at the reserved turn
+     * @param array<string, array{WorkerRtStalenessMessageDTO, string}> $frames Shared freeze encoding by effective moment
+     * @return Generator<int, RtWork, int, void> Effect-free initial yield, then one original loss per step
+     * @throws InvalidFormatException When a freeze cannot be packed
+     */
+    private function prepareRtReplicaHandoverTurn(
+        RtReplicaHandoverThaw $thaw, WorkerServer $server, int $slot, WorkerClient $client, RtSyncStreamChannel $channel,
+        SplQueue $ordered, array &$frames,
+    ): Generator {
+        foreach ($thaw->losses as [$departure, $since]) {
+            yield new RtWork();
+            if (!$server->isCurrentClient($slot, $client)) {
+                break;
+            }
+            if ($departure->workerServer !== $server || ($departure->workers[$slot] ?? null)?->client !== $client) {
+                continue;
+            }
+            $moment = sprintf('%.17h', $since);
+            [$notice, $frame] = $frames[$moment] ??= $this->packRtReplicaRowFreeze($thaw->collectionKey, $thaw->stateId, $since);
+            $visit = new RtReplicaFreezeVisit($server, $slot, $client, $channel, $notice, $frame);
+            $visit->waitsForTurn = true;
+            $this->retainRtReplicaFreezeVisit($departure, $visit);
+            $ordered->enqueue($visit);
+        }
+    }
+
+    /**
+     * @param string $collection Collection whose handover row was confirmed then lost
+     * @param string $id Exact published row
+     * @param float $since Effective freshness moment of the loss
+     * @return array{WorkerRtStalenessMessageDTO, string} One original notice shared by reading workers
+     * @throws InvalidFormatException When the notice cannot be packed
+     */
+    private function packRtReplicaRowFreeze(string $collection, string $id, float $since): array
+    {
+        $notice = new WorkerRtStalenessMessageDTO($collection, [$id], $since);
+
+        return [$notice, $notice->toJson()];
+    }
+
+    /**
+     * @param RtReplicaFreezeVisit $visit Original worker and pending notice at its IPC turn
+     * @throws RandomException When the worker send encounters an entropy refusal
+     */
+    private function sendReplicaFreezeInTurn(RtReplicaFreezeVisit $visit): void
+    {
+        $visit->waitsForTurn = false;
+        if (!$visit->server->isCurrentClient($visit->slot, $visit->client)) {
+            return;
+        }
+        try {
+            // This notice is still before later writes, regardless of what the master has applied since.
+            $visit->client->sendRtStaleness($visit->mark, $visit->frame, replicaDeparture: true);
+        } catch (Throwable $failure) {
+            $visit->client->watchRefusedFreezeTurn($visit);
+            $this->armRtReplicaFreezeRetry();
+            if ($failure instanceof RandomException) {
+                throw $failure;
+            }
+            Logger::warning('A worker replica freeze failed in its turn: ' . $failure->getMessage());
+            return;
+        }
+        $visit->delivered = true;
+        $this->queueRtReplicaFreezeRetry();
+    }
+
+    /**
+     * @param RtReplicaFreezeVisit $visit Original notice, possibly superseded for some of its rows
+     * @throws InvalidFormatException When the current subset cannot be packed
+     * @throws NativeLogicException When a legacy freeze finds an invalid stream cut
+     */
+    private function sendCurrentReplicaFreeze(RtReplicaFreezeVisit $visit): void
+    {
+        if ($visit->channel === null) {
+            $visit->client->sendRtStaleness($visit->mark, $visit->frame);
+            return;
+        }
+        $mark = $visit->mark;
+        // A held cut still precedes every confirming write that could supersede its notice.
+        // Once the cut has gone, an old moment has no place after that confirmation.
+        if ($visit->heldSnapshot === null || !$visit->channel->continuesHeldSnapshot($visit->heldSnapshot)) {
+            $ids = array_values(array_filter($mark->stateIds, static fn (string $id): bool => !$visit->refusedThaws[$id]->written));
+            if ($ids === []) {
+                return;
+            }
+            if ($ids !== $mark->stateIds) {
+                $subset = new WorkerRtStalenessMessageDTO($mark->collectionKey, $ids, $mark->since);
+                $visit->client->sendRtStaleness($subset, $subset->toJson(), replicaDeparture: true);
+                return;
+            }
+        }
+        $visit->client->sendRtStaleness($mark, $visit->frame, replicaDeparture: true);
+    }
+
+    /**
+     * @param SplQueue<RtReplicaFreezeVisit> $visits Owed visits in their original order
+     * @param ?SignalDispatch $dispatch Timer's source operation, absent for the immediate second visit
+     * @return Generator<int, void, mixed, ?Throwable> One exact worker visit per step; refusals remain queued
+     */
+    private function retryRtReplicaFreezeVisits(SplQueue $visits, ?SignalDispatch $dispatch = null): Generator
+    {
+        $failure = null;
+        $count = $visits->count();
+        for ($position = 0; $position < $count; ++$position) {
+            $visit = $visits->dequeue();
+            if (!$visit->server->isCurrentClient($visit->slot, $visit->client)) {
+                if ($visit->refusedThaws !== []) {
+                    $visit->client->forgetRefusedFreezeTurn($visit);
+                }
+                if ($visit->channel !== null) {
+                    unset($this->rtReplicaFreezeWorkers[$visit->client], $this->rtReplicaFreezeChannels[$visit->channel]);
+                }
+                yield;
+                continue;
+            }
+            if ($visit->waitsForTurn) {
+                $visits->enqueue($visit);
+                yield;
+                continue;
+            }
+            try {
+                if (!$visit->delivered) {
+                    $this->sendCurrentReplicaFreeze($visit);
+                }
+            } catch (Throwable $raised) {
+                $visits->enqueue($visit);
+                if ($failure === null || $raised instanceof RandomException) {
+                    $failure = $raised;
+                }
+                yield;
+                continue;
+            }
+            if ($visit->refusedThaws !== []) {
+                $visit->client->forgetRefusedFreezeTurn($visit);
+            }
+            if ($visit->heldSnapshot !== null && $visit->channel !== null) {
+                $visit->channel->releaseStartedSnapshot($visit->heldSnapshot);
+                $this->wakeRtSyncStream($visit->channel, $dispatch);
+            }
+            if ($visit->channel !== null && --$this->rtReplicaFreezeChannels[$visit->channel] === 0) {
+                unset($this->rtReplicaFreezeWorkers[$visit->client], $this->rtReplicaFreezeChannels[$visit->channel]);
+            }
+            yield;
+        }
+        return $failure;
+    }
+
+    /**
+     * Schedules one finite pass, leaving persistent refusals parked between passes.
+     *
+     * @param bool $fallback Whether a new loss or attach may request one immediate pass if arming fails
+     */
+    private function armRtReplicaFreezeRetry(bool $fallback = true): void
+    {
+        if ($this->nativeOwnersRetired || !($this->signalDispatcher?->isAttached() ?? false)) {
+            return;
+        }
+        if ($this->rtReplicaFreezeRetryQueued) {
+            $this->rtReplicaFreezeRetryRequested = true;
+            return;
+        }
+        if ($this->rtReplicaFreezeRetries === null || $this->rtReplicaFreezeRetries->isEmpty()) {
+            return;
+        }
+        if ($this->rtReplicaFreezeTimer === null) {
+            $owner = WeakReference::create($this);
+            $this->rtReplicaFreezeTimer = $this->eventLoop->createTimer(static function () use ($owner): void {
+                $owner->get()?->queueRtReplicaFreezeRetry();
+            });
+        }
+        if ($this->rtReplicaFreezeTimer->getDeadline() !== null) {
+            return;
+        }
+        try {
+            $this->rtReplicaFreezeTimer->armAt(
+                hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND + self::RT_REPLICA_FREEZE_RETRY_SECONDS,
+            );
+        } catch (EventLoopException $failure) {
+            Logger::warning('Could not arm the replica freeze retry: ' . $failure->getMessage());
+            if ($fallback) {
+                $this->wakeUnarmedRtReplicaFreezeRetry();
+            }
+        }
+    }
+
+    /** Cues one retry from a new fact while there is no armed timer. */
+    private function wakeUnarmedRtReplicaFreezeRetry(): void
+    {
+        if ($this->nativeOwnersRetired || !($this->signalDispatcher?->isAttached() ?? false)
+            || $this->rtReplicaFreezeTimer?->getDeadline() !== null) {
+            return;
+        }
+        if ($this->rtReplicaFreezeRetryQueued) {
+            $this->rtReplicaFreezeRetryRequested = true;
+            return;
+        }
+        if ($this->rtReplicaFreezeRetries === null || $this->rtReplicaFreezeRetries->isEmpty()) {
+            return;
+        }
+        if ($this->rtReplicaFreezeWake === null) {
+            $owner = WeakReference::create($this);
+            $this->rtReplicaFreezeWake = $this->eventLoop->createReadyWork(static function () use ($owner): void {
+                $daemon = $owner->get();
+                if ($daemon !== null && $daemon->rtReplicaFreezeTimer?->getDeadline() === null) {
+                    $daemon->queueRtReplicaFreezeRetry(fallback: true);
+                }
+            });
+        }
+        $this->rtReplicaFreezeWake->markReady();
+    }
+
+    /**
+     * Cues completion and retries on the source FIFO without walking recipients from the timer.
+     *
+     * @param bool $fallback Whether the wake is the substitute for a failed timer
+     */
+    private function queueRtReplicaFreezeRetry(bool $fallback = false): void
+    {
+        if ($this->nativeOwnersRetired || !($this->signalDispatcher?->isAttached() ?? false)) {
+            return;
+        }
+        if ($this->rtReplicaFreezeRetryQueued) {
+            $this->rtReplicaFreezeRetryRequested = true;
+            return;
+        }
+        if ($this->rtReplicaFreezeRetries === null || $this->rtReplicaFreezeRetries->isEmpty()) {
+            return;
+        }
+        $this->rtReplicaFreezeRetryQueued = true;
+        $this->dispatchSourceWork(
+            fn (SignalDispatch $dispatch): Generator => $this->advanceRtReplicaFreezePass($this->retryRtReplicaFreezes($dispatch, $fallback)),
+            null, defer: true,
+        );
+    }
+
+    /**
+     * @param Generator<int, void> $pass Finite pass over the original departure and visit boundaries
+     * @return Generator<int, void> One allowance, with the remaining pass appended behind ready source work
+     * @throws Throwable When original visit preparation or completion fails
+     */
+    private function advanceRtReplicaFreezePass(Generator $pass): Generator
+    {
+        yield;
+        $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, self::RT_SNAPSHOT_BYTES_PER_WORK);
+        while ($pass->valid() && $budget->take() !== null) {
+            $pass->next();
+        }
+        if ($pass->valid()) {
+            $this->dispatchSourceWork(
+                fn (): Generator => $this->advanceRtReplicaFreezePass($pass), null, defer: true,
+            );
+        }
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Source operation owning the current retry pass
+     * @param bool $fallback Whether this pass already substitutes for a failed native arm
+     * @return Generator<int, void> Bounded exact visits and departure completions
+     * @throws RandomException When an original worker visit encounters an entropy refusal
+     */
+    private function retryRtReplicaFreezes(SignalDispatch $dispatch, bool $fallback): Generator
+    {
+        $retryable = false;
+        try {
+            $queue = $this->rtReplicaFreezeRetries;
+            $count = $queue->count();
+            for ($position = 0; $position < $count; ++$position) {
+                $departure = $queue->dequeue();
+                $departure->retryQueued = false;
+                $session = $departure->session;
+                if (($this->rtReplicaDepartures[$session] ?? null) === $departure) {
+                    try {
+                        if ($departure->preparation !== null) {
+                            yield from $departure->preparation;
+                            $departure->preparation = null;
+                        }
+                        $failure = yield from $this->retryRtReplicaFreezeVisits($departure->visits, $dispatch);
+                    } finally {
+                        if ($departure->preparation !== null || !$departure->visits->isEmpty() || $departure->pendingHandoverThaws > 0) {
+                            $this->queueRtReplicaDepartureRetry($departure);
+                        }
+                    }
+                    if ($departure->preparation === null && $departure->visits->isEmpty() && $departure->pendingHandoverThaws === 0) {
+                        $session->confirmRtReplicaFreeze();
+                        $this->finishRtReplicaDeparture($departure);
+                    }
+                    $retryable = $retryable || $failure !== null;
+                    if ($failure instanceof RandomException) {
+                        throw $failure;
+                    }
+                }
+                yield;
+            }
+        } finally {
+            $this->rtReplicaFreezeRetryQueued = false;
+            $requested = $this->rtReplicaFreezeRetryRequested;
+            $this->rtReplicaFreezeRetryRequested = false;
+            if ($retryable) {
+                $this->armRtReplicaFreezeRetry(fallback: !$fallback || $requested);
+            } elseif ($requested) {
+                $this->queueRtReplicaFreezeRetry($fallback);
+            }
+        }
     }
 
     /**
@@ -10113,6 +11729,7 @@ abstract class DaemonManager extends BaseManager implements
     public function noteNodeReachable(string $nodeId): void
     {
         $this->clearStaleness(StateHilosClusterNode::RT_COLLECTION, [$nodeId]);
+        $this->wakePeerPageReturns($nodeId);
         $confirmation = $this->agentManagerDaemon->rtCopyConfirmation();
         if (!$confirmation->awaitsPeers()) {
             return;
@@ -10124,7 +11741,12 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
         foreach ($this->findPeerServer()?->freshRtClaims($nodeId) ?? [] as $observation) {
-            $this->dropRtCopiesClaimedElsewhere($observation->picture->claims, sourceCurrent: $observation->isCurrent);
+            $owner = WeakReference::create($this);
+            $this->dispatchSourceWork(static function (SignalDispatch $dispatch) use ($owner, $observation): Generator {
+                yield from $owner->get()?->dropRtCopiesClaimedElsewhere(
+                    $observation->picture->claims, $dispatch, $observation->isCurrent,
+                ) ?? [];
+            }, null, defer: true);
         }
     }
 
@@ -10157,7 +11779,7 @@ abstract class DaemonManager extends BaseManager implements
         $workerServer = $this->findWorkerServer();
         if ($workerServer !== null && $stateIds !== []) {
             $this->writeFrameToWorkers($workerServer, new WorkerRtStalenessMessageDTO($collectionKey, $stateIds, $lostAt),
-                SourceChange::KIND_RT, $collectionKey);
+                SourceChange::KIND_RT, $collectionKey, preserveThaws: true);
         }
 
         return [];
@@ -10228,7 +11850,7 @@ abstract class DaemonManager extends BaseManager implements
         $workerServer = $this->findWorkerServer();
         if ($workerServer !== null && $stateIds !== []) {
             $this->writeFrameToWorkers($workerServer, new WorkerRtStalenessMessageDTO($collectionKey, $stateIds, $since),
-                SourceChange::KIND_RT, $collectionKey, $workerIndex);
+                SourceChange::KIND_RT, $collectionKey, $workerIndex, preserveThaws: true);
         }
     }
 
@@ -10257,7 +11879,7 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function liftStaleness(string $collectionKey, array $stateIds): array
     {
-        $wasFrozen = array_values(array_intersect($stateIds, array_keys(RtStaleness::staleRows($collectionKey))));
+        $wasFrozen = array_values(array_filter($stateIds, static fn (string $id): bool => RtStaleness::staleSince($collectionKey, $id) !== null));
         RtStaleness::clear($collectionKey, $stateIds);
         if ($collectionKey === StateHilosUpload::RT_COLLECTION && $wasFrozen !== []) {
             $this->uploadMemory?->onUploadsChanged();
@@ -10346,7 +11968,73 @@ abstract class DaemonManager extends BaseManager implements
      */
     public function recoverPeerPageHandoffs(string $nodeId): void
     {
+        $this->wakePeerPageReturns($nodeId);
         $this->recoverRefusedPageHandoffs($this->pendingPageIndex()->recoveryCandidates(nodeId: $nodeId));
+    }
+
+    /**
+     * @param string $nodeId Peer whose browser routes changed on its current session
+     * @param list<string> $closed Socket addresses explicitly retired by that peer
+     */
+    public function recoverPeerPageReturns(string $nodeId, array $closed = []): void
+    {
+        if ($closed !== []) {
+            $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use ($nodeId, $closed): Generator {
+                yield;
+                foreach ($closed as $acceptKey) {
+                    $mintedNode = ClusterAcceptKey::nodeOf($acceptKey);
+                    if (($mintedNode === null || $mintedNode === $nodeId)
+                        && Hilos::$cluster?->clientConnections()?->announcingNode($acceptKey) === null
+                        && $this->deliveryClient($dispatch, $acceptKey) === null) {
+                        $this->cancelPendingPageDeliveries($dispatch, $acceptKey, cancelSocket: false);
+                    }
+                    yield;
+                }
+            }, null, defer: true);
+        }
+        $this->wakePeerPageReturns($nodeId, hasConnectionPicture: true);
+    }
+
+    /** @param PeerNodeSession $session Ended socket-master generation whose return authority expired */
+    public function retirePeerPageReturns(PeerNodeSession $session): void
+    {
+        $pages = $this->pendingPageIndex();
+        $synthetic = $pages->retireSyntheticPageAdmissions($session);
+        $this->queueSignalEffectInDispatch(function () use ($pages, $session, $synthetic): Generator {
+            yield from $synthetic ?? [];
+            yield from $pages->retireTrackedPageReturns($session, $this->settlePendingPageDelivery(...));
+        }, null, defer: true);
+    }
+
+    /**
+     * @param string $nodeId Reachable peer
+     * @param bool $hasConnectionPicture Whether an earlier missing browser route can be looked up again
+     */
+    private function wakePeerPageReturns(string $nodeId, bool $hasConnectionPicture = false): void
+    {
+        $pages = $this->pendingPageIndex();
+        $pages->releaseSocketRecoveryEffects();
+        $recoveries = $pages->releasePeerRecoveryEffects($nodeId, $hasConnectionPicture);
+        if ($recoveries !== null) {
+            $this->queueSignalEffectInDispatch(fn (SignalDispatch $dispatch): Generator =>
+                $this->walkReleasedPageRecoveries($dispatch, $recoveries), null, defer: true);
+        }
+        $refusals = $pages->peerRefusalCandidates($nodeId);
+        $unlocated = $hasConnectionPicture ? $pages->peerRefusalCandidates(null) : null;
+        if ($refusals !== null || $unlocated !== null) {
+            $this->queueSignalEffectInDispatch(function () use ($pages, $refusals, $unlocated): Generator {
+                yield;
+                foreach ([$refusals, $unlocated] as $candidates) {
+                    foreach ($candidates ?? [] as $sourceId) {
+                        $pending = $pages->candidate($sourceId);
+                        if ($pending !== null && !$pages->holdsNodeRecovery($pending)) {
+                            $this->dispatchTrackedPageRefusal($pages, $sourceId, $pending);
+                        }
+                        yield;
+                    }
+                }
+            }, null, defer: true);
+        }
     }
 
     /**
@@ -10359,12 +12047,20 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $acceptKey Accept key of the connection to deliver to
      * @param SignalDTO $signal Signal to write to that connection
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal page recovery
+     * @param ?string $pageAdmissionId Original socket admission echoed by the serving master
+     * @param ?PeerNodeSession $sender Authenticated logical peer session of the page return
      * @throws InvalidFormatException When the delivery window or recovery parameters are malformed
      * @throws InvalidArgumentException When the terminal recovery signal cannot be named
      * @throws EventLoopException When the socket deadline cannot be rearmed after cancellation
      * @throws Throwable When the exact abandoned hold fails to dispose
      */
-    public function deliverSignalToClient(string $acceptKey, SignalDTO $signal, ?string $pageRecoveryDeliveryId = null): void
+    public function deliverSignalToClient(
+        string $acceptKey,
+        SignalDTO $signal,
+        ?string $pageRecoveryDeliveryId = null,
+        ?string $pageAdmissionId = null,
+        ?PeerNodeSession $sender = null,
+    ): void
     {
         if (($signal->meta[PageHandoffIdentity::META_PROOF] ?? null) === PageHandoffIdentity::PROBE) {
             $this->queueSignalEffectInDispatch(
@@ -10390,6 +12086,61 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $dispatch = $this->directSignalDispatch($signal);
+        if ($pageAdmissionId !== null || $sender !== null) {
+            $client = $this->deliveryClient($dispatch, $acceptKey);
+            $target = $signal->data;
+            if ($client === null || !$target instanceof WebSocketSignalData) {
+                return;
+            }
+            if ($signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE
+                && $target->data instanceof DeliveryCompleteSignalData) {
+                $completion = $client->pageReturnAdmission($target->data->deliveryId);
+                if ($completion?->refusalReceived && $completion->page === $target->data->page) {
+                    if ($completion->peer->session !== $sender || $completion->peer->session->session->endReason() !== null) {
+                        return;
+                    }
+                    if ($completion->refusalPending) {
+                        $completion->completionAfterRefusal = $signal;
+                        return;
+                    }
+                }
+            }
+            $requestId = $pageRecoveryDeliveryId ?? $signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+            $admission = $client->pageReturnAdmission(is_string($requestId) ? $requestId : null, $pageAdmissionId);
+            if ($pageAdmissionId !== null) {
+                if ($admission?->peer->id !== $pageAdmissionId || $admission->peer->session !== $sender
+                    || !($admission->current)() || !$admission->matchesIdentity($acceptKey)) {
+                    return;
+                }
+                if ($target->data instanceof PageResubscribeSignalData && $admission->deliveryId !== null) {
+                    $this->acceptTerminalPageRecovery(
+                        $dispatch, $client, $target->data->page, $target->data->params, $admission->deliveryId,
+                        $admission, $pageRecoveryDeliveryId !== null,
+                    );
+                    return;
+                }
+                if (!$target->data instanceof PageSubscriptionErrorSignalData || $target->data->page !== $admission->page) {
+                    return;
+                }
+                if (!$admission->refusalReceived) {
+                    $admission->refusalReceived = true;
+                    $admission->refusalPending = true;
+                    $refusal = $this->admitPeerPageRefusal($dispatch, $webSocketServer, WeakReference::create($client), $admission, $signal);
+                    if ($refusal->valid()) {
+                        $this->queueSignalEffectInDispatch(static fn (): Generator => $refusal, $dispatch, defer: true);
+                    }
+                }
+                return;
+            } elseif ($target->data instanceof PageResubscribeSignalData) {
+                if ($pageRecoveryDeliveryId === null
+                    || !$this->pendingPageIndex()->get($acceptKey, $pageRecoveryDeliveryId)?->handoff) {
+                    return;
+                }
+            } elseif ($target->data instanceof PageSubscriptionErrorSignalData && ($admission !== null
+                || in_array($target->data->errorCode, [self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE, self::SUBSCRIPTION_NODE_UNREACHABLE_CODE], true))) {
+                return;
+            }
+        }
         if ($pageRecoveryDeliveryId !== null) {
             $target = $signal->data;
             if ($target instanceof WebSocketSignalData && $target->targetAcceptKey === $acceptKey
@@ -10402,6 +12153,54 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
         $this->sendSignalToWebSocketClient($dispatch, $webSocketServer, $signal, $acceptKey);
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original peer error dispatch
+     * @param WebSocketServer $server Server owning the original socket
+     * @param WeakReference<WebSocketClient> $socket Original physical connection
+     * @param PageReturnAdmission $admission Serving coordinate that owns the error
+     * @param SignalDTO $signal Original error before enqueue
+     * @return Generator<int, void> One retry per refused admission, with the exact completion held until the error resolves
+     * @throws InvalidFormatException When completion reads an invalid delivery window
+     * @throws InvalidStateException When the socket handshake is incomplete
+     * @throws EventLoopException When completion still holds the request after a timer refusal
+     */
+    private function admitPeerPageRefusal(
+        SignalDispatch $dispatch, WebSocketServer $server, WeakReference $socket, PageReturnAdmission $admission, SignalDTO $signal,
+    ): Generator {
+        try {
+            $frame = $this->prepareSignalFrame($signal);
+            while (($client = $socket->get()) !== null && $frame !== null && ($admission->current)()
+                && $admission->matchesIdentity($client->acceptKey)
+                && $client->pageReturnAdmission($admission->deliveryId, $admission->peer->id) === $admission
+                && ($admission->deliveryId === null || $client->isDeliveryPending($admission->page, $admission->deliveryId))) {
+                $opening = $client->pageOpeningId($admission->page);
+                if ($opening === null) {
+                    break;
+                }
+                try {
+                    $scoped = $admission->deliveryId === null ? $frame->withPageScope($opening) : $frame;
+                    if ($client->admitDeliveryFrame($scoped) !== BrowserDeliveryAdmission::Ended) {
+                        $this->releaseRefusedPageHandoff($dispatch, $client);
+                    }
+                    break;
+                } catch (InvalidFormatException $failure) {
+                    Logger::error("Failed to prepare page refusal for acceptKey {$client->acceptKey}: " . $failure->getMessage());
+                    unset($client);
+                    yield;
+                }
+            }
+        } finally {
+            $completion = $admission->completionAfterRefusal;
+            $admission->completionAfterRefusal = null;
+            $admission->refusalPending = false;
+        }
+        $client = $socket->get();
+        if ($completion !== null && $admission->peer->session->session->endReason() === null
+            && $client?->getSocket() !== null && !$client->shouldClose()) {
+            $this->sendSignalToWebSocketClient($this->directSignalDispatch($completion), $server, $completion, $client->acceptKey);
+        }
     }
 
     /**
@@ -10499,11 +12298,16 @@ abstract class DaemonManager extends BaseManager implements
         if (is_string($replyNode)) {
             $peer = $this->findPeerServer();
             if ($peer !== null) {
-                yield from $peer->addressedDelivery($replyNode, function () use ($peer, $replyNode, $agentType, $agentIndex, $reply): void {
+                yield from $peer->addressedDelivery($replyNode, function () use (
+                    $peer, $replyNode, $agentType, $agentIndex, $reply, $request,
+                ): void {
                     $signal = $reply();
+                    $pages = $this->pendingPageIndex();
+                    $pending = $pages->get($request->acceptKey, $request->deliveryId);
+                    $sourceId = $pending === null ? null : $pages->sourceId($pending);
                     if (!$peer->sendSignalToNode($replyNode, $agentType, $agentIndex, $signal)
                         && $signal->meta[PageHandoffIdentity::META_PROOF] === PageHandoffIdentity::GRANTED) {
-                        $this->answerUnreachableSubscription($signal);
+                        $this->answerRemotePageRefusal($signal, $sourceId);
                     }
                 });
             }
@@ -10934,25 +12738,94 @@ abstract class DaemonManager extends BaseManager implements
      */
     protected function answerUnreachableSubscription(SignalDTO $signal): void
     {
-        $this->refuseUnreachablePage(PageDeliveryRefusal::forSignal($signal));
+        $source = $signal->signalSource;
+        $this->refuseUnreachablePage(PageDeliveryRefusal::forSignal($signal), source: $source instanceof PendingPageRefusalSource ? $source : null);
+    }
+
+    /**
+     * @param SignalDTO $signal Original envelope whose immediate peer send was refused
+     * @param ?int $sourceId Exact page address before admission, absent for untracked frames
+     * @throws InvalidArgumentException When a refusal cannot be named
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     */
+    private function answerRemotePageRefusal(SignalDTO $signal, ?int $sourceId): void
+    {
+        $pages = $this->pendingPageIndex();
+        if ($sourceId === null) {
+            $this->answerUnreachableSubscription($signal);
+            return;
+        }
+        $refusal = PageDeliveryRefusal::forSignal($signal);
+        if ($refusal !== null) {
+            $this->queueTrackedPageRefusal($pages, $sourceId, $refusal, $signal);
+        }
+    }
+
+    /**
+     * @param PendingPageIndex $pages Ledger that owned the actual position
+     * @param int $sourceId Exact selected address of the failed delivery
+     * @param PageDeliveryRefusal $refusal Effect owed by the failure
+     * @param ?SignalDTO $signal Original synchronous refusal envelope, when the observer hook is owed
+     * @throws InvalidArgumentException When a refusal cannot be named
+     */
+    private function queueTrackedPageRefusal(PendingPageIndex $pages, int $sourceId, PageDeliveryRefusal $refusal, ?SignalDTO $signal = null): void
+    {
+        $current = $pages->candidate($sourceId);
+        if ($current === null || $current->awaitsRecovery || $pages->hasNodeRefusal($sourceId)) {
+            return;
+        }
+        $pages->deferNodeRefusal($sourceId, $refusal);
+        if (!$pages->holdsNodeRecovery($current)) {
+            $this->dispatchTrackedPageRefusal($pages, $sourceId, $current, $signal);
+        }
+    }
+
+    /**
+     * @param PendingPageIndex $pages Ledger that still owns the effect
+     * @param int $sourceId Exact selected address of the failed delivery
+     * @param PendingPageDelivery $pending Attempt still awaiting the effect
+     * @param ?SignalDTO $signal Original synchronous refusal envelope, when the observer hook is owed
+     * @throws InvalidArgumentException When a refusal cannot be named
+     * @throws InvalidFormatException When the refusal's completion address is invalid
+     */
+    private function dispatchTrackedPageRefusal(PendingPageIndex $pages, int $sourceId, PendingPageDelivery $pending, ?SignalDTO $signal = null): void
+    {
+        $source = $pages->claimNodeRefusal($sourceId, $pending->acceptKey, self::SUBSCRIPTION_NODE_UNREACHABLE_REASON);
+        if ($source === null) {
+            return;
+        }
+        try {
+            if ($source->needsOnlyCompletion()) {
+                $this->completeRefusedDelivery($pending->acceptKey, $pending->page, $pending->deliveryId, $source);
+            } elseif ($signal === null) {
+                $this->refuseUnreachablePage($source->refusal, source: $source);
+            } else {
+                $this->answerUnreachableSubscription(new SignalDTO($source, $signal->signalType, $signal->signalName, $signal->data, $signal->meta));
+            }
+        } catch (Throwable $failure) {
+            $source->returnToLedger();
+            throw $failure;
+        }
     }
 
     /**
      * @param ?PageDeliveryRefusal $page Address of the request owed a subscription refusal
      * @param bool $relayed Whether the socket owner now holds the attempt
      * @param ?PageRerouteRefusalSource $reroute Original registration of a synthetic subscribe
+     * @param ?PendingPageRefusalSource $source Exact local source of a refusal released after freeze
      * @throws InvalidArgumentException When the subscription-error signal cannot be named
      */
     private function refuseUnreachablePage(
-        ?PageDeliveryRefusal $page, bool $relayed = false, ?PageRerouteRefusalSource $reroute = null,
+        ?PageDeliveryRefusal $page, bool $relayed = false, ?PageRerouteRefusalSource $reroute = null, ?PendingPageRefusalSource $source = null,
     ): void {
         $this->answerRefusedSubscription(
             $page,
             HttpConstants::HTTP_SERVICE_UNAVAILABLE,
             self::SUBSCRIPTION_NODE_UNREACHABLE_CODE,
-            'the node serving it is unreachable',
+            self::SUBSCRIPTION_NODE_UNREACHABLE_REASON,
             $relayed,
             $reroute,
+            $source,
         );
     }
 
@@ -10977,6 +12850,7 @@ abstract class DaemonManager extends BaseManager implements
             HttpConstants::HTTP_SERVICE_UNAVAILABLE,
             self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
             'the agent serving it could not be started on this node',
+            pageAdmission: $signal->signalSource instanceof PeerPageRequestSource ? $signal->signalSource->admission : null,
         );
     }
 
@@ -11058,19 +12932,25 @@ abstract class DaemonManager extends BaseManager implements
                 }
             };
         }
-        $pending = $this->pendingPageIndex()->get($page->acceptKey, $page->deliveryId);
-        if ($pending === null || $pending->page !== $page->page || $pending->identity != $page->identity || $pending->awaitsRecovery) {
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->get($page->acceptKey, $page->deliveryId);
+        $sourceId = $pending === null ? null : $pages->sourceId($pending);
+        if ($sourceId === null || $pending->page !== $page->page || $pending->identity != $page->identity || $pending->awaitsRecovery) {
             return null;
         }
-        $original = WeakReference::create($pending);
-        return function () use ($original, $page, $relayed): void {
-            $current = $this->pendingPageIndex()->get($page->acceptKey, $page->deliveryId);
-            if ($relayed && $current === null) {
+        $relayReleased = false;
+        if ($relayed) {
+            $pending->releasePeerRefusal = static function () use (&$relayReleased): void {
+                $relayReleased = true;
+            };
+        }
+        return function () use ($pages, $sourceId, $page, &$relayReleased): void {
+            if ($relayReleased && $pages->get($page->acceptKey, $page->deliveryId) === null) {
                 // Admission released the relay's entry. The socket owner can still settle the original token.
                 $this->refuseUnreachablePage($page, relayed: true);
-            } elseif ($current !== null && $current === $original->get() && !$current->awaitsRecovery) {
-                $this->refuseUnreachablePage($page);
+                return;
             }
+            $this->queueTrackedPageRefusal($pages, $sourceId, $page);
         };
     }
 
@@ -11087,6 +12967,8 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $reason Why the subscription went unanswered, as the journal line ends
      * @param bool $relayed Whether an accepted recovery relay already released its handoff entry
      * @param ?PageRerouteRefusalSource $reroute Registration that must still hold at physical delivery
+     * @param ?PendingPageRefusalSource $source Original local source of a refusal released after freeze
+     * @param ?PeerPageAdmission $pageAdmission Original socket admission of the accepted peer request
      * @throws InvalidArgumentException When the subscription-error signal cannot be named
      */
     private function answerRefusedSubscription(
@@ -11096,23 +12978,48 @@ abstract class DaemonManager extends BaseManager implements
         string $reason,
         bool $relayed = false,
         ?PageRerouteRefusalSource $reroute = null,
+        ?PendingPageRefusalSource $source = null,
+        ?PeerPageAdmission $pageAdmission = null,
     ): void {
         if ($data === null) {
             return;
         }
         $page = $data->page;
-        if ($data->update) {
-            $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId);
+        if ($pageAdmission !== null && $data->deliveryId === null) {
+            $pages = $this->pendingPageIndex();
+            $current = static fn (): bool => $pages->ownsSyntheticPageAdmission($data->acceptKey, $page, $pageAdmission);
+            $syntheticError = new SignalDTO(
+                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+                new WebSocketSignalData(PageSubscriptionErrorSignalData::forStatus(page: $page, httpCode: $httpCode, errorCode: $errorCode),
+                    targetAcceptKey: $data->acceptKey),
+            );
+            $this->queueSignalEffectInDispatch(fn (): Generator => $this->returnStandalonePageOutcome(
+                $data->acceptKey, $page, $syntheticError,
+                offered: static fn () => $pages->finishSyntheticPageAdmission($data->acceptKey, $page, $pageAdmission),
+                pageAdmission: $pageAdmission, admissionCurrent: $current,
+            ), null, defer: true);
             return;
         }
-        Logger::warning("Page subscription to '{$page}' refused for '{$data->acceptKey}': {$reason}");
+        if ($source === null && $reroute === null && $data->deliveryId !== null && $data->identity === null
+            && ($pageAdmission !== null || Hilos::$cluster?->clientLocation()?->nodeFor($data->acceptKey) !== null)) {
+            $this->queueStandalonePageRefusal($data, $httpCode, $errorCode, $reason, $pageAdmission);
+            return;
+        }
+        if ($data->update) {
+            $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId, $source);
+            return;
+        }
+        if ($source === null) {
+            Logger::warning("Page subscription to '{$page}' refused for '{$data->acceptKey}': {$reason}");
+        }
 
         $error = new WebSocketSignalData(
             data: PageSubscriptionErrorSignalData::forStatus(page: $page, httpCode: $httpCode, errorCode: $errorCode),
             targetAcceptKey: $data->acceptKey,
         );
         if ($data->identity !== null) {
-            if (!$relayed) {
+            if (!$relayed && $source === null) {
                 $pending = $this->pendingPageIndex()->get($data->acceptKey, $data->deliveryId);
                 if ($pending === null || $pending->awaitsRecovery) {
                     return;
@@ -11120,7 +13027,7 @@ abstract class DaemonManager extends BaseManager implements
                 $pending->awaitsRecovery = true;
             }
             Hilos::$sr->queueSignalEnvelope(new SignalDTO(
-                new SignalSource(SignalSource::DAEMON),
+                $source ?? new SignalSource(SignalSource::DAEMON),
                 new SignalType(SignalTypeConstants::WS_USER),
                 new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
                 $error,
@@ -11133,8 +13040,11 @@ abstract class DaemonManager extends BaseManager implements
             ));
             return;
         }
+        if ($source !== null) {
+            $source->afterError(fn () => $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId, $source));
+        }
         $queueError = static fn () => Hilos::$sr->queueSignal(
-            signalSource: $reroute ?? new SignalSource(SignalSource::DAEMON),
+            signalSource: $source ?? $reroute ?? new SignalSource(SignalSource::DAEMON),
             signalType: new SignalType(SignalTypeConstants::WS_USER),
             signalName: new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
             signalData: $error,
@@ -11146,7 +13056,55 @@ abstract class DaemonManager extends BaseManager implements
         } else {
             $queueError();
         }
-        $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId);
+        if ($source === null) {
+            $this->completeRefusedDelivery($data->acceptKey, $page, $data->deliveryId);
+        }
+    }
+
+    /**
+     * @param PageDeliveryRefusal $request Original remote socket request
+     * @param int $httpCode HTTP status of the refusal
+     * @param string $errorCode Stable page refusal code
+     * @param string $reason Refusal reason written when the error is offered
+     * @param ?PeerPageAdmission $pageAdmission Receipt of the request on its original socket's session
+     * @throws InvalidArgumentException When an exact phase cannot be named
+     */
+    private function queueStandalonePageRefusal(
+        PageDeliveryRefusal $request, int $httpCode, string $errorCode, string $reason, ?PeerPageAdmission $pageAdmission = null,
+    ): void {
+        $completion = self::refusedDeliveryCompletion($request->acceptKey, $request->page, $request->deliveryId, null);
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->get($request->acceptKey, $request->deliveryId);
+        $sourceId = $pending?->page === $request->page ? $pages->sourceId($pending) : null;
+        $pageAdmission ??= $sourceId === null ? null : $pending->pageAdmission;
+        $settled = $sourceId === null ? null : function () use ($pages, $sourceId): void {
+            $pending = $pages->candidate($sourceId);
+            if ($pending !== null) {
+                $this->settlePendingPageDelivery($pending);
+            }
+        };
+        $complete = fn () => $this->queueSignalEffectInDispatch(fn (): Generator => $this->returnStandalonePageOutcome(
+            $request->acceptKey, $request->page, $completion, offered: $settled, sourceId: $sourceId, pageAdmission: $pageAdmission,
+        ), null, defer: true);
+        if ($request->update) {
+            $complete();
+            return;
+        }
+
+        $error = new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+            new WebSocketSignalData(PageSubscriptionErrorSignalData::forStatus(page: $request->page, httpCode: $httpCode, errorCode: $errorCode),
+                targetAcceptKey: $request->acceptKey),
+            [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
+        );
+        $offered = static function () use ($request, $reason, $complete): void {
+            Logger::warning("Page subscription to '{$request->page}' refused for '{$request->acceptKey}': {$reason}");
+            $complete();
+        };
+        $this->queueSignalEffectInDispatch(fn (): Generator => $this->returnStandalonePageOutcome(
+            $request->acceptKey, $request->page, $error, offered: $offered, sourceId: $sourceId, pageAdmission: $pageAdmission,
+        ), null, defer: true);
     }
 
     /**
@@ -11155,19 +13113,36 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $acceptKey Connection whose delivery was refused
      * @param string $page Page address of the request
      * @param ?string $deliveryId Internal token, absent for untracked requests
+     * @param PendingPageRefusalSource|PendingPageRecoverySource|null $source Exact selected address of the refusal or recovery
      * @throws InvalidArgumentException When the completion signal cannot be named
      */
-    private function completeRefusedDelivery(string $acceptKey, string $page, ?string $deliveryId): void
-    {
+    private function completeRefusedDelivery(
+        string $acceptKey, string $page, ?string $deliveryId, PendingPageRefusalSource|PendingPageRecoverySource|null $source = null,
+    ): void {
         if ($deliveryId === null || $page === '') {
             return;
         }
 
-        Hilos::$sr->queueSignal(
-            signalSource: new SignalSource(SignalSource::DAEMON),
-            signalType: new SignalType(SignalTypeConstants::WS_USER),
-            signalName: new SignalName(SignalConstants::DELIVERY_COMPLETE),
-            signalData: new WebSocketSignalData(
+        $signal = self::refusedDeliveryCompletion($acceptKey, $page, $deliveryId, $source);
+        Hilos::$sr->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+    }
+
+    /**
+     * @param string $acceptKey Connection whose delivery was refused
+     * @param string $page Page address of the request
+     * @param string $deliveryId Original socket token
+     * @param PendingPageRefusalSource|PendingPageRecoverySource|null $source Exact authority for the return
+     * @return SignalDTO Existing internal completion envelope
+     * @throws InvalidArgumentException When the completion signal cannot be named
+     */
+    private static function refusedDeliveryCompletion(
+        string $acceptKey, string $page, string $deliveryId, PendingPageRefusalSource|PendingPageRecoverySource|null $source,
+    ): SignalDTO {
+        return new SignalDTO(
+            $source ?? new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::DELIVERY_COMPLETE),
+            new WebSocketSignalData(
                 data: new DeliveryCompleteSignalData($page, $deliveryId),
                 targetAcceptKey: $acceptKey,
             ),
@@ -11380,6 +13355,7 @@ abstract class DaemonManager extends BaseManager implements
                             HttpConstants::HTTP_SERVICE_UNAVAILABLE,
                             self::SUBSCRIPTION_AGENT_UNAVAILABLE_CODE,
                             'too many requests are already waiting for the agent serving it',
+                            pageAdmission: $signal->signalSource instanceof PeerPageRequestSource ? $signal->signalSource->admission : null,
                         );
                     } else {
                         $this->answerStartRefusedSubscription($signal);
@@ -12270,6 +14246,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalDTO $signal Signal DTO
      * @param string $acceptKey Accept key
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
+     * @throws EventLoopException When the completion still holds its token after the socket timer refusal
      */
     private function sendSignalToWebSocketClient(SignalDispatch $dispatch, WebSocketServer $server, SignalDTO $signal, string $acceptKey): void
     {
@@ -12282,7 +14259,13 @@ abstract class DaemonManager extends BaseManager implements
                 $walk = $this->clientLookup($dispatch, $server, $acceptKey);
                 foreach ($walk as $_) {
                 }
-                $walk->getReturn()?->getClient()?->completeDelivery($targeting->data->page, $targeting->data->deliveryId);
+                $client = $walk->getReturn()?->getClient();
+                if ($signal->signalSource instanceof PendingPageRefusalSource && !$signal->signalSource->isCurrent()) {
+                    return;
+                }
+                if ($client !== null) {
+                    $this->completeSocketPageDelivery($client, $targeting->data);
+                }
                 $this->acceptPageDeliveryControl($dispatch, $signal, localSocketSettled: true);
             }
             return;
@@ -12331,25 +14314,38 @@ abstract class DaemonManager extends BaseManager implements
                 $client->bindPageDeliveryIdentity($deliveryId, $identity);
             }
         }
-        if (is_string($deliveryId) && is_string($page)
-            && ($signal->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL] ?? null) === $deliveryId) {
-            $pending = $this->pendingPageIndex()->get($acceptKey, $deliveryId);
-            if ($pending?->handoff && $pending->page === $page) {
-                $pending->awaitsRecovery = true;
-                $this->deliveryClient($dispatch, $acceptKey)?->releasePageDeliveryHold($page, $deliveryId);
-                $this->queueSignalEffectInDispatch(function (SignalDispatch $recovery) use ($pending): Generator {
-                    yield;
-                    yield from $this->recoverRefusedPageHandoff($recovery, $pending);
-                }, $dispatch);
-            }
-        }
         $this->acceptPageDeliveryControl($dispatch, $signal);
         $message = $this->prepareSignalFrame($signal);
         if ($message === null) {
             return;
         }
-
         $this->sendToClient($dispatch, $server, $acceptKey, $message);
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Refusal that just passed socket delivery
+     * @param WebSocketClient $client Exact socket that admitted the error
+     */
+    private function releaseRefusedPageHandoff(SignalDispatch $dispatch, WebSocketClient $client): void
+    {
+        $signal = $dispatch->getSignal();
+        $deliveryId = $signal?->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID] ?? null;
+        $page = $signal?->meta[WebSocketPageSubscribeSignalDTO::PAGE] ?? null;
+        if (is_string($deliveryId) && is_string($page)
+            && ($signal->meta[PageHandoffIdentity::META_TERMINAL_REFUSAL] ?? null) === $deliveryId) {
+            $pending = $this->pendingPageIndex()->get($client->acceptKey, $deliveryId);
+            if ($pending?->handoff && $pending->page === $page) {
+                $pending->awaitsRecovery = true;
+                try {
+                    $client->releasePageDeliveryHold($page, $deliveryId);
+                } finally {
+                    $this->queueSignalEffectInDispatch(function (SignalDispatch $recovery) use ($pending): Generator {
+                        yield;
+                        yield from $this->recoverRefusedPageHandoff($recovery, $pending);
+                    }, $dispatch);
+                }
+            }
+        }
     }
 
     /**
@@ -12361,6 +14357,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param WebSocketDestination $destination Original local recipient
      * @return Generator<int, void> Bounded lookup and one matching completion
      * @throws InvalidFormatException When a matching completion reads an invalid delivery window
+     * @throws EventLoopException When the completion still holds its token after the socket timer refusal
      */
     private function browserSignalDelivery(
         SignalDispatch $dispatch, WebSocketServer $server, SignalDTO $signal, WebSocketDestination $destination,
@@ -12375,6 +14372,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param WebSocketDestination $destination Original local recipient
      * @return Generator<int, void> One lookup visit per step, without serializing a control frame
      * @throws InvalidFormatException When completion reads an invalid delivery window
+     * @throws EventLoopException When the completion still holds its token after the socket timer refusal
      */
     private function walkBrowserCompletion(
         SignalDispatch $dispatch, Generator $lookup, SignalDTO $signal, WebSocketDestination $destination,
@@ -12390,10 +14388,32 @@ abstract class DaemonManager extends BaseManager implements
 
         $target = yield from $lookup;
         $client = $target?->getClient();
-        if ($client !== null && Hilos::$sr->isCurrentClientDestination($destination)) {
-            $client->completeDelivery($targeting->data->page, $targeting->data->deliveryId);
+        $current = $client !== null && Hilos::$sr->isCurrentClientDestination($destination);
+        if (($signal->signalSource instanceof PendingPageRefusalSource || $signal->signalSource instanceof PendingPageRecoverySource)
+            && (!$current || !$signal->signalSource->isCurrent())) {
+            return;
+        }
+        if ($current) {
+            $this->completeSocketPageDelivery($client, $targeting->data);
         }
         $this->acceptPageDeliveryControl($dispatch, $signal, localSocketSettled: true);
+    }
+
+    /**
+     * @param WebSocketClient $client Socket acknowledging completion
+     * @param DeliveryCompleteSignalData $completion Exact original request token
+     * @throws InvalidFormatException When delivery has an invalid window
+     * @throws EventLoopException When the socket still holds the request after a timer refusal
+     */
+    private function completeSocketPageDelivery(WebSocketClient $client, DeliveryCompleteSignalData $completion): void
+    {
+        try {
+            $client->completeDelivery($completion->page, $completion->deliveryId);
+        } catch (EventLoopException $failure) {
+            if ($client->isDeliveryPending($completion->page, $completion->deliveryId)) {
+                throw $failure;
+            }
+        }
     }
 
     /**
@@ -12544,6 +14564,8 @@ abstract class DaemonManager extends BaseManager implements
             $destination instanceof RemoteAgentDestination ? $destination->nodeId : null,
             handoff: $handoff,
             identity: $handoff ? $identity : null,
+            pageAdmission: $destination instanceof RemoteAgentDestination || !$signal->signalSource instanceof PeerPageRequestSource
+                ? null : $signal->signalSource->admission,
         );
         $this->signalDispatcher()->recordPendingPageDelivery($pending);
         if ($handoff) {
@@ -12570,6 +14592,64 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param SignalDispatch $dispatch Original addressed request
+     * @param PeerServer $peer Transport that owns the selected serving generation
+     * @param RemoteAgentDestination $destination Agent and node selected before the first send
+     * @param SignalDTO $signal Original application request
+     * @return ?PageReturnAdmission Admission owned by the originating opening
+     * @throws RandomException When an admission id cannot be minted
+     */
+    private function capturePageReturnAdmission(
+        SignalDispatch $dispatch, PeerServer $peer, RemoteAgentDestination $destination, SignalDTO $signal,
+    ): ?PageReturnAdmission {
+        if (!PeerSignalDTO::admitsPageCorrelation($signal) || $signal->signalSource instanceof PeerPageRequestSource) {
+            return null;
+        }
+        $request = $signal->data;
+        $page = $request->page ?? $signal->signalName->getName();
+        $client = $this->deliveryClient($dispatch, $request->acceptKey);
+        $opening = $client?->pageOpeningId($page);
+        $registration = Hilos::$sr?->pageSubscription($request->acceptKey);
+        $session = $opening === null ? null : $peer->pageDeliverySession($destination->nodeId);
+        if ($registration === null || $opening === null || $session === null) {
+            return null;
+        }
+        $agentId = $this->agentManagerDaemon->buildAgentId($destination->agentType, $destination->agentIndex);
+        $original = $request->deliveryId === null ? null : $client->pageReturnAdmission($request->deliveryId);
+        if ($original !== null && $original->peer->session === $session && $original->agentId === $agentId && ($original->current)()
+            && $original->matchesIdentity($request->acceptKey) && self::samePageParams($original->params, $request->params)) {
+            return $original;
+        }
+        $acceptKey = $request->acceptKey;
+        $proof = $client->pageConnectionIdentity();
+        $identity = $proof->handoff;
+        $placement = Hilos::$cluster?->placement();
+        $order = $placement?->confirmedWorkerOrder($agentId, $destination->nodeId);
+        $socket = WeakReference::create($client);
+        $current = static function () use (
+            $acceptKey, $page, $opening, $registration, $identity, $socket, $session, $placement, $agentId, $order,
+        ): bool {
+            $client = $socket->get();
+            $live = Hilos::$sr?->pageSubscription($acceptKey);
+            return $client?->getSocket() !== null && !$client->shouldClose() && $client->isCurrentPageSubscription($page, $opening)
+                && $live !== null && $registration->isSamePageReturnRegistration($live) && $live->admitsPageAnswer($acceptKey)
+                && $session->session->endReason() === null
+                && ($order === null || $order->equals($placement?->confirmedWorkerOrder($agentId, $session->nodeId)))
+                && $client->hasCurrentPageDeliveryIdentity($identity);
+        };
+        $admission = new PageReturnAdmission(
+            new PeerPageAdmission(RandomHelper::secureHex(PageReturnAdmission::ID_BYTES), $session),
+            $page, $agentId, $request->deliveryId, $request->params, $proof, $socket, $current,
+            $identity === null ? null : RtStaleness::retainFreshness(
+                $identity->collectionKey, $acceptKey, $this->agentManagerDaemon->rtReplicaOriginMap(),
+            ),
+        );
+        $client->rememberPageReturnAdmission($admission);
+
+        return $admission;
+    }
+
+    /**
      * @param WebSocketClient $client Socket that still owns the attempt's fallback deadline
      * @param string $deliveryId Original token, even if its serving address moved
      */
@@ -12590,8 +14670,65 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Completion forgets only its exact attempt, including on the serving node before a peer
-     * forward. Recovery first abandons the page hold so the control frame can reach the socket.
+     * @param SignalDispatch $dispatch Completion's original dispatch
+     * @param SignalDTO $signal Completion or an unrelated envelope
+     * @return SignalDTO Envelope retaining the exact serving address until the socket or peer takes it
+     */
+    private function bindPageCompletionOutcome(SignalDispatch $dispatch, SignalDTO $signal): SignalDTO
+    {
+        $target = $signal->data;
+        if ($signal->signalType->getType() !== SignalTypeConstants::WS_USER
+            || $signal->signalName->getName() !== SignalConstants::DELIVERY_COMPLETE
+            || !$target instanceof WebSocketSignalData || !$target->data instanceof DeliveryCompleteSignalData
+            || $target->targetAcceptKey === null || $signal->signalSource instanceof PendingPageRefusalSource
+            || $signal->signalSource instanceof PendingPageRecoverySource || Hilos::$cluster?->clientLocation() === null
+            || $this->deliveryClient($dispatch, $target->targetAcceptKey) !== null) {
+            return $signal;
+        }
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->get($target->targetAcceptKey, $target->data->deliveryId);
+        $sourceId = $pending === null ? null : $pages->sourceId($pending);
+        if ($sourceId === null || $pending->page !== $target->data->page) {
+            return $signal;
+        }
+        return $this->exactPageCompletionOutcome($pages, $sourceId, $signal);
+    }
+
+    /**
+     * @param PendingPageIndex $pages Original serving ledger
+     * @param int $sourceId Exact attempt whose ordinary completion is owed
+     * @param SignalDTO $signal Original completion phase
+     * @return SignalDTO Completion with the same authority on every retry
+     */
+    private function exactPageCompletionOutcome(PendingPageIndex $pages, int $sourceId, SignalDTO $signal): SignalDTO
+    {
+        $source = new PendingPageRecoverySource($pages, $sourceId, $this->settlePendingPageDelivery(...),
+            function () use ($pages, $sourceId, $signal): Generator {
+                yield;
+                if ($pages->candidate($sourceId) !== null) {
+                    Hilos::$sr->queueSignalEnvelope($this->exactPageCompletionOutcome($pages, $sourceId, $signal));
+                }
+            }, fn (?Closure $resume, ?string $peer) => $this->advancePageReturnAfterWrite(null, $peer), $signal->signalSource);
+        return new SignalDTO($source, $signal->signalType, $signal->signalName, $signal->data, $signal->meta);
+    }
+
+    /**
+     * @param ?Closure(SignalDispatch): Generator<int, void> $cohort Remaining stop cohort after a delayed writer
+     * @param ?string $peer Peer that accepted the preceding exact outcome
+     */
+    private function advancePageReturnAfterWrite(?Closure $cohort, ?string $peer): void
+    {
+        if ($cohort !== null) {
+            $this->queueSignalEffectInDispatch($cohort, null, defer: true);
+        }
+        if ($peer !== null) {
+            $this->wakePeerPageReturns($peer);
+        }
+    }
+
+    /**
+     * Completion forgets only its exact attempt. Local completion decides at the socket and
+     * an addressed completion keeps its serving ledger until the writer takes its position.
      *
      * @param SignalDispatch $dispatch Original delivery lifetime
      * @param SignalDTO $signal Addressed internal boundary or existing page recovery control
@@ -12601,13 +14738,18 @@ abstract class DaemonManager extends BaseManager implements
     {
         $target = $signal->data;
         if ($signal->signalType->getType() !== SignalTypeConstants::WS_USER
-            || !$target instanceof WebSocketSignalData || $target->targetAcceptKey === null) {
+            || !$target instanceof WebSocketSignalData || $target->targetAcceptKey === null
+            || (($signal->signalSource instanceof PendingPageRefusalSource || $signal->signalSource instanceof PendingPageRecoverySource)
+                && !$signal->signalSource->isCurrent())) {
             return;
         }
         if ($signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE && $target->data instanceof DeliveryCompleteSignalData) {
-            // Dispatch preparation keeps the local entry available to its socket's expiry effect.
-            if (!$localSocketSettled && $this->deliveryClient($dispatch, $target->targetAcceptKey)
-                ?->isDeliveryPending($target->data->page, $target->data->deliveryId) === true) {
+            // A tracked refusal keeps its address until the local socket or peer admits it.
+            if (!$localSocketSettled && ($signal->signalSource instanceof PendingPageRefusalSource
+                || $signal->signalSource instanceof PendingPageRecoverySource
+                || $this->deliveryClient($dispatch, $target->targetAcceptKey)?->isDeliveryPending(
+                    $target->data->page, $target->data->deliveryId,
+                ) === true)) {
                 return;
             }
             $pending = $this->pendingPageIndex()->get($target->targetAcceptKey, $target->data->deliveryId);
@@ -12644,37 +14786,150 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $page Original request page
      * @param array<string, mixed> $params Original request params
      * @param string $deliveryId Socket token that the serving master is recovering
+     * @param ?PageReturnAdmission $admission Proven return to the original opening
+     * @param bool $requiresRequest Whether the frame explicitly requires its original request to be pending
      * @throws InvalidFormatException When the recovery parameters are malformed
      * @throws InvalidArgumentException When the recovery signal cannot be named
-     * @throws EventLoopException When the socket deadline cannot be rearmed after cancellation
      * @throws Throwable When the exact abandoned hold fails to dispose
      */
     private function acceptTerminalPageRecovery(
         SignalDispatch $dispatch, WebSocketClient $client, string $page, array $params, string $deliveryId,
+        ?PageReturnAdmission $admission = null, bool $requiresRequest = true,
     ): void {
         $request = $client->pendingPageDeliveryRequest($page, $deliveryId);
-        if ($request === null || !self::samePageParams($request->params, $params)) {
+        if ($admission !== null && ($admission->page !== $page || !($admission->current)()
+            || !$admission->matchesIdentity($client->acceptKey) || $client->pageReturnAdmission($deliveryId) !== $admission)) {
+            return;
+        }
+        if ($request !== null ? !self::samePageParams($request->params, $params)
+            : ($requiresRequest || $admission === null || !$client->isLatestPageDelivery($deliveryId)
+                || !self::samePageParams($admission->params, $params))) {
             return;
         }
         $acceptKey = $client->acceptKey;
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->get($acceptKey, $deliveryId);
+        $sourceId = $pending === null ? null : $pages->sourceId($pending);
+        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($pending->nodeId, $sourceId);
+        if ($boundary !== null) {
+            $socket = WeakReference::create($client);
+            $pages->deferRecoveryEffect($boundary, $acceptKey, $page,
+                function (SignalDispatch $retry) use (
+                    $pages, $sourceId, $acceptKey, $socket, $page, $params, $deliveryId, $admission, $requiresRequest,
+                ): Generator {
+                    yield from $this->resolveSignalEffectClient($retry, $acceptKey);
+                    $client = $this->deliveryClient($retry, $acceptKey);
+                    if (($pages->candidate($sourceId) !== null || (!$requiresRequest && $admission !== null))
+                        && $client !== null && $client === $socket->get()) {
+                        $this->acceptTerminalPageRecovery($retry, $client, $page, $params, $deliveryId, $admission, $requiresRequest);
+                    }
+                });
+            return;
+        }
+        $router = Hilos::$sr;
+        $registration = $router?->pageSubscription($acceptKey);
+        $original = $registration?->page === $page ? new PageSubscriptionContext($router, $acceptKey, $registration) : null;
+        $current = $admission === null ? ($original === null ? null : $this->pageRegistrationRecoveryGuard($original, $client))
+            : static fn (): bool => ($admission->current)() && $admission->matchesIdentity($acceptKey);
         $recover = $client->isLatestPageDelivery($deliveryId);
-        $client->cancelDelivery($page, $deliveryId);
-        $pending = $this->pendingPageIndex()->get($acceptKey, $deliveryId);
-        if ($pending?->page === $page) {
+        if ($request !== null) {
+            $client->cancelDelivery($page, $deliveryId);
+        }
+        if ($pending?->page === $page && $sourceId !== null && $pages->candidate($sourceId) === $pending) {
             $this->settlePendingPageDelivery($pending);
         }
-        if (!$recover || $this->pendingPageIndex()->hasPage($acceptKey, $page) || $client->hasPendingDeliveries($page)) {
+        if (!$recover) {
+            return;
+        }
+        if (!$pages->hasPage($acceptKey, $page) && !$client->hasPendingDeliveries($page)) {
+            $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $page);
+        }
+        try {
+            $this->sendCanceledPageRecovery($client, $page, $original?->currentRecoveryRegistration()?->params ?? $params, $deliveryId);
+        } catch (InvalidFormatException) {
+            $socket = WeakReference::create($client);
+            $resume = fn (SignalDispatch $retry): Generator => $this->resumeCanceledPageRecovery(
+                $retry, $socket, $acceptKey, $page, $params, $deliveryId, $sourceId, $pending?->nodeId, $original, $current,
+            );
+            $this->queueSignalEffectInDispatch($resume, $dispatch, defer: true);
+        }
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Fact waking the original effect
+     * @param WeakReference<WebSocketClient> $socket Original physical connection
+     * @param string $acceptKey Socket address
+     * @param string $page Original request page
+     * @param array<string, mixed> $params Original request params
+     * @param string $deliveryId Exact request removed by the partial cancellation
+     * @param ?int $sourceId Original selected address
+     * @param ?string $nodeId Node of the original selected address
+     * @param ?PageSubscriptionContext $original Registration at cancellation
+     * @param ?Closure(): bool $current Admission of that original registration
+     * @return Generator<int, void> Bounded exact-socket lookup and control
+     * @throws InvalidFormatException When the recovery parameters are malformed
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     * @throws InvalidStateException When the matched socket cannot accept application frames before its handshake
+     */
+    private function resumeCanceledPageRecovery(
+        SignalDispatch $dispatch,
+        WeakReference $socket,
+        string $acceptKey,
+        string $page,
+        array $params,
+        string $deliveryId,
+        ?int $sourceId,
+        ?string $nodeId,
+        ?PageSubscriptionContext $original,
+        ?Closure $current,
+    ): Generator {
+        yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
+        $client = $this->deliveryClient($dispatch, $acceptKey);
+        if ($client === null || $client !== $socket->get() || !$client->isLatestPageDelivery($deliveryId)
+            || ($current !== null && !$current())) {
+            return;
+        }
+        $pages = $this->pendingPageIndex();
+        if ($pages->get($acceptKey, $deliveryId) !== null || $client->isDeliveryPending($page, $deliveryId)) {
+            return;
+        }
+        $resume = fn (SignalDispatch $retry): Generator => $this->resumeCanceledPageRecovery(
+            $retry, $socket, $acceptKey, $page, $params, $deliveryId, $sourceId, $nodeId, $original, $current,
+        );
+        $boundary = $sourceId === null ? null : $pages->blockingNodeAddress($nodeId, $sourceId);
+        if ($boundary !== null) {
+            $pages->deferRecoveryEffect($boundary, $acceptKey, $page, $resume);
+            return;
+        }
+        try {
+            $this->sendCanceledPageRecovery($client, $page, $original?->currentRecoveryRegistration()?->params ?? $params, $deliveryId);
+        } catch (InvalidFormatException $failure) {
+            Logger::error("Failed to prepare recovery for acceptKey {$acceptKey}: " . $failure->getMessage());
+            $this->queueSignalEffectInDispatch($resume, $dispatch, defer: true);
+        }
+    }
+
+    /**
+     * @param WebSocketClient $client Socket of the canceled request
+     * @param string $page Original request page
+     * @param array<string, mixed> $params Full route when the registration is known
+     * @param string $deliveryId Original authority for the control
+     * @throws InvalidFormatException When the recovery parameters are malformed
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     * @throws InvalidStateException When the matched socket cannot accept application frames before its handshake
+     */
+    private function sendCanceledPageRecovery(
+        WebSocketClient $client, string $page, array $params, string $deliveryId,
+    ): void {
+        $acceptKey = $client->acceptKey;
+        if (!$client->isLatestPageDelivery($deliveryId) || $this->pendingPageIndex()->hasPage($acceptKey, $page)
+            || $client->hasPendingDeliveries($page)) {
             return;
         }
 
-        $this->cancelPendingPageDeliveries($dispatch, $acceptKey, $page);
         $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal($acceptKey, $page, $params));
         if ($message !== null) {
-            try {
-                $client->sendPageRecovery($page, $deliveryId, $message);
-            } catch (Throwable $failure) {
-                Logger::error("Failed to send message to acceptKey {$acceptKey}: " . $failure->getMessage());
-            }
+            $client->sendPageRecovery($page, $deliveryId, $message);
         }
     }
 
@@ -12710,6 +14965,9 @@ abstract class DaemonManager extends BaseManager implements
             return false;
         }
 
+        if (!Hilos::$sr->isSignalApplicable($signal)) {
+            return true;
+        }
         $current = $this->deliveryClient($dispatch, $target->targetAcceptKey)?->pendingPageSubscribe()
             ?? Hilos::$sr->pageSubscription($target->targetAcceptKey);
         if ($current !== null) {
@@ -12828,12 +15086,15 @@ abstract class DaemonManager extends BaseManager implements
      */
     private function recoverRefusedPageHandoff(SignalDispatch $dispatch, PendingPageDelivery $pending): Generator
     {
-        if (!$pending->awaitsRecovery || $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) !== $pending
+        $pages = $this->pendingPageIndex();
+        $sourceId = $pages->sourceId($pending);
+        if (!$pending->awaitsRecovery || $sourceId === null || $pages->holdsNodeRecovery($pending)
             || !$this->isPageHandoffAddressAvailable($pending)) {
             return;
         }
         $client = $this->deliveryClient($dispatch, $pending->acceptKey);
-        if ($client !== null && $pending->identity != PageHandoffIdentity::current($pending->acceptKey)) {
+        if (($client !== null && $pending->identity != PageHandoffIdentity::current($pending->acceptKey))
+            || $pages->candidate($sourceId) !== $pending || $pages->holdsNodeRecovery($pending)) {
             return;
         }
         yield from $this->terminalPageRecovery($dispatch, $pending, $client);
@@ -12875,6 +15136,11 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalDispatch $dispatch Original delivery lifetime
      * @param Generator<int, ?int> $candidates Original selected-address identities, never pending payload snapshots
      * @param bool $preservePlacementRecovery Whether this is a local stop that may pause a replay
+     * @param bool $retryRefused Whether a finished departure also resumes its now-serviceable refused handoffs
+     * @param ?SignalRouter $stopRouter Original router at an ordinary stop or worker loss
+     * @param ?int $stopRegistrationThrough Last page registration incarnation before that loss
+     * @param ?int $stopReturnsThrough Last peer return registration visible to the original loss
+     * @param list<string> $stoppedAgents Agents whose completed peer registrations can still need a stop control
      * @return Generator<int, void> One original source or physical client step per visit
      * @throws InvalidFormatException When recovery has malformed page params
      * @throws InvalidArgumentException When a recovery or completion signal cannot be named
@@ -12888,13 +15154,68 @@ abstract class DaemonManager extends BaseManager implements
         SignalDispatch $dispatch,
         Generator $candidates,
         bool $preservePlacementRecovery = false,
+        bool $retryRefused = false,
+        ?SignalRouter $stopRouter = null,
+        ?int $stopRegistrationThrough = null,
+        ?int $stopReturnsThrough = null,
+        array $stoppedAgents = [],
     ): Generator
     {
+        $pages = $this->pendingPageIndex();
+        $pages->releaseSocketRecoveryEffects();
         yield;
+        yield from $this->walkReleasedPageRecoveries($dispatch, $pages->releasedRegistrationRecoveries());
+        $remoteStops = [];
+        $localStops = [];
         foreach ($candidates as $sourceId) {
             yield;
-            if ($sourceId !== null) {
-                yield from $this->pendingPageRecoveryCandidate($dispatch, $sourceId, $preservePlacementRecovery);
+            if ($sourceId === null) {
+                continue;
+            }
+            $pending = $pages->candidate($sourceId);
+            $registration = $pending === null || $stopRegistrationThrough === null || Hilos::$sr !== $stopRouter
+                ? null : $stopRouter?->pageSubscriptionThrough($pending->acceptKey, $stopRegistrationThrough);
+            $original = $registration === null ? null : new PageSubscriptionContext($stopRouter, $pending->acceptKey, $registration);
+            yield from $this->pendingPageRecoveryCandidate(
+                $dispatch, $sourceId, $preservePlacementRecovery, $retryRefused, $remoteStops, $localStops, $original, $stopReturnsThrough,
+            );
+        }
+        if ($stopReturnsThrough !== null) {
+            foreach ($pages->completedTrackedReturns($stoppedAgents, $stopReturnsThrough) as $tracked) {
+                if ($tracked !== null) {
+                    $remoteStops[$tracked->acceptKey][$tracked->page] ??= [[], null];
+                    $remoteStops[$tracked->acceptKey][$tracked->page][1] ??= $tracked;
+                }
+                yield;
+            }
+        }
+        foreach ($localStops as [$original, $current, $addresses]) {
+            yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses, stopped: true);
+        }
+        foreach ($remoteStops as $connection) {
+            foreach ($connection as [$attempts, $tracked]) {
+                yield from $this->returnRemotePageStop($attempts, $tracked);
+            }
+            yield;
+        }
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original fact that woke these effects
+     * @param Generator<int, ?Closure(SignalDispatch): Generator<int, void>> $released Finite released work
+     * @return Generator<int, void> One deferred visit or cleanup per step
+     */
+    private function walkReleasedPageRecoveries(SignalDispatch $dispatch, Generator $released): Generator
+    {
+        yield;
+        foreach ($released as $resume) {
+            yield;
+            if ($resume !== null) {
+                try {
+                    yield from $resume($dispatch);
+                } catch (Throwable $failure) {
+                    Logger::error('Deferred page recovery failed: ' . $failure->getMessage());
+                }
             }
         }
     }
@@ -12903,6 +15224,11 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalDispatch $dispatch Original delivery lifetime
      * @param int $sourceId Original selected-address generation
      * @param bool $preservePlacementRecovery Whether this is a local stop that may pause a replay
+     * @param bool $retryRefused Whether this is the completed departure's own recovery
+     * @param array<string, array<string, array{list<int>, ?PendingPageDelivery}>> $remoteStops Original requests and their serving coordinate
+     * @param array<string, array{PageSubscriptionContext, Closure(): bool, array<int, PendingPageRecoveryAddress>}> $localStops Local stop cohorts
+     * @param ?PageSubscriptionContext $original Registration captured at stop, before the socket lookup
+     * @param ?int $stopReturnsThrough Last peer return registration visible to the original stop or worker loss
      * @return Generator<int, void> One exact original attempt, with no payload local held across client lookup yields
      * @throws InvalidFormatException When its recovery parameters are malformed
      * @throws InvalidArgumentException When a recovery or completion signal cannot be named
@@ -12912,33 +15238,150 @@ abstract class DaemonManager extends BaseManager implements
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
      * @throws Throwable When an abandoned hold fails to dispose
      */
-    private function pendingPageRecoveryCandidate(SignalDispatch $dispatch, int $sourceId, bool $preservePlacementRecovery): Generator
-    {
-        $pending = $this->pendingPageIndex()->candidate($sourceId);
+    private function pendingPageRecoveryCandidate(
+        SignalDispatch $dispatch, int $sourceId, bool $preservePlacementRecovery, bool $retryRefused,
+        array &$remoteStops, array &$localStops = [], ?PageSubscriptionContext $original = null, ?int $stopReturnsThrough = null,
+    ): Generator {
+        $pages = $this->pendingPageIndex();
+        $pending = $pages->candidate($sourceId);
         if ($pending === null || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
             return;
         }
         $acceptKey = $pending->acceptKey;
         unset($pending);
         yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
-        $pending = $this->pendingPageIndex()->candidate($sourceId);
+        $pending = $pages->candidate($sourceId);
         if ($pending === null || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
             return;
         }
-        $client = $this->deliveryClient($dispatch, $acceptKey);
-        if ($pending->awaitsRecovery) {
+        if ($pages->holdsNodeRecovery($pending)) {
             return;
         }
-        if ($client !== null || $preservePlacementRecovery || $pending->handoff) {
+        if ($pages->hasNodeRefusal($sourceId)) {
+            if (!$pending->awaitsRecovery) {
+                $this->dispatchTrackedPageRefusal($pages, $sourceId, $pending);
+                return;
+            }
+            $pages->finishNodeHandoffRefusal($sourceId);
+        }
+        $client = $this->deliveryClient($dispatch, $acceptKey);
+        if ($pending->awaitsRecovery) {
+            if ($retryRefused) {
+                yield from $this->recoverRefusedPageHandoff($dispatch, $pending);
+            }
+            return;
+        }
+        if ($client !== null && !$pending->handoff && $original?->subscription->page === $pending->page) {
+            $address = $pages->recoveryAddress($sourceId);
+            if ($address !== null) {
+                $localStops[$acceptKey] ??= [$original, $this->pageRegistrationRecoveryGuard($original, $client), []];
+                $localStops[$acceptKey][2][$sourceId] = $address;
+            }
+            return;
+        }
+        $locations = Hilos::$cluster?->clientLocation();
+        if ($client === null && $pending->pageAdmission === null && $locations !== null && ClusterAcceptKey::nodeOf($acceptKey) !== null
+            && $locations->nodeFor($acceptKey) === null) {
+            $this->settlePendingPageDelivery($pending);
+            return;
+        }
+        if ($client === null && !$pending->handoff
+            && ($preservePlacementRecovery || ($stopReturnsThrough !== null && ($this->findPeerServer() !== null || $locations !== null)))) {
+            $remoteStops[$acceptKey][$pending->page] ??= [[], null];
+            $remoteStops[$acceptKey][$pending->page][0][] = $sourceId;
+            if ($stopReturnsThrough !== null && $pending->pageAdmission !== null) {
+                $remoteStops[$acceptKey][$pending->page][1] ??= $pages->trackedReturnThrough($pending, $stopReturnsThrough);
+            }
+            return;
+        }
+        if ($client !== null || $pending->handoff) {
             yield from $this->terminalPageRecovery($dispatch, $pending, $client);
             return;
         }
 
-        // The socket's request remains pending until the addressed control has its turn.
-        // Retire this source now so another loss fact cannot queue the same control again.
-        $this->settlePendingPageDelivery($pending);
+        // The addressed control keeps the original ledger until the remote socket can be reached.
+        $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId);
+    }
+
+    /**
+     * Complete older requests at the peer before admitting terminal recovery. A later
+     * request can still own the page when placement recovery kept it out of this stop.
+     * A blocked or refused send leaves the cursor at the same exact source.
+     *
+     * @param list<int> $attempts Original selected addresses of the registration
+     * @param ?PendingPageDelivery $tracked Original serving coordinate independent of completion
+     * @param int $position First unadmitted address in the captured order
+     * @return Generator<int, void> One bounded addressed attempt per step
+     * @throws InvalidArgumentException When an original frame cannot be named
+     * @throws InvalidFormatException When the original route was malformed
+     */
+    private function returnRemotePageStop(array $attempts, ?PendingPageDelivery $tracked, int $position = 0): Generator
+    {
+        $pages = $this->pendingPageIndex();
+        $count = count($attempts);
+        for (; $position < $count; ++$position) {
+            yield;
+            $sourceId = $attempts[$position];
+            $pending = $pages->candidate($sourceId);
+            if ($pending === null) {
+                continue;
+            }
+            $resume = fn (): Generator => $this->returnRemotePageStop($attempts, $tracked, $position);
+            $current = $tracked === null ? null : static fn (): bool => $pages->ownsTrackedReturn($tracked);
+            $terminal = $position + 1 === $count && !$pages->hasLaterPageDelivery($sourceId)
+                && ($tracked === null ? $pending->pageAdmission === null : $pending === $tracked && $current());
+            $source = new PendingPageRecoverySource(
+                $pages, $sourceId, $this->settlePendingPageDelivery(...), $resume, $this->advancePageReturnAfterWrite(...),
+                afterWrite: $terminal && $tracked !== null ? static fn () => $pages->finishTrackedReturn($tracked) : null,
+            );
+            if (!$source->isCurrent()) {
+                return;
+            }
+            $signal = $terminal ? self::terminalPageRecoverySignal($pending->acceptKey, $pending->page, $pending->params, source: $source)
+                : self::refusedDeliveryCompletion($pending->acceptKey, $pending->page, $pending->deliveryId, $source);
+            try {
+                $admission = $terminal ? $pending->pageAdmission : null;
+                yield from $this->signalDispatcher()->terminalPageRecoveryDelivery(
+                    $this->findPeerServer(), $signal, $pending->acceptKey, $terminal && $admission === null ? $pending->deliveryId : null,
+                    authority: $terminal ? $current : null, pageAdmission: $admission,
+                );
+            } catch (Throwable $failure) {
+                Logger::error('Remote page stop return failed: ' . $failure->getMessage());
+            }
+            if ($pages->candidate($sourceId) === null) {
+                continue;
+            }
+            $source->finishDispatch();
+            return;
+        }
+        if ($tracked !== null && $pages->ownsTrackedReturn($tracked)) {
+            yield from $this->returnStandalonePageOutcome(
+                $tracked->acceptKey, $tracked->page, self::terminalPageRecoverySignal($tracked->acceptKey, $tracked->page, $tracked->params),
+                offered: static fn () => $pages->finishTrackedReturn($tracked), pageAdmission: $tracked->pageAdmission,
+                admissionCurrent: static fn (): bool => $pages->ownsTrackedReturn($tracked), trackedReturn: true,
+            );
+        }
+    }
+
+    /**
+     * @param PendingPageIndex $pages Original ledger of the unstarted return
+     * @param int $sourceId Exact selected address of the lost page attempt
+     * @throws InvalidFormatException When the original recovery parameters are malformed
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     */
+    private function queueOrdinaryPageRecoveryReturn(PendingPageIndex $pages, int $sourceId): void
+    {
+        $pending = $pages->candidate($sourceId);
+        if ($pending === null) {
+            return;
+        }
+        $source = new PendingPageRecoverySource($pages, $sourceId, $this->settlePendingPageDelivery(...),
+            function () use ($pages, $sourceId): Generator {
+                yield;
+                $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId);
+            });
         Hilos::$sr->queueSignalEnvelope(self::terminalPageRecoverySignal(
-            $acceptKey, $pending->page, $pending->params, $pending->deliveryId,
+            $pending->acceptKey, $pending->page, $pending->params, $pending->deliveryId, $source,
         ));
     }
 
@@ -12966,15 +15409,27 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        $this->settlePendingPageDelivery($pending);
-        if ($this->pendingPageIndex()->hasPage($pending->acceptKey, $pending->page)) {
-            $this->completeRefusedDelivery($pending->acceptKey, $pending->page, $pending->deliveryId);
+        $pages = $this->pendingPageIndex();
+        $sourceId = $pages->sourceId($pending);
+        if ($sourceId === null) {
+            return;
+        }
+        $source = new PendingPageRecoverySource($pages, $sourceId, $this->settlePendingPageDelivery(...),
+            function (SignalDispatch $retry) use ($pages, $sourceId, $pending): Generator {
+                yield;
+                if ($pages->candidate($sourceId) === $pending) {
+                    yield from $this->terminalPageRecovery($retry, $pending, null);
+                }
+            });
+        if ($pages->hasOtherPageDelivery($pending)) {
+            $this->completeRefusedDelivery($pending->acceptKey, $pending->page, $pending->deliveryId, $source);
             return;
         }
         yield from $this->signalDispatcher()->terminalPageRecoveryDelivery(
-            $this->findPeerServer(), self::terminalPageRecoverySignal($pending->acceptKey, $pending->page, $pending->params),
-            $pending->acceptKey, $pending->deliveryId,
+            $this->findPeerServer(), self::terminalPageRecoverySignal($pending->acceptKey, $pending->page, $pending->params, source: $source),
+            $pending->acceptKey, $pending->deliveryId, pageAdmission: $pending->pageAdmission,
         );
+        $source->finishDispatch();
     }
 
     /**
@@ -12995,8 +15450,75 @@ abstract class DaemonManager extends BaseManager implements
             $this->acceptTerminalPageRecovery($dispatch, $client, $page, $params, $deliveryId);
             return;
         }
+        yield from $this->returnStandalonePageOutcome(
+            $acceptKey, $page, self::terminalPageRecoverySignal($acceptKey, $page, $params), $deliveryId,
+        );
+    }
+
+    /**
+     * @param string $acceptKey Connection that admitted the original request
+     * @param string $page Original open page
+     * @param SignalDTO $signal Exact phase owed to the remote socket
+     * @param ?string $deliveryId Original socket recovery token, when the phase is a control
+     * @param ?Closure(): void $offered Phase to queue once the writer has taken this one
+     * @param ?int $sourceId Original serving address when this master holds a tracked attempt
+     * @param ?PeerPageAdmission $pageAdmission Receipt of the request on its original socket's session
+     * @param ?Closure(): bool $admissionCurrent Whether the exact synthetic request still owns this phase
+     * @param bool $trackedReturn Whether the admission belongs to a tracked registration rather than a synthetic subscribe
+     * @return Generator<int, void> Bounded delivery retaining the same phase on refusal
+     * @throws EnvException When destination placement reads invalid cluster configuration
+     * @throws ClusterConfigurationException When a named-node route cannot read its local node
+     * @throws InvalidArgumentException When a moderation kind directory is malformed
+     * @throws PeerTransportException When the recovery metadata is invalid for the signal
+     */
+    private function returnStandalonePageOutcome(
+        string $acceptKey, string $page, SignalDTO $signal, ?string $deliveryId = null, ?Closure $offered = null, ?int $sourceId = null,
+        ?PeerPageAdmission $pageAdmission = null, ?Closure $admissionCurrent = null,
+        bool $trackedReturn = false,
+    ): Generator {
+        $pages = $this->pendingPageIndex();
+        $resume = fn (): Generator => $this->returnStandalonePageOutcome(
+            $acceptKey, $page, $signal, $deliveryId, $offered, $sourceId, $pageAdmission, $admissionCurrent, $trackedReturn,
+        );
+        $blocked = false;
+        $current = static function () use ($pages, $sourceId, $acceptKey, $page, $resume, &$blocked, $pageAdmission, $admissionCurrent): bool {
+            if ($blocked || ($pageAdmission !== null && $pageAdmission->session->session->endReason() !== null)
+                || ($admissionCurrent !== null && !$admissionCurrent())) {
+                return false;
+            }
+            if ($sourceId === null) {
+                return true;
+            }
+            $pending = $pages->candidate($sourceId);
+            if ($pending === null) {
+                return false;
+            }
+            $boundary = $pages->blockingNodeAddress($pending->nodeId, $sourceId);
+            if ($boundary !== null) {
+                $blocked = true;
+                $pages->deferRecoveryEffect($boundary, $acceptKey, $page, $resume, $pageAdmission?->session);
+                return false;
+            }
+            return true;
+        };
+        if (!$current()) {
+            return;
+        }
         yield from $this->signalDispatcher()->terminalPageRecoveryDelivery(
-            $this->findPeerServer(), self::terminalPageRecoverySignal($acceptKey, $page, $params), $acceptKey, $deliveryId,
+            $this->findPeerServer(), $signal, $acceptKey, $deliveryId,
+            static function (?string $nodeId) use (
+                $pages, $acceptKey, $page, $resume, $current, $admissionCurrent, $pageAdmission, $trackedReturn,
+            ): void {
+                if ($current()) {
+                    $pages->deferPeerRecoveryEffect(
+                        $nodeId, $acceptKey, $page, $resume, $admissionCurrent !== null && !$trackedReturn ? $pageAdmission : null,
+                        $pageAdmission?->session,
+                    );
+                }
+            },
+            $offered,
+            $current,
+            $pageAdmission,
         );
     }
 
@@ -13005,13 +15527,15 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $page Original request page
      * @param array<string, mixed> $params Original request params
      * @param ?string $deliveryId Correlation for a queued internal control, omitted from browser output
+     * @param ?PendingPageRecoverySource $source Original address when the control is returned by a serving master
      * @return SignalDTO Addressed control with its ordinary browser payload
      * @throws InvalidFormatException When the recovery parameters are malformed
      * @throws InvalidArgumentException When the recovery signal cannot be named
      */
-    private static function terminalPageRecoverySignal(string $acceptKey, string $page, array $params, ?string $deliveryId = null): SignalDTO
-    {
-        return new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+    private static function terminalPageRecoverySignal(
+        string $acceptKey, string $page, array $params, ?string $deliveryId = null, ?PendingPageRecoverySource $source = null,
+    ): SignalDTO {
+        return new SignalDTO($source ?? new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
             new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
             new WebSocketSignalData(new PageResubscribeSignalData($page, $params), targetAcceptKey: $acceptKey),
             $deliveryId === null ? [] : [WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $deliveryId]);
@@ -13164,29 +15688,56 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?BrowserDeliveryTarget $target Exact bounded lookup result for this signal
      * @param DeliveryFrame $message Shared application frame
      * @param ?WebSocketDestination $destination Original subscription guard, if any
-     * @return Generator<int, void> One O(1) target-lifetime check and at most one send
+     * @return Generator<int, void> Bounded exact-socket checks and admission of the original frame
      */
     private function walkTargetClientFrame(
         SignalDispatch $dispatch, ?BrowserDeliveryTarget $target, DeliveryFrame $message, ?WebSocketDestination $destination,
     ): Generator {
         yield;
-        $client = $target?->getClient();
-        if ($client === null || ($destination !== null && !Hilos::$sr->isCurrentClientDestination($destination))) {
-            return;
-        }
-        $source = $dispatch->getSignal()?->signalSource;
-        if ($source instanceof PageRerouteRefusalSource) {
-            $registration = $source->currentRegistration($client->acceptKey);
-            if ($registration?->socketDeliveryId === null
-                || !$client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId)) {
+        $signal = $dispatch->getSignal();
+        $source = $signal?->signalSource;
+        $canRetry = $source instanceof PendingPageRefusalSource || $source instanceof PageRerouteRefusalSource;
+        while (true) {
+            $client = $target?->getClient();
+            if ($client === null || ($destination !== null && !Hilos::$sr->isCurrentClientDestination($destination))
+                || ($signal !== null && Hilos::$sr?->isSignalApplicable($signal) === false)
+                || ($source instanceof PendingPageRefusalSource && !$source->isCurrent())) {
                 return;
             }
-            $message = $message->withPageScope($registration->socketDeliveryId, $source);
-        }
-        try {
-            $client->sendDeliveryFrame($message);
-        } catch (Throwable $failure) {
-            Logger::error("Failed to send message to acceptKey {$client->acceptKey}: " . $failure->getMessage());
+            $frame = $message;
+            if ($source instanceof PageRerouteRefusalSource) {
+                $registration = $source->currentRegistration($client->acceptKey);
+                if ($registration?->socketDeliveryId === null
+                    || !$client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId)) {
+                    return;
+                }
+                $frame = $message->withPageScope($registration->socketDeliveryId, $source);
+            }
+            try {
+                if ($source instanceof PendingPageRefusalSource || $source instanceof PageRerouteRefusalSource) {
+                    if ($client->admitDeliveryFrame($frame) === BrowserDeliveryAdmission::Ended) {
+                        if ($source instanceof PendingPageRefusalSource) {
+                            $source->complete();
+                        }
+                        return;
+                    }
+                } else {
+                    $client->sendDeliveryFrame($frame);
+                }
+            } catch (Throwable $failure) {
+                Logger::error("Failed to send message to acceptKey {$client->acceptKey}: " . $failure->getMessage());
+                if (!$canRetry || !$failure instanceof InvalidFormatException) {
+                    return;
+                }
+                $canRetry = false;
+                yield;
+                continue;
+            }
+            if ($source instanceof PendingPageRefusalSource) {
+                $source->admitError();
+            }
+            $this->releaseRefusedPageHandoff($dispatch, $client);
+            return;
         }
     }
 
@@ -13751,6 +16302,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $page Next page
      * @param ?PageAgentAddress $address Next resolved page owner
      * @param bool $releaseSameOwner Whether a new token retires the old one at the same logical agent
+     * @param ?Closure(): Generator<int, void, mixed, bool> $nodeRerouteCurrent Exact node reroute authority, including its own settlement
      * @return Generator<int, void, void, PageSubscriptionContext> Original context, including an abandoned lifetime
      * @throws EnvException When the old-owner placement reads invalid cluster configuration
      * @throws InvalidArgumentException When its unsubscribe cannot be named
@@ -13762,11 +16314,14 @@ abstract class DaemonManager extends BaseManager implements
         string $page,
         ?PageAgentAddress $address,
         bool $releaseSameOwner = false,
+        ?Closure $nodeRerouteCurrent = null,
     ): Generator {
         yield;
-        $previous = $original->subscription;
+        $previous = $nodeRerouteCurrent === null
+            ? ($original->isCurrent() ? $original->subscription : null)
+            : $original->currentRecoveryRegistration();
         $previousAgent = $previous === null ? null : $original->router->pageServingAgent($previous);
-        if (!$original->isCurrent() || $previousAgent === null) {
+        if ($previousAgent === null || ($nodeRerouteCurrent !== null && !(yield from $nodeRerouteCurrent()))) {
             return $original;
         }
 
@@ -13780,11 +16335,14 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         if ($previous->deliveryId !== null) {
-            $pending = $this->pendingPageIndex()->get($original->acceptKey, $previous->deliveryId);
+            $pages = $this->pendingPageIndex();
+            $pending = $pages->get($original->acceptKey, $previous->deliveryId);
+            $sourceId = $pending === null || $nodeRerouteCurrent === null ? null : $pages->sourceId($pending);
+            $releasePending = $pending !== null && ($sourceId === null || !$pages->hasNodeRefusal($sourceId));
             if ($pending?->handoff
                 || $original->router->pageAgentIndexRoute($previous->page)?->source?->followsConnectionIdentity() === true) {
                 $nodeId = $pending?->handoff ? $pending->nodeId : $previous->handoffServingNode;
-                if ($nodeId !== null && $pending !== null) {
+                if ($nodeId !== null && $releasePending) {
                     $this->settlePendingPageDelivery($pending);
                 }
                 $this->sendPageHandoffRelease(
@@ -13797,15 +16355,15 @@ abstract class DaemonManager extends BaseManager implements
                 );
                 return $original;
             }
-            if ($pending !== null) {
+            if ($releasePending) {
                 $this->settlePendingPageDelivery($pending);
             }
-        } else {
+        } elseif ($nodeRerouteCurrent === null) {
             yield from $this->whileSubscriptionCurrent($original,
                 $this->pendingPageRecovery($dispatch, acceptKey: $original->acceptKey, page: $previous->page));
         }
         $workerServer = $this->findWorkerServer();
-        if (!$original->isCurrent() || $workerServer === null) {
+        if ($workerServer === null || ($nodeRerouteCurrent === null ? !$original->isCurrent() : !(yield from $nodeRerouteCurrent()))) {
             return $original;
         }
 
@@ -13815,7 +16373,7 @@ abstract class DaemonManager extends BaseManager implements
             $this->findPeerServer(),
             $original->router->placeAgentDestination($previousAgent),
             $this->pageHandoffRelease($original->acceptKey, $previous->page, $previous->deliveryId),
-        ));
+        ), $nodeRerouteCurrent);
         return $original;
     }
 
@@ -13825,13 +16383,14 @@ abstract class DaemonManager extends BaseManager implements
      *
      * @param PageSubscriptionContext $original Exact original subscription lifetime
      * @param Generator<int, void> $work Existing bounded recovery or delivery continuation
+     * @param ?Closure(): Generator<int, void, mixed, bool> $nodeRerouteCurrent Whether a node reroute can still run after settlement
      * @return Generator<int, void> Physical steps while the original routing lifetime still holds
      */
-    private function whileSubscriptionCurrent(PageSubscriptionContext $original, Generator $work): Generator
+    private function whileSubscriptionCurrent(PageSubscriptionContext $original, Generator $work, ?Closure $nodeRerouteCurrent = null): Generator
     {
-        while ($original->isCurrent() && $work->valid()) {
+        while (($nodeRerouteCurrent === null ? $original->isCurrent() : (yield from $nodeRerouteCurrent())) && $work->valid()) {
             yield;
-            if (!$original->isCurrent()) {
+            if ($nodeRerouteCurrent === null ? !$original->isCurrent() : !(yield from $nodeRerouteCurrent())) {
                 return;
             }
             $work->next();
@@ -14321,7 +16880,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param AgentAddressedDestination $destination Agent to reach, already placed
      * @param SignalDTO $signal Signal to deliver
      * @return AgentDeliveryOutcome Delivered, or the reason it reached nobody
-     * @throws Throwable When canceling stale group authority encounters a disposal failure
+     * @throws Throwable When canceling stale group authority or addressing an agent fails
      */
     protected function deliverToAgentDestination(
         SignalDispatch $dispatch,
@@ -14363,7 +16922,22 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         if ($destination instanceof RemoteAgentDestination) {
+            $relay = $dispatch->release?->recovery !== null && $dispatch->release->localOnly;
+            if ($relay && $signal->signalSource instanceof PeerPageRequestSource) {
+                $request = PageDeliveryRefusal::forSignal($signal);
+                $pages = $this->pendingPageIndex();
+                $original = $request?->deliveryId === null ? null : $pages->get($request->acceptKey, $request->deliveryId);
+                if ($original?->pageAdmission === $signal->signalSource->admission && $original->nodeId === null) {
+                    // The addressed relay would only ask the socket to recover. The original serving registration owns that return.
+                    $sourceId = $pages->sourceId($original);
+                    if ($sourceId !== null) {
+                        $this->queueOrdinaryPageRecoveryReturn($pages, $sourceId);
+                        return AgentDeliveryOutcome::Delivered;
+                    }
+                }
+            }
             $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
+            $dispatch->remotePageRefusalSourceId = $pending === null ? null : $this->pendingPageIndex()->sourceId($pending);
             $reportsOutcome = $dispatch->peerReply !== null || ($signal->localSend !== null && SignalDelivery::confirms($signal)
                 && $this->localSignalSender($signal, $dispatch->release?->localOnly ?? false) !== null);
             if ($mesh === null) {
@@ -14375,7 +16949,6 @@ abstract class DaemonManager extends BaseManager implements
                 return AgentDeliveryOutcome::RemoteUnreachable;
             }
 
-            $relay = $dispatch->release?->recovery !== null && $dispatch->release->localOnly;
             $relayOrder = $relay && $pending?->handoff
                 ? Hilos::$cluster?->placement()?->confirmedWorkerOrder($pending->agentId, $destination->nodeId) : null;
             $prepared = $this->recheckActionProofForSend($dispatch, $signal, $relay);
@@ -14396,10 +16969,37 @@ abstract class DaemonManager extends BaseManager implements
             $outbound = Hilos::$sr->offerAgentSend($outbound, $agentId);
             $onOutcome = !$dispatch->linkBoundUpload && PeerRequestWire::confirmsSignal($outbound)
                 ? $this->peerSignalOutcome($dispatch, $destination, $outbound) : null;
-            $delivered = $mesh->sendSignalToNode(
-                $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                placementRecoveryRelay: $relay, onOutcome: $onOutcome,
-            );
+            $sourceId = $dispatch->remotePageRefusalSourceId;
+            $refusal = $relay && $pending !== null && $sourceId !== null && $mesh instanceof PeerServer
+                ? PageDeliveryRefusal::forSignal($outbound) : null;
+            if ($refusal !== null) {
+                $pages = $this->pendingPageIndex();
+                $reply = new PeerFrameReply(
+                    PeerSignalDTO::MESSAGE_TYPE,
+                    fn () => $this->queueTrackedPageRefusal($pages, $sourceId, $refusal),
+                    static function () use ($pages, $sourceId, $pending): void {
+                        if ($pages->candidate($sourceId) === $pending) {
+                            $pages->remove($pending->acceptKey, $pending->deliveryId);
+                        }
+                    },
+                );
+                $admission = $mesh->sendPageRelayToNode(
+                    $destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound, $reply,
+                    static fn (): bool => $pages->candidate($sourceId) === $pending && !$pages->holdsNodeRecovery($pending),
+                );
+                if ($admission === PeerSendAdmission::Refused) {
+                    return AgentDeliveryOutcome::RemoteUnreachable;
+                }
+                $dispatch->peerReply?->finishSignalWait();
+                return AgentDeliveryOutcome::Delivered;
+            }
+            $admission = !$relay && $mesh instanceof PeerServer
+                ? $this->capturePageReturnAdmission($dispatch, $mesh, $destination, $outbound) : null;
+            $delivered = $admission === null
+                ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
+                    placementRecoveryRelay: $relay, onOutcome: $onOutcome)
+                : $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
+                    onOutcome: $onOutcome, pageAdmission: $admission->peer);
             if (!$delivered) {
                 if (!$reportsOutcome) {
                     SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signalType}/{$signalName}"
@@ -14414,9 +17014,13 @@ abstract class DaemonManager extends BaseManager implements
                 $dispatch->peerReply?->admitSignal();
             }
             $dispatch->peerReply?->finishSignalWait();
-            if ($relay && $pending !== null && $this->pendingPageIndex()->get($pending->acceptKey, $pending->deliveryId) === $pending) {
+            $pages = $this->pendingPageIndex();
+            if ($relay && $pending !== null && $dispatch->remotePageRefusalSourceId !== null
+                && $pages->candidate($dispatch->remotePageRefusalSourceId) === $pending
+                && !$pages->holdsNodeRecovery($pending)) {
                 // The peer accepted the relay. Both the serving node and an unwritten position answer the socket owner.
-                $this->pendingPageIndex()->remove($pending->acceptKey, $pending->deliveryId);
+                $pending->releasePeerRefusal?->__invoke();
+                $pages->remove($pending->acceptKey, $pending->deliveryId);
             }
             return AgentDeliveryOutcome::Delivered;
         }
@@ -14704,8 +17308,10 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
 
-        $this->trackPageDelivery($dispatch, $signal, $destination);
-        return $this->signalDispatcher()->parkSignalAgent($dispatch, $signal, $agentId, $workers, localOnly: $localOnly, recovery: $recovery);
+        $pending = $this->trackPageDelivery($dispatch, $signal, $destination);
+        return $this->signalDispatcher()->parkSignalAgent(
+            $dispatch, $signal, $agentId, $workers, localOnly: $localOnly, recovery: $recovery, selectedPage: $pending,
+        );
     }
 
     /**
@@ -15216,12 +17822,7 @@ abstract class DaemonManager extends BaseManager implements
      * parent::onNodeJoined() first. Runs on the daemon master loop, so it must stay
      * non-blocking.
      *
-     * Handing that node this one's RT state is NOT done here, though a node that has just come
-     * up needs it. A join is born of this node's own handshake (HIL-1059), but not of every one
-     * and not only of one: the handshake of a node that is already online - a duplicate link, or a
-     * session resumed after a cut - gives no join, and a join on a node announcing a new capability
-     * opens no new link. The hand-over belongs to the link, so see {@see handOverRtSnapshots()},
-     * which the transport calls off the handshake instead.
+     * RT hand-over follows the new session's source interest picture through {@see answerSourceInterest()}.
      *
      * @param ClusterNode $node Node that joined
      * @throws EventLoopException When a native placement deadline cannot be armed
@@ -15350,6 +17951,7 @@ abstract class DaemonManager extends BaseManager implements
         $this->leaderPageRecoveryWake = null;
         if ($this->leaderPageRecoveryBasisOwner?->get() !== $owner || $this->leaderPageRecoveryBasisRouter?->get() !== $router) {
             $this->leaderPageRecovery = null;
+            $this->leaderPageRecoveryAddresses = null;
             $this->leaderPageRecoveryRevision = null;
             $this->leaderPageRecoveryBasisOwner = $owner !== null ? WeakReference::create($owner) : null;
             $this->leaderPageRecoveryBasisRouter = $router !== null ? WeakReference::create($router) : null;
@@ -15407,11 +18009,15 @@ abstract class DaemonManager extends BaseManager implements
         if (!$leadership->hasQuorum() || $leader === null) {
             $this->leaderPageRecoveryRevision = null;
             $this->leaderPageRecovery = null;
+            $this->leaderPageRecoveryAddresses = null;
             return;
         }
 
         if ($leadership->epochRevision() !== $this->leaderPageRecoveryRevision) {
             $this->leaderPageRecoveryRevision = $leadership->epochRevision();
+            $pages = $this->pendingPageIndex();
+            $this->leaderPageRecoverySourceWatermark = $pages->sourceWatermark();
+            $this->leaderPageRecoveryAddresses = $pages->captureRegistrationAddresses();
             $this->leaderPageRecovery = $this->leaderPageRecoveryCandidates(
                 $this->findWebSocketServer()?->getClients() ?? [],
                 $router->pageSubscriptionRecords(),
@@ -15421,13 +18027,14 @@ abstract class DaemonManager extends BaseManager implements
         for ($examined = 0; $examined < self::LEADER_PAGE_RECOVERY_SOCKETS_PER_PASS; $examined++) {
             if ($this->leaderPageRecovery === null || !$this->leaderPageRecovery->valid()) {
                 $this->leaderPageRecovery = null;
+                $this->leaderPageRecoveryAddresses = null;
                 return;
             }
             $client = $this->leaderPageRecovery->key();
             $subscription = $this->leaderPageRecovery->current();
             $this->leaderPageRecovery->next();
             if (!$client instanceof WebSocketClient || $client->getSocket() === null || $client->shouldClose() || $subscription === null
-                || $router->pageSubscription($client->acceptKey) !== $subscription) {
+                || new PageSubscriptionContext($router, $client->acceptKey, $subscription)->currentRecoveryRegistration() === null) {
                 continue;
             }
 
@@ -15442,14 +18049,8 @@ abstract class DaemonManager extends BaseManager implements
                     continue;
                 }
 
-                $router->queueSignal(
-                    signalSource: new SignalSource(SignalSource::DAEMON),
-                    signalType: new SignalType(SignalTypeConstants::WS_USER),
-                    signalName: new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
-                    signalData: new WebSocketSignalData(
-                        data: new PageResubscribeSignalData($subscription->page, $subscription->params),
-                        targetAcceptKey: $client->acceptKey,
-                    ),
+                $this->queueLeaderPageRecovery(
+                    $router, $client, $subscription, $this->leaderPageRecoverySourceWatermark, $this->leaderPageRecoveryAddresses,
                 );
             } catch (Throwable $failure) {
                 $this->logException('Leader page recovery refused for ' . $client->acceptKey . ': ' . $failure->getMessage());
@@ -15460,7 +18061,302 @@ abstract class DaemonManager extends BaseManager implements
             $this->leaderPageRecoveryWork?->markReady();
         } else {
             $this->leaderPageRecovery = null;
+            $this->leaderPageRecoveryAddresses = null;
         }
+    }
+
+    /**
+     * @param SignalRouter $router Router of this leader epoch's original viewer
+     * @param WebSocketClient $client Socket captured by the epoch walk
+     * @param PageSubscription $subscription Exact registration selected by that walk
+     * @param int $sourceWatermark Last selected page address when this epoch walk began
+     * @param ?Closure(string, string, int): Generator<int, ?PendingPageRecoveryAddress> $addresses Original epoch addresses
+     * @throws InvalidFormatException When the recovery parameters are malformed
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     */
+    private function queueLeaderPageRecovery(
+        SignalRouter $router,
+        WebSocketClient $client,
+        PageSubscription $subscription,
+        int $sourceWatermark,
+        ?Closure $addresses = null,
+    ): void
+    {
+        $original = new PageSubscriptionContext($router, $client->acceptKey, $subscription);
+        $current = $this->pageRegistrationRecoveryGuard($original, $client);
+        if (!$current()) {
+            return;
+        }
+        $pages = $this->pendingPageIndex();
+        $addresses ??= $pages->captureRegistrationAddresses();
+        $candidates = $addresses($original->acceptKey, $subscription->page, $sourceWatermark);
+        if ($subscription->socketDeliveryId === null && $pages->last($original->acceptKey) === null && !$candidates->valid()) {
+            if (!$client->hasPendingDeliveries($subscription->page)) {
+                $this->queueCompletedPageRecovery($original, $current);
+            }
+            return;
+        }
+        $this->queueSignalEffectInDispatch(function (SignalDispatch $dispatch) use ($original, $current, $candidates): Generator {
+            $addresses = yield from self::capturePageRecoveryAddresses($candidates);
+            yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses);
+        }, null, defer: true);
+    }
+
+    /**
+     * @param PageSubscriptionContext $original Registration that owned the page at the recovery fact
+     * @param WebSocketClient $client Exact browser transport of that registration
+     * @return Closure(?PageSubscriptionContext=): bool Original identity with the original or explicitly rebound registration
+     */
+    private function pageRegistrationRecoveryGuard(PageSubscriptionContext $original, WebSocketClient $client): Closure
+    {
+        $socket = WeakReference::create($client);
+        $identity = $client->pageConnectionIdentity();
+        $freshness = $identity->handoff === null ? null : RtStaleness::retainFreshness(
+            $identity->handoff->collectionKey, $original->acceptKey, $this->agentManagerDaemon->rtReplicaOriginMap(),
+        );
+        return static function (?PageSubscriptionContext $bound = null) use ($original, $socket, $identity, $freshness): bool {
+            $client = $socket->get();
+            $registration = ($bound ?? $original)->currentRecoveryRegistration();
+            return $registration !== null && $client?->getSocket() !== null && !$client->shouldClose()
+                && ($registration->socketDeliveryId === null
+                    || $client->isCurrentPageSubscription($registration->page, $registration->socketDeliveryId))
+                && ($freshness?->isCurrent() ?? true) && $identity === $client->pageConnectionIdentity();
+        };
+    }
+
+    /**
+     * @param PageSubscriptionContext $original Open page whose earlier attempts have already completed
+     * @param Closure(): bool $current Original socket and registration guard
+     * @throws InvalidFormatException When the registered route is malformed
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     */
+    private function queueCompletedPageRecovery(PageSubscriptionContext $original, Closure $current): void
+    {
+        $registration = $original->currentRecoveryRegistration();
+        if ($registration === null) {
+            return;
+        }
+        $original->router->queueGuardedSignal(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
+            new WebSocketSignalData(new PageResubscribeSignalData($registration->page, $registration->params), $original->acceptKey),
+            fn (): bool => $current() && $this->pendingPageIndex()->last($original->acceptKey) === null,
+        );
+    }
+
+    /**
+     * @param Generator<int, ?PendingPageRecoveryAddress> $candidates Original finite page cohort
+     * @return Generator<int, void, mixed, array<int, PendingPageRecoveryAddress>> Original addresses only, by selected source
+     */
+    private static function capturePageRecoveryAddresses(Generator $candidates): Generator
+    {
+        $addresses = [];
+        foreach ($candidates as $address) {
+            if ($address !== null) {
+                $addresses[$address->sourceId] = $address;
+            }
+            yield;
+        }
+        return $addresses;
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original recovery effect or the wake that released it
+     * @param PageSubscriptionContext $original Original open page
+     * @param Closure(?PageSubscriptionContext=): bool $current Original socket and identity guard, including after the bind
+     * @param array<int, PendingPageRecoveryAddress> $addresses Attempts selected when the recovery was requested
+     * @param ?Closure(SignalDispatch): Generator<int, void> $resume Membership continuation when recovery is part of a bind
+     * @param ?PageAgentAddress $bind New owner to bind in the same turn as the socket effect
+     * @param ?Closure(): Generator<int, void, mixed, bool> $admits Admission shared with a previous owner release
+     * @return Generator<int, void> Exact attempt settlements and one whole route for the surviving registration
+     * @throws Throwable When original attempt settlement or browser delivery fails
+     * @param bool $stopped Whether the control must also precede any post-stop update
+     */
+    private function recoverPageRegistration(
+        SignalDispatch $dispatch,
+        PageSubscriptionContext $original,
+        Closure $current,
+        array $addresses,
+        ?Closure $resume = null,
+        ?PageAgentAddress $bind = null,
+        ?Closure $admits = null,
+        bool $stopped = false,
+    ): Generator {
+        $resume ??= fn (SignalDispatch $effect): Generator => $this->recoverPageRegistration(
+            $effect, $original, $current, $addresses, bind: $bind, stopped: $stopped,
+        );
+        yield from $this->resolveSignalEffectClient($dispatch, $original->acceptKey);
+        $admits ??= $this->pageRegistrationRecoveryAdmission($original, $current, $addresses, $resume);
+        if (!(yield from $admits())) {
+            return;
+        }
+        $client = $this->deliveryClient($dispatch, $original->acceptKey);
+        $registration = $original->currentRecoveryRegistration();
+        if ($client === null || $registration === null || ($bind !== null
+            && $bind != $this->settledPageAgentAddress($registration->page, $original->acceptKey, $registration->params))) {
+            return;
+        }
+        $pages = $this->pendingPageIndex();
+        $latest = null;
+        foreach ($addresses as $address) {
+            yield;
+            if (!(yield from $admits())) {
+                return;
+            }
+            if ($client->isLatestPageDelivery($address->deliveryId)) {
+                $latest = $address->deliveryId;
+            }
+            $pending = $pages->candidate($address->sourceId);
+            if ($pending === null || $pages->hasNodeRefusal($address->sourceId)) {
+                continue;
+            }
+            $request = $client->pendingPageDeliveryRequest($registration->page, $address->deliveryId);
+            if ($request !== null && self::samePageParams($request->params, $pending->params)) {
+                $client->cancelDelivery($registration->page, $address->deliveryId);
+            }
+            if ($pages->candidate($address->sourceId) === $pending) {
+                $this->settlePendingPageDelivery($pending);
+            }
+        }
+        if (!(yield from $admits())) {
+            return;
+        }
+        $registration = $original->currentRecoveryRegistration();
+        if ($registration === null
+            || ($stopped && ($registration !== $original->subscription || $client->hasPendingDeliveries($registration->page)))
+            || ($bind !== null && $bind != $this->settledPageAgentAddress($registration->page, $original->acceptKey, $registration->params))) {
+            return;
+        }
+        if ($bind !== null) {
+            $original->router->bindPageAgent($original->acceptKey, $registration->page, $bind->agentType, $bind->agentIndex, $bind->agentNode);
+        }
+        if ($registration->socketDeliveryId === null) {
+            $this->queueCompletedPageRecovery($original, $current);
+            return;
+        }
+        $bound = $original->router->pageSubscription($original->acceptKey);
+        $target = new PageSubscriptionContext($original->router, $original->acceptKey, $bound);
+        yield from $this->admitRegistrationRecoveryControl(
+            $target, WeakReference::create($client), static fn (): bool => $current($target), $addresses, $latest, $bind, $stopped,
+        );
+    }
+
+    /**
+     * @param PageSubscriptionContext $target Exact registration after the original cancellation and optional bind
+     * @param WeakReference<WebSocketClient> $socket Original physical connection
+     * @param Closure(): bool $current Original identity and exact registration after binding
+     * @param array<int, PendingPageRecoveryAddress> $addresses Attempts already canceled or settled by the original effect
+     * @param ?string $latest Latest original request when the cancellation was admitted
+     * @param ?PageAgentAddress $bind Serving address selected by this fact, if it bound the page
+     * @param bool $stopped Whether any subsequent update ends this stop control
+     * @param bool $revalidate Whether a failed enqueue waited on a subsequent freeze boundary
+     * @return Generator<int, void> One socket admission per portion, without repeating cancellation or the bind
+     * @throws InvalidArgumentException When the recovery signal cannot be named
+     * @throws InvalidStateException When the socket handshake is incomplete
+     * @throws EnvException When placement reads invalid cluster configuration
+     * @throws ClusterConfigurationException When a named-node route cannot read its local node
+     */
+    private function admitRegistrationRecoveryControl(
+        PageSubscriptionContext $target,
+        WeakReference $socket,
+        Closure $current,
+        array $addresses,
+        ?string $latest,
+        ?PageAgentAddress $bind,
+        bool $stopped,
+        bool $revalidate = false,
+    ): Generator {
+        if ($target->subscription?->socketDeliveryId === null || $socket->get() === null) {
+            return;
+        }
+        $resume = fn (): Generator => $this->admitRegistrationRecoveryControl(
+            $target, $socket, $current, $addresses, $latest, $bind, $stopped, revalidate: true,
+        );
+        $recheck = $this->pageRegistrationRecoveryAdmission($target, $current, $addresses, $resume);
+        if ($revalidate && !(yield from $recheck())) {
+            return;
+        }
+        while ($current() && ($client = $socket->get()) !== null) {
+            $registration = $target->currentRecoveryRegistration();
+            if ($registration === null
+                || ($stopped && ($registration !== $target->subscription || $client->hasPendingDeliveries($registration->page)))
+                || ($bind !== null && $bind != $this->settledPageAgentAddress($registration->page, $target->acceptKey, $registration->params))) {
+                return;
+            }
+            $message = $this->prepareSignalFrame(self::terminalPageRecoverySignal(
+                $target->acceptKey, $registration->page, $registration->params,
+            ));
+            if ($message === null) {
+                return;
+            }
+            try {
+                if ($latest === $registration->socketDeliveryId && $client->isLatestPageDelivery($latest)
+                    && !$client->hasPendingDeliveries($registration->page)) {
+                    $client->sendPageRecovery($registration->page, $latest, $message);
+                } else {
+                    $client->sendDeliveryFrame($message->withPageScope($registration->socketDeliveryId));
+                }
+                return;
+            } catch (InvalidFormatException $failure) {
+                Logger::error("Failed to prepare recovery for acceptKey {$target->acceptKey}: " . $failure->getMessage());
+                unset($client);
+                yield;
+            }
+            if (!(yield from $recheck())) {
+                return;
+            }
+        }
+    }
+
+    /**
+     * An admission proof survives ordinary replies. A new freeze or address selection
+     * invalidates the proof before the next physical step, which rechecks in portions.
+     *
+     * @param PageSubscriptionContext $original Original open page
+     * @param Closure(): bool $current Exact socket and registration guard
+     * @param array<int, PendingPageRecoveryAddress> $addresses Selected addresses captured with the fact
+     * @param Closure(SignalDispatch): Generator<int, void> $resume Exact registration effect to wake at the boundary's release
+     * @return Closure(): Generator<int, void, mixed, bool> Admission shared by the fact's physical steps
+     */
+    private function pageRegistrationRecoveryAdmission(
+        PageSubscriptionContext $original, Closure $current, array $addresses, Closure $resume,
+    ): Closure {
+        $pages = $this->pendingPageIndex();
+        $acceptKey = $original->acceptKey;
+        $page = $original->subscription->page;
+        $proof = null;
+        $blocked = false;
+        return static function () use ($pages, $acceptKey, $page, $current, $addresses, $resume, &$proof, &$blocked): Generator {
+            while (!$blocked && $current()) {
+                $revision = $pages->recoveryGuardRevision($acceptKey, $page);
+                if ($revision === $proof) {
+                    return true;
+                }
+                foreach ($addresses as $address) {
+                    yield;
+                    if (!$current()) {
+                        return false;
+                    }
+                    if ($pages->recoveryGuardRevision($acceptKey, $page) !== $revision) {
+                        continue 2;
+                    }
+                    $pending = $pages->get($acceptKey, $address->deliveryId);
+                    if ($address->replacedAt !== null || ($pending !== null && $pages->sourceId($pending) !== $address->sourceId)) {
+                        return false;
+                    }
+                    $boundary = $pages->blockingNodeAddress($address->nodeId, $address->sourceId);
+                    if ($boundary !== null) {
+                        $pages->deferRecoveryEffect($boundary, $acceptKey, $page, $resume);
+                        $blocked = true;
+                        return false;
+                    }
+                }
+                $proof = $revision;
+                return true;
+            }
+            return false;
+        };
     }
 
     /**
@@ -15493,8 +18389,12 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $candidates = $router->nodePageCandidates($nodeId);
+        $pages = $this->pendingPageIndex();
+        $watermark = $pages->sourceWatermark();
+        $addresses = $pages->captureRegistrationAddresses();
         $this->queueSignalEffectInDispatch(
-            fn(SignalDispatch $dispatch): Generator => $this->nodePageReroute($dispatch, $router, $nodeId, $candidates),
+            fn (SignalDispatch $dispatch): Generator =>
+                $this->nodePageReroute($dispatch, $router, $nodeId, $candidates, $watermark, $addresses),
             $origin,
         );
     }
@@ -15504,14 +18404,17 @@ abstract class DaemonManager extends BaseManager implements
      * @param SignalRouter $router Exact routing incarnation at the membership fact
      * @param string $nodeId Original requested node
      * @param Generator<int, int> $candidates Finite indexed subscription cohort, excluding future navigation
+     * @param int $watermark Last address at the membership fact
+     * @param Closure(string, string, int): Generator<int, ?PendingPageRecoveryAddress> $addresses Original membership addresses
      * @return Generator<int, void> Old-owner delivery, binding and fresh subscribe in that order
      */
-    private function nodePageReroute(SignalDispatch $dispatch, SignalRouter $router, string $nodeId, Generator $candidates): Generator
-    {
+    private function nodePageReroute(
+        SignalDispatch $dispatch, SignalRouter $router, string $nodeId, Generator $candidates, int $watermark, Closure $addresses,
+    ): Generator {
         yield;
         try {
             foreach ($candidates as $slot) {
-                yield from $this->nodePageRerouteCandidate($dispatch, $router, $nodeId, $slot);
+                yield from $this->nodePageRerouteCandidate($dispatch, $router, $nodeId, $slot, $watermark, $addresses);
             }
         } catch (EnvException | InvalidArgumentException | InvalidFormatException $failure) {
             Logger::error("Could not reroute pages for node {$nodeId}: {$failure->getMessage()}");
@@ -15521,47 +18424,92 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Candidate locals end before the next candidate's yield, including every early abandonment.
-     *
-     * @param SignalDispatch $dispatch Original delivery lifetime
-     * @param SignalRouter $router Original routing incarnation
+     * @param SignalDispatch $dispatch Original membership cursor
+     * @param SignalRouter $router Exact routing incarnation at the membership fact
      * @param string $nodeId Original requested node
-     * @param int $slot Original subscription slot
+     * @param int $slot Original slot, retired when the page is replaced or changes its requested node
+     * @param int $watermark Last address at the membership fact
+     * @param Closure(string, string, int): Generator<int, ?PendingPageRecoveryAddress> $addresses Original membership addresses
      * @return Generator<int, void> One original page's ordered owner change
-     * @throws EnvException When placement reads invalid cluster configuration
-     * @throws InvalidArgumentException When an old-owner unsubscribe cannot be named
-     * @throws InvalidFormatException When the recovery address is malformed
+     * @throws Throwable When exact recovery or release fails
      */
-    private function nodePageRerouteCandidate(SignalDispatch $dispatch, SignalRouter $router, string $nodeId, int $slot): Generator
-    {
-        yield;
+    private function nodePageRerouteCandidate(
+        SignalDispatch $dispatch, SignalRouter $router, string $nodeId, int $slot, int $watermark, Closure $addresses,
+    ): Generator {
         $acceptKey = $router->nodePageAcceptKey($slot, $nodeId);
         $subscription = $acceptKey === null ? null : $router->pageSubscription($acceptKey);
         if ($subscription === null || Hilos::$sr !== $router) {
+            yield;
             return;
         }
         $original = new PageSubscriptionContext($router, $acceptKey, $subscription);
+        $client = $this->deliveryClient($dispatch, $acceptKey);
+        if ($client === null) {
+            yield;
+            return;
+        }
+        $currentRegistration = $this->pageRegistrationRecoveryGuard($original, $client);
+        $current = static fn (?PageSubscriptionContext $bound = null): bool =>
+            $router->nodePageAcceptKey($slot, $nodeId) === $acceptKey && $currentRegistration($bound);
+        yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
+        if ($this->deliveryClient($dispatch, $acceptKey) !== $client || !$current()) {
+            return;
+        }
+        $originalAddresses = yield from self::capturePageRecoveryAddresses($addresses($acceptKey, $subscription->page, $watermark));
+        yield from $this->rerouteNodePage($dispatch, $original, $current, $originalAddresses);
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original membership or completed-freeze cursor
+     * @param PageSubscriptionContext $original Registration to move
+     * @param Closure(?PageSubscriptionContext=): bool $current Original socket and identity guard, including after the bind
+     * @param array<int, PendingPageRecoveryAddress> $addresses Original attempts, even if they have completed
+     * @return Generator<int, void> Exact former-owner release and current binding change
+     * @throws Throwable When exact recovery or release fails
+     */
+    private function rerouteNodePage(SignalDispatch $dispatch, PageSubscriptionContext $original, Closure $current, array $addresses): Generator
+    {
+        $router = $original->router;
+        $acceptKey = $original->acceptKey;
+        $resume = fn (SignalDispatch $effect): Generator => $this->rerouteNodePage($effect, $original, $current, $addresses);
+        $admits = $this->pageRegistrationRecoveryAdmission($original, $current, $addresses, $resume);
+        if (!(yield from $admits())) {
+            return;
+        }
+        $subscription = $original->currentRecoveryRegistration();
+        if ($subscription === null) {
+            return;
+        }
         $page = $subscription->page;
         $address = $this->settledPageAgentAddress($page, $acceptKey, $subscription->params);
         $previous = $router->pageServingAgent($subscription);
         $next = $address === null ? null : $router->pageServingAgent(new PageSubscription(
             $page, [], $address->agentType, $address->agentIndex, $address->agentNode,
         ));
-        if ($address === null || $next === null || ($previous !== null && self::samePageAgent($previous, $next))) {
+        if ($address === null || $next === null) {
             return;
         }
-        $wasPending = $this->pendingPageIndex()->hasPage($acceptKey, $page);
-        if (!$original->isCurrent()) {
+        if ($previous !== null && self::samePageAgent($previous, $next)) {
+            if ($addresses !== []) {
+                yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses, $resume, admits: $admits);
+            }
             return;
         }
-        yield from $this->replacedPageDelivery($dispatch, $original, $page, $address);
-        if (!$original->isCurrent()) {
+
+        $release = new PageSubscriptionContext($router, $acceptKey, $subscription);
+        yield from $this->replacedPageDelivery($dispatch, $release, $page, $address, nodeRerouteCurrent: $admits);
+        if (!(yield from $admits())) {
+            return;
+        }
+        $subscription = $original->currentRecoveryRegistration();
+        if ($subscription === null || $address != $this->settledPageAgentAddress($page, $acceptKey, $subscription->params)) {
+            return;
+        }
+        if ($addresses !== []) {
+            yield from $this->recoverPageRegistration($dispatch, $original, $current, $addresses, $resume, $address, $admits);
             return;
         }
         $router->bindPageAgent($acceptKey, $page, $address->agentType, $address->agentIndex, $address->agentNode);
-        if ($wasPending) {
-            return;
-        }
         $workerServer = $this->findWorkerServer();
         if ($workerServer === null) {
             return;

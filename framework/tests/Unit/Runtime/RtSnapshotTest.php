@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Runtime;
 
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
@@ -240,6 +241,10 @@ final class RtSnapshotTest extends TestCase
         unset($context);
         $this->assertNull($weakContext->get());
         $this->assertNull($weakSets->get());
+        $this->assertNotNull($weakState->get());
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         $this->assertNull($weakState->get());
         $this->assertFalse($read->isCurrent());
         $this->assertSame(['a'], $first->ids);

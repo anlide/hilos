@@ -195,6 +195,16 @@ a fact that has one owner.
   may become leader and needs the claims at once, and a slave needs to know
   its leader. An addressed topic has one recipient per picture.
 
+The master publishes `source_interest` as one versioned pair of RT and DB
+collection lists. A new session receives the whole picture. Each change
+replaces both lists together. The source FIFO prepares and applies the version
+in portions under the exact sending session. The first subscription addresses
+its collections in the same FIFO before sending the picture, with a barrier
+for first worker snapshots until addressing finishes. A gap leaves the copy
+stale and removes both halves of the session's reader filter until a fresh
+session starts.
+Workers still report their interest to the master over IPC as `source_interest`.
+
 The master publishes `rt_claims` from its immutable local source reports.
 Its first known picture includes the empty list. Each change replaces the
 owner's whole list. A fresh session takes its snapshot after membership and
@@ -453,10 +463,13 @@ ceiling. Received worker debt stays charged until settlement.
   content differs. Replay leaves already accepted versions alone and applies
   missing versions to the same copy in order. Those changes can update the
   registry independently of the entry supplied by the handshake.
-  The browser connections copy also stays with its session. Placement, interest
-  and RT snapshots still follow the handshake after a cut. Each node re-reads
-  its database copies once per session, after the first full hand-over. A
-  session that ends before then re-reads nothing.
+  The browser connections and source interest copies also stay with the
+  session, along with its queued RT snapshots and their answers. Placement
+  still follows the handshake after a cut. Each node re-reads its database
+  copies once per session, after its initial interest picture is admitted
+  and the current writer completes the other hand-overs. A replacement can
+  finish an interrupted hand-over on the same session. A session that ends
+  before then re-reads nothing.
 - An addressed send uses the active link. If the route was cut or replaced,
   numbered control can still enter the original live node session. A replacement
   writer puts the frame through its usual RT ordering. Between connections,
@@ -579,6 +592,9 @@ A fresh session offered by the other peer records an end that happened there.
   stale, marks it offline, tells the membership observers and takes the fast
   path of the election. The observers of a node that announced its own leave
   are not told twice; the rest still follows.
+- Source interest and its reader filter are withdrawn for the ended session.
+  The receiver freezes that generation's replicas before clearing its
+  outstanding confirmations and repair coordinates.
 - A cut link by itself is none of that: the node stays online and its agents
   stay where they are until the session ends. A follower that lost its link to
   the leader still starts an election on its ordinary election timer; only the
@@ -661,12 +677,16 @@ nothing at all.
   told, as on a cut. An upload outlives a change of link only once it is a
   stream of its own
   (not in the code yet — HIL-2382).
-- An RT hand-over walk that lost its session drops the rest and writes nothing
-  down (`DaemonManager::sendRtSnapshotsToNode()`). A node that announces its
-  interest again on a replacement is answered as on an ordinary announcement.
-- The interest announcement is still sent again on the replacing link, until
-  what a node reads is a state topic
-  (not in the code yet — HIL-2377).
+- Source interest and addressed repair work can take snapshots and queue
+  their answers for the exact session while it has no writer. A replacement
+  resumes that work and keeps the accepted picture. A new session starts
+  again from the whole picture and serves the RT areas it names. A walk whose
+  session ends drops the rest.
+- An announced leave withdraws both live reader filters. A new ownership offer
+  needs live RT interest when the snapshot takes its place. An accepted version
+  or repair uses the exact session's retained interest and finishes preparing its
+  snapshots and answer in the same source FIFO turn. The same session's return
+  restores the live filters without repeating this work.
 - A fresh session — the peer's new start, or an agreement that ends the old
   session — still waits for the old link's close observers before its link
   works (`PeerLink::holdActivation()`); the verdict on the hello, and on the
@@ -731,7 +751,7 @@ checking that each returns a declaration with a list of distinct order groups.
 **The mark.** Some control frames are read against the receiver's copy of RT:
 a signal an agent sent right after its write must not be handled before that
 write is applied. Today a hand-written list decides which frames wait —
-`PeerLink::readsBehindRtWrites()`, thirteen types — and they wait in the
+`PeerLink::readsBehindRtWrites()` — and they wait in the
 session's RT stream behind the write itself (`PeerNodeSession::writeInTurn()`).
 
 - A frame that must be read after a write carries `after`: the number of the
@@ -761,18 +781,25 @@ session's RT stream behind the write itself (`PeerNodeSession::writeInTurn()`).
 - The hand-written list and the per-agent counters of waiting frames are gone
   (not in the code yet — HIL-2383).
 
-Which types carry the mark is decided here, from today's list of thirteen:
+The mark is settled for thirteen entries of the current list:
 
-- Nine types of today's list carry the mark: `peer_signal` (not its upload
+- Nine carry the mark: `peer_signal` (not its upload
   portion), `peer_command_reply`, `peer_page_access_reassess`,
   the `rt_claims` and `rt_claim_refusals` topics, `peer_source_interest_answered`,
   `peer_place_agent`, `peer_agent_status` and `peer_placement_report`
   (not in the code yet — HIL-2383).
 - The other four carry no mark. `peer_placement_query`,
-  `peer_topic_snapshot` and `peer_topic_change` rely on control-lane order for topics without the after-write mark;
-  `peer_request_outcome` carrying a `peer_placement_verdict` reply also carries
-  the reply's `agent` order group.
+  `peer_topic_snapshot` and `peer_topic_change` rely on control-lane order
+  for topics without the after-write mark. `peer_request_outcome` carrying
+  a `peer_placement_verdict` reply also carries the reply's `agent` order group
   (not in the code yet — HIL-2383).
+
+The `source_interest` topic declares state delivery in control, with neither
+`afterWrites` nor an order group. A `peer_rt_snapshot_query` takes its place
+in the accepting session's source FIFO after the interest picture. The
+current control path puts `peer_rt_replica_offer` behind preceding RT
+operations of the holder's session. The receiver applies the offer in its
+FIFO after those operations and checks that the holder's session still lives.
 
 The mark and the group of every type are in the table of
 [Delivery Class Of Every Message](#delivery-class-of-every-message).
@@ -1219,6 +1246,144 @@ The death of the worker running the start counts as a failure. The master
 answers the original frames as a host that went down, since retrying a start
 that killed one worker could kill the next (HIL-1040).
 
+## RT Snapshot Confirmation
+
+The master registers each snapshot attempt against the exact peer session
+and collection before admitting the interest frame or addressed repair.
+Its 30 monotonic seconds include time spent without a writer. One event-loop
+timer advances due attempts in portions, and answer handling checks the same
+deadline when the answer reaches the source FIFO.
+
+Expiry closes the attempt once. While the live session still owes confirmation,
+the copy stays incomplete. Its rows and still-current worker requests stay
+in place. The master withholds new worker snapshots, excludes the collection
+from holder queries and passes over offers for it. The consumer's five-second
+wait is independent. The master sends no separate IPC result on expiry.
+
+An exact late success can clear the missing confirmation after preceding
+snapshots are processed. Readiness follows when all remaining obligations
+are resolved. The original attempt keeps its timed-out outcome. An expired
+repair leaves its slot open for the next regular repair event. Its `repairId`
+can still resolve the copy until the slot takes a new repair. An older id
+cannot settle the new attempt. The exact session records its end on the same
+monotonic clock before departure observers run. A deadline reached before or
+at that moment records expiry. An earlier end records session end even when
+the timer runs before the cleanup reaches the attempt.
+
+The master freezes the ended generation's replicas before settling its copy
+obligations and recovering its pending pages. Receipt loss starts the freeze.
+The master captures the original worker slots. An outgoing admission or
+credit captures the worker link's finite loss tail, stream revision and
+queued thaw positions before taking further work. The link's ordinary RT
+share visits the captured losses and checks the current encoder's guards.
+Preparation visits original slots and cuts in portions. Identical bounded
+notices share their encoding across links. The master adds the effective marks to the unstarted
+cuts before attempting each notice. Those cuts keep their rows, announcements
+and positions.
+An independent incoming write and the outgoing FIFO can advance through a
+failed notice. A cut already started on the wire waits for its owed notice
+before sending more parts. A worker preserves notices that crossed the cut
+after its first part when publishing the snapshot.
+
+A confirming write crosses the worker stream before its thaw. A new loss
+mark follows that thaw for the affected rows. Published handover rows reserve
+their thaw before handing the confirming writes to the worker streams. The
+thaw admission reserves each original link's loss turn after the confirming
+write and thaw. The source FIFO places one loss visit per step. A later write
+can take its position while that turn is being prepared. A cut before the
+thaw keeps the marks for its own episode. At publication, the
+earliest mark in that episode wins. A delayed notice after a newer episode
+has already superseded it omits those rows.
+
+The departure completes only when its original worker visits have finished
+on their transports or those transports have left service. If the immediate
+retry fails, a timer cues the
+remaining visits in portions. A native arm refusal cues one finite fallback
+pass on that same source FIFO. If the timer still cannot arm, a later wake
+from an affected RT stream or the departure of its exact worker transport can
+cue another pass. The affected copies stay unavailable for a first
+remote-backed snapshot even when they were already confirmed. Completion
+settles only the departed generation's obligations and initial addressing on
+the source FIFO. A first-copy request checks its collection against a finite
+loss tail on that FIFO. A matching loss keeps it waiting until that exact debt
+closes. The freeze uses the ended session's node id even when the membership
+registry is unavailable.
+
+Loss-driven page effects wait for the freeze on the original selected address.
+Membership recovery, node binding changes, leader recovery, placement replay,
+and the refusal of an unwritten peer position check that address before acting.
+An attempt held by two departures stays with its original ledger until both
+freezes finish. A fresh address selection after a boundary can proceed. A
+replacement request, ordinary reply, or independent deadline can still retire
+its original attempt. The physical socket or peer admission rechecks that
+address after lookup. A live registration can still be owed one whole
+recovery after its original attempts finish. Its original source watermark
+bounds which attempts the effect can settle. A compatible update supplies
+current registered parameters at each enqueue attempt. A local rebind carries
+its original connection identity through any enqueue retry and freeze wait.
+A tracked refusal's error and completion keep the same logical socket-master
+session across a writer change or a gap in its location. Ending the session
+retires either phase still owed. Completion uses the ordinary peer frame.
+
+A partial RT publication that carries forward a fresh identity row leaves
+its return admission in force. Admission reads check the installed identity.
+Preparation observes the still-live identity before a later publication can
+restore a value. A withdrawal of confirmation ends the original admission
+even if a later thaw restores the row. Current RT lookups visit live insertions
+while staged reads retain removed positions. Each saved loss interval releases
+its checkpoint in portions when no active loss can read it. The shared backing
+also retires individual value intervals and removed positions when their last
+cut leaves.
+
+An enqueue refusal is visible to the session's waits as soon as the local
+result is known. Disposing of the affected waits stays portioned. A wait whose
+deadline preceded that result records expiry. A fresh physical attempt to send
+a previously refused initial picture starts a new wait even at the same topic
+version. Replay of a position the session already took keeps its original wait.
+The collection visit registers the same deadline under a full local claim.
+The local copy is available throughout the claim, and release exposes the
+original outstanding wait to readiness checks, including an expired first
+picture after repeated claims and releases.
+
+The first addressed holder query follows the new session's interest picture.
+The first-confirmation broadcast shares the addressed question's admission
+record and may ask even when the local copy has rows. An ordinary broadcast
+from a change of interest needs a locally empty collection. Each broadcast
+keeps its original cohort. A blocked slot retains the original reason. One
+ready pass takes it and rechecks the reading, rows, ownership, and exact
+session before sending. A new barrier returns the same cue to the slot.
+Admission wakes the portioned source FIFO. Withdrawing interest or ending the
+exact session retires its postponed cues.
+
+A full local claim makes the copy available to waiting readers. When that claim
+ends during a publication that added the collection, the original cohort still
+owes that version, including recipients whose answer carries an empty area.
+Already visited recipients keep the same wait and deadline. Independent repairs
+use the current claims picture and register their waits before the first send.
+The release keeps its first-copy barrier until the send cursor finishes under
+the accepted ownership. A superseded continuation withdraws its unsent repairs
+by their exact coordinate.
+A repair postponed until the recipient has admitted the collection rechecks its
+original claim against the exact session's current picture. Repairs from a row
+hold or an import cancellation also check that the current reading still
+requires a remote area.
+
+A first-copy worker request belongs to its local reading and worker
+subscription. Retiring a reader picture leaves requests for the next picture
+in place. A staged snapshot selects rows under one uninterrupted local claim
+basis for its collection. If that basis moves, the importer uses its normal
+cancellation and repair path.
+
+A known version gap ends postponed queries and repairs on that generation.
+Any missing confirmation still holds the copy. A new session starts with its
+own picture and obligations.
+
+An incoming query uses the exact session's reader interest at the query's
+position in the source FIFO. Its remaining origin groups can still be queued
+through leave and writer replacement while that session lives. Independent
+offers use the live reader filter. An offer is applied after preceding RT
+stream work and is still subject to the receiver's current copy and claims.
+
 ## A Node And Its Leader
 
 A master does not block —
@@ -1260,6 +1425,7 @@ guarantee that the old copy of an agent has stopped before a new one starts.
 | election timeout | 1.5–3 s | `CLUSTER_ELECTION_TIMEOUT_MIN_MS`, `CLUSTER_ELECTION_TIMEOUT_MAX_MS` | today |
 | leader heartbeat | 0.5 s | `CLUSTER_HEARTBEAT_INTERVAL_MS` | today |
 | default peer request deadline | 30 s | `PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS`, overridable by `requestDeadlineMs` | today |
+| master's RT interest or repair attempt, from registering the obligation | 30 s, monotonic | `PeerNodeSession::RT_SNAPSHOT_ANSWER_TIMEOUT_SECONDS` | today |
 | confirmed master-to-worker signal deadline | 30 s | `WorkerServer::AGENT_DELIVERY_TIMEOUT_MS` | today |
 | worker silence allowance, then SIGTERM to SIGKILL | 60 s, then 5 s | `MasterHeartbeat::STALE_SECONDS`, `MasterHeartbeat::STOP_GRACE_SECONDS` | today |
 
@@ -1336,11 +1502,12 @@ How a row is read:
   numbers none of their frames and carries none of them over to another link.
 
 Today the order behind RT writes is two lists in `PeerLink`:
-`readsBehindRtWrites()` names the nine types in the **`after`** column,
-`peer_placement_query`, and `peer_request_outcome` when it carries a
-`peer_placement_verdict` or `peer_agent_status` reply. Topic frames use their
-topic's after-write declaration. Membership and freeze also wait behind RT
-writes on the current queue.
+`readsBehindRtWrites()` covers the marked entries below, including
+`peer_rt_replica_offer`, and also `peer_placement_query` and
+`peer_request_outcome` when it carries a `peer_placement_verdict` or
+`peer_agent_status` reply. Topic frames use their topic's after-write
+declaration. Membership and freeze also wait behind RT writes on the current
+queue.
 `agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
 Restart, placement requests and placement replies. An outcome with a typed
 reply inherits that reply's after-write order and agent keys. An RT refusal snapshot
@@ -1412,13 +1579,13 @@ recovery.
 | `peer_upload_accepted` | the transfer is settled anyway when the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | `peer_upload_release` | the receiver holds the capacity until the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
 | **RT** | | | | | | |
-| `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. A cut does not take the node offline, and the handshake that resumes the session still hands snapshots over | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
-| `peer_rt_snapshot_query` | rows of unowned collections stay missing until the next handshake | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
-| `peer_rt_snapshot_request` | the collection is not asked again on this link; its hold and its stale mark stay | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
-| `peer_rt_replica_offer` | the rows stay missing until the next query | `state` — what a node reads | `control`, or `data` | yes in `control` | — | (not in the code yet — HIL-2377); the choice of mark or data lane (not in the code yet — HIL-2383) |
+| `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. A cut leaves the session and its accepted interest in place | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
+| `peer_rt_snapshot_query` | `nodeId` and `collectionKeys` ask for rows after the asker's interest picture is applied on the exact session | `state` — what a node reads | `control` | no | — | today |
+| `peer_rt_snapshot_request` | `nodeId`, `collectionKey` and `repairId` address the repair on the exact session. A refusal leaves the row marks in place | `state` — what a node reads | `control` | no | — | today |
+| `peer_rt_replica_offer` | `originNodeId`, `collectionKey` and `rows` carry the holder's offer behind the RT operations of its exact session | `state` — what a node reads | `control` today, or `data` | yes in `control` | — | today; the choice of mark or data lane (not in the code yet — HIL-2383) |
 | **Source interest** | | | | | | |
-| `peer_source_interest` | peers send this node no changes of the new collections, and its copy waits, until the link closes or is replaced | `state` — what a node reads | `control` | no | — | (not in the code yet — HIL-2377) |
-| `peer_source_interest_answered` | the copy stays awaited, and its workers get no first snapshot while the link lives | `state` — what a node reads | `control` | yes | — | (not in the code yet — HIL-2377) |
+| `peer_topic_snapshot` and `peer_topic_change` for `source_interest` | a new session starts with the whole picture. Consecutive versions replace `rtCollections` and `dbCollections` together. A gap makes the copy stale and withdraws its filter | `state` — what a node reads | `control` | no | — | today |
+| `peer_source_interest_answered` | `nodeId` with `version` and `refusedCollections`, or `nodeId` with `repairId` and `refused`, reports the exact session's disposition after its snapshots | `state` — what a node reads | `control` | yes | — | today |
 | **DB** | | | | | | |
 | `peer_db_sync` | session delivery. Copies are re-read after the first handshake that completes the session's hand-overs. A matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | today |
 | `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
@@ -1449,7 +1616,10 @@ Why a row stands as it does, where the row itself does not say:
   answering agent wrote before it is applied first. Workers
   re-decide `peer_page_access_reassess` against their RT copy, where who is
   behind a connection is a row. A node takes `peer_source_interest_answered`
-  as the word that every snapshot it is owed is already ahead of it.
+  as the disposition of an exact interest version or repair after its
+  snapshots. An offer also follows the holder's RT operations in the current
+  queue. Its `originNodeId` identifies the writer of the rows, while the
+  holder's session owns the offer and its place in the queue.
 - **Four entries of today's list read no RT.** `peer_placement_query`,
   `peer_topic_snapshot` and `peer_topic_change` for membership need their place among the orders of the same
   leader, not among writes: absence in a report judges an order only when the

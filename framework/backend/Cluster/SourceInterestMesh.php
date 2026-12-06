@@ -4,9 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Closure;
+use Generator;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
-use Hilos\Core\Daemon\RtCopyConfirmation;
+use Random\RandomException;
 
 /**
  * Outbound peer port a node tells the mesh what it reads through.
@@ -27,34 +31,11 @@ use Hilos\Core\Daemon\RtCopyConfirmation;
 interface SourceInterestMesh
 {
     /**
-     * Tells every peer which collections this node reads, replacing what it said before.
-     *
-     * Replacement and not a delta, for the reason a worker reports to its master the same way: a
-     * key the list stops naming is a key this node stopped reading, and a mesh merging the two
-     * reports would go on sending frames for it until the node died.
-     *
-     * Both kinds travel in the one announcement, because both are read off the one map at the
-     * one moment: two frames would have to be kept in agreement with each other, and they move
-     * on the same events anyway.
-     *
-     * The announcement carries its number, and every node it is written to answers it behind the
-     * snapshots it owes this node; the copy of a collection the announcement adds waits for those
-     * answers ({@see RtCopyConfirmation}).
-     *
-     * @param list<string> $rtCollections RT collections the processes of this node read
-     * @param list<string> $dbCollections DB collections the processes of this node read
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nodes the announcement is written to
+     * @param SourceInterestPicture $picture Replacement for both collection lists
+     * @param Closure(?int): void $begin Registers the version before addressing begins, null when unchanged
+     * @param Closure(int): (void|Generator<int, void>) $complete Releases the barrier after every original recipient was visited
+     * @throws ClusterException When the interest topic cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function announceSourceInterest(array $rtCollections, array $dbCollections, int $announcement): array;
-
-    /**
-     * Tells every peer once more what this node announced last, under a new number: nothing it reads
-     * changed, and a node it reaches answers the number behind whatever it owes this node by then - a
-     * snapshot this node asked it for again before ({@see RtCopyConfirmation::reopen()}).
-     *
-     * @param int $announcement Number of the announcement
-     * @return list<string> Nodes the announcement is written to
-     */
-    public function reannounceSourceInterest(int $announcement): array;
+    public function announceSourceInterest(SourceInterestPicture $picture, Closure $begin, Closure $complete): void;
 }

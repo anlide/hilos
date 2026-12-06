@@ -296,6 +296,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** Logical bytes a staged snapshot generation asks of the stream's share for each unit of work */
     private const int RT_SNAPSHOT_BYTES_PER_WORK = 4096;
 
+    /** @var int Freshness ids recorded for browser notification in one visit */
+    private const int RT_SNAPSHOT_STALENESS_NOTICE_ROWS = 64;
+
     /** Worker index assigned by the daemon supervisor. */
     protected int $workerIndex;
 
@@ -630,6 +633,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     if (!$this->daemonClient->isConnected()) {
                         $this->logError("Connection to daemon lost: " . $e->getMessage());
                         $this->shouldExit = true;
+                        $this->retireDaemonRtStream();
                         break;
                     }
                     $this->logError("Daemon client error: " . $e->getMessage());
@@ -839,7 +843,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             || (Hilos::$sr?->hasQueuedSignals() ?? false)
             || (Hilos::$ac?->hasPendingData() ?? false)
             || WorkerTickFailureLog::hasPendingWindows()
-            || RtRowArena::process()->hasPendingRetirement()) {
+            || RtNativeRetirement::processHasPending()) {
             return $shortDeadline;
         }
         foreach ($this->pageSignalRouters as $router) {
@@ -949,6 +953,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($this->daemonClient !== null && $this->daemonClient->isConnectionLost()) {
             Logger::info("Worker #{$this->workerIndex}: daemon connection closed, worker exits");
             $this->shouldExit = true;
+            $this->retireDaemonRtStream();
             return;
         }
 
@@ -1821,6 +1826,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->wakePageHandoff($data->collectionKey, $stateId);
             }
         } else {
+            $this->rtSyncStream?->noteReceivedFreeze($data->collectionKey, $data->stateIds, $data->since);
             RtStaleness::mark($data->collectionKey, $data->stateIds, $data->since);
             $this->markUnconfirmedPageDeliveries($data->collectionKey, $data->stateIds);
         }
@@ -2472,9 +2478,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 $this->rtWork->beginPass();
                 $this->rtStreamOwed = $this->rtSyncStream?->pump($this->rtWork->budget(RtWorkLane::Ordinary)) ?? false;
                 $this->advanceRtCopyDrops($this->rtWork->budget(RtWorkLane::Snapshot));
-                RtRowArena::process()->advanceRetirement($this->rtWork->budget(RtWorkLane::Retire));
+                RtNativeRetirement::advanceProcessShare($this->rtWork->budget(RtWorkLane::Retire));
             } while (($this->rtPassAgain || $this->hasRtPassWork()) && hrtime(true) < $deadline);
-            $this->rtRetireOwed = RtRowArena::process()->hasPendingRetirement();
+            $this->rtRetireOwed = RtNativeRetirement::processHasPending();
         } finally {
             $this->rtPassRunning = false;
         }
@@ -2486,7 +2492,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function hasRtPassWork(): bool
     {
-        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== [] || RtRowArena::process()->hasPendingRetirement();
+        return $this->rtPassAgain || $this->rtStreamOwed || $this->rtCopyDrops !== [] || RtNativeRetirement::processHasPending();
     }
 
     /**
@@ -2555,7 +2561,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private function nextDaemonMessage(): ?WorkerDTO
     {
         while (true) {
-            if ($this->heldForRtSyncStream !== [] && $this->rtSyncStream?->isReading() !== true) {
+            $held = $this->heldForRtSyncStream[0] ?? null;
+            // A parked freeze goes through once the parts and thaws ahead of it have been handed
+            // on. An open snapshot can still need that notice before the master sends more parts.
+            if ($held !== null && ($this->rtSyncStream?->isReading() !== true
+                || ($held instanceof WorkerRtStalenessMessageDTO && $held->since !== null))) {
                 return array_shift($this->heldForRtSyncStream);
             }
             $message = $this->daemonClient?->getNextMessage();
@@ -2574,7 +2584,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * written after it: that operation is not the one the held frame waits for. A frame naming an agent a waiting frame names
      * waits too, so within one agent the order of arrival stays the order of handling (HIL-1012): a stop handled
      * ahead of a signal sent before it would leave the signal no agent to reach. A row's freeze waits behind a
-     * waiting thaw of its collection the same way: handled ahead of it, the freeze would be undone by it. The other
+     * waiting thaw of its collection and behind any parked part, so a snapshot receives its notice at the
+     * position the master sent it. The other
      * frames - DB sync, source readiness, control frames, the stream's answers - are handled at once.
      *
      * @param WorkerDTO $message Frame just taken from the daemon queue
@@ -2593,7 +2604,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         if ($message instanceof WorkerRtStalenessMessageDTO) {
             foreach ($this->heldForRtSyncStream as $held) {
-                if ($held instanceof WorkerRtStalenessMessageDTO && $held->collectionKey === $message->collectionKey) {
+                if ($held instanceof WorkerRtSyncStreamDTO
+                    || ($held instanceof WorkerRtStalenessMessageDTO && $held->collectionKey === $message->collectionKey)) {
                     return true;
                 }
             }
@@ -2712,10 +2724,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->rtCopyDrops[$collectionKey]->cancel();
             unset($this->rtCopyDrops[$collectionKey]);
         }
-        // The marks this copy carried before the snapshot came, which its own marks replace once it is
-        // published (HIL-711). Taken at its head and not at its publication: a row's freeze the master
-        // writes meanwhile is newer than the cut, and goes on standing over it.
-        $wereFrozen = array_map(strval(...), array_keys(RtStaleness::staleRows($collectionKey)));
+        // The original marks are retained without taking a native copy of their id map.
+        $wereFrozen = RtStaleness::cut($collectionKey);
+        $stream = $this->rtSyncStream;
         $import = RtSnapshot::stage(
             $collectionKey,
             $snapshot->scope,
@@ -2723,77 +2734,91 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             leavesOut: $this->rtRowsOwnedHere($collectionKey),
             liveChangeCancels: true,
         );
-        // A generation for a source this process does not hold is canceled from its start.
-        $held = $import->advance(new RtWorkBudget(0, 0)) !== RtSnapshotStatus::Canceled;
-        while (!$snapshot->isWhole() || $snapshot->hasRows()) {
-            if ($snapshot->isLost()) {
-                $import->cancel();
-                Logger::warning("An RT snapshot of {$collectionKey} was lost before its end; the next event asks for another");
+        try {
+            // A generation for a source this process does not hold is canceled from its start.
+            $held = $import->advance(new RtWorkBudget(0, 0)) !== RtSnapshotStatus::Canceled;
+            while (!$snapshot->isWhole() || $snapshot->hasRows()) {
+                if ($snapshot->isLost()) {
+                    $import->cancel();
+                    Logger::warning("An RT snapshot of {$collectionKey} was lost before its end; the next event asks for another");
+
+                    return;
+                }
+                $rows = $snapshot->takeRows(RtSnapshotImport::DEFAULT_RESERVE_BYTES);
+                if ($rows === null) {
+                    yield new RtWork();
+                    continue;
+                }
+                if ($held) {
+                    $import->append($rows);
+                    yield from self::prepareStagedRtSnapshot($import);
+                }
+            }
+            if (!$held) {
+                if ($this->answersRtInterest($collectionKey, $announcement)) {
+                    $marks = yield from $this->prepareRtSnapshotMarks($snapshot, $stream);
+                    if ($this->answersRtInterest($collectionKey, $announcement)) {
+                        RtStaleness::install($collectionKey, $marks);
+                        yield from $this->finishRtSnapshotPublication($collectionKey, $stream, $wereFrozen, $marks);
+                    }
+                }
+                $settled(true);
 
                 return;
             }
-            $rows = $snapshot->takeRows(RtSnapshotImport::DEFAULT_RESERVE_BYTES);
-            if ($rows === null) {
-                yield new RtWork();
-                continue;
+            $import->finishInput();
+            while (true) {
+                $granted = yield new RtWork(self::RT_SNAPSHOT_BYTES_PER_WORK);
+                $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, $granted);
+                $status = $import->advance($budget);
+                if ($status === RtSnapshotStatus::Ready && $this->answersRtInterest($collectionKey, $announcement)) {
+                    $marks = yield from $this->prepareRtSnapshotMarks($snapshot, $stream);
+                    if (!$this->answersRtInterest($collectionKey, $announcement)) {
+                        break;
+                    }
+                    if ($import->advance(new RtWorkBudget(0, 0)) === RtSnapshotStatus::Ready) {
+                        $import->publish($marks);
+                        if ($import->advance(new RtWorkBudget(0, 0)) === RtSnapshotStatus::Published) {
+                            yield from $this->finishRtSnapshotPublication($collectionKey, $stream, $wereFrozen, $marks, $snapshot->scope);
+                        }
+                    }
+                } elseif ($status !== RtSnapshotStatus::Building
+                    && ($status !== RtSnapshotStatus::Published || !self::isRtWorkSpent($budget))) {
+                    break;
+                }
             }
-            if ($held) {
-                $import->append($rows);
-                yield from self::prepareStagedRtSnapshot($import);
+            if ($status === RtSnapshotStatus::Published) {
+                $settled(true);
+
+                return;
             }
-        }
-        if (!$held) {
-            if ($this->answersRtInterest($collectionKey, $announcement)) {
+            $import->cancel();
+            if (!$this->answersRtInterest($collectionKey, $announcement)) {
+                $settled(true);
+
+                return;
+            }
+            $settled(false);
+            if ($status === RtSnapshotStatus::Refused) {
+                Logger::error("A row of the RT snapshot of {$collectionKey} failed its validator; another is asked for on the next event only");
+
+                return;
+            }
+            if (!$import->wasCanceledByLiveChange()) {
                 unset($this->rtSnapshotsContested[$collectionKey]);
-                $this->publishRtSnapshotMarks($collectionKey, $wereFrozen, $snapshot->staleRows());
+            } elseif (isset($this->rtSnapshotsContested[$collectionKey])) {
+                Logger::warning("A write here canceled the RT snapshot of {$collectionKey} twice in a row: two owners of its rows;"
+                    . ' another is asked for on the next event only');
+
+                return;
+            } else {
+                $this->rtSnapshotsContested[$collectionKey] = true;
             }
-            $settled(true);
-
-            return;
+            Logger::warning("The RT snapshot of {$collectionKey} was canceled before its publication; another is asked for");
+            $this->requestRtSnapshot($collectionKey);
+        } finally {
+            $import->retire();
         }
-        $import->finishInput();
-        while (true) {
-            $granted = yield new RtWork(self::RT_SNAPSHOT_BYTES_PER_WORK);
-            $budget = new RtWorkBudget(self::RT_SNAPSHOT_STEPS_PER_WORK, $granted);
-            $status = $import->advance($budget);
-            if ($status === RtSnapshotStatus::Ready && $this->answersRtInterest($collectionKey, $announcement)) {
-                $import->publish();
-            } elseif ($status !== RtSnapshotStatus::Building
-                && ($status !== RtSnapshotStatus::Published || !self::isRtWorkSpent($budget))) {
-                break;
-            }
-        }
-        if ($status === RtSnapshotStatus::Published) {
-            unset($this->rtSnapshotsContested[$collectionKey]);
-            $this->publishRtSnapshotMarks($collectionKey, $wereFrozen, $snapshot->staleRows(), $snapshot->scope);
-            $settled(true);
-
-            return;
-        }
-        $import->cancel();
-        if (!$this->answersRtInterest($collectionKey, $announcement)) {
-            $settled(true);
-
-            return;
-        }
-        $settled(false);
-        if ($status === RtSnapshotStatus::Refused) {
-            Logger::error("A row of the RT snapshot of {$collectionKey} failed its validator; another is asked for on the next event only");
-
-            return;
-        }
-        if (!$import->wasCanceledByLiveChange()) {
-            unset($this->rtSnapshotsContested[$collectionKey]);
-        } elseif (isset($this->rtSnapshotsContested[$collectionKey])) {
-            Logger::warning("A write here canceled the RT snapshot of {$collectionKey} twice in a row: two owners of its rows;"
-                . ' another is asked for on the next event only');
-
-            return;
-        } else {
-            $this->rtSnapshotsContested[$collectionKey] = true;
-        }
-        Logger::warning("The RT snapshot of {$collectionKey} was canceled before its publication; another is asked for");
-        $this->requestRtSnapshot($collectionKey);
     }
 
     /**
@@ -2851,38 +2876,50 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * The freshness half of a snapshot's publication here, and the moment a reader of its
-     * collection may be answered: until it the process holds nothing of the collection, and
-     * answering a read out of that emptiness would look exactly like a collection whose rows are
-     * all gone. An empty snapshot is still an answer - a collection nobody has written yet is
-     * empty, and its readers must not wait for a row that is never coming.
-     *
-     * @param string $collectionKey Collection whose snapshot was published
-     * @param list<string> $wereFrozen Rows this copy marked frozen when the snapshot came
-     * @param array<string, float> $staleRows Moments the master's copy of rows froze, by id, as the snapshot carries them
-     * @param ?RtSnapshotScope $publishedScope Rows actually replaced, absent for a publication of marks alone
+     * @param RtSyncStreamSnapshot $snapshot Whole original cut
+     * @param ?RtSyncStreamChannel $stream Incoming worker channel that owns the post-cut notices
+     * @return Generator<int, RtWork, int, RtStalenessBacking<float>> Prepared replacement with all notices through publication
      */
-    private function publishRtSnapshotMarks(
-        string $collectionKey, array $wereFrozen, array $staleRows, ?RtSnapshotScope $publishedScope = null,
-    ): void {
-        // Which rows are frozen arrives with them, and this is the only chance to learn it: a
-        // worker that came up during a break was not there for the frame that froze them, and
-        // nothing repeats that frame (HIL-711).
-        //
-        // Replacing what was held rather than adding to it, for the reason the rows themselves
-        // are replaced: the snapshot is the whole truth about this collection, freshness
-        // included. A worker whose last reader of it went away stops being sent the thaw frames -
-        // they are addressed by interest - so a mark from before would otherwise survive a
-        // snapshot that says the rows are current. Named before the stream lets go of its held
-        // rows below, so the rows that thaw with them are named to the tables too.
-        //
-        // The snapshot is a base again for every row of it, those whose streamed operation this
-        // worker refused included: their later operations are applied from here on.
-        $this->rtSyncStream?->recover($collectionKey);
-        RtStaleness::clear($collectionKey, $wereFrozen);
-        foreach ($staleRows as $stateId => $since) {
-            RtStaleness::mark($collectionKey, [(string)$stateId], $since);
-        }
+    private function prepareRtSnapshotMarks(RtSyncStreamSnapshot $snapshot, ?RtSyncStreamChannel $stream): Generator
+    {
+        $marks = new RtStalenessBacking();
+        yield from $snapshot->encodeStaleRows($snapshot->staleRowsRevision(), $marks->write(...));
+        do {
+            $later = $stream?->receivedFreezesAfterCut($snapshot);
+            $revision = $later?->revision();
+            $reader = $later?->capture();
+            foreach ($reader?->entries() ?? [] as $entry) {
+                yield new RtWork();
+                if ($entry !== null) {
+                    [$id, $since] = $entry;
+                    $marks->write($id, min($marks->current($id) ?? $since, $since));
+                }
+            }
+            unset($reader);
+            $current = $stream?->receivedFreezesAfterCut($snapshot);
+        } while ($current !== $later || $current?->revision() !== $revision);
+
+        return $marks;
+    }
+
+    /**
+     * @param string $collectionKey Collection whose rows and marks were switched together
+     * @param ?RtSyncStreamChannel $stream Original worker IPC channel
+     * @param RtStalenessRead $wereFrozen Marks before the snapshot replaced them
+     * @param RtStalenessBacking<float> $marks Published replacement marks
+     * @param ?RtSnapshotScope $publishedScope Rows actually replaced, absent for a publication of marks alone
+     * @return Generator<int, RtWork, int, void> Bounded notification of the old and new marks after atomic publication
+     */
+    private function finishRtSnapshotPublication(
+        string $collectionKey,
+        ?RtSyncStreamChannel $stream,
+        RtStalenessRead $wereFrozen,
+        RtStalenessBacking $marks,
+        ?RtSnapshotScope $publishedScope = null,
+    ): Generator {
+        $published = new RtStalenessRead($marks->capture(), null, 0);
+        $stream?->releaseSnapshotHold($collectionKey);
+        unset($this->rtSnapshotsContested[$collectionKey]);
         SourceInterestRegistry::markReady(SourceChange::KIND_RT, $collectionKey);
         foreach ($this->pageHandoffWaits as $acceptKey => $frame) {
             $this->wakePendingPageHandoff($collectionKey, $acceptKey, deleted: false);
@@ -2897,10 +2934,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         // Both halves of the replacement are named to the tables: the rows this snapshot thawed
         // and the rows it froze. A window shows the mark per row, so it has to be told about a
         // row leaving the frozen set exactly as loudly as about one joining it (HIL-800).
-        Hilos::$browser?->recordSourceStaleness(
-            $collectionKey,
-            [...$wereFrozen, ...array_map(strval(...), array_keys($staleRows))],
-        );
+        $changed = [];
+        $record = static function (string $id) use ($collectionKey, &$changed): void {
+            $changed[] = $id;
+            if (count($changed) === self::RT_SNAPSHOT_STALENESS_NOTICE_ROWS) {
+                Hilos::$browser?->recordSourceStaleness($collectionKey, $changed);
+                $changed = [];
+            }
+        };
+        yield from $wereFrozen->visit($record);
+        yield from $published->visit($record);
+        if ($changed !== []) {
+            Hilos::$browser?->recordSourceStaleness($collectionKey, $changed);
+        }
     }
 
     /**
@@ -5536,6 +5582,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $stream = $this->rtSyncStream;
             $this->rtSyncStream = null;
             $stream?->releaseWaiting();
+            $stream?->retireWorkerInput();
+            $stream?->retireWorkerOutgoing();
             try {
                 $this->flushDaemonClient();
             } catch (SocketException $e) {
@@ -5547,6 +5595,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
 
         // Close daemon connection
+        $this->retireDaemonRtStream();
         $this->dispatchProcessSignals();
         if ($this->daemonClient !== null) {
             try {
@@ -5559,6 +5608,17 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->pendingUploadReceiptIds = [];
         $this->agentSignalOutcomes = [];
         $this->localSignalFailures = [];
+    }
+
+    /** Retires the exact IPC direction once the process no longer uses its physical stream. */
+    private function retireDaemonRtStream(): void
+    {
+        $stream = $this->rtSyncStream;
+        $this->rtSyncStream = null;
+        $this->rtStreamOwed = false;
+        RtOrdinaryAdmission::consumeBy(null);
+        $stream?->retireWorkerInput();
+        $stream?->retireWorkerOutgoing();
     }
 
     /**
