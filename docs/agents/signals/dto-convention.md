@@ -292,6 +292,28 @@ carries the transfer and user IDs, while
 [`GuestCartsLibraryAgent::RECEIVED_ROWS_PER_ATTEMPT`](../../../demo/ecommerce-shop/backend/Agents/GuestCartsLibraryAgent.php#L155)
 sets the number of rows read per attempt.
 
+## Declaring a signal type's delivery
+
+Signal payloads are confirmed by default. To declare an agent or browser signal
+unconfirmed, make its payload implement `UnconfirmedSignalData`. Use this only
+when the next signal of that type replaces one that was lost; for example, a
+complete fresh snapshot can supersede an earlier snapshot.
+
+The router carries the declaration in the signal envelope's `delivery` meta
+field. Peer frames select `Unguaranteed` for an unconfirmed signal; the peer
+wire does not carry the worker-local `sendId` or a delivery outcome for it.
+Confirmed peer agent signals keep their `Request` class, `Control` lane,
+`afterWrites` mark and `Agent` order group. Upload portions retain their own
+`Reliable` / `Data` declaration. Browser frames are `Reliable` by default and
+`Unguaranteed` when marked, and neither class gives an outcome to the sending
+agent.
+
+`FrameworkSignalDeliveryTest::UNCONFIRMED` is the framework guard: every
+framework payload implementing this marker must have a snapshot entry that
+states why a later signal replaces a lost one. Today the only entry is
+`DaemonMasterMeasurementsSignalData`, whose next measurement is a fresh,
+complete snapshot.
+
 ## Indexed agent signal DTOs
 
 When a signal DTO is used as the inner payload for an indexed agent signal,

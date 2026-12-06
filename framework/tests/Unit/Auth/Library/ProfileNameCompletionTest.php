@@ -192,13 +192,15 @@ final class ProfileNameCompletionLibrary extends AbstractUsersLibraryAgent
     /**
      * @param string $signalName Frame name
      * @param SignalDataInterface $data Existing payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Worker-local send number
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         if ($this->failRestate && $signalName === HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE) {
             throw new RuntimeException('Restate transport unavailable');
         }
-        parent::sendToAgent($signalName, $data);
+        return parent::sendToAgent($signalName, $data);
     }
 }
 

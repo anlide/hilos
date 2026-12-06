@@ -10,6 +10,7 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Http\RequestQueryParams;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -171,18 +172,20 @@ final class ClientParserContinuationTest extends TestCase
         );
         $this->poll();
         $this->assertSame('', $this->drain($peer));
-        $this->assertSame('held-1', Hilos::$sr->getNextQueuedSignal()?->data->correlationId);
+        $request = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame('held-1', $request->data->correlationId);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
         $this->assertFalse($this->loop->hasReadyWork());
 
-        $server->deliver('held-1', CommandReplyDTO::ok('held-1'));
+        $server->deliverAttempt($request->meta[SignalDTO::COMMAND_ATTEMPT_ID], CommandReplyDTO::ok('held-1'));
         $this->poll();
         $this->assertSame(['held-1', 'ping'], $this->replyIds($this->drain($peer)));
-        $this->assertSame('held-2', Hilos::$sr->getNextQueuedSignal()?->data->correlationId);
+        $request = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame('held-2', $request->data->correlationId);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
         $this->assertFalse($this->loop->hasReadyWork());
 
-        $server->deliver('held-2', CommandReplyDTO::ok('held-2'));
+        $server->deliverAttempt($request->meta[SignalDTO::COMMAND_ATTEMPT_ID], CommandReplyDTO::ok('held-2'));
         $this->poll();
         $this->assertSame(['held-2', 'tail'], $this->replyIds($this->drain($peer)));
         $this->assertFalse($this->loop->hasReadyWork());

@@ -13,10 +13,13 @@ final class SignalHoldIndex
 
     private ?SignalHoldIndexNode $root = null;
 
-    /** @param int $id Stable order identity; later additions normally have larger identities */
-    public function add(int $id): void
+    /**
+     * @param int $id Stable order identity
+     * @param int $position Contributing physical position, zero for an index ordered only by identity
+     */
+    public function add(int $id, int $position = 0): void
     {
-        $this->root = self::insert($this->root, $id);
+        $this->root = self::insert($this->root, $id, $position);
         $this->watermark = max($this->watermark, $id);
     }
 
@@ -30,6 +33,12 @@ final class SignalHoldIndex
     public function isEmpty(): bool
     {
         return $this->root === null;
+    }
+
+    /** @return ?int Earliest contributing physical position, absent in an empty index */
+    public function minimumPosition(): ?int
+    {
+        return $this->root?->minimumPosition;
     }
 
     /** @return ?int Last still-pending admission, absent when this exact cohort is empty */
@@ -47,12 +56,13 @@ final class SignalHoldIndex
 
     /**
      * @param ?int $watermark Last allowed predecessor, absent for the current finite cohort
+     * @param int $tail Last contributing physical position
      * @return Generator<int, int> Original live identities, without later additions
      */
-    public function candidates(?int $watermark = null): Generator
+    public function candidates(?int $watermark = null, int $tail = PHP_INT_MAX): Generator
     {
         return $this->originalCandidates($this->root === null ? null
-            : ($watermark === null ? $this->watermark : min($watermark, $this->watermark)));
+            : ($watermark === null ? $this->watermark : min($watermark, $this->watermark)), $tail);
     }
 
     /**
@@ -79,36 +89,62 @@ final class SignalHoldIndex
      * cannot hide an unbounded walk inside next(), and canceled cursors retain no tree snapshot.
      *
      * @param ?int $watermark Original finite tail, absent for an empty captured index
+     * @param int $tail Last contributing physical position
      * @return Generator<int, int> Still-present original identities
      */
-    private function originalCandidates(?int $watermark): Generator
+    private function originalCandidates(?int $watermark, int $tail): Generator
     {
         if ($watermark === null) {
             return;
         }
         $after = null;
-        while (($id = $this->successor($after)) !== null && $id <= $watermark) {
+        while (($id = self::nextCandidate($this->root, $after, $watermark, $tail)) !== null) {
             $after = $id;
             yield $id;
         }
     }
 
     /**
+     * Search the finite identity range in order. A subtree wholly beyond the physical tail costs one comparison.
+     *
+     * @param ?SignalHoldIndexNode $node Current branch
+     * @param ?int $after Last visited identity
+     * @param int $watermark Last admitted identity
+     * @param int $tail Last contributing physical position
+     * @return ?int First eligible live identity
+     */
+    private static function nextCandidate(?SignalHoldIndexNode $node, ?int $after, int $watermark, int $tail): ?int
+    {
+        if ($node === null || $node->minimumPosition > $tail) {
+            return null;
+        }
+        if ($after !== null && $node->identity <= $after) {
+            return self::nextCandidate($node->right, $after, $watermark, $tail);
+        }
+        $left = self::nextCandidate($node->left, $after, $watermark, $tail);
+        if ($left !== null || $node->identity > $watermark) {
+            return $left;
+        }
+        return $node->position <= $tail ? $node->identity : self::nextCandidate($node->right, $after, $watermark, $tail);
+    }
+
+    /**
      * @param ?SignalHoldIndexNode $node Current scalar subtree
      * @param int $identity Stable order identity
+     * @param int $position Earliest contributing physical position
      * @return SignalHoldIndexNode Balanced subtree containing the identity once
      */
-    private static function insert(?SignalHoldIndexNode $node, int $identity): SignalHoldIndexNode
+    private static function insert(?SignalHoldIndexNode $node, int $identity, int $position): SignalHoldIndexNode
     {
         if ($node === null) {
-            return new SignalHoldIndexNode($identity);
+            return new SignalHoldIndexNode($identity, $position);
         }
         if ($identity < $node->identity) {
-            $node->left = self::insert($node->left, $identity);
+            $node->left = self::insert($node->left, $identity, $position);
         } elseif ($identity > $node->identity) {
-            $node->right = self::insert($node->right, $identity);
+            $node->right = self::insert($node->right, $identity, $position);
         } else {
-            return $node;
+            $node->position = $position;
         }
         return self::balance($node);
     }
@@ -139,6 +175,7 @@ final class SignalHoldIndex
                 $successor = $successor->left;
             }
             $node->identity = $successor->identity;
+            $node->position = $successor->position;
             $node->right = self::removeNode($node->right, $successor->identity);
         }
         return self::balance($node);
@@ -150,7 +187,7 @@ final class SignalHoldIndex
      */
     private static function balance(SignalHoldIndexNode $node): SignalHoldIndexNode
     {
-        $node->height = max(self::height($node->left), self::height($node->right)) + 1;
+        self::refresh($node);
         if ($node->left !== null && self::height($node->left) - self::height($node->right) > 1) {
             if (self::height($node->left->left) < self::height($node->left->right)) {
                 $node->left = self::rotateLeft($node->left);
@@ -175,8 +212,8 @@ final class SignalHoldIndex
         $pivot = $node->right;
         $node->right = $pivot->left;
         $pivot->left = $node;
-        $node->height = max(self::height($node->left), self::height($node->right)) + 1;
-        $pivot->height = max(self::height($pivot->left), self::height($pivot->right)) + 1;
+        self::refresh($node);
+        self::refresh($pivot);
         return $pivot;
     }
 
@@ -189,9 +226,16 @@ final class SignalHoldIndex
         $pivot = $node->left;
         $node->left = $pivot->right;
         $pivot->right = $node;
-        $node->height = max(self::height($node->left), self::height($node->right)) + 1;
-        $pivot->height = max(self::height($pivot->left), self::height($pivot->right)) + 1;
+        self::refresh($node);
+        self::refresh($pivot);
         return $pivot;
+    }
+
+    /** @param SignalHoldIndexNode $node Branch whose children and physical position are current */
+    private static function refresh(SignalHoldIndexNode $node): void
+    {
+        $node->height = max(self::height($node->left), self::height($node->right)) + 1;
+        $node->minimumPosition = min($node->position, $node->left?->minimumPosition ?? PHP_INT_MAX, $node->right?->minimumPosition ?? PHP_INT_MAX);
     }
 
     /**

@@ -293,11 +293,12 @@ final class PeerNodeSession
      * Writes a frame for the node in its turn among the operations of the session's RT stream
      * ({@see RtSyncStreamChannel::writeInTurn()}): at once while the stream is not open or has nothing
      * unsent, otherwise behind the final part of the last operation taken before it. The frame is
-     * counted as waiting until its turn comes, by each agent it names and as a placement turn.
-     * This lets a later operation of any of those agents, or a Stop, take its turn behind the
-     * frame. The queue stays through a cut, and each turn finds the session's writer when it runs.
+     * counted for each agent it names and, when requested, as a placement turn. A later operation
+     * of any of those agents, or a Stop awaiting placement, can then follow it. The queue survives
+     * a cut. At release, a numbered frame uses the session's current writer and a link-local
+     * frame can write only on its original connection.
      *
-     * @param Closure(): void $write Writes the frame to the writer the session has at that moment, or keeps it without one
+     * @param Closure(): void $write Checks the writer and admits or refuses the turn at release
      * @param list<string> $agentIds Agents named by the frame
      * @param bool $placementTurn Whether a following Stop must not overtake the frame
      */

@@ -7,6 +7,7 @@ namespace Hilos\Socket\Client;
 use Generator;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\LogicException;
+use Hilos\HilosException;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Throwable;
@@ -17,6 +18,9 @@ final class WorkerAgentDeliveries
     /** @var array<int, DaemonAgentMessageDTO> Original envelopes in admission order, including waits behind RT */
     private array $unwritten = [];
 
+    /** @var array<int, DaemonAgentMessageDTO> Unconfirmed positions bound here, including waits before writer admission */
+    public array $boundSignals = [];
+
     /** @var array<int, string> Packed at dispatch admission and consumed at the RT turn */
     private array $lines = [];
 
@@ -26,7 +30,7 @@ final class WorkerAgentDeliveries
     /** @var array<string, int> Last admission whose instance was intentionally stopped or whose replacement failed */
     private array $refusedThrough = [];
 
-    /** @var array<int, int> Delivery ID to first byte offset, in byte-buffer order */
+    /** @var array<int, int> Address position to first byte offset, in byte-buffer order */
     private array $offsets = [];
 
     /** @var array<int, WorkerAgentDelivery> Started signals awaiting a report from this connection */
@@ -41,28 +45,29 @@ final class WorkerAgentDeliveries
     }
 
     /**
-     * @param DaemonAgentMessageDTO $message Addressed signal with its original delivery pair
+     * @param DaemonAgentMessageDTO $message Addressed signal with its local position and optional report identity
      * @return int Identifier to carry through the RT turn
-     * @throws LogicException When the frame cannot be admitted under its delivery ID
+     * @throws LogicException When the frame cannot be admitted at this position on this IPC
      * @throws WorkerDeliveryPackingException When packing failed before any IPC state changed
      */
     public function admit(DaemonAgentMessageDTO $message): int
     {
-        $id = $message->deliveryId;
-        if ($id === null || $message->signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL
+        $id = $message->addressPosition;
+        if ($id === null || ($message->deliveryId === null && $message->boundChannel !== $this)
+            || $message->signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL
             || $message->uploadReceiptId !== null) {
-            throw new LogicException('A tracked worker delivery requires an addressed agent signal with its delivery pair.');
+            throw new LogicException('Worker delivery requires an ordered agent signal with a report identity or its original IPC.');
         }
-        if (isset($this->unwritten[$id]) || isset($this->started[$id])) {
+        if (isset($this->unwritten[$id]) || ($message->deliveryId !== null && isset($this->started[$message->deliveryId]))) {
             throw new LogicException("Worker delivery {$id} is already outstanding.");
         }
         try {
             $line = $message->toJson();
         } catch (Throwable $failure) {
-            throw new WorkerDeliveryPackingException($id, $failure);
+            throw new WorkerDeliveryPackingException($message->deliveryId ?? $id, $failure);
         }
         if ($line === DaemonAgentMessageDTO::JSON_ENCODING_FAILURE) {
-            throw new WorkerDeliveryPackingException($id);
+            throw new WorkerDeliveryPackingException($message->deliveryId ?? $id);
         }
         $this->lines[$id] = $line;
         $this->unwritten[$id] = $message;
@@ -102,16 +107,37 @@ final class WorkerAgentDeliveries
         unset($this->offsets[$id]);
     }
 
-    /** @param int $end Exclusive end of a prefix actually written to the transport */
+    /**
+     * All crossed lines lose recovery before a release callback runs. The first failing
+     * callback reaches the connection's guard after the remaining releases have run.
+     *
+     * @param int $end Exclusive end of a prefix actually written to the transport
+     * @throws HilosException When the worker server cannot finish a started line
+     */
     public function startBefore(int $end): void
     {
+        $crossed = [];
         while (($id = key($this->offsets)) !== null && $this->offsets[$id] < $end) {
             $message = $this->unwritten[$id];
-            $this->started[$id] = new WorkerAgentDelivery(
-                $id, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId, $message->peerReply,
-            );
+            if ($message->deliveryId !== null) {
+                $this->started[$message->deliveryId] = new WorkerAgentDelivery(
+                    $message->deliveryId, $message->signal->signalName->getName(), $message->agentId, $message->senderAgentId,
+                    $message->peerReply, $message->localSend,
+                );
+            }
             $this->removeUnwritten($message);
-            $this->server->agentLineStarted($message);
+            $crossed[] = $message;
+        }
+        $failure = null;
+        foreach ($crossed as $message) {
+            try {
+                $this->server->agentLineStarted($message);
+            } catch (Throwable $releaseFailure) {
+                $failure ??= $releaseFailure;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -141,13 +167,13 @@ final class WorkerAgentDeliveries
      */
     public function allowsRecovery(DaemonAgentMessageDTO $message): bool
     {
-        return $message->deliveryId > ($this->refusedThrough[$message->agentId] ?? 0);
+        return $message->addressPosition > ($this->refusedThrough[$message->agentId] ?? 0);
     }
 
     /** @param DaemonAgentMessageDTO $message Admission consumed by its first byte or detached walk */
     public function removeUnwritten(DaemonAgentMessageDTO $message): void
     {
-        $id = $message->deliveryId;
+        $id = $message->addressPosition;
         unset($this->unwritten[$id], $this->lines[$id], $this->offsets[$id], $this->byAgent[$message->agentId][$id]);
         if ($this->byAgent[$message->agentId] === []) {
             unset($this->byAgent[$message->agentId], $this->refusedThrough[$message->agentId]);
@@ -163,8 +189,14 @@ final class WorkerAgentDeliveries
         while (($id = key($this->unwritten)) !== null) {
             $message = $this->unwritten[$id];
             $allowed = $this->allowsRecovery($message);
+            unset($this->boundSignals[$id]);
             $this->removeUnwritten($message);
-            yield [$message, $allowed];
+            yield [$message, $allowed && $message->deliveryId !== null];
+        }
+        while (($id = key($this->boundSignals)) !== null) {
+            $message = $this->boundSignals[$id];
+            unset($this->boundSignals[$id]);
+            yield [$message, false];
         }
     }
 }

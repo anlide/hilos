@@ -7,6 +7,7 @@ namespace Hilos\Socket\Transport;
 use Closure;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Throwable;
 
 /**
  * Nonblocking bare bytes, with EOF separate from would-block and real errors left on the socket.
@@ -112,6 +113,22 @@ final class PlainSocketTransport implements SocketTransportInterface
      */
     public function write(string $data): int|false
     {
+        $written = $this->writeAndWatch($data, $watchFailure);
+        if ($watchFailure !== null) {
+            throw $watchFailure;
+        }
+        return $written;
+    }
+
+    /**
+     * @internal The buffered client accounts for the native result before raising a subsequent watch failure.
+     * @param string $data Bytes to send
+     * @param ?Throwable $watchFailure First failure when installing WRITE after the native call
+     * @return int|false Native byte count, zero on would-block, or false on a socket error
+     */
+    public function writeAndWatch(string $data, ?Throwable &$watchFailure): int|false
+    {
+        $watchFailure = null;
         if ($data === '') {
             $this->loop?->unregisterWrite($this->socket);
             $this->writeWatching = false;
@@ -131,12 +148,16 @@ final class PlainSocketTransport implements SocketTransportInterface
             $written = 0;
         }
         if ($written !== false && $written < strlen($data) && $this->loop !== null) {
-            $this->writeWatching = true;
-            $this->loop->registerWrite($this->socket, function (): void {
-                $this->loop->unregisterWrite($this->socket);
-                $this->writeWatching = false;
-                ($this->wake)();
-            });
+            try {
+                $this->loop->registerWrite($this->socket, function (): void {
+                    $this->loop->unregisterWrite($this->socket);
+                    $this->writeWatching = false;
+                    ($this->wake)();
+                });
+                $this->writeWatching = true;
+            } catch (Throwable $failure) {
+                $watchFailure = $failure;
+            }
         }
 
         return $written;

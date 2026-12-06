@@ -11,8 +11,10 @@ use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Daemon\AgentSignalHoldSlot;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\HilosException;
+use Hilos\Socket\Client\WorkerAgentDeliveries;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -32,6 +34,9 @@ class DaemonAgentMessageDTO extends WorkerDTO
     // Message type (daemon -> worker; distinct from WorkerAgentMessageDTO for worker -> daemon)
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_DAEMON_AGENT_MESSAGE;
 
+    /** Position in the master's unwritten address order, omitted from the wire. */
+    public readonly ?int $addressPosition;
+
     /**
      * Creates daemon agent message DTO.
      *
@@ -44,6 +49,9 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param ?string $senderAgentId Originating agent on this node, kept by the master and omitted from the wire
      * @param ?AgentSignalHoldSlot $holdSlot Master-local place carried through unwritten IPC attempts
      * @param ?PeerRequestReply $peerReply Session-bound answer retained only on the master
+     * @param ?LocalAgentSignalSend $localSend Original IPC number, subscription and return link retained only on the master
+     * @param ?int $addressPosition Local admission order, also for a signal without a worker report
+     * @param ?WorkerAgentDeliveries $boundChannel Exact IPC lifetime of an unconfirmed admission
      * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
@@ -56,7 +64,11 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?string $senderAgentId = null,
         public readonly ?AgentSignalHoldSlot $holdSlot = null,
         public readonly ?PeerRequestReply $peerReply = null,
+        public readonly ?LocalAgentSignalSend $localSend = null,
+        ?int $addressPosition = null,
+        public readonly ?WorkerAgentDeliveries $boundChannel = null,
     ) {
+        $this->addressPosition = $addressPosition ?? $deliveryId;
         if ($deliveryId === null && $deadlineAtMs === null) {
             return;
         }
@@ -66,9 +78,9 @@ class DaemonAgentMessageDTO extends WorkerDTO
     }
 
     /**
-     * An unconfirmed signal uses unguaranteed delivery (not in the code yet — HIL-2364).
+     * Confirmed agent signals request a worker delivery report; unconfirmed ones have no deliveryId.
      *
-     * @return DeliveryClass Confirmed signal sent to an agent on the worker
+     * @return DeliveryClass Request delivery for a confirmed agent signal
      */
     public static function delivery(): DeliveryClass
     {

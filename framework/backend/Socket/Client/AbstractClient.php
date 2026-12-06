@@ -222,7 +222,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      * @throws SocketException If socket write fails
      * @throws SocketTlsHandshakeException When a transport that verifies its peer refuses the handshake
      *                                     (a SocketException, contained like any other failed write)
-     * @throws HilosException When buffered wire input refuses to become a DTO
+     * @throws HilosException When buffered input cannot be decoded or the protocol cannot finish an accepted write
      */
     public function write(): void
     {
@@ -252,14 +252,27 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
 
         $bytes = $this->bytesToWrite();
         if ($bytes !== '') {
-            $written = $this->transport->write($bytes);
+            $watchFailure = null;
+            $written = $this->transport instanceof PlainSocketTransport
+                ? $this->transport->writeAndWatch($bytes, $watchFailure)
+                : $this->transport->write($bytes);
             if ($written === false) {
                 $this->handleSocketError(SocketOperation::WRITE);
                 return;
             }
 
             $retained = $this->transport instanceof SocketWriteRetention ? $this->transport->pendingWriteBytes() : 0;
-            $this->onTransportWrite($written, $retained);
+            try {
+                $this->onTransportWrite($written, $retained);
+            } finally {
+                // Hooks see the original offsets. Even a failed hook cannot offer acknowledged bytes again.
+                if ($written > 0) {
+                    $this->writeBuffer = substr($this->writeBuffer, $written);
+                }
+                if ($watchFailure !== null) {
+                    throw $watchFailure;
+                }
+            }
             if ($written === 0) {
                 return;
             }
@@ -268,7 +281,6 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
             if ($written < $offered) {
                 Logger::debug("Partial write: {$written}/{$offered} bytes written");
             }
-            $this->writeBuffer = substr($this->writeBuffer, $written);
             if ($written === $offered && $this->writeBuffer !== '') {
                 $this->markReady();
             }
@@ -297,6 +309,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
     /**
      * @param int $written Prefix acknowledged on this write
      * @param int $retained Prefix still owed to the transport, measured before removing acknowledged bytes
+     * @throws HilosException When the protocol cannot finish accounting for the write
      */
     protected function onTransportWrite(int $written, int $retained): void
     {

@@ -12,7 +12,9 @@ use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -52,6 +54,36 @@ use PHPUnit\Framework\TestCase;
  */
 final class SignalRouterWorkerSourcedAgentSignalTest extends TestCase
 {
+    public function testOrdinaryAndDirectAgentSendsShareTheQueueSequence(): void
+    {
+        $router = new WorkerSourcedAgentSignalTestRouter();
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('note'), new AgentSignalData(new SignalData()));
+        $router->queueSignalEnvelope($signal);
+        $router->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+        $router->queueSignalEnvelope($signal);
+        foreach ([1, 2, 3] as $expectedId) {
+            $entry = $router->getNextQueuedSignal();
+            self::assertSame($expectedId, $entry->localSend->sendId);
+            self::assertFalse($entry->localSend->reportDone);
+            self::assertSame($signal->toArray(), $entry->toArray());
+        }
+    }
+
+    public function testMasterIngressKeepsTheWireDeliveryClassWhenOnlyTheGenericPayloadIsAvailable(): void
+    {
+        $router = new WorkerSourcedAgentSignalTestRouter();
+        $send = new LocalAgentSignalSend(47, true);
+        $router->queueWorkerSignal(new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('progress'), new AgentSignalData(new SignalData(), 42), [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value],
+        ), $send);
+        $entry = $router->getNextQueuedSignal();
+        self::assertSame($send, $entry->localSend);
+        self::assertSame(42, $entry->data->receiptId);
+        self::assertFalse(SignalDelivery::confirms($entry));
+    }
+
     public function testQueuedAgentSignalKeepsReceiptWhenNoScopeIsOpen(): void
     {
         $router = new WorkerSourcedAgentSignalTestRouter();

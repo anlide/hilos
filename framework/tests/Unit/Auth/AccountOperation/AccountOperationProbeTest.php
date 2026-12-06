@@ -134,16 +134,16 @@ final class AccountOperationProbeTest extends TestCase
                 new WorkerAgentMessageDTO($agentId, new SignalDTO(
                     new SignalSource(SignalSource::AGENT, $signal->signalSource->getType(), '43'),
                     $signal->signalType, $signal->signalName, $signal->data,
-                )),
+                ), sendId: 2),
                 new WorkerAgentMessageDTO($agentId, new SignalDTO(
                     $signal->signalSource, new SignalType(SignalTypeConstants::CRON), $signal->signalName, $signal->data,
                 )),
                 new WorkerAgentMessageDTO($agentId, new SignalDTO(
                     $signal->signalSource, $signal->signalType, $signal->signalName, new AgentSignalData(new SignalData([])),
-                )),
+                ), sendId: 2),
                 new WorkerAgentMessageDTO($agentId, new SignalDTO(
                     $signal->signalSource, $signal->signalType, $signal->signalName, $signal->data->data,
-                )),
+                ), sendId: 2),
             ];
             foreach ($others as $other) {
                 self::assertSame($other, $probe->intercept($other, $source));
@@ -456,7 +456,7 @@ final class AccountOperationProbeTest extends TestCase
         $frame = self::frame(AccountOperationProbeFrameKind::Handover);
         $this->expectException(InvalidFormatException::class);
         $this->expectExceptionMessage('Account operation probe requires an account-operation frame from its addressed agent');
-        AccountOperationProbeRequest::validateFrame(new WorkerAgentMessageDTO('holder:42', $frame->signal));
+        AccountOperationProbeRequest::validateFrame(new WorkerAgentMessageDTO('holder:42', $frame->signal, $frame->sendId));
     }
 
     /**
@@ -523,7 +523,7 @@ final class AccountOperationProbeTest extends TestCase
                 ? HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER : 'fixture-account-operation')),
             new AgentSignalData($payload, 91),
             ['trace' => 'erasure-fixture', 'sequence' => 9],
-        ));
+        ), sendId: 1);
     }
 
     /**

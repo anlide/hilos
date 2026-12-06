@@ -82,7 +82,7 @@ final class ThrottleVerdictRouteTest extends TestCase
             new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName(HilosSignalConstants::HILOS_AUTH_THROTTLE_CHECK),
             new AgentSignalData($check, 27),
-        ))->toJson());
+        ), sendId: 1)->toJson());
         $this->assertInstanceOf(WorkerAgentMessageDTO::class, $ask);
         $this->assertInstanceOf(AgentSignalData::class, $ask->signal->data);
         $this->assertInstanceOf(ThrottleCheckSignalData::class, $ask->signal->data->data);

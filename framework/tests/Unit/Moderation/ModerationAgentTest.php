@@ -1114,8 +1114,8 @@ final class ModerationAgentTest extends TestCase
         $this->open(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'other-connection', 'other');
         $this->open(self::ACCEPT_KEY, ModerationAgentTestDirectory::OTHER_NOTE, 'other-kind', 'other');
         $before = Hilos::$rt->hilosModerationChecks->toArray();
-        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'current');
-        $this->parkObservation(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'connection');
+        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'current', 'first');
+        $this->parkObservation(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'current', 'second');
         $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::OTHER_NOTE, 'kind');
         $this->assertSame([], $this->router->sent);
         $this->assertSame([], $this->agent->clients, 'The command itself cannot start a model');
@@ -1128,6 +1128,8 @@ final class ModerationAgentTest extends TestCase
             ['checkRequestId' => 'other-kind', 'activeRequestId' => null, 'waitingForUploadHold' => false],
         ], array_map(static fn ($sent): array => $sent->data->payload, $this->router->sent));
         $this->assertSame($before, Hilos::$rt->hilosModerationChecks->toArray());
+        $this->assertSame(['current', 'current', 'kind'], array_map(static fn ($sent) => $sent->data->correlationId, $this->router->sent));
+        $this->assertSame(['first', 'second', null], array_map(static fn ($sent) => $sent->data->commandAttemptId, $this->router->sent));
         $this->assertCount(1, $this->client()->requests, 'Only the natural tick starts the oldest check');
         $this->agent->onTick();
         $this->assertCount(3, $this->router->sent, 'Each obligation is answered once');
@@ -1185,13 +1187,16 @@ final class ModerationAgentTest extends TestCase
 
     public function testStopAndFailedTickRefusePendingObservationsExactlyOnce(): void
     {
-        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'stop');
+        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'stop', 'first');
+        $this->parkObservation(self::OTHER_ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'stop', 'second');
         $this->agent->onStop();
         $this->assertFalse($this->router->sent[0]->data->isOk());
+        $this->assertFalse($this->router->sent[1]->data->isOk());
+        $this->assertSame(['first', 'second'], array_map(static fn ($sent) => $sent->data->commandAttemptId, $this->router->sent));
         $this->agent->onTick();
-        $this->assertCount(1, $this->router->sent);
+        $this->assertCount(2, $this->router->sent);
         $this->agent = new ModerationAgentTestAgent();
-        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'failure');
+        $this->parkObservation(self::ACCEPT_KEY, ModerationAgentTestDirectory::NOTE, 'failure', 'third');
         Hilos::$rt = null;
         try {
             $this->agent->onTick();
@@ -1201,10 +1206,11 @@ final class ModerationAgentTest extends TestCase
         } finally {
             Hilos::$rt = $this->runtime;
         }
-        $this->assertCount(2, $this->router->sent);
-        $this->assertFalse($this->router->sent[1]->data->isOk());
+        $this->assertCount(3, $this->router->sent);
+        $this->assertSame('third', $this->router->sent[2]->data->commandAttemptId);
+        $this->assertFalse($this->router->sent[2]->data->isOk());
         $this->agent->onStop();
-        $this->assertCount(2, $this->router->sent);
+        $this->assertCount(3, $this->router->sent);
     }
 
     public function testObservationGateRefusesBeforeParkingWhenEnvironmentIsUnavailable(): void
@@ -1234,10 +1240,11 @@ final class ModerationAgentTest extends TestCase
         }
     }
 
-    private function parkObservation(string $acceptKey, string $kind, string $correlationId): void
+    private function parkObservation(string $acceptKey, string $kind, string $correlationId, ?string $attempt = null): void
     {
         $this->agent->onSignalCommand(new CommandRequestDTO($correlationId, ModerationCommandConstants::TEST_OBSERVE,
-            parsedPayload: new ModerationObserveCommandData($acceptKey, $kind)), 'command', ModerationCommandConstants::TEST_OBSERVE);
+            parsedPayload: new ModerationObserveCommandData($acceptKey, $kind), commandAttemptId: $attempt),
+            'command', ModerationCommandConstants::TEST_OBSERVE);
     }
 
     /**

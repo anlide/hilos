@@ -6,6 +6,7 @@ namespace Hilos\Core\Router;
 
 use Hilos\BaseDTO;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Socket\WebSocket\DTO\WebSocketAcceptKeySignalDTO;
 
 /**
@@ -21,11 +22,26 @@ class AgentSignalData extends BaseDTO implements SignalDataInterface, WebSocketA
      *
      * @param SignalDataInterface $data Inner signal payload (e.g. ModerationRequestSignalData)
      * @param ?int $receiptId Journal receipt of the action that sent this signal
+     * @param ?PageAgentInterface $localSender Agent submitting this payload, consumed before enqueue
+     * @param ?int $localSendId Number reserved by that agent's sending API
+     * @param ?string $commandAttemptId Parking identity explicitly handed to this continuation
      */
     public function __construct(
         public readonly SignalDataInterface $data,
         public readonly ?int $receiptId = null,
+        public readonly ?PageAgentInterface $localSender = null,
+        public readonly ?int $localSendId = null,
+        public readonly ?string $commandAttemptId = null,
     ) {
+    }
+
+    /**
+     * @param ?string $attemptId Parking identity from the signal envelope
+     * @return static Request carrying its internal return address
+     */
+    public function forAttempt(?string $attemptId): static
+    {
+        return clone($this, ['commandAttemptId' => $attemptId]);
     }
 
     /**

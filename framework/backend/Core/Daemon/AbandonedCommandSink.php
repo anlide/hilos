@@ -20,9 +20,8 @@ use Hilos\Socket\Server\CommandServer;
  * Narrow on purpose, like {@see AgentLossSink} and {@see ConnectionDropper} beside it: the
  * command server learns one door and not the manager behind it.
  *
- * It carries the correlation id and nothing else, because that is the whole of what the two
- * sides share. {@see CommandServer::abandon()} is the near side of it and
- * {@see CommandClient} the two events that reach it.
+ * A departed agent command carries the master-issued parking identity along with its
+ * external correlation. {@see CommandClient} reports both close and held timeout.
  *
  * There is no answer to give back. Whoever this frame was held for is gone, which is the very
  * thing being reported - a refusal written now would be addressed to nobody.
@@ -39,4 +38,11 @@ interface AbandonedCommandSink
      * @throws EventLoopException When the owner cannot arm or cancel a native command deadline
      */
     public function onCommandAbandoned(string $correlationId): void;
+
+    /**
+     * @param string $correlationId External tracing identity
+     * @param string $attemptId Master-issued identity of the agent command leaving
+     * @throws EventLoopException When the master cannot rearm remaining deadlines
+     */
+    public function onAgentCommandAbandoned(string $correlationId, string $attemptId): void;
 }

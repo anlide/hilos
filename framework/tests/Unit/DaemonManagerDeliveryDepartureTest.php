@@ -125,8 +125,8 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
             self::assertNull($raw->get());
             $memory->afterDispatch();
             self::assertSame(0, $memory->inspect()['usedBytes']);
-            self::assertSame($state->browsers->id, $cleanup->browserPrefixId,
-                'The connection callback transfers captured hold debt before settlement releases its raw owner');
+            self::assertSame($caller->browserPrefixId, $cleanup->browserPrefixId,
+                'Canceling one hold preserves the independent caller of the cleanup');
             self::assertCount(4, $state->effects);
             foreach ($state->effects as $effect) {
                 if ($effect !== $original && $effect !== $cleanup) {
@@ -150,8 +150,8 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
                 if ($effect->effectId > $cleanupTail) {
                     self::assertSame($cleanupCohort, $effect->effectCohortId);
                     self::assertSame(202, $effect->stopPrefixId);
-                    self::assertSame($state->browsers->id, $effect->browserPrefixId,
-                        'Nested retirement inherits the cleanup lifetime after its held-prefix transfer');
+                    self::assertSame($caller->browserPrefixId, $effect->browserPrefixId,
+                        'The cleanup retires its own metadata under its original caller');
                 }
             }
             unset($effect);
@@ -285,7 +285,6 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
                             $router->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
                             $state->retired[2] = new SignalDispatchIntake(2, $router);
                             $state->retired[2]->retire();
-                            $state->retiredRemaining = 1;
                             return;
                         }
                         if ($slot === 'held') {
@@ -314,7 +313,7 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
             }
             self::assertCount(10, $references);
             self::assertSame(10, $memory->inspect()['usedBytes']);
-            $cancellation = new CommandSignalCancellation(1, 'abandoned', 10);
+            $cancellation = new CommandSignalCancellation(1, 'abandoned');
             $state->commandCancellations[1] = $cancellation;
             $state->abandonedCommands['abandoned'] = $cancellation;
             $router = Hilos::$sr;
@@ -340,7 +339,6 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
             self::assertSame([], $state->effects);
             self::assertSame([], $state->peers);
             self::assertSame([], $state->retired);
-            self::assertSame(0, $state->retiredRemaining);
             self::assertSame([], $state->suspendedReleases);
             self::assertSame([], $state->commandCancellations);
             self::assertSame([], $state->abandonedCommands);
@@ -404,6 +402,7 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
         $replacement = new DeliveryDepartureTestManager();
         Hilos::$sr = $router;
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $router);
         $loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($replacement, $loop);
         new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($replacement);
@@ -559,7 +558,8 @@ final class DaemonManagerDeliveryDepartureTest extends TestCase
         Hilos::$sr = $router;
         $replacementLoop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($replacement, $replacementLoop);
-        $manager->afterBinding = static function () use ($replacement): void {
+        $manager->afterBinding = static function () use ($replacement, $router): void {
+            $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $router);
             new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($replacement);
         };
         try {

@@ -312,7 +312,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         $manager = new WorkerRtSyncStreamHoldTestManager($agent, [
             new WorkerRtSyncStreamDTO($this->createPart()),
             new DaemonAgentSignalOutcomeDTO(
-                $agent->getId(), 'refused-push', 'recipient', new DeliveryRefusal(DeliveryRefusalReason::AgentStopped),
+                $agent->getId(), 'refused-push', 'recipient', 1, DeliveryOutcome::Refused, new DeliveryRefusal(DeliveryRefusalReason::AgentStopped),
             ),
             new AgentStopDTO($agent->getId()),
         ]);
@@ -452,7 +452,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 ? HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER : 'fixture-erasure'),
             new AgentSignalData($payload, 91),
             ['trace' => 'erasure-stream', 'sequence' => 9],
-        ));
+        ), sendId: 1);
         $manager = new WorkerRtSyncStreamHoldTestWriter(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 5 + $copies, [
             1 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agent, $frameKind, $frame): void {
@@ -460,7 +460,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
                 $writer->handleDaemonMessage(new WorkerTestAccountOperationProbeDTO('arm',
                     new AccountOperationProbeRequest($agent->getId(), AccountOperationProbeAction::Arm, $frameKind)));
                 // A complete committed envelope in the real drain, including metadata the queue normally stamps.
-                new ReflectionProperty(SignalRouter::class, 'queuedSignals')->getValue(Hilos::$sr)->enqueue($frame->signal);
+                Hilos::$sr->queueSignalEnvelope($frame->signal);
             },
             2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use ($agent, $action, $copies, $frame): void {
                 $writer->handleDaemonMessage(new WorkerTestAccountOperationProbeDTO('inspect',
@@ -493,8 +493,10 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
             $sent = array_values(array_filter($manager->client->sentFrames(),
                 static fn ($message): bool => $message instanceof WorkerAgentMessageDTO));
             self::assertCount($copies, $sent);
-            foreach ($sent as $envelope) {
-                self::assertSame($frame->toArray(), $envelope->toArray(), 'Every signal, source, receipt and metadata field survives');
+            foreach ($sent as $index => $envelope) {
+                $expected = $frame->toArray();
+                $expected['sendId'] = $action === 'release' ? 1 : $index + 2;
+                self::assertSame($expected, $envelope->toArray(), 'Every signal, source, receipt and metadata field survives');
             }
             $outcomes = array_values(array_filter($manager->client->sentFrames(),
                 static fn ($message): bool => $message instanceof WorkerTestAccountOperationProbedDTO));

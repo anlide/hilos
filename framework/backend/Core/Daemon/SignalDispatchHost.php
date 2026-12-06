@@ -7,6 +7,8 @@ namespace Hilos\Core\Daemon;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalMesh;
+use Hilos\Cluster\Exception\ClusterConfigurationException;
+use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -82,6 +84,9 @@ interface SignalDispatchHost
      * @param CommandReplyDestination $destination Original correlation
      * @param ?CommandServer $commandServer Local command transport
      * @param ?PeerServer $peerServer Peer transport
+     * @throws ClusterConfigurationException When the command origin cannot be compared to this node
+     * @throws ClusterDisabledException When the configured cluster cannot supply its identity
+     * @throws EnvException When cluster configuration is invalid
      * @return Generator<int, void> Original waiter settlement or bounded peer delivery
      * @throws EventLoopException When a reply deadline cannot be canceled
      */
@@ -162,13 +167,13 @@ interface SignalDispatchHost
      * @param ?SignalDispatch $dispatch Original attempted lifetime, absent at a root admission
      * @param SignalDTO $signal Original envelope
      * @param AgentDeliveryOutcome $outcome Verdict to answer
-     * @param string $agentId Address whose delivery failed
+     * @param ?string $agentId Address whose delivery failed, absent before route resolution
      * @param bool $localOnly Whether the envelope arrived already addressed from a peer
      * @throws InvalidArgumentException When a refusal cannot be named
      * @throws InvalidFormatException When a subscription refusal reads invalid recovery configuration
      */
     public function answerSignalAgentOutcome(
-        ?SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome, string $agentId, bool $localOnly,
+        ?SignalDispatch $dispatch, SignalDTO $signal, AgentDeliveryOutcome $outcome, ?string $agentId, bool $localOnly,
     ): void;
 
     /**

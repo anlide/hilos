@@ -603,19 +603,19 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         }
 
         if ($data->command === CliCommands::MAINTENANCE_ENABLE) {
-            $this->enableManualMaintenance('', null, $this->manualMaintenanceCommandReplyCallback($data->correlationId));
+            $this->enableManualMaintenance('', null, $this->manualMaintenanceCommandReplyCallback($data));
 
             return;
         }
 
         if ($data->command === CliCommands::MAINTENANCE_DISABLE) {
-            $this->disableManualMaintenance($this->manualMaintenanceCommandReplyCallback($data->correlationId));
+            $this->disableManualMaintenance($this->manualMaintenanceCommandReplyCallback($data));
 
             return;
         }
 
         if ($data->command === CliCommands::MAINTENANCE_PASS) {
-            $this->mintManualMaintenancePass($this->manualMaintenanceCommandReplyCallback($data->correlationId));
+            $this->mintManualMaintenancePass($this->manualMaintenanceCommandReplyCallback($data));
 
             return;
         }
@@ -774,12 +774,12 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     /**
      * Translates a manual maintenance outcome into a single command reply.
      *
-     * @param string $correlationId Command correlation identifier
+     * @param CommandRequestDTO $command Original maintenance command
      * @return Closure(ManualMaintenanceOutcome):void Callback translating the manual maintenance outcome
      */
-    private function manualMaintenanceCommandReplyCallback(string $correlationId): Closure
+    private function manualMaintenanceCommandReplyCallback(CommandRequestDTO $command): Closure
     {
-        return function (ManualMaintenanceOutcome $outcome) use ($correlationId): void {
+        return function (ManualMaintenanceOutcome $outcome) use ($command): void {
             if ($outcome->status === ManualMaintenanceOutcome::SUCCEEDED) {
                 $payload = [
                     ProtectedModeCommandConstants::FIELD_PHASE => (string)$outcome->phase,
@@ -787,7 +787,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
                 if ($outcome->pass !== null) {
                     $payload[ProtectedModeCommandConstants::FIELD_PASS] = $outcome->pass;
                 }
-                $this->replyToCommand(CommandReplyDTO::ok($correlationId, $payload));
+                $this->replyToCommand(CommandReplyDTO::ok($command->correlationId, $payload)->forAttempt($command->commandAttemptId));
 
                 return;
             }
@@ -797,7 +797,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
                 $reason .= " (phase: {$outcome->phase})";
             }
 
-            $this->replyToCommand(CommandReplyDTO::error($correlationId, $reason));
+            $this->replyToCommand(CommandReplyDTO::error($command->correlationId, $reason)->forAttempt($command->commandAttemptId));
         };
     }
 

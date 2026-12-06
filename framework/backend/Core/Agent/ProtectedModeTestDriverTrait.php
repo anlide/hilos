@@ -74,6 +74,8 @@ trait ProtectedModeTestDriverTrait
     /** @var ?string Correlation id of the drive command being awaited, or null when idle */
     private ?string $protectedModeTestCorrelationId = null;
 
+    private ?string $protectedModeTestAttemptId = null;
+
     /** @var float Microtime the awaited command was accepted at */
     private float $protectedModeTestSince = 0.0;
 
@@ -182,8 +184,9 @@ trait ProtectedModeTestDriverTrait
         }
 
         $correlationId = $this->protectedModeTestCorrelationId;
+        $attemptId = $this->protectedModeTestAttemptId;
         $this->clearProtectedModeTest();
-        $this->refuseProtectedModeTest($correlationId, $reason);
+        $this->refuseProtectedModeTest($correlationId, $reason, $attemptId);
     }
 
     /**
@@ -218,6 +221,7 @@ trait ProtectedModeTestDriverTrait
         $this->refuseProtectedModeTest(
             $this->protectedModeTestCorrelationId,
             "protected mode did not {$target} within {$waited}s (phase: {$phase})",
+            $this->protectedModeTestAttemptId,
         );
         $this->clearProtectedModeTest();
     }
@@ -398,6 +402,7 @@ trait ProtectedModeTestDriverTrait
     private function armProtectedModeTest(string $correlationId, string $awaitedPhase): void
     {
         $this->protectedModeTestCorrelationId = $correlationId;
+        $this->protectedModeTestAttemptId = $this->activeCommand?->commandAttemptId;
         $this->protectedModeTestSince = microtime(true);
         $this->protectedModeTestAwaitedPhase = $awaitedPhase;
     }
@@ -432,6 +437,7 @@ trait ProtectedModeTestDriverTrait
     private function answerProtectedModeTest(string $phase): void
     {
         $correlationId = $this->protectedModeTestCorrelationId;
+        $attemptId = $this->protectedModeTestAttemptId;
         if ($correlationId === null) {
             return;
         }
@@ -440,7 +446,7 @@ trait ProtectedModeTestDriverTrait
 
         $this->replyToCommand(CommandReplyDTO::ok($correlationId, [
             ProtectedModeCommandConstants::FIELD_PHASE => $phase,
-        ]));
+        ])->forAttempt($attemptId));
     }
 
     /**
@@ -448,10 +454,11 @@ trait ProtectedModeTestDriverTrait
      *
      * @param string $correlationId Correlation id of the request being refused
      * @param string $reason Human-readable reason
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      */
-    private function refuseProtectedModeTest(string $correlationId, string $reason): void
+    private function refuseProtectedModeTest(string $correlationId, string $reason, ?string $attemptId = null): void
     {
-        $this->replyToCommand(CommandReplyDTO::error($correlationId, $reason));
+        $this->replyToCommand(CommandReplyDTO::error($correlationId, $reason)->forAttempt($attemptId));
     }
 
     /**
@@ -460,6 +467,7 @@ trait ProtectedModeTestDriverTrait
     private function clearProtectedModeTest(): void
     {
         $this->protectedModeTestCorrelationId = null;
+        $this->protectedModeTestAttemptId = null;
         $this->protectedModeTestSince = 0.0;
         $this->protectedModeTestAwaitedPhase = '';
     }

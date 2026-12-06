@@ -5,11 +5,12 @@ declare(strict_types=1);
 namespace Hilos\Socket\Command;
 
 use Hilos\Constants\CommandChannelWindows;
+use Random\RandomException;
 
 /**
- * Remembers the node holding each command's connection on the node answering it.
- *
- * Replies are built in many agent handlers from only a correlation id, without the request.
+ * Resolves the originating node for a command result. An agent command carries
+ * its origin in the attempt id through every explicit delegation. Master-owned
+ * commands can leave a correlation-based return route on the answering node.
  * An entry leaves when its reply is taken, its node leaves, or the requesting daemon's held
  * connection has timed out. Expired entries are removed on the next note or take.
  */
@@ -20,6 +21,26 @@ final class CommandReplyOrigins
 
     /** @var array<string, array{nodeId: string, notedAt: float}> */
     private array $origins = [];
+
+    /**
+     * @param ?string $nodeId Node holding the console, absent outside a cluster
+     * @return string Unique transport identity for one accepted command
+     * @throws RandomException When the master cannot allocate a parking identity
+     */
+    public static function issueAttempt(?string $nodeId): string
+    {
+        return bin2hex(random_bytes(16)) . '.' . $nodeId;
+    }
+
+    /**
+     * @param string $attemptId Opaque parking identity issued on the originating node
+     * @return ?string Node holding the console, or null outside a cluster
+     */
+    public static function attemptNode(string $attemptId): ?string
+    {
+        $node = explode('.', $attemptId, 2)[1] ?? null;
+        return $node === '' ? null : $node;
+    }
 
     /**
      * @param string $correlationId Command correlation id

@@ -5,8 +5,13 @@ declare(strict_types=1);
 namespace Hilos\Core\Router\DTO;
 
 use Hilos\BaseDTO;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\CommandSignalCancellation;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
@@ -26,6 +31,9 @@ use Throwable;
  */
 class SignalDTO extends BaseDTO
 {
+    /** Master-issued parking identity on commands and their explicit continuations. */
+    public const string COMMAND_ATTEMPT_ID = 'commandAttemptId';
+
     /**
      * Creates signal DTO with source, type, name and data.
      *
@@ -39,7 +47,8 @@ class SignalDTO extends BaseDTO
      * @param SignalNameInterface $signalName Signal name
      * @param SignalDataInterface $data Signal payload data
      * @param array<string, int|string|array{leaderNodeId: string, term: int, sequence: int}> $meta Internal correlation metadata
-     * @throws InvalidArgumentException When the signal name is empty
+     * @param ?LocalAgentSignalSend $localSend Correlation local to the worker or its master
+     * @throws InvalidArgumentException When the name is empty or a supplied parking identity is invalid
      */
     public function __construct(
         public readonly SignalSourceInterface $signalSource,
@@ -47,10 +56,41 @@ class SignalDTO extends BaseDTO
         public readonly SignalNameInterface $signalName,
         public readonly SignalDataInterface $data,
         public readonly array $meta = [],
+        public readonly ?LocalAgentSignalSend $localSend = null,
     ) {
         if ($signalName->getName() === '') {
             throw new InvalidArgumentException('Signal name must not be empty');
         }
+        if (array_key_exists(self::COMMAND_ATTEMPT_ID, $meta)
+            && (!is_string($meta[self::COMMAND_ATTEMPT_ID]) || $meta[self::COMMAND_ATTEMPT_ID] === '')) {
+            throw new InvalidArgumentException('A command attempt must have a nonempty parking identity');
+        }
+    }
+
+    /**
+     * @internal
+     * @param LocalAgentSignalSend $send Exact master-local outcome owner
+     * @return static Same envelope and application data with the proposed return path
+     */
+    public function withLocalSend(LocalAgentSignalSend $send): static
+    {
+        return clone($this, ['localSend' => $send]);
+    }
+
+    /** @return ?string Exact cutoff key while this signal represents a parked request */
+    public function parkingKey(): ?string
+    {
+        if ($this->data instanceof CommandRequestDTO || $this->data instanceof HttpRequestDTO) {
+            return CommandSignalCancellation::key($this->data->correlationId, $this->meta[self::COMMAND_ATTEMPT_ID] ?? null);
+        }
+        return null;
+    }
+
+    /** @return bool Whether a worker must number this outgoing signal before queueing it */
+    public function isAgentSend(): bool
+    {
+        return $this->signalSource->getSource() === SignalSource::AGENT
+            && $this->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
     }
 
     /**

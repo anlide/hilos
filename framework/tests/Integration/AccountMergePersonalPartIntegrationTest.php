@@ -1019,13 +1019,15 @@ final class MergePersonalPartUser extends AbstractUserAgent implements AccountMe
     /**
      * @param string $signalName Real routed frame name
      * @param SignalDataInterface $data Typed transport payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Worker-local send number
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         if ($signalName === HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_PERSONAL_HANDOVER) {
             Assert::assertFalse(Database::hasOpenTransactions(), 'The personal frame must leave outside any transaction.');
         }
-        parent::sendToAgent($signalName, $data);
+        return parent::sendToAgent($signalName, $data);
     }
 }
 

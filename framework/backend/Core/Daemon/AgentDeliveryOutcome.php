@@ -31,6 +31,9 @@ enum AgentDeliveryOutcome
     /** The signal was handed to the agent - locally through the worker server, or over the peer channel */
     case Delivered;
 
+    /** An exception ended an addressed attempt before transport admission. */
+    case AdmissionFailed;
+
     /** The daemon is shutting down and no worker was left to take the signal, so it was dropped */
     case ShutdownSkipped;
 

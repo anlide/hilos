@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\WorkerConstants;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Cluster\PlacementVerdictSink;
@@ -60,6 +61,7 @@ use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\SignalDispatchPhase;
+use Hilos\Core\Daemon\SignalDispatchPrefix;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidArgumentException as CoreInvalidArgumentException;
 use Hilos\Core\Http\RequestQueryParams;
@@ -84,6 +86,12 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\API\Router\HttpRouter;
+use Hilos\Core\Daemon\BrowserDeliveryTarget;
+use Hilos\Core\Router\LocalClientSignalBatch;
+use Hilos\Socket\Client\HttpClient;
+use Hilos\Socket\Server\HttpServer;
+use Hilos\Socket\Client\CommandClient;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -91,6 +99,7 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\AbstractServer;
+use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\WorkerServer;
@@ -100,6 +109,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
@@ -287,9 +297,53 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         yield 'worker loss' => ['reportWorkerLost', AgentsGoneSignalData::REASON_WORKER_DIED];
     }
 
+    /** @param bool $failDelivery Whether the release itself fails before its cleanup hook */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testReleasedSlotIsClearedWhenItsSettlementHookFails(bool $failDelivery): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $cleanup = new RuntimeException('hold reconciliation failed');
+        $primary = new RuntimeException('release delivery failed');
+        $holds = new AgentSignalHolds(static function (AgentSignalHold $hold) use ($cleanup): void {
+            if ($hold->getSignal() === null) {
+                throw $cleanup;
+            }
+        });
+        new ReflectionProperty(SignalDispatcher::class, 'agentSignalHolds')->setValue($owner, $holds);
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $manager->drainQueue();
+        $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+        if ($failDelivery) {
+            $manager->workerServer->observeDelivery = static fn () => throw $primary;
+        }
+        $owner->captureSignalDispatchPrefixes(null, true);
+        $prefix = $owner->retainedState()->browsers;
+        try {
+            $manager->drainQueue();
+            self::fail('The release must report its failure');
+        } catch (RuntimeException $caught) {
+            self::assertSame($failDelivery ? $primary : $cleanup, $caught);
+        }
+        self::assertNull($owner->retainedState()->released);
+        self::assertNull($holds->get($holds->getWatermark()));
+        if ($failDelivery) {
+            self::assertTrue($prefix->failed);
+        }
+    }
+
     public function testAFailedRefusalDoesNotRetryAnAnswerThatWasAlreadyQueued(): void
     {
         $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $cleanup = new RuntimeException('refusal reconciliation failed');
+        $holds = new AgentSignalHolds(static function (AgentSignalHold $hold) use ($cleanup): void {
+            if ($hold->getSignal() === null) {
+                throw $cleanup;
+            }
+        });
+        new ReflectionProperty(SignalDispatcher::class, 'agentSignalHolds')->setValue($owner, $holds);
         $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
         $manager->drainQueue();
         $failure = new RuntimeException('refusal observer failed after enqueue');
@@ -525,7 +579,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
             ));
         }
 
-        $this->queueSenderPush();
+        $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new SignalData([]));
         $this->queueSubscribe(HeldAgentSignalTestRouter::UNPLACED_PAGE);
         $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
         $this->queuePush(HeldAgentSignalTestRouter::SHARED_PUSH);
@@ -722,12 +776,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         try {
             $reply = new FilesPublishedSignalData(self::ACCEPT_KEY, ['u1'], [1], null, 'accepted-hold');
             $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
-            Hilos::$sr->queueSignal(
-                new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
-                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-                new SignalName(HeldAgentSignalTestRouter::COLD_PUSH),
-                new AgentSignalData($reply),
-            );
+            $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new AgentSignalData($reply));
             $manager->drainQueue();
             self::assertSame([$agent], $manager->workerServer->startedAgentTypes);
             self::assertSame($reply, $manager->heldFrames()[0]->signal->data->data);
@@ -1837,9 +1886,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     {
         $manager = new HeldAgentSignalTestManager();
         $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
-        $this->queueSenderPush();
+        $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new SignalData([]));
         $manager->drainQueue();
 
+        $manager->getAgentManagerDaemon()->removeAgent(LocalSignalRefusalTestSender::ID);
         $manager->reportWorkerLost(HeldAgentSignalTestRouter::COLD_AGENT);
         $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
         $manager->drainQueue();
@@ -1852,7 +1902,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     {
         $manager = new HeldAgentSignalTestManager();
         $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
-        $this->queueSenderPush();
+        $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new SignalData([]));
         $manager->drainQueue();
 
         $manager->reportNotPlaced(HeldAgentSignalTestRouter::COLD_AGENT);
@@ -1878,7 +1928,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
                 new SignalData([]),
             ));
         } else {
-            $this->queueSenderPush();
+            $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new SignalData([]));
         }
         $manager->drainQueue();
         self::assertSame($fromPeer, $manager->heldFrames()[0]->localOnly);
@@ -2094,6 +2144,1125 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         self::assertSame([], $state->abandonedCommands);
     }
 
+    /** @param bool $switchBeforeClose Whether the parked command arrived on the replacement FIFO */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testParkedCommandDisconnectCapturesTheQueueBeforeDispatch(bool $switchBeforeClose): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $commands = new CommandServer('127.0.0.1', 0);
+        $manager->registerServer($commands);
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        $caller = new CommandClient($pair[0], $commands);
+        try {
+            if ($switchBeforeClose) {
+                Hilos::$sr = new HeldAgentSignalTestRouter();
+            }
+            $request = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND);
+            socket_write($pair[1], $request->toJson() . "\n");
+            $caller->read();
+            self::assertSame(1, Hilos::$sr->getQueuedSignalCount());
+            $caller->close();
+            if (!$switchBeforeClose) {
+                Hilos::$sr = new HeldAgentSignalTestRouter();
+            }
+            $manager->drainQueue();
+            self::assertSame([], $manager->workerServer->startedAgentTypes);
+            self::assertSame([], $manager->workerServer->deliveries);
+            self::assertSame([], $manager->heldFrames());
+            $this->queueCommand($request->command);
+            $manager->drainQueue();
+            self::assertCount(1, $manager->heldFrames());
+            $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            $manager->drainQueue();
+            self::assertSame([$request->command . '@' . HeldAgentSignalTestRouter::COLD_AGENT], $manager->workerServer->deliveries);
+        } finally {
+            $caller->close();
+            socket_close($pair[1]);
+        }
+    }
+
+    /**
+     * @param bool $http Whether the caller is a parked HTTP connection
+     * @param bool $depart Whether the accepting master departs before the other master drains
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testCallerCloseFollowsOnlyTheAcceptedRequestThroughTakeover(bool $http, bool $depart): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $server = $http ? new HttpServer('127.0.0.1', 0) : new CommandServer('127.0.0.1', 0);
+        $manager->registerServer($server);
+        [$caller, $peer] = $this->openHeldCaller($server);
+        try {
+            $original = $fifo->dispatchEntry();
+            $caller->close();
+            $state = SignalDispatcherFixture::owner($manager)->retainedState();
+            $cutoff = WeakReference::create(array_first($state->commandCancellations));
+            $replacement = new HeldAgentSignalTestManager();
+            Hilos::initSignalRouter($fifo);
+            $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $fifo);
+            if ($depart) {
+                SignalDispatcherFixture::owner($manager)->discardState();
+            }
+            $slots = static function (): Generator {
+                for ($i = 0; $i < 100; $i++) {
+                    yield null;
+                }
+            };
+            $fifo->queueLocalClientSignals(new LocalClientSignalBatch(new SignalName('batch'), new SignalData(), $slots(),
+                static fn(): ?BrowserDeliveryTarget => null));
+            $fifo->queueSignalEnvelope($original);
+            $replacement->drainQueue();
+            self::assertSame([], $replacement->workerServer->startedAgentTypes);
+            self::assertSame([], $replacement->heldFrames());
+            self::assertSame([], $replacement->workerServer->deliveries);
+            self::assertSame(1, $fifo->getQueuedSignalCount());
+            if (!$depart) {
+                $manager->drainQueue();
+            }
+            self::assertNull($cutoff->get(), 'The range is released after checking its last position');
+            for ($pass = 0; $pass < 8; $pass++) {
+                $replacement->drainQueue();
+            }
+            self::assertCount(1, $replacement->heldFrames());
+            $replacement->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            $replacement->drainQueue();
+            self::assertSame([$original->signalName->getName() . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+                $replacement->workerServer->deliveries);
+        } finally {
+            $caller->close();
+            socket_close($peer);
+        }
+    }
+
+    /** @param bool $refused Whether the original worker reports a failed start instead of releasing the hold */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testSecondMastersStopFollowsTheFirstMastersHeldDestination(bool $refused): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $owner = SignalDispatcherFixture::owner($manager);
+        $owner->captureSignalDispatchPrefixes(null, true);
+        $replacement = new HeldAgentSignalTestManager();
+        Hilos::initSignalRouter($fifo);
+        $other = SignalDispatcherFixture::owner($replacement);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher($other, $fifo);
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isStopDispatchAgent')->willReturnMap([[1, HeldAgentSignalTestRouter::COLD_AGENT, true]]);
+        $workers->expects(self::once())->method('completeStopDispatch')->with(1, []);
+        $other->captureSignalDispatchPrefixes($workers, false);
+        $observed = $other->retainedState()->stop;
+        $manager->drainQueue();
+        $replacement->drainQueue();
+        self::assertCount(1, $manager->heldFrames());
+        self::assertTrue($owner->retainedState()->browsers->complete, 'The parked destination allows the original browser prefix to finish');
+        self::assertFalse($observed->complete, 'The observing worker stop still owes this agent');
+        if ($refused) {
+            $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT);
+        } else {
+            $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            $release = $manager->beginReleasedCursor();
+            $manager->advanceReleasedCursor($release, 1);
+            $replacement->drainQueue();
+            self::assertTrue($release->hasWork());
+            self::assertFalse($observed->complete);
+            self::assertSame([], $manager->workerServer->deliveries);
+            $manager->advanceReleasedCursor($release, 64);
+        }
+        for ($pass = 0; $pass < 16 && !$observed->complete; $pass++) {
+            $manager->drainQueue();
+            $replacement->drainQueue();
+        }
+        self::assertTrue($observed->complete);
+        self::assertSame([], $manager->heldFrames());
+        self::assertSame($refused ? [] : [HeldAgentSignalTestRouter::COLD_COMMAND . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+            $manager->workerServer->deliveries);
+        self::assertSame($refused ? [self::CORRELATION_ID] : [], $fifo->returnedCorrelations);
+    }
+
+    /**
+     * @param string $capture Stage of the foreign hold when the second master captures its prefixes
+     * @param bool $retire Whether the second master already drained the original intake
+     */
+    #[TestWith(['parked'])]
+    #[TestWith(['released'])]
+    #[TestWith(['executing'])]
+    #[TestWith(['settled'])]
+    #[TestWith(['parked', true])]
+    #[TestWith(['released', true])]
+    #[TestWith(['executing', true])]
+    #[TestWith(['settled', true])]
+    public function testLateCaptureFollowsTheOriginalHoldAfterItsOrdinaryCursorEnds(string $capture, bool $retire = false): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $payload = WeakReference::create($fifo->dispatchEntry()->data);
+        $manager->drainQueue();
+        self::assertNull(SignalDispatcherFixture::owner($manager)->retainedState()->active);
+        self::assertCount(1, $manager->heldFrames());
+        $release = null;
+        if ($capture !== 'parked') {
+            $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            if ($capture === 'executing' || $capture === 'settled') {
+                $release = $manager->beginReleasedCursor();
+                $manager->advanceReleasedCursor($release, $capture === 'settled' ? 64 : 1);
+            }
+        }
+        $replacement = new HeldAgentSignalTestManager();
+        Hilos::initSignalRouter($fifo);
+        $other = SignalDispatcherFixture::owner($replacement);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher($other, $fifo);
+        if ($retire) {
+            $next = new HeldAgentSignalTestRouter();
+            Hilos::initSignalRouter($next);
+            $replacement->getAgentManagerDaemon()->bindSignalDispatcher($other, $next);
+            $replacement->drainQueue();
+            self::assertSame([], $other->retainedState()->retired);
+        }
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isReadyToShutdown')->willReturn(true);
+        $workers->method('isStopDispatchAgent')->willReturnMap([[1, HeldAgentSignalTestRouter::COLD_AGENT, true]]);
+        $workers->expects(self::once())->method('completeStopDispatch')->with(1, []);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($replacement, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($replacement);
+        try {
+            $other->dispatch($workers, null, null, null, null, true);
+            self::assertSame($capture === 'settled', $other->retainedState()->stop->complete);
+            self::assertSame($capture === 'parked' || $capture === 'settled', $other->retainedState()->browsers->complete);
+
+            $other->wakeRemainder($workers);
+            self::assertFalse($loop->hasReadyWork());
+            if ($capture === 'parked') {
+                $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            }
+            if ($capture !== 'settled') {
+                $release ??= $manager->beginReleasedCursor();
+                $manager->advanceReleasedCursor($release, 64);
+                self::assertTrue($loop->hasReadyWork(), 'The foreign transition wakes validation on the empty receiving FIFO');
+            }
+            $other->dispatch($workers, null, null, null, null, true);
+            self::assertTrue($other->retainedState()->stop->complete);
+            self::assertTrue($other->retainedState()->browsers->complete);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($replacement);
+            $loop->close();
+        }
+        self::assertSame([HeldAgentSignalTestRouter::COLD_COMMAND . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+            $manager->workerServer->deliveries);
+        self::assertNull($payload->get());
+    }
+
+    /**
+     * @param bool $http Whether the caller is a parked HTTP request
+     * @param bool $closed Whether it disconnects while its reply is still queued
+     * @param bool $readerHasServer Whether the reading master serves independent callers of this kind
+     */
+    #[TestWith([false, false, false])]
+    #[TestWith([true, false, false])]
+    #[TestWith([false, false, true])]
+    #[TestWith([true, false, true])]
+    #[TestWith([false, true, true])]
+    #[TestWith([true, true, true])]
+    public function testFailedStartReplySettlesTheOriginalParkedSocketAfterTakeover(bool $http, bool $closed, bool $readerHasServer): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        socket_set_nonblock($pair[1]);
+        if ($http) {
+            $server = new HttpServer('127.0.0.1', 0);
+            $caller = new HttpClient($pair[0], server: $server);
+            $routes = new HttpRouter();
+            $routes->addAgentRoute(HttpConstants::METHOD_GET, HeldAgentSignalTestRouter::COLD_HTTP_PATH, HeldAgentSignalTestRouter::COLD_AGENT);
+            $caller->setRouter($routes);
+            $request = 'GET ' . HeldAgentSignalTestRouter::COLD_HTTP_PATH . " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        } else {
+            $server = new CommandServer('127.0.0.1', 0);
+            $caller = new CommandClient($pair[0], $server);
+            $request = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND)->toJson() . "\n";
+        }
+        $manager->registerServer($server);
+        try {
+            socket_write($pair[1], $request);
+            $caller->read();
+            $id = $fifo->dispatchEntry()->data->correlationId;
+            $key = $http ? $id : $fifo->dispatchEntry()->meta[SignalDTO::COMMAND_ATTEMPT_ID];
+            $waiters = new ReflectionProperty($server, $http ? 'heldRequests' : 'heldAgentRequests');
+            $owner = SignalDispatcherFixture::owner($manager);
+            $owner->captureSignalDispatchPrefixes($manager->workerServer, true);
+            $replacement = new HeldAgentSignalTestManager();
+            Hilos::initSignalRouter($fifo);
+            $other = SignalDispatcherFixture::owner($replacement);
+            $replacement->getAgentManagerDaemon()->bindSignalDispatcher($other, $fifo);
+            $workers = $this->createMock(WorkerServer::class);
+            $workers->method('pendingStopDispatch')->willReturn(1);
+            $workers->method('isStopDispatchAgent')->willReturnMap([[1, HeldAgentSignalTestRouter::COLD_AGENT, true]]);
+            $workers->expects(self::once())->method('completeStopDispatch')->with(1, [])
+                ->willReturnCallback(static function () use ($waiters, $server): void {
+                    self::assertCount(0, $waiters->getValue($server), 'Accounting follows delivery or abandonment of the original request');
+                });
+            $other->captureSignalDispatchPrefixes($workers, false);
+            $manager->drainQueue();
+            self::assertCount(1, $manager->heldFrames());
+            $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT);
+            $manager->drainQueue();
+            self::assertSame([], $manager->heldFrames());
+            self::assertArrayHasKey($key, $waiters->getValue($server));
+            self::assertSame(1, $fifo->getQueuedSignalCount());
+            self::assertFalse($other->retainedState()->stop->complete);
+            if ($closed) {
+                $clientRef = WeakReference::create($caller);
+                $caller->close();
+                $caller = null;
+                self::assertNull($clientRef->get(), 'A queued reply does not retain the closed client');
+            }
+            $readingServer = $readerHasServer ? $this->createMock($http ? HttpServer::class : CommandServer::class) : null;
+            $readingServer?->expects(self::never())->method('deliver');
+            ob_start();
+            try {
+                $other->dispatch($workers, null, $http ? null : $readingServer, $http ? $readingServer : null, null, false);
+            } finally {
+                $log = ob_get_clean();
+            }
+            if ($http && $closed) {
+                self::assertStringNotContainsString("HTTP: reply to #{$id} arrived with nobody holding it", $log);
+            }
+            self::assertTrue($other->retainedState()->stop->complete);
+            self::assertSame([], $waiters->getValue($server));
+            if ($closed) {
+                self::assertSame('', socket_read($pair[1], 8192));
+            } else {
+                $caller->write();
+                $bytes = socket_read($pair[1], 8192);
+                if ($http) {
+                    self::assertStringStartsWith('HTTP/1.1 503 ', $bytes);
+                    self::assertSame(1, substr_count($bytes, 'HTTP/1.1 '));
+                } else {
+                    $reply = CommandReplyDTO::error($id,
+                        'The agent that answers ' . HeldAgentSignalTestRouter::COLD_COMMAND . ' could not be started on this node');
+                    self::assertSame($reply->toJson() . "\n", $bytes);
+                }
+            }
+        } finally {
+            $caller?->close();
+            socket_close($pair[1]);
+        }
+    }
+
+    public function testAnotherReadyInputRunsBeforeLatePhysicalDiscoveryFinishes(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        for ($i = 0; $i < 96; $i++) {
+            $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        }
+        for ($pass = 0; $pass < 256 && count($manager->heldFrames()) < 96; $pass++) {
+            $manager->drainQueue();
+        }
+        self::assertCount(96, $manager->heldFrames());
+        $replacement = new HeldAgentSignalTestManager();
+        $next = Hilos::$sr;
+        $reader = SignalDispatcherFixture::owner($replacement);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher($reader, $fifo);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher($reader, $next);
+        $replacement->drainQueue();
+        self::assertSame([], $reader->retainedState()->retired);
+        $this->queuePush(HeldAgentSignalTestRouter::UP_PUSH);
+        $reader->dispatch($replacement->workerServer, null, null, null, null, true);
+        $prefix = $reader->retainedState()->browsers;
+        $visited = new ReflectionProperty($prefix, 'observedHolds')->getValue($prefix);
+        self::assertGreaterThan(0, count($visited));
+        self::assertLessThanOrEqual(8, count($visited), 'At most the eight validation shares of this portion have visited holds');
+        self::assertSame([HeldAgentSignalTestRouter::UP_PUSH . '@' . HeldAgentSignalTestRouter::UP_AGENT], $replacement->workerServer->deliveries);
+        self::assertFalse($prefix->complete);
+        for ($pass = 0; $pass < 64 && !$prefix->complete; $pass++) {
+            $reader->dispatch($replacement->workerServer, null, null, null, null, true);
+        }
+        self::assertTrue($prefix->complete);
+    }
+
+    /** @param string $assignment Observer's assignment when the last original hold ends */
+    #[TestWith(['frozen'])]
+    #[TestWith(['retired'])]
+    #[TestWith(['reassigned'])]
+    public function testPhysicalReaderRegistrationEndsAtItsAcceptedTail(string $assignment): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $fifo = Hilos::$sr;
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $manager->drainQueue();
+        $holds = $manager->agentSignalHolds();
+        $early = $holds->getWatermark();
+        $replacement = new HeldAgentSignalTestManager();
+        $next = Hilos::$sr;
+        $other = SignalDispatcherFixture::owner($replacement);
+        Hilos::initSignalRouter($fifo);
+        $other->assignSignalRouter($fifo);
+        $owner->assignSignalRouter($fifo);
+        if ($assignment !== 'frozen') {
+            $other->assignSignalRouter($next);
+        }
+        $other->dispatch(null, null, null, null, null, false);
+        $state = $other->retainedState();
+        $index = $fifo->dispatchOrigins();
+        $key = spl_object_id($index);
+        self::assertArrayHasKey($key, $state->priorInputs);
+        $readers = new ReflectionProperty($index, 'readers')->getValue($index);
+        self::assertTrue(isset($readers[$state]));
+        for ($i = 0; $i < 16; $i++) {
+            $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        }
+        for ($portion = 0; $portion < 32 && $holds->getParkedCount() < 17; $portion++) {
+            $manager->drainQueue();
+        }
+        self::assertSame(17, $holds->getParkedCount());
+        if ($assignment === 'reassigned') {
+            $other->assignSignalRouter($fifo);
+        }
+        $workers = $this->createStub(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isStopDispatchAgent')->willReturn(true);
+        $other->captureSignalDispatchPrefixes($workers, false);
+        $prefix = $state->stop;
+        $holds->settle($early);
+        self::assertArrayNotHasKey($key, $state->priorInputs, 'Later holds cannot retain the older boundary');
+        self::assertSame($assignment === 'reassigned', isset($readers[$state]));
+        if ($assignment === 'frozen') {
+            $other->assignSignalRouter($next);
+            self::assertArrayNotHasKey($key, $state->priorInputs, 'Leaving after the last original terminal cannot readmit the suffix');
+        }
+        $discovery = new ReflectionProperty($prefix, 'discovery');
+        for ($step = 0; $step < 32 && $discovery->getValue($prefix) !== []; $step++) {
+            $prefix->advanceValidation($other->agentSignalHolds());
+        }
+        self::assertLessThanOrEqual($assignment === 'reassigned' ? 20 : 5, $step, 'Each captured FIFO has at most one discovery walk');
+        $visits = new ReflectionProperty($prefix, 'observedHolds')->getValue($prefix);
+        self::assertSame($assignment === 'reassigned' ? 16 : 0, count($visits ?? []));
+        $other->dispatch($workers, null, null, null, null, false);
+        self::assertSame($assignment !== 'reassigned', $prefix->complete);
+    }
+
+    /** @param string $operation Which terminal path takes the two held candidates */
+    #[TestWith(['failed start'])]
+    #[TestWith(['late refusal fails'])]
+    #[TestWith(['page cancellation'])]
+    public function testForeignPrefixOwnsOnlyItsCandidateWithinOneEffect(string $operation): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $fifo = Hilos::$sr;
+        $cancel = $operation === 'page cancellation';
+        if ($cancel) {
+            $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
+        } else {
+            $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        }
+        $manager->drainQueue();
+        $holds = $manager->agentSignalHolds();
+        $early = $holds->getWatermark();
+        $replacement = new HeldAgentSignalTestManager();
+        $other = SignalDispatcherFixture::owner($replacement);
+        Hilos::initSignalRouter($fifo);
+        $other->assignSignalRouter($fifo);
+        $owner->assignSignalRouter($fifo);
+        $workers = $this->createStub(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isStopDispatchAgent')->willReturn(true);
+        $other->captureSignalDispatchPrefixes($workers, false);
+        $observed = $other->retainedState()->stop;
+        $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
+        $manager->drainQueue();
+        self::assertCount(2, $manager->heldFrames());
+        $late = $holds->getWatermark();
+        $replyFifo = new HeldAgentSignalTestRouter();
+        Hilos::initSignalRouter($replyFifo);
+        $other->assignSignalRouter($replyFifo);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        try {
+            if ($cancel) {
+                $origin = SignalDispatcherFixture::direct();
+                $origin->intakeId = $owner->retainedState()->intake->id;
+                new ReflectionMethod(DaemonManager::class, 'cancelPendingPageDeliveries')->invoke($manager, $origin, self::ACCEPT_KEY);
+            } elseif ($operation === 'failed start') {
+                $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT);
+            } else {
+                $manager->reportNotPlaced(HeldAgentSignalTestRouter::COLD_AGENT);
+            }
+            $state = $owner->retainedState();
+            $advance = new ReflectionMethod($owner, 'advanceSignalEffect');
+            $owner->captureSignalDispatchPrefixes(null, true);
+            for ($step = 0; $step < 64 && $holds->get($early) !== null; $step++) {
+                $advance->invoke($owner, array_key_first($state->effects));
+            }
+            self::assertNull($holds->get($early));
+            self::assertNotNull($holds->get($late));
+            self::assertNotEmpty($state->effects);
+            if (!$cancel) {
+                self::assertSame(1, $replyFifo->getQueuedSignalCount());
+                self::assertTrue($observed->includesChild($replyFifo, $replyFifo->dispatchHead));
+                $ordinary = new ReflectionMethod($other, 'advanceOrdinarySignal');
+                for ($step = 0; $step < 4 && $other->retainedState()->active === null; $step++) {
+                    $ordinary->invoke($other, $workers, null, null, null, null);
+                }
+                $answer = $other->retainedState()->active;
+                self::assertNotNull($answer);
+                self::assertFalse($observed->isReadyForAccounting(), 'The early reply is still active');
+                for ($step = 0; $step < 32 && $answer->hasWork(); $step++) {
+                    $ordinary->invoke($other, $workers, null, null, null, null);
+                }
+                self::assertFalse($answer->hasWork());
+            }
+            self::assertNotNull($holds->get($late), 'The independent reader finished before the second refusal');
+            for ($step = 0; $step < 32 && $observed->hasRunnableValidation(); $step++) {
+                $observed->advanceValidation($other->agentSignalHolds());
+            }
+            self::assertTrue($observed->isReadyForAccounting(), 'Only the other candidate and the shared effect remain');
+            self::assertFalse($state->browsers->complete, 'The executing master captured the whole effect');
+            $tail = $replyFifo->dispatchTail;
+            $failure = new RuntimeException('later refusal failed');
+            if ($operation === 'late refusal fails') {
+                $manager->refusalFailure = $failure;
+            }
+            $caught = null;
+            try {
+                for ($step = 0; $step < 64 && $holds->get($late) !== null; $step++) {
+                    $advance->invoke($owner, array_key_first($state->effects));
+                }
+            } catch (RuntimeException $error) {
+                $caught = $error;
+            }
+            self::assertSame($operation === 'late refusal fails' ? $failure : null, $caught);
+            self::assertNull($holds->get($late));
+            if (!$cancel) {
+                self::assertGreaterThan($tail, $replyFifo->dispatchTail, 'The late refusal produced its own page response');
+                self::assertFalse($observed->includesChild($replyFifo, $replyFifo->dispatchTail));
+            }
+            self::assertFalse($observed->failed);
+            $observed->completeAfterAccounting();
+            self::assertSame($operation === 'late refusal fails', $state->browsers->failed);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($manager);
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param SignalDispatcher $owner Master retaining the original payload
+     * @param ?int $early Identity whose terminal hook fails
+     * @param list<int> $terminals Observed physical settlements in order
+     * @param RuntimeException $failure Error returned from the selected settlement
+     * @return AgentSignalHolds Ledger with the master's own cancellation binding
+     */
+    private function failHoldSettlement(SignalDispatcher $owner, ?int &$early, array &$terminals, RuntimeException $failure): AgentSignalHolds
+    {
+        $bound = $owner->agentSignalHolds();
+        $settleCanceled = new ReflectionProperty($bound, 'settleCanceled')->getValue($bound);
+        $holds = new AgentSignalHolds(static function (AgentSignalHold $hold) use (&$terminals, &$early, $failure): void {
+            if ($hold->getSignal() === null) {
+                $terminals[] = $hold->id;
+                if ($hold->id === $early) {
+                    throw $failure;
+                }
+            }
+        }, $settleCanceled);
+        new ReflectionProperty($owner, 'agentSignalHolds')->setValue($owner, $holds);
+        return $holds;
+    }
+
+    /** @param string $winner Where the canceled hold reaches its first terminal */
+    #[TestWith(['before lookup'])]
+    #[TestWith(['during lookup'])]
+    #[TestWith(['page cleanup'])]
+    #[TestWith(['started'])]
+    #[TestWith(['stopped'])]
+    #[TestWith(['released'])]
+    #[TestWith(['discovery'])]
+    #[TestWith(['executing'])]
+    #[TestWith(['reparked'])]
+    public function testForeignStopSeesTheFirstFailureOfItsCanceledPageHold(string $winner): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $failure = new RuntimeException('canceled page reconciliation failed');
+        $early = null;
+        $terminals = [];
+        $holds = $this->failHoldSettlement($owner, $early, $terminals, $failure);
+        $fifo = Hilos::$sr;
+        $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
+        $manager->drainQueue();
+        $early = $holds->getWatermark();
+        $replacement = new HeldAgentSignalTestManager();
+        $reader = SignalDispatcherFixture::owner($replacement);
+        Hilos::initSignalRouter($fifo);
+        $reader->assignSignalRouter($fifo);
+        $owner->assignSignalRouter($fifo);
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isStopDispatchAgent')->willReturn(true);
+        $workers->expects(self::never())->method('completeStopDispatch');
+        $reader->dispatch($workers, null, null, null, null, false);
+        $stop = $reader->retainedState()->stop;
+        self::assertFalse($stop->isReadyForAccounting());
+        $server = new HeldAgentSignalTestWebSocketServer('127.0.0.1', 0);
+        $manager->registerServer($server);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        try {
+            $state = $owner->retainedState();
+            $advance = new ReflectionMethod($owner, 'advanceSignalEffect');
+            $release = new ReflectionMethod($owner, 'advanceReleasedSignal');
+            $winnerEffectId = null;
+            if ($winner === 'stopped') {
+                $manager->onAgentStopped(HeldAgentSignalTestRouter::COLD_AGENT);
+                $winnerEffectId = array_key_last($state->effects);
+            } elseif (in_array($winner, ['started', 'released', 'executing', 'reparked'], true)) {
+                $manager->onAgentStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+                if ($winner === 'started') {
+                    $winnerEffectId = array_key_last($state->effects);
+                } else {
+                    for ($step = 0; $step < 32 && $state->effects !== []; $step++) {
+                        $advance->invoke($owner, array_key_first($state->effects));
+                    }
+                    self::assertSame([], $state->effects);
+                    self::assertSame($early, $holds->firstReleasedId());
+                }
+                if ($winner === 'executing' || $winner === 'reparked') {
+                    $release->invoke($owner, $manager->workerServer, null);
+                    $cursor = $state->released;
+                    self::assertSame($early, $cursor->heldId);
+                    for ($step = 0; $step < 32 && $cursor->clientServer === null && $cursor->hasWork(); $step++) {
+                        $release->invoke($owner, $manager->workerServer, null);
+                    }
+                    self::assertSame($server, $cursor->clientServer);
+                    self::assertFalse($cursor->clientResolved);
+                    $releaseOnly = new SignalDispatchPrefix(1, null, [], 0, 0, 0);
+                    $releaseOnly->captureActive($cursor);
+                    if ($winner === 'reparked') {
+                        $holds->park($early, $cursor->release);
+                        self::assertTrue(isset($holds->get($early)->reparkedReleases[$cursor]));
+                    }
+                }
+            } elseif (in_array($winner, ['before lookup', 'during lookup'], true)) {
+                $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT);
+                $refusal = array_first($state->effects);
+                $winnerEffectId = $refusal->effectId;
+                if ($winner === 'during lookup') {
+                    for ($step = 0; $step < 32 && $refusal->clientServer === null; $step++) {
+                        $advance->invoke($owner, $refusal->effectId);
+                    }
+                    self::assertSame($server, $refusal->clientServer);
+                    self::assertSame(self::ACCEPT_KEY, $refusal->clientAcceptKey);
+                    self::assertFalse($refusal->clientResolved);
+                } else {
+                    self::assertNull($refusal->clientServer);
+                }
+            }
+            $origin = SignalDispatcherFixture::direct();
+            $origin->intakeId = $state->intake->id;
+            new ReflectionMethod(DaemonManager::class, 'cancelPendingPageDeliveries')->invoke($manager, $origin, self::ACCEPT_KEY);
+            if ($winner === 'page cleanup') {
+                $winnerEffectId = array_key_last($state->effects);
+                $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT);
+            }
+            self::assertTrue($holds->isCanceled($holds->get($early)));
+            $manager->deliverSignalToAgent(HeldAgentSignalTestRouter::COLD_AGENT, null, new SignalDTO(
+                new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                new SignalName(HeldAgentSignalTestRouter::COLD_PAGE),
+                new WebSocketPageSubscribeSignalDTO(self::ACCEPT_KEY, HeldAgentSignalTestRouter::COLD_PAGE, ['retry' => true]),
+            ));
+            $errors = [];
+            try {
+                if (in_array($winner, ['released', 'executing', 'reparked'], true)) {
+                    $release->invoke($owner, $manager->workerServer, null);
+                    self::fail('The release service must settle the original ID before page cleanup');
+                }
+                if ($winner === 'discovery') {
+                    new ReflectionMethod($owner, 'queueAgentDiscovery')->invoke($owner, HeldAgentSignalTestRouter::COLD_AGENT, 1);
+                    $probe = array_pop($state->agentDiscoveries)();
+                    $probe->next();
+                    self::assertSame([$early], $terminals);
+                    $probe->next();
+                    self::fail('The placement probe must report its settlement failure');
+                }
+                for ($step = 0; $step < 64 && $winnerEffectId !== null && isset($state->effects[$winnerEffectId])
+                    && $holds->get($early) !== null; $step++) {
+                    $advance->invoke($owner, $winnerEffectId);
+                }
+            } catch (RuntimeException $error) {
+                $errors[] = $error;
+            }
+            self::assertSame([$early], $terminals, 'The selected owner reached the first physical terminal');
+            self::assertTrue($stop->failed, 'The foreign stop sees the exact failed hold before any other effect runs');
+            for ($step = 0; $step < 128 && $state->effects !== []; $step++) {
+                try {
+                    $advance->invoke($owner, array_key_first($state->effects));
+                } catch (RuntimeException $error) {
+                    $errors[] = $error;
+                }
+            }
+            self::assertSame([], $state->effects);
+            if (isset($releaseOnly)) {
+                self::assertTrue($releaseOnly->failed);
+                self::assertSame(SignalDispatchPhase::Canceled, $cursor->phase);
+            }
+            self::assertSame([$failure], $errors);
+            self::assertSame([$early], $terminals);
+            self::assertNull($holds->get($early));
+            self::assertCount(1, $manager->heldFrames());
+            self::assertSame(['retry' => true], $manager->heldFrames()[0]->signal->data->params);
+            self::assertSame([HeldAgentSignalTestRouter::COLD_AGENT => 1], new ReflectionProperty($holds, 'heldByAgent')->getValue($holds));
+            self::assertSame([], $manager->pageErrorFrames());
+            self::assertTrue($stop->failed);
+            $reader->dispatch($workers, null, null, null, null, false);
+            self::assertFalse($stop->complete);
+            $late = $holds->getWatermark();
+            $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            $manager->drainQueue();
+            self::assertSame([$early, $late], $terminals);
+            self::assertNull($holds->get($late));
+            self::assertSame([HeldAgentSignalTestRouter::COLD_PAGE . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+                $manager->workerServer->deliveries);
+            self::assertTrue($stop->failed);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($manager);
+            $loop->close();
+        }
+    }
+
+    /** @param string $fact Initial notification owning both parked IDs */
+    #[TestWith(['started'])]
+    #[TestWith(['stopped'])]
+    #[TestWith(['discovery'])]
+    public function testOriginalFactFinishesItsCohortAfterPageSettlementFails(string $fact): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $state = $owner->retainedState();
+        $failure = new RuntimeException('canceled page reconciliation failed');
+        $early = null;
+        $terminals = [];
+        $holds = $this->failHoldSettlement($owner, $early, $terminals, $failure);
+        $agent = HeldAgentSignalTestRouter::COLD_AGENT;
+        $command = HeldAgentSignalTestRouter::COLD_COMMAND;
+        if ($fact === 'discovery') {
+            $this->leaveUnplaced($agent);
+        }
+        $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
+        $this->queueCommand($command);
+        $manager->drainQueue();
+        [$early, $second] = iterator_to_array($holds->agentCandidates($agent), false);
+        self::assertTrue($holds->get($second)->isParked());
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        try {
+            $advance = new ReflectionMethod($owner, 'advanceSignalEffect');
+            $asks = $manager->placementAsks;
+            $starts = $manager->workerServer->startedAgentTypes;
+            if ($fact === 'discovery') {
+                $manager->leaderVerdict = 'unplaced: no capable node';
+                $manager->afterPlacementVerdict = static function (): void {
+                    throw new RuntimeException('later placement callback failed');
+                };
+                new ReflectionMethod($owner, 'queueAgentDiscovery')->invoke($owner, $agent, 1);
+                $probe = array_pop($state->agentDiscoveries)();
+                $visit = $probe->next(...);
+            } else {
+                if ($fact === 'started') {
+                    $manager->reportStarted($agent);
+                } else {
+                    $manager->reportStopped($agent);
+                }
+                $effectId = array_key_last($state->effects);
+                $visit = static fn () => $advance->invoke($owner, $effectId);
+            }
+            $origin = SignalDispatcherFixture::direct();
+            $origin->intakeId = $state->intake->id;
+            new ReflectionMethod(DaemonManager::class, 'cancelPendingPageDeliveries')->invoke($manager, $origin, self::ACCEPT_KEY);
+            for ($step = 0; $step < 32 && $terminals === []; $step++) {
+                $visit();
+            }
+            self::assertSame([$early], $terminals, 'Only the original fact has run since the page cutoff');
+            self::assertNull($holds->get($early));
+            self::assertTrue($holds->get($second)->isParked(), 'The second visit belongs to a later step');
+            self::assertSame($asks, $manager->placementAsks);
+
+            $caught = null;
+            try {
+                for ($step = 0; $step < 32; $step++) {
+                    $visit();
+                }
+            } catch (RuntimeException $error) {
+                $caught = $error;
+            }
+            self::assertSame($failure, $caught);
+            if ($fact === 'discovery') {
+                self::assertSame($asks + 1, $manager->placementAsks, 'The same probe reached its deferred ask');
+            } else {
+                self::assertSame($second, $holds->firstReleasedId(), 'The report released the second ID before returning its error');
+            }
+            for ($step = 0; $step < 64 && $state->effects !== []; $step++) {
+                $advance->invoke($owner, array_key_first($state->effects));
+            }
+            if ($fact === 'discovery') {
+                self::assertSame([self::CORRELATION_ID], Hilos::$sr->returnedCorrelations);
+                self::assertSame([$early, $second], $terminals);
+            } else {
+                $release = new ReflectionMethod($owner, 'advanceReleasedSignal');
+                for ($step = 0; $step < 64 && ($holds->hasReleased() || $state->released !== null); $step++) {
+                    $release->invoke($owner, $manager->workerServer, null);
+                }
+                if ($fact === 'started') {
+                    self::assertSame([$command . '@' . $agent], $manager->workerServer->deliveries);
+                    self::assertSame([$early, $second], $terminals);
+                } else {
+                    self::assertSame([...$starts, $agent], $manager->workerServer->startedAgentTypes);
+                    self::assertTrue($holds->get($second)->isParked(), 'The stopped agent was started again for the same ID');
+                    self::assertSame([$early], $terminals);
+                }
+            }
+            self::assertSame([], $manager->pageErrorFrames());
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($manager);
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param bool $suspended Whether the suspended release itself or its predecessor is canceled
+     * @param bool $atDiscovery Whether the cutoff is already present when the newer cursor finds its predecessor
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    public function testCancellationSettlesOnlyTheSelectedReleaseAcrossPreemption(bool $suspended, bool $atDiscovery): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $state = $owner->retainedState();
+        $failure = new RuntimeException('canceled release reconciliation failed');
+        $victim = null;
+        $terminals = [];
+        $holds = $this->failHoldSettlement($owner, $victim, $terminals, $failure);
+        $command = HeldAgentSignalTestRouter::COLD_COMMAND;
+        $page = HeldAgentSignalTestRouter::COLD_PAGE;
+        $agent = HeldAgentSignalTestRouter::COLD_AGENT;
+        if ($suspended) {
+            $this->queueCommand($command);
+            $this->queueSubscribe($page);
+        } else {
+            $this->queueSubscribe($page);
+            $this->queueCommand($command);
+        }
+        $manager->drainQueue();
+        [$older, $younger] = iterator_to_array($holds->agentCandidates($agent), false);
+        $victim = $suspended ? $younger : $older;
+        $observed = new SignalDispatchPrefix(1, null, [], 0, 0, 0);
+        $observed->captureHold($holds->get($victim));
+        $holds->release($younger);
+        $advance = new ReflectionMethod($owner, 'advanceReleasedSignal');
+        $advance->invoke($owner, $manager->workerServer, null);
+        $selected = $state->released;
+        self::assertSame($younger, $selected->heldId);
+        $observer = new SignalDispatchPrefix(2, null, [], 0, 0, 0);
+        $observer->captureActive($selected);
+        $manager->reportStarted($agent);
+        $cancel = static function () use ($manager, $state): void {
+            $origin = SignalDispatcherFixture::direct();
+            $origin->intakeId = $state->intake->id;
+            new ReflectionMethod(DaemonManager::class, 'cancelPendingPageDeliveries')->invoke($manager, $origin, self::ACCEPT_KEY);
+        };
+        if ($atDiscovery) {
+            $advance->invoke($owner, $manager->workerServer, null);
+            self::assertNotNull($selected->effectCohortWatermark);
+            $cancel();
+        }
+        for ($step = 0; $step < 32 && $selected->preemptHoldId === null && $selected->hasWork(); $step++) {
+            $advance->invoke($owner, $manager->workerServer, null);
+        }
+        self::assertSame($older, $selected->preemptHoldId);
+        if ($suspended) {
+            $advance->invoke($owner, $manager->workerServer, null);
+            self::assertSame([$younger], $state->suspendedReleases);
+            self::assertSame($older, $state->released->heldId);
+            $advance->invoke($owner, $manager->workerServer, null);
+        }
+        if (!$atDiscovery) {
+            $cancel();
+        }
+        self::assertTrue($holds->isCanceled($holds->get($victim)));
+        if ($suspended) {
+            for ($step = 0; $step < 64 && $state->released !== $selected; $step++) {
+                $advance->invoke($owner, $manager->workerServer, null);
+            }
+            self::assertSame($selected, $state->released);
+        }
+        try {
+            $advance->invoke($owner, $manager->workerServer, null);
+            self::fail('The selected canceled slot must report its failure');
+        } catch (RuntimeException $error) {
+            self::assertSame($failure, $error);
+        }
+        self::assertTrue($observed->failed);
+        self::assertSame($suspended, $observer->failed);
+        self::assertSame(!$suspended, $selected->hasWork());
+        self::assertNull($holds->get($victim));
+        $manager->drainQueue();
+        self::assertSame([$older, $younger], $terminals);
+        self::assertSame([$command . '@' . $agent], $manager->workerServer->deliveries);
+        self::assertSame([], $manager->pageErrorFrames());
+    }
+
+    public function testOrdinaryDeliveryKeepsItsCursorWhenACanceledPredecessorFails(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $failure = new RuntimeException('canceled predecessor reconciliation failed');
+        $victim = null;
+        $terminals = [];
+        $holds = $this->failHoldSettlement($owner, $victim, $terminals, $failure);
+        $this->queueSubscribe(HeldAgentSignalTestRouter::COLD_PAGE);
+        $manager->drainQueue();
+        $victim = $holds->getWatermark();
+        $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+        $state = $owner->retainedState();
+        $advance = new ReflectionMethod($owner, 'advanceOrdinarySignal');
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $advance->invoke($owner, $manager->workerServer, null, null, null, null);
+        $cursor = $state->active;
+        $advance->invoke($owner, $manager->workerServer, null, null, null, null);
+        self::assertNotNull($cursor->effectCohortWatermark);
+        $observed = new SignalDispatchPrefix(1, null, [], 0, 0, 0);
+        $observed->captureActive($cursor);
+        $origin = SignalDispatcherFixture::direct();
+        $origin->intakeId = $state->intake->id;
+        new ReflectionMethod(DaemonManager::class, 'cancelPendingPageDeliveries')->invoke($manager, $origin, self::ACCEPT_KEY);
+        for ($step = 0; $step < 32 && $cursor->preemptHoldId === null && $cursor->hasWork(); $step++) {
+            $advance->invoke($owner, $manager->workerServer, null, null, null, null);
+        }
+        self::assertSame($victim, $cursor->preemptHoldId);
+        try {
+            $advance->invoke($owner, $manager->workerServer, null, null, null, null);
+            self::fail('The predecessor must report its own failure');
+        } catch (RuntimeException $error) {
+            self::assertSame($failure, $error);
+        }
+        self::assertSame($cursor, $state->active);
+        self::assertTrue($cursor->hasWork());
+        $manager->drainQueue();
+        self::assertSame([$victim], $terminals);
+        self::assertSame(SignalDispatchPhase::Complete, $cursor->phase);
+        self::assertFalse($observed->failed);
+        self::assertSame([HeldAgentSignalTestRouter::COLD_COMMAND . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+            $manager->workerServer->deliveries);
+    }
+
+    public function testRecoveryKeptByTheHoldDoesNotBecomeAChildOfTheRefusalEffect(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $reader = SignalDispatcherFixture::owner($manager);
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $manager->drainQueue();
+        $hold = $manager->agentSignalHolds()->get($manager->agentSignalHolds()->getWatermark());
+        $recovery = new PlacementRecovery(new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 1));
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($manager, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($manager);
+        try {
+            $manager->reportStartFailed(HeldAgentSignalTestRouter::COLD_AGENT, $recovery);
+            $state = $reader->retainedState();
+            $advance = new ReflectionMethod($reader, 'advanceSignalEffect');
+            for ($step = 0; $step < 64 && $hold->parked?->recovery === null; $step++) {
+                $advance->invoke($reader, array_key_first($state->effects));
+            }
+            self::assertSame($recovery, $hold->parked->recovery);
+            self::assertNotEmpty($state->effects);
+            $replacement = new HeldAgentSignalTestManager();
+            Hilos::initSignalRouter($fifo);
+            $other = SignalDispatcherFixture::owner($replacement);
+            $replacement->getAgentManagerDaemon()->bindSignalDispatcher($other, $fifo);
+            $workers = $this->createMock(WorkerServer::class);
+            $workers->method('pendingStopDispatch')->willReturn(1);
+            $workers->method('isStopDispatchAgent')->willReturnMap([[1, HeldAgentSignalTestRouter::COLD_AGENT, true]]);
+            $workers->method('isReadyToShutdown')->willReturn(true);
+            $other->dispatch($workers, null, null, null, null, true);
+            self::assertTrue($other->retainedState()->browsers->complete);
+            self::assertFalse($other->retainedState()->stop->complete);
+            self::assertNotEmpty($state->effects, 'The independent announcement has not run');
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($manager);
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param string $stage State of both requests when the first socket leaves
+     * @param bool $takeover Whether another master already took the shared FIFO
+     */
+    #[TestWith(['queued'])]
+    #[TestWith(['parked'])]
+    #[TestWith(['released'])]
+    #[TestWith(['queued', true])]
+    #[TestWith(['parked', true])]
+    #[TestWith(['released', true])]
+    public function testClosingOneOfTwoLiveAttemptsOnlyWithdrawsItsOwnWork(string $stage, bool $takeover = false): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $commands = new CommandServer('127.0.0.1', 0);
+        $manager->registerServer($commands);
+        $callers = [];
+        $peers = [];
+        $requests = [];
+        $manager->workerServer->observeDelivery = static function (DaemonAgentMessageDTO $message) use (&$requests): void {
+            $requests[] = $message->signal->data->payload;
+        };
+        try {
+            if ($takeover) {
+                $fifo = Hilos::$sr;
+                $acceptor = $manager;
+                $manager = new HeldAgentSignalTestManager();
+                Hilos::initSignalRouter($fifo);
+                $manager->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($manager), $fifo);
+                $manager->workerServer->observeDelivery = $acceptor->workerServer->observeDelivery;
+            }
+            foreach (['old', 'retry'] as $label) {
+                self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+                socket_set_nonblock($pair[0]);
+                $peers[] = $pair[1];
+                $caller = new CommandClient($pair[0], $commands);
+                $callers[] = $caller;
+                $request = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND, ['query' => $label]);
+                socket_write($pair[1], $request->toJson() . "\n");
+                $caller->read();
+            }
+            if ($stage !== 'queued') {
+                $manager->drainQueue();
+                self::assertCount(2, $manager->heldFrames());
+            }
+            if ($stage === 'released') {
+                $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+            }
+            $callers[0]->close();
+            $manager->drainQueue();
+            if ($stage !== 'released') {
+                self::assertCount(1, $manager->heldFrames());
+                $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+                $manager->drainQueue();
+            }
+            self::assertSame([['query' => 'retry']], $requests);
+        } finally {
+            foreach ($callers as $caller) {
+                $caller->close();
+            }
+            foreach ($peers as $peer) {
+                socket_close($peer);
+            }
+        }
+    }
+
+    /** @param bool $intermediate Whether a third assignment follows departure of an unread second one */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCallerCutoffAfterAnAssignmentGapPreservesBothOutsidePositions(bool $intermediate): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $queue = static function (string $assignment) use ($fifo): void {
+            $command = HeldAgentSignalTestRouter::COLD_COMMAND;
+            $fifo->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                new SignalName($command), new CommandRequestDTO(self::CORRELATION_ID, $command, ['assignment' => $assignment]));
+        };
+        $queue('first');
+        SignalDispatcherFixture::owner($manager)->captureSignalDispatchPrefixes($manager->workerServer, true);
+        if ($intermediate) {
+            $middle = new HeldAgentSignalTestManager();
+            Hilos::initSignalRouter($fifo);
+            $owner = SignalDispatcherFixture::owner($middle);
+            $middle->getAgentManagerDaemon()->bindSignalDispatcher($owner, $fifo);
+            $owner->discardState();
+        }
+        $last = new HeldAgentSignalTestManager();
+        Hilos::initSignalRouter($fifo);
+        $last->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($last), $fifo);
+        $commands = new CommandServer('127.0.0.1', 0);
+        $last->registerServer($commands);
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        $caller = new CommandClient($pair[0], $commands);
+        try {
+            $request = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND, ['assignment' => 'closed']);
+            socket_write($pair[1], $request->toJson() . "\n");
+            $caller->read();
+        } finally {
+            $caller->close();
+            socket_close($pair[1]);
+        }
+        $queue('retry');
+        $last->drainQueue();
+        $manager->drainQueue();
+        $last->drainQueue();
+        self::assertSame([['assignment' => 'first']], array_map(static fn(ParkedAgentSignal $held): array =>
+            $held->signal->data->payload, $manager->heldFrames()));
+        self::assertSame([['assignment' => 'retry']], array_map(static fn(ParkedAgentSignal $held): array =>
+            $held->signal->data->payload, $last->heldFrames()));
+    }
+
+    public function testCancellationOnTheNewAssignmentPreservesTheEarlierRequestInTheSameFifo(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $fifo = Hilos::$sr;
+        $first = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND, ['assignment' => 1]);
+        $fifo->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+            new SignalName($first->command), $first);
+        $replacement = new HeldAgentSignalTestManager();
+        Hilos::initSignalRouter($fifo);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $fifo);
+        $this->queueCommand($first->command);
+        $replacement->onCommandAbandoned(self::CORRELATION_ID);
+        $replacement->drainQueue();
+        self::assertCount(1, $replacement->heldFrames());
+        self::assertSame(['assignment' => 1], $replacement->heldFrames()[0]->signal->data->payload);
+        $manager->drainQueue();
+        self::assertSame([], $manager->heldFrames());
+    }
+
+    public function testDepartedCallerLeavesTheOtherMastersAssignedQueueWithItsOwner(): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $replacement = new HeldAgentSignalTestManager();
+        $assigned = SignalDispatcherFixture::owner($replacement)->retainedState()->intake;
+        $this->queueCommand(HeldAgentSignalTestRouter::COLD_COMMAND);
+        $manager->onCommandAbandoned(self::CORRELATION_ID);
+        $manager->drainQueue();
+        self::assertSame($assigned, Hilos::$sr->dispatchIntake->get());
+        self::assertSame([], $manager->workerServer->startedAgentTypes);
+        self::assertSame([], $manager->heldFrames());
+        $replacement->drainQueue();
+        self::assertCount(1, $replacement->heldFrames());
+        $replacement->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+        $replacement->drainQueue();
+        self::assertSame([HeldAgentSignalTestRouter::COLD_COMMAND . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+            $replacement->workerServer->deliveries);
+    }
+
     public function testCancellationCoversTheRetiredTailWithoutCancelingANewRouterRequest(): void
     {
         $manager = new HeldAgentSignalTestManager();
@@ -2106,7 +3275,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         }
         self::assertCount(1, $manager->heldFrames(), 'Only the new-router request survives the finite cancellation');
         $state = SignalDispatcherFixture::owner($manager)->retainedState();
-        self::assertSame(0, $state->retiredRemaining);
+        self::assertSame([], $state->retired);
         self::assertSame([], $state->commandCancellations);
         self::assertSame([], $state->abandonedCommands);
         $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
@@ -2266,6 +3435,122 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
                 : HeldAgentSignalTestRouter::COLD_COMMAND) . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
             $manager->workerServer->deliveries,
         );
+    }
+
+    /**
+     * @param bool $http Whether the connection holds an HTTP request or a CLI attempt
+     * @param bool $executing Whether the release has already entered its own cursor
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testCallerCloseReportsItsExactHoldFailureAndRetiresFollowingCutoffs(bool $http, bool $executing): void
+    {
+        $manager = new HeldAgentSignalTestManager();
+        $owner = SignalDispatcherFixture::owner($manager);
+        $failure = new RuntimeException('canceled caller reconciliation failed');
+        $early = null;
+        $terminals = [];
+        $holds = $this->failHoldSettlement($owner, $early, $terminals, $failure);
+        $server = $http ? new HttpServer('127.0.0.1', 0) : new CommandServer('127.0.0.1', 0);
+        $manager->registerServer($server);
+        [$caller, $peer] = $this->openHeldCaller($server);
+        $fifo = Hilos::$sr;
+        try {
+            $original = $fifo->dispatchEntry();
+            $manager->drainQueue();
+            $early = $holds->getWatermark();
+            $hold = $holds->get($early);
+            self::assertTrue($hold->isParked());
+            $replacement = new HeldAgentSignalTestManager();
+            $reader = SignalDispatcherFixture::owner($replacement);
+            Hilos::initSignalRouter($fifo);
+            $reader->assignSignalRouter($fifo);
+            $owner->assignSignalRouter($fifo);
+            $workers = $this->createMock(WorkerServer::class);
+            $workers->method('pendingStopDispatch')->willReturn(1);
+            $workers->method('isStopDispatchAgent')->willReturn(true);
+            $workers->expects(self::never())->method('completeStopDispatch');
+            $reader->dispatch($workers, null, null, null, null, false);
+            $stop = $reader->retainedState()->stop;
+            $state = $owner->retainedState();
+            if ($executing) {
+                $holds->release($early);
+                new ReflectionMethod($owner, 'advanceReleasedSignal')->invoke($owner, $manager->workerServer, null);
+                self::assertSame($early, $state->released->heldId);
+                $releaseOnly = new SignalDispatchPrefix(1, null, [], 0, 0, 0);
+                $releaseOnly->captureActive($state->released);
+            }
+            $fifo->queueSignalEnvelope($original);
+            try {
+                $caller->close();
+                self::fail('The close must report the original terminal failure');
+            } catch (RuntimeException $caught) {
+                self::assertSame($failure, $caught);
+            }
+            self::assertSame([$early], $terminals);
+            self::assertNull($holds->get($early));
+            self::assertTrue($stop->failed);
+            if ($executing) {
+                self::assertTrue($releaseOnly->failed);
+                self::assertSame(SignalDispatchPhase::Canceled, $state->released->phase);
+            }
+            $first = array_first($state->commandCancellations);
+            self::assertSame(1, $first->pendingEnds);
+            $manager->onCommandAbandoned('next_caller');
+            self::assertCount(2, $state->commandCancellations);
+            [$retry, $retryPeer] = $this->openHeldCaller($server);
+            try {
+                for ($pass = 0; $pass < 8; $pass++) {
+                    $manager->drainQueue();
+                }
+                self::assertTrue($first->holdsComplete);
+                self::assertSame(0, $first->pendingEnds);
+                self::assertSame([], $state->commandCancellations);
+                self::assertSame([], $state->abandonedCommands);
+                self::assertCount(1, $manager->heldFrames());
+                $late = $holds->getWatermark();
+                self::assertNotSame($hold->parkingKey, $holds->get($late)->parkingKey);
+                self::assertFalse($holds->isCanceled($holds->get($late)));
+                $manager->reportStarted(HeldAgentSignalTestRouter::COLD_AGENT);
+                $manager->drainQueue();
+                self::assertSame([$early, $late], $terminals);
+                self::assertSame([$original->signalName->getName() . '@' . HeldAgentSignalTestRouter::COLD_AGENT],
+                    $manager->workerServer->deliveries);
+                $reader->dispatch($workers, null, null, null, null, false);
+                self::assertFalse($stop->complete);
+            } finally {
+                $retry->close();
+                socket_close($retryPeer);
+            }
+        } finally {
+            $caller->close();
+            socket_close($peer);
+        }
+    }
+
+    /**
+     * @param CommandServer|HttpServer $server Server receiving the original or retried request
+     * @return array{CommandClient|HttpClient, Socket} Parked caller and its socket peer
+     */
+    private function openHeldCaller(CommandServer|HttpServer $server): array
+    {
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        socket_set_nonblock($pair[0]);
+        if ($server instanceof HttpServer) {
+            $caller = new HttpClient($pair[0], server: $server);
+            $routes = new HttpRouter();
+            $routes->addAgentRoute(HttpConstants::METHOD_GET, HeldAgentSignalTestRouter::COLD_HTTP_PATH, HeldAgentSignalTestRouter::COLD_AGENT);
+            $caller->setRouter($routes);
+            $request = 'GET ' . HeldAgentSignalTestRouter::COLD_HTTP_PATH . " HTTP/1.1\r\nHost: localhost\r\n\r\n";
+        } else {
+            $caller = new CommandClient($pair[0], $server);
+            $request = new CommandRequestDTO(self::CORRELATION_ID, HeldAgentSignalTestRouter::COLD_COMMAND)->toJson() . "\n";
+        }
+        socket_write($pair[1], $request);
+        $caller->read();
+        return [$caller, $pair[1]];
     }
 
     /** @param bool $http Whether the caller owns an HTTP request */
@@ -2508,14 +3793,21 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     }
 
     /**
-     * The control the case above is worth nothing without: a frame this node parked itself IS
-     * handed to the placing door when its agent turns up elsewhere, which is what forwards it.
+     * @param bool $unplaced Whether the original hold awaits placement or local startup
      */
-    public function testAFrameThisNodeParkedIsStillForwardedWhenItsAgentTurnsUpElsewhere(): void
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAFrameThisNodeParkedIsStillForwardedWhenItsAgentTurnsUpElsewhere(bool $unplaced): void
     {
         $manager = new HeldAgentSignalTestManager();
-        $this->queuePush(HeldAgentSignalTestRouter::COLD_PUSH);
+        $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
+        if ($unplaced) {
+            $this->leaveUnplaced(HeldAgentSignalTestRouter::COLD_AGENT);
+        }
+        $sender->queue(HeldAgentSignalTestRouter::COLD_PUSH, new AgentSignalData(new SignalData()));
         $manager->drainQueue();
+        self::assertCount(1, $manager->heldFrames());
+        self::assertSame([], $sender->frames());
         $manager->placedReleases = [];
 
         $this->placeOnAnotherNode(HeldAgentSignalTestRouter::COLD_AGENT);
@@ -2524,6 +3816,10 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         $manager->drainQueue();
 
         $this->assertSame([HeldAgentSignalTestRouter::COLD_AGENT], $manager->placedReleases);
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, HeldAgentSignalTestRouter::COLD_PUSH, HeldAgentSignalTestRouter::COLD_AGENT,
+            1, DeliveryOutcome::NotDelivered,
+        )], $sender->frames());
     }
 
     /**
@@ -2895,21 +4191,12 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         );
     }
 
-    private function queueSenderPush(): void
-    {
-        Hilos::$sr->queueSignal(
-            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
-            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName(HeldAgentSignalTestRouter::COLD_PUSH),
-            new SignalData([]),
-        );
-    }
-
     private function assertSenderRefusal(LocalSignalRefusalTestSender $sender, string $reason, string $addressee): void
     {
         self::assertSame([[
             'type' => WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME,
             'agentId' => LocalSignalRefusalTestSender::ID,
+            'sendId' => 1,
             'signalName' => HeldAgentSignalTestRouter::COLD_PUSH,
             'addressee' => $addressee,
             'outcome' => 'refused',

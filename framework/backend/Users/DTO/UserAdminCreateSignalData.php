@@ -19,12 +19,14 @@ final class UserAdminCreateSignalData extends BaseDTO implements SignalDataInter
      * @param string $correlationId Parked command to answer
      * @param string $sessionToken Session to bind after creation
      * @param bool $expired Whether expiry dropped the session's previous person
+     * @param ?string $commandAttemptId Local parking identity retained until timeout or the matching creation result
      * @throws InvalidFormatException When the command or session address is empty
      */
     public function __construct(
         public readonly string $correlationId,
         public readonly string $sessionToken,
         public readonly bool $expired,
+        public readonly ?string $commandAttemptId = null,
     ) {
         if ($correlationId === '' || $sessionToken === '') {
             throw new InvalidFormatException('Admin creation needs a correlation id and session token');

@@ -11,6 +11,7 @@ use Hilos\Core\Router\Destination\AgentAddressedDestination;
 use Hilos\Core\Router\Destination\Destination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\GroupOperationAuthority;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
@@ -26,7 +27,7 @@ final class SignalDispatch
     /** Fixed ownership slots; clearing one must not skip another slot after a throwing finalizer. */
     private const array PAYLOAD_FIELDS = [
         'work', 'continuations', 'signal', 'frame', 'release', 'destinations', 'physical', 'reparkPlacementAsk',
-        'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation',
+        'clientTarget', 'clientServer', 'rtConfirmation', 'groupOperation', 'onAdmissionFailure',
     ];
 
     private const array PAYLOAD_MAPS = ['agentsDelivered', 'predecessorsChecked'];
@@ -48,6 +49,18 @@ final class SignalDispatch
     /** @var array<string, true> Agent predecessor cohorts already visited by this lifetime */
     public array $predecessorsChecked = [];
 
+    /** FIFO serializing this physical admission until its actual terminal phase. */
+    public ?SignalRouter $inputRouter = null;
+
+    /** Independent masters observing this lifetime */
+    private ?SignalDispatchObservers $prefixes = null;
+
+    /** Descendants of a non-FIFO cursor that may itself be captured after a handoff. */
+    public private(set) ?SignalDispatchOriginIndex $successorIndex = null;
+
+    /** Physical input positions inherited from another cursor, hold or queued child. */
+    public ?SignalDispatchOrigins $origins = null;
+
     public ?int $intakeId = null;
 
     public ?int $inputPosition = null;
@@ -65,6 +78,9 @@ final class SignalDispatch
     public bool $linkBoundUpload = false;
 
     public ?PeerRequestReply $peerReply = null;
+
+    /** The current addressed attempt passed its local send or peer reply to an indexed hold. */
+    public bool $agentDeliveryParked = false;
 
     public ?RtReplicaConfirmation $rtConfirmation = null;
 
@@ -118,12 +134,16 @@ final class SignalDispatch
      * @param Closure(self): Generator<int, void> $workFactory Binds the continuation to this exact lifetime
      * @param ?ParkedAgentSignal $release Exact one-agent hold being released, or null for ordinary input
      * @param ?DeliveryCleanup $cleanup Existing guarded metadata retirement, absent for standalone consuming lifetimes
+     * @param ?Closure(self, AgentDeliveryOutcome=): void $onAdmissionFailure Reports an unwritten send using the current agent address
+     * @param bool $receivedAgentSends Whether this effect must settle worker IPC outcomes even at final departure
      */
     public function __construct(
         ?SignalDTO $signal,
         Closure $workFactory,
         public ?ParkedAgentSignal $release = null,
         private readonly ?DeliveryCleanup $cleanup = null,
+        public ?Closure $onAdmissionFailure = null,
+        public readonly bool $receivedAgentSends = false,
     )
     {
         $this->signal = $signal;
@@ -132,6 +152,50 @@ final class SignalDispatch
         $this->linkBoundUpload = $release?->linkBoundUpload ?? false;
         $this->peerReply = $release?->peerReply;
         $this->work = $workFactory($this);
+    }
+
+    /** @param SignalDispatchPrefix $prefix Exact finite boundary observing this cursor */
+    public function observe(SignalDispatchPrefix $prefix): void
+    {
+        ($this->prefixes ??= new SignalDispatchObservers())->register($prefix);
+    }
+
+    /** @param SignalDispatchPrefix $prefix Observer whose accounting already ended */
+    public function releasePrefix(SignalDispatchPrefix $prefix): void
+    {
+        $this->prefixes?->remove($prefix);
+    }
+
+    /** @param self|AgentSignalHold $successor Effect or held destination accepted from this cursor */
+    public function trackSuccessor(self|AgentSignalHold $successor): void
+    {
+        if ($successor === $this) {
+            return;
+        }
+        if ($this->inputRouter === null) {
+            $this->successorIndex ??= new SignalDispatchOriginIndex();
+        }
+        ($successor->origins ??= new SignalDispatchOrigins($successor))->inherit($this);
+        foreach ($this->prefixes?->members() ?? [] as $prefix => $_) {
+            if ($successor instanceof self) {
+                $prefix->captureActive($successor);
+            } else {
+                $prefix->captureHold($successor);
+            }
+        }
+    }
+
+    /** @param SignalRouter $router Physical FIFO accepting a child in this portion */
+    public function recordChild(SignalRouter $router): void
+    {
+        if ($this->inputRouter === null) {
+            $this->successorIndex ??= new SignalDispatchOriginIndex();
+        }
+        $child = $router->queuedChildOrigins();
+        $child->inherit($this);
+        foreach ($this->prefixes?->members() ?? [] as $prefix => $_) {
+            $child->capture($prefix);
+        }
     }
 
     /** @return ?SignalDTO Active envelope, absent after settling */
@@ -273,7 +337,15 @@ final class SignalDispatch
      */
     private function settle(SignalDispatchPhase $phase, ?Throwable $failure = null): void
     {
+        $this->origins?->observeTransition();
         $this->phase = $phase;
+        if ($phase === SignalDispatchPhase::Failed && $this->onAdmissionFailure !== null) {
+            try {
+                ($this->onAdmissionFailure)($this);
+            } catch (Throwable $reportFailure) {
+                $failure ??= $reportFailure;
+            }
+        }
         try {
             $this->cleanup?->resumeRetirements($this->retirements, $this);
             $this->retirements = [];
@@ -298,6 +370,19 @@ final class SignalDispatch
                 $failure ??= $disposalFailure;
             }
         }
+        $observers = $this->prefixes;
+        $this->prefixes = null;
+        foreach ($observers?->members() ?? [] as $prefix => $_) {
+            if ($phase === SignalDispatchPhase::Failed || $failure !== null) {
+                $prefix->fail();
+            } else {
+                $prefix->settle($this);
+            }
+        }
+        $this->successorIndex = null;
+        $this->origins = null;
+        $this->inputRouter?->settleDispatch($this);
+        $this->inputRouter = null;
         if ($failure !== null) {
             throw $failure;
         }

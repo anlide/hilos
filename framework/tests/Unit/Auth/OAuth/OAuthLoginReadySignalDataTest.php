@@ -63,12 +63,15 @@ final class OAuthLoginReadySignalDataTest extends TestCase
             /**
              * @param string $signalName Completion signal
              * @param SignalDataInterface $data Completion payload
+             * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+             * @return int Send number for the captured signal
              */
-            public function sendToAgent(string $signalName, SignalDataInterface $data): void
+            public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
             {
                 TestCase::assertSame(HilosSignalConstants::HILOS_OAUTH_LOGIN_READY, $signalName);
                 TestCase::assertInstanceOf(OAuthLoginReadySignalData::class, $data);
                 $this->ready = $data;
+                return 1;
             }
         };
         $op = OAuthPendingLogin::create('accept', 'session', 'oauth:github', 'code', 'trip');

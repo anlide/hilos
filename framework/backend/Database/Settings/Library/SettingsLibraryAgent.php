@@ -262,9 +262,10 @@ final class SettingsLibraryAgent extends AbstractAgent
                 $payload = $answer->action === CliCommands::SETTINGS_TEST_RESTORE
                     ? [SettingsCommandConstants::FIELD_RESTORED => true]
                     : [];
-                $this->replyToCommand(CommandReplyDTO::ok($requestId, $payload));
+                $this->replyToCommand(CommandReplyDTO::ok($requestId, $payload)->forAttempt($data->commandAttemptId));
             } else {
-                $this->replyToCommand(CommandReplyDTO::error($requestId, $answer->errorDetail ?? $answer->error));
+                $reply = CommandReplyDTO::error($requestId, $answer->errorDetail ?? $answer->error);
+                $this->replyToCommand($reply->forAttempt($data->commandAttemptId));
             }
 
             return;
@@ -483,7 +484,7 @@ final class SettingsLibraryAgent extends AbstractAgent
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, 'Settings cleanup could not restore the original snapshot.'));
             return;
         }
-        $this->settle($ask, $saved, $methodsBefore, $policyBefore, $deliveryBefore, $impersonationBefore, $themeBefore);
+        $this->settle($ask, $saved, $methodsBefore, $policyBefore, $deliveryBefore, $impersonationBefore, $themeBefore, $data->commandAttemptId);
     }
 
     /**
@@ -562,6 +563,7 @@ final class SettingsLibraryAgent extends AbstractAgent
             $deliveryBefore,
             $impersonationBefore,
             $themeBefore,
+            $data->commandAttemptId,
         );
     }
 
@@ -608,6 +610,7 @@ final class SettingsLibraryAgent extends AbstractAgent
             $deliveryBefore,
             $impersonationBefore,
             $themeBefore,
+            $data->commandAttemptId,
         );
     }
 
@@ -979,6 +982,7 @@ final class SettingsLibraryAgent extends AbstractAgent
      * @param CodeDeliverySignalData $deliveryBefore Delivery availability before the write
      * @param ?ImpersonationPolicySignalData $impersonationBefore Impersonation policy before the write, or null when unread
      * @param ?ThemeSettingsSignalData $themeBefore Theme settings before the write, or null when unread
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the answer or an installation-wide frame cannot be named or queued
      */
     private function settle(
@@ -989,9 +993,10 @@ final class SettingsLibraryAgent extends AbstractAgent
         CodeDeliverySignalData $deliveryBefore,
         ?ImpersonationPolicySignalData $impersonationBefore,
         ?ThemeSettingsSignalData $themeBefore,
+        ?string $attemptId = null,
     ): void {
         if ($saved instanceof ActionRefusal) {
-            $this->answer($ask, $saved);
+            $this->answer($ask, $saved, $attemptId);
             return;
         }
 
@@ -1005,7 +1010,7 @@ final class SettingsLibraryAgent extends AbstractAgent
         $impersonationAfter = $impersonationBefore === null ? null : $this->impersonationPolicy();
         $impersonationClosed = $impersonationBefore?->allowed === true && $impersonationAfter?->allowed === false;
         if (!$deferAnswer && !$impersonationClosed && (!$touchesTrustDays || $policyAfter !== null)) {
-            $this->answer($ask, null);
+            $this->answer($ask, null, $attemptId);
         }
 
         if ($methodsBefore !== null) {
@@ -1046,16 +1051,17 @@ final class SettingsLibraryAgent extends AbstractAgent
                         action: $ask->action,
                         successMessage: $ask->successMessage,
                     ),
+                    $attemptId,
                 );
             } catch (HilosException $e) {
-                $this->answer($ask, $this->refusal($e, 'Impersonation switch-off could not be sent to the session holder'));
+                $this->answer($ask, $this->refusal($e, 'Impersonation switch-off could not be sent to the session holder'), $attemptId);
             }
 
             return;
         }
 
         if ($touchesTrustDays && $policyAfter === null) {
-            $this->answer($ask, ActionRefusal::said(self::TRUST_POLICY_UNREAD));
+            $this->answer($ask, ActionRefusal::said(self::TRUST_POLICY_UNREAD), $attemptId);
             return;
         }
         if (!$deferAnswer) {
@@ -1076,9 +1082,10 @@ final class SettingsLibraryAgent extends AbstractAgent
                         action: $ask->action,
                         successMessage: $ask->successMessage,
                     ),
+                    $attemptId,
                 );
             } catch (HilosException $e) {
-                $this->answer($ask, $this->refusal($e, 'Second factor turned off could not be sent to the session holder'));
+                $this->answer($ask, $this->refusal($e, 'Second factor turned off could not be sent to the session holder'), $attemptId);
             }
 
             return;
@@ -1089,7 +1096,7 @@ final class SettingsLibraryAgent extends AbstractAgent
                 ? $saved->restrictionId
                 : Hilos::$db->secondFactorTrustRestrictions->getObjectCollection()->latestId();
             if ($restrictionId === null) {
-                $this->answer($ask, null);
+                $this->answer($ask, null, $attemptId);
                 return;
             }
             $this->sendToAgent(
@@ -1102,13 +1109,14 @@ final class SettingsLibraryAgent extends AbstractAgent
                     action: $ask->action,
                     successMessage: $ask->successMessage,
                 ),
+                $attemptId,
             );
         } catch (WiringRefusal $refusal) {
             // The last restriction is read for the same term again; a refusal of that read is wiring, not the write.
             $this->logAgentError("Trust restriction is not wired: {$refusal->getMessage()}");
-            $this->answer($ask, ActionRefusal::fromThrowable($refusal));
+            $this->answer($ask, ActionRefusal::fromThrowable($refusal), $attemptId);
         } catch (HilosException $e) {
-            $this->answer($ask, $this->refusal($e, 'Trust term could not be sent to the session holder'));
+            $this->answer($ask, $this->refusal($e, 'Trust term could not be sent to the session holder'), $attemptId);
         }
     }
 
@@ -1204,11 +1212,12 @@ final class SettingsLibraryAgent extends AbstractAgent
      *
      * @param HandoverAskInterface $ask The ask, carrying whom to answer and under which name
      * @param ?ActionRefusal $refusal Why the write was refused, or null when it went through
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the answer cannot be named or queued
      */
-    private function answer(HandoverAskInterface $ask, ?ActionRefusal $refusal): void
+    private function answer(HandoverAskInterface $ask, ?ActionRefusal $refusal, ?string $attemptId = null): void
     {
-        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+        $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal), $attemptId);
     }
 
     /**

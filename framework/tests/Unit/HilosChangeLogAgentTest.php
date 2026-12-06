@@ -623,10 +623,13 @@ final class ChangeLogReceiverAgent extends AbstractHilosChangeLogAgent
     /**
      * @param string $signalName Name selected by the sender
      * @param SignalDataInterface $data Inner payload delivered to the owner
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Send number for the captured signal
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         $this->outgoing[] = [$signalName, $data];
+        return count($this->outgoing);
     }
 
     /** @param string $message Attribution diagnostic */

@@ -168,12 +168,7 @@ final class DaemonManagerUnservedSubscriptionTest extends TestCase
         };
         $manager->registerServer($server);
         $sender = new LocalSignalRefusalTestSender($server, $roster);
-        Hilos::$sr->queueSignal(
-            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
-            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName('unrouted-push'),
-            new SignalData(),
-        );
+        $sender->queue('unrouted-push', new SignalData());
 
         new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($manager);
 

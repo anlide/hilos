@@ -6,6 +6,15 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\LocalAgentSignalSend;
+use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\SignalDelivery;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AbstractServer;
@@ -24,9 +33,10 @@ final class LocalSignalRefusalTestSender
 
     private readonly WorkerClient $worker;
 
-    public function __construct(WorkerServer $server, AgentManagerDaemon $roster)
+    private int $sendId = 0;
+
+    public function __construct(WorkerServer $server, private readonly AgentManagerDaemon $roster, int $workerIndex = 23)
     {
-        $workerIndex = 23;
         $this->worker = new ReflectionClass(WorkerClient::class)->newInstanceWithoutConstructor();
         $this->worker->setWorkerIndex($workerIndex);
         new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($this->worker, true);
@@ -40,6 +50,33 @@ final class LocalSignalRefusalTestSender
         };
         $agent->setWorkerClient($this->worker);
         $roster->addAgent(self::ID, $agent, $workerIndex, false);
+    }
+
+    /** @return LocalAgentSignalSend Master-local identity for a fixture entering at the worker server */
+    public function newSend(): LocalAgentSignalSend
+    {
+        return new LocalAgentSignalSend(++$this->sendId, origin: $this->worker);
+    }
+
+    /**
+     * @param string $name Signal to route on the master
+     * @param SignalDataInterface $data Ordinary fixture payload
+     * @param bool $reportDone Whether this particular send requests a success report
+     * @param bool $throughWire Round-trip the envelope before admission
+     * @param SignalDelivery $delivery Class carried on the originating worker's frame
+     */
+    public function queue(
+        string $name, SignalDataInterface $data, bool $reportDone = false, bool $throughWire = false,
+        SignalDelivery $delivery = SignalDelivery::Confirmed,
+    ): void {
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, self::TYPE, self::INDEX),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName($name), $data,
+            $delivery === SignalDelivery::Unconfirmed ? [SignalDelivery::META_KEY => $delivery->value] : []);
+        $frame = new WorkerAgentMessageDTO(self::ID, $signal, ++$this->sendId, $reportDone);
+        if ($throughWire) {
+            $frame = WorkerAgentMessageDTO::fromJson($frame->toJson());
+        }
+        $this->roster->handleAgentMessage($frame, $this->worker);
     }
 
     /** @return list<WorkerDTO> Frames admitted to the sender's connection */

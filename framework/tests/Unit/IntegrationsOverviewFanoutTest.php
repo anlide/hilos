@@ -58,7 +58,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Tables\Integrations\HilosIntegrationsServiceKeysTable;
+use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestAgentManager;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestClient;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestManager;
 use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestServer;
@@ -461,8 +463,19 @@ final class IntegrationsOverviewFanoutTest extends TestCase
     {
         $frames = $this->frames();
         self::assertCount(1, $frames);
-        self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $frames[0]->signalName->getName());
-        self::assertSame($viewers, $frames[0]->data->data->viewers);
+        $watch = $frames[0];
+        self::assertSame(HilosSignalConstants::INTEGRATIONS_ENV_WATCH, $watch->signalName->getName());
+        self::assertSame($viewers, $watch->data->data->viewers);
+        $send = $watch->localSend;
+        self::assertNotNull($send);
+        $frame = new WorkerAgentMessageDTO($this->worker->index->getId(), $watch, $send->sendId, $send->reportDone);
+        new DeliveryTestAgentManager()->handleAgentMessage(WorkerAgentMessageDTO::fromArray($frame->toArray()));
+        $accepted = $this->frames();
+        self::assertCount(1, $accepted);
+        self::assertSame($send->sendId, $accepted[0]->localSend?->sendId);
+        self::assertSame($send->reportDone, $accepted[0]->localSend->reportDone);
+        self::assertTrue(Hilos::$sr->isSignalApplicable($accepted[0]));
+        self::assertSame([HilosAgentType::HILOS_DAEMON_COLLECTOR], array_column(Hilos::$sr->getDestinations($accepted[0]), 'agentType'));
     }
 
     /**

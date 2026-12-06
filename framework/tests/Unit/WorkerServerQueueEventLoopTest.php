@@ -23,6 +23,7 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\DTO\AgentMessageDTOInterface;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Exception\Process\FailedToReadStdOutException;
@@ -61,10 +62,12 @@ use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Socket;
+use WeakReference;
 
 /** Same-process native scheduling; live failover and worker lifetimes are covered by the cluster scenarios. */
 final class WorkerServerQueueEventLoopTest extends TestCase
@@ -753,7 +756,7 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         $this->send($plainPeer, new WorkerAgentMessageDTO(null, new SignalDTO(
             new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName('final-worker-batch'), new SignalData(['sequence' => 1]),
-        )));
+        ), sendId: 1));
         socket_shutdown($plainPeer, 1);
         $this->pump();
         self::assertNotNull($this->server->pendingStopDispatch());
@@ -866,6 +869,150 @@ final class WorkerServerQueueEventLoopTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
         self::assertSame(2, $oldRouter->getQueuedSignalCount());
         self::assertSame(3, Hilos::$sr->getQueuedSignalCount());
+    }
+
+    /** Returning to a retiring FIFO needs a fresh assignment after its original physical end. */
+    public function testRepublishedRouterWakesForTheHeadAfterItsFrozenTail(): void
+    {
+        [$journal, $peer] = $this->worker(2, true);
+        $this->server->request(HilosAgentType::HILOS_ANALYTICS_JOURNAL);
+        $this->send($peer, new WorkerAgentStartedDTO(HilosAgentType::HILOS_ANALYTICS_JOURNAL, HilosAgentType::HILOS_ANALYTICS_JOURNAL));
+        $this->pump();
+        $this->clearFrames($journal);
+
+        $original = Hilos::$sr;
+        $reader = SignalDispatcherFixture::owner($this->daemon);
+        $reader->attachEventLoop($this->loop, $this->server, $this->agents, null);
+        $this->queueFinalSignal($original, 'frozen');
+        $empty = new SignalRouter();
+        Hilos::$sr = $empty;
+        $reader->prepareDispatch();
+        $this->queueFinalSignal($original, 'late');
+        Hilos::$sr = $original;
+        $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $dispatch->invoke($this->daemon);
+        self::assertSame($empty, $reader->retainedState()->intake->router);
+        self::assertFalse($original->hasAssignedIntake());
+        self::assertSame(1, $original->getQueuedSignalCount());
+        self::assertSame(['frozen'], array_column(array_column($this->frames($journal), 'signal'), 'signalName'));
+        self::assertTrue($reader->hasRunnableSignalDispatch($this->server));
+        self::assertTrue($this->loop->hasReadyWork());
+
+        $this->pump();
+        self::assertSame(1, $original->getQueuedSignalCount());
+        self::assertFalse($original->hasAssignedIntake());
+        $this->clearFrames($journal);
+        $dispatch->invoke($this->daemon);
+        self::assertSame($original, $reader->retainedState()->intake->router);
+        self::assertSame(0, $original->getQueuedSignalCount());
+        self::assertSame(['late'], array_column(array_column($this->frames($journal), 'signal'), 'signalName'));
+        self::assertFalse($reader->hasRunnableSignalDispatch($this->server));
+    }
+
+    /** A first attachment and its guarded pass leave an already assigned FIFO with the original reader. */
+    public function testAttachingAnotherLoopLeavesTheAssignedRouterWithItsReader(): void
+    {
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->daemon);
+        $other = new SignalDispatcher($this->daemon);
+        $otherLoop = new EventLoop();
+        try {
+            $other->attachEventLoop($otherLoop, null, new QueueLoopAgentManager(), null);
+            $other->prepareDispatch();
+            $this->queueFinalSignal(Hilos::$sr, 'original-reader');
+            self::assertNull($other->retainedState()->intake);
+            self::assertFalse($otherLoop->hasReadyWork());
+            self::assertTrue($this->loop->hasReadyWork());
+            $this->pump();
+            self::assertSame(1, Hilos::$sr->getQueuedSignalCount());
+        } finally {
+            $other->detachEventLoop();
+            $otherLoop->close();
+        }
+    }
+
+    /** @param bool $reattach Whether the waiting reader moves its subscription to a second native base */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testOnlyTheAttachedReaderWakesWhenThePublishedClaimIsReleased(bool $reattach): void
+    {
+        $original = SignalDispatcherFixture::owner($this->daemon);
+        $original->attachEventLoop($this->loop, $this->server, $this->agents, null);
+        $fifo = Hilos::$sr;
+        $this->queueFinalSignal($fifo, 'queued');
+        $other = new SignalDispatcher($this->daemon);
+        $oldLoop = new EventLoop();
+        $loop = $reattach ? new EventLoop() : $oldLoop;
+        try {
+            $other->attachEventLoop($oldLoop, null, new QueueLoopAgentManager(), null);
+            if ($reattach) {
+                $other->attachEventLoop($loop, null, new QueueLoopAgentManager(), null);
+            }
+            self::assertFalse($other->hasRunnableSignalDispatch(null));
+            self::assertFalse($loop->hasReadyWork());
+
+            $departing = new SignalDispatcher($this->daemon);
+            $departing->attachEventLoop($this->loop, null, new QueueLoopAgentManager(), null);
+            $departed = WeakReference::create($departing);
+            $departing->discard();
+            unset($departing);
+            self::assertNull($departed->get());
+            $original->discard();
+            self::assertFalse($this->loop->hasReadyWork());
+            self::assertTrue($loop->hasReadyWork());
+            if ($reattach) {
+                self::assertFalse($oldLoop->hasReadyWork());
+            }
+            $loop->tick();
+            self::assertSame(1, $fifo->getQueuedSignalCount());
+            self::assertNull($other->retainedState()->intake);
+
+            $other->prepareDispatch();
+            self::assertSame($fifo, $other->retainedState()->intake->router);
+            $other->wakeRemainder(null);
+            self::assertFalse($loop->hasReadyWork(), 'The assigned ordinary head waits for a worker transport');
+            self::assertFalse($other->hasRunnableSignalDispatch(null));
+            self::assertTrue($other->hasRunnableSignalDispatch($this->server));
+            $other->dispatch($this->server, null, null, null, null, false);
+            self::assertSame(0, $fifo->getQueuedSignalCount());
+        } finally {
+            $other->discard();
+            $loop->close();
+            if ($reattach) {
+                $oldLoop->close();
+            }
+        }
+    }
+
+    /** A waiter follows the published FIFO across two occupied sources, including an empty claim release. */
+    public function testChangingPublicationMovesTheClaimReleaseWake(): void
+    {
+        $first = Hilos::$sr;
+        $second = new SignalRouter();
+        $owner = new SignalDispatcher($this->daemon);
+        $owner->assignSignalRouter($second);
+        $waiter = new SignalDispatcher($this->daemon);
+        $waiter->attachEventLoop($this->loop, null, $this->agents, null);
+        try {
+            Hilos::$sr = $second;
+            $waiter->prepareDispatch();
+            SignalDispatcherFixture::owner($this->daemon)->assignSignalRouter(new SignalRouter());
+            self::assertFalse($first->hasAssignedIntake());
+            self::assertFalse($this->loop->hasReadyWork());
+
+            $owner->assignSignalRouter(new SignalRouter());
+            self::assertTrue($this->loop->hasReadyWork());
+            $this->pump();
+            self::assertNull($waiter->retainedState()->intake);
+            $waiter->prepareDispatch();
+            self::assertSame($second, $waiter->retainedState()->intake->router);
+            $this->queueFinalSignal($first, 'independent');
+            self::assertFalse($this->loop->hasReadyWork());
+            $this->queueFinalSignal($second, 'published');
+            self::assertTrue($this->loop->hasReadyWork());
+        } finally {
+            $waiter->discard();
+            $owner->discard();
+        }
     }
 
     /** With analytics absent, FIRST_GONE has no enqueue to wake the dispatch completion owner. */

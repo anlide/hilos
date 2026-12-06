@@ -37,6 +37,8 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\Client\CommandClient;
+use Hilos\Socket\Command\CommandReplyOrigins;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\CommandServer;
@@ -303,6 +305,39 @@ final class DaemonManagerCommandRefusalTest extends TestCase
         Hilos::$cluster->registerPlacement($placement);
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($peer->server, $placement);
         new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($peer->server, $relay);
+    }
+
+    public function testRemoteDelegateCanAddressTheOriginalConsoleWithoutSeeingItsCommand(): void
+    {
+        $origin = new DaemonManagerCommandRefusalTestManager();
+        $fifo = Hilos::$sr;
+        $remote = new DaemonManagerCommandRefusalTestManager();
+        PeerWaiterScenario::run($remote, static function (PeerWaiterScenario $peer) use ($origin, $fifo, $remote): void {
+            $peer->network->addNode('console', router: $fifo);
+            $peer->network->within('console', static fn () => Hilos::$cluster->registerClientSignalSink($origin));
+            $peer->network->link('console', 'a');
+            $peer->network->run();
+            $attempt = CommandReplyOrigins::issueAttempt('console');
+            self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+            socket_set_nonblock($pair[0]);
+            socket_set_nonblock($pair[1]);
+            $commands = new CommandServer('localhost', 0);
+            $client = new CommandClient($pair[0], $commands);
+            try {
+                $peer->network->within('console', static fn () => $commands->holdAttempt($attempt, $client));
+                $reply = CommandReplyDTO::ok('shared', ['confirmed' => true]);
+                Hilos::$sr->queueSignal(new SignalSource(SignalSource::AGENT, 'delegate'), new SignalType(SignalTypeConstants::COMMAND_REPLY),
+                    new SignalName('shared'), $reply->forAttempt($attempt));
+                $remote->drainQueue();
+                $peer->network->run();
+                $client->write();
+                self::assertSame($reply->toJson() . "\n", socket_read($pair[1], 8192));
+                self::assertSame([], $remote->deliveredCorrelationIds());
+            } finally {
+                $client->close();
+                socket_close($pair[1]);
+            }
+        });
     }
 
     public function testAForwardedCommandReplyWritesToTheLocalHeldConnection(): void

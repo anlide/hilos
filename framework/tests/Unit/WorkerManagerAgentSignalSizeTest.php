@@ -79,13 +79,13 @@ final class WorkerManagerAgentSignalSizeTest extends TestCase
             $note = new WorkerManagerAgentSignalSizeTestNote();
             $source = new SignalSource($sender === null ? SignalSource::WORKER : SignalSource::AGENT, $sender);
             $signal = new SignalDTO($source, new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('note'), new AgentSignalData($note));
-            $frame = new WorkerAgentMessageDTO($sender, $signal);
+            $frame = new WorkerAgentMessageDTO($sender, $signal, $sender === null ? null : 1);
             $note->text .= str_repeat('a', $bytes - strlen($frame->toJson() . "\n"));
             $line = $frame->toJson() . "\n";
             self::assertSame($bytes, strlen($line));
             $note->encodings = 0;
             Hilos::$sr->queueSignalEnvelope($signal);
-            new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($worker);
+            new ReflectionMethod(WorkerManager::class, 'dispatchSignals')->invoke($worker);
             $accepted = $bytes === 4_194_304;
             $warning = (string)ob_get_contents();
             if ($accepted) {

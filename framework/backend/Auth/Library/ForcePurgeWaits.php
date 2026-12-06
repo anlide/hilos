@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Auth\Library;
 
 use Hilos\Constants\CommandChannelWindows;
+use Hilos\Core\Daemon\CommandSignalCancellation;
 
 /**
  * Process-local waits with the lifetime of the holder's parked force-purge commands.
@@ -14,21 +15,23 @@ use Hilos\Constants\CommandChannelWindows;
  */
 final class ForcePurgeWaits
 {
-    /** @var array<string, int> Watched operation ids indexed by command correlation id */
-    private array $operations = [];
-
-    /** @var array<string, float> Deadlines indexed by command correlation id */
-    private array $deadlines = [];
+    /** @var array<string, array{correlationId: string, operationId: int, attemptId: ?string, deadline: float}> Parked command attempts */
+    private array $waits = [];
 
     /**
      * @param string $correlationId Command waiting for the operation's end
      * @param int $operationId Erasure the command watches
      * @param float $now Current time in seconds
+     * @param ?string $attemptId Original socket parking identity, absent for direct calls
      */
-    public function park(string $correlationId, int $operationId, float $now): void
+    public function park(string $correlationId, int $operationId, float $now, ?string $attemptId = null): void
     {
-        $this->operations[$correlationId] = $operationId;
-        $this->deadlines[$correlationId] = $now + CommandChannelWindows::AGENT_WAIT_SECONDS;
+        $this->waits[CommandSignalCancellation::key($correlationId, $attemptId)] = [
+            'correlationId' => $correlationId,
+            'operationId' => $operationId,
+            'attemptId' => $attemptId,
+            'deadline' => $now + CommandChannelWindows::AGENT_WAIT_SECONDS,
+        ];
     }
 
     /**
@@ -37,20 +40,26 @@ final class ForcePurgeWaits
      */
     public function isWaitingOn(int $operationId): bool
     {
-        return in_array($operationId, $this->operations, true);
+        foreach ($this->waits as $wait) {
+            if ($wait['operationId'] === $operationId) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /**
      * @param int $operationId Erasure whose watchers are answered now
-     * @return list<string> Correlation ids of the commands that watched it, removed from the waits
+     * @return list<array{string, ?string}> Correlation and attempt id of each command removed from the waits
      */
     public function settle(int $operationId): array
     {
         $settled = [];
-        foreach ($this->operations as $correlationId => $watched) {
-            if ($watched === $operationId) {
-                $settled[] = (string)$correlationId;
-                unset($this->operations[$correlationId], $this->deadlines[$correlationId]);
+        foreach ($this->waits as $key => $wait) {
+            if ($wait['operationId'] === $operationId) {
+                $settled[] = [$wait['correlationId'], $wait['attemptId']];
+                unset($this->waits[$key]);
             }
         }
 
@@ -59,15 +68,15 @@ final class ForcePurgeWaits
 
     /**
      * @param float $now Current time in seconds
-     * @return list<array{string, int}> Correlation id and watched operation id of each expired command, removed from the waits
+     * @return list<array{string, int, ?string}> Correlation, operation and attempt id of each expired command removed from the waits
      */
     public function expired(float $now): array
     {
         $expired = [];
-        foreach ($this->deadlines as $correlationId => $deadline) {
-            if ($deadline <= $now) {
-                $expired[] = [(string)$correlationId, $this->operations[$correlationId]];
-                unset($this->operations[$correlationId], $this->deadlines[$correlationId]);
+        foreach ($this->waits as $key => $wait) {
+            if ($wait['deadline'] <= $now) {
+                $expired[] = [$wait['correlationId'], $wait['operationId'], $wait['attemptId']];
+                unset($this->waits[$key]);
             }
         }
 

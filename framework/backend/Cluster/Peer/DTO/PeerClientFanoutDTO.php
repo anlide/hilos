@@ -8,6 +8,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Socket\DeliveryClass;
 use Throwable;
 
@@ -64,14 +65,18 @@ final class PeerClientFanoutDTO extends PeerDTO
         return self::MESSAGE_TYPE;
     }
 
-    /**
-     * An unconfirmed broadcast uses unguaranteed delivery (not in the code yet — HIL-2364).
-     *
-     * @return PeerFrameDelivery Delivery of a confirmed broadcast to browsers
-     */
+    /** @return PeerFrameDelivery Delivery of a confirmed broadcast to browsers */
     public static function delivery(): PeerFrameDelivery
     {
         return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: []);
+    }
+
+    /** @return PeerFrameDelivery Delivery selected by the browser broadcast declaration */
+    public function frameDelivery(): PeerFrameDelivery
+    {
+        return SignalDelivery::of($this->signal) === SignalDelivery::Unconfirmed
+            ? new PeerFrameDelivery(DeliveryClass::Unguaranteed, PeerLane::Control, afterWrites: false, orderGroups: [])
+            : self::delivery();
     }
 
     /**

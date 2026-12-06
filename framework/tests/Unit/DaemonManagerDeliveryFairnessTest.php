@@ -179,7 +179,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
         }
         if ($entrance === 'retired') {
             Hilos::$sr = new DeliveryFairnessRouter();
-            SignalDispatcherFixture::owner($manager)->signalDispatchState();
+            $manager->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($manager), Hilos::$sr);
         }
         $holds->release($older);
         if ($entrance === 'active') {
@@ -230,7 +230,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                 if ($contention === 'all' || $contention === 'cancellations') {
                     for ($later = 0; $later < 70 && ($later === 0 || count($state->commandCancellations) < 70); $later++) {
                         $id = ++$state->commandCancellationSequence;
-                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id, 0);
+                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id);
                         $cancellation->holdsComplete = true;
                         $state->commandCancellations[$id] = $cancellation;
                     }
@@ -560,7 +560,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                 for ($later = 0; $later < 70; $later++) {
                     if ($later === 0 || count($state->commandCancellations) < 70) {
                         $id = ++$state->commandCancellationSequence;
-                        $cancellation = new CommandSignalCancellation($id, 'later-peer-' . $id, 0);
+                        $cancellation = new CommandSignalCancellation($id, 'later-peer-' . $id);
                         $cancellation->holdsComplete = true;
                         $state->commandCancellations[$id] = $cancellation;
                     }
@@ -817,7 +817,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                 if ($cancellations) {
                     for ($later = 0; $later < 70 && ($later === 0 || count($state->commandCancellations) < 70); $later++) {
                         $id = ++$state->commandCancellationSequence;
-                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id, 0);
+                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id);
                         $cancellation->holdsComplete = true;
                         $state->commandCancellations[$id] = $cancellation;
                     }

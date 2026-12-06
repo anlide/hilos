@@ -12,23 +12,24 @@ channel between a master and its workers).
 
 ## What This Page Decides
 
-Delivery across a process boundary is best-effort today, and the code and the
-docs say so in those words. Two nodes share one TCP connection, a frame is a
-line of JSON, and nothing stands above the connection: a link that closes
-discards what it had not written and what it had not read, a send tells its
-caller at most whether a link took the frame, and every subsystem that cannot
-afford a loss repairs it with code of its own.
+Delivery across a process boundary is declared by a delivery class. An
+`unguaranteed` frame is best-effort: a link that closes discards what it had not
+written and what it had not read. The other classes carry the guarantees
+described below. Two nodes share one TCP connection, and a frame is a line of
+JSON.
 
-This page replaces "best-effort" with one rule, in three parts:
+This page defines one rule, in three parts:
 
 - Every message that crosses a process boundary — node to node, master to
   worker, an agent's signal through both — belongs to a delivery class declared
   on its type:
-  - a frame between nodes on its peer frame type, through `PeerDTO::delivery()`,
+  - a frame between nodes on its peer frame type, through `PeerDTO::delivery()`
+    and, for signal frames, `frameDelivery()`,
   - a message between a master and its worker on its message type, through
     `WorkerDTO::delivery()`,
-  - an agent's signal by the delivery its signal type declares
-    (not in the code yet — HIL-2364).
+  - an agent's signal by its payload declaration: confirmed by default, or
+    unconfirmed when the payload implements `UnconfirmedSignalData` (see the
+    [signal DTO convention](../signals/dto-convention.md#declaring-a-signal-types-delivery)).
 - A sender whose class owes it an outcome gets exactly one outcome:
   - a node that sends a request to another node
     by the recipient's outcome or the end of the captured session;
@@ -39,23 +40,22 @@ This page replaces "best-effort" with one rule, in three parts:
     still outstanding;
   - a master whose worker no longer hosts the addressed agent receives
     `refused/agent_stopped`. The master returns local refusals to the sending
-    agent's worker, which writes them to the agent's log. The callback in the
-    sending agent's code follows separately (not in the code yet — HIL-2364);
+    agent's worker, which delivers the outcome to the original sending instance
+    in its agent execution context;
+  - an agent that sends a confirmed signal receives one terminal outcome on its
+    sending worker. An unconfirmed signal has no outcome;
   - a master that orders its worker to start or stop an agent receives the
     worker's lifecycle report. Loss of that worker ends the wait for its report;
-  - an agent that sends a signal
-    (not in the code yet — HIL-2364).
 - The framework repeats nothing on a sender's behalf, and whether to send again
   is the sender's decision, made from the outcome it was told:
   - the resends a subsystem makes after a replaced link are gone
     (not in the code yet — HIL-2370);
-  - an agent's signal is sent again only by the agent, from its outcome
-    (not in the code yet — HIL-2364).
+  - an agent may send a confirmed signal again based on its outcome. An
+    unconfirmed signal has no outcome and is not retried by the framework.
 
-A signal type declares its delivery the same way, as
-[What An Agent's Code Sees](#what-an-agents-code-sees) says
-(not in the code yet — HIL-2364). The class of every message type of the
-master-worker channel is listed in
+A signal payload declares unconfirmed delivery by implementing
+`UnconfirmedSignalData`; otherwise it is confirmed. The class of every message
+type of the master-worker channel is listed in
 [Delivery Class Of Every Message](#delivery-class-of-every-message).
 
 Read it when you add a type to either channel, when you write code that acts on
@@ -114,9 +114,8 @@ here.
   declares its group memberships alongside its after-write mark. A held frame
   keeps later frames of the same group and key behind it
   (not in the code yet — HIL-2383).
-- **Signal delivery** — what a signal type declares: `confirmed`, the default,
-  or `unconfirmed`
-  (not in the code yet — HIL-2364).
+- **Signal delivery** — what a signal payload declares: `confirmed`, the
+  default, or `unconfirmed` through `UnconfirmedSignalData`.
 
 Two plain words carry the rest of the page. A **link** is one TCP connection
 between two nodes. A **session** is what two nodes keep above their links, so
@@ -136,15 +135,21 @@ earlier point leaves open whether the work was done.
 - For a frame a master handles itself the handler is the master's own, and its
   return is what the outcome `done` reports.
 
-The local master consumes the worker's report. For a refusal it sends the
-reason to the local sender's worker behind preceding RT writes. The worker
-writes the refusal to the sender's log, or to the general worker log if the
-agent has already gone. If the sender has no live local link, the master
-writes the reason to its own log. For a confirmed cross-node signal, the
-originating master handles `refused` through this same path. It logs one warning
-for `unknown`, `not_delivered` or `expired` with the sender, signal name,
-addressed agent and node. A successful delivery is silent. The sending agent's
-code will receive a notification (not in the code yet — HIL-2364).
+For a confirmed agent send, the originating master returns a local or peer
+outcome on the worker connection that submitted the send, behind preceding RT
+writes. Success is silent unless the sending agent subscribed through
+`SentSignalDoneListener`. The original instance receives failures through
+`onSentSignalFailed()` in its execution context. The default hook writes a
+warning to that agent's log. If the instance has stopped or been replaced, the
+worker writes the failure to the original agent ID's log.
+
+If a confirmed send ends before the master resolves its addressee, the master
+returns one `not_delivered` on the original worker connection with the original
+`sendId` and omits `addressee`. A resolved address accompanies the outcome.
+An empty route returns `refused` with reason `no_agent`. If the original
+connection is departing, the master logs the outcome it owes at `WARNING`
+with the original `sendId` and sending `agentId`, including a subscribed
+success. When there was no sending agent, the master handles the diagnostic itself.
 
 ## Four Delivery Classes
 
@@ -968,25 +973,46 @@ reason of the framework adds its row here in the same commit.
 
 ## What An Agent's Code Sees
 
-Today `AbstractAgent::sendToAgent()` and the other sends return nothing, and an
-agent cannot learn whether its signal was handled.
+`AbstractAgent::sendToAgent()` and `AbstractPage::sendToAgent()` return an
+integer allocated from one counter in the sending worker process by its
+`SignalRouter`. This worker-local `sendId` identifies the send; it is not a
+delivery outcome. Master sends and browser sends do not return this number.
 
-- A signal type declares its delivery: `confirmed` unless it says otherwise,
-  `unconfirmed` by declaration
-  (not in the code yet — HIL-2364).
-- A signal to a browser — to a user or to a group — declares its class, and the
-  agent gets no outcome for it
-  (not in the code yet — HIL-2364).
-- An agent learns of a success only when it declared a handler for it; it
-  learns of a failure always, and without a handler the failure is a log line
-  in the sender's name
-  (not in the code yet — HIL-2364).
+- Agent signals are confirmed by default. A payload that implements
+  `UnconfirmedSignalData` declares unconfirmed delivery; use it only when the
+  next signal replaces any lost one.
+- A confirmed send returns one of `done`, `refused`, `expired`,
+  `not_delivered` or `unknown`. A `refused` outcome has a reason; only `busy`
+  carries `until`.
+- The master assigns a separate `deliveryId` when it tracks a confirmed
+  delivery. The worker-local `sendId` and master-local `deliveryId` serve
+  different correlations; neither is carried on the peer wire.
+- The sending agent receives its outcome on its worker in the agent execution
+  context. The framework removes a listener's pending send number before
+  calling `onSentSignalDone()`, so the hook can send again safely.
+- An agent receives successful outcomes only when it implements
+  `SentSignalDoneListener`. The framework sets its first tracked send number at
+  registration; success does not accumulate for an ordinary agent without the
+  listener. Failed confirmed outcomes call the protected
+  `onSentSignalFailed()` hook, whose default implementation logs a warning.
+- A signal to a browser, whether addressed to a user or group, gives the agent
+  no outcome.
+- An unconfirmed send still has a worker-local `sendId`, but the master keeps
+  only its per-address queue position before the first IPC byte. That position
+  is not a `deliveryId`: it preserves ordering with confirmed sends until the
+  first byte, then is released. Thus C1 → U2 → C3 stays in address order until
+  U2's first byte; if its IPC is lost before that byte, U2 is not replayed and
+  C3 follows C1 on the replacement. Known master-side drops of unconfirmed
+  signals are logged at `DEBUG`.
 - Every demo runs on `confirmed` signals, and its chatty signal types are
   declared `unconfirmed`
   (not in the code yet — HIL-2365).
 
-Declare a type `unconfirmed` only by the sign of the class without guarantees:
-the next signal replaces a lost one. Log lines and progress are the usual case.
+An unconfirmed peer agent signal uses `unguaranteed` delivery while retaining
+the `Control` lane, `afterWrites` mark and `Agent` order group. Upload portions
+keep their separate `Reliable` / `Data` declaration. Confirmed browser frames
+can wait in the peer session; unconfirmed browser frames use only the active
+connection. Browser frames return no delivery outcome to the sending agent.
 
 A browser action that nobody can be handed is not refused today: the tab waits
 30 seconds and shows "The action timed out".
@@ -1160,6 +1186,20 @@ each end the unwritten delivery as `not_delivered`. During graceful shutdown
 the master finishes outstanding local outcomes in dispatch portions up to the
 shutdown deadline. Browser release still follows the final browser dispatch prefix.
 
+A stop or final-browser prefix captures the accepted physical tail of each
+FIFO once. A drained intake releases its reader claim. Its live children,
+held destinations, executing releases and accepted refusal effects remain
+discoverable until their own terminal transitions. Discovery visits these
+members in bounded dispatch steps alongside ready input. A refusal effect
+inherits a hold once it accepts responsibility for answering it. A hold
+kept for placement recovery continues under its existing owner. A failing
+release or refusal frees its owned slot and reports the first failure.
+
+An agent-command socket is identified by its master-issued attempt through
+dispatch, worker IPC, explicit agent delegation and peer return. A parked
+HTTP socket is identified by its server-issued request id. Either reply can
+arrive after a different master reader takes the FIFO.
+
 - The master answers a local refusal with its reason. A missing route or
   placement, a failed or lost start, and a worker refusal reach a local
   sending agent's log. The freeze returns `start_refused` to an agent
@@ -1280,18 +1320,18 @@ How a row is read:
 - A row whose **Built by** says *today* names a class the code already keeps
   for the type. A row with a marker states what the named leaf builds, and a
   row with two markers has two builders.
-- Each type declares its class, lane, after-write mark and order groups through
-  `PeerDTO::delivery()`. The upload portion has its own declaration in
-  `PeerSignalDTO::uploadPortionDelivery()`.
+- `PeerDTO::delivery()` declares each type's default class, lane, after-write
+  mark and order groups. Signal-only frames select their effective class in
+  `frameDelivery()` from the signal declaration. The upload portion has its own
+  declaration in `PeerSignalDTO::uploadPortionDelivery()`.
 - The **Lane** column holds once control has a lane of its own
   (not in the code yet — HIL-2382).
 - The **`after`** and **Order group** columns hold once the mark replaces
   today's list; a type that names a group and carries no mark is never held by
   itself, it waits behind a held frame of its group
   (not in the code yet — HIL-2383).
-- `peer_signal`, `peer_client_signal` and `peer_client_fanout` only carry a
-  signal and have the class of the signal they carry
-  (not in the code yet — HIL-2364).
+- `peer_signal`, `peer_client_signal` and `peer_client_fanout` select their
+  class from the signal they carry through `frameDelivery()`.
 - The handshake and the keepalive of a link stay below the session, which
   numbers none of their frames and carries none of them over to another link.
 
@@ -1358,10 +1398,10 @@ recovery.
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
-| `peer_signal` | a confirmed agent signal returns its delivery outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | agent outcomes today, signal type declaration (not in the code yet — HIL-2364) |
+| `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
 | `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
-| `peer_client_signal` | the browser never gets it: the answer to an action shows as a timeout though the action ran, a push is gone | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
-| `peer_client_fanout` | the browsers on that node miss the broadcast for good | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | (not in the code yet — HIL-2364) |
+| `peer_client_signal` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A missed browser action response can time out even when the action ran | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
+| `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
 | `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
 | `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
@@ -1478,14 +1518,14 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `rt_source_registered` | lost with the worker: the master releases the worker's RT sources by itself | `reliable` | today |
 | `rt_source_released` | as `rt_source_registered` | `reliable` | today |
 | **Signals to agents, master to worker** | | | |
-| `daemon_agent_message` | first byte accepted and no report before close gives `unknown`. An unwritten confirmed agent signal goes through local recovery | `request` for a confirmed agent signal | confirmed today, signal type declaration (not in the code yet — HIL-2364) |
-| `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | today, a local refusal logged on the sending agent's worker. Names the addressed agent when known and carries `until` only for `busy` |
+| `daemon_agent_message` | for a confirmed delivery, first byte accepted and no report before close gives `unknown`; an unwritten confirmed signal goes through local recovery. An unconfirmed signal keeps its address position until the first byte, has no `deliveryId` or outcome, and is not replayed to a replacement worker connection | `request` for a confirmed agent signal | today |
+| `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | carries the original `sendId`, `agentId`, `signalName` and one of `done`, `refused`, `expired`, `not_delivered` or `unknown`. Only `refused` has a reason and only `busy` has `until`. The master omits `addressee` only for an unrouted `refused/no_agent` or a `not_delivered` before address resolution |
 | `protected_mode_ready` | the agent that asked for the freeze waits out its own deadline | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
 | `protected_mode_refused` | as `protected_mode_ready` | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
 | **Signal outcome, worker to master** | | | |
 | `worker_agent_signal_outcome` | a complete report settles its delivery on this connection before EOF | `reliable` | today |
 | **Signals from agents, worker to master** | | | |
-| `agent_message` | lost with the worker process, and nobody is told: what its agents queued and the worker had not written is gone | `reliable` | a local delivery refusal reaches the sender's worker log today. Reporting the outcome to the sending agent's code (not in the code yet — HIL-2364) |
+| `agent_message` | lost with the worker process, and nobody is told: what its agents queued and the worker had not written is gone | `reliable` | today: carries the worker-local `sendId`; confirmed outcomes return in `daemon_agent_signal_outcome`, unconfirmed sends have none |
 | `group_join` | lost with the worker process | `reliable` | today |
 | `group_leave_all` | lost with the worker process; the master also sends it on to its other workers | `reliable` | today |
 | `page_access_reassess_user` | lost with the worker process; the master also sends it on to every worker | `reliable` | today |

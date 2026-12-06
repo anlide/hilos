@@ -382,7 +382,7 @@ final class WorkerServerProtectedModeGateTest extends TestCase
             $server->sendSignalToAgent(self::OTHER_TYPE, null, new DaemonAgentMessageDTO(self::OTHER_TYPE, new SignalDTO(
                 new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
                 new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('frozen-push'), new SignalData([]),
-            ), senderAgentId: LocalSignalRefusalTestSender::ID));
+            ), senderAgentId: LocalSignalRefusalTestSender::ID, localSend: $sender->newSend()));
             self::assertCount(1, $sender->frames());
             $frame = $sender->frames()[0];
             self::assertInstanceOf(DaemonAgentSignalOutcomeDTO::class, $frame);

@@ -6,12 +6,16 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
@@ -47,11 +51,15 @@ final class PeerSignalOutcomeTest extends TestCase
         $this->network->close();
     }
 
-    /** @param ?Closure(): bool $mayAdmit Permission at the RT turn */
-    private function send(?Closure $mayAdmit = null): void
+    /**
+     * @param ?Closure(): bool $mayAdmit Permission at the RT turn
+     * @param SignalDelivery $delivery Delivery declared on the signal
+     */
+    private function send(?Closure $mayAdmit = null, SignalDelivery $delivery = SignalDelivery::Confirmed): void
     {
         $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName('note'), new SignalData());
+            new SignalName('note'), new SignalData(),
+            $delivery === SignalDelivery::Unconfirmed ? [SignalDelivery::META_KEY => $delivery->value] : []);
         self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendSignalToNode(
             'b', 'reader', '5', $signal, mayAdmit: $mayAdmit,
             onOutcome: function (PeerRequestOutcome $outcome): void {
@@ -80,6 +88,37 @@ final class PeerSignalOutcomeTest extends TestCase
         $this->network->run();
         self::assertEquals([$busy ? new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::Busy, until: 140_000)
             : new PeerRequestOutcome(DeliveryOutcome::Done)], $this->outcomes);
+
+        $wire = $this->signalWire();
+        self::assertIsInt($wire[PeerSessionWire::FIELD_SEQUENCE]);
+        self::assertIsInt($wire[PeerSessionWire::FIELD_ACKNOWLEDGED]);
+        self::assertIsInt($wire[PeerRequestWire::FIELD_REQUEST_ID]);
+        self::assertIsInt($wire[PeerRequestWire::FIELD_DEADLINE_AT_MS]);
+    }
+
+    /** A link-local signal owes no wire response or callback, including when its receiver has no sink. */
+    #[TestWith([true], 'delivered to the receiver')]
+    #[TestWith([false], 'receiver has no sink')]
+    public function testUnconfirmedSignalHasNoPositionsOrOutcome(bool $hasSink): void
+    {
+        if ($hasSink) {
+            $sink = $this->createMock(AgentSignalSink::class);
+            $sink->expects(self::once())->method('deliverSignalToAgent')
+                ->with('reader', '5', self::isInstanceOf(SignalDTO::class), false, false, null);
+            $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        }
+
+        $fromReceiver = $this->pipe->deliveredFrames('b');
+        $this->send(delivery: SignalDelivery::Unconfirmed);
+        $this->network->run();
+
+        $wire = $this->signalWire();
+        self::assertArrayNotHasKey(PeerSessionWire::FIELD_SEQUENCE, $wire);
+        self::assertArrayNotHasKey(PeerSessionWire::FIELD_ACKNOWLEDGED, $wire);
+        self::assertArrayNotHasKey(PeerRequestWire::FIELD_REQUEST_ID, $wire);
+        self::assertArrayNotHasKey(PeerRequestWire::FIELD_DEADLINE_AT_MS, $wire);
+        self::assertSame($fromReceiver, $this->pipe->deliveredFrames('b'));
+        self::assertSame([], $this->outcomes);
     }
 
     public function testReceiverWithoutASinkRefusesAndExpiresTheNextSignalAtItsDeadline(): void
@@ -96,6 +135,16 @@ final class PeerSignalOutcomeTest extends TestCase
             new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent),
             new PeerRequestOutcome(DeliveryOutcome::Expired),
         ], $this->outcomes);
+    }
+
+    public function testTerminalRetirementReleasesDirectMasterCallbacks(): void
+    {
+        $this->pipe->hold('a');
+        $this->send();
+        $this->network->run();
+        $server = $this->network->server('a');
+        $this->network->within('a', $server->finishPeerCleanup(...));
+        self::assertSame([], $this->outcomes);
     }
 
     public function testSessionEndDistinguishesTheWrittenSignalFromTheUnwrittenOne(): void
@@ -187,5 +236,16 @@ final class PeerSignalOutcomeTest extends TestCase
             new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
             new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent),
         ], $this->outcomes);
+    }
+
+    /** @return array<string, mixed> The single agent signal in the scripted connection's wire */
+    private function signalWire(): array
+    {
+        $lines = array_values(array_filter(
+            $this->pipe->deliveredFrames('a'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerSignalDTO::MESSAGE_TYPE,
+        ));
+        self::assertCount(1, $lines);
+        return json_decode($lines[0], true, flags: JSON_THROW_ON_ERROR);
     }
 }

@@ -30,6 +30,7 @@ class CommandRequestDTO extends BaseDTO implements SignalDataInterface
      * @param ?SignalDataInterface $parsedPayload Topology-hydrated inner payload DTO, set by
      *     SignalRouter::createCommandPayloadDTO when the command declares a DTO; transient
      *     (not serialized in toArray()/fromArray()), so the receiving agent reads it in-process
+     * @param ?string $commandAttemptId Master-issued parking identity, carried separately in signal metadata
      */
     public function __construct(
         public readonly string $correlationId,
@@ -37,7 +38,17 @@ class CommandRequestDTO extends BaseDTO implements SignalDataInterface
         public readonly array $payload = [],
         public readonly ?string $originNodeId = null,
         public readonly ?SignalDataInterface $parsedPayload = null,
+        public readonly ?string $commandAttemptId = null,
     ) {
+    }
+
+    /**
+     * @param ?string $attemptId Parking identity from the signal envelope
+     * @return static Request carrying its internal return address
+     */
+    public function forAttempt(?string $attemptId): static
+    {
+        return clone($this, ['commandAttemptId' => $attemptId]);
     }
 
     /**
@@ -87,6 +98,6 @@ class CommandRequestDTO extends BaseDTO implements SignalDataInterface
      */
     public function withOriginNodeId(?string $nodeId): self
     {
-        return new self($this->correlationId, $this->command, $this->payload, $nodeId, $this->parsedPayload);
+        return clone($this, ['originNodeId' => $nodeId]);
     }
 }

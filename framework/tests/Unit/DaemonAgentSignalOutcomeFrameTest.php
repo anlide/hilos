@@ -14,13 +14,14 @@ use PHPUnit\Framework\TestCase;
 
 final class DaemonAgentSignalOutcomeFrameTest extends TestCase
 {
-    /** @param array<string, mixed> $fields Refusal and its optional fields */
-    #[DataProvider('refusalFields')]
+    /** @param array<string, mixed> $fields Outcome and its optional fields */
+    #[DataProvider('outcomeFields')]
     public function testTheReliableFrameRoundTrips(array $fields): void
     {
         $wire = [
             'type' => WorkerConstants::MESSAGE_DAEMON_AGENT_SIGNAL_OUTCOME,
             'agentId' => 'sender:5',
+            'sendId' => 17,
             'signalName' => 'note',
             'outcome' => 'refused',
             ...$fields,
@@ -36,9 +37,13 @@ final class DaemonAgentSignalOutcomeFrameTest extends TestCase
         self::assertSame($wire, $serialized);
     }
 
-    /** @return iterable<string, array{array<string, int|string>}> Addressed, unrouted and busy refusals */
-    public static function refusalFields(): iterable
+    /** @return iterable<string, array{array<string, int|string>}> Terminal outcomes before and after address resolution */
+    public static function outcomeFields(): iterable
     {
+        foreach (['done', 'expired', 'not_delivered', 'unknown'] as $outcome) {
+            yield $outcome => [['outcome' => $outcome, 'addressee' => 'recipient:1']];
+        }
+        yield 'interrupted before routing' => [['outcome' => 'not_delivered']];
         yield 'stopped' => [['addressee' => 'recipient:1', 'reason' => 'agent_stopped']];
         yield 'unplaced' => [['addressee' => 'recipient:1', 'reason' => 'no_agent']];
         yield 'unrouted' => [['reason' => 'no_agent']];
@@ -52,6 +57,7 @@ final class DaemonAgentSignalOutcomeFrameTest extends TestCase
         $this->expectException(InvalidFormatException::class);
         DaemonAgentSignalOutcomeDTO::fromArray([
             'agentId' => 'sender:5',
+            'sendId' => 17,
             'signalName' => 'note',
             'outcome' => 'refused',
             ...$fields,
@@ -61,9 +67,14 @@ final class DaemonAgentSignalOutcomeFrameTest extends TestCase
     /** @return iterable<string, array{array<string, int|string>}> Mistakes in constructing a refusal */
     public static function inconsistentFields(): iterable
     {
+        foreach (['done', 'expired', 'unknown'] as $outcome) {
+            yield "missing address for {$outcome}" => [['outcome' => $outcome]];
+        }
+        yield 'blank address' => [['outcome' => 'not_delivered', 'addressee' => '']];
         yield 'missing address' => [['reason' => 'start_refused']];
         yield 'missing end of busy' => [['addressee' => 'recipient:1', 'reason' => 'busy']];
         yield 'unexpected end of busy' => [['addressee' => 'recipient:1', 'reason' => 'start_refused', 'until' => 1700000000123]];
-        yield 'an outcome the frame does not carry' => [['outcome' => 'done', 'addressee' => 'recipient:1', 'reason' => 'start_refused']];
+        yield 'zero send number' => [['sendId' => 0, 'reason' => 'no_agent']];
+        yield 'reason on a successful outcome' => [['outcome' => 'done', 'addressee' => 'recipient:1', 'reason' => 'start_refused']];
     }
 }

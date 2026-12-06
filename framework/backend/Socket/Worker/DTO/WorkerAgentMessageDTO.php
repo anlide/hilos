@@ -27,6 +27,8 @@ use Hilos\Socket\Worker\WorkerDTO;
 class WorkerAgentMessageDTO extends WorkerDTO
 {
     public const string SIGNAL = 'signal';
+    public const string SEND_ID = 'sendId';
+    private const string REPORT_DONE = 'reportDone';
 
     // Message type
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_AGENT_MESSAGE;
@@ -36,16 +38,23 @@ class WorkerAgentMessageDTO extends WorkerDTO
      *
      * @param ?string $agentId Agent ID, or null when the message is not addressed to an agent
      * @param SignalDTO $signal Signal payload
+     * @param ?int $sendId Worker-local number of an agent-sourced agent signal
+     * @param bool $reportDone Whether that sender requested a success report
+     * @throws InvalidFormatException When the correlation does not match the signal
      */
     public function __construct(
         public readonly ?string $agentId,
         public readonly SignalDTO $signal,
+        public readonly ?int $sendId = null,
+        public readonly bool $reportDone = false,
     ) {
+        if ($signal->isAgentSend() !== ($sendId !== null) || ($sendId !== null && $sendId < 1) || ($reportDone && $sendId === null)) {
+            throw new InvalidFormatException('An agent send requires a positive sendId and only an agent send can request an outcome');
+        }
     }
 
     /**
-     * The worker-to-master message is reliable. Its payload can carry an unconfirmed signal
-     * (not in the code yet — HIL-2364).
+     * The worker-to-master message is reliable, including when its signal declares unconfirmed delivery.
      *
      * @return DeliveryClass Worker-to-master delivery of an agent signal
      */
@@ -83,6 +92,12 @@ class WorkerAgentMessageDTO extends WorkerDTO
             $result[self::SIGNAL] = $this->signal->toArray();
         }
 
+        if ($this->sendId !== null) {
+            $result[self::SEND_ID] = $this->sendId;
+        }
+        if ($this->reportDone) {
+            $result[self::REPORT_DONE] = true;
+        }
         return $result;
     }
 
@@ -92,14 +107,20 @@ class WorkerAgentMessageDTO extends WorkerDTO
      * @param array<string, mixed> $data Source data (agentId, signal)
      * @return static DTO instance
      * @throws InvalidArgumentException When the signal names an empty signal
-     * @throws InvalidFormatException When the payload carries no signal
+     * @throws InvalidFormatException When the signal or its required sender correlation is missing or malformed
      * @throws HilosException When the inner signal payload refuses to be restored
      */
     public static function fromArray(array $data): static
     {
+        $reportDone = array_key_exists(self::REPORT_DONE, $data);
+        if ($reportDone && !self::requireBool($data, self::REPORT_DONE)) {
+            throw new InvalidFormatException('Only a requested success report carries reportDone');
+        }
         return new static(
             agentId: self::optionalString($data, AgentConstants::FIELD_AGENT_ID),
             signal: SignalDTO::fromArray(self::requireArray($data, self::SIGNAL)),
+            sendId: array_key_exists(self::SEND_ID, $data) ? self::requireInt($data, self::SEND_ID) : null,
+            reportDone: $reportDone,
         );
     }
 }

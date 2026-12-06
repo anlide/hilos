@@ -11,6 +11,7 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Utils\Logger;
 use Throwable;
@@ -41,8 +42,12 @@ final readonly class SignalLifecycleSink implements AgentStartSink, PlacementVer
      */
     public function onPlacementAttemptFailure(Throwable $failure, bool $consumed): void
     {
-        if ($this->origin !== null && (!$consumed || $this->origin->peerReply === null)) {
-            throw $failure;
+        if ($this->origin !== null) {
+            $signal = $this->origin->getSignal();
+            $confirmed = $this->origin->peerReply !== null || ($signal?->localSend !== null && SignalDelivery::confirms($signal));
+            if (!$consumed || !$confirmed) {
+                throw $failure;
+            }
         }
         Logger::warning('Placement attempt failed: ' . $failure->getMessage());
     }

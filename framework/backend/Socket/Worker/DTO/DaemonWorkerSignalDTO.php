@@ -52,10 +52,9 @@ class DaemonWorkerSignalDTO extends WorkerDTO
     }
 
     /**
-     * The master broadcasts reliably to its workers. Signal types can opt out of confirmation
-     * (not in the code yet — HIL-2364).
+     * This master-to-worker broadcast stays reliable regardless of a signal's confirmation declaration.
      *
-     * @return DeliveryClass Signal broadcast to the workers
+     * @return DeliveryClass Reliable broadcast to the workers
      */
     public static function delivery(): DeliveryClass
     {

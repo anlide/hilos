@@ -11,7 +11,7 @@ use Hilos\Core\Daemon\SignalDispatch;
 /** Transfers process-private retirement work to the master's guarded effect queue. */
 final class DeliveryCleanup
 {
-    /** @param ?Closure(Generator<int, void>, ?SignalDispatch): void $defer Master owner, absent for standalone consuming clients */
+    /** @param ?Closure(Generator<int, void>, ?SignalDispatch, bool): void $defer Master owner, absent for standalone consuming clients */
     public function __construct(private ?Closure $defer = null)
     {
     }
@@ -43,11 +43,12 @@ final class DeliveryCleanup
     /**
      * @param Generator<int, void> $cleanup Effect-free admission followed by bounded physical cleanup
      * @param ?SignalDispatch $origin Original metadata lifetime; only its scalar prefix membership is inherited
+     * @param bool $receivedAgentSends Whether retirement owes the remaining incoming worker diagnostics
      */
-    public function schedule(Generator $cleanup, ?SignalDispatch $origin = null): void
+    public function schedule(Generator $cleanup, ?SignalDispatch $origin = null, bool $receivedAgentSends = false): void
     {
         if ($this->defer !== null) {
-            ($this->defer)($cleanup, $origin);
+            ($this->defer)($cleanup, $origin, $receivedAgentSends);
         } else {
             foreach ($cleanup as $_) {
             }
@@ -55,7 +56,8 @@ final class DeliveryCleanup
     }
 
     /**
-     * Takes both unstarted and suspended cursors. Final discard releases them with their dispatch.
+     * Takes unstarted and suspended topic retirement cursors. They release metadata and inherit
+     * the origin's prefix. Worker outcome walks are scheduled separately by the departing IPC.
      *
      * @param array<int, Generator<int, void>> $cursors Retirements in original admission order
      * @param SignalDispatch $origin Lifetime that previously owned these cursors

@@ -18,6 +18,9 @@ use WeakMap;
 /** Recipient's single answer on the generation that admitted this request. */
 final class PeerRequestReply
 {
+    /** A worker FIFO, unwritten IPC position or onward request now owns this signal's answer. */
+    public private(set) bool $signalAdmitted = false;
+
     /** Absolute deadline on a confirmed incoming signal, before it crosses its next transport. */
     public private(set) ?int $signalDeadlineAtMs = null;
 
@@ -59,6 +62,13 @@ final class PeerRequestReply
         if ($this->signalDeadlines !== null) {
             $this->withdrawSignal = $withdraw;
         }
+    }
+
+    /** The accepting transport retains the reply through any further write wait. */
+    public function admitSignal(): void
+    {
+        $this->signalAdmitted = true;
+        $this->defer();
     }
 
     /** The worker's first transport byte or an accepted relay transfers the outcome to the next handler. */
@@ -211,7 +221,7 @@ final class PeerRequestReply
         if ($this->send === null) {
             return;
         }
-        if ($this->signalWithdrawn) {
+        if ($this->signalWithdrawn || $this->signalAdmitted) {
             $this->returned();
             return;
         }

@@ -104,6 +104,8 @@ trait ProtectedModeOperatorTrait
     /** @var ?string Correlation id of the operator command being awaited, or null when the slot holds a browser ask or is idle */
     private ?string $protectedModeOperatorCorrelationId = null;
 
+    private ?string $protectedModeOperatorAttemptId = null;
+
     /**
      * Browser ask this agent is waiting to answer, or null when the slot holds a CLI command or is idle.
      *
@@ -305,12 +307,13 @@ trait ProtectedModeOperatorTrait
         }
 
         $correlationId = $this->protectedModeOperatorCorrelationId;
+        $attemptId = $this->protectedModeOperatorAttemptId;
         $ask = $this->protectedModeOperatorAsk;
         $expired = $this->protectedModeOperatorPassHash !== ''
             ? $this->passWaitExpiredReason($phase)
             : $this->phaseWaitExpiredReason($phase);
         $this->clearProtectedModeOperator();
-        $this->replyProtectedModeRefusal($correlationId, $ask, $expired);
+        $this->replyProtectedModeRefusal($correlationId, $ask, $expired, $attemptId);
     }
 
     /**
@@ -658,6 +661,7 @@ trait ProtectedModeOperatorTrait
         string $awaitedPhase,
     ): void {
         $this->protectedModeOperatorCorrelationId = $correlationId;
+        $this->protectedModeOperatorAttemptId = $correlationId === null ? null : $this->activeCommand?->commandAttemptId;
         $this->protectedModeOperatorAsk = $ask;
         $this->protectedModeOperatorSince = microtime(true);
         $this->protectedModeOperatorAwaitedPhase = $awaitedPhase;
@@ -675,6 +679,7 @@ trait ProtectedModeOperatorTrait
     private function answerProtectedModeOperator(string $phase, ?string $pass): void
     {
         $correlationId = $this->protectedModeOperatorCorrelationId;
+        $attemptId = $this->protectedModeOperatorAttemptId;
         $ask = $this->protectedModeOperatorAsk;
         if ($correlationId === null && $ask === null) {
             return;
@@ -688,7 +693,7 @@ trait ProtectedModeOperatorTrait
                 $payload[ProtectedModeCommandConstants::FIELD_PASS] = $pass;
             }
 
-            $this->replyToCommand(CommandReplyDTO::ok($correlationId, $payload));
+            $this->replyToCommand(CommandReplyDTO::ok($correlationId, $payload)->forAttempt($attemptId));
 
             return;
         }
@@ -703,10 +708,11 @@ trait ProtectedModeOperatorTrait
      *
      * @param string $correlationId Correlation id of the request being refused
      * @param string $reason Human-readable reason
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      */
-    private function refuseProtectedModeOperator(string $correlationId, string $reason): void
+    private function refuseProtectedModeOperator(string $correlationId, string $reason, ?string $attemptId = null): void
     {
-        $this->replyToCommand(CommandReplyDTO::error($correlationId, $reason));
+        $this->replyToCommand(CommandReplyDTO::error($correlationId, $reason)->forAttempt($attemptId));
     }
 
     /**
@@ -715,15 +721,17 @@ trait ProtectedModeOperatorTrait
      * @param ?string $correlationId CLI correlation id of this attempt, or null for a browser ask
      * @param ?MaintenanceRestoreControlSignalData $ask Browser ask of this attempt, or null for a CLI command
      * @param string $reason Human-readable reason
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidFormatException When the browser outcome frame cannot be built
      */
     private function replyProtectedModeRefusal(
         ?string $correlationId,
         ?MaintenanceRestoreControlSignalData $ask,
         string $reason,
+        ?string $attemptId = null,
     ): void {
         if ($correlationId !== null) {
-            $this->refuseProtectedModeOperator($correlationId, $reason);
+            $this->refuseProtectedModeOperator($correlationId, $reason, $attemptId);
 
             return;
         }
@@ -765,6 +773,7 @@ trait ProtectedModeOperatorTrait
     private function clearProtectedModeOperator(): void
     {
         $this->protectedModeOperatorCorrelationId = null;
+        $this->protectedModeOperatorAttemptId = null;
         $this->protectedModeOperatorAsk = null;
         $this->protectedModeOperatorSince = 0.0;
         $this->protectedModeOperatorAwaitedPhase = '';

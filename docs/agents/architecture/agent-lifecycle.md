@@ -30,7 +30,9 @@ Declare one only after the audit in the canonical
 
 ## Signal handler methods
 
-All have default no-op implementation. Override only what you need:
+Signal handlers have default no-op implementations. Override only what you need.
+Outcome hooks are listed too: failures default to a warning, and success requires
+implementing `SentSignalDoneListener`.
 
 ```
 onSignalHandshake()         ← new WS connection
@@ -44,6 +46,8 @@ onSignalDbSyncCreated/Updated/Deleted()  ← DB change broadcast
 onSignalRtSyncCreated/Updated/Deleted()  ← RT change broadcast
 onSignalCron()              ← cron tick
 onSignalSystem()            ← system signal
+onSentSignalFailed()        ← failed confirmed signal; protected default logs WARNING
+onSentSignalDone()          ← successful confirmed signal; SentSignalDoneListener
 ```
 
 Named signal handlers such as `onSignalAgent()` and `onSignalCron()` route by
@@ -58,10 +62,14 @@ contract and let the method fall through.
 $this->sendToUser($signalName, $acceptKey, $data);        // to one WS connection
 $this->sendToAllUsers($signalName, $data, $exclude?);     // broadcast
 $this->sendToGroup($signalName, $group, $data, $exclude?); // to group
-$this->sendToAgent($signalName, $data);                   // agent-to-agent
+$this->sendToAgent($signalName, $data);                   // agent-to-agent; returns a worker-local send number
 $this->emitChangeDb($eventKey, $data);                    // DB change → mapper → WS
 $this->emitChangeRt($eventKey, $data);                    // RT change → mapper → WS
 ```
+
+`sendToAgent()` returns the worker-local number used to correlate a confirmed
+delivery outcome. See [What An Agent's Code Sees](transport.md#what-an-agents-code-sees)
+for the outcome hooks and the unconfirmed delivery contract.
 
 ## Self-stop
 

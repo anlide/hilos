@@ -194,7 +194,7 @@ class ModerationAgent extends AbstractHilosAgent
 
             return;
         }
-        $this->observations[$data->correlationId] = $data;
+        $this->observations[$data->commandAttemptId ?? $data->correlationId] = $data;
     }
 
     /**
@@ -321,7 +321,7 @@ class ModerationAgent extends AbstractHilosAgent
                 $this->logAgentError('Moderation observation failed: ' . $failure->getMessage());
                 $reply = CommandReplyDTO::error($request->correlationId, 'Cannot observe moderation check');
             }
-            $this->replyToCommand($reply);
+            $this->replyToCommand($reply->forAttempt($request->commandAttemptId));
         }
     }
 

@@ -60,7 +60,9 @@ use Hilos\Runtime\DTO\RtStalenessSignalData;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Action\HandoverAskInterface;
 use Hilos\Core\Agent\Exception\AgentCreationFailedException;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -403,6 +405,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** @var array<int, WorkerAgentSignalOutcomeDTO> Reports by delivery ID for this IPC connection awaiting both dispatch phases */
     private array $agentSignalOutcomes = [];
 
+    /** @var list<array{string, SentSignalOutcome}> Local send failures to deliver after this dispatch pass */
+    private array $localSignalFailures = [];
+
     /** One bounded capture, private to this worker and lost with it. */
     private readonly AccountOperationProbe $accountOperationProbe;
 
@@ -503,6 +508,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->launch = $argv === [] ? null : ArgumentHelper::getWorkerLaunch($argv);
         Hilos::initSignalRouter($this->createSignalRouter());
         $this->agentManager = $this->createAgentManager();
+        Hilos::$sr->bindSendingAgents($this->agentManager);
         $this->agentIdleTracker = new AgentIdleTracker();
         $this->agentsWithCompletedStart = new WeakMap();
         $this->accountOperationProbe = new AccountOperationProbe();
@@ -829,6 +835,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             || $this->cronFireWaits !== []
             || $this->cronFiredAcks !== []
             || $this->agentSignalOutcomes !== []
+            || $this->localSignalFailures !== []
             || (Hilos::$sr?->hasQueuedSignals() ?? false)
             || (Hilos::$ac?->hasPendingData() ?? false)
             || WorkerTickFailureLog::hasPendingWindows()
@@ -1574,6 +1581,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // Create agent using factory method
             $agent = $this->agentManager->createAndAddAgent($agentType, $agentIndex);
             if ($agent instanceof AbstractAgent) {
+                $agent->resetSentSignals(Hilos::$sr->firstAvailableAgentSendId());
                 $agent->bindLongOperation(fn (string $what, float $seconds) => $this->declareLongOperation($agentId, $what, $seconds));
             }
             Logger::logAgentStart($agent->getId(), $agent->getType());
@@ -1595,6 +1603,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 // createAndAddAgent() above: without this the worker would hold an agent nobody ever
                 // started, with some of its rights. Taken back the way runAgentStopHook() takes them,
                 // minus onStop() - a hook that opened nothing has nothing to close.
+                if ($agent instanceof AbstractAgent) {
+                    $agent->resetSentSignals(null);
+                }
                 TruthSourceRegistry::unregisterAgent($agentId);
                 RtTruthSourceRegistry::unregisterAgent($agentId);
                 $this->agentManager->removeAgent($agentId);
@@ -1727,24 +1738,32 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->notifyAgentStopped($agentId, $data->stopId);
     }
 
-    /** @param DaemonAgentSignalOutcomeDTO $data Refusal for an agent that sent a signal from this worker */
+    /** @param DaemonAgentSignalOutcomeDTO $data Outcome of a signal sent from this worker */
     private function handleAgentSignalOutcome(DaemonAgentSignalOutcomeDTO $data): void
     {
-        $this->logAgentSignalRefusal($data->agentId, $data->refusal->describe($data->signalName, $data->addressee));
+        $this->deliverSentSignalOutcome($data->agentId, $data->sentSignal);
     }
 
     /**
-     * @param ?string $senderId Sending agent whose journal receives the warning while it is present
-     * @param string $message Refusal described at the point of delivery or admission
+     * @param string $senderId Sending agent as named when the signal was queued
+     * @param SentSignalOutcome $outcome Terminal outcome from the master or local admission
      */
-    private function logAgentSignalRefusal(?string $senderId, string $message): void
+    private function deliverSentSignalOutcome(string $senderId, SentSignalOutcome $outcome): void
     {
-        if ($senderId === null || $this->agentManager->getAgent($senderId) === null) {
-            Logger::warning($message);
-            return;
+        $agent = $this->agentManager->getAgent($senderId);
+        if ($agent instanceof AbstractAgent) {
+            try {
+                if (ExecutionContext::run(new ExecutionFrame(agentId: $senderId), fn (): bool => $agent->handleSentSignalOutcome($outcome))) {
+                    return;
+                }
+            } catch (Throwable $failure) {
+                Logger::logAgentError($senderId, "Signal outcome hook failed for {$outcome->signalName}: {$failure->getMessage()}");
+                return;
+            }
         }
-
-        Logger::logAgentWarning($senderId, $message);
+        if ($outcome->outcome !== DeliveryOutcome::Done) {
+            Logger::logAgentWarning($senderId, $outcome->describe());
+        }
     }
 
     /**
@@ -2260,15 +2279,26 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * ({@see self::cleanup()}). Only handler outcomes require the preceding writes to have actually left.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
-     * @throws InvalidFormatException Never: the fixed TooLarge refusal carries no busy deadline
+     * @throws InvalidFormatException Never: a numbered local failure has a reason only for TooLarge
      */
     private function sendToDaemon(WorkerDTO|array $message): void
     {
         if ($message instanceof WorkerAgentMessageDTO && $message->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL) {
-            $line = WorkerDaemonClient::encodeLine($message);
-            if (strlen($line) > SocketConstants::MAX_AGENT_SIGNAL_BYTES) {
-                $refusal = new DeliveryRefusal(DeliveryRefusalReason::TooLarge);
-                $this->logAgentSignalRefusal($message->agentId, $refusal->describe($message->signal->signalName->getName(), null));
+            try {
+                $line = WorkerDaemonClient::encodeLine($message);
+            } catch (Throwable) {
+                $line = null;
+            }
+            $packingFailed = $line === null || $line === WorkerAgentMessageDTO::JSON_ENCODING_FAILURE . "\n";
+            if ($packingFailed || strlen($line) > SocketConstants::MAX_AGENT_SIGNAL_BYTES) {
+                $refusal = $packingFailed ? null : new DeliveryRefusal(DeliveryRefusalReason::TooLarge);
+                $outcome = $packingFailed ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Refused;
+                $name = $message->signal->signalName->getName();
+                if ($message->agentId === null || $message->sendId === null) {
+                    Logger::warning($refusal?->describe($name, null) ?? "Signal {$name}: JSON encoding failed");
+                } elseif (SignalDelivery::confirms($message->signal)) {
+                    $this->localSignalFailures[] = [$message->agentId, new SentSignalOutcome($message->sendId, $name, null, $outcome, $refusal)];
+                }
                 return;
             }
             $write = static fn (WorkerDaemonClient $client) => $client->sendEncodedLine($line);
@@ -3599,6 +3629,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                         $agentId,
                         "Command channel: took {$signalData->command} #{$signalData->correlationId}",
                     );
+                    $signalData = $signalData->forAttempt($data->signal->meta[SignalDTO::COMMAND_ATTEMPT_ID] ?? null);
+                    $previous = $agent instanceof AbstractAgent ? $agent->exchangeActiveCommand($signalData) : null;
                     try {
                         $parsedCommandData = Hilos::$sr?->createCommandPayloadDTO($name, $signalData) ?? $signalData;
                         JournalReceiptScope::run(
@@ -3618,6 +3650,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                             $signalData->correlationId,
                             "{$name} failed: {$e->getMessage()}",
                         ));
+                    } finally {
+                        if ($agent instanceof AbstractAgent) {
+                            $agent->exchangeActiveCommand($previous);
+                        }
                     }
                 } else {
                     Logger::error("onSignalCommand - invalid signal data type: " . get_class($signalData));
@@ -3703,6 +3739,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 if ($signalData instanceof AgentSignalData) {
                     // Only this branch names the sender in full: the nine others hand out the
                     // kind of source, and the top-level $source they share has to stay that.
+                    if (isset($data->signal->meta[SignalDTO::COMMAND_ATTEMPT_ID])) {
+                        $signalData = $signalData->forAttempt($data->signal->meta[SignalDTO::COMMAND_ATTEMPT_ID]);
+                    }
                     $sender = SignalSource::describe($data->signal->signalSource);
                     if ($apiRequestKey !== null) {
                         Hilos::$ac?->logApiAgentAction($apiRequestKey, $agent->getType(), $agent->getIndex(), $name, $signalData->toArray());
@@ -5519,6 +5558,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         }
         $this->pendingUploadReceiptIds = [];
         $this->agentSignalOutcomes = [];
+        $this->localSignalFailures = [];
     }
 
     /**
@@ -5770,6 +5810,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         try {
             $agent->onStop();
         } finally {
+            if ($agent instanceof AbstractAgent) {
+                $agent->resetSentSignals(null);
+            }
             TruthSourceRegistry::unregisterAgent($agent->getId());
             if (RtOrdinaryAdmission::owes($agent->getId())) {
                 $this->stopsBehindDebt[$agent->getId()] = [];
@@ -6085,6 +6128,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private function dispatchSignals(): void
     {
         if ($this->daemonClient === null || !$this->daemonClient->isConnected()) {
+            $this->deliverLocalSignalFailures();
             return;
         }
 
@@ -6105,10 +6149,22 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             unset($this->agentSignalOutcomes[$deliveryId]);
         }
 
+        $this->deliverLocalSignalFailures();
+
         // Written after both phases, not between them: a subscription that failed must
         // not delay what the subscriptions around it collected for this same tick.
         foreach ($containedByFanout as $contained) {
             $this->containFailure($contained->unit, $contained->address, $contained->failure);
+        }
+    }
+
+    /** Local packing and size failures are terminal even when the daemon connection has since closed. */
+    private function deliverLocalSignalFailures(): void
+    {
+        // The hook can send again. Dispatch its sends in the next pass, after it returns.
+        foreach ($this->localSignalFailures as $index => [$agentId, $outcome]) {
+            unset($this->localSignalFailures[$index]);
+            $this->deliverSentSignalOutcome($agentId, $outcome);
         }
     }
 
@@ -6398,7 +6454,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $agentId = $this->agentManager->buildAgentId($agentType, $agentIndex);
 
             $frame = $this->accountOperationProbe->intercept(
-                new WorkerAgentMessageDTO(agentId: $agentId, signal: $signal),
+                new WorkerAgentMessageDTO($agentId, $signal, $signal->localSend?->sendId, $signal->localSend?->reportDone ?? false),
                 $agentId === null ? null : $this->agentManager->getAgent($agentId),
             );
             if ($frame !== null) {
@@ -6554,7 +6610,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     break;
                 case AccountOperationProbeAction::Replay:
                     foreach ($this->accountOperationProbe->replay($request, $source) as $frame) {
-                        $this->sendToDaemon($frame);
+                        $send = Hilos::$sr->numberAgentSend($frame->signal, $source);
+                        $this->sendToDaemon(new WorkerAgentMessageDTO($frame->agentId, $frame->signal, $send->sendId, $send->reportDone));
                     }
                     break;
                 case AccountOperationProbeAction::Discard:

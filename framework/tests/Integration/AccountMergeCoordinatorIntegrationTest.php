@@ -2030,10 +2030,12 @@ final class MergeCoordinatorUser extends AbstractUserAgent
     /**
      * @param string $signalName Real routed frame name
      * @param SignalDataInterface $data Typed transport payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Worker-local send number
      * @throws RuntimeException When the test interrupts only the post-commit handover send
      * @throws InvalidArgumentException When the signal name is invalid
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         if ($signalName === HilosSignalConstants::HILOS_USER_ACCOUNT_MERGE_HANDOVER) {
             Assert::assertFalse(Database::hasOpenTransactions(), 'Source handover must leave only after give commit.');
@@ -2041,7 +2043,7 @@ final class MergeCoordinatorUser extends AbstractUserAgent
                 throw new RuntimeException('Private transport failure.');
             }
         }
-        parent::sendToAgent($signalName, $data);
+        return parent::sendToAgent($signalName, $data);
     }
 
     /** @param AccountMergePart $part Operation coordinates passed to the project hook */
@@ -2123,14 +2125,16 @@ class MergeCoordinatorProjectOwner extends AbstractAgent implements AccountMerge
     /**
      * @param string $signalName Registered answer signal
      * @param SignalDataInterface $data Real answer whose participant work has already committed
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Worker-local send number
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         if ($this->failAnswer && $signalName === HilosSignalConstants::HILOS_ACCOUNT_OPERATION_ANSWER) {
             Assert::assertFalse(Database::hasOpenTransactions());
             throw new RuntimeException('Project answer transport failed after commit.');
         }
-        parent::sendToAgent($signalName, $data);
+        return parent::sendToAgent($signalName, $data);
     }
 
     /**

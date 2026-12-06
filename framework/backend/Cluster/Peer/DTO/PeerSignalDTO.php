@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Socket\DeliveryClass;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
@@ -82,11 +83,7 @@ final class PeerSignalDTO extends PeerDTO
         return self::MESSAGE_TYPE;
     }
 
-    /**
-     * An unconfirmed agent signal uses unguaranteed delivery (not in the code yet — HIL-2364).
-     *
-     * @return PeerFrameDelivery Delivery of a confirmed signal to an agent
-     */
+    /** @return PeerFrameDelivery Delivery of a confirmed signal to an agent */
     public static function delivery(): PeerFrameDelivery
     {
         return new PeerFrameDelivery(
@@ -105,10 +102,16 @@ final class PeerSignalDTO extends PeerDTO
         return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []);
     }
 
-    /** @return PeerFrameDelivery Delivery selected by the presence of an upload reservation */
+    /** @return PeerFrameDelivery Delivery selected by the upload reservation or the signal declaration */
     public function frameDelivery(): PeerFrameDelivery
     {
-        return $this->uploadReservation !== null ? self::uploadPortionDelivery() : self::delivery();
+        if ($this->uploadReservation !== null) {
+            return self::uploadPortionDelivery();
+        }
+
+        return SignalDelivery::of($this->signal) === SignalDelivery::Unconfirmed
+            ? new PeerFrameDelivery(DeliveryClass::Unguaranteed, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent])
+            : self::delivery();
     }
 
     /**

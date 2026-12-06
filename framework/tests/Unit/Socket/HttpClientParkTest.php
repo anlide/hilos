@@ -25,6 +25,7 @@ use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\SocketException;
 use PHPUnit\Framework\TestCase;
+use LogicException;
 use Socket;
 
 /**
@@ -453,6 +454,12 @@ final class HttpClientParkTestAbandonedSink implements AbandonedCommandSink
 {
     /** @var list<string> Correlation ids reported abandoned, in order */
     public array $abandoned = [];
+
+    /** @inheritDoc */
+    public function onAgentCommandAbandoned(string $correlationId, string $attemptId): void
+    {
+        throw new LogicException('HTTP socket emitted an agent command cancellation');
+    }
 
     /**
      * @param string $correlationId Correlation id nobody is waiting on any more

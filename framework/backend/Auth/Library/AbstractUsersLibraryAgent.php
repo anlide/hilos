@@ -1318,7 +1318,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, UserAdminCreateSignalData::class, $creation);
                 }
 
-                $this->handleAdminCreate($creation);
+                $this->handleAdminCreate($creation, $data->commandAttemptId);
 
                 return;
 
@@ -1619,7 +1619,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                 if (!$unlocked instanceof UserSecondFactorUnlockDoneSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, UserSecondFactorUnlockDoneSignalData::class, $unlocked);
                 }
-                $this->finishSecondFactorUnlock($unlocked);
+                $this->finishSecondFactorUnlock($unlocked, $data->commandAttemptId);
 
                 return;
 
@@ -1628,7 +1628,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                 if (!$done instanceof UserLegalHoldForgetDoneSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, UserLegalHoldForgetDoneSignalData::class, $done);
                 }
-                $this->finishLegalHold($done);
+                $this->finishLegalHold($done, $data->commandAttemptId);
 
                 return;
 
@@ -1841,7 +1841,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         }
 
         try {
-            $this->legalAcceptanceCommands()->beginHold($userId, $documentKey, $revisionId, $data->correlationId);
+            $this->legalAcceptanceCommands()->beginHold($userId, $documentKey, $revisionId, $data->correlationId, $data->commandAttemptId);
         } catch (Throwable $e) {
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $e->getMessage()));
         }
@@ -1851,12 +1851,13 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
      * Prepares the whole hold result in one local read transaction after the owner's removal.
      *
      * @param UserLegalHoldForgetDoneSignalData $done Removal outcome carrying the original command
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the reply carries an empty correlation id
      */
-    private function finishLegalHold(UserLegalHoldForgetDoneSignalData $done): void
+    private function finishLegalHold(UserLegalHoldForgetDoneSignalData $done, ?string $attemptId): void
     {
         if ($done->error !== null) {
-            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $done->errorDetail ?? $done->error));
+            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $done->errorDetail ?? $done->error)->forAttempt($attemptId));
 
             return;
         }
@@ -1896,16 +1897,16 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                 ]);
             });
         } catch (WiringRefusal $refusal) {
-            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $refusal->getMessage()));
+            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $refusal->getMessage())->forAttempt($attemptId));
 
             return;
         } catch (Throwable $e) {
-            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $e->getMessage()));
+            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $e->getMessage())->forAttempt($attemptId));
 
             return;
         }
 
-        $this->replyToCommand($reply);
+        $this->replyToCommand($reply->forAttempt($attemptId));
     }
 
     /**
@@ -1961,6 +1962,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
                     HilosSignalConstants::HILOS_USER_SECOND_FACTOR_UNLOCK_DONE,
                     $data->correlationId,
                 ),
+                $data->commandAttemptId,
             );
         } catch (Throwable $e) {
             $this->replyToCommand(CommandReplyDTO::error($data->correlationId, $e->getMessage()));
@@ -1974,12 +1976,13 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
      * command's error, its detail when it held one back.
      *
      * @param UserSecondFactorUnlockDoneSignalData $done The agent's answer, carrying the command back
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the reply carries an empty correlation id
      */
-    private function finishSecondFactorUnlock(UserSecondFactorUnlockDoneSignalData $done): void
+    private function finishSecondFactorUnlock(UserSecondFactorUnlockDoneSignalData $done, ?string $attemptId): void
     {
         if ($done->error !== null) {
-            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $done->errorDetail ?? $done->error));
+            $this->replyToCommand(CommandReplyDTO::error($done->request->correlationId, $done->errorDetail ?? $done->error)->forAttempt($attemptId));
 
             return;
         }
@@ -1988,7 +1991,7 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
             SecondFactorUnlockCommandConstants::FIELD_USER_ID => $done->request->userId,
             SecondFactorUnlockCommandConstants::FIELD_WAS_LOCKED => $done->lockedUntil !== null,
             SecondFactorUnlockCommandConstants::FIELD_LOCKED_UNTIL => $done->lockedUntil,
-        ]));
+        ])->forAttempt($attemptId));
     }
 
     /**
@@ -3475,9 +3478,10 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
 
     /**
      * @param UserAdminCreateSignalData $ask Command's creation request
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidFormatException When the created id cannot form a valid answer
      */
-    private function handleAdminCreate(UserAdminCreateSignalData $ask): void
+    private function handleAdminCreate(UserAdminCreateSignalData $ask, ?string $attemptId): void
     {
         try {
             $userId = $this->createAdministrator();
@@ -3489,12 +3493,13 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
             $this->sendToAgent(
                 HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE,
                 UserAdminCreateDoneSignalData::refused($ask, $refusal),
+                $attemptId,
             );
 
             return;
         }
 
-        $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE, UserAdminCreateDoneSignalData::created($ask, $userId));
+        $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_CREATE_DONE, UserAdminCreateDoneSignalData::created($ask, $userId), $attemptId);
     }
 
     /**

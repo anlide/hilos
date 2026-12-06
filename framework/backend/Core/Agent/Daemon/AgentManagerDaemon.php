@@ -8,6 +8,7 @@ use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
 use Generator;
@@ -28,7 +29,10 @@ use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
+use Hilos\Core\Router\LocalAgentSignalSend;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Interest\SourceReaderMap;
@@ -36,7 +40,6 @@ use Hilos\Core\Source\Interest\SourceReaderUnion;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Daemon\AgentLossSink;
 use Hilos\Core\Daemon\DaemonManager;
-use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
@@ -52,7 +55,6 @@ use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
-use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
@@ -91,6 +93,9 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
 
     /** @var array<string, true> Ids of agents that reported agent_started, so their onStart has completed */
     private array $startedAgentIds = [];
+
+    /** @var ?WeakReference<SignalDispatcher> Master whose worker IPC feeds this roster */
+    private ?WeakReference $signalDispatcher = null;
 
     /** Membership and started-status revision for the master's process roster. */
     private int $rosterRevision = 0;
@@ -659,6 +664,17 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     }
 
     /**
+     * @internal
+     * @param SignalDispatcher $dispatcher Owner of this master's worker ingress
+     * @param SignalRouter $router Exact router selected by the receiving master
+     */
+    public function bindSignalDispatcher(SignalDispatcher $dispatcher, SignalRouter $router): void
+    {
+        $this->signalDispatcher = WeakReference::create($dispatcher);
+        $dispatcher->assignSignalRouter($router);
+    }
+
+    /**
      * Handle worker signal message (agent_message wire type)
      *
      * Receives signal from worker and queues it in daemon's SignalRouter.
@@ -666,24 +682,17 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * (routing to other agents, WebSocket delivery to clients, etc.).
      *
      * @param WorkerAgentMessageDTO $dto DTO containing signal from worker
+     * @param ?WorkerClient $worker Actual ingress IPC, absent for in-process callers
      * @throws InvalidArgumentException When the worker's signal carries an empty name
      */
-    public function handleAgentMessage(WorkerAgentMessageDTO $dto): void
+    public function handleAgentMessage(WorkerAgentMessageDTO $dto, ?WorkerClient $worker = null): void
     {
-        $signal = $dto->signal;
-        if (isset($signal->meta[PageHandoffIdentity::META_PROOF])
-            || isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
-            Hilos::$sr->queueSignalEnvelope($signal);
-            return;
+        $send = $dto->sendId === null ? null : new LocalAgentSignalSend($dto->sendId, $dto->reportDone, $worker);
+        $router = Hilos::$sr;
+        if ($send !== null && $worker !== null && $dto->signal->isAgentSend() && SignalDelivery::confirms($dto->signal)) {
+            $this->signalDispatcher?->get()?->recordQueuedWorkerSend($router, $send);
         }
-        // Simply queue signal in daemon's SignalRouter
-        // DaemonManager will process it in dispatchSignals() and handle routing/delivery
-        Hilos::$sr->queueSignal(
-            signalSource: $signal->signalSource,
-            signalType: $signal->signalType,
-            signalName: $signal->signalName,
-            signalData: $signal->data,
-        );
+        $router->queueWorkerSignal($dto->signal, $send);
     }
 
     /**

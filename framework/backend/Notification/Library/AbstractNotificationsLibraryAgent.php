@@ -699,7 +699,7 @@ abstract class AbstractNotificationsLibraryAgent extends AbstractAgent
                     $notification->id,
                     $title,
                     $data->correlationId,
-                ));
+                ), $data->commandAttemptId);
 
                 return;
             }

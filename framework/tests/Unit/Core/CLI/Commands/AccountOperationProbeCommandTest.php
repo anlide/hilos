@@ -49,7 +49,7 @@ final class AccountOperationProbeCommandTest extends TestCase
             new SignalSource(SignalSource::AGENT, 'holder', '42'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName('fixture-operation'), new AgentSignalData(new AccountOperationAskSignalData(7, 'parts', 11, '42'), 91),
             ['trace' => 'probe-cli'],
-        ));
+        ), sendId: 1);
         $cases = [
             ['arm', ['frame-kind' => 'answer', 'operation-id' => '7', 'stage' => 'parts', 'assignment-id' => '11'],
                 ['frameKind' => 'answer', 'operationId' => 7, 'stage' => 'parts', 'assignmentId' => 11]],

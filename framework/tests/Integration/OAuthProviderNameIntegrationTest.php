@@ -569,14 +569,20 @@ final class OAuthProviderNameIntegrationTest extends ProfileIntegrationTestCase
                 return new OAuthProviderRegistry([]);
             }
 
-            public function sendToAgent(string $signalName, SignalDataInterface $data): void
+            /**
+             * @param string $signalName Outgoing signal name
+             * @param SignalDataInterface $data Payload passed to the sender
+             * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+             * @return int Worker-local send number
+             */
+            public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
             {
                 if ($data instanceof UserIdentityAddSignalData) {
                     $pending = new ReflectionProperty(AbstractOAuthAgent::class, 'pending')->getValue($this);
                     $this->markedAtEnqueue = $pending->get($data->acceptKey)->awaitingIdentityAdd;
                     throw new RuntimeException('Queue unavailable');
                 }
-                parent::sendToAgent($signalName, $data);
+                return parent::sendToAgent($signalName, $data);
             }
 
         };

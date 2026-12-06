@@ -211,7 +211,7 @@ class HttpClient extends AbstractClient implements HttpClientInterface
         $this->parkedPersistent = $persistent;
         $this->server?->hold($request->correlationId, $this);
         Hilos::$sr->queueSignal(
-            signalSource: new SignalSource(SignalSource::DAEMON),
+            signalSource: $this->server?->heldRequestSource($request->correlationId) ?? new SignalSource(SignalSource::DAEMON),
             signalType: new SignalType(SignalTypeConstants::HTTP_REQUEST),
             signalName: new SignalName("{$request->method} {$request->path}"),
             signalData: $request,

@@ -151,12 +151,13 @@ final class LegalAcceptanceCommands extends AbstractLibraryCommands
      * @param string $documentKey Document key ('terms' or 'privacy')
      * @param string $revisionId Exact revision to hold
      * @param string $correlationId Parked command id
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws ValidationException When the document is not declared in this installation
      * @throws ItemNotFoundForUpdateException When the person does not exist
      * @throws LegalException When the catalog declaration fails or revision is unknown
      * @throws HilosException When the transaction, acceptance write or request fails
      */
-    public function beginHold(int $userId, string $documentKey, string $revisionId, string $correlationId): void
+    public function beginHold(int $userId, string $documentKey, string $revisionId, string $correlationId, ?string $attemptId = null): void
     {
         $document = LegalDocument::tryFrom($documentKey);
         if ($document === null || !in_array($document, LegalCatalogResolver::documents(), true)) {
@@ -189,6 +190,7 @@ final class LegalAcceptanceCommands extends AbstractLibraryCommands
                 HilosSignalConstants::HILOS_USER_LEGAL_HOLD_FORGET_DONE,
                 $correlationId,
             ),
+            $attemptId,
         );
     }
 

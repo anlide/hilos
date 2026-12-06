@@ -150,6 +150,7 @@ use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
@@ -1094,7 +1095,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->peerOwnersRetired = true;
         $this->freezeTopic->retireDelivery();
         $this->sessionOutcomes->retire();
-        $this->requests->retire();
+        $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
         $this->preparingShutdown = true;
         $failure = null;
@@ -1152,9 +1153,35 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->peerOwnersRetired = true;
         $this->freezeTopic->retireDelivery();
-        $this->sessionOutcomes->retire();
-        $this->requests->retire();
-        $this->signalDeadlines->retire();
+        foreach ([$this->readerSessions, $this->sessions] as $sessions) {
+            foreach ($sessions as $session) {
+                $this->requests->end($session, $session->session->writtenThrough());
+            }
+        }
+        $failure = null;
+        foreach ([
+            $this->requests->retire(...),
+            $this->sessionOutcomes->retire(...),
+            $this->signalDeadlines->retire(...),
+            $this->retirePeerSessions(...),
+            fn () => $this->placement?->retireStopOrders(terminal: true),
+            $this->sessionOutcomes->finish(...),
+            fn () => $this->peerCleanup->finish($this->uploadMemory === null ? null : $this->uploadMemory->settlePeerTransfers(...)),
+        ] as $finish) {
+            try {
+                $finish();
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /** @throws Throwable First failed session release after retiring the remaining sessions */
+    private function retirePeerSessions(): void
+    {
         $failure = null;
         foreach ([$this->readerSessions, $this->sessions] as $sessions) {
             foreach ($sessions as $session) {
@@ -1182,15 +1209,8 @@ final class PeerServer extends AbstractTlsServer implements
         $this->waitingForReaders = [];
         $this->candidateLinks = [];
         $this->activeLinks = [];
-        $this->placement?->retireStopOrders(terminal: true);
-        $settle = $this->uploadMemory === null ? null : $this->uploadMemory->settlePeerTransfers(...);
-        try {
-            $this->sessionOutcomes->finish();
-            $this->peerCleanup->finish($settle);
-        } finally {
-            if ($failure !== null) {
-                throw $failure;
-            }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 
@@ -1200,7 +1220,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->peerOwnersRetired = true;
         $this->freezeTopic->retireDelivery();
         $this->sessionOutcomes->retire();
-        $this->requests->retire();
+        $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
         $this->preparingShutdown = true;
         try {
@@ -4690,21 +4710,23 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function sendRequest(?PeerNodeSession $session, PeerDTO $frame, Closure $onOutcome, Closure $send): void
     {
-        $request = $this->requests->open($session, $onOutcome);
+        $request = $this->requests->open($session, $onOutcome, $frame instanceof PeerSignalDTO ? $frame->signal->localSend : null);
         if ($session === null) {
             return;
         }
-        try {
-            if (PeerRequestWire::isApplicationRequest($frame->getType())
-                || ($frame instanceof PeerSignalDTO && $frame->uploadReservation === null && PeerRequestWire::confirmsSignal($frame->signal))) {
+        if (PeerRequestWire::isApplicationRequest($frame->getType())
+            || ($frame instanceof PeerSignalDTO && $frame->uploadReservation === null && PeerRequestWire::confirmsSignal($frame->signal))) {
+            try {
                 $deadline = $this->requestTimeMs() + ($frame->frameDelivery()->requestDeadlineMs ?? PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
                 $line = new PeerRequestWire($request->id, $deadline)->line($frame);
-                if ($send($line, $request)) {
-                    return;
-                }
+            } catch (Throwable $failure) {
+                $this->refuseRequestAdmission($session, $request);
+                Logger::warning("Peer request packing failed: {$failure->getMessage()}");
+                return;
             }
-        } catch (PeerTransportException $failure) {
-            Logger::warning("Peer request packing failed: {$failure->getMessage()}");
+            if ($send($line, $request)) {
+                return;
+            }
         }
         $this->refuseRequestAdmission($session, $request);
     }
@@ -4716,6 +4738,7 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function refuseRequestAdmission(PeerNodeSession $session, PeerPendingRequest $request): void
     {
+        $request->workerSend?->deferRefusal();
         $this->requests->settle($session, $request->id, new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
     }
 
@@ -4944,7 +4967,7 @@ final class PeerServer extends AbstractTlsServer implements
     {
         if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
             $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
-            Logger::warning(
+            SignalDelivery::of($frame->signal)->logDrop(
                 "Dropping peer signal addressed to node '{$frame->targetNodeId}' received on node '{$this->localIdentity->nodeId}'",
             );
             return;
@@ -4981,7 +5004,9 @@ final class PeerServer extends AbstractTlsServer implements
             $sink = Hilos::$cluster?->agentSignalSink();
             if ($sink === null) {
                 $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
-                Logger::warning("Dropping peer signal for agent '{$frame->agentType}': no local agent signal sink registered");
+                SignalDelivery::of($frame->signal)->logDrop(
+                    "Dropping peer signal for agent '{$frame->agentType}': no local agent signal sink registered",
+                );
                 return;
             }
             $sink->deliverSignalToAgent(
@@ -6808,7 +6833,8 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * Delivers one signal to a browser attached to another node.
      *
-     * The browser address names one node. Its session can hold the signal between connections.
+     * A confirmed frame can wait in the peer session; an unconfirmed frame uses only the active
+     * connection. Neither delivery class returns a browser delivery outcome to the sending agent.
      *
      * @param string $nodeId Id of the node holding the connection
      * @param string $acceptKey Accept key of the connection to deliver to
@@ -6843,16 +6869,14 @@ final class PeerServer extends AbstractTlsServer implements
     public function onClientSignalReceived(PeerLink $link, PeerClientSignalDTO $frame): void
     {
         if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
-            Logger::warning(
-                "Dropping peer client signal addressed to node '{$frame->targetNodeId}'"
-                . " received on node '{$this->localIdentity->nodeId}'",
-            );
+            SignalDelivery::of($frame->signal)->logDrop("Dropping peer client signal addressed to node '{$frame->targetNodeId}'"
+                . " received on node '{$this->localIdentity->nodeId}'");
             return;
         }
 
         $sink = Hilos::$cluster?->clientSignalSink();
         if ($sink === null) {
-            Logger::warning(
+            SignalDelivery::of($frame->signal)->logDrop(
                 "Dropping peer client signal for '{$frame->acceptKey}': no local client signal sink registered",
             );
             return;
@@ -6968,8 +6992,9 @@ final class PeerServer extends AbstractTlsServer implements
      * Implements {@see ClientMesh}. The unaddressed twin of {@see sendSignalToClientNode()},
      * and unaddressed by necessity rather than by convenience: only the node a browser hangs
      * on can say whether it is subscribed, so the frame names the signal and leaves the
-     * resolving to each receiver. Best-effort like every other broadcast here — a node that is
-     * not linked misses it, and a fan-out has no backlog to catch up from.
+     * resolving to each receiver. Confirmed fan-outs can wait in peer sessions; unconfirmed
+     * fan-outs use only active connections and have no backlog. Neither class returns a browser
+     * delivery outcome to the sending agent.
      *
      * @param SignalDTO $signal Signal every node expands against its own subscription registry
      */
@@ -7204,10 +7229,8 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $sink = Hilos::$cluster?->clientSignalSink();
         if ($sink === null) {
-            Logger::warning(
-                "Dropping peer client fanout from node '{$frame->originNodeId}':"
-                . " no local client signal sink registered",
-            );
+            SignalDelivery::of($frame->signal)->logDrop("Dropping peer client fanout from node '{$frame->originNodeId}':"
+                . " no local client signal sink registered");
             return;
         }
 

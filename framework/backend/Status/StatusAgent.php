@@ -230,7 +230,7 @@ final class StatusAgent extends AbstractHilosAgent
     private int $publicPollIntervalSeconds;
     private int $publicStaleAfterSeconds;
     // Correlation belongs to this owner's in-flight work; it is never shared runtime state.
-    private ?string $publicCommandCorrelationId = null;
+    private ?CommandRequestDTO $publicCommand = null;
     private ?string $publicCommandRemoveId = null;
     private int $publicCommandDeadline = 0;
     private int $silenceImportRetryAt = 0;
@@ -299,7 +299,7 @@ final class StatusAgent extends AbstractHilosAgent
         $this->publicAttemptAt = 0;
         $this->publicHeartbeatAttemptAt = 0;
         $this->publicHeld = false;
-        $this->publicCommandCorrelationId = null;
+        $this->publicCommand = null;
         $this->publicCommandRemoveId = null;
         $this->publicCommandDeadline = 0;
         $this->silenceImportRetryAt = 0;
@@ -549,7 +549,7 @@ final class StatusAgent extends AbstractHilosAgent
         try {
             $reply = match ($data->command) {
                 CliCommands::STATUS_TEST_HEARTBEAT_STALE => $this->ageHeartbeat($data->correlationId),
-                CliCommands::STATUS_TEST_HEARTBEAT_NOW => $this->heartbeatNow($data->correlationId),
+                CliCommands::STATUS_TEST_HEARTBEAT_NOW => $this->heartbeatNow($data),
                 CliCommands::STATUS_TEST_WORK_START => $this->startWorkNow($data),
                 CliCommands::STATUS_TEST_SILENCE_REMOVE => $this->removeSilence($data),
                 default => CommandReplyDTO::error($data->correlationId, "Unknown command: {$data->command}"),
@@ -562,8 +562,8 @@ final class StatusAgent extends AbstractHilosAgent
             $reply = CommandReplyDTO::error($data->correlationId, $refusal->errorDetail ?? $refusal->reason);
         }
         if ($reply !== null) {
-            if ($this->publicCommandCorrelationId === $data->correlationId) {
-                $this->publicCommandCorrelationId = null;
+            if ($this->publicCommand === $data) {
+                $this->publicCommand = null;
                 $this->publicCommandRemoveId = null;
                 $this->publicCommandDeadline = 0;
             }
@@ -1665,7 +1665,7 @@ final class StatusAgent extends AbstractHilosAgent
      */
     private function ageHeartbeat(string $correlationId): CommandReplyDTO
     {
-        if ($this->publicCommandCorrelationId !== null) {
+        if ($this->publicCommand !== null) {
             return CommandReplyDTO::error($correlationId, 'Another Status publication command is still pending.');
         }
         $staleAfterSeconds = $this->publicFiles->getSnapshot()?->staleAfterSeconds;
@@ -1700,13 +1700,14 @@ final class StatusAgent extends AbstractHilosAgent
     /**
      * Releases the test hold and lets the ordinary bounded publisher answer on its receipt.
      *
-     * @param string $correlationId Command correlation id
+     * @param CommandRequestDTO $request Command awaiting publication
      * @return ?CommandReplyDTO Immediate refusal, or null while this owner holds the reply
      * @throws HilosException When maintenance, source wiring or reply delivery is refused
      */
-    private function heartbeatNow(string $correlationId): ?CommandReplyDTO
+    private function heartbeatNow(CommandRequestDTO $request): ?CommandReplyDTO
     {
-        if ($this->publicCommandCorrelationId !== null) {
+        $correlationId = $request->correlationId;
+        if ($this->publicCommand !== null) {
             return CommandReplyDTO::error($correlationId, 'Another Status publication command is still pending.');
         }
         if ($this->publicFiles->getSnapshot() === null) {
@@ -1719,7 +1720,7 @@ final class StatusAgent extends AbstractHilosAgent
         $nowMs = TimeHelper::nowMs();
         $this->advanceMaintenance($nowMs);
         $this->refreshFreeze();
-        $this->publicCommandCorrelationId = $correlationId;
+        $this->publicCommand = $request;
         $this->publicCommandDeadline = $nowMs + self::TEST_PUBLICATION_BUDGET_MS;
         $this->advancePublic($nowMs);
         return null;
@@ -1742,7 +1743,7 @@ final class StatusAgent extends AbstractHilosAgent
         if ($this->freezeVerdict() !== null || Hilos::$db === null) {
             return CommandReplyDTO::error($request->correlationId, self::CHANGES_UNAVAILABLE);
         }
-        if ($this->publicHeld || $this->publicCommandCorrelationId !== null) {
+        if ($this->publicHeld || $this->publicCommand !== null) {
             return CommandReplyDTO::error($request->correlationId, 'Status publication is held or another command is still pending.');
         }
         $this->publicFiles->advanceSilenceRecovery();
@@ -1760,7 +1761,7 @@ final class StatusAgent extends AbstractHilosAgent
             Hilos::$db->statusSilencePeriods->findByPublicId($id)?->actions->delete();
         });
         $this->publicInvalidated = true;
-        $this->publicCommandCorrelationId = $request->correlationId;
+        $this->publicCommand = $request;
         $this->publicCommandRemoveId = $id;
         $this->publicCommandDeadline = TimeHelper::nowMs() + self::TEST_PUBLICATION_BUDGET_MS;
         return null;
@@ -1836,7 +1837,7 @@ final class StatusAgent extends AbstractHilosAgent
      */
     private function finishPublicCommand(?StatusPublicHeartbeat $receipt, ?string $error = null): void
     {
-        if ($this->publicCommandCorrelationId === null || ($receipt === null && $error === null)) {
+        if ($this->publicCommand === null || ($receipt === null && $error === null)) {
             return;
         }
         if ($error === null && $this->publicCommandRemoveId !== null) {
@@ -1846,14 +1847,15 @@ final class StatusAgent extends AbstractHilosAgent
                 }
             }
         }
-        $reply = $error !== null ? CommandReplyDTO::error($this->publicCommandCorrelationId, $error)
-            : CommandReplyDTO::ok($this->publicCommandCorrelationId, $this->publicCommandRemoveId === null
+        $command = $this->publicCommand;
+        $reply = $error !== null ? CommandReplyDTO::error($command->correlationId, $error)
+            : CommandReplyDTO::ok($command->correlationId, $this->publicCommandRemoveId === null
                 ? [StatusTestCommandConstants::FIELD_ALIVE_AT => $receipt->aliveAt]
                 : [StatusTestCommandConstants::FIELD_PUBLIC_ID => $this->publicCommandRemoveId]);
-        $this->publicCommandCorrelationId = null;
+        $this->publicCommand = null;
         $this->publicCommandRemoveId = null;
         $this->publicCommandDeadline = 0;
-        $this->replyToCommand($reply);
+        $this->replyToCommand($reply->forAttempt($command->commandAttemptId));
     }
 
     /**
@@ -1867,7 +1869,7 @@ final class StatusAgent extends AbstractHilosAgent
      */
     private function advancePublic(int $nowMs): ?StatusPublicHeartbeat
     {
-        if ($this->publicCommandCorrelationId !== null && $nowMs >= $this->publicCommandDeadline) {
+        if ($this->publicCommand !== null && $nowMs >= $this->publicCommandDeadline) {
             $this->finishPublicCommand(null, 'Status publication did not complete within its command budget.');
         }
         if ($nowMs < $this->publicAttemptAt) {

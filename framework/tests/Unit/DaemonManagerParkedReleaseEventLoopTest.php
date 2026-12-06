@@ -250,7 +250,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->observeMaster('leader', 0);
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
         $current = true;
-        Hilos::$sr->queueGuardedSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+        Hilos::$sr->queueGuardedSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
             new SignalName(HeldAgentSignalTestRouter::COLD_PUSH), new SignalData([]), static function () use (&$current): bool {
                 return $current;
             });

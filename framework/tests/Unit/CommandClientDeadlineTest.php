@@ -5,6 +5,15 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Constants\SignalTypeConstants;
+use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
@@ -18,6 +27,7 @@ use Hilos\Core\Daemon\DaemonNodeReportTestDoor;
 use Hilos\Core\Daemon\TestOrmForgetDoor;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -71,7 +81,7 @@ final class CommandClientDeadlineTest extends TestCase
     {
         [$client, $server, $peer] = $this->client();
         $sink = $this->createMock(AbandonedCommandSink::class);
-        $sink->expects(self::once())->method('onCommandAbandoned')->with('held');
+        $sink->expects(self::once())->method($doorClass === null ? 'onAgentCommandAbandoned' : 'onCommandAbandoned')->with('held');
         $server->setAbandonedCommandSink($sink);
         if ($doorClass !== null) {
             $door = $this->createMock($doorClass);
@@ -108,17 +118,92 @@ final class CommandClientDeadlineTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
     }
 
+    /** @param bool $timeout Whether the old caller reaches its held deadline or closes */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLatePeerReplyAfterTheFirstCallerLeavesCannotSettleTheRetry(bool $timeout): void
+    {
+        $manager = new PageAgentRestartTestManager();
+        [$first, $server, $firstPeer] = $this->client();
+        [, , $secondPeer] = $this->client($server);
+        $request = new CommandRequestDTO('retry', 'fixture:hold');
+        $this->send($firstPeer, $request);
+        $this->poll();
+        $old = Hilos::$sr->getNextQueuedSignal();
+        $this->send($secondPeer, $request);
+        $this->poll();
+        $new = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotSame($old->meta[SignalDTO::COMMAND_ATTEMPT_ID], $new->meta[SignalDTO::COMMAND_ATTEMPT_ID]);
+        if ($timeout) {
+            $this->makeDue($first);
+            $this->poll();
+            self::assertSame(['message' => 'Command timed out'], $this->replies($firstPeer)[0]->payload);
+        } else {
+            $socket = $first->getSocket();
+            $this->sockets = array_filter($this->sockets, static fn (Socket $entry): bool => $entry !== $socket);
+            $first->close();
+        }
+        foreach ([$old, $new] as $index => $accepted) {
+            $outbound = new PeerSignalDTO('origin', 'remote', 'fixture', null, $accepted);
+            $received = PeerDTO::fromWire($outbound->toJson());
+            self::assertInstanceOf(PeerSignalDTO::class, $received);
+            self::assertSame($request->command, $received->signal->data->command);
+            self::assertSame($accepted->meta[SignalDTO::COMMAND_ATTEMPT_ID], $received->signal->meta[SignalDTO::COMMAND_ATTEMPT_ID]);
+            $id = $received->signal->data->correlationId;
+            $reply = CommandReplyDTO::ok($id, ['result' => $index]);
+            $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'fixture'), new SignalType(SignalTypeConstants::COMMAND_REPLY),
+                new SignalName($id), $reply, $received->signal->meta);
+            $frame = PeerDTO::fromWire(new PeerCommandReplyDTO('remote', 'origin', $signal)->toJson());
+            self::assertInstanceOf(PeerCommandReplyDTO::class, $frame);
+            ob_start();
+            try {
+                $manager->deliverCommandReply($frame->signal);
+            } finally {
+                $log = ob_get_clean();
+            }
+            self::assertSame($index === 0 ? 1 : 0, substr_count($log, 'Command channel: reply to #retry arrived with nobody holding it'));
+            $this->poll();
+            self::assertEquals($index === 0 ? [] : [$reply], $this->replies($secondPeer));
+        }
+    }
+
+    public function testMasterRestartAndAgentCommandWithTheSameCorrelationKeepTheirOwnSockets(): void
+    {
+        [, $server, $agentPeer] = $this->client();
+        [, , $masterPeer] = $this->client($server);
+        $door = $this->createMock(AgentRestartDoor::class);
+        $door->expects(self::once())->method('requestAgentRestart')->willReturnCallback(static function (CommandRequestDTO $request): void {
+            self::assertSame('shared', $request->correlationId);
+            self::assertNull($request->commandAttemptId);
+        });
+        $server->setAgentRestartDoor($door);
+        $this->send($agentPeer, new CommandRequestDTO('shared', 'fixture:hold'));
+        $this->poll();
+        $this->send($masterPeer, new CommandRequestDTO('shared', CliCommands::AGENT_RESTART, [CommandConstants::FIELD_AGENT_ID => 'fixture']));
+        $this->poll();
+        $this->replyToNextAttempt($server, 'shared');
+        $this->poll();
+        self::assertEquals([CommandReplyDTO::ok('shared')], $this->replies($agentPeer));
+        self::assertSame([], $this->replies($masterPeer));
+        $reply = CommandReplyDTO::ok('shared', ['restarted' => true]);
+        $server->deliver('shared', $reply);
+        $this->poll();
+        self::assertEquals([$reply], $this->replies($masterPeer));
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+    }
+
     public function testExpiryReleasesTheBufferedPipelineAndAbandonsExactlyOnce(): void
     {
         [$client, $server, $peer] = $this->client();
         $sink = $this->createMock(AbandonedCommandSink::class);
-        $sink->expects(self::once())->method('onCommandAbandoned')->with('first');
+        $sink->expects(self::once())->method('onAgentCommandAbandoned')->with('first');
         $server->setAbandonedCommandSink($sink);
         $this->send($peer, new CommandRequestDTO('first', 'fixture:hold'));
         $this->send($peer, new CommandRequestDTO('ping', CommandConstants::COMMAND_PING));
         $this->send($peer, new CommandRequestDTO('second', 'fixture:hold'));
         $this->poll();
         self::assertSame([], $this->replies($peer));
+        Hilos::$sr->getNextQueuedSignal();
         $this->makeDue($client);
         $this->poll();
         $replies = $this->replies($peer);
@@ -127,7 +212,7 @@ final class CommandClientDeadlineTest extends TestCase
         self::assertTrue($replies[1]->isOk());
         self::assertNotNull($this->deadline($client));
         self::assertFalse($this->loop->hasReadyWork());
-        $server->deliver('second', CommandReplyDTO::ok('second'));
+        $this->replyToNextAttempt($server, 'second');
         $this->poll();
         self::assertSame(['second'], array_column($this->replies($peer), 'correlationId'));
         self::assertNull($this->timer($client)->getDeadline());
@@ -148,7 +233,7 @@ final class CommandClientDeadlineTest extends TestCase
             self::assertSame(0, $this->loop->registeredCount());
             $this->loop->tick();
             self::assertSame([], $this->replies($peer));
-            $server->deliver('held', CommandReplyDTO::ok('held'));
+            $this->replyToNextAttempt($server, 'held');
             for ($pass = 0; $pass < 8; ++$pass) {
                 $other->tick();
             }
@@ -166,8 +251,8 @@ final class CommandClientDeadlineTest extends TestCase
         $this->send($peer, new CommandRequestDTO('second', 'fixture:hold'));
         $this->poll();
         $this->makeDue($client);
-        $this->loop->createReadyWork(static function () use ($server): void {
-            $server->deliver('first', CommandReplyDTO::ok('first'));
+        $this->loop->createReadyWork(function () use ($server): void {
+            $this->replyToNextAttempt($server, 'first');
         })->markReady();
         $this->poll();
         $replies = $this->replies($peer);
@@ -175,7 +260,7 @@ final class CommandClientDeadlineTest extends TestCase
         self::assertTrue($replies[0]->isOk());
         self::assertNotNull($this->deadline($client));
         self::assertFalse($this->loop->hasReadyWork());
-        $server->deliver('second', CommandReplyDTO::ok('second'));
+        $this->replyToNextAttempt($server, 'second');
         $this->poll();
         self::assertTrue($this->replies($peer)[0]->isOk());
     }
@@ -201,7 +286,7 @@ final class CommandClientDeadlineTest extends TestCase
     {
         [$client, $server, $peer] = $this->client();
         $sink = $this->createMock(AbandonedCommandSink::class);
-        $sink->expects(self::once())->method('onCommandAbandoned')->with('held');
+        $sink->expects(self::once())->method('onAgentCommandAbandoned')->with('held');
         $server->setAbandonedCommandSink($sink);
         $this->send($peer, new CommandRequestDTO('held', 'fixture:hold'));
         $this->poll();
@@ -249,8 +334,11 @@ final class CommandClientDeadlineTest extends TestCase
         putenv($this->previousReadSize === false ? 'SOCKET_READ_BUFFER_SIZE' : 'SOCKET_READ_BUFFER_SIZE=' . $this->previousReadSize);
     }
 
-    /** @return array{CommandClient, CommandServer, Socket} Actual client and held registry over a socket pair */
-    private function client(): array
+    /**
+     * @param ?CommandServer $server Existing listening server shared by a retry
+     * @return array{CommandClient, CommandServer, Socket} Actual client and held registry over a socket pair
+     */
+    private function client(?CommandServer $server = null): array
     {
         $pair = [];
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
@@ -258,7 +346,7 @@ final class CommandClientDeadlineTest extends TestCase
             self::assertTrue(socket_set_nonblock($socket));
             $this->sockets[] = $socket;
         }
-        $server = new CommandServer('127.0.0.1', 0);
+        $server ??= new CommandServer('127.0.0.1', 0);
         $client = new CommandClient($pair[0], $server);
         $this->clients[] = $client;
         $this->bind($client, $this->loop);
@@ -300,6 +388,17 @@ final class CommandClientDeadlineTest extends TestCase
     private function timer(CommandClient $client): ?EventLoopTimer
     {
         return new ReflectionProperty(CommandClient::class, 'heldTimer')->getValue($client);
+    }
+
+    /**
+     * @param CommandServer $server Server holding the original socket
+     * @param string $id Expected external correlation
+     */
+    private function replyToNextAttempt(CommandServer $server, string $id): void
+    {
+        $request = Hilos::$sr->getNextQueuedSignal();
+        self::assertSame($id, $request->data->correlationId);
+        $server->deliverAttempt($request->meta[SignalDTO::COMMAND_ATTEMPT_ID], CommandReplyDTO::ok($id));
     }
 
     /** Nonblocking portions only; none waits for a future deadline. */

@@ -207,12 +207,7 @@ final class DaemonManagerAgentStartRefusedTest extends TestCase
     {
         $manager = new AgentStartRefusedTestManager();
         $sender = new LocalSignalRefusalTestSender($manager->workerServer, $manager->getAgentManagerDaemon());
-        Hilos::$sr->queueSignal(
-            new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
-            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            new SignalName(AgentStartRefusedTestRouter::REFUSED_PUSH),
-            new SignalData([]),
-        );
+        $sender->queue(AgentStartRefusedTestRouter::REFUSED_PUSH, new SignalData([]));
 
         $manager->drainQueue();
 

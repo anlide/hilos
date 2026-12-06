@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
@@ -12,16 +13,25 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
 use Hilos\Core\Daemon\Master\MasterFailureUnit;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\HilosSessionRotation;
@@ -30,6 +40,7 @@ use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\TruthSource\RtNodeSourceMap;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\TruthSource\RtReplicaOriginMap;
@@ -266,6 +277,62 @@ final class PeerSessionRtStreamTest extends TestCase
         );
         self::assertSame(['rt large'], $this->applied);
         self::assertTrue($stream->isIdle());
+    }
+
+    /** @param bool $cut Whether the session resumes on a second physical connection */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testMixedAgentSignalsWaitingBehindRtFollowTheirOriginalConnection(bool $cut): void
+    {
+        $received = [];
+        $outcomes = [];
+        $sink = $this->createStub(AgentSignalSink::class);
+        $sink->method('deliverSignalToAgent')->willReturnCallback(static function (
+            string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, ?PeerRequestReply $reply,
+        ) use (&$received): void {
+            $received[] = $signal->signalName->getName();
+            $reply?->done();
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $session = $this->session('a', 'b');
+        $first->hold('b');
+        $this->write($session->rtSyncStream(), self::COLLECTION, 'large', $this->largeRow());
+        foreach (['C1', 'U2', 'C3'] as $name) {
+            $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName($name), new SignalData(), $name === 'U2' ? [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value] : []);
+            $answer = static function (PeerRequestOutcome $outcome) use (&$outcomes, $name): void {
+                $outcomes[$name][] = $outcome->outcome;
+            };
+            self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendSignalToNode(
+                'b', self::AGENT_TYPE, self::AGENT_INDEX, $signal, onOutcome: $answer,
+            )));
+        }
+        $this->network->run();
+        self::assertSame([], $received);
+        $writer = $first;
+        if ($cut) {
+            $first->cut();
+            $this->network->run();
+            $writer = $this->network->link('a', 'b');
+        } else {
+            $first->release('b');
+        }
+        $this->network->run();
+
+        $names = [];
+        foreach ($writer->deliveredFrames('a') as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerSignalDTO) {
+                $names[] = $frame->signal->signalName->getName();
+            }
+        }
+        $expected = $cut ? ['C1', 'C3'] : ['C1', 'U2', 'C3'];
+        self::assertSame($session, $this->session('a', 'b'));
+        self::assertSame($expected, $names);
+        self::assertSame($expected, $received);
+        self::assertSame(['C1' => [DeliveryOutcome::Done], 'C3' => [DeliveryOutcome::Done]], $outcomes);
     }
 
     /**

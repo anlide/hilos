@@ -98,17 +98,22 @@ second status and no second key: `STATUS_ERROR` with the sentence under `FIELD_M
    `tick()` / `hasResult()` until `consumeResult()` (with a wall-clock timeout).
 2. **Master** — a health command like `ping` is answered synchronously in the
    master. An agent-owned command **parks**: the master holds the client connection
-   (keyed by `correlationId`), queues a `COMMAND_REQUEST` signal, and stops
+   under a fresh opaque `signal.meta.commandAttemptId`, queues a `COMMAND_REQUEST`, and stops
    parsing that socket until the reply. A master-owned command that finishes later,
    such as `agent:restart`, holds the same connection but calls its master door
    directly, without a `COMMAND_REQUEST`.
 3. **Routing** — `SignalRouter` resolves `COMMAND_REQUEST` to an `AgentDestination`
    via `Hilos::getCommandAgentRoutes()[command]`; the worker delivers it to the
    agent's `onSignalCommand()`.
-4. **Agent** does the work and calls the `replyToCommand(CommandReplyDTO)` seam,
-   which queues a `COMMAND_REPLY` (signal name = the `correlationId`).
+4. **Agent** calls `replyToCommand(CommandReplyDTO)`. The worker binds the
+   request's attempt to this agent for the duration of the handler, including
+   payload validation and refusals. The reply carries the same metadata and
+   keeps the external `correlationId` as its signal name. A deferred handler
+   retains both identifiers until it answers. A delegate receives the attempt
+   explicitly on its `AGENT_SIGNAL` and passes it back on the result, or
+   answers the console directly. Independent signals carry their usual metadata.
 5. **Master** routes `COMMAND_REPLY` to a `CommandReplyDestination{correlationId}`
-   → delivers to the held client, or sends `peer_command_reply` to the node holding it
+   → resolves the exact agent-command attempt, or sends `peer_command_reply` to its originating node
    → the CLI's `hasResult()` turns true.
 
 **For agent-owned commands, steps 3 and 4 can fail; then the master answers
@@ -121,17 +126,21 @@ from the worker. Each refusal keeps its journal entry.
 
 Once a writer has taken the request, session end alone cannot establish
 whether the command ran. The connection stays parked until a reply or the
-caller's timeout and is forgotten on close.
+caller's timeout and is forgotten on close. A retry can reuse the external
+correlation while both sockets are live. Each close or deadline withdraws
+only its own queued and held work. A late reply to a retired attempt is
+logged with its original correlation. The socket directory belongs to the
+master process and survives a change of reader on the dispatch FIFO.
 
 ## Across nodes
 
 The daemon that accepts a command stamps its own node id on the request, replacing any
-value the caller sent. If placement sends the command to an agent on another node, that
-node remembers which node holds the console connection under the correlation id. The
-answer returns over `peer_command_reply` and is written straight to the held connection;
-the receiving node does not route it again. Refusals written by the answering daemon
-take the same path. The origin entry leaves when the reply is sent, when the requesting
-node leaves the cluster, or after `CommandChannelWindows::CHANNEL_HELD_SECONDS`.
+value the caller sent. The agent-command attempt identifies the originating node and is unique across
+master instances. The transport carries it in the signal metadata of
+`daemon_agent_message`, `agent_message`, `peer_signal` and `peer_command_reply`.
+The answering node can route a delegated result using this identity alone.
+The origin writes the reply to its exact held connection. Refusals follow the
+same route. The CLI request, reply and tracing fields keep their external form.
 
 For `agent:restart`, the accepting master sends a `peer_agent_restart` request
 to a remote replica's master or to the leader for a cluster-scoped agent. For

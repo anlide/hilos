@@ -1041,16 +1041,12 @@ abstract class AbstractPage implements ActionHostInterface
      *
      * @param string $signalName Signal name the router picks the target agent by
      * @param SignalDataInterface $data Signal payload
+     * @return int Worker-local send number carried by the delivery outcome
      * @throws InvalidArgumentException When the signal name is empty
      */
-    protected function sendToAgent(string $signalName, SignalDataInterface $data): void
+    protected function sendToAgent(string $signalName, SignalDataInterface $data): int
     {
-        Hilos::$sr->queueSignal(
-            signalSource: $this->agent->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            signalName: new SignalName($signalName),
-            signalData: new AgentSignalData(data: $data),
-        );
+        return Hilos::$sr->queueAgentSignal($this->agent, $signalName, $data);
     }
 
     /**

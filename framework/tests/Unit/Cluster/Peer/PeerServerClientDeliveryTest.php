@@ -23,17 +23,24 @@ use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use Socket;
@@ -202,6 +209,65 @@ final class PeerServerClientDeliveryTest extends TestCase
         );
 
         $this->assertSame([['ak-1', 'room_renamed']], $sink->delivered);
+    }
+
+    /** @param SignalDelivery $delivery Declaration for both addressed and broadcast browser signals */
+    #[TestWith([SignalDelivery::Confirmed])]
+    #[TestWith([SignalDelivery::Unconfirmed])]
+    public function testBrowserSignalsUseTheDeclaredSessionNumberingWithoutARequest(SignalDelivery $delivery): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $offset = count($pipe->deliveredFrames('a'));
+
+            $meta = $delivery === SignalDelivery::Unconfirmed ? [SignalDelivery::META_KEY => $delivery->value] : [];
+            $source = new SignalSource(SignalSource::AGENT);
+            $name = new SignalName('progress');
+            $data = new SignalData(['progress' => 80]);
+            $addressed = new SignalDTO($source, new SignalType(SignalTypeConstants::WS_USER), $name,
+                new WebSocketSignalData($data, targetAcceptKey: 'viewer'), $meta);
+            $fanout = new SignalDTO($source, new SignalType(SignalTypeConstants::WS_ALL), $name, new WebSocketSignalData($data), $meta);
+
+            $sink = $this->createMock(ClientSignalSink::class);
+            $sink->expects(self::once())->method('deliverSignalToClient')->with('viewer', self::equalTo($addressed), null);
+            $sink->expects(self::once())->method('deliverFanoutToClients')->with('a', self::equalTo($fanout));
+            $network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+            $network->within('a', static function () use ($network, $addressed, $fanout): void {
+                $server = $network->server('a');
+                self::assertTrue($server->sendSignalToClientNode('b', 'viewer', $addressed));
+                foreach ($server->clientFanoutDelivery($fanout) as $_) {
+                }
+            });
+            $network->run();
+
+            $lines = array_slice($pipe->deliveredFrames('a'), $offset);
+            self::assertSame(
+                [PeerClientSignalDTO::MESSAGE_TYPE, PeerClientFanoutDTO::MESSAGE_TYPE],
+                array_map(ScriptedPeerTransport::frameType(...), $lines),
+            );
+            foreach ($lines as $line) {
+                $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                self::assertArrayNotHasKey(PeerRequestWire::FIELD_REQUEST_ID, $wire);
+                self::assertArrayNotHasKey(PeerRequestWire::FIELD_DEADLINE_AT_MS, $wire);
+                if ($delivery === SignalDelivery::Unconfirmed) {
+                    self::assertArrayNotHasKey(PeerSessionWire::FIELD_SEQUENCE, $wire);
+                    self::assertArrayNotHasKey(PeerSessionWire::FIELD_ACKNOWLEDGED, $wire);
+                } else {
+                    self::assertIsInt($wire[PeerSessionWire::FIELD_SEQUENCE]);
+                    self::assertIsInt($wire[PeerSessionWire::FIELD_ACKNOWLEDGED]);
+                }
+            }
+            self::assertNotContains(
+                PeerRequestOutcomeDTO::MESSAGE_TYPE,
+                array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('b')),
+            );
+        } finally {
+            $network->close();
+        }
     }
 
     /**

@@ -766,8 +766,8 @@ final class PeerLink extends AbstractClient
      * behind that frame, as on a worker's link ({@see WorkerClient::sendInTurn()}). The agent counts as
      * waited for until the frame naming it is written; the stream writes every frame waiting in it in the
      * end, behind an operation dropped or refused as well. The queue and its counts are the session's, so
-     * a frame waiting there outlives this link: its turn finds the writer the session has by then
-     * ({@see self::queueForSession()}).
+     * a numbered turn can find a later writer ({@see self::queueForSession()}). A link-local turn
+     * still waits in order, and can write only on this physical connection.
      *
      * @param PeerDTO $frame Main frame that determines the turn
      * @param PeerPackedTurn $turn Packed prefix and main frame
@@ -780,7 +780,8 @@ final class PeerLink extends AbstractClient
         if ($this->nodeSession === null || !self::goesInTurn($this->nodeSession, $frame)) {
             return $this->queueSent($turn, $frame instanceof PeerSignalDTO && $frame->uploadReservation !== null, $positionAssigned, $mayAdmit);
         }
-        return self::queueInTurn($this->server, $this->nodeSession, $frame, $turn, $positionAssigned, $mayAdmit);
+        $original = $turn->slot === null ? WeakReference::create($this) : null;
+        return self::queueInTurn($this->server, $this->nodeSession, $frame, $turn, $positionAssigned, $mayAdmit, $original);
     }
 
     /**
@@ -801,6 +802,9 @@ final class PeerLink extends AbstractClient
     public static function queueForSession(
         PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedTurn $turn, ?Closure $mayAdmit, ?Closure $positionAssigned = null,
     ): PeerSendAdmission {
+        if ($turn->slot === null) {
+            return PeerSendAdmission::Refused;
+        }
         return self::goesInTurn($held, $frame)
             ? self::queueInTurn($server, $held, $frame, $turn, $positionAssigned, $mayAdmit)
             : $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit);
@@ -830,20 +834,25 @@ final class PeerLink extends AbstractClient
      * @param PeerPackedTurn $turn Packed prefix and main frame
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the position after the RT turn runs
      * @param ?Closure(): bool $mayAdmit Local permission checked when the turn comes
+     * @param ?WeakReference<PeerLink> $original Physical connection of a link-local turn
      * @return PeerSendAdmission Admission of a turn that ran at once, or acceptance into the RT stream
      */
     private static function queueInTurn(
         PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit,
+        ?WeakReference $original = null,
     ): PeerSendAdmission {
         $topic = self::topicOf($frame);
         $rtTopic = $topic === PeerTopicName::RtClaims || $topic === PeerTopicName::RtClaimRefusals;
         $admission = PeerSendAdmission::Accepted;
-        $write = static function () use ($server, $held, $rtTopic, $turn, $positionAssigned, $mayAdmit, &$admission): void {
+        $write = static function () use ($server, $held, $rtTopic, $turn, $positionAssigned, $mayAdmit, $original, &$admission): void {
             $admission = PeerSendAdmission::Refused;
             if ($held->session->endReason() !== null) {
                 return;
             }
             $writer = $held->writer();
+            if ($original !== null && ($writer === null || $writer !== $original->get())) {
+                return;
+            }
             $positionTaken = false;
             $assigned = $rtTopic ? static function (PeerSession $session, int $position) use (&$positionTaken, $positionAssigned): void {
                 $positionTaken = true;

@@ -1165,12 +1165,14 @@ final class MergeCancellationAnswerPerson extends AbstractUserAgent
     /**
      * @param string $signalName Existing outbound signal name
      * @param SignalDataInterface $data Existing signal payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Worker-local send number
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         if ($data instanceof AccountOperationAnswerSignalData) {
             $this->observeAnswer?->__invoke($data);
         }
-        parent::sendToAgent($signalName, $data);
+        return parent::sendToAgent($signalName, $data);
     }
 }

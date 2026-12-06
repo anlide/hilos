@@ -39,12 +39,13 @@ final class AdminCreateWaits
      * Consumes only the wait for this exact command; a late answer cannot consume a newer wait.
      *
      * @param UserAdminCreateSignalData $ask Answered request
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @return ?UserAdminCreateSignalData Consumed request, or null when this command no longer waits
      */
-    public function settle(UserAdminCreateSignalData $ask): ?UserAdminCreateSignalData
+    public function settle(UserAdminCreateSignalData $ask, ?string $attemptId = null): ?UserAdminCreateSignalData
     {
         $waiting = $this->requests[$ask->sessionToken] ?? null;
-        if ($waiting === null || $waiting->correlationId !== $ask->correlationId) {
+        if ($waiting === null || $waiting->correlationId !== $ask->correlationId || $waiting->commandAttemptId !== $attemptId) {
             return null;
         }
         unset($this->requests[$ask->sessionToken], $this->deadlines[$ask->sessionToken]);

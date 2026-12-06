@@ -13,8 +13,14 @@ final class SignalHoldIndexNode
 
     public int $height = 1;
 
-    /** @param int $identity Stable owner-local order key */
-    public function __construct(public int $identity)
+    public int $minimumPosition;
+
+    /**
+     * @param int $identity Stable owner-local order key
+     * @param int $position Earliest contributing physical input
+     */
+    public function __construct(public int $identity, public int $position = 0)
     {
+        $this->minimumPosition = $position;
     }
 }

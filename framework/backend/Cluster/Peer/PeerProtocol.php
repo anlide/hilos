@@ -60,11 +60,12 @@ namespace Hilos\Cluster\Peer;
  * 41 — peer_place_agent, peer_stop_agent and peer_agent_restart are requests answered by peer_request_outcome;
  *      the placement acknowledgement timeout and its one query are gone (HIL-2372).
  * 42 — the freeze topic replaces the seven protected-mode transition and catch-up frames (HIL-2379).
+ * 43 — routed agent commands and their replies carry the master-issued commandAttemptId (HIL-2364).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 42;
+    public const int VERSION = 43;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

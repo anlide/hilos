@@ -26,11 +26,13 @@ class CommandReplyDTO extends BaseDTO implements SignalDataInterface
      * @param string $correlationId Correlation id copied from the request
      * @param string $status CommandConstants::STATUS_OK or STATUS_ERROR
      * @param array<string, mixed> $payload Result payload (ok) or error details
+     * @param ?string $commandAttemptId Master-issued parking identity, carried separately in signal metadata
      */
     public function __construct(
         public readonly string $correlationId,
         public readonly string $status,
         public readonly array $payload = [],
+        public readonly ?string $commandAttemptId = null,
     ) {
     }
 
@@ -58,6 +60,15 @@ class CommandReplyDTO extends BaseDTO implements SignalDataInterface
         return new self($correlationId, CommandConstants::STATUS_ERROR, [
             CommandConstants::FIELD_MESSAGE => $message,
         ]);
+    }
+
+    /**
+     * @param ?string $commandAttemptId Original parking identity retained by the command's continuation
+     * @return static Reply with its internal transport address
+     */
+    public function forAttempt(?string $commandAttemptId): static
+    {
+        return clone($this, ['commandAttemptId' => $commandAttemptId]);
     }
 
     /**

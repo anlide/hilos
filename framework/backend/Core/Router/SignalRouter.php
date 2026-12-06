@@ -18,6 +18,20 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageSubscriptionContext;
+use Hilos\Core\Daemon\CommandSignalCancellation;
+use Hilos\Core\Daemon\LocalRequestSource;
+use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalDispatcher;
+use Hilos\Core\Daemon\SignalDispatchObservers;
+use Hilos\Core\Daemon\SignalDispatchPrefix;
+use Hilos\Core\Daemon\SignalDispatchIntake;
+use Hilos\Core\Daemon\SignalDispatchOrigins;
+use Hilos\Core\Daemon\SignalDispatchOriginIndex;
+use Hilos\Core\Daemon\SignalDispatchState;
+use Hilos\Core\Daemon\SignalHoldIndex;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Exception\BrokenSignalPayloadDtoException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
@@ -32,6 +46,7 @@ use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PageMovedSignalData;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
+use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageResource;
 use Hilos\Core\Page\PageResendOutcome;
 use Hilos\Core\Router\Destination\AgentAddressedDestination;
@@ -174,6 +189,59 @@ class SignalRouter
     /** @var SplQueue<SignalDTO|LocalClientSignalBatch> Original FIFO; local batches occupy one finite obligation */
     private SplQueue $queuedSignals;
 
+    /** @internal Physical position of the last enqueue, including local batches and RT. */
+    public private(set) int $dispatchTail = 0;
+
+    /** @internal First remaining physical position, or one past the tail of an empty FIFO. */
+    public private(set) int $dispatchHead = 1;
+
+    /** @var array<int, int> Successors across holes left by selective terminal removal. */
+    private array $dispatchSuccessors = [];
+
+    /**
+     * @internal
+     * @var ?WeakReference<SignalDispatchIntake> Exact receiving incarnation, independent of its native wake.
+     */
+    public private(set) ?WeakReference $dispatchIntake = null;
+
+    /** @var WeakMap<SignalDispatchIntake, WeakReference<SignalDispatcher>> Live FIFO intakes in assignment order. */
+    private readonly WeakMap $intakeDispatchers;
+
+    /** @var WeakMap<SignalDispatcher, true> Attached readers waiting to take this published FIFO. */
+    private readonly WeakMap $intakeWaiters;
+
+    /** Physical ends observed by open boundaries, including separate child windows. */
+    private ?SignalDispatchObservers $dispatchPrefixes = null;
+
+    /** @var ?WeakReference<SignalDispatch> Current ordinary cursor on this physical FIFO */
+    private ?WeakReference $activeDispatch = null;
+
+    /** Physical successors may outlive the last raw reader of this FIFO. */
+    private ?SignalDispatchOriginIndex $dispatchOrigins = null;
+
+    /** @var array<int, SignalDispatchOrigins> Only causal children still in the queue */
+    private array $queuedOrigins = [];
+
+    /** @var WeakMap<LocalAgentSignalSend, true> Numbered worker sends with their original IPC return handle. */
+    private readonly WeakMap $workerReceipts;
+
+    /** @var WeakMap<SignalDispatchState, true> Readers waiting for another master's captured head. */
+    private WeakMap $waitingReaders;
+
+    /** @var array<string, array<int, int>> Caller cancellation windows, indexed by correlation then last position */
+    private array $canceledInputs = [];
+
+    /** @var array<int, array<int, CommandSignalCancellation>> Matching windows to release when the head passes their end */
+    private array $canceledInputTails = [];
+
+    private ?SignalHoldIndex $cancellationEnds = null;
+
+    /** Private to this process and its sending IPC for the life of the router. */
+    private int $agentSendSequence = 0;
+
+    /** Worker roster used to identify the sender of directly queued envelopes at admission. */
+    private ?AgentManager $sendingAgents = null;
+
     /** Original request or live mirror producing the current worker-local answer. */
     private WebSocketPageSubscribeSignalDTO|PageSubscriptionContext|null $pageAnswerAuthority = null;
 
@@ -191,6 +259,9 @@ class SignalRouter
 
     /** @var ?PageHandoffIdentity Certified identity expected by the current handoff */
     private ?PageHandoffIdentity $pageAnswerIdentity = null;
+
+    /** Worker envelope currently passing through the synchronous, overridable queueSignal hook. */
+    private ?SignalDTO $incomingWorkerSignal = null;
 
     /** @var WeakMap<SignalDTO, Closure(): bool> Authority of locally queued effects */
     private WeakMap $signalGuards;
@@ -243,6 +314,10 @@ class SignalRouter
     public function __construct()
     {
         $this->queuedSignals = new SplQueue();
+        $this->intakeDispatchers = new WeakMap();
+        $this->intakeWaiters = new WeakMap();
+        $this->workerReceipts = new WeakMap();
+        $this->waitingReaders = new WeakMap();
         $this->signalGuards = new WeakMap();
         $this->placementDestinations = new WeakMap();
         $this->subscriptions = new SubscriptionRegistry();
@@ -439,6 +514,35 @@ class SignalRouter
     }
 
     /**
+     * @internal
+     * @param AgentManager $agents Local worker roster for sends without an explicit instance
+     */
+    public function bindSendingAgents(AgentManager $agents): void
+    {
+        $this->sendingAgents = $agents;
+    }
+
+    /**
+     * @param PageAgentInterface $sender Actual sending agent, including the agent serving a page
+     * @param string $signalName Name used for routing
+     * @param SignalDataInterface $data Agent payload
+     * @param ?string $commandAttemptId Exact parking identity explicitly delegated by the sender
+     * @return int Number reserved before the ordinary queue hook can dispatch or issue another send
+     * @throws InvalidArgumentException When the signal name is empty
+     */
+    final public function queueAgentSignal(PageAgentInterface $sender, string $signalName, SignalDataInterface $data,
+        ?string $commandAttemptId = null): int
+    {
+        $name = new SignalName($signalName);
+        $sendId = $this->nextAgentSendId();
+        $this->queueSignal(
+            $sender->getAgentSignalSource(), new SignalType(SignalTypeConstants::AGENT_SIGNAL), $name,
+            new AgentSignalData($data, localSender: $sender, localSendId: $sendId, commandAttemptId: $commandAttemptId),
+        );
+        return $sendId;
+    }
+
+    /**
      * Queue signal for dispatch
      *
      * Called by servers to queue signals for later dispatch.
@@ -457,7 +561,23 @@ class SignalRouter
         SignalNameInterface $signalName,
         SignalDataInterface $signalData,
     ): void {
-        $this->enqueueSignal($signalSource, $signalType, $signalName, $signalData);
+        $incoming = $this->incomingWorkerSignal;
+        $received = $incoming !== null && $incoming->data === $signalData && $incoming->signalName === $signalName
+            && $incoming->signalSource === $signalSource && $incoming->signalType === $signalType;
+        $this->enqueueSignal($signalSource, $signalType, $signalName, $signalData, receivedMeta: $received ? $incoming->meta : null);
+    }
+
+    /**
+     * @param SignalDataInterface $data Payload being queued at its source
+     * @param array<string, mixed> $meta Producer's existing metadata
+     * @return array<string, mixed> Metadata with the producer's delivery declaration
+     */
+    private static function declareDelivery(SignalDataInterface $data, array $meta): array
+    {
+        if (($data instanceof AgentSignalData || $data instanceof WebSocketSignalData) && $data->data instanceof UnconfirmedSignalData) {
+            $meta[SignalDelivery::META_KEY] = SignalDelivery::Unconfirmed->value;
+        }
+        return $meta;
     }
 
     /**
@@ -466,6 +586,8 @@ class SignalRouter
      * @param SignalNameInterface $signalName Signal to deliver
      * @param SignalDataInterface $signalData Signal payload
      * @param ?Closure(): bool $current Local authority that follows the original envelope
+     * @param ?LocalAgentSignalSend $localSend IPC correlation supplied at ingress
+     * @param ?array<string, mixed> $receivedMeta Metadata already declared on the worker, absent for a fresh send
      * @param ?PageSubscription $tableRegistration Original page registration of an addressed table frame
      * @throws InvalidArgumentException When the signal name is empty
      */
@@ -475,22 +597,37 @@ class SignalRouter
         SignalNameInterface $signalName,
         SignalDataInterface $signalData,
         ?Closure $current = null,
+        ?LocalAgentSignalSend $localSend = null,
+        ?array $receivedMeta = null,
         ?PageSubscription $tableRegistration = null,
     ): void {
-        if ($signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && $signalData instanceof AgentSignalData) {
-            if ($signalData->data instanceof ReceiptFreeSignalData) {
-                if ($signalData->receiptId !== null) {
-                    $signalData = new AgentSignalData($signalData->data);
-                }
-            } else {
-                $receiptId = JournalReceiptScope::stampHandover();
-                if ($receiptId !== null) {
-                    $signalData = new AgentSignalData($signalData->data, $receiptId);
-                }
+        $commandAttemptId = match ($signalType->getType()) {
+            SignalTypeConstants::COMMAND_REQUEST => $signalData instanceof CommandRequestDTO ? $signalData->commandAttemptId : null,
+            SignalTypeConstants::COMMAND_REPLY => $signalData instanceof CommandReplyDTO ? $signalData->commandAttemptId : null,
+            SignalTypeConstants::AGENT_SIGNAL => $signalData instanceof AgentSignalData ? $signalData->commandAttemptId : null,
+            default => null,
+        };
+        $localSender = null;
+        $localSendId = null;
+        if ($receivedMeta === null && $signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && $signalData instanceof AgentSignalData) {
+            $localSender = $signalData->localSender;
+            $localSendId = $signalData->localSendId;
+            $receiptId = $signalData->data instanceof ReceiptFreeSignalData
+                ? null : (JournalReceiptScope::stampHandover() ?? $signalData->receiptId);
+            if ($localSender !== null || $receiptId !== $signalData->receiptId) {
+                $signalData = new AgentSignalData($signalData->data, $receiptId);
             }
         }
 
         $meta = Hilos::$ac?->captureSignalMeta() ?? [];
+        if ($receivedMeta === null) {
+            $meta = self::declareDelivery($signalData, $meta);
+            if ($commandAttemptId !== null) {
+                $meta[SignalDTO::COMMAND_ATTEMPT_ID] = $commandAttemptId;
+            }
+        } else {
+            $meta = $receivedMeta + $meta;
+        }
         if ($signalType->getType() === SignalTypeConstants::WS_USER && $signalData instanceof WebSocketSignalData
             && $signalData->targetAcceptKey !== null) {
             $fanOut = $this->pageFanOutAnswer($signalData->targetAcceptKey);
@@ -537,9 +674,6 @@ class SignalRouter
             $signalData,
             $meta,
         );
-        if ($current !== null) {
-            $this->signalGuards[$signal] = $current;
-        }
         if ($signalType->getType() === SignalTypeConstants::WS_USER && $signalData instanceof WebSocketSignalData
             && $signalData->data instanceof PageResponseSignalData && $signalData->targetAcceptKey !== null) {
             if (!$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
@@ -547,18 +681,99 @@ class SignalRouter
             }
             $this->commitPageAnswerEffects($signalData->targetAcceptKey);
         }
-        $this->queueSignalEnvelope($signal);
+        if ($localSender !== null) {
+            $localSend = $this->numberAgentSend($signal, $localSender, $localSendId);
+        }
+        $this->enqueueEnvelope($signal, $localSend, $current);
     }
 
     /**
-     * Enqueues an internal envelope that already carries its producer's correlation.
+     * @param SignalDTO $signal Worker envelope with its original delivery declaration
+     * @param ?LocalAgentSignalSend $localSend Local return address of a numbered send
+     * @param ?Closure(): bool $current Master-local authority retained until the first byte
+     * @throws InvalidArgumentException When the signal name is empty
+     */
+    public function queueWorkerSignal(SignalDTO $signal, ?LocalAgentSignalSend $localSend, ?Closure $current = null): void
+    {
+        if (isset($signal->meta[PageHandoffIdentity::META_PROOF]) || isset($signal->meta[WebSocketPageSubscribeSignalDTO::DELIVERY_ID])) {
+            $this->enqueueEnvelope($signal, $localSend, $current);
+            return;
+        }
+        $delivery = SignalDelivery::of($signal);
+        if ($localSend === null && $current === null && $delivery === SignalDelivery::Confirmed) {
+            $previous = $this->incomingWorkerSignal;
+            $this->incomingWorkerSignal = $signal;
+            try {
+                $this->queueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data);
+            } finally {
+                $this->incomingWorkerSignal = $previous;
+            }
+            return;
+        }
+        $this->enqueueSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $current, $localSend, $signal->meta);
+    }
+
+    /** @return int First number a newly registered instance may receive, without consuming it */
+    public function firstAvailableAgentSendId(): int
+    {
+        return $this->agentSendSequence + 1;
+    }
+
+    /**
+     * @internal
+     * @param SignalDTO $signal Outgoing signal with its delivery declaration
+     * @param AgentInterface|PageAgentInterface|null $sender Instance that queued the signal or requested the replay
+     * @param ?int $sendId Number already reserved by the agent or page
+     * @return LocalAgentSignalSend Correlation fixed before dispatch
+     */
+    public function numberAgentSend(SignalDTO $signal, AgentInterface|PageAgentInterface|null $sender, ?int $sendId = null): LocalAgentSignalSend
+    {
+        $sendId ??= $this->nextAgentSendId();
+        $reportDone = $sender instanceof AbstractAgent && SignalDelivery::confirms($signal) && $sender->watchSentSignal($sendId);
+        return new LocalAgentSignalSend($sendId, $reportDone);
+    }
+
+    /** @return int Next number for an agent send on this worker, including a test replay */
+    public function nextAgentSendId(): int
+    {
+        return ++$this->agentSendSequence;
+    }
+
+    /**
+     * Queues an internal producer's envelope with its metadata and delivery declaration.
      *
      * @param SignalDTO $signal Constructed or decoded framework signal
+     * @throws InvalidArgumentException When the signal name is empty
      */
     public function queueSignalEnvelope(SignalDTO $signal): void
     {
-        $this->queuedSignals->enqueue($signal);
-        $this->queueWake?->__invoke();
+        $meta = self::declareDelivery($signal->data, $signal->meta);
+        if ($meta !== $signal->meta) {
+            $signal = new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $meta);
+        }
+        $this->enqueueEnvelope($signal, null, null);
+    }
+
+    /**
+     * @param SignalDTO $signal Original application envelope
+     * @param ?LocalAgentSignalSend $receivedSend Original worker correlation on the master
+     * @param ?Closure(): bool $current Local authority of this queue entry
+     * @throws InvalidArgumentException When the signal name is empty
+     */
+    private function enqueueEnvelope(SignalDTO $signal, ?LocalAgentSignalSend $receivedSend, ?Closure $current): void
+    {
+        if ($signal->isAgentSend()) {
+            if ($receivedSend === null) {
+                $source = $signal->signalSource;
+                $id = $this->sendingAgents?->buildAgentId($source->getType(), $source->getIndex());
+                $receivedSend = $this->numberAgentSend($signal, $id === null ? null : $this->sendingAgents->getAgent($id));
+            }
+            $signal = new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $signal->meta, $receivedSend);
+        }
+        if ($current !== null) {
+            $this->signalGuards[$signal] = $current;
+        }
+        $this->enqueueDispatchEntry($signal);
     }
 
     /**
@@ -747,7 +962,7 @@ class SignalRouter
         Closure $current,
         ?PageSubscription $tableRegistration = null,
     ): void {
-        $this->enqueueSignal($source, $type, $name, $data, $current, $tableRegistration);
+        $this->enqueueSignal($source, $type, $name, $data, $current, tableRegistration: $tableRegistration);
     }
 
     /**
@@ -759,6 +974,24 @@ class SignalRouter
         $current = $this->signalGuards[$signal] ?? null;
 
         return $current === null || $current();
+    }
+
+    /**
+     * @internal Keep the original application guard on each proposed master-local handoff.
+     * @param SignalDTO $signal Original or released envelope
+     * @param ?string $address Selected agent, absent when the ordinary cursor takes the FIFO head
+     * @return SignalDTO Envelope for the next owner
+     */
+    public function offerAgentSend(SignalDTO $signal, ?string $address): SignalDTO
+    {
+        if ($signal->localSend === null || !SignalDelivery::confirms($signal)) {
+            return $signal;
+        }
+        $next = $signal->withLocalSend($signal->localSend->offer($address));
+        if (isset($this->signalGuards[$signal])) {
+            $this->signalGuards[$next] = $this->signalGuards[$signal];
+        }
+        return $next;
     }
 
     /**
@@ -925,14 +1158,361 @@ class SignalRouter
     /** @param LocalClientSignalBatch $batch Finite local browser notifications at this exact FIFO position */
     public function queueLocalClientSignals(LocalClientSignalBatch $batch): void
     {
-        $this->queuedSignals->enqueue($batch);
+        $this->enqueueDispatchEntry($batch);
+    }
+
+    /** @param SignalDTO|LocalClientSignalBatch $entry One accepted physical position */
+    private function enqueueDispatchEntry(SignalDTO|LocalClientSignalBatch $entry): void
+    {
+        $this->dispatchTail++;
+        $this->queuedSignals->enqueue($entry);
+        SignalDispatcher::$enqueueOrigin?->recordChild($this);
         $this->queueWake?->__invoke();
     }
 
-    /** @return SignalDTO|LocalClientSignalBatch|null One original FIFO entry without expanding a local cohort */
-    public function consumeDispatchEntry(): SignalDTO|LocalClientSignalBatch|null
+    /** @internal Receipt owned by the child just enqueued, until admission or selective removal. */
+    public function queuedChildOrigins(): SignalDispatchOrigins
     {
-        return $this->queuedSignals->isEmpty() ? null : $this->queuedSignals->dequeue();
+        return $this->queuedOrigins[$this->dispatchTail] ??= new SignalDispatchOrigins($this, $this->dispatchTail);
+    }
+
+    /**
+     * @internal
+     * @param SignalDispatchIntake $intake Incarnation that just took this FIFO
+     * @param WeakReference<SignalDispatcher> $dispatcher Master serving this incarnation
+     */
+    public function assignIntake(SignalDispatchIntake $intake, WeakReference $dispatcher): void
+    {
+        $previous = $this->dispatchIntake?->get();
+        if ($previous !== null) {
+            $previous->retire();
+            $this->intakeDispatchers[$previous]->get()?->markReady();
+        }
+        $this->dispatchIntake = WeakReference::create($intake);
+        $this->intakeDispatchers[$intake] = $dispatcher;
+    }
+
+    /** @internal First position outside the retained ranges of earlier assignments. */
+    public function firstUnassignedPosition(): int
+    {
+        $previous = $this->dispatchIntake?->get();
+        if ($previous !== null) {
+            return $previous->getWatermark() + 1;
+        }
+        $first = $this->dispatchHead;
+        foreach ($this->intakeDispatchers as $intake => $dispatcher) {
+            if ($dispatcher->get() !== null) {
+                $first = max($first, $intake->getWatermark() + 1);
+            }
+        }
+        return $first;
+    }
+
+    /** @internal Whether the exact last assignment still belongs to a live dispatcher. */
+    public function hasAssignedIntake(): bool
+    {
+        $intake = $this->dispatchIntake?->get();
+        return $intake !== null && $this->intakeDispatchers[$intake]->get() !== null;
+    }
+
+    /** @internal @param SignalDispatcher $reader Attached master waiting for this FIFO's current assignment to end */
+    public function awaitIntakeRelease(SignalDispatcher $reader): void
+    {
+        $this->intakeWaiters[$reader] = true;
+    }
+
+    /** @internal @param SignalDispatcher $reader Master leaving this FIFO's wait or detaching its loop */
+    public function removeIntakeWaiter(SignalDispatcher $reader): void
+    {
+        unset($this->intakeWaiters[$reader]);
+    }
+
+    /**
+     * @internal
+     * @param SignalDispatchIntake $intake Exact incarnation whose capture has ended
+     */
+    public function releaseIntake(SignalDispatchIntake $intake): void
+    {
+        unset($this->intakeDispatchers[$intake]);
+        if ($this->dispatchIntake?->get() === $intake) {
+            $this->dispatchIntake = null;
+            if ($this === Hilos::$sr) {
+                foreach ($this->intakeWaiters as $reader => $_) {
+                    $reader->markReady();
+                }
+            }
+        }
+        $this->wakeDispatchReaders();
+    }
+
+    /**
+     * @internal
+     * @param LocalAgentSignalSend $send Exact numbered receipt about to enter this FIFO
+     */
+    public function recordWorkerReceipt(LocalAgentSignalSend $send): void
+    {
+        $this->workerReceipts[$send] = true;
+    }
+
+    /** @internal @return SignalDispatchOriginIndex Physical obligations of this exact FIFO */
+    final public function dispatchOrigins(): SignalDispatchOriginIndex
+    {
+        return $this->dispatchOrigins ??= new SignalDispatchOriginIndex();
+    }
+
+    /**
+     * @internal
+     * @param SignalDispatchPrefix $prefix Observer of an ordinary range or generated child
+     * @param int $tail Last ordinary input, zero for a separate child window
+     */
+    public function observeDispatchPrefix(SignalDispatchPrefix $prefix, int $tail): void
+    {
+        ($this->dispatchPrefixes ??= new SignalDispatchObservers())->register($prefix, $tail);
+        if ($tail === 0) {
+            return;
+        }
+        $active = $this->activeDispatch?->get();
+        if ($active !== null && $active->inputPosition <= $tail) {
+            $prefix->captureActive($active);
+        }
+    }
+
+    /**
+     * @internal
+     * @param SignalDispatchPrefix $prefix Terminal boundary releasing its physical claim
+     * @return ?WeakMap<SignalDispatchState, true> Waiting readers for the master's bounded wake
+     */
+    public function releaseDispatchPrefix(SignalDispatchPrefix $prefix): ?WeakMap
+    {
+        $this->dispatchPrefixes?->remove($prefix);
+        return $this->takeWaitingReaders();
+    }
+
+    /** @internal Wakes the next ordinary reader when this physical cursor actually settles. */
+    public function settleDispatch(SignalDispatch $dispatch): void
+    {
+        if ($this->activeDispatch?->get() === $dispatch) {
+            $this->activeDispatch = null;
+            $this->wakeDispatchReaders();
+        }
+    }
+
+    /** @internal Original head for guarded admission, before publishing any head advance. */
+    public function dispatchEntry(): SignalDTO|LocalClientSignalBatch
+    {
+        return $this->queuedSignals->bottom();
+    }
+
+    /**
+     * @internal
+     * @param SignalDispatchState $reader Master about to admit the nonempty FIFO head
+     * @param bool $withWorkers Whether this reader can admit ordinary DTOs
+     * @return bool Whether this reader may accept the head with its original receipt
+     */
+    public function canAdmitDispatchHead(SignalDispatchState $reader, bool $withWorkers = true): bool
+    {
+        $entry = $this->dispatchEntry();
+        if ($this->activeDispatch?->get() === null && ($withWorkers || $entry instanceof LocalClientSignalBatch)
+            && $this->mayTakeDispatchPosition($reader, $this->dispatchHead, $entry)) {
+            return true;
+        }
+        $this->waitingReaders[$reader] = true;
+        return false;
+    }
+
+    /**
+     * @internal
+     * @param CommandSignalCancellation $cancellation Caller whose close captured the pending range
+     * @param SignalDispatchIntake $intake Exact assignment whose pending range accepted the cancellation
+     */
+    public function cancelDispatchInputs(CommandSignalCancellation $cancellation, SignalDispatchIntake $intake): void
+    {
+        $first = max($this->dispatchHead, $intake->assignedFrom);
+        $last = $intake->getWatermark();
+        if ($first > $last) {
+            return;
+        }
+        $correlationId = $cancellation->parkingKey;
+        $this->canceledInputs[$correlationId][$last] = min($this->canceledInputs[$correlationId][$last] ?? $first, $first);
+        $id = spl_object_id($cancellation);
+        if (!isset($this->canceledInputTails[$last][$id])) {
+            $this->canceledInputTails[$last][$id] = $cancellation;
+            $cancellation->pendingEnds++;
+        }
+        ($this->cancellationEnds ??= new SignalHoldIndex())->add($last);
+    }
+
+    /** @internal Whether the queued head belongs to a closed caller's accepted physical range. */
+    public function isDispatchHeadCanceled(): bool
+    {
+        $entry = $this->queuedSignals->bottom();
+        $key = $entry instanceof SignalDTO ? $entry->parkingKey() : null;
+        if ($key !== null) {
+            if ($entry->signalSource instanceof LocalRequestSource && $entry->signalSource->canceledAt($this, $this->dispatchHead)) {
+                return true;
+            }
+            foreach ($this->canceledInputs[$key] ?? [] as $last => $first) {
+                if ($first <= $this->dispatchHead && $this->dispatchHead <= $last) {
+                    return true;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** Retires only crossed ends, including holes left by selective removal of worker sends. */
+    private function retireCanceledInputs(): void
+    {
+        while (($last = $this->cancellationEnds?->successor(null)) !== null && $last < $this->dispatchHead) {
+            foreach ($this->canceledInputTails[$last] as $cancellation) {
+                $correlationId = $cancellation->parkingKey;
+                unset($this->canceledInputs[$correlationId][$last]);
+                if (empty($this->canceledInputs[$correlationId])) {
+                    unset($this->canceledInputs[$correlationId]);
+                }
+                $cancellation->passEnd();
+            }
+            unset($this->canceledInputTails[$last]);
+            $this->cancellationEnds->remove($last);
+        }
+    }
+
+    /** @internal Recheck the FIFO after its head advances or an intake releases its capture. */
+    public function wakeDispatchReaders(): void
+    {
+        foreach ($this->takeWaitingReaders() ?? [] as $reader => $_) {
+            $reader->wake();
+        }
+    }
+
+    /** @return ?WeakMap<SignalDispatchState, true> Waiters of this head, detached before any reader can register again */
+    private function takeWaitingReaders(): ?WeakMap
+    {
+        if (count($this->waitingReaders) === 0) {
+            return null;
+        }
+        $waiting = $this->waitingReaders;
+        $this->waitingReaders = new WeakMap();
+        return $waiting;
+    }
+
+    /**
+     * @internal Detach worker sends through the original physical end before reporting them.
+     * @param array<int, int> $tails Physical ends in intake order, keyed by incarnation
+     * @param SignalDispatchState $owner Departing master
+     * @return array<int, list<SignalDTO>> Numbered worker sends in FIFO order for each incarnation
+     */
+    public function takeQueuedAgentSends(array $tails, SignalDispatchState $owner): array
+    {
+        $keep = [];
+        $sends = [];
+        $previous = null;
+        $position = $this->dispatchHead;
+        foreach ($tails as $intakeId => $tail) {
+            while ($position <= $tail && count($this->workerReceipts) > 0 && !$this->queuedSignals->isEmpty()) {
+                $entry = $this->queuedSignals->dequeue();
+                $next = $this->dispatchSuccessors[$position] ?? $position + 1;
+                if ($this->hasWorkerReceipt($entry) && $this->mayTakeDispatchPosition($owner, $position, $entry)) {
+                    unset($this->workerReceipts[$entry->localSend], $this->dispatchSuccessors[$position], $this->queuedOrigins[$position]);
+                    if ($previous === null) {
+                        $this->dispatchHead = $next;
+                    } else {
+                        $this->dispatchSuccessors[$previous] = $next;
+                    }
+                    $sends[$intakeId][] = $entry;
+                } else {
+                    $keep[] = $entry;
+                    $previous = $position;
+                }
+                $position = $next;
+            }
+        }
+        while ($keep !== []) {
+            $this->queuedSignals->unshift(array_pop($keep));
+        }
+        $this->advanceDispatchHead();
+        return $sends;
+    }
+
+    /**
+     * @param SignalDTO|LocalClientSignalBatch $entry Original FIFO entry
+     * @return bool Whether a confirmed IPC receipt entered at this position
+     */
+    private function hasWorkerReceipt(SignalDTO|LocalClientSignalBatch $entry): bool
+    {
+        return $entry instanceof SignalDTO && $entry->localSend !== null && isset($this->workerReceipts[$entry->localSend]);
+    }
+
+    /**
+     * The earliest live capture serves a numbered send on its original IPC. Other input
+     * stays with a capturing stop or browser prefix so its cursor settles on that master.
+     *
+     * @param SignalDispatchState $reader Dispatcher accepting or retiring the envelope
+     * @param int $position Original physical position
+     * @param SignalDTO|LocalClientSignalBatch $entry Original envelope or finite local browser cohort
+     * @return bool Whether this reader may take the physical position
+     */
+    private function mayTakeDispatchPosition(SignalDispatchState $reader, int $position, SignalDTO|LocalClientSignalBatch $entry): bool
+    {
+        $workerSend = $this->hasWorkerReceipt($entry);
+        foreach ($this->intakeDispatchers as $intake => $dispatcher) {
+            if ($position > $intake->getWatermark()) {
+                continue;
+            }
+            $owner = $dispatcher->get()?->retainedState();
+            if ($owner === null) {
+                continue;
+            }
+            if ($workerSend || (($owner->workerInput || $entry instanceof LocalClientSignalBatch) && $owner->guardsInput($intake, $position))) {
+                return $owner === $reader;
+            }
+        }
+        return !$workerSend;
+    }
+
+    /**
+     * @param ?SignalDispatch $dispatch Guarded lifetime accepting the head, absent for synchronous consumption
+     * @return SignalDTO|LocalClientSignalBatch|null One original FIFO entry without expanding a local cohort
+     */
+    public function consumeDispatchEntry(?SignalDispatch $dispatch = null): SignalDTO|LocalClientSignalBatch|null
+    {
+        if ($this->queuedSignals->isEmpty()) {
+            return null;
+        }
+        $head = $this->dispatchHead;
+        if ($dispatch !== null) {
+            $this->activeDispatch = WeakReference::create($dispatch);
+            $dispatch->inputRouter = $this;
+            $origins = $this->queuedOrigins[$head] ?? new SignalDispatchOrigins($dispatch);
+            $origins->admit($dispatch);
+            $origins->record($this->dispatchOrigins(), $head);
+            foreach ($this->dispatchPrefixes?->members() ?? [] as $prefix => $tail) {
+                if ($head <= $tail || $prefix->includesChild($this, $head)) {
+                    $prefix->captureActive($dispatch);
+                }
+            }
+        }
+        $this->dispatchHead = $this->dispatchSuccessors[$head] ?? $head + 1;
+        unset($this->dispatchSuccessors[$head], $this->queuedOrigins[$head]);
+        $entry = $this->queuedSignals->dequeue();
+        if ($entry instanceof SignalDTO && $entry->localSend !== null) {
+            unset($this->workerReceipts[$entry->localSend]);
+        }
+        $this->advanceDispatchHead();
+        return $entry;
+    }
+
+    /** Releases crossed observation windows after the accepting cursor has taken their debt. */
+    private function advanceDispatchHead(): void
+    {
+        $this->retireCanceledInputs();
+        foreach ($this->dispatchPrefixes?->members() ?? [] as $prefix => $tail) {
+            $prefix->advanceInput($this);
+            if ($tail < $this->dispatchHead && !$prefix->hasChildInput($this)) {
+                $this->dispatchPrefixes?->remove($prefix);
+            }
+        }
+        $this->wakeDispatchReaders();
     }
 
     /** @param Closure(): void $wake Exact binding being detached, leaving a replacement owner intact */
@@ -968,11 +1548,12 @@ class SignalRouter
         while (!$this->queuedSignals->isEmpty()) {
             $entry = $this->queuedSignals->bottom();
             if ($entry instanceof SignalDTO) {
-                return $this->queuedSignals->dequeue();
+                $this->consumeDispatchEntry();
+                return $entry;
             }
             $signal = $entry->consumeSignal();
             if ($entry->isComplete()) {
-                $this->queuedSignals->dequeue();
+                $this->consumeDispatchEntry();
             }
             if ($signal !== null) {
                 return $signal;
@@ -1539,20 +2120,20 @@ class SignalRouter
      */
     public function getDestinations(SignalDTO $signal): array
     {
-        $destinations = [
-            ...$this->getWebSocketDestinations($signal),
-            ...$this->getClientFanoutDestinations($signal),
-            ...$this->getPageSubscriptionDestinations($signal),
-            ...$this->getGroupSubscriptionDestinations($signal),
-            ...$this->getActionDestinations($signal),
-            ...$this->getCommandDestinations($signal),
-            ...$this->getHttpDestinations($signal),
-            ...$this->getAgentDestinations($signal),
-            ...$this->getPageOwnedSignalDestinations($signal),
-            ...$this->additionalDestinations($signal),
-        ];
-
-        return $this->applyClientLocation($this->applyPlacement($this->dedupeDestinations($destinations)));
+        $send = $signal->localSend;
+        if ($send !== null) {
+            $send->placing = null;
+        }
+        $destinations = array_merge($this->getWebSocketDestinations($signal), ...$this->destinationContributors($signal));
+        if ($send !== null) {
+            $send->placing = null;
+        }
+        $destinations = $this->applyPlacement($this->dedupeDestinations($destinations), $send);
+        if ($send !== null && static::USE_DESTINATION_CALLBACK) {
+            // The project can still fail after parent::getDestinations() returns.
+            $send->placing = self::firstAgentDestination($destinations);
+        }
+        return $this->applyClientLocation($destinations);
     }
 
     /**
@@ -1569,21 +2150,74 @@ class SignalRouter
      */
     public function destinationCandidates(SignalDTO $signal): Generator
     {
+        $send = $signal->localSend;
+        if ($send !== null) {
+            $send->placing = null;
+        }
         if (static::USE_DESTINATION_CALLBACK) {
-            return $this->walkDestinationArray($this->getDestinations($signal));
+            $destinations = $this->getDestinations($signal);
+            // A successful override owns the whole result, including a replacement browser-only route.
+            if ($send !== null) {
+                $send->placing = self::firstAgentDestination($destinations);
+            }
+            return $this->walkDestinationArray($destinations);
         }
 
-        return $this->walkDestinationContributors($this->webSocketCandidates($signal), [
+        return $this->walkDestinationContributors($this->webSocketCandidates($signal), $this->destinationContributors($signal), $send);
+    }
+
+    /**
+     * @param list<Destination> $destinations Bounded result of the array callback
+     * @return ?AgentAddressedDestination First agent whose address is known before the ordered walk
+     */
+    private static function firstAgentDestination(array $destinations): ?AgentAddressedDestination
+    {
+        foreach ($destinations as $destination) {
+            if ($destination instanceof AgentAddressedDestination) {
+                return $destination;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * @param SignalDTO $signal Original envelope
+     * @return list<list<Destination>> Ordered contributors following the browser subscriptions
+     * @throws EnvException When a named-node route reads invalid cluster configuration
+     * @throws ClusterConfigurationException When a named-node route cannot resolve its local node
+     * @throws InvalidArgumentException When a moderation kind directory is malformed
+     */
+    private function destinationContributors(SignalDTO $signal): array
+    {
+        $contributors = [
             $this->getClientFanoutDestinations($signal),
             $this->getPageSubscriptionDestinations($signal),
             $this->getGroupSubscriptionDestinations($signal),
             $this->getActionDestinations($signal),
             $this->getCommandDestinations($signal),
             $this->getHttpDestinations($signal),
-            $this->getAgentDestinations($signal),
-            $this->getPageOwnedSignalDestinations($signal),
-            $this->additionalDestinations($signal),
-        ]);
+        ];
+        $agents = $this->getAgentDestinations($signal);
+        $contributors[] = $agents;
+        $send = $signal->localSend;
+        if ($send !== null) {
+            $send->placing = $agents[0] ?? null;
+        }
+        $contributors[] = $this->getPageOwnedSignalDestinations($signal);
+        if ($send !== null) {
+            foreach ($contributors as $contribution) {
+                if (($first = self::firstAgentDestination($contribution)) !== null) {
+                    $send->placing = $first;
+                    break;
+                }
+            }
+        }
+        $additional = $this->additionalDestinations($signal);
+        if ($send !== null) {
+            $send->placing ??= self::firstAgentDestination($additional);
+        }
+        $contributors[] = $additional;
+        return $contributors;
     }
 
     /**
@@ -1718,11 +2352,12 @@ class SignalRouter
      * ({@see applyClientLocation()}) and a command reply goes back to the node holding the
      * connection through the delivery path's command-origin memory.
      *
+     * @param ?LocalAgentSignalSend $send Worker send whose initial route is being resolved
      * @param list<Destination> $destinations Resolved destinations before placement
      * @return list<Destination> Destinations with cross-node and unaddressable agents rewritten
      * @throws EnvException When the placement lookup reads cluster configuration and it is invalid
      */
-    private function applyPlacement(array $destinations): array
+    private function applyPlacement(array $destinations, ?LocalAgentSignalSend $send = null): array
     {
         $placement = Hilos::$cluster?->workerPlacement();
         if ($placement === null) {
@@ -1734,7 +2369,13 @@ class SignalRouter
                 continue;
             }
 
+            if ($send !== null) {
+                $send->placing = $destination;
+            }
             $location = $placement->locate($destination->agentType, $destination->agentIndex);
+            if ($send !== null) {
+                $send->placing = null;
+            }
             if ($location->kind !== AgentLocationKind::Here) {
                 $destinations[$index] = $location->nodeId !== null
                     ? new RemoteAgentDestination($location->nodeId, $destination->agentType, $destination->agentIndex)
@@ -1970,10 +2611,11 @@ class SignalRouter
     /**
      * @param Generator<int, ?Destination> $clients Lazy browser contributor
      * @param list<list<Destination>> $contributors Fixed framework contributors and the existing project callback result
+     * @param ?LocalAgentSignalSend $send Original worker send during initial placement
      * @return Generator<int, ?Destination> Ordered, deduplicated and placed candidates
      * @throws EnvException When placement configuration is invalid
      */
-    private function walkDestinationContributors(Generator $clients, array $contributors): Generator
+    private function walkDestinationContributors(Generator $clients, array $contributors, ?LocalAgentSignalSend $send): Generator
     {
         $seen = [];
         foreach ($this->walkUnplacedContributors($clients, $contributors) as $destination) {
@@ -1987,7 +2629,7 @@ class SignalRouter
                 continue;
             }
             $seen[$key] = true;
-            yield $this->applyClientLocation($this->applyPlacement([$destination]))[0];
+            yield $this->applyClientLocation($this->applyPlacement([$destination], $send))[0];
         }
     }
 
@@ -2608,15 +3250,19 @@ class SignalRouter
             }
         }
 
+        $address = new AgentDestination($agentType, $agentIndex);
+        $send = $signal->localSend;
+        if ($send !== null) {
+            $send->placing = $address;
+        }
         $nodeField = $hilosClass::getAgentSignalNodeFields()[$signalName] ?? null;
         $nodeId = is_string($nodeField) && $nodeField !== '' ? $payloadFields[$nodeField] ?? null : null;
-        // Silence on a missing or empty id is the contract, not a swallowed error: the field is
-        // how a sender NAMES a node, and saying nothing means the addressee is here.
-        if (!is_string($nodeId) || $nodeId === '' || $this->isLocalNode($nodeId)) {
-            return [new AgentDestination($agentType, $agentIndex)];
+        // A missing or empty node id addresses the agent here, including on a standalone node.
+        $local = !is_string($nodeId) || $nodeId === '' || $this->isLocalNode($nodeId);
+        if ($send !== null) {
+            $send->placing = null;
         }
-
-        return [new RemoteAgentDestination($nodeId, $agentType, $agentIndex)];
+        return $local ? [$address] : [new RemoteAgentDestination($nodeId, $agentType, $agentIndex)];
     }
 
     /**
@@ -2748,7 +3394,7 @@ class SignalRouter
             throw new InvalidAgentSignalPayloadException($signalName, $dtoClass, $payload, $e);
         }
 
-        return new AgentSignalData($parsed, $signalData->receiptId);
+        return new AgentSignalData($parsed, $signalData->receiptId, commandAttemptId: $signalData->commandAttemptId);
     }
 
     /**
@@ -2782,13 +3428,7 @@ class SignalRouter
             throw new InvalidCommandPayloadException($command, $dtoClass, $data->payload, $e);
         }
 
-        return new CommandRequestDTO(
-            correlationId: $data->correlationId,
-            command: $data->command,
-            payload: $data->payload,
-            originNodeId: $data->originNodeId,
-            parsedPayload: $parsed,
-        );
+        return new CommandRequestDTO($data->correlationId, $data->command, $data->payload, $data->originNodeId, $parsed, $data->commandAttemptId);
     }
 
     /**

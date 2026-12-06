@@ -29,8 +29,14 @@ final class AgentSignalHold
 
     public ?SignalDispatch $dispatch = null;
 
+    /** Contributing physical inputs, kept through release and repark. */
+    public ?SignalDispatchOrigins $origins = null;
+
     /** @var ?WeakMap<SignalDispatch, true> Releases still completing a repark of this ID */
     public ?WeakMap $reparkedReleases = null;
+
+    /** Exact boundaries following this destination through release */
+    private ?SignalDispatchObservers $prefixes = null;
 
     public bool $released = false;
 
@@ -55,6 +61,9 @@ final class AgentSignalHold
 
     public readonly ?string $correlationId;
 
+    /** Exact key in the master's cancellation indexes. */
+    public readonly ?string $parkingKey;
+
     public readonly ?string $acceptKey;
 
     public readonly ?string $page;
@@ -76,11 +85,46 @@ final class AgentSignalHold
         $this->agentSignal = $parked->signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL;
         $payload = $parked->signal->data;
         $this->correlationId = $payload instanceof CommandRequestDTO || $payload instanceof HttpRequestDTO ? $payload->correlationId : null;
+        $this->parkingKey = $parked->signal->parkingKey();
         $pageDelivery = $payload instanceof WebSocketPageSubscribeSignalDTO || $payload instanceof WebSocketPageUpdateSubscriptionSignalDTO;
         $this->acceptKey = $pageDelivery ? $payload->acceptKey : null;
         $this->page = $this->acceptKey !== null ? ($payload->page ?? $parked->signal->signalName->getName()) : null;
         $this->subscribe = $payload instanceof WebSocketPageSubscribeSignalDTO;
         $this->deliveryId = $pageDelivery ? $payload->deliveryId : null;
+    }
+
+    /** @param SignalDispatchPrefix $prefix Boundary of an ordinary cursor that handed off this destination */
+    public function observe(SignalDispatchPrefix $prefix): void
+    {
+        ($this->prefixes ??= new SignalDispatchObservers())->register($prefix);
+        if ($this->dispatch !== null) {
+            $prefix->captureActive($this->dispatch);
+        }
+    }
+
+    /** @param SignalDispatchPrefix $prefix Observer whose accounting already ended */
+    public function releasePrefix(SignalDispatchPrefix $prefix): void
+    {
+        $this->prefixes?->remove($prefix);
+    }
+
+    /** @param SignalDispatch $dispatch Release or effect accepting this exact hold */
+    public function trackSuccessor(SignalDispatch $dispatch): void
+    {
+        if ($this->origins !== null) {
+            ($dispatch->origins ??= new SignalDispatchOrigins($dispatch))->inherit($this);
+        }
+        foreach ($this->prefixes?->members() ?? [] as $prefix => $_) {
+            $prefix->captureActive($dispatch, false);
+        }
+    }
+
+    /** Rechecks each observer's own stop or browser condition after an actual hold transition. */
+    public function notifyPrefixes(): void
+    {
+        foreach ($this->prefixes?->members() ?? [] as $prefix => $_) {
+            $prefix->noteHoldChanged($this);
+        }
     }
 
     /** @return bool Whether the obligation is blocked, rather than released or executing */
@@ -125,6 +169,9 @@ final class AgentSignalHold
             $failure ??= $disposalFailure;
         }
         $this->slot = null;
+        $this->notifyPrefixes();
+        $this->prefixes = null;
+        $this->origins = null;
         if ($failure !== null) {
             throw $failure;
         }

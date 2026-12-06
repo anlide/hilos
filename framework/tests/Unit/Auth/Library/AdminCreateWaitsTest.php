@@ -51,6 +51,19 @@ final class AdminCreateWaitsTest extends TestCase
         self::assertSame($new, $waits->settle($new));
     }
 
+    public function testRetriedCorrelationKeepsItsOwnCreationWaitAfterAnOlderResult(): void
+    {
+        $waits = new AdminCreateWaits();
+        $old = new UserAdminCreateSignalData('same', 'session', false, 'first');
+        $new = new UserAdminCreateSignalData('same', 'session', false, 'second');
+        $waits->park($old, 100.0);
+        self::assertSame([$old], $waits->expired(100.0 + CommandChannelWindows::AGENT_WAIT_SECONDS));
+        $waits->park($new, 200.0);
+        $returned = UserAdminCreateSignalData::fromArray($old->toArray());
+        self::assertNull($waits->settle($returned, 'first'));
+        self::assertSame($new, $waits->settle($returned, 'second'));
+    }
+
     public function testEachSessionHasItsOwnDeadline(): void
     {
         $waits = new AdminCreateWaits();

@@ -727,12 +727,15 @@ final class ImageVariantLibrary extends AbstractFilesLibraryAgent
      *
      * @param string $signalName Outbound signal name
      * @param SignalDataInterface $data Outbound payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Send number for the captured signal
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         ImageVariantIntegrationTest::assertSame(HilosSignalConstants::HILOS_IMAGE_RENDER, $signalName);
         ImageVariantIntegrationTest::assertInstanceOf(ImageRenderSignalData::class, $data);
         $this->renders[] = $data;
+        return count($this->renders);
     }
 
     /** @param HttpReplyDTO $reply Response captured instead of sent to the master */
@@ -790,12 +793,15 @@ final class ImageVariantAgent extends ImagesAgent
      *
      * @param string $signalName Outbound signal name
      * @param SignalDataInterface $data Outbound payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Send number for the captured signal
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         ImageVariantIntegrationTest::assertSame(HilosSignalConstants::HILOS_IMAGE_RENDERED, $signalName);
         ImageVariantIntegrationTest::assertInstanceOf(ImageRenderedSignalData::class, $data);
         $this->results[] = $data;
+        return count($this->results);
     }
 
     /** @param string $message Captured warning */

@@ -5,7 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use ErrorException;
 use Generator;
+use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -40,25 +42,40 @@ use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Core\Daemon\SignalDispatchPhase;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\Destination\AgentDestination;
+use Hilos\Core\Router\Destination\Destination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
+use Hilos\Core\Router\Destination\UnknownAgentDestination;
+use Hilos\Core\Router\Destination\WebSocketDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
+use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
@@ -771,6 +788,1444 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             $manager->drainQueue();
         });
         self::assertEquals([new PeerRequestOutcomeDTO(38, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed)], $this->outcomes());
+    }
+
+    /**
+     * @param bool $held Whether the signal has to wait for its addressee to start
+     * @param bool $admitted Whether the IPC took the message before delivery threw
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testAThrowDuringLocalDeliveryAnswersTheSendingWorkerOnce(bool $held, bool $admitted): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $started = new WorkerAgentStartedDTO('healthy', 'healthy');
+        if (!$held) {
+            $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+            $this->report($started);
+            $this->dispatch();
+        }
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true));
+        if ($held) {
+            $this->dispatch();
+            self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
+            $this->report($started);
+        }
+        $failure = new RuntimeException('worker delivery failed');
+        if ($admitted) {
+            $this->master->afterAgentDelivery = static fn () => throw $failure;
+        } else {
+            $this->master->beforeAgentDelivery = static fn () => throw $failure;
+        }
+        try {
+            $this->dispatch();
+            self::fail('The dispatch must propagate the original delivery failure');
+        } catch (RuntimeException $caught) {
+            self::assertSame($failure, $caught);
+        }
+        $this->dispatch();
+        if ($admitted) {
+            self::assertSame([], $sender->frames());
+            $message = $this->readAgentMessage();
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        }
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, $admitted ? DeliveryOutcome::Done : DeliveryOutcome::NotDelivered,
+        )], $sender->frames());
+        self::assertSame([], $this->agentMessages());
+        self::assertSame(0, $this->master->agentSignalHolds()->getParkedCount());
+    }
+
+    /**
+     * @param bool $arrayCallback Whether the project opts into the eager destination callback
+     * @param bool $namedNode Whether the route also names a node in the payload
+     * @param bool $contributor Whether the project contributor fails after the framework has resolved the agent
+     */
+    #[TestWith([false, false, false])]
+    #[TestWith([true, false, false])]
+    #[TestWith([false, true, false])]
+    #[TestWith([true, true, false])]
+    #[TestWith([false, false, true])]
+    #[TestWith([true, false, true])]
+    #[TestWith([false, true, true])]
+    #[TestWith([true, true, true])]
+    public function testInitialPlacementFailureAnswersTheIndexedSend(bool $arrayCallback, bool $namedNode, bool $contributor): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $name = $namedNode ? 'node-note' : 'indexed-note';
+        $mesh = $this->createMock(AgentSignalMesh::class);
+        $mesh->expects(self::never())->method('sendSignalToNode');
+        $this->master->mesh = $mesh;
+        $cause = new EnvException('Placement configuration temporarily unavailable');
+        $this->network->within('b', function () use ($sender, $name, $cause, $arrayCallback, $namedNode, $contributor): void {
+            $router = $arrayCallback ? new class extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+            } : new IndexedSendTestRouter();
+            $router->failure = $contributor ? $cause : null;
+            Hilos::$sr = $router;
+            $placement = $this->createStub(WorkerPlacement::class);
+            $placement->method('locate')->willReturnCallback(static fn (string $type, ?string $index): AgentLocation =>
+                $index === 'kitchen' && !$namedNode && !$contributor ? throw $cause : AgentLocation::here());
+            Hilos::$cluster->registerWorkerPlacement($placement);
+            $sender->queue($name, new AgentSignalData(new SignalData(['room' => 'kitchen', 'node' => 'a'])), throughWire: true);
+            $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true);
+            $env = Hilos::$env;
+            try {
+                if ($namedNode && !$contributor) {
+                    $read = $this->createStub(EnvAccessor::class);
+                    $read->method('offsetGet')->willReturnCallback(static fn ($key) =>
+                        $key === EnvConstants::CLUSTER_ENABLED ? throw $cause : $env[$key]);
+                    Hilos::$env = $read;
+                }
+                $this->master->dispatch();
+                self::fail('The master guard must see the lookup failure');
+            } catch (EnvException $caught) {
+                self::assertSame($cause, $caught);
+            } finally {
+                Hilos::$env = $env;
+            }
+            $this->master->dispatch();
+        });
+        self::assertFalse($this->master->agentSignalHolds()->hasAgentCandidates('healthy:kitchen'));
+        self::assertSame([], $this->agentMessages());
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $message = $this->readAgentMessage();
+        self::assertSame('independent', $message->signal->signalName->getName());
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, $name, 'healthy:kitchen', 1, DeliveryOutcome::NotDelivered),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 2, DeliveryOutcome::Done),
+        ], $sender->frames());
+    }
+
+    /** @param bool $arrayCallback Whether the project selects the eager destination callback */
+    #[TestWith([false, 'indexed-note'])]
+    #[TestWith([true, 'indexed-note'])]
+    #[TestWith([false, 'node-note'])]
+    #[TestWith([true, 'node-note'])]
+    public function testInterruptedIndexLookupAndEmptyRouteReturnDistinctOutcomes(bool $arrayCallback, string $name): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $arrayCallback, $name): void {
+            Hilos::$sr = $arrayCallback ? new class extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+            } : new IndexedSendTestRouter();
+            $payload = new SignalPackingTestPayload(['room' => 'kitchen', 'node' => 'a']);
+            $sender->queue($name, new AgentSignalData($payload));
+            $sender->queue($name, new AgentSignalData(new SignalData()), throughWire: true);
+            $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true);
+            $payload->packingFrame = true;
+            try {
+                $this->master->dispatch();
+                self::fail('The master guard must see the interrupted index lookup');
+            } catch (RuntimeException $caught) {
+                self::assertSame('Payload serialization unavailable', $caught->getMessage());
+            }
+            $this->master->dispatch();
+        });
+        self::assertSame([], $this->agentMessages());
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $message = $this->readAgentMessage();
+        self::assertSame('independent', $message->signal->signalName->getName());
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, $name, null, 1, DeliveryOutcome::NotDelivered),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, $name, null, 2, DeliveryOutcome::Refused,
+                new DeliveryRefusal(DeliveryRefusalReason::NoAgent)),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 3, DeliveryOutcome::Done),
+        ], $sender->frames());
+    }
+
+    /** @param string $name Declared route selecting the indexed agent by placement or by named node */
+    #[TestWith(['indexed-note'])]
+    #[TestWith(['node-note'])]
+    public function testCallbackFailureAfterParentReturnsTheAddressOfTheResolvedAgent(string $name): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $name): void {
+            Hilos::$sr = new class extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+
+                public function getDestinations(SignalDTO $signal): array
+                {
+                    $destinations = parent::getDestinations($signal);
+                    if ($destinations !== []) {
+                        throw new EnvException('Project route unavailable');
+                    }
+                    return $destinations;
+                }
+            };
+            $sender->queue($name, new AgentSignalData(new SignalData(['room' => 'kitchen', 'node' => 'a'])), throughWire: true);
+            $sender->queue($name, new AgentSignalData(new SignalData()), throughWire: true);
+            try {
+                $this->master->dispatch();
+                self::fail('The project must finish its lookup before delivery starts');
+            } catch (EnvException $caught) {
+                self::assertSame('Project route unavailable', $caught->getMessage());
+            }
+            $this->master->dispatch();
+        });
+        self::assertSame([], $this->agentMessages());
+        self::assertEquals([
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, $name, 'healthy:kitchen', 1, DeliveryOutcome::NotDelivered),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, $name, null, 2, DeliveryOutcome::Refused,
+                new DeliveryRefusal(DeliveryRefusalReason::NoAgent)),
+        ], $sender->frames());
+    }
+
+    /** @param bool $packingFails Whether preparing the replacement browser delivery throws */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testRecoveredBrowserRouteDropsTheFailedAgentAddressBeforePacking(bool $packingFails): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $packingFails): void {
+            $router = new class extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+
+                public function getDestinations(SignalDTO $signal): array
+                {
+                    try {
+                        return parent::getDestinations($signal);
+                    } catch (EnvException) {
+                        return [new WebSocketDestination('kitchen-tab')];
+                    }
+                }
+            };
+            $router->failure = new EnvException('Contributor temporarily unavailable');
+            Hilos::$sr = $router;
+            $sender->queue('indexed-note', new AgentSignalData(new SignalPackingTestPayload(['room' => 'kitchen'])), throughWire: true);
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $state = $dispatcher->signalDispatchState();
+            $browser = $this->createStub(WebSocketServer::class);
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            do {
+                $advance->invoke($dispatcher, $this->workers, $browser, null, null, null);
+            } while ($state->active?->destinations === null);
+            $dispatch = $state->active;
+            $signal = $dispatch->getSignal();
+            self::assertEquals(new WebSocketDestination('kitchen-tab'), $dispatch->destinations->current());
+            self::assertNull($signal->localSend->placing);
+            $signal->data->data->packingFrame = $packingFails;
+            try {
+                $dispatcher->runSignalPortion($dispatch, 64);
+                self::assertFalse($packingFails);
+            } catch (RuntimeException $caught) {
+                self::assertTrue($packingFails);
+                self::assertSame('Payload serialization unavailable', $caught->getMessage());
+            }
+            self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'indexed-note', null, 1,
+                $packingFails ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Refused,
+                $packingFails ? null : new DeliveryRefusal(DeliveryRefusalReason::NoAgent))], $sender->frames());
+        });
+    }
+
+    /**
+     * @param bool $browserFirst Whether the browser precedes the agent in the project's result
+     * @param bool $packingFails Whether browser frame preparation fails
+     * @param bool $held Whether a start hold takes the agent delivery before the browser fails
+     */
+    #[TestWith([true, true, false])]
+    #[TestWith([false, true, false])]
+    #[TestWith([false, true, true])]
+    #[TestWith([true, false, false])]
+    public function testMixedCallbackKeepsTheOutcomeWithTheOutstandingAgent(bool $browserFirst, bool $packingFails, bool $held): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $started = new WorkerAgentStartedDTO('healthy', 'healthy');
+        if (!$held) {
+            $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+            $this->report($started);
+            $this->dispatch();
+        }
+        $this->network->within('b', function () use ($sender, $browserFirst, $packingFails): void {
+            Hilos::$sr = new class($browserFirst) extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+
+                public function __construct(private readonly bool $browserFirst)
+                {
+                    parent::__construct();
+                }
+
+                public function getDestinations(SignalDTO $signal): array
+                {
+                    $agent = new AgentDestination('healthy');
+                    $tab = new WebSocketDestination('kitchen-tab');
+                    return $this->browserFirst ? [$tab, $agent] : [$agent, $tab];
+                }
+            };
+            $sender->queue('independent', new AgentSignalData(new SignalPackingTestPayload()), reportDone: true, throughWire: true);
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            $browser = $this->createMock(WebSocketServer::class);
+            $browser->expects($packingFails ? self::never() : self::once())->method('clientTarget')->with('kitchen-tab');
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $dispatch = $dispatcher->createSignalDispatch($signal, false, $this->workers, $browser, null, null, null);
+            $payload = $signal->data->data;
+            $payload->packingFrame = $browserFirst && $packingFails;
+            $this->master->afterAgentDelivery = static function () use ($payload, $packingFails): void {
+                $payload->packingFrame = $packingFails;
+            };
+            try {
+                $dispatcher->runSignalPortion($dispatch, 64);
+                self::assertFalse($packingFails);
+            } catch (RuntimeException $caught) {
+                self::assertTrue($packingFails);
+                self::assertSame('Payload serialization unavailable', $caught->getMessage());
+            } finally {
+                $payload->packingFrame = false;
+                $this->master->afterAgentDelivery = null;
+            }
+            self::assertFalse($dispatch->hasWork());
+        });
+        if ($browserFirst && $packingFails) {
+            self::assertSame([], $this->agentMessages());
+            $outcome = DeliveryOutcome::NotDelivered;
+        } else {
+            self::assertSame([], $sender->frames());
+            if ($held) {
+                self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
+                $this->report($started);
+                $this->dispatch();
+            }
+            $message = $this->readAgentMessage();
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+            $outcome = DeliveryOutcome::Done;
+        }
+        $this->network->within('b', function () use ($sender): void {
+            $this->master->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($this->master), Hilos::$sr);
+            $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true);
+        });
+        $this->dispatch();
+        $next = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($next->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, $outcome),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 2, DeliveryOutcome::Done),
+        ], $sender->frames());
+    }
+
+    /** @param bool $arrayCallback Whether the project supplies the eager route */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testNewRouteLookupStartsWithoutThePreviousFailedAddress(bool $arrayCallback): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', static function () use ($sender, $arrayCallback): void {
+            $router = $arrayCallback ? new class extends IndexedSendTestRouter {
+                protected const bool USE_DESTINATION_CALLBACK = true;
+            } : new IndexedSendTestRouter();
+            Hilos::$sr = $router;
+            $router->failure = $cause = new EnvException('Contributor temporarily unavailable');
+            $sender->queue('indexed-note', new AgentSignalData(new SignalPackingTestPayload(['room' => 'kitchen'])));
+            $signal = $router->getNextQueuedSignal();
+            try {
+                $router->destinationCandidates($signal);
+                self::fail('The contributor must fail after resolving the indexed agent');
+            } catch (EnvException $caught) {
+                self::assertSame($cause, $caught);
+                self::assertEquals(new AgentDestination('healthy', 'kitchen'), $signal->localSend->placing);
+            }
+            $signal->data->data->packingFrame = true;
+            $retry = $arrayCallback ? $router->getDestinations(...) : $router->destinationCandidates(...);
+            try {
+                $retry($signal);
+                self::fail('The retry must read the index from the payload again');
+            } catch (RuntimeException $caught) {
+                self::assertSame('Payload serialization unavailable', $caught->getMessage());
+                self::assertNull($signal->localSend->placing);
+            }
+        });
+    }
+
+    /** @param bool $repark Whether the failing ask belongs to a released hold with the same id */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLocalPlacementRequestFailsBeforeTheLeaderTakesIt(bool $repark): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $holds = $this->master->agentSignalHolds();
+        if ($repark) {
+            $unknown = $this->createStub(WorkerPlacement::class);
+            $unknown->method('locate')->willReturn(AgentLocation::unknown());
+            $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($unknown));
+            $this->network->within('b', static fn () => $sender->queue('routed-policy', new AgentSignalData(new SignalData())));
+            $this->dispatch();
+            self::assertSame(1, $holds->getParkedCount());
+            $holds->release($holds->getWatermark());
+        }
+        $mesh = $this->createMock(PlacementMesh::class);
+        $mesh->expects(self::once())->method('request')->willThrowException(new EventLoopException('Placement request unavailable'));
+        $this->bindPolicyPlacement($mesh);
+        if (!$repark) {
+            $this->network->within('b', static fn () => $sender->queue('routed-policy', new AgentSignalData(new SignalData())));
+        }
+        $this->dispatch();
+        self::assertFalse($holds->hasAgentCandidates('policy'));
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'routed-policy', 'policy', 1, DeliveryOutcome::NotDelivered,
+        )], $sender->frames());
+    }
+
+    /**
+     * @param bool $predecessor Whether a later delivery visits the original wait before the timer's discovery
+     * @param bool $progressFirst Whether an unconfirmed update is first in the same address queue
+     */
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testLocalPlacementRetryKeepsItsOwnHoldWhenTheMeshCannotTakeTheRequest(bool $predecessor, bool $progressFirst): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $mesh = $this->createMock(PlacementMesh::class);
+        $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $attempt = 0;
+        $mesh->expects(self::exactly(3))->method('request')->willReturnCallback(
+            static function (string $node, PeerPlacementRequestDTO $request, Closure $answer) use (&$attempt): void {
+                switch (++$attempt) {
+                    case 1:
+                        $answer(new PeerRequestOutcome(DeliveryOutcome::Unknown));
+                        return;
+                    case 2:
+                        throw new EventLoopException('Placement request temporarily unavailable');
+                    default:
+                        $verdict = PeerPlacementVerdictDTO::placed('policy', null, 'b')->withAuthorityTerm(7);
+                        $answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $verdict));
+                }
+            });
+        $placement = $this->bindPolicyPlacement($mesh);
+        $clock = new ReflectionProperty($placement, 'tickNow');
+        $clock->setValue($placement, 10.0);
+        $queue = fn () => $this->network->within('b', static fn () =>
+            $sender->queue('routed-policy', new AgentSignalData(new SignalData()), reportDone: true));
+        if ($progressFirst) {
+            $this->network->within('b', static fn () => $sender->queue('routed-policy', new AgentSignalData(new SilentWorkerProgress('progress')),
+                throughWire: true, delivery: SignalDelivery::Unconfirmed));
+        }
+        $queue();
+        $this->dispatch();
+        $holds = $this->master->agentSignalHolds();
+        $waiting = $progressFirst ? [1, 2] : [1];
+        self::assertSame($waiting, iterator_to_array($holds->agentCandidates('policy'), false));
+        $clock->setValue($placement, $placement->onDemandRetryAt('policy'));
+        if ($predecessor) {
+            $queue();
+            $waiting[] = $progressFirst ? 3 : 2;
+        } else {
+            $this->network->within('b', $this->loop->tick(...));
+        }
+        $this->dispatch();
+        self::assertSame(2, $attempt);
+        self::assertSame([], $sender->frames());
+        self::assertSame($waiting, iterator_to_array($holds->agentCandidates('policy'), false));
+        if (!$predecessor) {
+            $queue();
+            $this->dispatch();
+        }
+        self::assertSame(20.0, $placement->onDemandRetryAt('policy'));
+        $clock->setValue($placement, 20.0);
+        $this->network->within('b', $this->loop->tick(...));
+        $this->dispatch();
+        $this->network->within('b', static fn () =>
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1))));
+        $this->report(new WorkerAgentStartedDTO('policy', 'policy'));
+        $this->dispatch();
+        if ($progressFirst) {
+            $progress = $this->readAgentMessage();
+            self::assertNull($progress->deliveryId);
+            self::assertEquals(new SilentWorkerProgress('progress'), $progress->signal->data->data);
+            $this->dispatch();
+        }
+        $first = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($first->deliveryId, DeliveryOutcome::Expired));
+        $this->dispatch();
+        $second = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($second->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'routed-policy', 'policy',
+                $progressFirst ? 2 : 1, DeliveryOutcome::Expired),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'routed-policy', 'policy',
+                $progressFirst ? 3 : 2, DeliveryOutcome::Done),
+        ], $sender->frames());
+        self::assertFalse($holds->hasAgentCandidates('policy'));
+    }
+
+    /** @param bool $inNotification Whether the failure occurs inside the positive verdict's placement notification */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTheAcceptedPlacementVerdictKeepsTheLocalHoldAfterTheAskThrows(bool $inNotification): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $mesh = $this->createMock(PlacementMesh::class);
+        $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $placement = $this->bindPolicyPlacement($mesh);
+        $mesh->expects(self::once())->method('request')->willReturnCallback(
+            static function (string $node, PeerPlacementRequestDTO $request, Closure $answer) use ($inNotification, $placement): void {
+                if ($inNotification) {
+                    $wake = new ReflectionProperty($placement, 'holdWake')->getValue($placement);
+                    $placement->setHoldWake(static function (?string $agentId) use ($placement, $wake): void {
+                        $placement->setHoldWake($wake);
+                        $wake($agentId);
+                        throw new EventLoopException('Placement notification interrupted after queuing discovery');
+                    });
+                }
+                $verdict = PeerPlacementVerdictDTO::placed('policy', null, 'b')->withAuthorityTerm(7);
+                $answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $verdict));
+                if (!$inNotification) {
+                    throw new EventLoopException('Placement transport failed after accepting the verdict');
+                }
+            });
+        $this->network->within('b', static fn () => $sender->queue('routed-policy', new AgentSignalData(new SignalData()), reportDone: true));
+        $this->dispatch();
+        self::assertSame([], $sender->frames());
+        self::assertTrue($this->master->agentSignalHolds()->hasAgentCandidates('policy'));
+        $this->network->within('b', static fn () =>
+            PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, new PlacementId('leader', 7, 1))));
+        $this->report(new WorkerAgentStartedDTO('policy', 'policy'));
+        $this->dispatch();
+        $message = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'routed-policy', 'policy', 1, DeliveryOutcome::Done,
+        )], $sender->frames());
+        self::assertFalse($this->master->agentSignalHolds()->hasAgentCandidates('policy'));
+    }
+
+    /** @param bool $startPending Whether a worker already owes this address its start report */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testLocalHoldNotificationFailureRespectsThePendingStart(bool $startPending): void
+    {
+        $dispatcher = SignalDispatcherFixture::owner($this->master);
+        $changed = new ReflectionProperty(AgentSignalHolds::class, 'changed')->getValue($this->master->agentSignalHolds());
+        $holds = new AgentSignalHolds(static function (AgentSignalHold $hold, ?int $next) use ($changed): void {
+            $changed($hold, $next);
+            if ($hold->isParked() && $hold->parked->signal->localSend?->sendId === 2) {
+                throw new EventLoopException('Hold notification unavailable');
+            }
+        });
+        new ReflectionProperty(SignalDispatcher::class, 'agentSignalHolds')->setValue($dispatcher, $holds);
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $placement = $this->createStub(WorkerPlacement::class);
+        $placement->method('locate')->willReturnCallback(static fn ($type, $index): AgentLocation =>
+            $index === 'kitchen' ? AgentLocation::unknown() : AgentLocation::here());
+        $this->network->within('b', static function () use ($sender, $placement, $startPending): void {
+            Hilos::$cluster->registerWorkerPlacement($placement);
+            $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true);
+            $sender->queue($startPending ? 'independent' : 'indexed-note',
+                new AgentSignalData(new SignalData(['room' => 'kitchen'])), reportDone: true);
+        });
+        $this->dispatch();
+        self::assertSame($startPending ? [1, 2] : [1], iterator_to_array($holds->agentCandidates('healthy'), false));
+        self::assertFalse($holds->hasAgentCandidates('healthy:kitchen'));
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $messages = [];
+        while ($this->client->hasPendingWrite()) {
+            array_push($messages, ...$this->agentMessages());
+        }
+        self::assertCount($startPending ? 2 : 1, $messages);
+        foreach ($messages as $message) {
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        }
+        $first = new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, DeliveryOutcome::Done);
+        self::assertEquals($startPending
+            ? [$first, new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 2, DeliveryOutcome::Done)]
+            : [new DaemonAgentSignalOutcomeDTO(
+                LocalSignalRefusalTestSender::ID, 'indexed-note', 'healthy:kitchen', 2, DeliveryOutcome::NotDelivered,
+            ), $first],
+            $sender->frames());
+    }
+
+    /** @param bool $predecessor Whether a newer send initiates the visit to the older holds */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPlacementProbeFailureSettlesOnlyItsOriginalHold(bool $predecessor): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $available = false;
+        $lookups = 0;
+        $placement = $this->createStub(WorkerPlacement::class);
+        $placement->method('locate')->willReturnCallback(static function () use (&$lookups, &$available, $predecessor): AgentLocation {
+            if (!$available) {
+                return AgentLocation::unknown();
+            }
+            if (++$lookups === ($predecessor ? 2 : 1)) {
+                throw new EnvException('Placement temporarily unavailable');
+            }
+            return AgentLocation::here();
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($placement));
+        $queue = fn () => $this->network->within('b', static fn () =>
+            $sender->queue('indexed-note', new AgentSignalData(new SignalData(['room' => 'kitchen'])), reportDone: true));
+        $queue();
+        $queue();
+        $this->dispatch();
+        $holds = $this->master->agentSignalHolds();
+        self::assertSame(2, $holds->getParkedCount());
+        $available = true;
+        if ($predecessor) {
+            $queue();
+        } else {
+            SignalDispatcherFixture::owner($this->master)->notePlacementFact('healthy:kitchen');
+        }
+        $this->dispatch();
+        $this->report(new WorkerAgentStartedDTO('healthy:kitchen', 'healthy', 'kitchen'));
+        $this->dispatch();
+        $messages = $this->agentMessages();
+        while ($this->client->hasPendingWrite()) {
+            array_push($messages, ...$this->agentMessages());
+        }
+        self::assertCount($predecessor ? 2 : 1, $messages);
+        foreach ($messages as $message) {
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        }
+        $expected = [
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'indexed-note', 'healthy:kitchen', 1, DeliveryOutcome::NotDelivered),
+            new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'indexed-note', 'healthy:kitchen', 2, DeliveryOutcome::Done),
+        ];
+        if ($predecessor) {
+            $expected[] = new DaemonAgentSignalOutcomeDTO(
+                LocalSignalRefusalTestSender::ID, 'indexed-note', 'healthy:kitchen', 3, DeliveryOutcome::Done,
+            );
+        }
+        self::assertEquals($expected, $sender->frames());
+        self::assertFalse($holds->hasAgentCandidates('healthy:kitchen'));
+    }
+
+    /**
+     * @param bool $recovery Whether the busy worker puts the send into its recovery FIFO
+     * @param bool $peer Whether the result goes to the originating peer session
+     * @param bool $admitted Whether the worker transport accepted the send before the failure
+     */
+    #[TestWith([false, false, false])]
+    #[TestWith([false, true, false])]
+    #[TestWith([false, false, true])]
+    #[TestWith([true, false, true])]
+    #[TestWith([false, true, true])]
+    #[TestWith([true, true, true])]
+    public function testFrameworkExceptionRespectsWorkerAdmission(bool $recovery, bool $peer, bool $admitted): void
+    {
+        $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        if ($recovery) {
+            $this->client->epochUs = 100_000_000;
+            $this->report(new WorkerLongOperationDTO('healthy', 'copy', 2));
+        }
+        $this->workers->atSignalAdmission = static function (bool $after) use ($admitted): void {
+            if ($after === $admitted) {
+                throw new EventLoopException('Worker notification failed');
+            }
+        };
+        if ($peer) {
+            $this->request(36, 'healthy', deadline: 120_000);
+        } else {
+            $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true));
+            $this->dispatch();
+        }
+        if ($admitted) {
+            self::assertSame([], $sender->frames());
+            self::assertSame([], $this->outcomes());
+            if ($recovery) {
+                $this->workers->signalTimeMs = 103_000;
+                $this->report(new WorkerPongDTO());
+                $this->dispatch();
+            }
+            $message = $this->readAgentMessage();
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        }
+        $outcome = $admitted ? DeliveryOutcome::Done : DeliveryOutcome::NotDelivered;
+        self::assertEquals($peer ? [new PeerRequestOutcomeDTO(36, $outcome)] : [], $this->outcomes());
+        self::assertEquals($peer ? [] : [new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, $outcome,
+        )], $sender->frames());
+        self::assertSame([], $this->agentMessages());
+    }
+
+    /** @param bool $attached Whether a dispatch cursor or the synchronous peer handler makes the delivery */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testPeerCallerFailureAfterIpcAdmissionLeavesTheReplyWithTheWorker(bool $attached): void
+    {
+        $this->startHost();
+        if (!$attached) {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+        }
+        $this->workers->atSignalAdmission = static function (bool $after): void {
+            if ($after) {
+                throw new RuntimeException('Worker notification failed after the IPC write was queued');
+            }
+        };
+        $this->request(38);
+        self::assertSame([], $this->outcomes());
+        $message = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([new PeerRequestOutcomeDTO(38, DeliveryOutcome::Done)], $this->outcomes());
+    }
+
+    public function testPeerPackingFailureSettlesBeforeTheSessionEnds(): void
+    {
+        $this->network->registerMaster('b', $this->master);
+        $this->placeOnNode('a');
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->master->beforeAgentDelivery = static function (SignalDTO $signal): void {
+            self::assertInstanceOf(SignalPackingTestPayload::class, $signal->data->data);
+            $signal->data->data->packingFrame = true;
+        };
+        $this->network->within('b', static fn () =>
+            $sender->queue('independent', new AgentSignalData(new SignalPackingTestPayload()), throughWire: true));
+        $this->dispatch();
+        $this->network->run();
+        $failed = new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, DeliveryOutcome::NotDelivered);
+        self::assertEquals([$failed], $sender->frames());
+        $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($this->network->server('b'));
+        self::assertSame([], new ReflectionProperty($requests, 'open')->getValue($requests));
+
+        $this->master->beforeAgentDelivery = null;
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(
+            static fn ($agent, $index, $signal, $relay, $upload, PeerRequestReply $reply) => $reply->done());
+        $this->network->within('a', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true));
+        $this->dispatch();
+        $this->network->run();
+        $this->pipe->cut();
+        $this->network->run();
+        $this->network->outlast('b', 'a');
+        $this->network->run();
+        self::assertEquals([$failed, new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 2, DeliveryOutcome::Done,
+        )], $sender->frames());
+    }
+
+    /** @param string $phase State of the original send when shutdown takes ownership of it */
+    #[TestWith(['blocked'])]
+    #[TestWith(['released'])]
+    #[TestWith(['active'])]
+    public function testGracefulShutdownReturnsHeldOutcomesBeforeWorkerIpcCloses(string $phase): void
+    {
+        $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $mesh = new FakePlacementMesh(['leader' => ['slots=10']]);
+        $policy = $this->bindPolicyPlacement($mesh);
+        $placement = $this->createStub(WorkerPlacement::class);
+        $placement->method('locate')->willReturnCallback(static fn ($type, $index): AgentLocation =>
+            $type === 'healthy' ? AgentLocation::here() : $policy->locate($type, $index));
+        $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($placement));
+        $this->master->mesh = $this->network->server('b');
+        $frame = static fn (int $id, string $signal): WorkerAgentMessageDTO => new WorkerAgentMessageDTO('healthy', new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'healthy'), new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName($signal),
+            new AgentSignalData(new SignalData()),
+        ), $id, true);
+        $this->report($frame(1, 'routed-policy'), $frame(2, 'independent'));
+        $this->dispatch();
+        $accepted = $this->readAgentMessage();
+        self::assertSame('independent', $accepted->signal->signalName->getName());
+
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
+        $departed = new SilentWorkerClient($pair[0], $this->master->getAgentManagerDaemon(), $this->workers);
+        $this->workers->acceptWorker($departed);
+        try {
+            $this->network->within('b', fn () => $this->master->getAgentManagerDaemon()->handleAgentMessage($frame(3, 'routed-policy'), $departed));
+            $this->dispatch();
+            $this->workers->dropClient($departed);
+        } finally {
+            socket_close($pair[1]);
+        }
+        $holds = $this->master->agentSignalHolds();
+        self::assertSame(2, $holds->getParkedCount());
+        $dispatcher = SignalDispatcherFixture::owner($this->master);
+        $late = new ReflectionProperty(SignalDispatcher::class, 'placementHoldWake')->getValue($dispatcher);
+        $id = $holds->agentCandidates('policy')->current();
+        if ($phase !== 'blocked') {
+            $holds->release($id);
+        }
+        if ($phase === 'active') {
+            $release = new ReflectionMethod($dispatcher, 'createReleasedAgentDispatch')->invoke($dispatcher, $holds->get($id), $this->workers,
+                $this->network->server('b'));
+            $dispatcher->signalDispatchState()->released = $release;
+            $holds->begin($id, $release);
+        }
+        $this->loop->createReadyWork(function () use ($mesh, $policy, $dispatcher, $holds, $id): void {
+            self::assertTrue($dispatcher->hasPendingShutdownHolds());
+            $mesh->answerRequest($mesh->sent[0][1], PeerPlacementVerdictDTO::placed('policy', null, 'a'));
+            self::assertEquals(AgentLocation::onNode('a'), $policy->locate('policy', null));
+            // Give the addressed fact and any active release their turns ahead of the shutdown walk.
+            $state = $dispatcher->signalDispatchState();
+            $discover = array_pop($state->agentDiscoveries);
+            iterator_to_array($discover());
+            if (($active = $holds->get($id)?->dispatch) !== null) {
+                $dispatcher->runSignalPortion($active, 64);
+            }
+        })->markReady();
+        $this->network->within('b', fn () => $this->workers->attachEventLoop($this->loop));
+        $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'registerClientSocket')->invoke($this->master, $this->workers, $this->client));
+        $turn = fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'runGuardedIteration')->invoke($this->master, microtime(true)));
+        $this->master->handleShutdown();
+        $warnings = $this->logDuring($turn);
+        self::assertFalse($holds->hasAgentCandidates('policy'));
+        $this->network->run();
+        self::assertNotContains(PeerSignalDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $this->pipe->deliveredFrames('b')));
+        $lost = new DaemonAgentSignalOutcomeDTO('healthy', 'routed-policy', 'policy', 3, DeliveryOutcome::NotDelivered);
+        self::assertCount(1, $warnings);
+        self::assertStringEndsWith($lost->describe(), $warnings[0]);
+        self::assertSame(['shutdown'], $this->workers->children[0]->signals);
+        $turn();
+        $expected = new DaemonAgentSignalOutcomeDTO('healthy', 'routed-policy', 'policy', 1, DeliveryOutcome::NotDelivered);
+        self::assertSame($expected->toJson() . "\n", socket_read($this->workerEnd, 8192));
+        $this->report(new WorkerAgentSignalOutcomeDTO($accepted->deliveryId, DeliveryOutcome::Done));
+        $turn();
+        $done = new DaemonAgentSignalOutcomeDTO('healthy', 'independent', 'healthy', 2, DeliveryOutcome::Done);
+        self::assertSame($done->toJson() . "\n", socket_read($this->workerEnd, 8192));
+        $running = new ReflectionMethod(DaemonManager::class, 'shouldContinueRunning');
+        self::assertTrue($running->invoke($this->master));
+        socket_shutdown($this->workerEnd, 1);
+        $child = $this->workers->children[0];
+        $child->running = false;
+        ($child->observeChild)();
+        for ($step = 0; $step < 10 && $running->invoke($this->master); ++$step) {
+            $turn();
+        }
+        self::assertTrue($this->workers->isReadyToShutdown());
+        self::assertFalse($running->invoke($this->master));
+        $this->network->within('b', fn () => new ReflectionMethod(DaemonManager::class, 'retireNativeOwners')->invoke($this->master));
+        self::assertNull($this->client->getSocket());
+        $steps = $dispatcher->steps;
+        $late('policy');
+        $turn();
+        self::assertSame($steps, $dispatcher->steps);
+        self::assertSame('', socket_read($this->workerEnd, 8192));
+    }
+
+    /**
+     * @param bool $departing Whether final retirement closes the ingress IPC before discarding the cursor
+     * @param string $phase Ordinary dispatch boundary at which the master stops
+     */
+    #[TestWith([false, 'admission'])]
+    #[TestWith([true, 'admission'])]
+    #[TestWith([false, 'prepared'])]
+    #[TestWith([true, 'prepared'])]
+    #[TestWith([false, 'visited'])]
+    public function testFinalShutdownAnswersAnOrdinaryActiveSend(bool $departing, string $phase): void
+    {
+        $this->dispatch();
+        $this->agentMessages();
+        $this->report(new WorkerAgentMessageDTO('hosted:3', new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'hosted', '3'), new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('indexed-note'),
+            new AgentSignalData(new SignalData(['room' => 'kitchen'])),
+        ), 37));
+        $this->network->within('b', function () use ($phase): void {
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $state = $dispatcher->signalDispatchState();
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+            self::assertSame(37, $state->active?->getSignal()?->localSend?->sendId);
+            if ($phase === 'prepared') {
+                while ($state->active !== null && $state->active->destinations === null) {
+                    $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+                }
+                self::assertNotNull($state->active?->destinations);
+                self::assertNull($state->active->physical);
+                self::assertSame([], $state->active->agentsDelivered);
+            } elseif ($phase === 'visited') {
+                while ($state->active !== null && $state->active->agentsDelivered === []) {
+                    $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+                }
+                self::assertNotNull($state->active);
+            } else {
+                self::assertNull($state->active->destinations);
+            }
+        });
+        $warnings = $this->logDuring(fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, $departing ? 'retireNativeOwners' : 'discardSignalDispatch')->invoke($this->master)));
+        $outcome = new DaemonAgentSignalOutcomeDTO('hosted:3', 'indexed-note', $phase === 'admission' ? null : 'healthy:kitchen', 37,
+            DeliveryOutcome::NotDelivered);
+        if ($departing) {
+            self::assertSame('', socket_read($this->workerEnd, 8192));
+            self::assertCount(1, $warnings);
+            self::assertMatchesRegularExpression('/WARNING.*\[sendId=37\] \[agentId=hosted:3\] ' . preg_quote($outcome->describe(), '/') . '$/',
+                $warnings[0]);
+        } else {
+            self::assertSame([], $warnings);
+            $this->client->write();
+            self::assertSame($outcome->toJson() . "\n", socket_read($this->workerEnd, 8192));
+            self::assertFalse($this->client->hasPendingWrite());
+        }
+    }
+
+    /**
+     * @param bool $callback Whether the project replaces the route or adds a contributor
+     * @param bool $departing Whether the original worker has left before the first visit
+     * @param bool $packingFails Whether preparing the first browser delivery interrupts the route
+     */
+    #[TestWith([false, false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([false, false])]
+    #[TestWith([true, true])]
+    #[TestWith([false, true])]
+    public function testPreparedRouteKnowsItsFirstAgentBeforeAnyVisit(bool $callback, bool $departing, bool $packingFails = false): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $callback, $departing, $packingFails): void {
+            $router = $callback ? new WorkerOutcomeCallbackRouter() : new WorkerOutcomeRouteRouter();
+            $router->targets = [new WebSocketDestination('kitchen-tab'), new AgentDestination('healthy', 'pantry'),
+                new AgentDestination('healthy', 'pantry'), new RemoteAgentDestination('a', 'healthy', 'pantry'), new AgentDestination('hosted')];
+            Hilos::$sr = $router;
+            $sender->queue('fanout', new AgentSignalData(new SignalPackingTestPayload()), throughWire: true);
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $state = $dispatcher->signalDispatchState();
+            $browser = $this->createStub(WebSocketServer::class);
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            do {
+                $advance->invoke($dispatcher, $this->workers, $browser, null, null, null);
+            } while ($state->active?->destinations === null);
+            self::assertSame([], $state->active->agentsDelivered);
+            if ($departing) {
+                $this->master->getAgentManagerDaemon()->getAgent(LocalSignalRefusalTestSender::ID)->getWorkerClient()->markShouldClose();
+            }
+            if ($packingFails) {
+                $state->active->getSignal()->data->data->packingFrame = true;
+                try {
+                    $dispatcher->runSignalPortion($state->active, 64);
+                    self::fail('The browser should reach the failing encoder');
+                } catch (RuntimeException $raised) {
+                    self::assertSame('Payload serialization unavailable', $raised->getMessage());
+                }
+            }
+            $warnings = $this->logDuring($dispatcher->discardState(...));
+            $frame = new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', 'healthy:pantry', 1, DeliveryOutcome::NotDelivered);
+            if ($departing) {
+                self::assertCount(1, $warnings);
+                self::assertStringContainsString('[sendId=1] [agentId=' . LocalSignalRefusalTestSender::ID . '] ' . $frame->describe(), $warnings[0]);
+                self::assertSame([], $sender->frames());
+            } else {
+                self::assertSame([], $warnings);
+                self::assertEquals([$frame], $sender->frames());
+            }
+        });
+    }
+
+    public function testFinalDiscardTakesOnlyTheNumberedSendsInsideEachCapturedTail(): void
+    {
+        $this->dispatch();
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender): void {
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $old = Hilos::$sr;
+            $sender->queue('first', new AgentSignalData(new SignalData()), throughWire: true);
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+            $sender->queue('retired', new AgentSignalData(new SignalData()), throughWire: true);
+            $new = Hilos::$sr = new IndexedSendTestRouter();
+            $this->master->getAgentManagerDaemon()->bindSignalDispatcher($dispatcher, $new);
+            Hilos::$sr = $old;
+            $sender->queue('later', new AgentSignalData(new SignalData()), throughWire: true);
+            Hilos::$sr = $new;
+            $sender->queue('current', new AgentSignalData(new SignalData()), throughWire: true);
+            $dispatcher->discardState();
+            $frames = $sender->frames();
+            usort($frames, static fn ($a, $b): int => $a->sendId <=> $b->sendId);
+            self::assertEquals([
+                new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'first', null, 1, DeliveryOutcome::NotDelivered),
+                new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'retired', null, 2, DeliveryOutcome::NotDelivered),
+                new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'current', null, 4, DeliveryOutcome::NotDelivered),
+            ], $frames);
+            self::assertFalse($new->hasQueuedSignals());
+            self::assertSame('later', $old->getNextQueuedSignal()->signalName->getName());
+            self::assertFalse($old->hasQueuedSignals());
+        });
+    }
+
+    /**
+     * @param string $first First addressed attempt
+     * @param string $second Later attempt, whose report may arrive first
+     * @param bool $held Whether the first local agent needs a start hold
+     */
+    #[TestWith(['healthy', 'hosted', false], 'two workers report in reverse order')]
+    #[TestWith(['healthy', 'hosted', true], 'held first agent reports after the second worker')]
+    #[TestWith(['healthy', 'unreachable', true], 'refused peer port after a startup hold')]
+    #[TestWith(['healthy', 'absent', false], 'deferred peer refusal after worker acceptance')]
+    #[TestWith(['absent', 'healthy', false], 'deferred peer refusal before worker acceptance')]
+    #[TestWith(['full', 'healthy', false], 'worker refuses before another worker accepts')]
+    #[TestWith(['healthy', 'full', true], 'worker refuses after another agent parks')]
+    #[TestWith(['healthy', 'full-hold', false], 'startup hold refuses after another worker accepts')]
+    #[TestWith(['full', 'absent', false], 'no accepted candidate keeps the first refusal')]
+    #[TestWith(['absent', 'full', false], 'first refusal arrives on the peer callback turn')]
+    public function testOnlyTheFirstAcceptedAttemptCanReport(string $first, string $second, bool $held): void
+    {
+        $this->network->registerMaster('b', $this->master);
+        $slots = [];
+        foreach (array_unique([$first, $second]) as $agent) {
+            $remote = in_array($agent, ['unreachable', 'absent'], true);
+            if (!$remote) {
+                $this->network->within('b', fn () => $this->workers->requestStart($agent));
+            }
+            if (!$remote && $agent !== 'full-hold' && !($held && $agent === $first)) {
+                $this->report(new WorkerAgentStartedDTO($agent, $agent));
+                $this->dispatch();
+                self::assertTrue($this->master->getAgentManagerDaemon()->isAgentStarted($agent));
+            }
+            if ($agent === 'full' || $agent === 'full-hold') {
+                for ($i = 0; $i < AgentSignalHolds::MAX_HELD_PER_AGENT; ++$i) {
+                    $slots[] = $this->master->agentSignalHolds()->reserveSlot($agent);
+                }
+            }
+        }
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        try {
+            $this->network->within('b', function () use ($sender, $first, $second): void {
+                $router = Hilos::$sr = new WorkerOutcomeCallbackRouter();
+                if ($second === 'unreachable') {
+                    $mesh = $this->createMock(AgentSignalMesh::class);
+                    $mesh->expects(self::once())->method('sendSignalToNode')->willReturn(false);
+                    $this->master->mesh = $mesh;
+                }
+                foreach ([$first, $second] as $agent) {
+                    $router->targets[] = in_array($agent, ['unreachable', 'absent'], true)
+                        ? new RemoteAgentDestination('missing', $agent) : new AgentDestination($agent);
+                }
+                $sender->queue('fanout', new AgentSignalData(new SignalData()), reportDone: true, throughWire: true);
+                $this->master->dispatch();
+            });
+            $replacement = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon(), workerIndex: 24);
+            $this->network->run();
+            $messages = [];
+            while ($this->client->hasPendingWrite()) {
+                array_push($messages, ...$this->agentMessages());
+            }
+            if ($held) {
+                $this->report(new WorkerAgentStartedDTO($first, $first));
+                $this->dispatch();
+                $messages[] = $this->readAgentMessage();
+            }
+            $byAgent = array_column($messages, 'deliveryId', 'agentId');
+            $delivered = array_values(array_intersect([$first, $second], ['healthy', 'hosted']));
+            self::assertEqualsCanonicalizing($delivered, array_keys($byAgent));
+            foreach (array_reverse($delivered) as $agent) {
+                self::assertSame([], $sender->frames());
+                $this->report(new WorkerAgentSignalOutcomeDTO($byAgent[$agent], DeliveryOutcome::Done));
+            }
+            $winner = $delivered[0] ?? $first;
+            $outcome = $delivered !== [] ? DeliveryOutcome::Done : ($first === 'absent' ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Refused);
+            self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', $winner, 1, $outcome,
+                $outcome === DeliveryOutcome::Refused ? new DeliveryRefusal(DeliveryRefusalReason::HoldFull) : null)], $sender->frames());
+            self::assertSame([], $replacement->frames());
+        } finally {
+            foreach ($slots as $slot) {
+                $slot->release();
+            }
+        }
+    }
+
+    public function testSecondPlacementFailureLeavesTheFirstStartupHoldInCharge(): void
+    {
+        $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender): void {
+            $router = Hilos::$sr = new WorkerOutcomeRouteRouter();
+            $router->targets = [new AgentDestination('healthy'), new AgentDestination('hosted')];
+            $placement = $this->createStub(WorkerPlacement::class);
+            $placement->method('locate')->willReturnCallback(static fn (string $agent): AgentLocation =>
+                $agent === 'hosted' ? throw new EnvException('Second placement unavailable') : AgentLocation::here());
+            Hilos::$cluster->registerWorkerPlacement($placement);
+            $sender->queue('fanout', new AgentSignalData(new SignalData()), reportDone: true, throughWire: true);
+            try {
+                $this->master->dispatch();
+                self::fail('The second placement must reach the dispatch guard');
+            } catch (EnvException $raised) {
+                self::assertSame('Second placement unavailable', $raised->getMessage());
+            }
+        });
+        self::assertSame([], $sender->frames());
+        self::assertTrue($this->master->agentSignalHolds()->hasAgentCandidates('healthy'));
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $message = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', 'healthy', 1, DeliveryOutcome::Done)],
+            $sender->frames());
+    }
+
+    /** @param bool $reportDone Whether the original worker requests a success report */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTwoAcceptedDeliveriesToTheSameAddressKeepTheirSeparateReports(bool $reportDone): void
+    {
+        $this->startHost();
+        $this->dispatch();
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $reportDone): void {
+            $router = Hilos::$sr = new WorkerOutcomeCallbackRouter();
+            $router->targets = [new AgentDestination('hosted'), new AgentDestination('hosted')];
+            $sender->queue('fanout', new AgentSignalData(new SignalData()), $reportDone, throughWire: true);
+            $this->master->dispatch();
+        });
+        $messages = [];
+        while ($this->client->hasPendingWrite()) {
+            array_push($messages, ...$this->agentMessages());
+        }
+        self::assertSame(['hosted', 'hosted'], array_column($messages, 'agentId'));
+        self::assertNotSame($messages[0]->deliveryId, $messages[1]->deliveryId);
+        $this->report(new WorkerAgentSignalOutcomeDTO($messages[1]->deliveryId, DeliveryOutcome::Refused, DeliveryRefusalReason::HandlerFailed));
+        self::assertSame([], $sender->frames());
+        $this->report(new WorkerAgentSignalOutcomeDTO($messages[0]->deliveryId, DeliveryOutcome::Done));
+        $done = new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', 'hosted', 1, DeliveryOutcome::Done);
+        self::assertEquals($reportDone ? [$done] : [], $sender->frames());
+        self::assertSame(['refused', 'done'], array_column($this->workers->outcomes, 3));
+    }
+
+    public function testTheReparkedFirstAttemptKeepsTheOutcomeWhileTheSecondWorkerReports(): void
+    {
+        $this->startHost();
+        $this->dispatch();
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $holds = $this->master->agentSignalHolds();
+        $placement = $this->createStub(WorkerPlacement::class);
+        $placement->method('locate')->willReturnCallback(static fn (string $agent): AgentLocation =>
+            $agent === 'policy' ? AgentLocation::unknown() : AgentLocation::here());
+        $this->network->within('b', function () use ($sender, $placement): void {
+            Hilos::$cluster->registerWorkerPlacement($placement);
+            $router = Hilos::$sr = new WorkerOutcomeRouteRouter();
+            $router->targets = [new AgentDestination('policy'), new AgentDestination('hosted')];
+            $sender->queue('fanout', new AgentSignalData(new SignalData()), reportDone: true, throughWire: true);
+            $this->master->dispatch();
+        });
+        self::assertSame(1, $holds->getParkedCount());
+        $id = $holds->getWatermark();
+        $original = $holds->get($id)->parked;
+        $holds->release($id);
+        $this->dispatch();
+        self::assertTrue($holds->get($id)->isParked());
+        self::assertNotSame($original, $holds->get($id)->parked);
+        $message = $this->readAgentMessage();
+        self::assertSame('hosted', $message->agentId);
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertSame([], $sender->frames());
+        $this->network->within('b', fn () => SignalDispatcherFixture::owner($this->master)->discard());
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', 'policy', 1, DeliveryOutcome::NotDelivered)],
+            $sender->frames());
+    }
+
+    /** @param string $failure Stage at which the second agent fails */
+    #[TestWith(['admission'])]
+    #[TestWith(['start'])]
+    #[TestWith(['shutdown'])]
+    #[TestWith(['shutdown-hold'])]
+    #[TestWith(['packing'])]
+    #[TestWith(['freeze-absent'])]
+    #[TestWith(['freeze-unlinked'])]
+    public function testTheSecondFailureCannotPublishForAnAcceptedHold(string $failure): void
+    {
+        $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+        if ($failure === 'packing' || $failure === 'admission') {
+            $this->startHost();
+            $this->dispatch();
+        }
+        if ($failure === 'start' || $failure === 'shutdown') {
+            $this->workers->refuseRtClaim('hosted', null);
+        }
+        if ($failure === 'freeze-unlinked') {
+            $roster = $this->master->getAgentManagerDaemon();
+            $roster->addAgent('hosted', $this->createStub(AgentDaemonInterface::class), $this->client->getWorkerIndex(), false);
+        }
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', function () use ($sender, $failure): void {
+            $router = Hilos::$sr = new WorkerOutcomeRouteRouter();
+            $router->targets = [new AgentDestination('healthy'), $failure === 'shutdown-hold'
+                ? new UnknownAgentDestination('hosted') : new AgentDestination('hosted')];
+            $this->master->dispatch();
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $state = $dispatcher->signalDispatchState();
+            $sender->queue('fanout', new AgentSignalData(new SignalPackingTestPayload()), reportDone: true, throughWire: true);
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            while (!$this->master->agentSignalHolds()->hasAgentCandidates('healthy')) {
+                $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+                self::assertNotNull($state->active);
+            }
+            self::assertSame([], $sender->frames());
+            if ($failure === 'shutdown') {
+                new ReflectionProperty(DaemonManager::class, 'shouldExit')->setValue($this->master, true);
+            } elseif ($failure === 'shutdown-hold') {
+                $dispatcher->beginShutdown();
+            } elseif ($failure === 'admission') {
+                $this->workers->atSignalAdmission = static fn () => throw new EventLoopException('Second IPC unavailable');
+            } elseif ($failure === 'packing') {
+                $state->active->getSignal()->data->data->packingFrame = true;
+            } elseif (str_starts_with($failure, 'freeze-')) {
+                Hilos::$rt = new class extends RtContext {
+                    public function configure(): void
+                    {
+                    }
+                };
+                Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
+                    StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVE,
+                    StateProtectedModeRuntime::initiatorAgentType => 'healthy',
+                    StateProtectedModeRuntime::passHashes => [],
+                    StateProtectedModeRuntime::admittedSessionTokenHashes => [],
+                    StateProtectedModeRuntime::circleSessionTokenHashes => [],
+                    StateProtectedModeRuntime::circleNamedCount => 0,
+                    StateProtectedModeRuntime::enteredFromBrowser => false,
+                ]));
+            }
+            $payload = $state->active->getSignal()->data->data;
+            try {
+                while ($state->active !== null) {
+                    $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+                }
+            } finally {
+                $payload->packingFrame = false;
+                $this->workers->atSignalAdmission = null;
+                new ReflectionProperty(DaemonManager::class, 'shouldExit')->setValue($this->master, false);
+            }
+        });
+        self::assertSame([], $sender->frames());
+        if ($failure === 'shutdown-hold') {
+            $this->dispatch();
+            $outcome = DeliveryOutcome::NotDelivered;
+        } else {
+            $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+            $this->dispatch();
+            $message = $this->readAgentMessage();
+            self::assertSame('healthy', $message->agentId);
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+            $outcome = DeliveryOutcome::Done;
+        }
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'fanout', 'healthy', 1, $outcome)], $sender->frames());
+    }
+
+    /** @param string $stage Last fact known by the transport at final departure */
+    #[TestWith(['local-written'])]
+    #[TestWith(['local-unwritten'])]
+    #[TestWith(['local-recovery'])]
+    #[TestWith(['peer-written'])]
+    #[TestWith(['peer-unwritten'])]
+    #[TestWith(['peer-decided'])]
+    public function testFinalDepartureReportsTheLastTransportFact(string $stage): void
+    {
+        $this->dispatch();
+        if (str_starts_with($stage, 'peer')) {
+            $this->network->registerMaster('b', $this->master);
+            $this->placeOnNode('a');
+            $this->pipe->hold('b');
+            if ($stage === 'peer-unwritten') {
+                $this->pipe->cut();
+                $this->network->run();
+            }
+        } else {
+            $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+            $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+            $this->agentMessages();
+            if ($stage === 'local-recovery') {
+                $this->client->epochUs = 100_000_000;
+                $this->report(new WorkerLongOperationDTO('healthy', 'copy', 2));
+            }
+        }
+        $this->report(new WorkerAgentMessageDTO('hosted:3', new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'hosted', '3'), new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('independent'),
+            new AgentSignalData(new SignalData()),
+        ), 37, true));
+        $this->dispatch();
+        if ($stage === 'local-written') {
+            $message = $this->readAgentMessage();
+            self::assertNotNull($message->deliveryId);
+        } elseif ($stage === 'peer-decided') {
+            $server = $this->network->server('b');
+            $session = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($server)['a'];
+            $answer = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Refused, DeliveryRefusalReason::Busy, until: 140_000);
+            $server->receiveRequestOutcome($session, $answer);
+        }
+        $warnings = $this->logDuring(fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'retireNativeOwners')->invoke($this->master)));
+        $outcome = match ($stage) {
+            'local-written', 'peer-written' => DeliveryOutcome::Unknown,
+            'peer-decided' => DeliveryOutcome::Refused,
+            default => DeliveryOutcome::NotDelivered,
+        };
+        $frame = new DaemonAgentSignalOutcomeDTO('hosted:3', 'independent', 'healthy', 37, $outcome,
+            $stage === 'peer-decided' ? new DeliveryRefusal(DeliveryRefusalReason::Busy, 140_000) : null);
+        $reports = array_values(array_filter($warnings, static fn (string $line): bool => str_contains($line, '[sendId=')));
+        self::assertCount(1, $reports);
+        self::assertMatchesRegularExpression('/WARNING.*\[sendId=37\] \[agentId=hosted:3\] ' . preg_quote($frame->describe(), '/') . '$/',
+            $reports[0]);
+    }
+
+    /** @param int $failedAppends Number of consecutive outcome writes the log cannot accept */
+    #[TestWith([1])]
+    #[TestWith([2])]
+    public function testPeerRetirementFinishesOpenSendsAfterADecidedOutcomeCannotBeLogged(int $failedAppends): void
+    {
+        $this->dispatch();
+        $this->network->registerMaster('b', $this->master);
+        $this->placeOnNode('a');
+        $this->pipe->hold('b');
+        $signal = new SignalDTO(new SignalSource(SignalSource::AGENT, 'hosted', '3'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('independent'), new AgentSignalData(new SignalData()));
+        $lastId = 37 + $failedAppends;
+        foreach (range(37, $lastId) as $id) {
+            $this->report(new WorkerAgentMessageDTO('hosted:3', $signal, $id, true));
+        }
+        $this->dispatch();
+        $server = $this->network->server('b');
+        $sessions = new ReflectionProperty(PeerServer::class, 'sessions');
+        $session = $sessions->getValue($server)['a'];
+        $server->receiveRequestOutcome($session, new PeerRequestOutcomeDTO(1, DeliveryOutcome::Refused, DeliveryRefusalReason::Busy, until: 140_000));
+        $warnings = $this->logDuring(function () use ($failedAppends, $sessions, $server): void {
+            $workingLog = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+            Logger::setLogFile(__FILE__ . '/peer.log');
+            $errors = [];
+            set_error_handler(static function (
+                int $severity, string $message, string $file, int $line,
+            ) use (&$errors, $failedAppends, $workingLog): void {
+                self::assertStringContainsString('file_put_contents', $message);
+                $error = new ErrorException($message, 0, $severity, $file, $line);
+                $errors[] = $error;
+                if (count($errors) === $failedAppends) {
+                    Logger::setLogFile($workingLog);
+                }
+                throw $error;
+            }, E_WARNING);
+            try {
+                $this->network->within('b', fn () => new ReflectionMethod(DaemonManager::class, 'retireNativeOwners')->invoke($this->master));
+                self::fail('Expected the first outcome append failure');
+            } catch (ErrorException $failure) {
+                self::assertSame($errors[0], $failure);
+            } finally {
+                restore_error_handler();
+            }
+            self::assertCount($failedAppends, $errors);
+            self::assertSame([], $sessions->getValue($server));
+            $this->network->within('b', $server->finishPeerCleanup(...));
+        });
+        self::assertCount(1, $warnings);
+        self::assertMatchesRegularExpression("/WARNING.*\[sendId={$lastId}\] \[agentId=hosted:3\] Signal independent to healthy: unknown$/",
+            $warnings[0]);
+    }
+
+    /** @param bool $held Whether a placement hold or the destination worker takes the send */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testDiscardingTheOrdinaryCursorAfterHandoffLeavesTheOutcomeWithItsOwner(bool $held): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        if ($held) {
+            $unknown = $this->createStub(WorkerPlacement::class);
+            $unknown->method('locate')->willReturn(AgentLocation::unknown());
+            $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($unknown));
+        } else {
+            $this->network->within('b', fn () => $this->workers->requestStart('healthy'));
+            $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        }
+        $dispatcher = SignalDispatcherFixture::owner($this->master);
+        $this->network->within('b', function () use ($sender, $dispatcher): void {
+            Hilos::$sr = new class extends IndexedSendTestRouter {
+                protected function additionalDestinations(SignalDTO $signal): array
+                {
+                    return [new WebSocketDestination('kitchen-tab')];
+                }
+            };
+            $this->master->dispatch();
+            $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true);
+            $state = $dispatcher->signalDispatchState();
+            $advance = new ReflectionMethod($dispatcher, 'advanceOrdinarySignal');
+            do {
+                $advance->invoke($dispatcher, $this->workers, null, null, null, null);
+                self::assertNotNull($state->active);
+            } while ($state->active->phase !== SignalDispatchPhase::Terminal);
+            $dispatcher->discardState();
+        });
+        self::assertSame([], $sender->frames());
+        if ($held) {
+            $this->network->within('b', $dispatcher->discard(...));
+        } else {
+            $message = $this->readAgentMessage();
+            $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        }
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1,
+            $held ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Done)], $sender->frames());
+    }
+
+    /** @param string $phase State of the original hold when the shutdown ceiling is reached */
+    #[TestWith(['blocked'])]
+    #[TestWith(['released'])]
+    #[TestWith(['active'])]
+    public function testFinalShutdownAnswersAnUnwrittenPlacementHold(string $phase): void
+    {
+        $unknown = $this->createStub(WorkerPlacement::class);
+        $unknown->method('locate')->willReturn(AgentLocation::unknown());
+        $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($unknown));
+        $this->report(new WorkerAgentMessageDTO('healthy', new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'healthy'), new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('indexed-note'),
+            new AgentSignalData(new SignalData(['room' => 'kitchen'])),
+        ), 1, true));
+        $this->dispatch();
+        $holds = $this->master->agentSignalHolds();
+        self::assertSame(1, $holds->getParkedCount());
+        $id = $holds->getWatermark();
+        if ($phase !== 'blocked') {
+            $holds->release($id);
+        }
+        if ($phase === 'active') {
+            $dispatcher = SignalDispatcherFixture::owner($this->master);
+            $release = new ReflectionMethod($dispatcher, 'createReleasedAgentDispatch')->invoke($dispatcher, $holds->get($id), $this->workers, null);
+            $dispatcher->signalDispatchState()->released = $release;
+            $holds->begin($id, $release);
+        }
+        $this->master->handleShutdown();
+        new ReflectionProperty(DaemonManager::class, 'shutdownStartTime')->setValue($this->master, microtime(true));
+        $this->network->within('b', fn () => new ReflectionMethod(DaemonManager::class, 'initiateShutdown')->invoke($this->master));
+        self::assertTrue(SignalDispatcherFixture::owner($this->master)->hasPendingShutdownHolds());
+        new ReflectionProperty(DaemonManager::class, 'shutdownDeadline')->setValue($this->master, 0.0);
+        self::assertFalse(new ReflectionMethod(DaemonManager::class, 'shouldContinueRunning')->invoke($this->master));
+        $warnings = $this->logDuring(fn () => $this->network->within('b', fn () =>
+            new ReflectionMethod(DaemonManager::class, 'retireNativeOwners')->invoke($this->master)));
+        self::assertFalse($holds->hasAgentCandidates('healthy:kitchen'));
+        self::assertNull($this->client->getSocket());
+        self::assertSame('', socket_read($this->workerEnd, 8192));
+        $outcome = new DaemonAgentSignalOutcomeDTO('healthy', 'indexed-note', 'healthy:kitchen', 1, DeliveryOutcome::NotDelivered);
+        self::assertCount(1, $warnings);
+        self::assertStringEndsWith($outcome->describe(), $warnings[0]);
+    }
+
+    /** @param bool $insideWorkerSelection Whether the exception reaches the local delivery catch */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAThrowAfterParkingLeavesTheSendingWorkerWaitingForRelease(bool $insideWorkerSelection): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData()), reportDone: true));
+        if ($insideWorkerSelection) {
+            $this->master->afterSignalPark = static fn () => throw new EventLoopException('Worker selection interrupted after parking');
+            $this->dispatch();
+            $this->master->afterSignalPark = null;
+        } else {
+            $failure = new RuntimeException('worker delivery interrupted after parking');
+            $this->master->afterAgentDelivery = static fn () => throw $failure;
+            try {
+                $this->dispatch();
+                self::fail('The dispatch must propagate the original delivery failure');
+            } catch (RuntimeException $caught) {
+                self::assertSame($failure, $caught);
+            }
+        }
+        self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
+        self::assertSame([], $sender->frames());
+        $this->master->afterAgentDelivery = null;
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $this->dispatch();
+        $message = $this->readAgentMessage();
+        $this->report(new WorkerAgentSignalOutcomeDTO($message->deliveryId, DeliveryOutcome::Done));
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, DeliveryOutcome::Done,
+        )], $sender->frames());
+        self::assertSame(0, $this->master->agentSignalHolds()->getParkedCount());
     }
 
     /** @param bool $release Whether the notification fails while parking a released hold again */
@@ -2131,11 +3586,12 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     }
 
     #[TestWith([DeliveryOutcome::Done])]
+    #[TestWith([DeliveryOutcome::Done, true])]
     #[TestWith([DeliveryOutcome::Refused])]
     #[TestWith([DeliveryOutcome::NotDelivered])]
     #[TestWith([DeliveryOutcome::Unknown])]
     #[TestWith([DeliveryOutcome::Expired])]
-    public function testOriginRoutesThePeerOutcomeToTheSenderOrMasterLog(DeliveryOutcome $outcome): void
+    public function testOriginRoutesThePeerOutcomeToTheOriginalWorker(DeliveryOutcome $outcome, bool $reportDone = false): void
     {
         $this->network->registerMaster('b', $this->master);
         $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
@@ -2144,6 +3600,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             static function (
                 string $agent, ?string $index, SignalDTO $signal, bool $relay, bool $upload, PeerRequestReply $reply,
             ) use ($outcome): void {
+                self::assertNull($signal->localSend);
                 match ($outcome) {
                     DeliveryOutcome::Done => $reply->done(),
                     DeliveryOutcome::Refused => $reply->refuse(DeliveryRefusalReason::Busy, 140_000),
@@ -2154,47 +3611,162 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             },
         );
         $this->network->within('a', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
-        $placement = $this->createStub(WorkerPlacement::class);
-        $placement->method('locate')->willReturn(AgentLocation::onNode('a'));
-        $this->network->within('b', static function () use ($placement): void {
-            Hilos::$cluster->registerWorkerPlacement($placement);
-            Hilos::$sr->queueSignal(
-                new SignalSource(SignalSource::AGENT, LocalSignalRefusalTestSender::TYPE, LocalSignalRefusalTestSender::INDEX),
-                new SignalType(SignalTypeConstants::AGENT_SIGNAL), new SignalName('independent'), new AgentSignalData(new SignalData()),
-            );
-        });
-        $previousFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
-        $previousLevel = Logger::writeLevel();
-        $log = tempnam(sys_get_temp_dir(), 'peer-signal');
-        self::assertIsString($log);
-        Logger::setLogFile($log);
-        Logger::setWriteLevel(LogLevel::Warning);
-        try {
+        $this->placeOnNode('a');
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData()), $reportDone));
+        $replacement = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon(), workerIndex: 24);
+        $warnings = $this->logDuring(function () use ($sender): void {
             $this->dispatch();
             self::assertSame([], $sender->frames());
             $this->network->run();
-            $warnings = file($log, FILE_IGNORE_NEW_LINES);
-            if ($outcome === DeliveryOutcome::Refused) {
-                self::assertEquals([new DaemonAgentSignalOutcomeDTO(
-                    LocalSignalRefusalTestSender::ID, 'independent', 'healthy', new DeliveryRefusal(DeliveryRefusalReason::Busy, 140_000),
-                )], $sender->frames());
-                self::assertSame([], $warnings);
-            } elseif ($outcome === DeliveryOutcome::Done) {
+        });
+        self::assertSame([], $warnings);
+        self::assertSame([], $replacement->frames());
+        $expected = $outcome === DeliveryOutcome::Done && !$reportDone ? [] : [new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, $outcome,
+            $outcome === DeliveryOutcome::Refused ? new DeliveryRefusal(DeliveryRefusalReason::Busy, 140_000) : null,
+        )];
+        self::assertEquals($expected, $sender->frames());
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testRequestWithoutASessionLogsOnceWhenItsOriginCannotReceiveTheOutcome(bool $agentSender): void
+    {
+        $this->network->registerMaster('b', $this->master);
+        $this->placeOnNode('absent');
+        $roster = $this->master->getAgentManagerDaemon();
+        $sender = new LocalSignalRefusalTestSender($this->workers, $roster);
+        $warnings = $this->logDuring(function () use ($agentSender, $sender, $roster): void {
+            if ($agentSender) {
+                $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData())));
+                $this->dispatch();
                 self::assertSame([], $sender->frames());
-                self::assertSame([], $warnings);
+                $roster->getAgent(LocalSignalRefusalTestSender::ID)->getWorkerClient()->markShouldClose();
             } else {
-                self::assertSame([], $sender->frames());
-                self::assertCount(1, $warnings);
-                self::assertStringEndsWith("Peer signal independent from unit-origin:3 to healthy on node a: {$outcome->value}", $warnings[0]);
+                $this->network->within('b', fn () => $this->master->sendToAgent('healthy', null, 'independent', new SignalData()));
             }
-        } finally {
-            Logger::setWriteLevel($previousLevel);
-            Logger::resetLogFile();
-            if ($previousFile !== null) {
-                Logger::setLogFile($previousFile);
-            }
-            unlink($log);
+            $this->network->run();
+        });
+        self::assertSame([], $sender->frames());
+        self::assertCount(1, $warnings);
+        self::assertStringEndsWith($agentSender ? 'Signal independent to healthy: not_delivered'
+            : 'Peer signal independent from daemon to healthy on node absent: not_delivered', $warnings[0]);
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAnUnreachablePeerBeforeRequestAdmissionAnswersTheSender(bool $hasMesh): void
+    {
+        $this->placeOnNode('a');
+        if ($hasMesh) {
+            $mesh = $this->createMock(AgentSignalMesh::class);
+            $mesh->expects(self::once())->method('sendSignalToNode')
+                ->with('a', 'healthy', null, self::isInstanceOf(SignalDTO::class), false, self::isInstanceOf(Closure::class))
+                ->willReturn(false);
+            $this->master->mesh = $mesh;
         }
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData())));
+        self::assertSame([], $this->logDuring($this->dispatch(...)));
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, DeliveryOutcome::NotDelivered,
+        )], $sender->frames());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testAnUnconfirmedPeerSendHasNoCallbackOrSenderOutcome(bool $hasMesh): void
+    {
+        $this->placeOnNode('a');
+        if ($hasMesh) {
+            $mesh = $this->createMock(AgentSignalMesh::class);
+            $mesh->expects(self::once())->method('sendSignalToNode')->with('a', 'healthy', null, self::isInstanceOf(SignalDTO::class), false, null)
+                ->willReturn(false);
+            $this->master->mesh = $mesh;
+        }
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $progress = new class extends SignalData implements UnconfirmedSignalData {};
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData($progress),
+            delivery: SignalDelivery::Unconfirmed));
+        $lines = $this->logDuring($this->dispatch(...), LogLevel::Debug);
+        $drops = array_values(array_filter($lines, static fn (string $line): bool => str_contains($line, 'Peer signal dropped:')));
+        self::assertCount(1, $drops);
+        self::assertStringContainsString('DEBUG', $drops[0]);
+        self::assertStringEndsWith($hasMesh ? 'peer send refused' : 'no peer server', $drops[0]);
+        self::assertSame([], $sender->frames());
+    }
+
+    public function testWorkerSendNumbersSurviveMixedLocalDelivery(): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', static function () use ($sender): void {
+            $sender->queue('independent', new AgentSignalData(new SignalData(['step' => 1])), reportDone: true, throughWire: true);
+            $sender->queue('independent', new AgentSignalData(new SilentWorkerProgress('middle')), throughWire: true,
+                delivery: SignalDelivery::Unconfirmed);
+            $sender->queue('independent', new AgentSignalData(new SignalData(['step' => 3])), reportDone: true, throughWire: true);
+        });
+        $this->dispatch();
+        $this->report(new WorkerAgentStartedDTO('healthy', 'healthy'));
+        $messages = [];
+        for ($turn = 0; $turn < 4; ++$turn) {
+            $this->dispatch();
+            array_push($messages, ...$this->agentMessages());
+        }
+        self::assertSame([['step' => 1], ['systemName' => 'middle'], ['step' => 3]], array_map(
+            static fn ($message) => $message->signal->data->data->toArray(), $messages,
+        ));
+        self::assertSame([1, null, 2], array_column($messages, 'deliveryId'));
+        $this->report(new WorkerAgentSignalOutcomeDTO(1, DeliveryOutcome::Done), new WorkerAgentSignalOutcomeDTO(2, DeliveryOutcome::Done));
+        self::assertSame([1, 3], array_column($sender->frames(), 'sendId'));
+    }
+
+    #[TestWith(['hold_full'])]
+    #[TestWith(['start_refused'])]
+    #[TestWith(['no_agent'])]
+    public function testLocalUnconfirmedRefusalWritesDebugAndLeavesTheSenderSilent(string $reason): void
+    {
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $slots = [];
+        if ($reason === 'hold_full') {
+            for ($i = 0; $i < AgentSignalHolds::MAX_HELD_PER_AGENT; ++$i) {
+                $slots[] = $this->master->agentSignalHolds()->reserveSlot('healthy');
+            }
+        }
+        try {
+            $name = $reason === 'no_agent' ? 'unrouted' : 'independent';
+            $lines = $this->logDuring(function () use ($sender, $name, $reason): void {
+                $this->network->within('b', static fn () => $sender->queue($name, new AgentSignalData(new SilentWorkerProgress('progress')),
+                    throughWire: true, delivery: SignalDelivery::Unconfirmed));
+                $this->dispatch();
+                if ($reason === 'start_refused') {
+                    self::assertSame(1, $this->master->agentSignalHolds()->getParkedCount());
+                    $this->report(new WorkerAgentStartFailedDTO('healthy', 'healthy', reason: 'unavailable'));
+                    $this->dispatch();
+                }
+            }, LogLevel::Debug);
+            $refusals = array_values(array_filter($lines, static fn (string $line): bool => str_contains($line, $name)));
+            self::assertCount(1, $refusals);
+            self::assertStringContainsString('DEBUG', $refusals[0]);
+            self::assertStringEndsWith('refused: ' . $reason, $refusals[0]);
+            self::assertSame([], $sender->frames());
+            self::assertSame([], $this->agentMessages());
+        } finally {
+            foreach ($slots as $slot) {
+                $slot->release();
+            }
+        }
+    }
+
+    public function testShutdownBeforeWorkerAdmissionReturnsNotDeliveredToTheSendingAgent(): void
+    {
+        $this->workers->refuseRtClaim('healthy', null);
+        new ReflectionProperty(DaemonManager::class, 'shouldExit')->setValue($this->master, true);
+        $sender = new LocalSignalRefusalTestSender($this->workers, $this->master->getAgentManagerDaemon());
+        $this->network->within('b', static fn () => $sender->queue('independent', new AgentSignalData(new SignalData())));
+        $this->dispatch();
+        self::assertEquals([new DaemonAgentSignalOutcomeDTO(
+            LocalSignalRefusalTestSender::ID, 'independent', 'healthy', 1, DeliveryOutcome::NotDelivered,
+        )], $sender->frames());
     }
 
     #[TestWith([false, false])]
@@ -2280,6 +3852,40 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             self::assertSame([], $this->outcomes());
         }
         self::assertSame([], $this->agentMessages());
+    }
+
+    /** @param string $node Destination observed by the sender on B */
+    private function placeOnNode(string $node): void
+    {
+        $placement = $this->createStub(WorkerPlacement::class);
+        $placement->method('locate')->willReturn(AgentLocation::onNode($node));
+        $this->network->within('b', static fn () => Hilos::$cluster->registerWorkerPlacement($placement));
+    }
+
+    /**
+     * @param Closure(): void $run Dispatch and peer turns under observation
+     * @param LogLevel $level Lowest severity included in the observed log
+     * @return list<string> Lines written during those turns
+     */
+    private function logDuring(Closure $run, LogLevel $level = LogLevel::Warning): array
+    {
+        $previousFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+        $previousLevel = Logger::writeLevel();
+        $log = tempnam(sys_get_temp_dir(), 'peer-signal');
+        self::assertIsString($log);
+        Logger::setLogFile($log);
+        Logger::setWriteLevel($level);
+        try {
+            $run();
+            return file($log, FILE_IGNORE_NEW_LINES);
+        } finally {
+            Logger::setWriteLevel($previousLevel);
+            Logger::resetLogFile();
+            if ($previousFile !== null) {
+                Logger::setLogFile($previousFile);
+            }
+            unlink($log);
+        }
     }
 
     /** @return array{FakePlacementMesh, ClusterPlacement, SignalDispatcher, AgentSignalHolds, PeerRequestOutcomeDTO} */
@@ -2446,5 +4052,63 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             }
         }
         return $messages;
+    }
+}
+
+/** A payload read on worker IPC and during routing before the outbound serializer becomes unavailable. */
+final class SignalPackingTestPayload extends SignalData
+{
+    public bool $packingFrame = false;
+
+    public function toArray(): array
+    {
+        if ($this->packingFrame) {
+            throw new RuntimeException('Payload serialization unavailable');
+        }
+        return parent::toArray();
+    }
+}
+
+/** A project whose additional contributor can fail after the declared route resolves. */
+class IndexedSendTestRouter extends SignalRouter
+{
+    public ?EnvException $failure = null;
+
+    protected function hilosClass(): string
+    {
+        return SilentWorkerTestHilos::class;
+    }
+
+    protected function additionalDestinations(SignalDTO $signal): array
+    {
+        if ($this->failure !== null) {
+            $failure = $this->failure;
+            $this->failure = null;
+            throw $failure;
+        }
+        return [];
+    }
+}
+
+/** A project contributing the test's ordered agent and browser destinations. */
+class WorkerOutcomeRouteRouter extends IndexedSendTestRouter
+{
+    /** @var list<Destination> Ordered destinations of the fanout signal */
+    public array $targets = [];
+
+    protected function additionalDestinations(SignalDTO $signal): array
+    {
+        return $signal->signalName->getName() === 'fanout' ? $this->targets : [];
+    }
+}
+
+/** Exercises the project's whole-route callback, including duplicate physical destinations. */
+final class WorkerOutcomeCallbackRouter extends WorkerOutcomeRouteRouter
+{
+    protected const bool USE_DESTINATION_CALLBACK = true;
+
+    public function getDestinations(SignalDTO $signal): array
+    {
+        return $signal->signalName->getName() === 'fanout' ? $this->targets : parent::getDestinations($signal);
     }
 }

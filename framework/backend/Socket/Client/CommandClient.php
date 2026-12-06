@@ -33,6 +33,7 @@ use Hilos\HilosException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\Client\Interface\CommandClientInterface;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\CommandReplyOrigins;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Command\TestOnlyCommandRegistry;
 use Hilos\Socket\Server\CommandServer;
@@ -47,8 +48,8 @@ use Random\RandomException;
  *
  * Parses newline-delimited JSON {@see CommandRequestDTO} messages from the CLI.
  * The built-in `ping` is answered SYNCHRONOUSLY in the master (a transport health
- * check). Any other command is PARKED in the {@see CommandServer} by correlation
- * id and routed to its owning agent as a COMMAND_REQUEST signal; the daemon writes
+ * check). An agent-owned command parks in the {@see CommandServer} under a fresh
+ * attempt id and reaches its owning agent as a COMMAND_REQUEST. The daemon writes
  * the agent's COMMAND_REPLY back here through {@see writeReply()} once it arrives.
  * A held request that gets no reply within {@see CommandChannelWindows::CHANNEL_HELD_SECONDS}
  * is failed. That is the OUTERMOST of the channel's three nested windows, and nothing is meant
@@ -69,6 +70,8 @@ class CommandClient extends AbstractClient implements CommandClientInterface
 
     /** @var ?string Correlation id of the request held awaiting an agent reply, or null when not held */
     private ?string $heldCorrelationId = null;
+
+    private ?string $heldAttemptId = null;
 
     /** @var float Monotonic seconds when the held request began */
     private float $heldSince = 0.0;
@@ -135,6 +138,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         $this->queueWrite($reply->toJson() . "\n");
         $wasHeld = $this->heldCorrelationId !== null;
         $this->heldCorrelationId = null;
+        $this->heldAttemptId = null;
         $this->heldCommand = '';
         $this->heldDeadline = null;
         $this->heldTimer?->armAt(null);
@@ -163,7 +167,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
             // The outermost window, which nothing is meant to reach: whatever the request was
             // routed to neither answered nor refused inside its own window.
             Logger::warning("Command channel: gave up holding {$this->traceOfHeldRequest()}");
-            $this->server->abandon($correlationId);
+            $this->abandonHeldRequest($correlationId);
             $this->writeReply(CommandReplyDTO::error($correlationId, 'Command timed out'));
         }
     }
@@ -183,7 +187,8 @@ class CommandClient extends AbstractClient implements CommandClientInterface
     {
         if ($this->heldCorrelationId !== null) {
             Logger::warning("Command channel: the caller left while holding {$this->traceOfHeldRequest()}");
-            $this->server->abandon($this->heldCorrelationId);
+            $this->abandonHeldRequest($this->heldCorrelationId);
+            $this->heldAttemptId = null;
             $this->heldCorrelationId = null;
             $this->heldCommand = '';
             $this->heldDeadline = null;
@@ -196,7 +201,7 @@ class CommandClient extends AbstractClient implements CommandClientInterface
      * @throws SocketException When the read buffer or JSON depth exceeds limits
      * @throws HilosException When a decoded command line refuses to become a DTO at all
      * @throws InvalidArgumentException When the parked request carries a command that cannot be named
-     * @throws RandomException When secure cron pause entropy cannot be obtained
+     * @throws RandomException When a cron pause or command parking identity cannot obtain entropy
      */
     protected function processReadBuffer(): void
     {
@@ -563,19 +568,34 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 return;
             }
 
-            // Async: park, then route to the owning agent; the reply returns via writeReply().
+            // Publish the exact socket address before the FIFO can wake a reader.
+            $nodeId = Hilos::$cluster?->isEnabled() === true ? Hilos::$cluster->localNodeId() : null;
+            $attemptId = CommandReplyOrigins::issueAttempt($nodeId);
+            $request = $request->withOriginNodeId($nodeId)->forAttempt($attemptId);
+            $source = $this->server->holdAttempt($attemptId, $this);
             $this->hold($request);
             Logger::info("Command channel: parked {$request->command} #{$request->correlationId} for its agent");
             Hilos::$sr->queueSignal(
-                signalSource: new SignalSource(SignalSource::DAEMON),
+                signalSource: $source,
                 signalType: new SignalType(SignalTypeConstants::COMMAND_REQUEST),
                 signalName: new SignalName($request->command),
-                signalData: $request->withOriginNodeId(
-                    Hilos::$cluster?->isEnabled() === true ? Hilos::$cluster->localNodeId() : null,
-                ),
+                signalData: $request,
             );
 
             return;
+        }
+    }
+
+    /**
+     * @param string $correlationId External identity of the caller leaving
+     * @throws EventLoopException When rearming remaining requests fails
+     */
+    private function abandonHeldRequest(string $correlationId): void
+    {
+        if ($this->heldAttemptId === null) {
+            $this->server->abandon($correlationId);
+        } else {
+            $this->server->abandonAttempt($correlationId, $this->heldAttemptId);
         }
     }
 
@@ -591,7 +611,10 @@ class CommandClient extends AbstractClient implements CommandClientInterface
         $this->heldSince = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $this->heldDeadline = $this->heldSince + CommandChannelWindows::CHANNEL_HELD_SECONDS;
         $this->heldCommand = $request->command;
-        $this->server->hold($request->correlationId, $this);
+        $this->heldAttemptId = $request->commandAttemptId;
+        if ($this->heldAttemptId === null) {
+            $this->server->hold($request->correlationId, $this);
+        }
         $this->heldTimer?->armAt($this->heldDeadline);
     }
 

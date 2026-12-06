@@ -2238,7 +2238,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
                     return;
                 }
-                $ask = new UserAdminCreateSignalData($data->correlationId, $session->token, $expired);
+                $ask = new UserAdminCreateSignalData($data->correlationId, $session->token, $expired, $data->commandAttemptId);
             }
         } catch (WiringRefusal $refusal) {
             // Answered rather than raised: the command socket parks its caller until a reply
@@ -2259,28 +2259,29 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         }
 
         if ($request !== null) {
-            $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_COMMAND, $request);
+            $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_COMMAND, $request, $data->commandAttemptId);
 
             return;
         }
 
         if ($ask !== null) {
             $this->adminCreateWaits()->park($ask, microtime(true));
-            $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_CREATE, $ask);
+            $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_CREATE, $ask, $data->commandAttemptId);
         }
     }
 
     /**
      * @param UserAdminCreateDoneSignalData $done Users library's creation outcome
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the command correlation id is empty
      */
-    private function finishAdminCreate(UserAdminCreateDoneSignalData $done): void
+    private function finishAdminCreate(UserAdminCreateDoneSignalData $done, ?string $attemptId): void
     {
         $ask = $done->request;
-        $waiting = $this->adminCreateWaits()->settle($ask) !== null;
+        $waiting = $this->adminCreateWaits()->settle($ask, $attemptId) !== null;
         if ($done->userId === null) {
             if ($waiting) {
-                $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $done->errorDetail ?? $done->error));
+                $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $done->errorDetail ?? $done->error)->forAttempt($attemptId));
             } else {
                 $this->logAgentError('Late administrator creation refusal: ' . ($done->errorDetail ?? $done->error));
             }
@@ -2296,7 +2297,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     : "User #{$done->userId} was created as an administrator,"
                         . ' but the session was signed in meanwhile and stays as it is';
                 if ($waiting) {
-                    $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $message));
+                    $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $message)->forAttempt($attemptId));
                 } else {
                     $this->logAgentError($message);
                 }
@@ -2310,13 +2311,13 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 $this->replyToCommand(CommandReplyDTO::error(
                     $ask->correlationId,
                     'This process does not read the sessions collection: ' . $refusal->getMessage(),
-                ));
+                )->forAttempt($attemptId));
             }
 
             return;
         } catch (Throwable $e) {
             if ($waiting) {
-                $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $e->getMessage()));
+                $this->replyToCommand(CommandReplyDTO::error($ask->correlationId, $e->getMessage())->forAttempt($attemptId));
             } else {
                 $this->logAgentError('Late administrator creation could not bind the session: ' . $e->getMessage());
             }
@@ -2330,7 +2331,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 AdminCommandConstants::FIELD_ADMIN => true,
                 AdminCommandConstants::FIELD_CREATED => true,
                 AdminCommandConstants::FIELD_EXPIRED => $ask->expired,
-            ]));
+            ])->forAttempt($attemptId));
         } else {
             $this->logAgentWarning("User #{$done->userId} was created as an administrator and bound after the command timed out");
         }
@@ -2347,7 +2348,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $this->replyToCommand(CommandReplyDTO::error(
                 $ask->correlationId,
                 "The users library did not answer within {$seconds}s, so the session was not bound; run the command again",
-            ));
+            )->forAttempt($ask->commandAttemptId));
         }
     }
 
@@ -2366,7 +2367,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      */
     protected function sweepForcePurges(float $now): void
     {
-        foreach ($this->forcePurgeWaits()->expired($now) as [$correlationId, $operationId]) {
+        foreach ($this->forcePurgeWaits()->expired($now) as [$correlationId, $operationId, $attemptId]) {
             try {
                 $operation = Hilos::$db->accountOperations[$operationId] ?? null;
                 $reply = $operation === null
@@ -2378,7 +2379,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             } catch (Throwable $e) {
                 $reply = CommandReplyDTO::error($correlationId, $e->getMessage());
             }
-            $this->replyToCommand($reply);
+            $this->replyToAccountOperationWait($reply, $attemptId);
         }
     }
 
@@ -2392,7 +2393,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      */
     protected function sweepAccountMergeCommands(float $now): void
     {
-        foreach ($this->accountMergeCommandWaits()->expired($now) as [$correlationId, $operationId]) {
+        foreach ($this->accountMergeCommandWaits()->expired($now) as [$correlationId, $operationId, $attemptId]) {
             try {
                 $operation = Hilos::$db->accountOperations->fresh($operationId);
                 $reply = $operation === null
@@ -2404,7 +2405,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             } catch (Throwable $failure) {
                 $reply = CommandReplyDTO::error($correlationId, $failure->getMessage());
             }
-            $this->replyToCommand($reply);
+            $this->replyToAccountOperationWait($reply, $attemptId);
         }
     }
 
@@ -2427,25 +2428,25 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             }
         } catch (WiringRefusal $refusal) {
             $this->logAgentError("Force purge could not read its erasure here: {$refusal->getMessage()}");
-            foreach ($this->forcePurgeWaits()->settle($operationId) as $correlationId) {
-                $this->replyToCommand(CommandReplyDTO::error($correlationId, $refusal->getMessage()));
+            foreach ($this->forcePurgeWaits()->settle($operationId) as [$correlationId, $attemptId]) {
+                $this->replyToAccountOperationWait(CommandReplyDTO::error($correlationId, $refusal->getMessage()), $attemptId);
             }
 
             return;
         } catch (Throwable $e) {
-            foreach ($this->forcePurgeWaits()->settle($operationId) as $correlationId) {
-                $this->replyToCommand(CommandReplyDTO::error($correlationId, $e->getMessage()));
+            foreach ($this->forcePurgeWaits()->settle($operationId) as [$correlationId, $attemptId]) {
+                $this->replyToAccountOperationWait(CommandReplyDTO::error($correlationId, $e->getMessage()), $attemptId);
             }
 
             return;
         }
-        foreach ($this->forcePurgeWaits()->settle($operationId) as $correlationId) {
+        foreach ($this->forcePurgeWaits()->settle($operationId) as [$correlationId, $attemptId]) {
             try {
                 $reply = ForcePurgeReply::of($correlationId, $operation);
             } catch (Throwable $e) {
                 $reply = CommandReplyDTO::error($correlationId, $e->getMessage());
             }
-            $this->replyToCommand($reply);
+            $this->replyToAccountOperationWait($reply, $attemptId);
         }
     }
 
@@ -2470,19 +2471,19 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $operation = $progress === null ? null : Hilos::$db->accountOperations->fresh($operationId);
         } catch (WiringRefusal $refusal) {
             $this->logAgentError("Account merge command could not read its merge here: {$refusal->getMessage()}");
-            foreach ($this->accountMergeCommandWaits()->settle($operationId) as $correlationId) {
-                $this->replyToCommand(CommandReplyDTO::error($correlationId, $refusal->getMessage()));
+            foreach ($this->accountMergeCommandWaits()->settle($operationId) as [$correlationId, $attemptId]) {
+                $this->replyToAccountOperationWait(CommandReplyDTO::error($correlationId, $refusal->getMessage()), $attemptId);
             }
 
             return;
         } catch (Throwable $failure) {
-            foreach ($this->accountMergeCommandWaits()->settle($operationId) as $correlationId) {
-                $this->replyToCommand(CommandReplyDTO::error($correlationId, $failure->getMessage()));
+            foreach ($this->accountMergeCommandWaits()->settle($operationId) as [$correlationId, $attemptId]) {
+                $this->replyToAccountOperationWait(CommandReplyDTO::error($correlationId, $failure->getMessage()), $attemptId);
             }
 
             return;
         }
-        foreach ($this->accountMergeCommandWaits()->settle($operationId) as $correlationId) {
+        foreach ($this->accountMergeCommandWaits()->settle($operationId) as [$correlationId, $attemptId]) {
             try {
                 $reply = $operation === null
                     ? CommandReplyDTO::error($correlationId, "The merge operation {$operationId} no longer exists.")
@@ -2490,7 +2491,26 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             } catch (Throwable $failure) {
                 $reply = CommandReplyDTO::error($correlationId, $failure->getMessage());
             }
+            $this->replyToAccountOperationWait($reply, $attemptId);
+        }
+    }
+
+    /**
+     * @param CommandReplyDTO $reply End or deadline snapshot for an already released wait
+     * @param ?string $attemptId Original socket attempt, absent for a direct command
+     * @throws InvalidArgumentException When the reply carries an empty correlation id
+     */
+    private function replyToAccountOperationWait(CommandReplyDTO $reply, ?string $attemptId): void
+    {
+        if ($attemptId !== null) {
+            $this->replyToCommand($reply->forAttempt($attemptId));
+            return;
+        }
+        $previous = $this->exchangeActiveCommand(null);
+        try {
             $this->replyToCommand($reply);
+        } finally {
+            $this->exchangeActiveCommand($previous);
         }
     }
 
@@ -2583,7 +2603,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         if (!$admin) {
             $this->adminRemovalsInFlight[$userId] = true;
         }
-        $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_COMMAND, $request);
+        $this->sendToAgent(HilosSignalConstants::HILOS_USER_ADMIN_COMMAND, $request, $data->commandAttemptId);
     }
 
     /**
@@ -2595,14 +2615,15 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * command socket would otherwise wait until its timeout.
      *
      * @param UserAdminCommandDoneSignalData $done The agent's answer, carrying the request back
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the reply carries an empty correlation id
      */
-    private function finishAdminCommand(UserAdminCommandDoneSignalData $done): void
+    private function finishAdminCommand(UserAdminCommandDoneSignalData $done, ?string $attemptId): void
     {
         $request = $done->request;
         unset($this->adminRemovalsInFlight[$request->userId]);
         if ($done->error !== null) {
-            $this->replyToCommand(CommandReplyDTO::error($request->correlationId, $done->errorDetail ?? $done->error));
+            $this->replyToCommand(CommandReplyDTO::error($request->correlationId, $done->errorDetail ?? $done->error)->forAttempt($attemptId));
 
             return;
         }
@@ -2616,11 +2637,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 $this->replyToCommand(CommandReplyDTO::error(
                     $request->correlationId,
                     'This process does not read the sessions collection: ' . $refusal->getMessage(),
-                ));
+                )->forAttempt($attemptId));
 
                 return;
             } catch (Throwable $e) {
-                $this->replyToCommand(CommandReplyDTO::error($request->correlationId, $e->getMessage()));
+                $this->replyToCommand(CommandReplyDTO::error($request->correlationId, $e->getMessage())->forAttempt($attemptId));
 
                 return;
             }
@@ -2630,7 +2651,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 AdminCommandConstants::FIELD_ADMIN => true,
                 AdminCommandConstants::FIELD_CREATED => false,
                 AdminCommandConstants::FIELD_EXPIRED => $request->expired,
-            ]));
+            ])->forAttempt($attemptId));
 
             return;
         }
@@ -2643,7 +2664,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             AdminCommandConstants::FIELD_ANNOUNCED => $announcement->error === null,
             AdminCommandConstants::FIELD_ANNOUNCED_SESSIONS => $announcement->sessions,
             AdminCommandConstants::FIELD_ANNOUNCE_ERROR => $announcement->error,
-        ]));
+        ])->forAttempt($attemptId));
     }
 
     /**
@@ -4823,7 +4844,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, UserAdminCreateDoneSignalData::class, $created);
                 }
 
-                $this->finishAdminCreate($created);
+                $this->finishAdminCreate($created, $data->commandAttemptId);
 
                 return;
 
@@ -4833,7 +4854,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, UserAdminCommandDoneSignalData::class, $commandDone);
                 }
 
-                $this->finishAdminCommand($commandDone);
+                $this->finishAdminCommand($commandDone, $data->commandAttemptId);
 
                 return;
 
@@ -5027,7 +5048,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, AuthSecondFactorTrustDaysApplySignalData::class, $trustDays);
                 }
 
-                $this->applyTrustDays($trustDays);
+                $this->applyTrustDays($trustDays, $data->commandAttemptId);
 
                 return;
 
@@ -5037,7 +5058,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, AuthSecondFactorDisableApplySignalData::class, $disable);
                 }
 
-                $this->applySecondFactorDisable($disable);
+                $this->applySecondFactorDisable($disable, $data->commandAttemptId);
 
                 return;
 
@@ -5047,7 +5068,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     throw new InvalidAgentSignalPayloadException($name, AuthImpersonationOffApplySignalData::class, $impersonationOff);
                 }
 
-                $this->applyImpersonationOff($impersonationOff);
+                $this->applyImpersonationOff($impersonationOff, $data->commandAttemptId);
 
                 return;
 
@@ -6800,7 +6821,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
                 return;
             }
-            $this->forcePurgeWaits()->park($command->correlationId, $operation->id, microtime(true));
+            $this->forcePurgeWaits()->park($command->correlationId, $operation->id, microtime(true), $command->commandAttemptId);
         } catch (WiringRefusal $refusal) {
             $this->logAgentError("Force purge could not read its erasure here: {$refusal->getMessage()}");
             $this->replyToCommand(CommandReplyDTO::error($command->correlationId, $refusal->getMessage()));
@@ -6860,7 +6881,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
                 return;
             }
-            $this->accountMergeCommandWaits()->park($command->correlationId, $operationId, microtime(true));
+            $this->accountMergeCommandWaits()->park($command->correlationId, $operationId, microtime(true), $command->commandAttemptId);
         } catch (WiringRefusal $refusal) {
             $this->logAgentError("Account merge command could not read its merge here: {$refusal->getMessage()}");
             $this->replyToCommand(CommandReplyDTO::error($command->correlationId, $refusal->getMessage()));
@@ -8782,17 +8803,19 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * pass ends leaves the administrator unanswered.
      *
      * @param AuthSecondFactorTrustDaysApplySignalData $ask Restriction to wait on and the original handover address
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      */
-    private function applyTrustDays(AuthSecondFactorTrustDaysApplySignalData $ask): void
+    private function applyTrustDays(AuthSecondFactorTrustDaysApplySignalData $ask, ?string $attemptId): void
     {
         try {
-            $this->trustRestrictionSweep()->await($ask->restrictionId, function (int $owing) use ($ask): void {
+            $this->trustRestrictionSweep()->await($ask->restrictionId, function (int $owing) use ($ask, $attemptId): void {
                 $this->sendToAgent(
                     $ask->replySignal,
                     HandoverAnswerSignalData::to(
                         $ask,
                         $owing === 0 ? null : ActionRefusal::said(sprintf(self::TRUST_TERM_TRUSTS_LEFT_MESSAGE, $owing)),
                     ),
+                    $attemptId,
                 );
             });
         } catch (HilosException $e) {
@@ -8818,9 +8841,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * pass, the way the sweep promises.
      *
      * @param AuthSecondFactorDisableApplySignalData $ask Restriction to wait on, if any, and the original handover address
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the handover answer cannot be routed
      */
-    private function applySecondFactorDisable(AuthSecondFactorDisableApplySignalData $ask): void
+    private function applySecondFactorDisable(AuthSecondFactorDisableApplySignalData $ask, ?string $attemptId): void
     {
         try {
             foreach (Hilos::$db->sessions->findAwaitingSecondFactor() as $session) {
@@ -8831,6 +8855,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $this->sendToAgent(
                 $ask->replySignal,
                 HandoverAnswerSignalData::to($ask, ActionRefusal::fromThrowable($refusal)),
+                $attemptId,
             );
 
             return;
@@ -8839,22 +8864,23 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             if ($refusal->isInternal()) {
                 $this->logAgentError("Second factor turned off apply failed: {$e->getMessage()}");
             }
-            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal), $attemptId);
 
             return;
         }
 
         if ($ask->restrictionId === null) {
-            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, null));
+            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, null), $attemptId);
 
             return;
         }
 
         try {
-            $this->trustRestrictionSweep()->await($ask->restrictionId, function (int $owing) use ($ask): void {
+            $this->trustRestrictionSweep()->await($ask->restrictionId, function (int $owing) use ($ask, $attemptId): void {
                 $this->sendToAgent(
                     $ask->replySignal,
                     HandoverAnswerSignalData::to($ask, $owing === 0 ? null : ActionRefusal::said(self::SECOND_FACTOR_OFF_TRUSTS_LEFT_MESSAGE)),
+                    $attemptId,
                 );
             });
         } catch (HilosException $e) {
@@ -8879,9 +8905,10 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * else's account. The write is then refused with the first such failure.
      *
      * @param AuthImpersonationOffApplySignalData $ask The original handover address
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the handover answer cannot be routed
      */
-    private function applyImpersonationOff(AuthImpersonationOffApplySignalData $ask): void
+    private function applyImpersonationOff(AuthImpersonationOffApplySignalData $ask, ?string $attemptId): void
     {
         try {
             $sessions = Hilos::$db->sessions->findImpersonating();
@@ -8890,6 +8917,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $this->sendToAgent(
                 $ask->replySignal,
                 HandoverAnswerSignalData::to($ask, ActionRefusal::fromThrowable($refusal)),
+                $attemptId,
             );
 
             return;
@@ -8898,7 +8926,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             if ($refusal->isInternal()) {
                 $this->logAgentError("Impersonation switched off apply failed: {$e->getMessage()}");
             }
-            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal));
+            $this->sendToAgent($ask->replySignal, HandoverAnswerSignalData::to($ask, $refusal), $attemptId);
 
             return;
         }
@@ -8938,6 +8966,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         $this->sendToAgent(
             $ask->replySignal,
             HandoverAnswerSignalData::to($ask, $failure === null ? null : ActionRefusal::fromThrowable($failure)),
+            $attemptId,
         );
     }
 

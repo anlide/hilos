@@ -8,6 +8,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\GroupOperationAuthority;
+use Hilos\Hilos;
 
 /**
  * One signal the master holds for one agent that is not up yet (HIL-629).
@@ -71,6 +72,16 @@ final readonly class ParkedAgentSignal
         public ?BrowserDeliveryTarget $actionClientTarget = null,
         public ?PeerRequestReply $peerReply = null,
     ) {
+    }
+
+    /** @return self Exact envelope for the next release or repark of this hold */
+    public function nextOwner(): self
+    {
+        if ($this->signal->localSend === null) {
+            return $this;
+        }
+        $next = Hilos::$sr->offerAgentSend($this->signal, $this->agentId);
+        return $next === $this->signal ? $this : clone($this, ['signal' => $next]);
     }
 
     /**

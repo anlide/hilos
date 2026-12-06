@@ -7,6 +7,7 @@ namespace Hilos\Socket\Server;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\CLI\DTO\DaemonStatusDTO;
 use Hilos\Core\Daemon\AbandonedCommandSink;
+use Hilos\Core\Daemon\LocalRequestSource;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Daemon\ConnectionDropper;
 use Hilos\Core\Daemon\ConnectionLivenessTestDoor;
@@ -39,16 +40,18 @@ use Hilos\Core\Daemon\TestOrmForgetDoor;
  * protocol. Registered like any other server via
  * {@see DaemonManager::registerServer()}.
  *
- * Owns the held-request registry: a command routed to an agent parks its
- * {@see CommandClient} here by correlation id until the agent's reply arrives,
- * which DaemonManager delivers through {@see deliver()}.
+ * Agent commands park their {@see CommandClient} under a master-issued attempt until
+ * {@see deliverAttempt()} answers it. Master-owned commands use {@see deliver()}.
  *
  * @extends AbstractServer<CommandClientInterface>
  */
 class CommandServer extends AbstractServer
 {
-    /** @var array<string, CommandClient> Held command clients awaiting an agent reply, keyed by correlation id */
+    /** @var array<string, array{client: CommandClient, source: LocalRequestSource}> Parked client and exact return address by correlation */
     private array $heldRequests = [];
+
+    /** @var array<string, array{client: CommandClient, source: LocalRequestSource}> Agent commands keyed by attempt */
+    private array $heldAgentRequests = [];
 
     /** @var ?ConnectionDropper Master seam that force-closes a WebSocket connection, wired at registration */
     private ?ConnectionDropper $connectionDropper = null;
@@ -135,14 +138,68 @@ class CommandServer extends AbstractServer
     }
 
     /**
-     * Parks a command client awaiting an agent reply, keyed by correlation id.
+     * Parks a command client awaiting a master-owned reply, keyed by correlation id.
      *
      * @param string $correlationId Correlation id of the pending request
      * @param CommandClient $client Held client
      */
     public function hold(string $correlationId, CommandClient $client): void
     {
-        $this->heldRequests[$correlationId] = $client;
+        $this->heldRequests[$correlationId] = ['client' => $client, 'source' => new LocalRequestSource($this)];
+    }
+
+    /**
+     * @param string $attemptId Master-issued parking identity
+     * @param CommandClient $client Socket waiting for its agent
+     * @return LocalRequestSource Address retained by the request and its original FIFO
+     */
+    public function holdAttempt(string $attemptId, CommandClient $client): LocalRequestSource
+    {
+        $source = new LocalRequestSource($this, $attemptId);
+        $this->heldAgentRequests[$attemptId] = ['client' => $client, 'source' => $source];
+        return $source;
+    }
+
+    /**
+     * @param string $attemptId Parking identity obtained before enqueue
+     * @param CommandReplyDTO $reply Agent answer on the original external correlation
+     * @throws EventLoopException When the socket deadline cannot be released
+     */
+    public function deliverAttempt(string $attemptId, CommandReplyDTO $reply): void
+    {
+        $slot = $this->heldAgentRequests[$attemptId] ?? null;
+        if ($slot === null) {
+            Logger::warning("Command channel: reply to #{$reply->correlationId} arrived with nobody holding it");
+            return;
+        }
+        unset($this->heldAgentRequests[$attemptId]);
+        $slot['source']->forget();
+        $slot['client']->writeReply($reply);
+    }
+
+    /**
+     * @param string $correlationId External tracing identity
+     * @param string $attemptId Exact socket attempt that timed out or closed
+     * @throws EventLoopException When the master cannot rearm remaining deadlines
+     */
+    public function abandonAttempt(string $correlationId, string $attemptId): void
+    {
+        $slot = $this->heldAgentRequests[$attemptId] ?? null;
+        if ($slot !== null) {
+            unset($this->heldAgentRequests[$attemptId]);
+            $slot['source']->forget();
+            $slot['source']->abandon($this->abandonedCommandSink)?->onAgentCommandAbandoned($correlationId, $attemptId);
+        }
+    }
+
+    /**
+     * @internal
+     * @param string $correlationId Request just parked on this server
+     * @return ?LocalRequestSource Return address while this exact local hold is live
+     */
+    public function heldRequestSource(string $correlationId): ?LocalRequestSource
+    {
+        return $this->heldRequests[$correlationId]['source'] ?? null;
     }
 
     /**
@@ -173,7 +230,7 @@ class CommandServer extends AbstractServer
     }
 
     /**
-     * Delivers an agent reply to the held command client and drops it.
+     * Delivers a master-owned reply to the held command client and drops it.
      *
      * A reply for a correlation id nobody holds is written down rather than dropped in silence
      * (HIL-1000). It is not an error here - the request was dropped by {@see abandon()} when its
@@ -187,7 +244,7 @@ class CommandServer extends AbstractServer
      */
     public function deliver(string $correlationId, CommandReplyDTO $reply): void
     {
-        $client = $this->heldRequests[$correlationId] ?? null;
+        $client = $this->heldRequests[$correlationId]['client'] ?? null;
         if ($client === null) {
             Logger::warning("Command channel: reply to #{$correlationId} arrived with nobody holding it");
 

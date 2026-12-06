@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Request;
 
 use Closure;
+use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
@@ -20,7 +21,7 @@ final class PeerRequests
     private int $lastId = 0;
     /** @var array<int, array<int, PeerPendingRequest>> Open requests by exact local session and request number */
     private array $open = [];
-    /** @var SplQueue<Closure(): bool> Each turn settles one request and reports whether its batch continues */
+    /** @var SplQueue<Closure((Closure(Throwable): void)=): bool> Each turn consumes one position. Retirement collects worker callback failures. */
     private SplQueue $batches;
     private ?ReadyWork $ready = null;
     private bool $running = false;
@@ -33,12 +34,14 @@ final class PeerRequests
     /**
      * @param ?PeerNodeSession $session Captured destination, absent when there is no route
      * @param Closure(PeerRequestOutcome): void $onOutcome Sender's callback
+     * @param ?LocalAgentSignalSend $workerSend Return path when the outcome is owed to an original worker IPC
      * @return PeerPendingRequest Request identity and future handoff position
      */
-    public function open(?PeerNodeSession $session, Closure $onOutcome): PeerPendingRequest
+    public function open(?PeerNodeSession $session, Closure $onOutcome, ?LocalAgentSignalSend $workerSend = null): PeerPendingRequest
     {
-        $request = new PeerPendingRequest(++$this->lastId, $onOutcome);
+        $request = new PeerPendingRequest(++$this->lastId, $onOutcome, $workerSend);
         if ($session === null) {
+            $workerSend?->deferRefusal();
             $this->enqueue([$request], new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
         } else {
             $this->open[spl_object_id($session)][$request->id] = $request;
@@ -85,17 +88,27 @@ final class PeerRequests
      */
     private function enqueue(array $requests, ?PeerRequestOutcome $outcome = null, int $writtenThrough = 0): void
     {
-        $this->batches->enqueue(static function () use (&$requests, $outcome, $writtenThrough): bool {
+        $this->batches->enqueue(static function (?Closure $onRetirementFailure = null) use (&$requests, $outcome, $writtenThrough): bool {
             $key = key($requests);
+            if ($key === null) {
+                return false;
+            }
             $request = $requests[$key];
             unset($requests[$key]);
+            if ($onRetirementFailure !== null && $request->workerSend === null) {
+                return $requests !== [];
+            }
             $result = $outcome ?? new PeerRequestOutcome(
                 $request->sequence !== null && $request->sequence <= $writtenThrough ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered,
             );
             try {
                 ($request->onOutcome)($result);
             } catch (Throwable $failure) {
-                Logger::warning("Peer request outcome handler failed: {$failure->getMessage()}");
+                if ($onRetirementFailure === null) {
+                    Logger::warning("Peer request outcome handler failed: {$failure->getMessage()}");
+                } else {
+                    $onRetirementFailure($failure);
+                }
             }
             return $requests !== [];
         });
@@ -148,11 +161,24 @@ final class PeerRequests
         }
     }
 
-    /** Retire the master and release callbacks whose subsystem owners have stopped. */
+    /** @throws Throwable First failed worker outcome after every remaining worker send has had its attempt */
     public function retire(): void
     {
         $this->bind(null);
         $this->open = [];
+        $decided = $this->batches;
         $this->batches = new SplQueue();
+        $failure = null;
+        $rememberFailure = static function (Throwable $raised) use (&$failure): void {
+            $failure ??= $raised;
+        };
+        foreach ($decided as $batch) {
+            while ($batch($rememberFailure)) {
+                // Finish only the finite worker obligations captured at retirement.
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
     }
 }

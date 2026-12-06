@@ -103,6 +103,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
@@ -337,6 +338,15 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
 
     /** @var ?string Agent index for multi-instance agents (null for singletons) */
     protected ?string $agentIndex = null;
+
+    /** First send number this registered instance can receive, cleared when its stop hook ends. */
+    private ?int $firstSendId = null;
+
+    /** Synchronous command currently executing on this instance. */
+    protected private(set) ?CommandRequestDTO $activeCommand = null;
+
+    /** @var array<int, true> Confirmed sends awaiting a terminal outcome for a success listener */
+    private array $pendingSentSignals = [];
 
     /** @var bool Flag indicating agent should stop */
     private bool $shouldStop = false;
@@ -824,6 +834,18 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     }
 
     /**
+     * @internal
+     * @param ?CommandRequestDTO $command Synchronous request entering this instance, or its previous frame on return
+     * @return ?CommandRequestDTO Previously executing request
+     */
+    final public function exchangeActiveCommand(?CommandRequestDTO $command): ?CommandRequestDTO
+    {
+        $previous = $this->activeCommand;
+        $this->activeCommand = $command;
+        return $previous;
+    }
+
+    /**
      * Reply to a CLI command routed to this agent.
      *
      * Queues a COMMAND_REPLY signal carrying the reply; the daemon writes it back
@@ -838,6 +860,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     public function replyToCommand(CommandReplyDTO $reply): void
     {
+        if ($reply->commandAttemptId === null && $this->activeCommand?->correlationId === $reply->correlationId) {
+            $reply = $reply->forAttempt($this->activeCommand->commandAttemptId);
+        }
         $this->logAgentInfo("Command channel: answered #{$reply->correlationId}");
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
@@ -934,16 +959,71 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      *
      * @param string $signalName Signal name (used for routing)
      * @param SignalDataInterface $data Signal payload
+     * @param ?string $commandAttemptId Exact command waiting for this continuation
+     * @return int Worker-local send number carried by the delivery outcome
      * @throws InvalidArgumentException When the signal name is empty
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
-        Hilos::$sr->queueSignal(
-            signalSource: $this->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-            signalName: new SignalName($signalName),
-            signalData: new AgentSignalData(data: $data),
-        );
+        return Hilos::$sr->queueAgentSignal($this, $signalName, $data, $commandAttemptId);
+    }
+
+    /**
+     * @internal
+     * @param ?int $firstSendId First available worker number at registration, or null on removal
+     */
+    final public function resetSentSignals(?int $firstSendId): void
+    {
+        $this->firstSendId = $firstSendId;
+        $this->pendingSentSignals = [];
+    }
+
+    /**
+     * @internal
+     * @param int $sendId Confirmed signal about to enter the worker queue
+     * @return bool Whether this instance subscribes to successful delivery
+     */
+    final public function watchSentSignal(int $sendId): bool
+    {
+        if (!$this instanceof SentSignalDoneListener) {
+            return false;
+        }
+        if ($this->firstSendId !== null) {
+            $this->pendingSentSignals[$sendId] = true;
+        }
+        return true;
+    }
+
+    /**
+     * @internal
+     * @param SentSignalOutcome $outcome Terminal outcome on this instance's sending worker
+     * @return bool Whether the outcome belonged to this instance
+     */
+    final public function handleSentSignalOutcome(SentSignalOutcome $outcome): bool
+    {
+        if ($this->firstSendId === null || $outcome->sendId < $this->firstSendId) {
+            return false;
+        }
+        if ($this instanceof SentSignalDoneListener) {
+            if (!isset($this->pendingSentSignals[$outcome->sendId])) {
+                return false;
+            }
+            unset($this->pendingSentSignals[$outcome->sendId]);
+            if ($outcome->outcome === DeliveryOutcome::Done) {
+                $this->onSentSignalDone($outcome);
+                return true;
+            }
+        }
+        if ($outcome->outcome !== DeliveryOutcome::Done) {
+            $this->onSentSignalFailed($outcome);
+        }
+        return true;
+    }
+
+    /** @param SentSignalOutcome $outcome Failed delivery of a confirmed signal sent by this instance */
+    protected function onSentSignalFailed(SentSignalOutcome $outcome): void
+    {
+        Logger::logAgentWarning($this->getId(), $outcome->describe());
     }
 
     /**

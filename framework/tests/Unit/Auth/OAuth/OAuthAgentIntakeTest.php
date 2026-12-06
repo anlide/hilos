@@ -275,9 +275,16 @@ final class OAuthAgentIntakeTest extends TestCase
                 ]);
             }
 
-            public function sendToAgent(string $signalName, SignalDataInterface $data): void
+            /**
+             * @param string $signalName Outgoing signal name
+             * @param SignalDataInterface $data Payload passed to the sender
+             * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+             * @return int Send number for the captured signal
+             */
+            public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
             {
                 $this->sent[] = ['name' => $signalName, 'data' => $data];
+                return count($this->sent);
             }
 
             protected function completeOAuthLogin(OAuthPendingLogin $op, OAuthUserInfo $info): void

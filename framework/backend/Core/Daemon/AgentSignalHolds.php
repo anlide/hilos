@@ -111,8 +111,11 @@ final class AgentSignalHolds
     /** @var array<int, true> Parked protected-resume identities */
     private array $resumeWaits = [];
 
-    /** @param ?Closure(AgentSignalHold, ?int, ?Closure): void $changed Obligation mutation, recovery successor and optional failed-pause guard */
-    public function __construct(private readonly ?Closure $changed = null)
+    /**
+     * @param ?Closure(AgentSignalHold, ?int, ?Closure): void $changed Obligation mutation, recovery successor and optional failed-pause guard
+     * @param ?Closure(?SignalDispatch, AgentSignalHold): void $settleCanceled Terminal owner when these holds belong to a dispatcher
+     */
+    public function __construct(private readonly ?Closure $changed = null, private readonly ?Closure $settleCanceled = null)
     {
         $this->cancellations = new WeakMap();
         $this->pending = new SignalHoldIndex();
@@ -198,12 +201,13 @@ final class AgentSignalHolds
      * @param ?DirectSignalDecision $direct Predecessor decision for a conditionally held direct send
      * @param bool $protectedClose Whether this close entered through the protected-resume branch
      * @param ?int $admittedId Receives the indexed hold's identity before its change notification can run
+     * @param ?SignalDispatch $origin Cursor handing this destination to the hold
      * @return AgentSignalHold Exact pending obligation
      * @throws LogicException When the caller tries to add an obligation at a full address
      */
     public function add(
         ParkedAgentSignal $parked, ?int $stopPrefixId = null, ?int $browserPrefixId = null, ?DirectSignalDecision $direct = null,
-        bool $protectedClose = false, ?int &$admittedId = null,
+        bool $protectedClose = false, ?int &$admittedId = null, ?SignalDispatch $origin = null,
     ): AgentSignalHold {
         $hold = new AgentSignalHold(++$this->sequence, $parked, $direct);
         if (!$protectedClose && $this->isFull($hold->agentId)) {
@@ -225,9 +229,9 @@ final class AgentSignalHolds
         if ($parked->recovery !== null) {
             ($this->byRecoveryAgent[$hold->agentId] ??= new SignalHoldIndex())->add($hold->id);
         }
-        if ($hold->correlationId !== null) {
-            ($this->byCorrelation[$hold->correlationId] ??= new SignalHoldIndex())->add($hold->id);
-            $hold->presence->caller = $this->cancellations[$this->byCorrelation[$hold->correlationId]] ??= new SignalHoldCancellation();
+        if ($hold->parkingKey !== null) {
+            ($this->byCorrelation[$hold->parkingKey] ??= new SignalHoldIndex())->add($hold->id);
+            $hold->presence->caller = $this->cancellations[$this->byCorrelation[$hold->parkingKey]] ??= new SignalHoldCancellation();
         }
         if ($hold->acceptKey !== null) {
             ($this->byAcceptKey[$hold->acceptKey] ??= new SignalHoldIndex())->add($hold->id);
@@ -253,6 +257,8 @@ final class AgentSignalHolds
         }
         $this->parkedCount++;
         $admittedId = $hold->id;
+        $origin?->trackSuccessor($hold);
+        $parked->signal->localSend?->admit();
         $parked->peerReply?->onSignalWithdrawal(function (PeerRequestReply $reply) use ($admittedId): void {
             $current = $this->get($admittedId);
             if (($current?->parked?->peerReply ?? $current?->dispatch?->peerReply) === $reply) {
@@ -291,7 +297,7 @@ final class AgentSignalHolds
      */
     public function isCanceled(AgentSignalHold $hold): bool
     {
-        return ($hold->correlationId !== null && $hold->id <= ($this->canceledCorrelations[$hold->correlationId] ?? 0))
+        return ($hold->parkingKey !== null && $hold->id <= ($this->canceledCorrelations[$hold->parkingKey] ?? 0))
             || ($hold->acceptKey !== null && ($hold->id <= ($this->canceledConnections[$hold->acceptKey] ?? 0)
                 || $hold->id <= ($this->canceledPages[$hold->acceptKey][$hold->page] ?? 0)));
     }
@@ -301,15 +307,20 @@ final class AgentSignalHolds
      * and released work must check the predicate even while an earlier effect owns the FIFO.
      *
      * @param string $correlationId Caller that stopped waiting
+     * @param ?string $attemptId Master-issued parking identity for this continuation
+     * @param ?CommandSignalCancellation $cancellation Raw ranges waiting for the hold cohort to end
+     * @param ?Closure(AgentSignalHold): void $settling Terminal owner of each live destination
      * @return Generator<int, void> One original pending identity settled per step
      */
-    public function cancelCorrelation(string $correlationId): Generator
+    public function cancelCorrelation(string $correlationId, ?string $attemptId = null, ?CommandSignalCancellation $cancellation = null,
+        ?Closure $settling = null): Generator
     {
+        $correlationId = CommandSignalCancellation::key($correlationId, $attemptId);
         $cutoff = $this->sequence;
         $this->canceledCorrelations[$correlationId] = $cutoff;
         $index = $this->byCorrelation[$correlationId] ?? new SignalHoldIndex();
         $this->closeGeneration($index);
-        return $this->walkCorrelationCancellation($index->candidates($cutoff), $correlationId, $cutoff);
+        return $this->walkCorrelationCancellation($index->candidates($cutoff), $correlationId, $cutoff, $cancellation, $settling);
     }
 
     /**
@@ -318,7 +329,7 @@ final class AgentSignalHolds
      *
      * @param string $acceptKey Connection ending its original obligations
      * @param ?string $page Page being left, absent for the whole connection
-     * @param ?Closure(AgentSignalHold): void $settling Transfer existing prefix debt before payload release
+     * @param ?Closure(AgentSignalHold): void $settling Handle this accepted cancellation before the fallback settlement
      * @return Generator<int, void> One original physical settlement per step
      */
     public function cancelConnection(string $acceptKey, ?string $page = null, ?Closure $settling = null): Generator
@@ -395,16 +406,17 @@ final class AgentSignalHolds
 
     /**
      * @param int $id Pending blocked destination
+     * @param ?SignalDispatch $effect Lifecycle fact releasing this destination
      * @throws Throwable When an already canceled cursor fails during physical settlement
      */
-    public function release(int $id): void
+    public function release(int $id, ?SignalDispatch $effect = null): void
     {
         $hold = $this->entries[$id] ?? null;
         if ($hold === null || !$hold->isParked() || $this->awaitsWorkerLoss($hold)) {
             return;
         }
         if ($this->isCanceled($hold)) {
-            $this->settle($id);
+            $this->settleCancellation($hold, $effect);
             return;
         }
         $this->parkedCount--;
@@ -429,9 +441,11 @@ final class AgentSignalHolds
         unset($this->released[$id]);
         $hold->released = false;
         $hold->dispatch = $dispatch;
+        $dispatch->getSignal()?->localSend?->admit();
         $dispatch->heldId = $id;
         $dispatch->stopPrefixId = $hold->stopPrefixId;
         $dispatch->browserPrefixId = $hold->browserPrefixId;
+        $hold->trackSuccessor($dispatch);
         $hold->parked = null;
         $this->notifyChanged($hold);
     }
@@ -449,7 +463,7 @@ final class AgentSignalHolds
             throw new LogicException('Agent signal hold cannot change its addressee');
         }
         if ($this->isCanceled($hold)) {
-            $this->settle($id);
+            $this->settleCancellation($hold);
             return;
         }
         if ($hold->isParked() && $hold->parked === $parked) {
@@ -467,6 +481,7 @@ final class AgentSignalHolds
             $hold->reparkedReleases[$hold->dispatch] = true;
         }
         $hold->parked = $parked;
+        $parked->signal->localSend?->admit();
         $hold->released = false;
         $hold->dispatch = null;
         $this->notifyChanged($hold);
@@ -497,6 +512,20 @@ final class AgentSignalHolds
             $hold->parked = $parked;
         } else {
             $hold->dispatch->release = $parked;
+        }
+    }
+
+    /**
+     * @param AgentSignalHold $hold Live destination already covered by its cutoff
+     * @param ?SignalDispatch $effect Effect that accepted this destination, absent for independent discovery or release
+     * @throws Throwable First terminal failure after the destination has been released
+     */
+    private function settleCancellation(AgentSignalHold $hold, ?SignalDispatch $effect = null): void
+    {
+        if ($this->settleCanceled !== null) {
+            ($this->settleCanceled)($effect, $hold);
+        } else {
+            $this->settle($hold->id);
         }
     }
 
@@ -557,10 +586,10 @@ final class AgentSignalHolds
                 unset($this->byRecoveryAgent[$hold->agentId]);
             }
         }
-        if ($hold->correlationId !== null) {
-            $this->byCorrelation[$hold->correlationId]->remove($id);
-            if ($this->byCorrelation[$hold->correlationId]->isEmpty()) {
-                unset($this->byCorrelation[$hold->correlationId]);
+        if ($hold->parkingKey !== null) {
+            $this->byCorrelation[$hold->parkingKey]->remove($id);
+            if ($this->byCorrelation[$hold->parkingKey]->isEmpty()) {
+                unset($this->byCorrelation[$hold->parkingKey]);
             }
         }
         if ($hold->acceptKey !== null) {
@@ -751,7 +780,7 @@ final class AgentSignalHolds
      */
     public function correlationCandidates(string $correlationId): Generator
     {
-        return ($this->byCorrelation[$correlationId] ?? new SignalHoldIndex())->candidates();
+        return ($this->byCorrelation[CommandSignalCancellation::key($correlationId, null)] ?? new SignalHoldIndex())->candidates();
     }
 
     /**
@@ -807,12 +836,18 @@ final class AgentSignalHolds
     /**
      * Final owner departure cancels every retained lifetime without reporting another release.
      *
+     * @param ?Closure(AgentSignalHold): void $beforeCancel Accounts for a retained send while its envelope is still available
      * @throws Throwable First finalizer failure, after every independent hold and index has cleared
      */
-    public function discard(): void
+    public function discard(?Closure $beforeCancel = null): void
     {
         $failure = null;
         foreach ($this->entries as $hold) {
+            try {
+                $beforeCancel?->__invoke($hold);
+            } catch (Throwable $reportFailure) {
+                $failure ??= $reportFailure;
+            }
             $hold->presence->settledAt = $this->directObservation + 1;
             ($this->predecessorWindows[$hold->agentId] ?? null)?->remember($hold->id, $hold->presence);
             try {
@@ -884,6 +919,7 @@ final class AgentSignalHolds
             unset($this->resumeWaits[$hold->id]);
             $this->resume->remove($hold->id);
         }
+        $hold->notifyPrefixes();
         ($this->changed)?->__invoke($hold, $nextRecoveryId, $unarmed);
     }
 
@@ -906,23 +942,20 @@ final class AgentSignalHolds
      * @param Generator<int, int> $identities Original scalar cohort, excluding later holds
      * @param string $correlationId Original caller
      * @param int $cutoff Original invalidation generation
+     * @param ?CommandSignalCancellation $cancellation Raw ranges to release after the whole cohort
+     * @param ?Closure(AgentSignalHold): void $settling Terminal owner of each live destination
      * @return Generator<int, void> Physical settlement without retaining payload locals across yields
      * @throws Throwable First disposal failure after all original obligations and the cutoff have settled
      */
-    private function walkCorrelationCancellation(Generator $identities, string $correlationId, int $cutoff): Generator
+    private function walkCorrelationCancellation(Generator $identities, string $correlationId, int $cutoff,
+        ?CommandSignalCancellation $cancellation, ?Closure $settling): Generator
     {
-        yield;
-        $failure = null;
-        foreach ($identities as $id) {
-            try {
-                $this->settle($id);
-            } catch (Throwable $disposalFailure) {
-                $failure ??= $disposalFailure;
-            }
-            yield;
-        }
+        $failure = yield from $this->settleCandidates($identities, $settling);
         if (($this->canceledCorrelations[$correlationId] ?? null) === $cutoff) {
             unset($this->canceledCorrelations[$correlationId]);
+        }
+        if ($cancellation !== null) {
+            $cancellation->holdsComplete = true;
         }
         if ($failure !== null) {
             throw $failure;
@@ -934,12 +967,35 @@ final class AgentSignalHolds
      * @param string $acceptKey Original connection key
      * @param ?string $page Original page, absent for a whole connection
      * @param int $cutoff Exact invalidation generation
-     * @param ?Closure(AgentSignalHold): void $settling Prefix transfer before settlement
+     * @param ?Closure(AgentSignalHold): void $settling Optional owner of the accepted terminal step
      * @return Generator<int, void> Indexed cleanup, retaining no payload across a yield
      * @throws Throwable First disposal or transfer failure after all original obligations and the cutoff have settled
      */
     private function connectionCancellation(Generator $identities, string $acceptKey, ?string $page,
         int $cutoff, ?Closure $settling): Generator
+    {
+        $failure = yield from $this->settleCandidates($identities, $settling);
+        if ($page === null) {
+            if (($this->canceledConnections[$acceptKey] ?? null) === $cutoff) {
+                unset($this->canceledConnections[$acceptKey]);
+            }
+        } elseif (($this->canceledPages[$acceptKey][$page] ?? null) === $cutoff) {
+            unset($this->canceledPages[$acceptKey][$page]);
+            if ($this->canceledPages[$acceptKey] === []) {
+                unset($this->canceledPages[$acceptKey]);
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param Generator<int, int> $identities Exact canceled connection, page or command cohort
+     * @param ?Closure(AgentSignalHold): void $settling Terminal owner of each live destination
+     * @return Generator<int, void, void, ?Throwable> First disposal failure after visiting the whole cohort
+     */
+    private function settleCandidates(Generator $identities, ?Closure $settling): Generator
     {
         yield;
         $failure = null;
@@ -960,18 +1016,6 @@ final class AgentSignalHolds
             }
             yield;
         }
-        if ($page === null) {
-            if (($this->canceledConnections[$acceptKey] ?? null) === $cutoff) {
-                unset($this->canceledConnections[$acceptKey]);
-            }
-        } elseif (($this->canceledPages[$acceptKey][$page] ?? null) === $cutoff) {
-            unset($this->canceledPages[$acceptKey][$page]);
-            if ($this->canceledPages[$acceptKey] === []) {
-                unset($this->canceledPages[$acceptKey]);
-            }
-        }
-        if ($failure !== null) {
-            throw $failure;
-        }
+        return $failure;
     }
 }

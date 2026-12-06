@@ -1004,7 +1004,7 @@ abstract class AbstractUserAgent extends AbstractAgent
                 $this->sendToAgent($adminCommand->replySignal, UserAdminCommandDoneSignalData::to(
                     $adminCommand,
                     $this->flagRefusal(fn () => $this->writeAdminFlag($adminCommand->admin), "Admin rights by {$adminCommand->command}"),
-                ));
+                ), $data->commandAttemptId);
 
                 return;
 
@@ -1336,7 +1336,7 @@ abstract class AbstractUserAgent extends AbstractAgent
                 $this->sendToAgent($unlock->replySignal, $this->secondFactorAnswer(
                     fn () => $this->secondFactorEdits()->unlock($unlock),
                     fn (ActionRefusal $refusal) => UserSecondFactorUnlockDoneSignalData::refused($unlock, $refusal),
-                ));
+                ), $data->commandAttemptId);
 
                 return;
 
@@ -1347,7 +1347,7 @@ abstract class AbstractUserAgent extends AbstractAgent
                 }
 
                 $this->refuseAnotherPerson($ask->userId, $name);
-                $this->sendToAgent($ask->replySignal, $this->legalHoldForgetAnswer($ask));
+                $this->sendToAgent($ask->replySignal, $this->legalHoldForgetAnswer($ask), $data->commandAttemptId);
                 $this->continueMergeFinishing();
 
                 return;
@@ -1491,7 +1491,7 @@ abstract class AbstractUserAgent extends AbstractAgent
                 if (!$cleanup instanceof UserNotificationTestCleanupSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, UserNotificationTestCleanupSignalData::class, $cleanup);
                 }
-                $this->handleNotificationTestCleanup($cleanup);
+                $this->handleNotificationTestCleanup($cleanup, $data->commandAttemptId);
 
                 return;
 
@@ -3237,9 +3237,10 @@ abstract class AbstractUserAgent extends AbstractAgent
      * Removes only the addressed terminal test notification and answers the original command.
      *
      * @param UserNotificationTestCleanupSignalData $ask Exact recipient, notification and command identity
+     * @param ?string $attemptId Master-issued parking identity for this continuation
      * @throws InvalidArgumentException When the command reply cannot be queued
      */
-    private function handleNotificationTestCleanup(UserNotificationTestCleanupSignalData $ask): void
+    private function handleNotificationTestCleanup(UserNotificationTestCleanupSignalData $ask, ?string $attemptId): void
     {
         try {
             if (!NonProductionGate::admitted()) {
@@ -3268,7 +3269,7 @@ abstract class AbstractUserAgent extends AbstractAgent
         } catch (Throwable $failure) {
             $reply = CommandReplyDTO::error($ask->correlationId, $failure->getMessage());
         }
-        $this->replyToCommand($reply);
+        $this->replyToCommand($reply->forAttempt($attemptId));
     }
 
     /**

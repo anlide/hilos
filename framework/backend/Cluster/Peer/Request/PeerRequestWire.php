@@ -12,9 +12,8 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
-use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDelivery;
 
 /** Transport fields carried beside the payload of a peer request. */
 final readonly class PeerRequestWire
@@ -40,7 +39,7 @@ final readonly class PeerRequestWire
      */
     public static function confirmsSignal(SignalDTO $signal): bool
     {
-        return $signal->signalType->getType() === SignalTypeConstants::AGENT_SIGNAL && !isset($signal->meta[PageHandoffIdentity::META_PROOF]);
+        return SignalDelivery::confirms($signal);
     }
 
     /**

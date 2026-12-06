@@ -11,6 +11,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -24,12 +25,41 @@ use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDeliverySettingsDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use stdClass;
 
 /** Worker settings use a strict typed frame on the existing IPC factory. */
 final class DeliveryWorkerFrameTest extends TestCase
 {
+    /** @param array<string, int|bool> $fields Correlation keys on this worker message */
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::AGENT_SIGNAL, ['sendId' => 7, 'reportDone' => true]])]
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::AGENT_SIGNAL, ['sendId' => 7]])]
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::WS_USER, []])]
+    #[TestWith([SignalSource::WORKER, SignalTypeConstants::AGENT_SIGNAL, []])]
+    #[TestWith([SignalSource::DAEMON, SignalTypeConstants::AGENT_SIGNAL, []])]
+    public function testOnlyAgentSendsCarrySenderCorrelation(string $source, string $type, array $fields): void
+    {
+        $signal = new SignalDTO(new SignalSource($source, 'owner'), new SignalType($type), new SignalName('note'), new SignalData());
+        $wire = ['type' => WorkerAgentMessageDTO::MESSAGE_TYPE, 'agentId' => 'owner', 'signal' => $signal->toArray(), ...$fields];
+        $frame = WorkerDTO::factoryWorkerDTO(json_encode($wire, JSON_THROW_ON_ERROR));
+        self::assertInstanceOf(WorkerAgentMessageDTO::class, $frame);
+        self::assertSame($wire, $frame->toArray());
+        self::assertNull($frame->signal->localSend);
+    }
+
+    /** @param array<string, int|bool> $fields Correlation keys supplied by the caller */
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::AGENT_SIGNAL, []])]
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::AGENT_SIGNAL, ['sendId' => 0]])]
+    #[TestWith([SignalSource::AGENT, SignalTypeConstants::WS_USER, ['sendId' => 1]])]
+    #[TestWith([SignalSource::WORKER, SignalTypeConstants::AGENT_SIGNAL, ['reportDone' => true]])]
+    public function testAnIncompleteOrMisplacedSendNumberIsRefused(string $source, string $type, array $fields): void
+    {
+        $signal = new SignalDTO(new SignalSource($source, 'owner'), new SignalType($type), new SignalName('note'), new SignalData());
+        $this->expectException(InvalidFormatException::class);
+        WorkerAgentMessageDTO::fromArray(['signal' => $signal->toArray(), ...$fields]);
+    }
+
     public function testSettingsRoundtrip(): void
     {
         $frame = new WorkerDeliverySettingsDTO(175);

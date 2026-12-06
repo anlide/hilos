@@ -6,6 +6,7 @@ namespace Hilos\Socket\Server;
 
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Daemon\AbandonedCommandSink;
+use Hilos\Core\Daemon\LocalRequestSource;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Socket\Client\HttpClient;
@@ -28,7 +29,7 @@ use Hilos\Utils\Logger;
  */
 class HttpServer extends AbstractServer
 {
-    /** @var array<string, HttpClient> Held HTTP clients awaiting an agent reply, keyed by correlation id */
+    /** @var array<string, array{client: HttpClient, source: LocalRequestSource}> Parked client and exact return address by correlation */
     private array $heldRequests = [];
 
     /** @var ?AbandonedCommandSink Master seam told of a request nobody waits on any more, wired at registration */
@@ -54,7 +55,17 @@ class HttpServer extends AbstractServer
      */
     public function hold(string $correlationId, HttpClient $client): void
     {
-        $this->heldRequests[$correlationId] = $client;
+        $this->heldRequests[$correlationId] = ['client' => $client, 'source' => new LocalRequestSource($this, $correlationId)];
+    }
+
+    /**
+     * @internal
+     * @param string $correlationId Request just parked on this server
+     * @return ?LocalRequestSource Return address while this exact local hold is live
+     */
+    public function heldRequestSource(string $correlationId): ?LocalRequestSource
+    {
+        return $this->heldRequests[$correlationId]['source'] ?? null;
     }
 
     /**
@@ -64,6 +75,7 @@ class HttpServer extends AbstractServer
      */
     public function forget(string $correlationId): void
     {
+        $this->heldRequestSource($correlationId)?->forget();
         unset($this->heldRequests[$correlationId]);
     }
 
@@ -80,8 +92,9 @@ class HttpServer extends AbstractServer
      */
     public function abandon(string $correlationId): void
     {
+        $sink = $this->heldRequestSource($correlationId)?->abandon($this->abandonedCommandSink) ?? $this->abandonedCommandSink;
         $this->forget($correlationId);
-        $this->abandonedCommandSink?->onCommandAbandoned($correlationId);
+        $sink?->onCommandAbandoned($correlationId);
     }
 
     /**
@@ -96,15 +109,24 @@ class HttpServer extends AbstractServer
      */
     public function deliver(string $correlationId, HttpReplyDTO $reply): void
     {
-        $client = $this->heldRequests[$correlationId] ?? null;
+        $client = $this->heldRequests[$correlationId]['client'] ?? null;
         if ($client === null) {
-            Logger::warning("HTTP: reply to #{$correlationId} arrived with nobody holding it");
+            self::reportUnheldReply($correlationId);
 
             return;
         }
 
-        unset($this->heldRequests[$correlationId]);
+        $this->forget($correlationId);
         $client->writeReply($reply);
+    }
+
+    /**
+     * @internal
+     * @param string $correlationId Server-issued id of an HTTP reply whose caller has left
+     */
+    public static function reportUnheldReply(string $correlationId): void
+    {
+        Logger::warning("HTTP: reply to #{$correlationId} arrived with nobody holding it");
     }
 
     /**

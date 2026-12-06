@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -15,6 +18,7 @@ use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -41,6 +45,8 @@ use PHPUnit\Framework\TestCase;
 final class WorkerManagerCommandHandlerFailureTest extends TestCase
 {
     private const string CORRELATION_ID = 'corr-730-worker';
+
+    private const string ATTEMPT = 'attempt.origin';
 
     private const string COMMAND = 'protected-mode:open';
 
@@ -82,6 +88,8 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
         $this->assertSame(self::CORRELATION_ID, $signal->signalName->getName());
         $this->assertInstanceOf(CommandReplyDTO::class, $signal->data);
         $this->assertSame(self::CORRELATION_ID, $signal->data->correlationId);
+        $this->assertSame(self::ATTEMPT, $signal->meta[SignalDTO::COMMAND_ATTEMPT_ID]);
+        $this->assertArrayNotHasKey(SignalDTO::COMMAND_ATTEMPT_ID, $signal->data->toArray());
     }
 
     /**
@@ -99,6 +107,49 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
         $this->assertInstanceOf(CommandReplyDTO::class, $reply);
         $this->assertSame(CommandConstants::STATUS_OK, $reply->status);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testDelegatedResultsRetainTheirOwnAttemptOnBothReturnPaths(): void
+    {
+        $manager = new WorkerManagerCommandFailureTestManager();
+        $attempts = [];
+        foreach (['via-owner', 'direct'] as $label) {
+            $request = new CommandRequestDTO('same', 'delegate', ['path' => $label]);
+            $this->deliver($manager, new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
+                new SignalName('delegate'), $request, [SignalDTO::COMMAND_ATTEMPT_ID => $label . '.origin']));
+            $send = Hilos::$sr->getNextQueuedSignal();
+            $attempts[$label] = $this->acrossPeer($send);
+            $ordinary = Hilos::$sr->getNextQueuedSignal();
+            self::assertArrayNotHasKey(SignalDTO::COMMAND_ATTEMPT_ID, $ordinary->meta);
+            self::assertSame($send->localSend->sendId + 1, $ordinary->localSend->sendId);
+        }
+
+        foreach (['direct', 'via-owner'] as $path) {
+            $this->deliver($manager, $attempts[$path], 'delegate-agent');
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            if ($path === 'via-owner') {
+                $this->deliver($manager, $this->acrossPeer($signal));
+                $signal = Hilos::$sr->getNextQueuedSignal();
+            }
+            $reply = WorkerAgentMessageDTO::fromJson(new WorkerAgentMessageDTO(null, $signal)->toJson())->signal;
+            self::assertSame(SignalTypeConstants::COMMAND_REPLY, $reply->signalType->getType());
+            self::assertSame('same', $reply->data->correlationId);
+            self::assertSame(['path' => $path], $reply->data->payload);
+            self::assertSame($path . '.origin', $reply->meta[SignalDTO::COMMAND_ATTEMPT_ID]);
+        }
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /**
+     * @param SignalDTO $signal Numbered worker send being handed to the other node
+     * @return SignalDTO Decoded peer envelope
+     */
+    private function acrossPeer(SignalDTO $signal): SignalDTO
+    {
+        $worker = WorkerAgentMessageDTO::fromJson(new WorkerAgentMessageDTO(null, $signal, $signal->localSend->sendId)->toJson());
+        self::assertSame($signal->localSend->sendId, $worker->sendId);
+        $frame = new PeerSignalDTO('one', 'two', 'delegate-agent', null, $worker->signal);
+        return PeerSignalDTO::fromArray($frame->toArray())->signal;
     }
 
     /**
@@ -165,6 +216,7 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
             new SignalType(SignalTypeConstants::COMMAND_REQUEST),
             new SignalName(self::COMMAND),
             new CommandRequestDTO(self::CORRELATION_ID, self::COMMAND),
+            [SignalDTO::COMMAND_ATTEMPT_ID => self::ATTEMPT],
         ));
     }
 
@@ -173,21 +225,21 @@ final class WorkerManagerCommandHandlerFailureTest extends TestCase
      *
      * @param WorkerManager $manager Manager under test
      * @param SignalDTO $signal Signal to deliver
+     * @param string $agentId Actual receiver of this hop
      */
-    private function deliver(WorkerManager $manager, SignalDTO $signal): void
+    private function deliver(WorkerManager $manager, SignalDTO $signal, string $agentId = WorkerManagerCommandFailureTestManager::AGENT_ID): void
     {
         $handle = Closure::bind(
-            static function (WorkerManager $manager, SignalDTO $signal): void {
-                $manager->handleAgentMessage(new DaemonAgentMessageDTO(
-                    WorkerManagerCommandFailureTestManager::AGENT_ID,
-                    $signal,
-                ));
+            static function (WorkerManager $manager, SignalDTO $signal, string $agentId): void {
+                $numbered = $signal->isAgentSend();
+                $frame = new DaemonAgentMessageDTO($agentId, $signal, deliveryId: $numbered ? 1 : null, deadlineAtMs: $numbered ? PHP_INT_MAX : null);
+                $manager->handleAgentMessage(DaemonAgentMessageDTO::fromJson($frame->toJson()));
             },
             null,
             WorkerManager::class,
         );
 
-        $handle($manager, $signal);
+        $handle($manager, $signal, $agentId);
     }
 
     /**
@@ -213,14 +265,20 @@ final class WorkerManagerCommandFailureTestManager extends WorkerManager
         WorkerManagerCommandFailureTestAgent::$throwOnCommand = true;
         WorkerManagerCommandFailureTestAgent::$httpUsesDefault = false;
         $this->agentManager->addAgent(self::AGENT_ID, new WorkerManagerCommandFailureTestAgent());
+        $this->agentManager->addAgent('delegate-agent', new WorkerManagerCommandFailureTestAgent());
     }
 
     /**
-     * @return SignalRouter Plain router: the command declares no payload DTO
+     * @return SignalRouter Command fixture with a typed payload for delegated work
      */
     protected function createSignalRouter(): SignalRouter
     {
-        return new SignalRouter();
+        return new class extends SignalRouter {
+            protected function hilosClass(): string
+            {
+                return WorkerCommandTestHilos::class;
+            }
+        };
     }
 
     /**
@@ -229,6 +287,14 @@ final class WorkerManagerCommandFailureTestManager extends WorkerManager
     protected function createAgentManager(): AgentManager
     {
         return new WorkerManagerCommandFailureTestAgentManager();
+    }
+}
+
+abstract class WorkerCommandTestHilos extends Hilos
+{
+    public static function getCommandDtoRoutes(): array
+    {
+        return ['delegate' => SignalData::class];
     }
 }
 
@@ -266,11 +332,26 @@ final class WorkerManagerCommandFailureTestAgent extends AbstractAgent
      */
     public function onSignalCommand(CommandRequestDTO $data, string $source, string $name): void
     {
+        if ($name === 'delegate' && $data->parsedPayload instanceof SignalData) {
+            $this->sendToAgent('lookup', $data, $data->commandAttemptId);
+            $this->sendToAgent('independent', $data);
+            return;
+        }
         if (self::$throwOnCommand) {
             throw new AgentException('the freeze file is held by another node');
         }
 
         $this->replyToCommand(CommandReplyDTO::ok($data->correlationId));
+    }
+
+    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
+    {
+        $request = $data->data;
+        if ($name === 'lookup' && $request->payload['path'] === 'via-owner') {
+            $this->sendToAgent('result', $request, $data->commandAttemptId);
+            return;
+        }
+        $this->replyToCommand(CommandReplyDTO::ok($request->correlationId, $request->payload)->forAttempt($data->commandAttemptId));
     }
 
     /**

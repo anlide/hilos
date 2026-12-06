@@ -8,10 +8,10 @@ use Hilos\BaseDTO;
 use Hilos\Core\CLI\DTO\DaemonStatusDTO;
 use Hilos\Core\Daemon\DaemonMeasurements;
 use Hilos\Core\Exception\InvalidFormatException;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\UnconfirmedSignalData;
 
-/** Master's last completed measurement sent to its own node agent. */
-final class DaemonMasterMeasurementsSignalData extends BaseDTO implements SignalDataInterface
+/** Master's last completed measurement sent to its own node agent. Each snapshot supersedes the last. */
+final class DaemonMasterMeasurementsSignalData extends BaseDTO implements UnconfirmedSignalData
 {
     public const string nodeId = 'nodeId';
 

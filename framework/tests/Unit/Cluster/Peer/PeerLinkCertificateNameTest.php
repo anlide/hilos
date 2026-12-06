@@ -198,17 +198,21 @@ final class PeerLinkCertificateNameTest extends TestCase
         }
     }
 
-    /** @param bool $withSession Whether the old version number accompanies a complete current handshake */
-    #[TestWith([false], 'v33 wire')]
-    #[TestWith([true], 'incompatible version on a complete handshake')]
-    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession): void
+    /**
+     * @param bool $withSession Whether the previous release sends the node session
+     * @param int $version Peer release announced in hello or welcome
+     */
+    #[TestWith([false, 33], 'v33 wire')]
+    #[TestWith([true, 37], 'v37 complete handshake')]
+    #[TestWith([true, 42], 'release before agent command attempt echo')]
+    public function testPreviousProtocolHelloAndWelcomeAreRefusedBeforeRegistration(bool $withSession, int $version): void
     {
         foreach ([false, true] as $dialer) {
             [$near, $far] = $this->makeSocketPair();
             $link = $this->link($near, dialer: $dialer, transport: new NamedPeerTestTransport($near, self::REMOTE_NODE));
             $wire = [
                 'type' => $dialer ? PeerWelcomeDTO::MESSAGE_TYPE : PeerHelloDTO::MESSAGE_TYPE,
-                'protocolVersion' => $withSession ? 37 : 33,
+                'protocolVersion' => $version,
                 'nodeId' => self::REMOTE_NODE,
                 'name' => 'Remote node',
                 'role' => NodeRole::Master->value,
@@ -233,7 +237,7 @@ final class PeerLinkCertificateNameTest extends TestCase
             $this->assertNotContains(self::REMOTE_NODE, $this->registeredNodeIds());
         }
         $reason = $withSession
-            ? sprintf('Incompatible peer protocol version 37, expected %d', PeerProtocol::VERSION)
+            ? sprintf('Incompatible peer protocol version %d, expected %d', $version, PeerProtocol::VERSION)
             : 'Peer handshake is missing the session field';
         $this->assertSame(2, substr_count($this->log(), "Peer link dropped: {$reason}\n"));
     }

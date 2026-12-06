@@ -973,6 +973,539 @@ final class DaemonManagerDeliveryTest extends TestCase
         }
     }
 
+    /** @param bool $stop Whether worker-stop accounting owns the lifecycle effect */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testCapturedChildNotificationFinishesOnItsMasterAfterTakeover(bool $stop): void
+    {
+        $clients = [];
+        for ($index = 0; $index < 130; $index++) {
+            $clients[] = $this->connect(null, 'g');
+        }
+        $router = Hilos::$sr;
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $effect = $owner->queueSignalEffect(function (): Generator {
+            yield;
+            $this->manager->notifyProtectedModeState(new ProtectedModeStateSignalData(active: true), null, null);
+        }, null);
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn($stop ? 1 : null);
+        $workers->method('isReadyToShutdown')->willReturn(true);
+        $workers->expects($stop ? self::once() : self::never())->method('completeStopDispatch')->with(1, []);
+        $owner->captureSignalDispatchPrefixes($workers, !$stop);
+        $state = $owner->retainedState();
+        $prefix = $stop ? $state->stop : $state->browsers;
+        $owner->advanceInitialSignalEffect($effect);
+        self::assertSame([], $state->effects);
+        self::assertSame(1, $router->getQueuedSignalCount());
+
+        $replacement = new DeliveryTestManager();
+        $replacement->registerServer(new DeliveryTestWorkerServer());
+        Hilos::initSignalRouter($router);
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $router);
+        $router->queueSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
+            new SignalName('later'), new WebSocketSignalData(new SignalData()));
+        $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $dispatch->invoke($replacement);
+        $dispatch->invoke($this->manager);
+        self::assertFalse($prefix->complete);
+        self::assertNotNull($state->active);
+        self::assertSame($prefix->id, $stop ? $state->active->stopPrefixId : $state->active->browserPrefixId);
+        self::assertCount(1, $clients[0]->prepared);
+        self::assertSame([], $clients[129]->prepared);
+        for ($portion = 0; $portion < 32 && !$prefix->complete; $portion++) {
+            $dispatch->invoke($this->manager);
+        }
+        self::assertTrue($prefix->complete);
+        foreach ($clients as $client) {
+            self::assertCount(1, $client->prepared);
+            self::assertSame($clients[0]->prepared[0], $client->prepared[0]);
+        }
+        self::assertSame(1, $router->getQueuedSignalCount());
+        $dispatch->invoke($replacement);
+        self::assertFalse($router->hasQueuedSignals());
+    }
+
+    /**
+     * @param bool $stop Whether worker-stop accounting captured the parent
+     * @param bool $switchRouter Whether the child is queued on a different physical FIFO
+     * @param bool $batch Whether the child is a local cohort
+     * @param bool $again Whether another assignment follows the child's enqueue
+     */
+    #[TestWith([false, false, true, true])]
+    #[TestWith([true, true, false, true])]
+    #[TestWith([true, false, false, false])]
+    #[TestWith([false, true, true, false])]
+    public function testContinuedEffectCapturesItsChildOnTheReceivingFifo(bool $stop, bool $switchRouter, bool $batch, bool $again): void
+    {
+        $clients = [];
+        for ($index = 0; $index < 130; $index++) {
+            $clients[] = $this->connect(null, 'g');
+        }
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $effect = $owner->queueSignalEffect(function () use ($batch): Generator {
+            yield;
+            yield;
+            if ($batch) {
+                $this->manager->notifyProtectedModeState(new ProtectedModeStateSignalData(active: true), null, null);
+            } else {
+                Hilos::$sr->queueSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
+                    new SignalName('child'), new WebSocketSignalData(new SignalData()));
+            }
+        }, null);
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn($stop ? 1 : null);
+        $workers->expects($stop ? self::once() : self::never())->method('completeStopDispatch')->with(1, []);
+        $workers->method('isReadyToShutdown')->willReturn(true);
+        $owner->captureSignalDispatchPrefixes($workers, !$stop);
+        $prefix = $stop ? $owner->retainedState()->stop : $owner->retainedState()->browsers;
+        $owner->runSignalPortion($effect, 1);
+        $router = $switchRouter ? new SignalRouter() : Hilos::$sr;
+        $reader = $this->assignDeliveryReader($router);
+        $router->queueLocalClientSignals($this->server->localClientSignals(new SignalName('before'), new SignalData(), static fn(): bool => true));
+        $owner->advanceInitialSignalEffect($effect);
+        $this->manager->notifyProtectedModeState(new ProtectedModeStateSignalData(active: false), null, null);
+        if ($again) {
+            $reader = $this->assignDeliveryReader($router);
+        }
+        $drain = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $drain->invoke($this->manager);
+        self::assertFalse($prefix->complete);
+        for ($pass = 0; $pass < 64 && count($clients[0]->prepared) < 2; $pass++) {
+            $drain->invoke($reader);
+            $drain->invoke($this->manager);
+        }
+        self::assertCount(2, $clients[0]->prepared);
+        self::assertCount(1, $clients[129]->prepared);
+        self::assertSame('before', json_decode($clients[129]->prepared[0]->json, true)['type']);
+        self::assertFalse($prefix->complete);
+        for ($pass = 0; $pass < 64 && !$prefix->complete; $pass++) {
+            $drain->invoke($reader);
+            $drain->invoke($this->manager);
+        }
+        self::assertTrue($prefix->complete);
+        self::assertCount(2, $clients[129]->prepared, 'The independent last cohort still owes its final recipient');
+        self::assertSame($batch ? SignalTypeConstants::PROTECTED_MODE : 'child', json_decode($clients[129]->prepared[1]->json, true)['type']);
+    }
+
+    /**
+     * @param string $capture Exact progress of the two physical lifetimes at capture
+     * @param bool $batch Whether the child uses the local batch enqueue
+     * @param bool $retire Whether the reader finishes the parent's raw intake before capturing
+     */
+    #[TestWith(['parent active', false])]
+    #[TestWith(['child queued', true])]
+    #[TestWith(['child active', false])]
+    #[TestWith(['child complete', true])]
+    #[TestWith(['child queued', true, true])]
+    #[TestWith(['child active', false, true])]
+    #[TestWith(['child complete', true, true])]
+    public function testLateCaptureFollowsAChildAlreadyQueuedOnAnotherFifo(string $capture, bool $batch, bool $retire = false): void
+    {
+        $recipient = $this->connect(null, 'g');
+        $parentRouter = Hilos::$sr;
+        $childRouter = new SignalRouter();
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $childReader = $this->assignDeliveryReader($childRouter);
+        $childOwner = SignalDispatcherFixture::owner($childReader);
+        $workers = new DeliveryTestWorkerServer();
+        $admit = new ReflectionMethod(SignalDispatcher::class, 'admitSignalInput');
+        $parentRouter->queueLocalClientSignals($this->server->localClientSignals(new SignalName('parent'), new SignalData(),
+            function () use ($batch, $childRouter): bool {
+                if ($batch) {
+                    $childRouter->queueLocalClientSignals($this->server->localClientSignals(new SignalName('child'), new SignalData(),
+                        static fn(): bool => true));
+                } else {
+                    $childRouter->queueSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
+                        new SignalName('child'), new WebSocketSignalData(new SignalData()));
+                }
+                return false;
+            }));
+        $parent = $admit->invoke($owner, $owner->retainedState()->intake, $workers, $this->server, null, null, null);
+        for ($step = 0; $step < 64 && !$childRouter->hasQueuedSignals(); $step++) {
+            $owner->runSignalPortion($parent, 1);
+        }
+        self::assertSame(1, $childRouter->getQueuedSignalCount());
+        self::assertTrue($parent->hasWork());
+        $child = null;
+        $childRouter->queueLocalClientSignals($this->server->localClientSignals(new SignalName('independent'), new SignalData(),
+            static fn(): bool => true));
+        if ($capture !== 'parent active') {
+            $owner->runSignalPortion($parent, 64);
+            self::assertFalse($parent->hasWork());
+        }
+        if ($capture === 'child active' || $capture === 'child complete') {
+            $child = $admit->invoke($childOwner, $childOwner->retainedState()->intake, $workers, $this->server, null, null, null);
+            $childOwner->runSignalPortion($child, $capture === 'child active' ? 1 : 64);
+            self::assertSame($capture === 'child active', $child->hasWork());
+        }
+
+        $reader = $this->assignDeliveryReader($parentRouter);
+        $other = SignalDispatcherFixture::owner($reader);
+        if ($retire) {
+            $next = new SignalRouter();
+            Hilos::initSignalRouter($next);
+            $reader->getAgentManagerDaemon()->bindSignalDispatcher($other, $next);
+            $other->dispatch($workers, $this->server, null, null, null, false);
+            self::assertSame([], $other->retainedState()->retired);
+        }
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->method('isReadyToShutdown')->willReturn(true);
+        $workers->expects(self::once())->method('completeStopDispatch')->with(1, []);
+        $other->captureSignalDispatchPrefixes($workers, true);
+        $owner->runSignalPortion($parent, 64);
+        $other->dispatch($workers, null, null, null, null, true);
+        foreach ([$other->retainedState()->stop, $other->retainedState()->browsers] as $prefix) {
+            self::assertSame($capture === 'child complete', $prefix->complete);
+            self::assertFalse($prefix->includesChild($childRouter, 2));
+        }
+        if ($child === null) {
+            $child = $admit->invoke($childOwner, $childOwner->retainedState()->intake, $workers, $this->server, null, null, null);
+            $other->dispatch($workers, null, null, null, null, true);
+            self::assertFalse($other->retainedState()->stop->complete);
+            self::assertFalse($other->retainedState()->browsers->complete);
+        }
+        $childOwner->runSignalPortion($child, 64);
+        $other->dispatch($workers, null, null, null, null, true);
+        self::assertTrue($other->retainedState()->stop->complete);
+        self::assertTrue($other->retainedState()->browsers->complete);
+        self::assertSame(1, $childRouter->getQueuedSignalCount());
+        self::assertCount(1, $recipient->prepared);
+        self::assertSame('child', json_decode($recipient->prepared[0]->json, true)['type']);
+    }
+
+    /**
+     * @param string $capture When the second master captures its physical boundary
+     * @param string $terminal How the original ordinary lifetime ends
+     */
+    #[TestWith(['queued', 'complete'])]
+    #[TestWith(['active', 'complete'])]
+    #[TestWith(['none', 'complete'])]
+    #[TestWith(['active', 'executor leaves'])]
+    #[TestWith(['queued', 'observer leaves'])]
+    #[TestWith(['queued', 'failed'])]
+    public function testSharedFifoWaitsForPhysicalSettlement(string $capture, string $terminal): void
+    {
+        $clients = [];
+        for ($index = 0; $index < 130; $index++) {
+            $clients[] = $this->connect(null, 'g');
+        }
+        $router = Hilos::$sr;
+        $failure = new RuntimeException('original cohort failed');
+        $router->queueLocalClientSignals($this->server->localClientSignals(new SignalName('first'), new SignalData(),
+            static function (WebSocketClient $client) use ($terminal, $clients, $failure): bool {
+                if ($terminal === 'failed' && $client === $clients[129]) {
+                    throw $failure;
+                }
+                return true;
+            }));
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $owner->captureSignalDispatchPrefixes(new DeliveryTestWorkerServer(), true);
+        $prefix = $owner->retainedState()->browsers;
+        $reader = $this->assignDeliveryReader($router);
+        $other = SignalDispatcherFixture::owner($reader);
+        $workers = $this->createMock(WorkerServer::class);
+        $workers->method('pendingStopDispatch')->willReturn(1);
+        $workers->expects(in_array($terminal, ['failed', 'observer leaves'], true) || $capture === 'none' ? self::never() : self::once())
+            ->method('completeStopDispatch')->with(1, []);
+        if ($capture === 'queued') {
+            $other->captureSignalDispatchPrefixes($workers, false);
+        }
+        $drain = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $drain->invoke($this->manager);
+        self::assertCount(1, $clients[0]->prepared);
+        self::assertSame([], $clients[129]->prepared);
+        if ($capture === 'active') {
+            $other->captureSignalDispatchPrefixes($workers, false);
+        }
+        $observed = $other->retainedState()->stop;
+        $router->queueLocalClientSignals($this->server->localClientSignals(new SignalName('second'), new SignalData(), static fn(): bool => true));
+        for ($pass = 0; $pass < 16; $pass++) {
+            $drain->invoke($reader);
+        }
+        self::assertSame(1, $router->getQueuedSignalCount());
+        self::assertCount(1, $clients[0]->prepared);
+        self::assertSame([], $clients[129]->prepared);
+        self::assertFalse($observed?->complete ?? false);
+        if ($capture === 'none') {
+            $independent = new SignalRouter();
+            Hilos::initSignalRouter($independent);
+            $reader->getAgentManagerDaemon()->bindSignalDispatcher($other, $independent);
+            $separate = new DeliveryTestServer();
+            $recipient = $this->connect(null, 'g');
+            $separate->attach($recipient);
+            $independent->queueLocalClientSignals($separate->localClientSignals(new SignalName('independent'), new SignalData(),
+                static fn(): bool => true));
+            $drain->invoke($reader);
+            self::assertCount(1, $recipient->prepared, 'The same reader can serve a second FIFO while its retired head is blocked');
+            self::assertSame(1, $router->getQueuedSignalCount());
+            Hilos::initSignalRouter($router);
+        }
+        if ($terminal === 'executor leaves') {
+            $owner->discardState();
+            self::assertTrue($prefix->failed);
+        } else {
+            if ($terminal === 'observer leaves') {
+                $other->discardState();
+                self::assertTrue($observed->failed);
+            }
+            $caught = null;
+            for ($pass = 0; $pass < 64 && !$prefix->complete && !$prefix->failed; $pass++) {
+                try {
+                    $drain->invoke($this->manager);
+                } catch (RuntimeException $error) {
+                    $caught = $error;
+                }
+            }
+            self::assertSame($terminal === 'failed' ? $failure : null, $caught);
+            self::assertSame($terminal === 'failed', $prefix->failed);
+            self::assertSame($terminal !== 'failed', $prefix->complete);
+        }
+        if ($terminal === 'observer leaves') {
+            self::assertCount(1, $clients[129]->prepared);
+            return;
+        }
+        self::assertSame(1, $router->getQueuedSignalCount(), 'The later cohort stayed outside the original capture');
+        for ($pass = 0; $pass < 64; $pass++) {
+            $drain->invoke($reader);
+        }
+        self::assertSame($capture !== 'none' && $terminal !== 'failed', $observed?->complete ?? false);
+        self::assertSame($terminal === 'failed', $observed?->failed ?? false);
+        self::assertSame(['first', 'second'], array_map(static fn(DeliveryFrame $frame): string => json_decode($frame->json, true)['type'],
+            $clients[0]->prepared));
+        self::assertSame(in_array($terminal, ['executor leaves', 'failed'], true) ? ['second'] : ['first', 'second'],
+            array_map(static fn(DeliveryFrame $frame): string => json_decode($frame->json, true)['type'], $clients[129]->prepared));
+    }
+
+    /** @param bool $fail Whether the shared physical delivery fails at its last recipient */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testForeignTerminalWakesAnObserverWhileAnotherFifoCanDeliver(bool $fail): void
+    {
+        $clients = [];
+        for ($index = 0; $index < 130; $index++) {
+            $clients[] = $this->connect(null, 'g');
+        }
+        $router = Hilos::$sr;
+        $failure = new RuntimeException('last recipient failed');
+        $router->queueLocalClientSignals($this->server->localClientSignals(new SignalName('first'), new SignalData(),
+            static function (WebSocketClient $client) use ($fail, $clients, $failure): bool {
+                if ($fail && $client === $clients[129]) {
+                    throw $failure;
+                }
+                return true;
+            }));
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $owner->captureSignalDispatchPrefixes(new DeliveryTestWorkerServer(), true);
+        $drain = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        $drain->invoke($this->manager);
+        $reader = $this->assignDeliveryReader($router);
+        $other = SignalDispatcherFixture::owner($reader);
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($reader, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($reader);
+        try {
+            $other->captureSignalDispatchPrefixes(new DeliveryTestWorkerServer(), true);
+            $observed = $other->retainedState()->browsers;
+            $drain->invoke($reader);
+            self::assertFalse($observed->complete);
+            self::assertFalse($loop->hasReadyWork());
+            $independent = new DeliveryTestManager();
+            $separate = new DeliveryTestServer();
+            $recipient = $this->connect(null, 'g');
+            $separate->attach($recipient);
+            Hilos::$sr->queueLocalClientSignals($separate->localClientSignals(new SignalName('independent'), new SignalData(),
+                static fn(): bool => true));
+            $drain->invoke($independent);
+            self::assertCount(1, $recipient->prepared);
+            self::assertSame([], $clients[129]->prepared);
+            self::assertFalse($loop->hasReadyWork());
+
+            Hilos::initSignalRouter($router);
+            $caught = null;
+            for ($pass = 0; $pass < 64 && $owner->retainedState()->active !== null; $pass++) {
+                try {
+                    $drain->invoke($this->manager);
+                } catch (RuntimeException $error) {
+                    $caught = $error;
+                }
+            }
+            self::assertSame($fail ? $failure : null, $caught);
+            self::assertTrue($loop->hasReadyWork(), 'Settlement alone cues the waiting master on an empty FIFO');
+            $loop->tick();
+            $drain->invoke($reader);
+            self::assertSame($fail, $observed->failed);
+            self::assertSame(!$fail, $observed->complete);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($reader);
+            $loop->close();
+        }
+    }
+
+    /**
+     * @param bool $workerless Whether the first reader serves only browser batches
+     * @param bool $switch Whether the first reader also moves to another empty FIFO
+     */
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testDrainedAssignmentWakesItsOwnReleaseWithoutNewInput(bool $workerless, bool $switch): void
+    {
+        $client = $this->connect(null, 'g');
+        $original = new DeliveryTestManager();
+        $owner = SignalDispatcherFixture::owner($original);
+        $fifo = Hilos::$sr;
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($original, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($original);
+        try {
+            $workers = $workerless ? null : new DeliveryTestWorkerServer();
+            $owner->dispatch($workers, $this->server, null, null, null, false);
+            $state = $owner->retainedState();
+            $intake = $state->intake;
+            $fifo->queueLocalClientSignals($this->server->localClientSignals(new SignalName('batch'), new SignalData(), static fn (): bool => true));
+            self::assertSame(1, $fifo->getQueuedSignalCount());
+            $other = $this->assignDeliveryReader($fifo);
+            if ($switch) {
+                $owner->assignSignalRouter(new SignalRouter());
+            }
+            $reader = SignalDispatcherFixture::owner($other);
+            $reader->captureSignalDispatchPrefixes(null, true);
+            $owner->wakeRemainder($workers);
+            self::assertFalse($loop->hasReadyWork(), 'This reader sleeps while the other reader owns the browser head');
+            $reader->dispatch(null, $this->server, null, null, null, true);
+            self::assertCount(1, $client->prepared);
+            self::assertFalse($fifo->hasQueuedSignals());
+            self::assertTrue($loop->hasReadyWork());
+            $loop->tick();
+            self::assertTrue($owner->hasRunnableSignalDispatch($workers));
+            $owner->dispatch($workers, $this->server, null, null, null, false);
+            self::assertFalse($owner->hasRunnableSignalDispatch($workers));
+            self::assertNotSame($intake, $state->intake);
+            self::assertSame([], $state->retired);
+            self::assertSame([], $state->priorInputs);
+            $claims = new ReflectionProperty($fifo, 'intakeDispatchers')->getValue($fifo);
+            self::assertFalse(isset($claims[$intake]));
+            self::assertTrue(isset($claims[$reader->retainedState()->intake]));
+            $index = $fifo->dispatchOrigins();
+            self::assertFalse(isset(new ReflectionProperty($index, 'readers')->getValue($index)[$state]));
+            if ($workerless && $switch) {
+                $next = $state->intake->router;
+                $next->queueSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_ALL_CONNECTED),
+                    new SignalName('later'), new WebSocketSignalData(new SignalData()));
+                self::assertFalse($owner->hasRunnableSignalDispatch(null));
+                $owner->dispatch(null, $this->server, null, null, null, false);
+                self::assertSame(1, $next->getQueuedSignalCount());
+            }
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($original);
+            $loop->close();
+        }
+    }
+
+    /** @param bool $fail Whether the old workerless master loses its claim before it reads the batch */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testWorkerlessBrowserPrefixFinishesOrWakesTheNextReaderAtTheSameHead(bool $fail): void
+    {
+        $client = $this->connect(null, 'g');
+        $original = new DeliveryTestManager();
+        $original->registerServer($this->server);
+        $fifo = Hilos::$sr;
+        $owner = SignalDispatcherFixture::owner($original);
+        $loop = new EventLoop();
+        $otherLoop = new EventLoop();
+        $attach = new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop');
+        $detach = new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop');
+        $drain = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($original, $loop);
+        $attach->invoke($original);
+        $original->notifyProtectedModeState(new ProtectedModeStateSignalData(active: true), null, null);
+        $failure = new RuntimeException('workerless prefix failed');
+        if ($fail) {
+            $effect = $owner->queueSignalEffect(static function () use ($failure): Generator {
+                yield;
+                throw $failure;
+            }, null);
+        }
+        $owner->captureSignalDispatchPrefixes(null, true);
+        $prefix = $owner->retainedState()->browsers;
+        $reader = $this->assignDeliveryReader($fifo);
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($reader, $otherLoop);
+        $attach->invoke($reader);
+        try {
+            $drain->invoke($reader);
+            self::assertSame(1, $fifo->getQueuedSignalCount());
+            self::assertSame([], $client->prepared);
+            self::assertFalse($otherLoop->hasReadyWork());
+            if ($fail) {
+                try {
+                    $owner->advanceInitialSignalEffect($effect);
+                    self::fail('The failed source must reach its guard');
+                } catch (RuntimeException $error) {
+                    self::assertSame($failure, $error);
+                }
+                self::assertSame(1, $fifo->getQueuedSignalCount());
+                self::assertTrue($otherLoop->hasReadyWork());
+                $otherLoop->tick();
+                $drain->invoke($reader);
+            } else {
+                for ($pass = 0; $pass < 16 && !$prefix->complete; $pass++) {
+                    self::assertTrue($loop->hasReadyWork());
+                    $loop->tick();
+                    $drain->invoke($original);
+                }
+            }
+            self::assertSame($fail, $prefix->failed);
+            self::assertSame(!$fail, $prefix->complete);
+            self::assertCount(1, $client->prepared);
+            self::assertFalse($fifo->hasQueuedSignals());
+        } finally {
+            $detach->invoke($reader);
+            $detach->invoke($original);
+            $otherLoop->close();
+            $loop->close();
+        }
+    }
+
+    /** @param bool $fail Whether the captured continuation throws or is canceled before producing its child */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testTerminalParentDoesNotProduceItsRemainingChildAfterAssignment(bool $fail): void
+    {
+        $owner = SignalDispatcherFixture::owner($this->manager);
+        $failure = new RuntimeException('parent failed');
+        $effect = $owner->queueSignalEffect(function () use ($failure, $fail): Generator {
+            yield;
+            yield;
+            if ($fail) {
+                throw $failure;
+            }
+            $this->manager->notifyProtectedModeState(new ProtectedModeStateSignalData(active: true), null, null);
+        }, null);
+        $owner->captureSignalDispatchPrefixes(new DeliveryTestWorkerServer(), true);
+        $prefix = $owner->retainedState()->browsers;
+        $owner->runSignalPortion($effect, 1);
+        $reader = $this->assignDeliveryReader(Hilos::$sr);
+        if (!$fail) {
+            $effect->cancel();
+        }
+        $caught = null;
+        try {
+            $owner->advanceInitialSignalEffect($effect);
+        } catch (RuntimeException $error) {
+            $caught = $error;
+        }
+        self::assertSame($fail ? $failure : null, $caught);
+        new ReflectionMethod(DaemonManager::class, 'dispatchSignals')->invoke($this->manager);
+        self::assertSame($fail, $prefix->failed);
+        self::assertSame(!$fail, $prefix->complete);
+        self::assertFalse(Hilos::$sr->hasQueuedSignals());
+        self::assertSame(0, $reader->encodes);
+    }
+
     public function testALaterLocalBatchFailureCannotFailTheCapturedBrowserPrefix(): void
     {
         $clients = [];
@@ -1441,6 +1974,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         $attach->invoke($this->manager);
         $replacement = new DeliveryTestManager();
         Hilos::$sr = $router;
+        $replacement->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($replacement), $router);
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($replacement, $newLoop);
         $attach->invoke($replacement);
         try {
@@ -1849,7 +2383,7 @@ final class DaemonManagerDeliveryTest extends TestCase
                 if ($cancellations) {
                     for ($later = 0; $later < 70; $later++) {
                         $id = ++$state->commandCancellationSequence;
-                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id, 0);
+                        $cancellation = new CommandSignalCancellation($id, 'later-' . $id);
                         $cancellation->holdsComplete = true;
                         $state->commandCancellations[$id] = $cancellation;
                     }
@@ -1927,6 +2461,17 @@ final class DaemonManagerDeliveryTest extends TestCase
         }
         self::assertNull($references[1]->get());
         self::assertSame(0, $memory->inspect()['usedBytes']);
+    }
+
+    /** @param SignalRouter $router Physical input explicitly assigned to a fresh master */
+    private function assignDeliveryReader(SignalRouter $router): DeliveryTestManager
+    {
+        $manager = new DeliveryTestManager();
+        $manager->registerServer(new DeliveryTestWorkerServer());
+        $manager->registerServer($this->server);
+        Hilos::initSignalRouter($router);
+        $manager->getAgentManagerDaemon()->bindSignalDispatcher(SignalDispatcherFixture::owner($manager), $router);
+        return $manager;
     }
 
     /**

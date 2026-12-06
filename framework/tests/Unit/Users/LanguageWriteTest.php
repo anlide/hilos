@@ -166,14 +166,17 @@ final class LanguageWriteTestAgent extends AbstractUserAgent
     /**
      * @param string $signalName Frame name
      * @param SignalDataInterface $data Frame payload
+     * @param ?string $commandAttemptId Parking identity explicitly passed by the sender
+     * @return int Send number for the captured signal
      */
-    public function sendToAgent(string $signalName, SignalDataInterface $data): void
+    public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         $this->events[] = $signalName;
         if ($this->refuseRestate && $signalName === HilosSignalConstants::HILOS_USER_SESSIONS_RESTATE) {
             throw new InvalidArgumentException('Restate transport refused');
         }
         $this->sent[$signalName] = $data;
+        return count($this->events);
     }
 
     /**
