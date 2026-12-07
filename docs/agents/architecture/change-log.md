@@ -342,7 +342,6 @@ which survives the handover.
 
 ### One Scheduled Attempt Across Parts
 
- `JournalReceiptData::cron($ruleName, $cronExpression, $initiatorAgentId)` assigns
 `JournalReceiptData::cron($ruleName, $cronExpression, $initiatorAgentId)` assigns
 the `cron` channel with actor, subject and session NULL. The action is the rule's
 name; the source is `ruleName (expression)`, captured when the attempt starts.
@@ -1425,7 +1424,6 @@ is the migration from which its body is valid.
 When a table leaves the journal, keep a tombstone — the same file, the same
 header and `DROP TRIGGER IF EXISTS`.
 
-In the body, use `{{change_log_database}}` for the journal database name; do not
 In the body, use `{{change_log_database}}` for the journal database name; do not
 spell out one installation's name in the SQL. The installer substitutes the
 quoted derived database name only for execution and live-catalog comparison.
