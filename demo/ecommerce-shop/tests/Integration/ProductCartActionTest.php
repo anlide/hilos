@@ -64,6 +64,7 @@ use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Helpers\TimeHelper;
 use mysqli;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -253,6 +254,33 @@ final class ProductCartActionTest extends IntegrationTestCase
         } finally {
             $peer->close();
         }
+    }
+
+    /** The tab's session mirror still looks active after the stored session expired. */
+    public function testAccountAddRefusesAnExpiredStoredSessionBeforeItsMirrorsCatchUp(): void
+    {
+        $userId = $this->person();
+        $sessionId = $this->session($userId);
+        $this->connect(self::CLICKER, $sessionId, $userId);
+        $productId = $this->subscribe(self::CLICKER, self::STOCK_SLUG);
+        Database::sqlRun('INSERT INTO user_product_cart (user_id, product_id, quantity) VALUES (?, ?, ?)', [$userId, $productId, 2]);
+        $owner = $this->personAgent($userId);
+        $this->drainSignals();
+        $requestId = 'add-with-expired-session';
+        $ask = $this->submit($productId, $requestId);
+
+        $expiresAt = TimeHelper::nowMs();
+        Database::sqlRun('UPDATE hilos_session SET expires_at = ? WHERE id = ?', [$expiresAt, $sessionId]);
+        $mirroredExpiry = Hilos::$db->sessions[$sessionId]->expiresAt;
+        self::assertTrue($mirroredExpiry === null || $mirroredExpiry > $expiresAt);
+
+        [$states, $reply, $facts] = $this->complete($ask, $owner);
+
+        $this->assertFailure($reply, $requestId, 'Your session is no longer active. Reload the page.');
+        self::assertSame([], $states);
+        self::assertSame([], $facts);
+        self::assertSame([2], self::accountQuantities($userId));
+        self::assertSame([], self::guestQuantities($sessionId));
     }
 
     public function testDelayedAddIsRefusedUntilTheFailedCardIsDeliveredAgain(): void

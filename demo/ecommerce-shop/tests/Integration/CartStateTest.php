@@ -483,6 +483,33 @@ final class CartStateTest extends IntegrationTestCase
         }
     }
 
+    /** The cart tab's session mirror still looks active after the stored session expired. */
+    public function testAccountStepRefusesAnExpiredStoredSessionBeforeSweep(): void
+    {
+        $productId = self::seededProduct('ceramic-pot-18-cm-sand');
+        $userId = $this->person('Cart step shopper');
+        $sessionId = $this->storedGuestSession();
+        $session = Hilos::$db->sessions[$sessionId];
+        $session->actions->bindUser($userId);
+        $lineId = self::accountLine($userId, $productId, 2);
+        $this->startCartWorker();
+        $owner = $this->personAgent($userId);
+        $this->connectCartTab(self::FIRST_TAB, $userId, $sessionId);
+        $this->subscribeCart($owner, self::FIRST_TAB);
+        self::assertSame([$lineId], array_column($this->takeCartPage(self::FIRST_TAB)['lines'], 'lineId'));
+        $group = CartGroup::forUser($userId);
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO(self::FIRST_TAB, $group));
+
+        $expiresAt = TimeHelper::nowMs();
+        Database::sqlRun('UPDATE hilos_session SET expires_at = ? WHERE id = ?', [$expiresAt, $sessionId]);
+        self::assertTrue($session->expiresAt === null || $session->expiresAt > $expiresAt);
+        self::assertSame($userId, $session->userId);
+
+        $this->dispatchCartStep($owner, 'account-expired', $lineId, CartStepQuantityActionDTO::ACCOUNT, CartLineRules::STEP_DOWN);
+        $this->assertCartActionRefused('account-expired', 'Your session is no longer active. Reload the page.');
+        self::assertSame(2, self::storedQuantity(UserProductCart::_table, $lineId));
+    }
+
     public function testAccountStepRejectsAConnectionWithoutASessionId(): void
     {
         $productId = self::seededProduct('ceramic-pot-18-cm-sand');
