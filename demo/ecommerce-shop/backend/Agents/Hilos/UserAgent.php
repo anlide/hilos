@@ -491,9 +491,7 @@ final class UserAgent extends AbstractUserAgent implements AccountMergePersonalJ
         $quantities = $this->personalCartQuantities($given[CartStateSignalData::LINES]);
 
         $userId = $part->survivorUserId;
-        if ($voucherId !== null) {
-            Hilos::$db->users->lockStoredAccount($userId);
-        }
+        Hilos::$db->users->lockStoredAccount($userId);
         $joined = [];
         foreach ($quantities as $productId => $quantity) {
             Hilos::$db->userProductCarts->actions->mergeLine($userId, $productId, $quantity);

@@ -322,6 +322,33 @@ final class AccountCartMergeTest extends IntegrationTestCase
         };
     }
 
+    /** A cart of lines alone is joined under the survivor's account lock as well as the merge's. */
+    public function testLinesOnlyJoinHoldsTheSurvivorAccountBeforeTheFirstWrite(): void
+    {
+        $survivor = $this->person('Lines cart staying');
+        $loser = $this->person('Lines cart leaving');
+        $first = self::product('pine-bark-5-l');
+        self::putLine($survivor, $first, 4);
+        self::putLine($loser, $first, 2);
+        $handover = $this->readyPersonal($survivor, $loser);
+        $data = $handover->data->data;
+        self::assertSame(['lines' => [['productId' => $first, 'quantity' => 2]], 'voucherId' => null], $data->rows);
+
+        $seen = self::observeFirstWrite(
+            static function () use ($data, $survivor, $first): int {
+                self::assertMergeAndAccountAreLocked($data->operationId, $survivor);
+
+                return self::lines($survivor)[$first];
+            },
+            fn () => $this->dispatch($handover),
+        );
+        $this->finish($data->operationId);
+
+        self::assertSame(6, $seen);
+        self::assertSame([$first => 6], self::lines($survivor));
+        self::assertSame([], self::lines($loser));
+    }
+
     private function readyPersonal(int $survivor, int $loser): SignalDTO
     {
         $this->personAgent($survivor);
