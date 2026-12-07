@@ -2530,8 +2530,8 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * A ready candidate or sender can run ahead of the disconnect timer in the master's FIFO. Whoever finds the
-     * window run out first - one of them, or the timer - ends the session here, and none of them ended it by
+     * A candidate decided on its hello, or a sender, can run ahead of the disconnect timer in the master's FIFO.
+     * Whoever finds the window run out first - one of them, or the timer - ends the session here, and none of them ended it by
      * intent. The deadline is taken again first: a link of the node's start number whose last input came no later
      * than the deadline armed moves it further, and the window stays open; a link heard after that deadline keeps
      * nothing alive ({@see self::sessionSilenceDeadline()}). A session whose node announced its own leave ends as a

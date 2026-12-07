@@ -1576,9 +1576,9 @@ has required nullable `phase`, `term`, `quiesceNodeIds`, `pendingNodeIds`, and
 from the frame.
 
 Only an authenticated active [PeerLink](../../../framework/backend/Cluster/Peer/PeerLink.php)
-supplies a report; candidate and draining links do not. The inbox is private to
+supplies a report; candidate and replaced links do not. The inbox is private to
 its `PeerServer` instance. A new working link starts without a cached report,
-and closing the replaced draining link does not remove the report associated
+and closing the replaced link does not remove the report associated
 with its successor. These snapshots use no database or file access, blocking
 I/O, new agent, or second membership register. The
 [PeerProtocol](../../../framework/backend/Cluster/Peer/PeerProtocol.php)
