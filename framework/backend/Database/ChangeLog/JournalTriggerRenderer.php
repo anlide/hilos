@@ -6,7 +6,6 @@ namespace Hilos\Database\ChangeLog;
 
 use Hilos\Backup\Anonymization\LiveTableSchema;
 use Hilos\Database\Exception\UnplacedJournalColumnException;
-use Hilos\Database\Schema\JournalColumnMode;
 use Hilos\Database\Schema\JournalColumnPlacement;
 
 /** Builds deterministic, installation-independent SQL for the three journal events. */
