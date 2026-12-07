@@ -375,7 +375,7 @@ final class SmsLabelServiceKeyValidationCatalog implements CatalogProviderInterf
 
 final class PageServiceKeyValidationCatalog implements CatalogProviderInterface
 {
-    /** @return array<string, array<string, mixed>> Project keys pointing at three served pages */
+    /** @return array<string, array<string, mixed>> Project keys pointing at five served pages */
     public static function getCatalog(): array
     {
         $catalog = [];
