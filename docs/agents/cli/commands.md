@@ -673,9 +673,10 @@ past live operations prints `{"batches":[],"liveMonths":[]}` and exits 0. Any ar
 `No agent in this installation answers test:change-log:batches` when the journal is not enabled, or
 `Unknown command: <name>` for a foreign command name. A reply must contain a `batches` list and a
 `liveMonths` list of strings and be encodable as JSON. Otherwise the command prints
-`Command failed: the reply is missing a field` and exits 1. While the archive owner is busy
-transferring or returning a batch, the command waits until that call finishes. Nothing is written
-and nothing is announced.
+`Command failed: the reply is missing a field` and exits 1. The archive owner answers between
+calls. If it is busy, the command waits within the command channel's reply deadline. When that
+deadline expires the command reports the channel failure. Read the report after the operation
+finishes when a test needs its final state. Nothing is written and nothing is announced.
 
 ### Change log month forgetting command
 
