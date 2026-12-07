@@ -104,6 +104,20 @@ final class UserTestFixtureCommandsTest extends TestCase
                 'localeCode' => 'ru-UA',
             ],
         ];
+        yield 'countryless locale' => [
+            true,
+            ['language' => 'ru', 'locale' => 'ru'],
+            ['fixture@example.test', 'none'],
+            ['phone', 'theme', 'language', 'locale'],
+            [
+                'email' => 'fixture@example.test',
+                'passwordHash' => null,
+                'themePick' => null,
+                'phone' => null,
+                'languageCode' => 'ru',
+                'localeCode' => 'ru',
+            ],
+        ];
         yield 'language only' => [
             true,
             ['language' => 'ru'],
@@ -163,10 +177,10 @@ final class UserTestFixtureCommandsTest extends TestCase
         foreach ([null, false, 42, '', '+01234567890', '48123456789', '+48 123456789', '+123', '+1234567890123456'] as $i => $phone) {
             yield 'phone ' . $i => [true, ['phone' => $phone], ['fixture@example.test', 'none']];
         }
-        foreach (['RUS', 'r', '12'] as $i => $language) {
+        foreach (['RUS', 'r', '12', 'RU', '', false] as $i => $language) {
             yield 'language ' . $i => [true, ['language' => $language], ['fixture@example.test', 'none']];
         }
-        foreach (['ru_UA', 'ru-ua', 'ru-USA'] as $i => $locale) {
+        foreach (['ru_UA', 'ru-ua', 'ru-USA', ''] as $i => $locale) {
             yield 'locale ' . $i => [true, ['language' => 'ru', 'locale' => $locale], ['fixture@example.test', 'none']];
         }
         yield 'locale without language' => [true, ['locale' => 'ru-UA'], ['fixture@example.test', 'none']];
