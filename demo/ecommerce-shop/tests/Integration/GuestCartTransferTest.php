@@ -352,7 +352,15 @@ final class GuestCartTransferTest extends IntegrationTestCase
         }
     }
 
-    public function testGiveBeforeAProvenLoginLeavesTheGuestSessionAndCartIntact(): void
+    /** @return iterable<string, array{bool}> Whether the loser's block reached this process before the proof */
+    public static function mirroredBlocks(): iterable
+    {
+        yield 'block not mirrored yet' => [false];
+        yield 'block mirrored' => [true];
+    }
+
+    #[DataProvider('mirroredBlocks')]
+    public function testGiveBeforeAProvenLoginLeavesTheGuestSessionAndCartIntact(bool $blockMirrored): void
     {
         $loser = $this->person('Late proof loser');
         $survivor = $this->person('Late proof survivor');
@@ -371,6 +379,11 @@ final class GuestCartTransferTest extends IntegrationTestCase
                 'SELECT survivor_user_id FROM hilos_user_merge WHERE user_id = ?', [$loser],
             )->fetch_column());
             self::assertFalse(Hilos::$db->users[$loser]->block, 'The sessions holder has yet to consume the Give sync.');
+            if ($blockMirrored) {
+                // The copy of the people catches up with the block the Give saved; the merge mark stays unseen.
+                Hilos::$db->forgetHoldingForTest(HilosDbContext::users);
+                self::assertTrue(Hilos::$db->users[$loser]->block);
+            }
             $rotations = count(Hilos::$rt->hilosSessionRotations);
             RtTruthSourceRegistry::registerDaemon(HilosSessionRotation::RT_COLLECTION);
             try {
@@ -386,6 +399,7 @@ final class GuestCartTransferTest extends IntegrationTestCase
                 )->fetch_row());
                 self::assertNull($answer->userId);
                 self::assertNull($answer->rotationTicket);
+                self::assertNull(Hilos::$db->sessions[$session->id]->blockedUserId);
                 self::assertSame($rotations, count(Hilos::$rt->hilosSessionRotations));
                 self::assertSame(0, (int)$peer->execute_query(
                     'SELECT COUNT(*) FROM shop_guest_cart_transfer WHERE session_id = ?', [$session->id],

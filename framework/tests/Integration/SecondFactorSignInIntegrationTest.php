@@ -1170,6 +1170,30 @@ final class SecondFactorSignInIntegrationTest extends HilosSessionIntegrationTes
     }
 
     /**
+     * An account folded into another after the copy in memory was read is refused as a merge, not
+     * held on the code step the installation asks of everybody.
+     *
+     * @throws HilosException When a fixture write, the grant or a read fails
+     */
+    public function testAProofOfAFoldedAccountIsRefusedAsMergedAheadOfARequiredSecondFactor(): void
+    {
+        Hilos::$setting = new SettingsAccessor(SecondFactorRequiredTestCatalog::class);
+        Database::sqlRun("INSERT INTO `hilos_user` (`id`, `name`) VALUES (?, 'Survivor')", [self::SURVIVOR_ID]);
+        Database::sqlRun(
+            'INSERT INTO `hilos_user_merge` (`user_id`, `survivor_user_id`, `merged_at`) VALUES (?, ?, ?)',
+            [self::USER_ID, self::SURVIVOR_ID, TimeHelper::nowMs()],
+        );
+
+        $this->grant();
+
+        $answer = $this->lastStateFrame();
+        $this->assertSame([self::ACCEPT_KEY], $answer?->acceptKeys);
+        $this->assertNull($answer->userId);
+        $this->assertSame(AuthFlowOutcome::CODE_ACCOUNT_MERGING, AuthFlowOutcome::fromArray((array)$answer->outcome)->code);
+        $this->assertNull(Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)?->pendingSecondFactorUserId);
+    }
+
+    /**
      * An administrator's requirement enrols a person on the way in, and the codes screen lets them through.
      *
      * @throws HilosException When a frame or a command fails

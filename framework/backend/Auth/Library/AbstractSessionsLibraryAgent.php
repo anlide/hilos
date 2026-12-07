@@ -8437,6 +8437,13 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
+     * Refuses a sign-in into an account a merge holds: the survivor while it runs, or the
+     * account already folded into another.
+     *
+     * The account's own merge mark is read past the local mirror: a merge committed while the
+     * sign-in travelled may not have reached it yet, and the mirrored block or second-factor
+     * policy would then answer in its place.
+     *
      * @param ?Session $session Session the proof arrived on, if still present
      * @param int $userId Account resolved by the proof
      * @param ?string $initiatorAcceptKey Submitting connection, if present
@@ -8453,7 +8460,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         ?string $action,
     ): bool {
         try {
-            $blocked = AccountMergeAccess::blocksSignIn($userId);
+            $blocked = AccountMergeAccess::blocksSignIn($userId)
+                || Hilos::$db->userMerges->isMergedInDatabase($userId);
         } catch (JsonException $failure) {
             throw new DatabaseException('Could not decode the saved account merge result', previous: $failure);
         }
