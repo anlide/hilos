@@ -1736,7 +1736,7 @@ END;
 Chat's counter trigger declares the column its `UPDATE` assigns:
 
 ```sql
--- valid from migration #182
+-- valid from migration #183
 -- writes bot: message_count
 CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `event_message`
 FOR EACH ROW BEGIN
