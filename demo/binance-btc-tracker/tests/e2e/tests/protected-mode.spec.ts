@@ -815,58 +815,57 @@ test('the code lets the whole browser in, and the tab that was waiting comes out
   await waiting.close()
 })
 
-// FIXME(F-105, 2026-11-14): after the lift the maintenance screen stays visible on the operator's open tab past 6.3 s · свой · попытка 4 · HIL-2103
-test(
-  'the tabs the operator already had open are raised and lowered together',
-  { tag: '@quarantine:F-105' },
-  async ({ page, context, browser }) => {
-    // The HIL-748 criterion, re-decided by HIL-718 and inverted here. HIL-748 read the
-    // operator's other tabs going to the stub as the defect; the answer it got —
-    // sparing the whole session from the first phase — spared them into an application
-    // with no agents behind it. So the criterion becomes the one thing both readings
-    // actually wanted: the operator's tabs never disagree with each other. They all go
-    // to the stub when the freeze lands, and they all come off it when the window
-    // opens — by the frame, without an F5, which is what the old defect needed.
-    await gotoPage(expect, page, '/')
-    await expect(page.getByTestId('conn-state')).toHaveText('connected')
-    const operatorSession = await sessionToken(page)
+test('the tabs the operator already had open are raised and lowered together', async ({
+  page,
+  context,
+  browser,
+}) => {
+  // The HIL-748 criterion, re-decided by HIL-718 and inverted here. HIL-748 read the
+  // operator's other tabs going to the stub as the defect; the answer it got —
+  // sparing the whole session from the first phase — spared them into an application
+  // with no agents behind it. So the criterion becomes the one thing both readings
+  // actually wanted: the operator's tabs never disagree with each other. They all go
+  // to the stub when the freeze lands, and they all come off it when the window
+  // opens — by the frame, without an F5, which is what the old defect needed.
+  await gotoPage(expect, page, '/')
+  await expect(page.getByTestId('conn-state')).toHaveText('connected')
+  const operatorSession = await sessionToken(page)
 
-    const otherTab = await context.newPage()
-    await gotoPage(expect, otherTab, '/')
-    await expect(otherTab.getByTestId('maintenance')).toBeHidden()
+  const otherTab = await context.newPage()
+  await gotoPage(expect, otherTab, '/')
+  await expect(otherTab.getByTestId('maintenance')).toBeHidden()
 
-    expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
-      'active',
-    )
+  expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
+    'active',
+  )
 
-    // Both tabs, on the stub, by the frame alone: neither was navigated, and the tab
-    // that pressed nothing is the one the old defect left looking at a live-looking
-    // application that answered nothing.
-    await expect(page.getByTestId('maintenance')).toBeVisible()
-    await expect(otherTab.getByTestId('maintenance')).toBeVisible()
+  // Both tabs, on the stub, by the frame alone: neither was navigated, and the tab
+  // that pressed nothing is the one the old defect left looking at a live-looking
+  // application that answered nothing.
+  await expect(page.getByTestId('maintenance')).toBeVisible()
+  await expect(otherTab.getByTestId('maintenance')).toBeVisible()
 
-    // A stranger's browser is the barrier before the negative assertions below: it
-    // proves the window frame has actually gone out on this node, so "no stub here any
-    // more" cannot be read off a frame that simply has not arrived. It stands on the
-    // admin url because that is where the sentence standing in for the code field is
-    // shown at all — a public surface shows neither of the two (HIL-615).
-    const strangerContext = await browser.newContext()
-    const stranger = await strangerContext.newPage()
-    await gotoMaintenance(expect, stranger, ADMIN_URL)
+  // A stranger's browser is the barrier before the negative assertions below: it
+  // proves the window frame has actually gone out on this node, so "no stub here any
+  // more" cannot be read off a frame that simply has not arrived. It stands on the
+  // admin url because that is where the sentence standing in for the code field is
+  // shown at all — a public surface shows neither of the two (HIL-615).
+  const strangerContext = await browser.newContext()
+  const stranger = await strangerContext.newPage()
+  await gotoMaintenance(expect, stranger, ADMIN_URL)
 
-    // The window frame is a second broadcast, and this time it spares the operator's
-    // session — which is addressed by a frame of its own saying the opposite.
-    expect(await leaveProtectedMode()).toBe('verifying')
-    await expect(stranger.getByTestId('maintenance-pass-pending')).toBeVisible()
-    await expect(page.getByTestId('maintenance')).toBeHidden()
-    await expect(otherTab.getByTestId('maintenance')).toBeHidden()
-    await strangerContext.close()
-    // Closed before the lift: it reloads every open tab, and a tab closed into
-    // that reload hung the close past the test's ceiling. The lift, and the wait
-    // for this page's reload, belong to the teardown.
-    await otherTab.close()
-  },
-)
+  // The window frame is a second broadcast, and this time it spares the operator's
+  // session — which is addressed by a frame of its own saying the opposite.
+  expect(await leaveProtectedMode()).toBe('verifying')
+  await expect(stranger.getByTestId('maintenance-pass-pending')).toBeVisible()
+  await expect(page.getByTestId('maintenance')).toBeHidden()
+  await expect(otherTab.getByTestId('maintenance')).toBeHidden()
+  await strangerContext.close()
+  // Closed before the lift: it reloads every open tab, and a tab closed into
+  // that reload hung the close past the test's ceiling. The lift, and the wait
+  // for this page's reload, belong to the teardown.
+  await otherTab.close()
+})
 
 test('leaving the window takes the field and the sentence away together', async ({
   page,
@@ -1130,238 +1129,232 @@ test('a load into a frozen node never flashes the ordinary layout', async ({
   expect(watch?.brand).toBe(false)
 })
 
-// FIXME(F-110, 2026-11-15): the verification banner did not show on the open tab within 5 s under load (multiplier 1 taken at 0.73/cpu, ran at 2.82) · чужой · попытка 1 · HIL-2037
-test(
-  'the operator and the admitted verifier both see the verification banner, and nobody else does',
-  { tag: '@quarantine:F-110' },
-  async ({ page, browser }) => {
-    // HIL-736 acceptance. The window is the one phase where the application looks
-    // open while it is closed to everybody else, and the banner is the only thing
-    // that says so. What has to hold is that it survives everything the operator
-    // does next - a reload, a second tab - because a state indicator built out of
-    // anything but the connection would not.
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, ADMIN_URL)
-    const operatorSession = await sessionToken(page)
+test('the operator and the admitted verifier both see the verification banner, and nobody else does', async ({
+  page,
+  browser,
+}) => {
+  // HIL-736 acceptance. The window is the one phase where the application looks
+  // open while it is closed to everybody else, and the banner is the only thing
+  // that says so. What has to hold is that it survives everything the operator
+  // does next - a reload, a second tab - because a state indicator built out of
+  // anything but the connection would not.
+  await grantAdminToSelf(expect, page)
+  await gotoPage(expect, page, ADMIN_URL)
+  const operatorSession = await sessionToken(page)
 
-    // Entered for the operator's browser and then ended, which is what leaves the
-    // node in the verification window with them inside it.
-    expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
-      'active',
-    )
-    expect(await leaveProtectedMode()).toBe('verifying')
+  // Entered for the operator's browser and then ended, which is what leaves the
+  // node in the verification window with them inside it.
+  expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
+    'active',
+  )
+  expect(await leaveProtectedMode()).toBe('verifying')
 
-    // Pushed onto the tab that was already open: nothing tore it down, so this is
-    // the frame the operator is carried back into the application on.
-    await expect(page.getByTestId('protected-mode-banner')).toBeVisible()
-    await expect(page.getByTestId('protected-mode-banner')).toContainText(
-      BANNER_MESSAGE,
-    )
+  // Pushed onto the tab that was already open: nothing tore it down, so this is
+  // the frame the operator is carried back into the application on.
+  await expect(page.getByTestId('protected-mode-banner')).toBeVisible()
+  await expect(page.getByTestId('protected-mode-banner')).toContainText(
+    BANNER_MESSAGE,
+  )
 
-    // The reload, which is where a banner living in a toast or a store would end.
-    await gotoAdmitted(expect, page, ADMIN_URL)
-    await expect(page.getByTestId('protected-mode-banner')).toContainText(
-      BANNER_MESSAGE,
-    )
+  // The reload, which is where a banner living in a toast or a store would end.
+  await gotoAdmitted(expect, page, ADMIN_URL)
+  await expect(page.getByTestId('protected-mode-banner')).toContainText(
+    BANNER_MESSAGE,
+  )
 
-    // And a second tab of the same profile, which never saw the frame at all and
-    // learns the whole state from its own welcome.
-    const secondTab = await page.context().newPage()
-    await gotoAdmitted(expect, secondTab, '/')
-    await expect(secondTab.getByTestId('protected-mode-banner')).toContainText(
-      BANNER_MESSAGE,
-    )
+  // And a second tab of the same profile, which never saw the frame at all and
+  // learns the whole state from its own welcome.
+  const secondTab = await page.context().newPage()
+  await gotoAdmitted(expect, secondTab, '/')
+  await expect(secondTab.getByTestId('protected-mode-banner')).toContainText(
+    BANNER_MESSAGE,
+  )
 
-    // The verifier, let in by the code: the banner is addressed to whoever is
-    // inside the window, not to whoever started the operation.
-    const verifierContext = await browser.newContext()
-    const verifier = await verifierContext.newPage()
-    const pass = await mintProtectedModePass()
-    await gotoMaintenance(expect, verifier, ADMIN_URL)
-    await presentMaintenanceCode(verifier, pass)
-    await expect(verifier.getByTestId('maintenance')).toBeHidden()
-    await expect(verifier.getByTestId('protected-mode-banner')).toContainText(
-      BANNER_MESSAGE,
-    )
+  // The verifier, let in by the code: the banner is addressed to whoever is
+  // inside the window, not to whoever started the operation.
+  const verifierContext = await browser.newContext()
+  const verifier = await verifierContext.newPage()
+  const pass = await mintProtectedModePass()
+  await gotoMaintenance(expect, verifier, ADMIN_URL)
+  await presentMaintenanceCode(verifier, pass)
+  await expect(verifier.getByTestId('maintenance')).toBeHidden()
+  await expect(verifier.getByTestId('protected-mode-banner')).toContainText(
+    BANNER_MESSAGE,
+  )
 
-    // The stranger, still held: they are on the stub, and a banner over an
-    // application they are not being shown would be a banner over nothing.
-    const strangerContext = await browser.newContext()
-    const stranger = await strangerContext.newPage()
-    await gotoMaintenance(expect, stranger, ADMIN_URL)
-    await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
-    // Closed before the lift: nothing is asserted on them after it, and the lift
-    // reloads every open tab - a tab closed into that reload hangs the close.
-    await secondTab.close()
-    await verifierContext.close()
+  // The stranger, still held: they are on the stub, and a banner over an
+  // application they are not being shown would be a banner over nothing.
+  const strangerContext = await browser.newContext()
+  const stranger = await strangerContext.newPage()
+  await gotoMaintenance(expect, stranger, ADMIN_URL)
+  await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
+  // Closed before the lift: nothing is asserted on them after it, and the lift
+  // reloads every open tab - a tab closed into that reload hangs the close.
+  await secondTab.close()
+  await verifierContext.close()
 
-    // The lift, and the banner goes with the mode it describes - for everybody at
-    // once, including the browser that was let in early. Neither browser is
-    // navigated here, and that is the point: on the lift frame the client reloads
-    // ITSELF, to the very address the test would have asked for, so a goto raced a
-    // navigation of its own and was interrupted by it. So both are marked before
-    // the lift and then simply waited on - the document replaced, the page
-    // answered - and only then asked whether the banner is gone.
-    await markDocument(page)
-    await markDocument(stranger)
-    expect(await openProtectedMode()).toBe('inactive')
-    await expectSelfReload(page, test.info().project.use.navigationTimeout)
-    await expectPageReady(expect, page)
-    await expect(page.getByTestId('protected-mode-banner')).toHaveCount(0)
-    // The stranger is steered afterwards rather than instead: they were held on an
-    // administrative url they have no right to, so the document they reload into is a
-    // refusal. Once that reload has landed there is nothing left to collide with.
-    await expectSelfReload(stranger, test.info().project.use.navigationTimeout)
-    await gotoPage(expect, stranger, '/')
-    await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
+  // The lift, and the banner goes with the mode it describes - for everybody at
+  // once, including the browser that was let in early. Neither browser is
+  // navigated here, and that is the point: on the lift frame the client reloads
+  // ITSELF, to the very address the test would have asked for, so a goto raced a
+  // navigation of its own and was interrupted by it. So both are marked before
+  // the lift and then simply waited on - the document replaced, the page
+  // answered - and only then asked whether the banner is gone.
+  await markDocument(page)
+  await markDocument(stranger)
+  expect(await openProtectedMode()).toBe('inactive')
+  await expectSelfReload(page, test.info().project.use.navigationTimeout)
+  await expectPageReady(expect, page)
+  await expect(page.getByTestId('protected-mode-banner')).toHaveCount(0)
+  // The stranger is steered afterwards rather than instead: they were held on an
+  // administrative url they have no right to, so the document they reload into is a
+  // refusal. Once that reload has landed there is nothing left to collide with.
+  await expectSelfReload(stranger, test.info().project.use.navigationTimeout)
+  await gotoPage(expect, stranger, '/')
+  await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
 
-    await strangerContext.close()
-  },
-)
+  await strangerContext.close()
+})
 
-// FIXME(F-114, 2026-11-15): Circle member stays on maintenance beyond 5100 ms · свой · попытка 1 · HIL-2116
-test(
-  'the named circle walks in with the tab it already had open, and nobody else does',
-  { tag: '@quarantine:F-114' },
-  async ({ page, browser }) => {
-    // HIL-643 acceptance, and the whole point of the leaf: the verifier gets in without
-    // anybody reading a code out to them. Three real browsers, because the rule is about
-    // WHICH browser - the named one, the unnamed one, and the operator's own.
-    //
-    // The circle member needs a PROVEN address: naming somebody resolves the address
-    // against the confirmed identities. The account fixture supplies that
-    // confirmed address before the circle is named.
-    await grantAdminToSelf(expect, page)
-    await gotoPage(expect, page, MAINTENANCE_CIRCLE_PATH)
-    await expect(
-      page.getByTestId('hilos-maintenance-circle-table'),
-    ).toBeVisible()
-    await clearMaintenanceCircle(page)
-    const operatorSession = await sessionToken(page)
+test('the named circle walks in with the tab it already had open, and nobody else does', async ({
+  page,
+  browser,
+}) => {
+  // HIL-643 acceptance, and the whole point of the leaf: the verifier gets in without
+  // anybody reading a code out to them. Three real browsers, because the rule is about
+  // WHICH browser - the named one, the unnamed one, and the operator's own.
+  //
+  // The circle member needs a PROVEN address: naming somebody resolves the address
+  // against the confirmed identities. The account fixture supplies that
+  // confirmed address before the circle is named.
+  await grantAdminToSelf(expect, page)
+  await gotoPage(expect, page, MAINTENANCE_CIRCLE_PATH)
+  await expect(page.getByTestId('hilos-maintenance-circle-table')).toBeVisible()
+  await clearMaintenanceCircle(page)
+  const operatorSession = await sessionToken(page)
 
-    const memberContext = await browser.newContext()
-    const member = await memberContext.newPage()
-    const memberEmail = (await createTestUser(expect, member)).email
+  const memberContext = await browser.newContext()
+  const member = await memberContext.newPage()
+  const memberEmail = (await createTestUser(expect, member)).email
 
-    // Named through the modal, which is the only way an operator has: no test backdoor
-    // writes this row, so a broken action surface fails here rather than silently
-    // passing on a row nobody could have created.
-    await addToMaintenanceCircle(page, memberEmail)
-    await expect(maintenanceCircleRow(page, memberEmail)).toBeVisible()
-    await expect(maintenanceCircleOnline(page, memberEmail)).toHaveText(
-      CIRCLE_ONLINE,
-    )
+  // Named through the modal, which is the only way an operator has: no test backdoor
+  // writes this row, so a broken action surface fails here rather than silently
+  // passing on a row nobody could have created.
+  await addToMaintenanceCircle(page, memberEmail)
+  await expect(maintenanceCircleRow(page, memberEmail)).toBeVisible()
+  await expect(maintenanceCircleOnline(page, memberEmail)).toHaveText(
+    CIRCLE_ONLINE,
+  )
 
-    // The member has to be HERE when the node freezes: what is photographed is the set
-    // of live connections, so a tab opened afterwards is a tab that was never in it.
-    await gotoPage(expect, member, '/')
-    await expect(member.getByTestId('conn-state')).toHaveText('connected')
+  // The member has to be HERE when the node freezes: what is photographed is the set
+  // of live connections, so a tab opened afterwards is a tab that was never in it.
+  await gotoPage(expect, member, '/')
+  await expect(member.getByTestId('conn-state')).toHaveText('connected')
 
-    const strangerContext = await browser.newContext()
-    const stranger = await strangerContext.newPage()
-    await gotoPage(expect, stranger, '/')
-    await expect(stranger.getByTestId('conn-state')).toHaveText('connected')
+  const strangerContext = await browser.newContext()
+  const stranger = await strangerContext.newPage()
+  await gotoPage(expect, stranger, '/')
+  await expect(stranger.getByTestId('conn-state')).toHaveText('connected')
 
-    // The freeze, entered for the operator's browser and then ended - the same two moves
-    // a restore makes, and the ready in between is where the circle is photographed.
-    expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
-      'active',
-    )
-    expect(await leaveProtectedMode()).toBe('verifying')
+  // The freeze, entered for the operator's browser and then ended - the same two moves
+  // a restore makes, and the ready in between is where the circle is photographed.
+  expect(await enterProtectedMode(OPERATION, '', operatorSession)).toBe(
+    'active',
+  )
+  expect(await leaveProtectedMode()).toBe('verifying')
 
-    // The inspector counts what was named and what was admitted, and the pair is the
-    // whole verdict: one person was named, and exactly one browser came in by being named
-    // rather than by a code. Numbers and never addresses.
-    //
-    // Both numbers are exact because the case emptied the circle before naming anybody. A
-    // count read as "at least one" would pass on a photograph of somebody else's member,
-    // which is the only reading these two numbers must never survive.
-    const inside = await inspectProtectedMode()
-    expect(inside.circleSize).toBe(1)
-    expect(inside.circleAdmitted).toBe(1)
-    expect(inside.passCount).toBe(0)
+  // The inspector counts what was named and what was admitted, and the pair is the
+  // whole verdict: one person was named, and exactly one browser came in by being named
+  // rather than by a code. Numbers and never addresses.
+  //
+  // Both numbers are exact because the case emptied the circle before naming anybody. A
+  // count read as "at least one" would pass on a photograph of somebody else's member,
+  // which is the only reading these two numbers must never survive.
+  const inside = await inspectProtectedMode()
+  expect(inside.circleSize).toBe(1)
+  expect(inside.circleAdmitted).toBe(1)
+  expect(inside.passCount).toBe(0)
 
-    // The member walks in on the tab they already had, with no code minted at all, and
-    // nothing here navigates: the tab is the one that was open when the node froze. It
-    // leaves the stub on a pushed frame and its page is answered again behind it, so what
-    // is asserted is the page itself and not only the stub going away (HIL-912).
-    await expectInsideMainPage(member)
+  // The member walks in on the tab they already had, with no code minted at all, and
+  // nothing here navigates: the tab is the one that was open when the node froze. It
+  // leaves the stub on a pushed frame and its page is answered again behind it, so what
+  // is asserted is the page itself and not only the stub going away (HIL-912).
+  await expectInsideMainPage(member)
 
-    // The stranger, who was equally online and equally signed in, stays on the stub:
-    // being here is not the qualification, being named is. The live tab first - the frame
-    // that let the member in went to the member's session and to nobody else.
-    await expect(stranger.getByTestId('maintenance')).toBeVisible()
-    await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
+  // The stranger, who was equally online and equally signed in, stays on the stub:
+  // being here is not the qualification, being named is. The live tab first - the frame
+  // that let the member in went to the member's session and to nobody else.
+  await expect(stranger.getByTestId('maintenance')).toBeVisible()
+  await expect(stranger.getByTestId('protected-mode-banner')).toHaveCount(0)
 
-    // An F5 changes nothing for either of them: the 101 admits by the same photograph the
-    // push was addressed by, so the member reloads into the same page and the stranger
-    // reloads into the same stub.
-    await gotoAdmitted(expect, member, '/')
-    await expectInsideMainPage(member)
-    await gotoMaintenance(expect, stranger, '/')
-    await expect(stranger.getByTestId('maintenance')).toBeVisible()
+  // An F5 changes nothing for either of them: the 101 admits by the same photograph the
+  // push was addressed by, so the member reloads into the same page and the stranger
+  // reloads into the same stub.
+  await gotoAdmitted(expect, member, '/')
+  await expectInsideMainPage(member)
+  await gotoMaintenance(expect, stranger, '/')
+  await expect(stranger.getByTestId('maintenance')).toBeVisible()
 
-    // The operator now mints a code for somebody outside the circle, with the member
-    // already working inside the window (HIL-1082). The announcement that turns the
-    // stranger's waiting sentence into the field says active, and it used to reach the
-    // member too - putting their page back under the stub, with the shell remounting it.
-    // The stranger's field is asserted FIRST: it proves the announcement has been written,
-    // so what is then asserted about the member is not a race won by being early. The
-    // window stamp proves no reload; the attribute on the page node proves no remount - a
-    // tab that got active:true and then active:false would come back with a new node.
-    await gotoMaintenance(expect, stranger, ADMIN_URL)
-    await expect(stranger.getByTestId('maintenance-pass-pending')).toBeVisible()
-    await member.evaluate(() => {
-      ;(window as Window & { hil1082Stamp?: boolean }).hil1082Stamp = true
-    })
-    await member.getByTestId('self-user').evaluate((node) => {
-      node.setAttribute('data-hil1082', 'kept')
-    })
+  // The operator now mints a code for somebody outside the circle, with the member
+  // already working inside the window (HIL-1082). The announcement that turns the
+  // stranger's waiting sentence into the field says active, and it used to reach the
+  // member too - putting their page back under the stub, with the shell remounting it.
+  // The stranger's field is asserted FIRST: it proves the announcement has been written,
+  // so what is then asserted about the member is not a race won by being early. The
+  // window stamp proves no reload; the attribute on the page node proves no remount - a
+  // tab that got active:true and then active:false would come back with a new node.
+  await gotoMaintenance(expect, stranger, ADMIN_URL)
+  await expect(stranger.getByTestId('maintenance-pass-pending')).toBeVisible()
+  await member.evaluate(() => {
+    ;(window as Window & { hil1082Stamp?: boolean }).hil1082Stamp = true
+  })
+  await member.getByTestId('self-user').evaluate((node) => {
+    node.setAttribute('data-hil1082', 'kept')
+  })
 
-    await mintProtectedModePass()
+  await mintProtectedModePass()
 
-    await expect(stranger.getByTestId('maintenance-pass-form')).toBeVisible()
-    await expectInsideMainPage(member)
-    expect(
-      await member.evaluate(
-        () =>
-          (window as Window & { hil1082Stamp?: boolean }).hil1082Stamp === true,
-      ),
-    ).toBe(true)
-    await expect(member.getByTestId('self-user')).toHaveAttribute(
-      'data-hil1082',
-      'kept',
-    )
-    await expect(page.getByTestId('maintenance')).toHaveCount(0)
+  await expect(stranger.getByTestId('maintenance-pass-form')).toBeVisible()
+  await expectInsideMainPage(member)
+  expect(
+    await member.evaluate(
+      () =>
+        (window as Window & { hil1082Stamp?: boolean }).hil1082Stamp === true,
+    ),
+  ).toBe(true)
+  await expect(member.getByTestId('self-user')).toHaveAttribute(
+    'data-hil1082',
+    'kept',
+  )
+  await expect(page.getByTestId('maintenance')).toHaveCount(0)
 
-    // Closing the window freezes the node again, and that voids the photograph with the
-    // passes: both the member and the operator are back behind the stub.
-    expect(await closeProtectedMode()).toBe('active')
-    const closed = await inspectProtectedMode()
-    expect(closed.circleSize).toBe(0)
-    expect(closed.circleAdmitted).toBe(0)
-    await gotoMaintenance(expect, member, '/')
-    await gotoMaintenance(expect, page, '/')
-    // Closed before the lift: nothing is asserted on them after it, and the lift
-    // reloads every open tab - a tab closed into that reload hangs the close.
-    await memberContext.close()
-    await strangerContext.close()
+  // Closing the window freezes the node again, and that voids the photograph with the
+  // passes: both the member and the operator are back behind the stub.
+  expect(await closeProtectedMode()).toBe('active')
+  const closed = await inspectProtectedMode()
+  expect(closed.circleSize).toBe(0)
+  expect(closed.circleAdmitted).toBe(0)
+  await gotoMaintenance(expect, member, '/')
+  await gotoMaintenance(expect, page, '/')
+  // Closed before the lift: nothing is asserted on them after it, and the lift
+  // reloads every open tab - a tab closed into that reload hangs the close.
+  await memberContext.close()
+  await strangerContext.close()
 
-    // The membership outlived the freeze it was named for - a test drive replaces no
-    // database, so the row is still the one the operator typed.
-    // The lift sends the browsers it had behind the stub back to the application on their
-    // own, so the operator's page is already navigating and must be let to land before it is
-    // steered anywhere. Waiting for the stub to go was not enough: it goes on the frame that
-    // arrives, and the reload follows AFTER that, so the goto still collided with it. What is
-    // waited for instead is the document itself being replaced.
-    await markDocument(page)
-    expect(await openProtectedMode()).toBe('inactive')
-    await expectSelfReload(page, test.info().project.use.navigationTimeout)
-    await gotoPage(expect, page, MAINTENANCE_CIRCLE_PATH)
-    await expect(maintenanceCircleRow(page, memberEmail)).toBeVisible()
-    await clearMaintenanceCircle(page)
-  },
-)
+  // The membership outlived the freeze it was named for - a test drive replaces no
+  // database, so the row is still the one the operator typed.
+  // The lift sends the browsers it had behind the stub back to the application on their
+  // own, so the operator's page is already navigating and must be let to land before it is
+  // steered anywhere. Waiting for the stub to go was not enough: it goes on the frame that
+  // arrives, and the reload follows AFTER that, so the goto still collided with it. What is
+  // waited for instead is the document itself being replaced.
+  await markDocument(page)
+  expect(await openProtectedMode()).toBe('inactive')
+  await expectSelfReload(page, test.info().project.use.navigationTimeout)
+  await gotoPage(expect, page, MAINTENANCE_CIRCLE_PATH)
+  await expect(maintenanceCircleRow(page, memberEmail)).toBeVisible()
+  await clearMaintenanceCircle(page)
+})
 
 test('a circle member who was away when the node froze is named and still outside', async ({
   page,
