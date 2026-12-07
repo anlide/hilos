@@ -157,392 +157,379 @@ async function beatNow(host: string) {
   }
 }
 
-// FIXME(F-036, 2026-10-26): Extra writer delta in the mixed hint segment · чужой · попытка 1 · HIL-1704.
-// Evidence: full runs 1633 and 1621 fail the same exact-segment assertion.
-test(
-  'cluster delivery: remote source coalesces physical packets and keeps follower deadlines independent',
-  { tag: '@quarantine:F-036' },
-  async ({ browser }) => {
-    const followers = CLUSTER_MASTERS.filter((node) => node !== CLUSTER_LEADER)
-    expect(followers).toHaveLength(2)
-    const writerPage = await newMasterPage(browser, CLUSTER_LEADER)
-    const tabA = await newMasterPage(browser, followers[0]!)
-    const tabB = await newMasterPage(browser, followers[1]!)
-    const configPage = await writerPage.context().newPage()
-    const writer = watchDeliveryFrames(writerPage)
-    const a = watchDeliveryFrames(tabA)
-    const b = watchDeliveryFrames(tabB)
-    const upgrades = await Promise.all([
-      watchClusterMasterUpgrades(expect, writerPage, stand, CLUSTER_LEADER),
-      watchClusterMasterUpgrades(expect, tabA, stand, followers[0]!),
-      watchClusterMasterUpgrades(expect, tabB, stand, followers[1]!),
-    ])
-    const mutations: DeliverySettingWrite[] = []
-    const phases: Record<string, unknown> = {}
-    let sequence = 0
-    const pair = (key = SOURCE_KEY, otherValue = '156511') => ({
-      key,
-      value: key === OTHER_KEY ? otherValue : `remote-${++sequence}`,
-    })
-    try {
-      const before = await clusterInspect(CLUSTER_FOLLOWER)
-      for (const page of [writerPage, tabA, tabB])
-        await grantAdminToSelf(expect, page)
-      await openSettings(configPage, WINDOW_KEY)
-      const configRow = configPage.getByTestId(`hilos-table-row-${WINDOW_KEY}`)
-      await expect(configRow).toContainText(String(WINDOW_MS))
-      await expect(configRow).toContainText('default')
-      await openSettings(writerPage, SOURCE_KEY)
-      await setCustomSetting(writerPage, SOURCE_KEY, 'remote-seed')
-      await typeInto(writerPage.getByTestId('hilos-table-search'), 'example_')
-      for (const page of [tabA, tabB]) {
-        await openSettings(page, SOURCE_KEY)
-        await typeInto(page.getByTestId('hilos-table-search'), 'example_')
-        await expect(
-          page.getByTestId(`hilos-table-row-${OTHER_KEY}`),
-        ).toBeVisible()
-        await markDocument(page)
-      }
-      const owner = await control.request(
-        'locate',
-        'hilos_index',
-        followers[0]!,
-      )
-      expect(owner.worker.node).toBe(CLUSTER_LEADER)
-      expect(owner.state?.state).not.toMatch(/^[TtZ]$/)
-      const sourceLibrary = await placementNode('hilos_settings_library')
-      const statusOwner = await placementNode('hilos_status')
-      phases.topology = { before, owner, sourceLibrary, statusOwner }
-      // Each command goes to its owner's own node: no peer hop stands between
-      // a send moment and the write or the hint it measures.
-      const settingsHost = nodeHost(sourceLibrary)
-      const statusHost = nodeHost(statusOwner)
-      // One command per call: a batch lands in one turn of the library.
-      const writeBatch = async (...pairs: ReturnType<typeof pair>[]) => {
-        const written = await writeDeliverySettings(pairs, {
-          host: settingsHost,
-        })
-        mutations.push(...written)
-        return written
-      }
-      const write = async (key = SOURCE_KEY, otherValue = '156511') =>
-        (await writeBatch(pair(key, otherValue)))[0]!
-      const heartbeatQuiet = (windowMs = WINDOW_MS) =>
-        quietAfterHeartbeat(expect, [a, b], windowMs, IMMEDIATE_MS, {
-          host: statusHost,
-        })
-      for (const upgrade of upgrades) await upgrade.assert()
-      const sockets = [a.sockets(), b.sockets()]
-      const passiveAt = performance.now()
-      // The beat puts the first burst a whole heartbeat interval away from the
-      // next publication, without silencing Status.
-      phases.quiet = await heartbeatQuiet()
-
-      const anchor = await write()
-      const anchors = [
-        await received(a, anchor.value),
-        await received(b, anchor.value),
-      ]
-      for (const update of anchors)
-        expect(update.packet.at - anchor.sent).toBeLessThan(IMMEDIATE_MS)
-      // One command: the integer, then every source write, each its own write
-      // and delta inside one window.
-      const burst = await writeBatch(pair(OTHER_KEY), pair(), pair(), pair())
-      expect(burst.at(-1)!.accepted).toBeLessThan(
-        Math.min(...anchors.map(({ packet }) => packet.at)) +
-          WINDOW_MS -
-          DEADLINE_MARGIN_MS,
-      )
-      for (const log of [a, b])
-        expect(updates(log).at(-1)!.value).toBe(anchor.value)
-      const releases = [
-        await received(a, burst.at(-1)!.value),
-        await received(b, burst.at(-1)!.value),
-      ]
-      for (const [index, log] of [a, b].entries()) {
-        const release = releases[index]!
-        expectGap(release.packet.at - anchors[index]!.packet.at, WINDOW_MS)
-        expect(
-          updates(log)
-            .filter(({ packet }) => packet.at > anchors[index]!.packet.at)
-            .map(({ value }) => value),
-        ).toEqual([burst.at(-1)!.value])
-        const independent = updates(log, OTHER_KEY).find(
-          ({ value }) => value === '156511',
-        )!
-        expect(independent.packet).toBe(release.packet)
-        const relevant = release.packet.frames.filter(
-          ({ wire }) => object(object(wire).data).tableKey === 'settings',
-        )
-        expect(
-          relevant.map(({ wire }) => object(object(wire).data).rowKey),
-          // The integer precedes every source write, so both layers agree: the
-          // worker folds a row's changes in at its first appearance, the master
-          // orders merged frames by a row's latest one (DeliveryCoalescerTest
-          // holds that rule), and either gives the integer first however the
-          // writes fall across worker ticks.
-        ).toEqual([OTHER_KEY, SOURCE_KEY])
-        // No hint or other unsupported frame occurred inside this merge segment.
-        expect(packetEvents(release.packet)).toEqual([
-          { type: 'table_viewport_delta', key: OTHER_KEY, value: '156511' },
-          {
-            type: 'table_viewport_delta',
-            key: SOURCE_KEY,
-            value: burst.at(-1)!.value,
-          },
-        ])
-        expect(
-          hints(writer).filter(
-            ({ packet }) =>
-              packet.at > anchor.sent && packet.at <= release.packet.at,
-          ),
-        ).toEqual([])
-        expect(release.packet.raw).toMatch(/^\{"type":"signal_batch"/)
-        expect(
-          release.packet.frames.every(
-            ({ socket, message, raw }) =>
-              socket === release.packet.socket &&
-              message === release.packet.message &&
-              raw === release.packet.raw,
-          ),
-        ).toBe(true)
-      }
-      phases.coalescing = { anchor, anchors, burst, releases }
-
-      // A hint beaten now falls inside a new fixed window. Two acknowledged
-      // source states precede it, and two follow it: latest wins in EACH segment.
-      phases.mixedQuiet = await heartbeatQuiet()
-      const mixedAnchor = await write()
-      const mixedAnchors = [
-        await received(a, mixedAnchor.value),
-        await received(b, mixedAnchor.value),
-      ]
-      for (const update of mixedAnchors)
-        expect(update.packet.at - mixedAnchor.sent).toBeLessThan(IMMEDIATE_MS)
-      // The writer is a passive observer like A and B, so the segment's order
-      // rests on the commands' own moments. The two order checks below guard
-      // that construction — every write before the hint accepted before the
-      // Status owner published it, every write after it sent later still —
-      // and prove nothing of the segment: what each release carries, and in
-      // what order, is proven by packetEvents on it.
-      const beforeHint = await writeBatch(pair(), pair())
-      // Keep the independent hint unambiguously after the cross-node writes.
-      await waitDeliveryBoundary(beforeHint.at(-1)!.accepted + JITTER_MS)
-      const hint = await beatNow(statusHost)
-      expect(beforeHint.at(-1)!.accepted).toBeLessThan(hint.at)
-      // Keep the cross-node source send unambiguously after the independent hint.
-      await waitDeliveryBoundary(hint.at + JITTER_MS)
-      const afterHint = await writeBatch(
-        pair(OTHER_KEY, '156512'),
-        pair(),
-        pair(),
-      )
-      expect(afterHint[0]!.sent).toBeGreaterThan(hint.at)
-      expect(afterHint.at(-1)!.accepted).toBeLessThan(
-        Math.min(...mixedAnchors.map(({ packet }) => packet.at)) +
-          WINDOW_MS -
-          DEADLINE_MARGIN_MS,
-      )
-      for (const log of [a, b])
-        expect(updates(log).at(-1)!.value).toBe(mixedAnchor.value)
-      const mixedReleases = [
-        await received(a, afterHint.at(-1)!.value),
-        await received(b, afterHint.at(-1)!.value),
-      ]
-      for (const [index, log] of [a, b].entries()) {
-        const release = mixedReleases[index]!
-        expectGap(release.packet.at - mixedAnchors[index]!.packet.at, WINDOW_MS)
-        expect(packetEvents(release.packet)).toEqual([
-          {
-            type: 'table_viewport_delta',
-            key: SOURCE_KEY,
-            value: beforeHint.at(-1)!.value,
-          },
-          { type: 'status_files_changed' },
-          { type: 'table_viewport_delta', key: OTHER_KEY, value: '156512' },
-          {
-            type: 'table_viewport_delta',
-            key: SOURCE_KEY,
-            value: afterHint.at(-1)!.value,
-          },
-        ])
-        expect(
-          updates(log)
-            .filter(({ packet }) => packet.at > mixedAnchors[index]!.packet.at)
-            .map(({ value }) => value),
-        ).toEqual([beforeHint.at(-1)!.value, afterHint.at(-1)!.value])
-        expect(
-          updates(log, OTHER_KEY).find(({ value }) => value === '156512')!
-            .packet,
-        ).toBe(release.packet)
-        expect(
-          log.packets.filter(
-            ({ at }) =>
-              at > mixedAnchors[index]!.packet.at && at <= release.packet.at,
-          ),
-        ).toEqual([release.packet])
-      }
-      phases.mixed = {
-        mixedAnchor,
-        mixedAnchors,
-        beforeHint,
-        hint,
-        afterHint,
-        mixedReleases,
-      }
-
-      phases.clickQuiet = await heartbeatQuiet()
-      const quiet = await write()
-      const quietA = await received(a, quiet.value)
-      const quietB = await received(b, quiet.value)
-      expect(quietA.packet.at - quiet.sent).toBeLessThan(IMMEDIATE_MS)
-      expect(quietB.packet.at - quiet.sent).toBeLessThan(IMMEDIATE_MS)
-      const pending = await writeBatch(pair(), pair())
-      for (const log of [a, b])
-        expect(updates(log).at(-1)!.value).toBe(quiet.value)
-      const sentMark = a.sent.length
-      await shownByTestId(tabA, 'hilos-table-sort-key').click()
-      await expect
-        .poll(() =>
-          a.sent
-            .slice(sentMark)
-            .some(({ wire }) => object(wire).type === 'table_viewport'),
-        )
-        .toBe(true)
-      const click = a.sent
-        .slice(sentMark)
-        .find(({ wire }) => object(wire).type === 'table_viewport')!
-      const flushed = await received(a, pending.at(-1)!.value)
-      expect(flushed.packet.at - click.at).toBeLessThan(IMMEDIATE_MS)
-      await expect
-        .poll(() =>
-          a.packets.some(
-            (packet) =>
-              packet.at >= click.at &&
-              packet.frames.some(
-                ({ wire }) =>
-                  object(wire).type === 'table_window' &&
-                  object(object(wire).data).tableKey === 'settings',
-              ),
-          ),
-        )
-        .toBe(true)
-      const response = a.packets.find(
-        (packet) =>
-          packet.at >= click.at &&
-          packet.frames.some(
-            ({ wire }) =>
-              object(wire).type === 'table_window' &&
-              object(object(wire).data).tableKey === 'settings',
-          ),
-      )!
-      expect(response.at - click.at).toBeLessThan(IMMEDIATE_MS)
-      // Both came well inside A's own window: the click's doing, not its end.
-      for (const { at } of [flushed.packet, response])
-        expect(at).toBeLessThan(
-          quietA.packet.at + WINDOW_MS - DEADLINE_MARGIN_MS,
-        )
-      await expect(tabA.getByTestId('hilos-table-loading')).toHaveCount(0)
-      expect(updates(b).at(-1)!.value).toBe(quiet.value)
-      const bRelease = await received(b, pending.at(-1)!.value)
-      expectGap(bRelease.packet.at - quietB.packet.at, WINDOW_MS)
-      phases.click = {
-        quiet,
-        quietA,
-        quietB,
-        pending,
-        click,
-        flushed,
-        response,
-        bRelease,
-      }
-
-      await setCustomSetting(configPage, WINDOW_KEY, String(CHANGED_WINDOW_MS))
-      await expect(configRow).toContainText(String(CHANGED_WINDOW_MS))
-      // The changed window is now the longer one, so the quiet outlasts it.
-      phases.changedQuiet = await heartbeatQuiet(CHANGED_WINDOW_MS)
-      const changedAnchor = await write()
-      const changedAnchors = [
-        await received(a, changedAnchor.value),
-        await received(b, changedAnchor.value),
-      ]
-      const changed = await writeBatch(pair(), pair())
-      const changedReleases = [
-        await received(a, changed.at(-1)!.value),
-        await received(b, changed.at(-1)!.value),
-      ]
-      for (const [index, log] of [a, b].entries()) {
-        expectGap(
-          changedReleases[index]!.packet.at - changedAnchors[index]!.packet.at,
-          CHANGED_WINDOW_MS,
-        )
-        expect(
-          updates(log)
-            .filter(
-              ({ packet }) => packet.at > changedAnchors[index]!.packet.at,
-            )
-            .map(({ value }) => value),
-        ).toEqual([changed.at(-1)!.value])
-      }
-      phases.liveSetting = {
-        changedAnchor,
-        changedAnchors,
-        changed,
-        changedReleases,
-      }
-      for (const [index, page] of [tabA, tabB].entries()) {
-        await expect(
-          page.getByTestId(`hilos-table-row-${SOURCE_KEY}`),
-        ).toContainText(changed.at(-1)!.value)
-        await expectDocumentUnchanged(expect, page)
-        expect([a, b][index]!.sockets()).toBe(sockets[index])
-      }
-      expect(
-        b.sent.filter(({ at, raw }) => at > passiveAt && raw !== 'ping'),
-      ).toEqual([])
-      expect(
-        a.sent.filter(({ at, raw }) => at > click.at && raw !== 'ping'),
-      ).toEqual([])
-      for (const log of [writer, a, b]) noInternalFrames(log)
-      for (const upgrade of upgrades) await upgrade.assert()
-      await expectLeaderUnmoved(before)
-    } finally {
-      await attach('remote-delivery', {
-        clock: 'runner performance.now milliseconds',
-        phases,
-        mutations,
-        writer,
-        a,
-        b,
-        host: control.evidence,
-      })
-      writer.stop()
-      a.stop()
-      b.stop()
-      try {
-        // Unconditionally: a save that reached the server while its helper
-        // failed would leave the changed window to the next test.
-        if (await configPage.getByTestId('modal-close').isVisible())
-          await configPage.getByTestId('modal-close').click()
-        await clearCustomSetting(configPage, WINDOW_KEY)
-        await expect(
-          configPage.getByTestId(`hilos-table-row-${WINDOW_KEY}`),
-        ).toContainText(String(WINDOW_MS))
-        if (await writerPage.getByTestId('modal-close').isVisible())
-          await writerPage.getByTestId('modal-close').click()
-        await clearCustomSetting(writerPage, SOURCE_KEY)
-        await clearCustomSetting(writerPage, OTHER_KEY)
-      } finally {
-        for (const upgrade of upgrades) await upgrade.stop()
-        await Promise.all([
-          writerPage.context().close(),
-          tabA.context().close(),
-          tabB.context().close(),
-        ])
-      }
+test('cluster delivery: remote source coalesces physical packets and keeps follower deadlines independent', async ({
+  browser,
+}) => {
+  const followers = CLUSTER_MASTERS.filter((node) => node !== CLUSTER_LEADER)
+  expect(followers).toHaveLength(2)
+  const writerPage = await newMasterPage(browser, CLUSTER_LEADER)
+  const tabA = await newMasterPage(browser, followers[0]!)
+  const tabB = await newMasterPage(browser, followers[1]!)
+  const configPage = await writerPage.context().newPage()
+  const writer = watchDeliveryFrames(writerPage)
+  const a = watchDeliveryFrames(tabA)
+  const b = watchDeliveryFrames(tabB)
+  const upgrades = await Promise.all([
+    watchClusterMasterUpgrades(expect, writerPage, stand, CLUSTER_LEADER),
+    watchClusterMasterUpgrades(expect, tabA, stand, followers[0]!),
+    watchClusterMasterUpgrades(expect, tabB, stand, followers[1]!),
+  ])
+  const mutations: DeliverySettingWrite[] = []
+  const phases: Record<string, unknown> = {}
+  let sequence = 0
+  const pair = (key = SOURCE_KEY, otherValue = '156511') => ({
+    key,
+    value: key === OTHER_KEY ? otherValue : `remote-${++sequence}`,
+  })
+  try {
+    const before = await clusterInspect(CLUSTER_FOLLOWER)
+    for (const page of [writerPage, tabA, tabB])
+      await grantAdminToSelf(expect, page)
+    await openSettings(configPage, WINDOW_KEY)
+    const configRow = configPage.getByTestId(`hilos-table-row-${WINDOW_KEY}`)
+    await expect(configRow).toContainText(String(WINDOW_MS))
+    await expect(configRow).toContainText('default')
+    await openSettings(writerPage, SOURCE_KEY)
+    await setCustomSetting(writerPage, SOURCE_KEY, 'remote-seed')
+    await typeInto(writerPage.getByTestId('hilos-table-search'), 'example_')
+    for (const page of [tabA, tabB]) {
+      await openSettings(page, SOURCE_KEY)
+      await typeInto(page.getByTestId('hilos-table-search'), 'example_')
+      await expect(
+        page.getByTestId(`hilos-table-row-${OTHER_KEY}`),
+      ).toBeVisible()
+      await markDocument(page)
     }
-  },
-)
+    const owner = await control.request('locate', 'hilos_index', followers[0]!)
+    expect(owner.worker.node).toBe(CLUSTER_LEADER)
+    expect(owner.state?.state).not.toMatch(/^[TtZ]$/)
+    const sourceLibrary = await placementNode('hilos_settings_library')
+    const statusOwner = await placementNode('hilos_status')
+    phases.topology = { before, owner, sourceLibrary, statusOwner }
+    // Each command goes to its owner's own node: no peer hop stands between
+    // a send moment and the write or the hint it measures.
+    const settingsHost = nodeHost(sourceLibrary)
+    const statusHost = nodeHost(statusOwner)
+    // One command per call: a batch lands in one turn of the library.
+    const writeBatch = async (...pairs: ReturnType<typeof pair>[]) => {
+      const written = await writeDeliverySettings(pairs, {
+        host: settingsHost,
+      })
+      mutations.push(...written)
+      return written
+    }
+    const write = async (key = SOURCE_KEY, otherValue = '156511') =>
+      (await writeBatch(pair(key, otherValue)))[0]!
+    const heartbeatQuiet = (windowMs = WINDOW_MS) =>
+      quietAfterHeartbeat(expect, [a, b], windowMs, IMMEDIATE_MS, {
+        host: statusHost,
+      })
+    for (const upgrade of upgrades) await upgrade.assert()
+    const sockets = [a.sockets(), b.sockets()]
+    const passiveAt = performance.now()
+    // The beat puts the first burst a whole heartbeat interval away from the
+    // next publication, without silencing Status.
+    phases.quiet = await heartbeatQuiet()
+
+    const anchor = await write()
+    const anchors = [
+      await received(a, anchor.value),
+      await received(b, anchor.value),
+    ]
+    for (const update of anchors)
+      expect(update.packet.at - anchor.sent).toBeLessThan(IMMEDIATE_MS)
+    // One command: the integer, then every source write, each its own write
+    // and delta inside one window.
+    const burst = await writeBatch(pair(OTHER_KEY), pair(), pair(), pair())
+    expect(burst.at(-1)!.accepted).toBeLessThan(
+      Math.min(...anchors.map(({ packet }) => packet.at)) +
+        WINDOW_MS -
+        DEADLINE_MARGIN_MS,
+    )
+    for (const log of [a, b])
+      expect(updates(log).at(-1)!.value).toBe(anchor.value)
+    const releases = [
+      await received(a, burst.at(-1)!.value),
+      await received(b, burst.at(-1)!.value),
+    ]
+    for (const [index, log] of [a, b].entries()) {
+      const release = releases[index]!
+      expectGap(release.packet.at - anchors[index]!.packet.at, WINDOW_MS)
+      expect(
+        updates(log)
+          .filter(({ packet }) => packet.at > anchors[index]!.packet.at)
+          .map(({ value }) => value),
+      ).toEqual([burst.at(-1)!.value])
+      const independent = updates(log, OTHER_KEY).find(
+        ({ value }) => value === '156511',
+      )!
+      expect(independent.packet).toBe(release.packet)
+      const relevant = release.packet.frames.filter(
+        ({ wire }) => object(object(wire).data).tableKey === 'settings',
+      )
+      expect(
+        relevant.map(({ wire }) => object(object(wire).data).rowKey),
+        // The integer precedes every source write, so both layers agree: the
+        // worker folds a row's changes in at its first appearance, the master
+        // orders merged frames by a row's latest one (DeliveryCoalescerTest
+        // holds that rule), and either gives the integer first however the
+        // writes fall across worker ticks.
+      ).toEqual([OTHER_KEY, SOURCE_KEY])
+      // No hint or other unsupported frame occurred inside this merge segment.
+      expect(packetEvents(release.packet)).toEqual([
+        { type: 'table_viewport_delta', key: OTHER_KEY, value: '156511' },
+        {
+          type: 'table_viewport_delta',
+          key: SOURCE_KEY,
+          value: burst.at(-1)!.value,
+        },
+      ])
+      expect(
+        hints(writer).filter(
+          ({ packet }) =>
+            packet.at > anchor.sent && packet.at <= release.packet.at,
+        ),
+      ).toEqual([])
+      expect(release.packet.raw).toMatch(/^\{"type":"signal_batch"/)
+      expect(
+        release.packet.frames.every(
+          ({ socket, message, raw }) =>
+            socket === release.packet.socket &&
+            message === release.packet.message &&
+            raw === release.packet.raw,
+        ),
+      ).toBe(true)
+    }
+    phases.coalescing = { anchor, anchors, burst, releases }
+
+    // A hint beaten now falls inside a new fixed window. Two acknowledged
+    // source states precede it, and two follow it: latest wins in EACH segment.
+    phases.mixedQuiet = await heartbeatQuiet()
+    const mixedAnchor = await write()
+    const mixedAnchors = [
+      await received(a, mixedAnchor.value),
+      await received(b, mixedAnchor.value),
+    ]
+    for (const update of mixedAnchors)
+      expect(update.packet.at - mixedAnchor.sent).toBeLessThan(IMMEDIATE_MS)
+    // The writer is a passive observer like A and B, so the segment's order
+    // rests on the commands' own moments. The two order checks below guard
+    // that construction — every write before the hint accepted before the
+    // Status owner published it, every write after it sent later still —
+    // and prove nothing of the segment: what each release carries, and in
+    // what order, is proven by packetEvents on it.
+    const beforeHint = await writeBatch(pair(), pair())
+    // Keep the independent hint unambiguously after the cross-node writes.
+    await waitDeliveryBoundary(beforeHint.at(-1)!.accepted + JITTER_MS)
+    const hint = await beatNow(statusHost)
+    expect(beforeHint.at(-1)!.accepted).toBeLessThan(hint.at)
+    // Keep the cross-node source send unambiguously after the independent hint.
+    await waitDeliveryBoundary(hint.at + JITTER_MS)
+    const afterHint = await writeBatch(
+      pair(OTHER_KEY, '156512'),
+      pair(),
+      pair(),
+    )
+    expect(afterHint[0]!.sent).toBeGreaterThan(hint.at)
+    expect(afterHint.at(-1)!.accepted).toBeLessThan(
+      Math.min(...mixedAnchors.map(({ packet }) => packet.at)) +
+        WINDOW_MS -
+        DEADLINE_MARGIN_MS,
+    )
+    for (const log of [a, b])
+      expect(updates(log).at(-1)!.value).toBe(mixedAnchor.value)
+    const mixedReleases = [
+      await received(a, afterHint.at(-1)!.value),
+      await received(b, afterHint.at(-1)!.value),
+    ]
+    for (const [index, log] of [a, b].entries()) {
+      const release = mixedReleases[index]!
+      expectGap(release.packet.at - mixedAnchors[index]!.packet.at, WINDOW_MS)
+      expect(packetEvents(release.packet)).toEqual([
+        {
+          type: 'table_viewport_delta',
+          key: SOURCE_KEY,
+          value: beforeHint.at(-1)!.value,
+        },
+        { type: 'status_files_changed' },
+        { type: 'table_viewport_delta', key: OTHER_KEY, value: '156512' },
+        {
+          type: 'table_viewport_delta',
+          key: SOURCE_KEY,
+          value: afterHint.at(-1)!.value,
+        },
+      ])
+      expect(
+        updates(log)
+          .filter(({ packet }) => packet.at > mixedAnchors[index]!.packet.at)
+          .map(({ value }) => value),
+      ).toEqual([beforeHint.at(-1)!.value, afterHint.at(-1)!.value])
+      expect(
+        updates(log, OTHER_KEY).find(({ value }) => value === '156512')!.packet,
+      ).toBe(release.packet)
+      expect(
+        log.packets.filter(
+          ({ at }) =>
+            at > mixedAnchors[index]!.packet.at && at <= release.packet.at,
+        ),
+      ).toEqual([release.packet])
+    }
+    phases.mixed = {
+      mixedAnchor,
+      mixedAnchors,
+      beforeHint,
+      hint,
+      afterHint,
+      mixedReleases,
+    }
+
+    phases.clickQuiet = await heartbeatQuiet()
+    const quiet = await write()
+    const quietA = await received(a, quiet.value)
+    const quietB = await received(b, quiet.value)
+    expect(quietA.packet.at - quiet.sent).toBeLessThan(IMMEDIATE_MS)
+    expect(quietB.packet.at - quiet.sent).toBeLessThan(IMMEDIATE_MS)
+    const pending = await writeBatch(pair(), pair())
+    for (const log of [a, b])
+      expect(updates(log).at(-1)!.value).toBe(quiet.value)
+    const sentMark = a.sent.length
+    await shownByTestId(tabA, 'hilos-table-sort-key').click()
+    await expect
+      .poll(() =>
+        a.sent
+          .slice(sentMark)
+          .some(({ wire }) => object(wire).type === 'table_viewport'),
+      )
+      .toBe(true)
+    const click = a.sent
+      .slice(sentMark)
+      .find(({ wire }) => object(wire).type === 'table_viewport')!
+    const flushed = await received(a, pending.at(-1)!.value)
+    expect(flushed.packet.at - click.at).toBeLessThan(IMMEDIATE_MS)
+    await expect
+      .poll(() =>
+        a.packets.some(
+          (packet) =>
+            packet.at >= click.at &&
+            packet.frames.some(
+              ({ wire }) =>
+                object(wire).type === 'table_window' &&
+                object(object(wire).data).tableKey === 'settings',
+            ),
+        ),
+      )
+      .toBe(true)
+    const response = a.packets.find(
+      (packet) =>
+        packet.at >= click.at &&
+        packet.frames.some(
+          ({ wire }) =>
+            object(wire).type === 'table_window' &&
+            object(object(wire).data).tableKey === 'settings',
+        ),
+    )!
+    expect(response.at - click.at).toBeLessThan(IMMEDIATE_MS)
+    // Both came well inside A's own window: the click's doing, not its end.
+    for (const { at } of [flushed.packet, response])
+      expect(at).toBeLessThan(quietA.packet.at + WINDOW_MS - DEADLINE_MARGIN_MS)
+    await expect(tabA.getByTestId('hilos-table-loading')).toHaveCount(0)
+    expect(updates(b).at(-1)!.value).toBe(quiet.value)
+    const bRelease = await received(b, pending.at(-1)!.value)
+    expectGap(bRelease.packet.at - quietB.packet.at, WINDOW_MS)
+    phases.click = {
+      quiet,
+      quietA,
+      quietB,
+      pending,
+      click,
+      flushed,
+      response,
+      bRelease,
+    }
+
+    await setCustomSetting(configPage, WINDOW_KEY, String(CHANGED_WINDOW_MS))
+    await expect(configRow).toContainText(String(CHANGED_WINDOW_MS))
+    // The changed window is now the longer one, so the quiet outlasts it.
+    phases.changedQuiet = await heartbeatQuiet(CHANGED_WINDOW_MS)
+    const changedAnchor = await write()
+    const changedAnchors = [
+      await received(a, changedAnchor.value),
+      await received(b, changedAnchor.value),
+    ]
+    const changed = await writeBatch(pair(), pair())
+    const changedReleases = [
+      await received(a, changed.at(-1)!.value),
+      await received(b, changed.at(-1)!.value),
+    ]
+    for (const [index, log] of [a, b].entries()) {
+      expectGap(
+        changedReleases[index]!.packet.at - changedAnchors[index]!.packet.at,
+        CHANGED_WINDOW_MS,
+      )
+      expect(
+        updates(log)
+          .filter(({ packet }) => packet.at > changedAnchors[index]!.packet.at)
+          .map(({ value }) => value),
+      ).toEqual([changed.at(-1)!.value])
+    }
+    phases.liveSetting = {
+      changedAnchor,
+      changedAnchors,
+      changed,
+      changedReleases,
+    }
+    for (const [index, page] of [tabA, tabB].entries()) {
+      await expect(
+        page.getByTestId(`hilos-table-row-${SOURCE_KEY}`),
+      ).toContainText(changed.at(-1)!.value)
+      await expectDocumentUnchanged(expect, page)
+      expect([a, b][index]!.sockets()).toBe(sockets[index])
+    }
+    expect(
+      b.sent.filter(({ at, raw }) => at > passiveAt && raw !== 'ping'),
+    ).toEqual([])
+    expect(
+      a.sent.filter(({ at, raw }) => at > click.at && raw !== 'ping'),
+    ).toEqual([])
+    for (const log of [writer, a, b]) noInternalFrames(log)
+    for (const upgrade of upgrades) await upgrade.assert()
+    await expectLeaderUnmoved(before)
+  } finally {
+    await attach('remote-delivery', {
+      clock: 'runner performance.now milliseconds',
+      phases,
+      mutations,
+      writer,
+      a,
+      b,
+      host: control.evidence,
+    })
+    writer.stop()
+    a.stop()
+    b.stop()
+    try {
+      // Unconditionally: a save that reached the server while its helper
+      // failed would leave the changed window to the next test.
+      if (await configPage.getByTestId('modal-close').isVisible())
+        await configPage.getByTestId('modal-close').click()
+      await clearCustomSetting(configPage, WINDOW_KEY)
+      await expect(
+        configPage.getByTestId(`hilos-table-row-${WINDOW_KEY}`),
+      ).toContainText(String(WINDOW_MS))
+      if (await writerPage.getByTestId('modal-close').isVisible())
+        await writerPage.getByTestId('modal-close').click()
+      await clearCustomSetting(writerPage, SOURCE_KEY)
+      await clearCustomSetting(writerPage, OTHER_KEY)
+    } finally {
+      for (const upgrade of upgrades) await upgrade.stop()
+      await Promise.all([
+        writerPage.context().close(),
+        tabA.context().close(),
+        tabB.context().close(),
+      ])
+    }
+  }
+})
 
 test('cluster delivery: a pending remote owner loss cancels the hold and recovers on the original socket', async ({
   browser,
