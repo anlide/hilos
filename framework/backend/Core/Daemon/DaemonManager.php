@@ -12725,9 +12725,9 @@ abstract class DaemonManager extends BaseManager implements
      * to be answered on behalf of, and inventing an error for it would put a failure on screen
      * for something the person never asked for.
      *
-     * A signal that cannot be carried is to end in one outcome at its sender, and the framework
+     * A signal that cannot be carried ends in one outcome at its sender, and the framework
      * does not send it again on the sender's behalf: docs/agents/architecture/transport.md,
-     * "The Outcome A Sender Is Owed"; HIL-2363 builds it.
+     * "The Outcome A Sender Is Owed" (HIL-2363).
      *
      * Protected rather than private so a subclass can observe what this node answers, the same
      * way {@see announceConnectionChanges()} is.
