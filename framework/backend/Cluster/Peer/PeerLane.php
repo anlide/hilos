@@ -7,7 +7,8 @@ namespace Hilos\Cluster\Peer;
 /**
  * Lane declared by a peer frame in docs/agents/architecture/transport.md.
  *
- * The transport does not read this declaration yet. HIL-2382 uses it to route control and data separately.
+ * The peer link reads the lane to choose numbered control frames. Separate lane scheduling
+ * belongs to HIL-2382.
  */
 enum PeerLane: string
 {
