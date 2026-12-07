@@ -10031,7 +10031,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         // this frame, and the person did prove the mailbox - but not the session (HIL-289): the
         // browser gets the card where the "password changed" panel would have been, and every other
         // session still goes, as a reset promises. An account whose erasure has begun is refused the
-        // same way, without the card (HIL-1939).
+        // same way, without the card (HIL-1939), and so is an account a merge holds.
         $session = Hilos::$db->sessions->findByToken($frame->sessionToken);
         if ($this->refuseMergingSignIn(
             $session,
@@ -10040,6 +10040,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $frame->requestId,
             $frame->action,
         )) {
+            $this->settleRefusedRecovery($frame);
+
             return;
         }
         if ($session !== null && $this->refuseErasingSignIn(
@@ -10049,8 +10051,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $frame->requestId,
             $frame->action,
         )) {
-            $this->convergeRecovery($frame->identifier, $frame->sessionToken, $frame->acceptKey, sameSessionHeld: true);
-            $this->deauthenticateOtherSessions($frame->userId, $frame->sessionToken, SessionAccessLossReason::PASSWORD_RECOVERED);
+            $this->settleRefusedRecovery($frame);
 
             return;
         }
@@ -10061,8 +10062,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $frame->requestId,
             $frame->action,
         )) {
-            $this->convergeRecovery($frame->identifier, $frame->sessionToken, $frame->acceptKey, sameSessionHeld: true);
-            $this->deauthenticateOtherSessions($frame->userId, $frame->sessionToken, SessionAccessLossReason::PASSWORD_RECOVERED);
+            $this->settleRefusedRecovery($frame);
 
             return;
         }
@@ -10102,11 +10102,27 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             );
         } catch (AccountMergedSignInException) {
             $this->publishMergingSignInRefusal($session, $frame->acceptKey, $frame->requestId, $frame->action);
+            $this->settleRefusedRecovery($frame);
 
             return;
         }
         $this->convergeRecovery($frame->identifier, $frame->sessionToken, $frame->acceptKey);
         $this->deauthenticateOtherSessions($frame->userId, $liveToken ?? $frame->sessionToken, SessionAccessLossReason::PASSWORD_RECOVERED);
+    }
+
+    /**
+     * Ends a reset whose sign-in was refused as the reset promises all the same: the other
+     * surfaces waiting on the address are let go, and every other session of the account is
+     * dropped. The saving session's own tabs keep the refusal they were just shown.
+     *
+     * @param AuthPasswordChangedSignalData $frame Account, session and address of the reset
+     * @throws HilosException On database or runtime failure
+     * @throws InvalidArgumentException When a state frame cannot be named
+     */
+    private function settleRefusedRecovery(AuthPasswordChangedSignalData $frame): void
+    {
+        $this->convergeRecovery($frame->identifier, $frame->sessionToken, $frame->acceptKey, sameSessionHeld: true);
+        $this->deauthenticateOtherSessions($frame->userId, $frame->sessionToken, SessionAccessLossReason::PASSWORD_RECOVERED);
     }
 
     /**

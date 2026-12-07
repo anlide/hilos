@@ -134,6 +134,8 @@ final class GuestCartTransferTest extends IntegrationTestCase
     private const string MERGE_REQUEST = 'guest-cart-login-request';
     private const string REGISTRATION_SIBLING = 'guest-cart-registration-sibling';
     private const string REGISTRATION_OTHER_BROWSER = 'guest-cart-registration-other-browser';
+    private const string RECOVERY_SIBLING = 'guest-cart-recovery-sibling';
+    private const string RECOVERY_OTHER_BROWSER = 'guest-cart-recovery-other-browser';
     private const string OAUTH_TRIP_KEY = 'fedcba9876543210fedcba9876543210';
     private const string OAUTH_PROVIDER = 'oauth:github';
     private const string OAUTH_OFFLINE_TAB = 'guest-cart-merge-offline';
@@ -503,6 +505,76 @@ final class GuestCartTransferTest extends IntegrationTestCase
             $this->underAgent($holder, static function (): void {
                 Hilos::$rt->hilosRegistrationWaiters->actions->release(self::REGISTRATION_SIBLING);
                 Hilos::$rt->hilosRegistrationWaiters->actions->release(self::REGISTRATION_OTHER_BROWSER);
+            });
+        }
+    }
+
+    /** @return iterable<string, array{bool}> Whether the fold is saved before the recovered password reaches the holder */
+    public static function refusedRecoveries(): iterable
+    {
+        yield 'fold saved before the proof' => [true];
+        yield 'fold found by the session write' => [false];
+    }
+
+    #[DataProvider('refusedRecoveries')]
+    public function testARefusedRecoveryStillReleasesItsWaitersAndEndsTheOtherSessions(bool $foldSaved): void
+    {
+        $userId = $this->person('Recovered account');
+        $session = $this->guest();
+        $otherBrowser = $this->guest();
+        $signedIn = $this->guest();
+        $holder = $this->sessionsLibrary();
+        $this->registerLoginTab($session);
+        $this->underAgent($holder, static function () use ($session, $otherBrowser, $signedIn, $userId): void {
+            $waiters = Hilos::$rt->hilosRecoveryWaiters;
+            $waiters->actions->park(self::MERGE_LOGIN_KEY, self::MERGE_EMAIL, $session->token);
+            $waiters->actions->park(self::RECOVERY_SIBLING, self::MERGE_EMAIL, $session->token);
+            $waiters->actions->park(self::RECOVERY_OTHER_BROWSER, self::MERGE_EMAIL, $otherBrowser->token);
+            $signedIn->actions->bindUser($userId);
+        });
+        if ($foldSaved) {
+            Database::sqlRun(
+                'INSERT INTO hilos_user_merge (user_id, survivor_user_id, merged_at) VALUES (?, ?, ?)',
+                [$userId, $this->person('Recovered survivor'), TimeHelper::nowMs()],
+            );
+        }
+        try {
+            $frames = $this->withRefusedSessionWrite($session, fn () => $this->deliverToSessions(
+                HilosSignalConstants::HILOS_AUTH_PASSWORD_CHANGED,
+                new AuthPasswordChangedSignalData(
+                    $userId,
+                    $session->token,
+                    self::MERGE_LOGIN_KEY,
+                    self::MERGE_EMAIL,
+                    self::MERGE_REQUEST,
+                    HilosSignalConstants::HILOS_COMPLETE_PASSWORD_RESET,
+                ),
+            ));
+            $answers = [];
+            $notices = [];
+            foreach ($frames as $frame) {
+                if ($frame instanceof SessionStateSignalData) {
+                    $answers[] = $frame;
+                } elseif ($frame instanceof AuthConvergeSignalData) {
+                    self::assertSame(AuthFlowStep::IDENTIFIER, $frame->step);
+                    self::assertSame(AuthFlowIntent::LOGIN, $frame->intent);
+                    $notices[$frame->acceptKey] = $frame->code;
+                }
+            }
+            self::assertCount(1, $answers);
+            self::assertSame([self::MERGE_LOGIN_KEY], $answers[0]->acceptKeys);
+            self::assertSame(AuthFlowOutcome::CODE_ACCOUNT_MERGING, $answers[0]->outcome['code'] ?? null);
+            // The sibling tab of the saving browser is released without a word: the refusal reaches it.
+            self::assertSame([self::RECOVERY_OTHER_BROWSER => AuthFlowOutcome::CODE_PASSWORD_ALREADY_CHANGED], $notices);
+            self::assertNull(Hilos::$rt->hilosRecoveryWaiters[self::MERGE_LOGIN_KEY]);
+            self::assertNull(Hilos::$rt->hilosRecoveryWaiters[self::RECOVERY_SIBLING]);
+            self::assertNull(Hilos::$rt->hilosRecoveryWaiters[self::RECOVERY_OTHER_BROWSER]);
+            self::assertNull(Hilos::$db->sessions[$signedIn->id]->userId, 'The other session goes, as a reset promises');
+        } finally {
+            $this->underAgent($holder, static function (): void {
+                foreach ([self::MERGE_LOGIN_KEY, self::RECOVERY_SIBLING, self::RECOVERY_OTHER_BROWSER] as $acceptKey) {
+                    Hilos::$rt->hilosRecoveryWaiters->actions->release($acceptKey);
+                }
             });
         }
     }
