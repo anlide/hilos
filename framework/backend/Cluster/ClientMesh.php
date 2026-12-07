@@ -65,8 +65,9 @@ interface ClientMesh
     /**
      * Asks every other master to drop sibling connections of a rotated session.
      *
-     * Delivery is best-effort like {@see broadcastClientFanout()}: an unlinked master
-     * misses the request and its stale socket remains until it dies on its own.
+     * The request waits in each master's live session through a cut link. Only a master
+     * without a live session is skipped, and there the stale socket remains until it dies
+     * on its own.
      *
      * @param list<string> $acceptKeys Sibling connection keys not held locally
      */
@@ -75,7 +76,8 @@ interface ClientMesh
     /**
      * Sends a page access re-decision announcement to every other node, slaves included.
      *
-     * Delivery is best-effort, as with {@see broadcastClientFanout()}.
+     * The announcement waits in each node's live session through a cut link; only a node
+     * without a live session is skipped.
      *
      * @param SignalDTO $signal By-user or by-connection announcement
      */
@@ -84,6 +86,17 @@ interface ClientMesh
     /**
      * Asks every other node, slaves included, to drop every group membership of connections
      * whose person changed (HIL-1284).
+     *
+     * Broadcast rather than addressed: a membership is written on the master of the node whose
+     * agent admitted the join, which the sender cannot know. The request waits in each node's
+     * live session through a cut link; only a node without a live session is skipped.
+     *
+     * @param list<string> $acceptKeys Connections leaving every group
+     */
+    public function broadcastGroupLeaveAll(array $acceptKeys): void;
+
+    /**
+     * Announces which browser connections this node has gained and lost to every other node.
      *
      * Advances the owner's connection topic. Subscribed node sessions retain each change
      * while between writers, and a fresh session starts from the announced index.
