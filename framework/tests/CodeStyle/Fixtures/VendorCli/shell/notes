@@ -1,0 +1,1 @@
+claude -p "a file with no extension and no #! line is not run, so it is not read"

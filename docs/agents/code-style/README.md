@@ -39,6 +39,7 @@ layer's specifics on top.
 | [random-source.md](random-source.md) | PHP | drawing a random value — which axis of `RandomHelper` a token, id or name comes from, and what a refused entropy source does to the node |
 | [blocking-resolution.md](blocking-resolution.md) | PHP | turning a host name into an address — which builtins stop the loop until a nameserver answers, and why `gethostname()` is not one of them |
 | [process-fork.md](process-fork.md) | PHP | forking the PHP process — why child processes inherit parent state, and how to start an isolated process through `Hilos\Core\Process` |
+| [vendor-cli-launch.md](vendor-cli-launch.md) | both | writing code that starts a process — a script, a helper, a composer or npm script — and why none of it may start a vendor's AI CLI |
 | [catalog-backed-accessors.md](catalog-backed-accessors.md) | PHP | reading a value out of `Hilos::$env` or `Hilos::$setting`, or building a third accessor of that kind — the index is the one way in, a typed method beside it is not added, and the catalog is asked once per instance |
 | [php-language-level.md](php-language-level.md) | PHP | choosing between an old and a new PHP syntax form, or wondering whether an 8.4-only construct is allowed |
 | [local-variables.md](local-variables.md) | PHP | introducing temporary/local variables or reviewing noisy one-use variables |

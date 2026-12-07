@@ -1,0 +1,14 @@
+{
+    "name": "fixture/vendor-cli",
+    "scripts": {
+        "review": "claude -p review",
+        "install-skills": "php scripts/install-ai-tooling.php --target .claude/skills",
+        "chain": [
+            "@php scripts/prepare.php",
+            "codex exec 'fix it'"
+        ]
+    },
+    "require-dev": {
+        "fixture/gemini": "1.0"
+    }
+}

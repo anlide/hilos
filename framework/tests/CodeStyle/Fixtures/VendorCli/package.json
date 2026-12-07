@@ -1,0 +1,10 @@
+{
+  "name": "fixture-vendor-cli",
+  "scripts": {
+    "ai": "npx @anthropic-ai/claude-code -p hi",
+    "lint": "eslint . --ignore-pattern .claude"
+  },
+  "devDependencies": {
+    "@openai/codex": "1.0.0"
+  }
+}
