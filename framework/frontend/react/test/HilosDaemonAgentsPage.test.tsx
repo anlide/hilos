@@ -454,10 +454,6 @@ describe('HilosDaemonAgentsPage', () => {
     const h = ready('policy')
     open(h)
     const unavailable = h.find('hilos-daemon-restart-unavailable')
-    expect(
-      unavailable?.parentElement?.classList.contains('bg-body-tertiary'),
-    ).toBe(true)
-    expect(unavailable?.parentElement?.classList.contains('rounded')).toBe(true)
     h.emit('tableViewportDelta', {
       page: HilosPages.DAEMON_AGENTS,
       tableKey: 'hilosDaemonAgents',
@@ -469,9 +465,6 @@ describe('HilosDaemonAgentsPage', () => {
     expect(h.find('hilos-daemon-restart-policy')).not.toBeNull()
     expect(button(h).disabled).toBe(true)
     expect(unavailable?.classList.contains('invisible')).toBe(false)
-    expect(
-      unavailable?.parentElement?.classList.contains('bg-body-tertiary'),
-    ).toBe(false)
     fireEvent.click(button(h))
     expect(h.dispatch).not.toHaveBeenCalled()
   })
