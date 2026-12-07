@@ -1094,7 +1094,7 @@ final class ClusterContext
         Hilos::$env->resolutionFor(EnvConstants::CLUSTER_ENABLED);
         $candidate = NodeIdentity::fromEnv();
         if ($this->identity !== null && $candidate->role !== $this->identity->role) {
-            throw new ClusterConfigurationException('роль меняется перезапуском узла');
+            throw new ClusterConfigurationException('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role');
         }
 
         $this->identity = $candidate;

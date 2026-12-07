@@ -401,7 +401,7 @@ final class ClusterContextTest extends TestCase
             $context->reload();
             $this->fail('Changing the node role must refuse reload');
         } catch (ClusterConfigurationException $exception) {
-            $this->assertSame('роль меняется перезапуском узла', $exception->getMessage());
+            $this->assertSame('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role', $exception->getMessage());
         }
 
         $this->assertSame($previousIdentity, $context->identity());
