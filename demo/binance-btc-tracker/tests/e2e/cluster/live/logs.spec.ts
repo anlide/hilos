@@ -31,104 +31,83 @@ import {
   rotateLogs,
   TAIL_ARRIVAL_TIMEOUT_MS,
 } from '../../helpers/logs.js'
-// Red on the first attempt once in the 80 runs after HIL-1506 (0982, one lane) and
-// green on its retry: hilos-logs-node-m1 did not show within 5 s. The journals of
-// every node of that run are kept in
-// runs/0982/steps/artifacts/binance-btc-tracker-cluster-e2e/nodes/ on the shared test box.
-// Parked by the owner on 09.10.2026 (HOTFIX) without a diagnosis.
-// Quarantine: F-009; original reason and parking date above.
-test(
-  'the logs overview names every member node',
-  { tag: '@quarantine:F-009' },
-  async ({ browser }) => {
-    const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
-    try {
-      await grantAdminToSelf(expect, page)
-      await gotoPage(expect, page, '/hilos/logs', PAGE_READY)
-      for (const node of [...CLUSTER_MASTERS, ...CLUSTER_SLAVES]) {
-        await expect(
-          shownByTestId(page, `hilos-table-row-${node}`),
-        ).toBeVisible()
-      }
-    } finally {
-      await page.context().close()
+test('the logs overview names every member node', async ({ browser }) => {
+  const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
+  try {
+    await grantAdminToSelf(expect, page)
+    await gotoPage(expect, page, '/hilos/logs', PAGE_READY)
+    for (const node of [...CLUSTER_MASTERS, ...CLUSTER_SLAVES]) {
+      await expect(shownByTestId(page, `hilos-table-row-${node}`)).toBeVisible()
     }
-  },
-)
+  } finally {
+    await page.context().close()
+  }
+})
 
-// FIXME(F-051, 2026-10-29): log append command receives no reply · чужой · попытка 1 · HIL-1754
-test(
-  'the log nodes window updates slave Live bytes on a follower master and survives reload',
-  { tag: '@quarantine:F-051' },
-  async ({ browser }) => {
-    const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
-    const frames = watchLogFrames(page)
-    const members = [...CLUSTER_MASTERS, ...CLUSTER_SLAVES].sort()
-    const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB']
-    try {
-      await grantAdminToSelf(expect, page)
-      await gotoPage(expect, page, '/hilos/logs', PAGE_READY)
-      await expect
-        .poll(() => tableRowKeys(page), { timeout: TAIL_ARRIVAL_TIMEOUT_MS })
-        .toEqual(members)
-      for (const node of members) {
-        await expect(
-          shownByTestId(page, `hilos-table-row-${node}`),
-        ).toBeVisible()
-      }
+test('the log nodes window updates slave Live bytes on a follower master and survives reload', async ({
+  browser,
+}) => {
+  const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
+  const frames = watchLogFrames(page)
+  const members = [...CLUSTER_MASTERS, ...CLUSTER_SLAVES].sort()
+  const byteUnits = ['B', 'KB', 'MB', 'GB', 'TB']
+  try {
+    await grantAdminToSelf(expect, page)
+    await gotoPage(expect, page, '/hilos/logs', PAGE_READY)
+    await expect
+      .poll(() => tableRowKeys(page), { timeout: TAIL_ARRIVAL_TIMEOUT_MS })
+      .toEqual(members)
+    for (const node of members) {
+      await expect(shownByTestId(page, `hilos-table-row-${node}`)).toBeVisible()
+    }
 
-      const slave = CLUSTER_SLAVES[0]
-      const live = shownByTestId(
-        shownByTestId(page, `hilos-table-row-${slave}`),
-        `hilos-logs-node-live-${slave}`,
-      )
-      // The figure is written in the en template: «1,023 B», «1.5 MB».
-      await expect(live).toHaveText(
-        /^\d{1,3}(?:,\d{3})*(?:\.\d+)? (?:B|KB|MB|GB|TB)$/,
-      )
-      const liveBytes = (text: string) => {
-        const [value, unit] = text.trim().split(/\s+/)
-        return (
-          Number(value.replaceAll(',', '')) * 1024 ** byteUnits.indexOf(unit)
-        )
-      }
-      const beforeBytes = liveBytes(await live.innerText())
-      await markDocument(page)
+    const slave = CLUSTER_SLAVES[0]
+    const live = shownByTestId(
+      shownByTestId(page, `hilos-table-row-${slave}`),
+      `hilos-logs-node-live-${slave}`,
+    )
+    // The figure is written in the en template: «1,023 B», «1.5 MB».
+    await expect(live).toHaveText(
+      /^\d{1,3}(?:,\d{3})*(?:\.\d+)? (?:B|KB|MB|GB|TB)$/,
+    )
+    const liveBytes = (text: string) => {
+      const [value, unit] = text.trim().split(/\s+/)
+      return Number(value.replaceAll(',', '')) * 1024 ** byteUnits.indexOf(unit)
+    }
+    const beforeBytes = liveBytes(await live.innerText())
+    await markDocument(page)
 
-      // Make growth visible even when the byte label rounds to one decimal place.
-      const marker = `${logMarker('cluster-node-live')} ${'x'.repeat(1024)}`
-      const lines = 128
-      expect(await appendLogLines(marker, lines, nodeHost(slave))).toBe(lines)
-      await expect
-        .poll(async () => liveBytes(await live.innerText()), {
-          timeout: TAIL_ARRIVAL_TIMEOUT_MS,
-        })
-        .toBeGreaterThan(beforeBytes)
-      await expectDocumentUnchanged(expect, page)
-
-      await page.reload()
-      await expectPageReady(expect, page)
-      await expect
-        .poll(() => tableRowKeys(page), { timeout: TAIL_ARRIVAL_TIMEOUT_MS })
-        .toEqual(members)
-      for (const node of members) {
-        await expect(
-          shownByTestId(page, `hilos-table-row-${node}`),
-        ).toBeVisible()
-      }
-      await expect(live).toHaveText(
-        /^\d{1,3}(?:,\d{3})*(?:\.\d+)? (?:B|KB|MB|GB|TB)$/,
-      )
-    } finally {
-      frames.stop()
-      await test.info().attach('log-nodes-window-frames', {
-        body: JSON.stringify({ packets: frames.packets, sent: frames.sent }),
-        contentType: 'application/json',
+    // Make growth visible even when the byte label rounds to one decimal place.
+    const marker = `${logMarker('cluster-node-live')} ${'x'.repeat(1024)}`
+    const lines = 128
+    expect(await appendLogLines(marker, lines, nodeHost(slave))).toBe(lines)
+    await expect
+      .poll(async () => liveBytes(await live.innerText()), {
+        timeout: TAIL_ARRIVAL_TIMEOUT_MS,
       })
-      await page.context().close()
+      .toBeGreaterThan(beforeBytes)
+    await expectDocumentUnchanged(expect, page)
+
+    await page.reload()
+    await expectPageReady(expect, page)
+    await expect
+      .poll(() => tableRowKeys(page), { timeout: TAIL_ARRIVAL_TIMEOUT_MS })
+      .toEqual(members)
+    for (const node of members) {
+      await expect(shownByTestId(page, `hilos-table-row-${node}`)).toBeVisible()
     }
-  },
-)
+    await expect(live).toHaveText(
+      /^\d{1,3}(?:,\d{3})*(?:\.\d+)? (?:B|KB|MB|GB|TB)$/,
+    )
+  } finally {
+    frames.stop()
+    await test.info().attach('log-nodes-window-frames', {
+      body: JSON.stringify({ packets: frames.packets, sent: frames.sent }),
+      contentType: 'application/json',
+    })
+    await page.context().close()
+  }
+})
 
 test('a slave live file followed from a follower master receives a line appended on that slave', async ({
   browser,
@@ -347,112 +326,107 @@ test('cluster logs keys: Keys and Workers show node columns and filter by every 
   }
 })
 
-// FIXME(F-011, 2026-10-25): Timeout ожидания hilos-log-entry при ротации логов слейва · чужой · попытка 2 · HIL-1591
-test(
-  'cluster logs rotations: shows node column, creates batches via max_age, and filters by every cluster member',
-  { tag: '@quarantine:F-011' },
-  async ({ browser }) => {
-    // The title still says max_age: the quarantine ledger keys on the title, so
-    // the card is renamed with the lift. The batches are the command's.
-    const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
-    const frames = watchLogFrames(page)
-    const viewer = await page.context().newPage()
-    const viewerFrames = watchLogFrames(viewer)
-    const members = [...CLUSTER_MASTERS, ...CLUSTER_SLAVES]
-    let slaveBatch: Record<string, unknown> | undefined
-    try {
-      await grantAdminToSelf(expect, page)
+test('cluster logs rotations: shows node column, creates batches by the rotate command, and filters by every cluster member', async ({
+  browser,
+}) => {
+  const page = await newMasterPage(browser, CLUSTER_FOLLOWER)
+  const frames = watchLogFrames(page)
+  const viewer = await page.context().newPage()
+  const viewerFrames = watchLogFrames(viewer)
+  const members = [...CLUSTER_MASTERS, ...CLUSTER_SLAVES]
+  let slaveBatch: Record<string, unknown> | undefined
+  try {
+    await grantAdminToSelf(expect, page)
 
-      await expectClusterTable(page, {
-        path: '/hilos/logs/rotations',
-        searchPlaceholder: 'Search by batch date or node…',
-        members,
-        prepare: async () => {
-          await expect(page.getByTestId('hilos-table-loading')).toHaveCount(0)
-          const before = frames.rotations()
-          const newestBefore = Math.max(
-            0,
-            ...[...before.values()].map((row) =>
-              expectLogEpochMoment(expect, row.batchAt),
-            ),
+    await expectClusterTable(page, {
+      path: '/hilos/logs/rotations',
+      searchPlaceholder: 'Search by batch date or node…',
+      members,
+      prepare: async () => {
+        await expect(page.getByTestId('hilos-table-loading')).toHaveCount(0)
+        const before = frames.rotations()
+        const newestBefore = Math.max(
+          0,
+          ...[...before.values()].map((row) =>
+            expectLogEpochMoment(expect, row.batchAt),
+          ),
+        )
+
+        for (const member of members) {
+          // Each node rotates once, by command, on the node's own socket;
+          // its batch row then reaches the follower master by push.
+          expect(await rotateLogs(nodeHost(member))).toBeGreaterThan(0)
+          await selectMember(page, members, member)
+          await expectMemberRows(
+            page,
+            member,
+            TAIL_ARRIVAL_TIMEOUT_MS,
+            'rotation preparation',
           )
-
-          for (const member of members) {
-            // Each node rotates once, by command, on the node's own socket;
-            // its batch row then reaches the follower master by push.
-            expect(await rotateLogs(nodeHost(member))).toBeGreaterThan(0)
-            await selectMember(page, members, member)
-            await expectMemberRows(
-              page,
-              member,
-              TAIL_ARRIVAL_TIMEOUT_MS,
-              'rotation preparation',
+          await expect
+            .poll(
+              () =>
+                [...frames.rotations()].some(
+                  ([key, row]) =>
+                    row.node === member &&
+                    !before.has(key) &&
+                    typeof row.batchAt === 'number' &&
+                    row.batchAt > newestBefore,
+                ),
+              { timeout: TAIL_ARRIVAL_TIMEOUT_MS },
             )
-            await expect
-              .poll(
-                () =>
-                  [...frames.rotations()].some(
-                    ([key, row]) =>
-                      row.node === member &&
-                      !before.has(key) &&
-                      typeof row.batchAt === 'number' &&
-                      row.batchAt > newestBefore,
-                  ),
-                { timeout: TAIL_ARRIVAL_TIMEOUT_MS },
-              )
-              .toBe(true)
-            if (member === CLUSTER_SLAVES[0]) {
-              slaveBatch = [...frames.rotations()].find(
-                ([key, row]) =>
-                  row.node === member &&
-                  !before.has(key) &&
-                  typeof row.batchAt === 'number' &&
-                  row.batchAt > newestBefore,
-              )?.[1]
-            }
+            .toBe(true)
+          if (member === CLUSTER_SLAVES[0]) {
+            slaveBatch = [...frames.rotations()].find(
+              ([key, row]) =>
+                row.node === member &&
+                !before.has(key) &&
+                typeof row.batchAt === 'number' &&
+                row.batchAt > newestBefore,
+            )?.[1]
           }
+        }
 
-          await resetNodeFilter(page)
-        },
-      })
-      expect(slaveBatch).toBeDefined()
-      if (slaveBatch === undefined)
-        throw new Error('No new slave rotation was observed')
-      const batchAt = expectLogEpochMoment(expect, slaveBatch.batchAt)
-      expect(slaveBatch.path).toEqual(
-        expect.stringContaining(logBatchDirectory(batchAt)),
-      )
-      await gotoPage(
-        expect,
-        viewer,
-        `/hilos/logs/view/${slaveBatch.node}/${batchAt}/daemon.log`,
-        PAGE_READY,
-      )
-      await expect(viewer.getByTestId('hilos-log-entry').first()).toBeVisible({
-        timeout: TAIL_ARRIVAL_TIMEOUT_MS,
-      })
-      const timeZone = await viewer.evaluate(
-        () => Intl.DateTimeFormat().resolvedOptions().timeZone,
-      )
-      await expectLogBatchViewer(
-        expect,
-        viewer,
-        viewerFrames,
-        slaveBatch,
-        timeZone,
-      )
-    } finally {
-      frames.stop()
-      viewerFrames.stop()
-      await test.info().attach('cluster-rotation-time-frames', {
-        body: JSON.stringify({
-          rotations: frames.packets,
-          viewer: viewerFrames.packets,
-          sent: viewerFrames.sent,
-        }),
-        contentType: 'application/json',
-      })
-      await page.context().close()
-    }
-  },
-)
+        await resetNodeFilter(page)
+      },
+    })
+    expect(slaveBatch).toBeDefined()
+    if (slaveBatch === undefined)
+      throw new Error('No new slave rotation was observed')
+    const batchAt = expectLogEpochMoment(expect, slaveBatch.batchAt)
+    expect(slaveBatch.path).toEqual(
+      expect.stringContaining(logBatchDirectory(batchAt)),
+    )
+    await gotoPage(
+      expect,
+      viewer,
+      `/hilos/logs/view/${slaveBatch.node}/${batchAt}/daemon.log`,
+      PAGE_READY,
+    )
+    await expect(viewer.getByTestId('hilos-log-entry').first()).toBeVisible({
+      timeout: TAIL_ARRIVAL_TIMEOUT_MS,
+    })
+    const timeZone = await viewer.evaluate(
+      () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+    )
+    await expectLogBatchViewer(
+      expect,
+      viewer,
+      viewerFrames,
+      slaveBatch,
+      timeZone,
+    )
+  } finally {
+    frames.stop()
+    viewerFrames.stop()
+    await test.info().attach('cluster-rotation-time-frames', {
+      body: JSON.stringify({
+        rotations: frames.packets,
+        viewer: viewerFrames.packets,
+        sent: viewerFrames.sent,
+      }),
+      contentType: 'application/json',
+    })
+    await page.context().close()
+  }
+})
