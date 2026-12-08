@@ -876,10 +876,11 @@ final class PeerLink extends AbstractClient
         $topic = self::topicOf($frame);
         $rtTopic = $topic === PeerTopicName::RtClaims || $topic === PeerTopicName::RtClaimRefusals;
         $admission = PeerSendAdmission::Accepted;
-        $reply = ($frame instanceof PeerClientSignalDTO || ($frame instanceof PeerSignalDTO && $frame->placementRecoveryRelay))
-            && $turn->slot instanceof PeerFrameReply ? $turn->slot : null;
         $uploadReply = $frame instanceof PeerSignalDTO && PeerUploadFileOrder::actionFile($frame) !== null
             && $turn->slot instanceof PeerFrameReply ? $turn->slot : null;
+        $reply = $uploadReply === null && ($frame instanceof PeerClientSignalDTO || ($frame instanceof PeerSignalDTO
+            && ($frame->placementRecoveryRelay || $frame->actionRefusalAllowed))) && $turn->slot instanceof PeerFrameReply ? $turn->slot : null;
+        $reply?->relayingActionTo($held);
         $unwritten = $uploadReply ?? $reply;
         $returned = false;
         $write = static function () use (

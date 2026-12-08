@@ -16,6 +16,7 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -973,14 +974,18 @@ class SignalDispatcher
      * @param AgentSignalHold $hold Accepted destination
      * @param ?Closure(): void $refuse Original refusal, absent for page cancellation
      * @param ?Closure(): bool $unarmed Registration already servicing this settlement
+     * @param bool $settleBeforeRefusal Whether the reply needs the slot released before it is queued
      * @throws Throwable First refusal or settlement failure after this exact slot has been released
      */
-    public function settleEffectHold(?SignalDispatch $effect, AgentSignalHold $hold, ?Closure $refuse = null, ?Closure $unarmed = null): void
-    {
+    public function settleEffectHold(
+        ?SignalDispatch $effect, AgentSignalHold $hold, ?Closure $refuse = null, ?Closure $unarmed = null, bool $settleBeforeRefusal = false,
+    ): void {
         if ($this->agentSignalHolds()->get($hold->id) !== $hold) {
             return;
         }
-        $accepted = new SignalDispatch(null, function (SignalDispatch $step) use ($effect, $hold, $refuse, $unarmed): Generator {
+        $accepted = new SignalDispatch(null, function (SignalDispatch $step) use (
+            $effect, $hold, $refuse, $unarmed, $settleBeforeRefusal,
+        ): Generator {
             yield;
             $failure = null;
             try {
@@ -996,12 +1001,17 @@ class SignalDispatcher
                         $prefix->captureActive($step);
                     }
                 }
-                $refuse?->__invoke();
+                if (!$settleBeforeRefusal) {
+                    $refuse?->__invoke();
+                }
             } catch (Throwable $refusalFailure) {
                 $failure = $refusalFailure;
             }
             try {
                 $this->agentSignalHolds()->settle($hold->id, $unarmed);
+                if ($settleBeforeRefusal) {
+                    $refuse?->__invoke();
+                }
             } catch (Throwable $cleanupFailure) {
                 $failure ??= $cleanupFailure;
             }
@@ -1160,7 +1170,8 @@ class SignalDispatcher
         )) === SignalDispatchPhase::Terminal) {
             return;
         }
-        $signal = $dispatch->getSignal();
+        $signal = Hilos::$sr->prepareActionRoute($dispatch->getSignal());
+        $dispatch->replaceSignal($signal);
         $dispatch->phase = SignalDispatchPhase::Destinations;
         $placementFailure = $this->localAdmissionFailure($signal);
         $dispatch->onAdmissionFailure = $placementFailure;
@@ -1182,6 +1193,7 @@ class SignalDispatcher
                 break;
             }
             if ($destination === null) {
+                // Route checks and filtered candidates use the same dispatch budget.
                 yield;
                 continue;
             }
@@ -1395,13 +1407,31 @@ class SignalDispatcher
     }
 
     /**
+     * @internal An addressed browser return can run even when there is no worker transport.
+     * @param PeerServer $peerServer Peer transport of the serving master
+     * @param PeerNodeSession $origin Ingress session of the original action
+     * @param string $acceptKey Browser socket validated against the ingress session
+     * @param SignalDTO $signal Correlated action refusal addressed to that socket
+     * @param Closure(): void $finish Releases the original session's drain obligation
+     * @return Generator<int, void> One bounded attempt through the addressed client transport
+     * @throws PeerTransportException When the addressed frame cannot be formed
+     */
+    public function returnUndeliveredPeerAction(
+        PeerServer $peerServer, PeerNodeSession $origin, string $acceptKey, SignalDTO $signal, Closure $finish,
+    ): Generator {
+        yield from $peerServer->addressedDelivery(
+            $origin->nodeId, static fn () => $peerServer->sendActionRefusal($origin, $acceptKey, $signal, $finish),
+        );
+    }
+
+    /**
      * @param ?PeerServer $peerServer Peer transport of this master
      * @param RemoteClientDestination $destination Resolved socket address
      * @param SignalDTO $signal Addressed application signal
      * @param ?string $pageRecoveryDeliveryId Original socket token for terminal recovery
      * @param ?Closure(?string): void $retry Standalone return whose application outcome remains owed
      * @param ?Closure(): void $offered Application phase following the standalone return
-     * @param ?Closure(): bool $authority Original serving address of a standalone return
+     * @param ?Closure(): bool $authority Whether the original return still belongs to this delivery
      * @param ?PeerPageAdmission $pageAdmission Exact original socket session and its return admission
      * @return Generator<int, void> Bounded route lookup and one addressed send
      * @throws PeerTransportException When the recovery metadata is invalid for the signal
@@ -1461,6 +1491,10 @@ class SignalDispatcher
             } elseif ($retry !== null) {
                 $reply = new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, fn () => $retry($destination->nodeId), $offered);
             } else {
+                if ($authority?->__invoke() === false) {
+                    $abandoned = true;
+                    return;
+                }
                 $delivered = $peerServer->sendSignalToClientNode($destination->nodeId, $destination->acceptKey, $signal, $pageRecoveryDeliveryId);
                 return;
             }
@@ -1751,7 +1785,9 @@ class SignalDispatcher
             $destination = Hilos::$sr->placeAgentDestination(new AgentDestination($agent->type, $agent->index));
             $destination = $workerServer->confirmedSignalDestination($destination, $signal);
             if ($destination instanceof RemoteAgentDestination) {
-                $this->logPeerHoldOnOtherNode($parked, $destination);
+                $this->finishPeerHoldOnOtherNode(
+                    $parked, $destination, $signal->signalSource instanceof PeerActionRequestSource ? $dispatch->heldId : null,
+                );
                 return;
             }
             $outcome = $destination instanceof AgentDestination
@@ -1768,6 +1804,11 @@ class SignalDispatcher
             case AgentDeliveryOutcome::AdmissionFailed:
             case AgentDeliveryOutcome::RemoteUnreachable:
             case AgentDeliveryOutcome::ShutdownSkipped:
+            case AgentDeliveryOutcome::StartRefused:
+                if ($signal->signalType->getType() === SignalTypeConstants::ACTION
+                    && $this->agentSignalHolds()->get($dispatch->heldId)?->dispatch === $dispatch) {
+                    $this->agentSignalHolds()->settle($dispatch->heldId);
+                }
                 $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, $parked->agentId, $parked->localOnly);
                 break;
             case AgentDeliveryOutcome::AddressUnknown:
@@ -1777,9 +1818,6 @@ class SignalDispatcher
                 // Held before the ask, as in the walk: the leader's verdict answers in place.
                 $this->parkSignalAgent($dispatch, $signal, $parked->agentId, $workerServer, true, $parked->localOnly,
                     requestPlacement: fn () => $this->host->requireSignalPlacement($dispatch, $agent->type, $agent->index));
-                break;
-            case AgentDeliveryOutcome::StartRefused:
-                $this->host->answerSignalAgentOutcome($dispatch, $signal, $outcome, $parked->agentId, $parked->localOnly);
                 break;
             case AgentDeliveryOutcome::Held:
             case AgentDeliveryOutcome::HoldFull:
@@ -2458,10 +2496,8 @@ class SignalDispatcher
             if ($parked->localOnly) {
                 // A frame that already crossed the mesh does not cross it again: the sender
                 // named this node, and sending it on would put a third opinion about the host
-                // on the wire - two nodes that disagree would pass it back and forth. Dropped
-                // with a line, the way a forwarded frame whose start fails here is (HIL-1040).
-                $this->logPeerHoldOnOtherNode($parked, $destination);
-                $this->agentSignalHolds()->settle($holdId);
+                // on the wire - two nodes that disagree would pass it back and forth.
+                $this->finishPeerHoldOnOtherNode($parked, $destination, $holdId);
                 return;
             }
 
@@ -2705,16 +2741,24 @@ class SignalDispatcher
     /**
      * @param ParkedAgentSignal $parked Ordinary hold already forwarded over the mesh
      * @param RemoteAgentDestination $destination Current host of its agent
+     * @param ?int $holdId Hold to settle here, absent when the release owes its own cleanup
+     * @throws Throwable When the hold or its original reply cannot be settled
      */
-    private function logPeerHoldOnOtherNode(ParkedAgentSignal $parked, RemoteAgentDestination $destination): void
+    private function finishPeerHoldOnOtherNode(ParkedAgentSignal $parked, RemoteAgentDestination $destination, ?int $holdId): void
     {
+        $signal = $parked->signal;
         if ($parked->peerReply !== null) {
             $parked->peerReply->notDelivered();
-            return;
+        } else {
+            SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signal->signalType->getType()}/{$signal->signalName->getName()}"
+                . " -> agent {$parked->agentId} turned up on node {$destination->nodeId} while the frame waited");
         }
-        $signal = $parked->signal;
-        SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signal->signalType->getType()}/{$signal->signalName->getName()}"
-            . " -> agent {$parked->agentId} turned up on node {$destination->nodeId} while the frame waited");
+        if ($holdId !== null) {
+            $this->agentSignalHolds()->settle($holdId);
+        }
+        if ($parked->peerReply === null && $signal->signalSource instanceof PeerActionRequestSource) {
+            $this->host->answerSignalAgentOutcome(null, $signal, AgentDeliveryOutcome::AdmissionFailed, $parked->agentId, true);
+        }
     }
 
     /**

@@ -75,7 +75,7 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         $this->sendRemove($client, self::REQUEST_ID);
         $this->drain();
 
-        $this->assertRemoveRefusal($client, $browser);
+        $this->assertRefusal($client, $browser, 'cart_remove_voucher', self::REQUEST_ID);
         self::assertSame('', $this->writeAndRead($other, $otherBrowser));
     }
 
@@ -110,13 +110,18 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         $this->drain();
 
         self::assertFalse($client->isDeliveryPending(MainPage::PAGE, $pending->deliveryId));
-        $this->assertRemoveRefusal($client, $browser);
+        $this->assertRefusal($client, $browser, 'cart_remove_voucher', self::REQUEST_ID);
     }
 
     public function testDepartedOriginalCannotSendTheRefusalToAReplacement(): void
     {
         [$client, $browser] = $this->connect('reused-address');
-        $this->worker->expects(self::never())->method('sendSignalToAgent');
+        $this->worker->expects(self::once())->method('sendSignalToAgent')
+            ->with(AgentType::ECOMMERCE_SHOP, null, self::callback(
+                static fn (DaemonAgentMessageDTO $message): bool =>
+                    $message->signal->signalType->getType() === SignalTypeConstants::CONNECTION_CLOSE,
+            ));
+
         $this->sendRemove($client, self::REQUEST_ID);
         $signal = Hilos::$sr->getNextQueuedSignal();
         self::assertInstanceOf(SignalDTO::class, $signal);
@@ -133,6 +138,7 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         [$replacement, $replacementBrowser] = $this->connect($client->acceptKey);
         self::assertSame($replacement, $this->server->clientTarget($client->acceptKey)?->getClient());
         $dispatcher->runSignalPortion($dispatch, 64);
+        $this->drain();
 
         self::assertFalse($dispatch->hasWork());
         self::assertFalse($client->hasPendingWrite());
@@ -175,7 +181,7 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         self::assertSame('', $this->writeAndRead($client, $browser));
     }
 
-    public function testUnservedApplyAndUntrackedRemoveKeepTheirExistingDisposition(): void
+    public function testUnservedApplyRepliesAndUntrackedRemoveStaysSilent(): void
     {
         [$client, $browser] = $this->connect('initiator');
         $this->worker->expects(self::never())->method('sendSignalToAgent');
@@ -189,7 +195,7 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         $this->sendRemove($client, null);
         $this->drain();
 
-        self::assertSame('', $this->writeAndRead($client, $browser));
+        $this->assertRefusal($client, $browser, 'cart_apply_voucher', 'apply-voucher-request');
     }
 
     protected function setUp(): void
@@ -262,7 +268,13 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         } while ($runnable->invoke($this->master));
     }
 
-    private function assertRemoveRefusal(EcommerceShopWebSocketClient $client, Socket $browser): void
+    /**
+     * @param EcommerceShopWebSocketClient $client Original shop connection
+     * @param Socket $browser Browser end of the connection
+     * @param string $action Expected action name
+     * @param string $requestId Expected browser correlation
+     */
+    private function assertRefusal(EcommerceShopWebSocketClient $client, Socket $browser, string $action, string $requestId): void
     {
         $bytes = $this->writeAndRead($client, $browser);
         self::assertNotSame('', $bytes);
@@ -277,12 +289,12 @@ final class CartVoucherRemoveDispatchTest extends TestCase
         self::assertSame([
             'type' => 'action_error',
             'data' => [
-                'action' => 'cart_remove_voucher',
-                'reason' => 'This cart is no longer available.',
-                'requestId' => self::REQUEST_ID,
+                'action' => $action,
+                'reason' => 'Сейчас это действие недоступно, попробуйте позже',
+                'requestId' => $requestId,
             ],
             'outcome' => 'fail',
-            'requestId' => self::REQUEST_ID,
+            'requestId' => $requestId,
         ], json_decode(substr($bytes, $header), true, flags: JSON_THROW_ON_ERROR));
         self::assertSame('', $this->writeAndRead($client, $browser));
     }

@@ -138,6 +138,7 @@ use Hilos\Core\Page\Config\PageAgentIndexSource;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
+use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessReassessment;
@@ -411,6 +412,9 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var string Refusal an operator is answered with when nothing placed the agent owning the command: command */
     private const string COMMAND_UNPLACED_MESSAGE = 'No node of this cluster runs the agent that answers %s';
+
+    /** Browser text for an action whose delivery was refused before handoff. */
+    private const string ACTION_UNDELIVERED_REASON = 'Сейчас это действие недоступно, попробуйте позже';
 
     /** @var string Refusal an operator is answered with when the peer transport refuses the command */
     private const string COMMAND_NODE_UNREACHABLE_MESSAGE = 'The node running the agent for %s is unreachable';
@@ -1341,7 +1345,9 @@ abstract class DaemonManager extends BaseManager implements
                 return;
             }
             $this->answerSender(DeliveryOutcome::NotDelivered, null, $agentId, $signal->signalName->getName(),
-                $this->localSignalSender($signal, $localOnly), $signal->localSend, $signal);
+                $this->localSignalSender($signal, $localOnly), $signal->localSend, $signal,
+                actionNotDelivered: !$localOnly || $outcome !== AgentDeliveryOutcome::RemoteUnreachable
+                    || $signal->signalSource instanceof PeerActionRequestSource);
         }
         if ($outcome === AgentDeliveryOutcome::RemoteUnreachable) {
             $this->answerRemotePageRefusal($signal, $dispatch?->remotePageRefusalSourceId);
@@ -3826,12 +3832,14 @@ abstract class DaemonManager extends BaseManager implements
             $server->setAccountOperationProbeTestDoor($this);
             $server->setDaemonNodeReportTestDoor($this);
             $server->setPageAgentRestartDoor($this);
+            $server->setUndeliveredActionFactory($this->prepareUndeliveredAction(...));
             $server->setAgentSignalOutcomeSink(function (
                 DeliveryOutcome $outcome, ?DeliveryRefusal $refusal, string $address, string $name,
                 ?string $sender, ?LocalAgentSignalSend $send, ?SignalDTO $signal,
             ): void {
                 $this->answerSender($outcome, $refusal, $address, $name, $sender, $send, $signal,
-                    frozen: $signal !== null && $refusal?->reason === DeliveryRefusalReason::StartRefused);
+                    frozen: $signal !== null && $refusal?->reason === DeliveryRefusalReason::StartRefused,
+                    actionNotDelivered: $signal !== null && $outcome === DeliveryOutcome::NotDelivered);
             });
         }
     }
@@ -4659,7 +4667,7 @@ abstract class DaemonManager extends BaseManager implements
                             . " {$refusal->reason->value}" . $diagnostic);
                     }
                     $this->refuseSignalSender($signal, $addressee, $localOnly, $refusal, $commandReason, $peerReply);
-                }, $settlingPause);
+                }, $settlingPause, settleBeforeRefusal: $signal->data instanceof WebSocketActionSignalDTO);
             }
             unset($parked, $hold, $signal, $peerReply);
             yield;
@@ -5092,6 +5100,9 @@ abstract class DaemonManager extends BaseManager implements
             }
             SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signalType}/{$signalName}"
                 . " -> agent {$agentLabel} - no worker server");
+            if ($signal->signalSource instanceof PeerActionRequestSource) {
+                $this->prepareUndeliveredAction($signal)?->__invoke();
+            }
             if ($signal->signalSource instanceof PeerPageRequestSource) {
                 $this->trackPageDelivery($dispatch, $signal, new AgentDestination($agentType, $agentIndex));
             }
@@ -5154,7 +5165,7 @@ abstract class DaemonManager extends BaseManager implements
             return;
         }
 
-        if ($dispatch->peerReply !== null) {
+        if ($dispatch->peerReply !== null || $signal->signalSource instanceof PeerActionRequestSource) {
             $this->answerSignalAgentOutcome($dispatch, $signal, $outcome, $this->agentManagerDaemon->buildAgentId($agentType, $agentIndex), true);
             return;
         }
@@ -6901,6 +6912,12 @@ abstract class DaemonManager extends BaseManager implements
             if (SignalDelivery::of($signal) === SignalDelivery::Confirmed) {
                 Logger::error("Signal {$signalName} (type {$signalType}) from {$source} has no destination"
                     . " - no route is declared for this signal name");
+            }
+            // A local refusal belongs to the socket captured by this dispatch.
+            if ($signal->signalSource instanceof ActionRequestSource && !$signal->signalSource instanceof PeerActionRequestSource
+                && $dispatch->clientResolved && $dispatch->clientTarget?->getClient() === null
+            ) {
+                return;
             }
             $this->refuseSignalSender($signal, null, $dispatch->peerOrigin !== null, new DeliveryRefusal(DeliveryRefusalReason::NoAgent));
         }
@@ -12927,6 +12944,12 @@ abstract class DaemonManager extends BaseManager implements
         if ($proof !== null || $signal->signalType->getType() === SignalTypeConstants::PAGE_UNSUBSCRIBE) {
             return null;
         }
+        if ($signal->signalType->getType() === SignalTypeConstants::ACTION) {
+            if (!$frame->actionRefusalAllowed || ($frame->placementRecoveryRelay && !$signal->signalSource instanceof PeerActionRequestSource)) {
+                return null;
+            }
+            return $this->prepareUndeliveredAction($signal);
+        }
         $data = $signal->data;
         $local = $signal->signalSource instanceof LocalRequestSource ? $signal->signalSource : null;
         if ($data instanceof CommandRequestDTO && $data->correlationId !== '') {
@@ -13359,18 +13382,25 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?SignalDTO $signal Original envelope, absent for a worker's numbered report
      * @param ?string $commandReason Place-specific command reply, absent when there was no route or request
      * @param bool $frozen Whether protected mode refused the start, leaving page and HTTP requests quiet
+     * @param bool $actionNotDelivered Whether this master proved terminal non-delivery without a named refusal
      * @throws InvalidArgumentException When a reply signal cannot be named
      * @throws InvalidFormatException When a refusal or a tracked completion address is inconsistent
      */
     private function answerSender(
         DeliveryOutcome $outcome, ?DeliveryRefusal $refusal, ?string $addressee, string $signalName,
         ?string $senderAgentId, ?LocalAgentSignalSend $localSend, ?SignalDTO $signal = null, ?string $commandReason = null, bool $frozen = false,
+        bool $actionNotDelivered = false,
     ): void {
         if ($signal !== null && SignalDelivery::of($signal) === SignalDelivery::Unconfirmed) {
             if ($refusal !== null) {
                 Logger::debug($refusal->describe($signalName, $addressee));
             }
             return;
+        }
+        if ($signal !== null && ($actionNotDelivered || ($outcome === DeliveryOutcome::Refused && in_array($refusal?->reason, [
+            DeliveryRefusalReason::NoAgent, DeliveryRefusalReason::StartRefused, DeliveryRefusalReason::HoldFull,
+        ], true)))) {
+            $this->prepareUndeliveredAction($signal)?->__invoke();
         }
         if ($signal !== null && $refusal !== null) {
             $data = $signal->data;
@@ -13425,6 +13455,70 @@ abstract class DaemonManager extends BaseManager implements
         if ($refusal !== null) {
             Logger::warning($refusal->describe($signalName, $addressee));
         }
+    }
+
+    /**
+     * Keeps the correlation for a delivery refusal without retaining the action body.
+     * Upload actions have their own delivery failure owner.
+     *
+     * @param SignalDTO $signal Original signal to an agent
+     * @return ?Closure(): void Reply for a tracked browser action if its delivery is refused
+     */
+    private function prepareUndeliveredAction(SignalDTO $signal): ?Closure
+    {
+        $source = $signal->signalSource;
+        if (!$source instanceof ActionRequestSource || !$source->refusalAllowed
+            || ($action = ActionRequestSource::trackedAction($signal)) === null) {
+            return null;
+        }
+        $origin = $source instanceof PeerActionRequestSource ? $source->origin : null;
+        if ($source instanceof PeerActionRequestSource && $origin === null) {
+            return null;
+        }
+        $acceptKey = $action->acceptKey;
+        $actionName = $action->action;
+        $requestId = $action->requestId;
+        return fn () => $this->queueUndeliveredAction($acceptKey, $actionName, $requestId, $origin);
+    }
+
+    /**
+     * @param string $acceptKey Original socket address
+     * @param string $action Original action name
+     * @param string $requestId Browser correlation for this action
+     * @param ?PeerNodeSession $origin Original peer session, absent for a local browser
+     * @throws InvalidArgumentException When the reply signal cannot be named
+     */
+    private function queueUndeliveredAction(string $acceptKey, string $action, string $requestId, ?PeerNodeSession $origin): void
+    {
+        $target = $origin === null ? $this->findWebSocketServer()?->clientTarget($acceptKey) : null;
+        if ($origin === null && $target === null) {
+            return;
+        }
+        $source = new SignalSource(SignalSource::DAEMON);
+        $type = new SignalType(SignalTypeConstants::WS_USER);
+        $name = new SignalName(SignalConstants::ACTION_ERROR);
+        $data = new WebSocketSignalData(
+            new PageActionErrorSignalData($action, self::ACTION_UNDELIVERED_REASON, $requestId),
+            targetAcceptKey: $acceptKey,
+        );
+        if ($origin !== null) {
+            $peer = $this->findPeerServer();
+            if ($peer?->pageDeliverySession($origin->nodeId) !== $origin) {
+                return;
+            }
+            $finish = $origin->holdActionRefusal();
+            $this->queueSignalEffectInDispatch(fn (): Generator => $this->signalDispatcher()->returnUndeliveredPeerAction(
+                $peer, $origin, $acceptKey, new SignalDTO($source, $type, $name, $data), $finish,
+            ), null, workerLifecycle: true, defer: true);
+            return;
+        }
+        Hilos::$sr->queueGuardedSignal(
+            $source,
+            $type,
+            $name,
+            $data,
+            static fn (): bool => $target->getClient() !== null,
+        );
     }
 
     /**
@@ -17038,6 +17132,7 @@ abstract class DaemonManager extends BaseManager implements
                 : $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     onOutcome: $onOutcome, pageAdmission: $admission->peer);
             if (!$delivered) {
+                // A position retained on overflow belongs to the session. A refused send still belongs to this dispatch.
                 if (!$reportsOutcome) {
                     SignalDelivery::of($signal)->logDrop("Peer signal dropped: {$signalType}/{$signalName}"
                         . " -> node {$destination->nodeId} agent {$destination->agentType} - peer send refused");
@@ -17266,6 +17361,10 @@ abstract class DaemonManager extends BaseManager implements
             if ($confirmed && !$starting && !$workerUnavailable) {
                 Logger::warning("Agent delivery to {$agentId} failed before admission: {$failure->getMessage()}");
                 return AgentDeliveryOutcome::AdmissionFailed;
+            }
+            if ($signalType === SignalTypeConstants::ACTION && !$starting) {
+                Logger::warning("Action delivery to {$agentId} failed: {$failure->getMessage()}");
+                return AgentDeliveryOutcome::Delivered;
             }
             $report = $signal->data;
             if (!$localOnly

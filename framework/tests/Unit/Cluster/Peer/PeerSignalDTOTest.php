@@ -110,6 +110,36 @@ final class PeerSignalDTOTest extends TestCase
         self::assertSame($frame->toArray(), $parsed->toArray());
     }
 
+    #[TestWith([false], 'absent and explicit false')]
+    #[TestWith([true], 'explicit permission')]
+    public function testActionRefusalPermissionIsOptionalAndOnlyTrueIsWritten(bool $allowed): void
+    {
+        $action = new WebSocketActionSignalDTO('browser-key', 'project_action', [], requestId: 'request-1');
+        $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::ACTION),
+            new SignalName($action->action), $action);
+        $frame = new PeerSignalDTO('node-A', 'node-B', 'project_agent', null, $signal, actionRefusalAllowed: $allowed);
+        $wire = $frame->toArray();
+        $parsed = PeerDTO::fromWire($frame->toJson());
+        self::assertInstanceOf(PeerSignalDTO::class, $parsed);
+        self::assertSame($allowed, $parsed->actionRefusalAllowed);
+        self::assertSame($allowed, array_key_exists('actionRefusalAllowed', $wire));
+        self::assertArrayNotHasKey('actionRefusalAllowed', $wire['signal']);
+        $wire['actionRefusalAllowed'] = false;
+        $explicitFalse = PeerSignalDTO::fromArray($wire);
+        self::assertFalse($explicitFalse->actionRefusalAllowed);
+        self::assertArrayNotHasKey('actionRefusalAllowed', $explicitFalse->toArray());
+    }
+
+    #[TestWith([null], 'explicit null')]
+    #[TestWith(['true'], 'string instead of boolean')]
+    public function testRejectsNonBooleanActionRefusalPermission(mixed $value): void
+    {
+        $frame = new PeerSignalDTO('node-A', 'node-B', 'chat_agent', '42', $this->signal());
+        $this->expectException(PeerTransportException::class);
+
+        PeerSignalDTO::fromArray($frame->toArray() + ['actionRefusalAllowed' => $value]);
+    }
+
     public function testPlacementRecoveryRelayIsOptionalAndRoundTripsOnlyWhenTrue(): void
     {
         $frame = new PeerSignalDTO('node-A', 'node-B', 'chat_agent', '42', $this->signal());

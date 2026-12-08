@@ -165,8 +165,11 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Exception\LogicException as SessionLogicException;
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\AgentSignalData;
@@ -185,7 +188,6 @@ use Hilos\Hilos;
 use Hilos\Files\Upload\DTO\UploadStateSignalData;
 use Hilos\Files\Upload\DTO\UploadOwnerCheckResultSignalData;
 use Hilos\Files\Upload\UploadMemoryMaster;
-use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\HilosException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
@@ -644,7 +646,12 @@ final class PeerServer extends AbstractTlsServer implements
             return PeerUploadActionReply::forAction($frame->signal->data);
         }
         $refuse = $this->prepareRefusal === null ? null : ($this->prepareRefusal)($frame);
-        return $refuse === null ? $frame->getType() : new PeerFrameReply($frame->getType(), $refuse);
+        if ($refuse === null) {
+            return $frame->getType();
+        }
+        $source = $frame instanceof PeerSignalDTO && $frame->actionRefusalAllowed ? $frame->signal->signalSource : null;
+        $origin = $source instanceof PeerActionRequestSource ? $source->origin : null;
+        return new PeerFrameReply($frame->getType(), $refuse, actionOrigin: $origin === null ? null : WeakReference::create($origin));
     }
 
     /** @return PeerPlacementPrefix Packed ordered turn owned by this master */
@@ -1100,7 +1107,8 @@ final class PeerServer extends AbstractTlsServer implements
             if ($writer === null) {
                 continue;
             }
-            if ($held->hasKnownUploadRefusal() || ($held->rtSyncStream?->hasPendingAnswer() && $writer->hasRtWriteSlot())
+            if (($this->isCurrentPeerSession($held) && $held->hasKnownActionRefusal()) || $held->hasKnownUploadRefusal()
+                || ($held->rtSyncStream?->hasPendingAnswer() && $writer->hasRtWriteSlot())
                 || ($held->leavingPosition !== null
                     && ($held->leavingPosition === 0 || $held->session->admittedThrough() < $held->leavingPosition))) {
                 return false;
@@ -5185,6 +5193,8 @@ final class PeerServer extends AbstractTlsServer implements
             placementRecoveryRelay: $placementRecoveryRelay,
             localReply: $placementRecoveryRelay ? ($this->uploadActionReplies[$signal->data] ?? null) : null,
             pageAdmissionId: $pageAdmission?->id,
+            actionRefusalAllowed: $signal->signalSource instanceof ActionRequestSource && $signal->signalSource->refusalAllowed
+                && ActionRequestSource::trackedAction($signal) !== null,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
             $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit);
@@ -5305,6 +5315,18 @@ final class PeerServer extends AbstractTlsServer implements
                 }
             }
             $signal = $frame->signal;
+            if ($signal->signalType->getType() === SignalTypeConstants::ACTION && $signal->signalSource->getSource() === SignalSource::WEBSOCKET) {
+                $session = $link->nodeSession();
+                $action = $signal->data;
+                $origin = $frame->actionRefusalAllowed && $peerReply === null && !$frame->placementRecoveryRelay && $frame->uploadReservation === null
+                    && $frame->pageAdmissionId === null && !isset($signal->meta[PageHandoffIdentity::META_PROOF])
+                    && ActionRequestSource::trackedAction($signal) !== null
+                    && $session !== null && $session->nodeId === $frame->originNodeId && $session->nodeId !== $this->localIdentity->nodeId
+                    && $session->nodeId === ClusterAcceptKey::nodeOf($action->acceptKey) && $this->isCurrentPeerSession($session, $link)
+                    ? $session : null;
+                $signal = new SignalDTO(new PeerActionRequestSource($signal->signalSource, $origin, $frame->actionRefusalAllowed),
+                    $signal->signalType, $signal->signalName, $action, $signal->meta);
+            }
             if ($signal->data instanceof WebSocketPageSubscribeSignalDTO && PageHandoffIdentity::fromMeta($signal->meta) !== null) {
                 $origin = $link->remoteIdentity()?->nodeId;
                 $acceptKey = $signal->data->acceptKey;
@@ -7774,6 +7796,28 @@ final class PeerServer extends AbstractTlsServer implements
             $signal,
             $pageRecoveryDeliveryId,
         ));
+    }
+
+    /**
+     * @internal Use the existing browser return on the exact session that can still answer the original action.
+     * @param PeerNodeSession $origin Original browser node's session selected for this delivery turn
+     * @param string $acceptKey Original socket address
+     * @param SignalDTO $signal Correlated refusal proved by this master
+     * @param Closure(): void $finish Releases the shutdown obligation after the first offer or failed admission
+     * @throws PeerTransportException When the addressed reply cannot be formed
+     */
+    public function sendActionRefusal(PeerNodeSession $origin, string $acceptKey, SignalDTO $signal, Closure $finish): void
+    {
+        if ($this->pageDeliverySession($origin->nodeId) !== $origin) {
+            $finish();
+            return;
+        }
+        $reply = new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, $finish, $finish);
+        $frame = new PeerClientSignalDTO($this->localIdentity->nodeId, $origin->nodeId, $acceptKey, $signal, localReply: $reply);
+        if ($this->sendPackedToSession($origin, $frame, $frame->toJson()) !== PeerSendAdmission::Accepted) {
+            $finish();
+            SignalDelivery::of($signal)->logDrop("Peer action refusal could not enter the session for node '{$origin->nodeId}'");
+        }
     }
 
     /**

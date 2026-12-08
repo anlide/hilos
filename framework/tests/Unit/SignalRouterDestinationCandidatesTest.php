@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\Destination\Destination;
 use Hilos\Core\Router\Destination\WebSocketDestination;
@@ -19,9 +20,11 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /** Candidate budgets count the physical subscription roster, including nonmatches. */
@@ -112,6 +115,63 @@ final class SignalRouterDestinationCandidatesTest extends TestCase
                 ? new WebSocketDestination($destination->acceptKey) : $destination,
             $visits,
         ))));
+    }
+
+    /**
+     * @param bool $hasSecondAddress Whether the duplicate addresses precede a different agent
+     */
+    #[TestWith([false], 'one address')]
+    #[TestWith([true], 'second address after duplicates')]
+    public function testActionRouteChecksItsSnapshotInCandidateSteps(bool $hasSecondAddress): void
+    {
+        $router = new class extends SignalRouter {
+            /** @var list<Destination> Fixed project contribution */
+            public array $destinations = [];
+            public int $calls = 0;
+
+            /**
+             * @param SignalDTO $signal Envelope under test
+             * @return list<Destination> Project's ordered action addresses
+             */
+            protected function additionalDestinations(SignalDTO $signal): array
+            {
+                ++$this->calls;
+                return $this->destinations;
+            }
+        };
+        $first = new AgentDestination('first-owner');
+        $second = new AgentDestination('second-owner');
+        $repeated = 130;
+        $router->destinations = [$first, ...array_fill(0, $repeated - 1, new AgentDestination($first->agentType))];
+        if ($hasSecondAddress) {
+            $router->destinations[] = $second;
+        }
+        $signal = $router->prepareActionRoute(new SignalDTO(
+            new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::ACTION), new SignalName('marker'),
+            new WebSocketActionSignalDTO('browser', 'marker', requestId: 'original-action'),
+        ));
+        $source = $signal->signalSource;
+        self::assertInstanceOf(ActionRequestSource::class, $source);
+        $walk = $router->destinationCandidates($signal);
+        $router->destinations = [];
+
+        for ($visit = 0; $visit < $repeated; $visit++) {
+            self::assertTrue($walk->valid());
+            self::assertNull($walk->current());
+            self::assertFalse($source->refusalAllowed);
+            $walk->next();
+        }
+
+        $visited = [];
+        while ($walk->valid()) {
+            if ($walk->current() !== null) {
+                self::assertSame(!$hasSecondAddress, $source->refusalAllowed);
+                $visited[] = $walk->current();
+            }
+            $walk->next();
+        }
+        self::assertSame($hasSecondAddress ? [$first, $second] : [$first], $visited);
+        self::assertSame(1, $router->calls);
     }
 
     public function testAnOverrideMayFilterParentDestinationsAndKeepsItsExactResult(): void

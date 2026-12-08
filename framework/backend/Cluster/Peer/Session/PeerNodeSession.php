@@ -73,6 +73,10 @@ final class PeerNodeSession
     private readonly WeakMap $uploadRefusals;
     /** Highest numbered return of a known file refusal on this generation. */
     public int $uploadRefusalPosition = 0;
+    /** @var WeakMap<WeakReference<PeerSession>, WeakMap<Closure, WeakReference<PeerSession>>> Ordinary relay outcomes by destination. */
+    private readonly WeakMap $actionRelayRefusals;
+    /** @var WeakMap<Closure, true> Proven refusals owned by the dispatcher or by a return position awaiting its first offer. */
+    private readonly WeakMap $actionRefusals;
     /** Last identity certified by a writer, kept across a cut for broadcast filters. */
     public private(set) ?NodeIdentity $identity = null;
     /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
@@ -172,6 +176,8 @@ final class PeerNodeSession
     ) {
         $this->deferredReplies = new WeakMap();
         $this->uploadRefusals = new WeakMap();
+        $this->actionRelayRefusals = new WeakMap();
+        $this->actionRefusals = new WeakMap();
         $this->sentUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
         $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
         $this->rtSnapshotEnd = new PeerRtSnapshotEnd();
@@ -221,13 +227,50 @@ final class PeerNodeSession
         $refusals[$refuse] = $generation;
     }
 
+    /**
+     * @param Closure $refuse Callback released on first handoff or after reporting the refusal
+     * @param PeerNodeSession $destination Generation that took the relayed ordinary action
+     */
+    public function trackActionRefusal(Closure $refuse, PeerNodeSession $destination): void
+    {
+        $generation = WeakReference::create($destination->session);
+        $refusals = $this->actionRelayRefusals[$generation] ??= new WeakMap();
+        $refusals[$refuse] = $generation;
+    }
+
+    /**
+     * @return Closure(): void Releases the drain obligation. Discarding the effect or position releases it too.
+     */
+    public function holdActionRefusal(): Closure
+    {
+        $pending = $this->actionRefusals;
+        $finish = static function () use ($pending): void {
+            unset($pending[Closure::getCurrent()]);
+        };
+        $pending[$finish] = true;
+        return $finish;
+    }
+
     /** @return bool Whether a file action can still report a known refusal through this session */
     public function hasKnownUploadRefusal(): bool
     {
-        if ($this->uploadRefusalPosition > $this->session->writtenThrough()) {
-            return true;
-        }
-        foreach ($this->uploadRefusals as $destination => $refusals) {
+        return $this->uploadRefusalPosition > $this->session->writtenThrough()
+            || self::hasEndedRelayRefusal($this->uploadRefusals);
+    }
+
+    /** @return bool Whether an ordinary action's proven refusal can still be handed to this session's writer */
+    public function hasKnownActionRefusal(): bool
+    {
+        return count($this->actionRefusals) > 0 || self::hasEndedRelayRefusal($this->actionRelayRefusals);
+    }
+
+    /**
+     * @param WeakMap<WeakReference<PeerSession>, WeakMap<Closure, WeakReference<PeerSession>>> $relays Outcomes still owned by an action's relay turn
+     * @return bool Whether the destination ended while one of its relay actions still owed an unwritten outcome
+     */
+    private static function hasEndedRelayRefusal(WeakMap $relays): bool
+    {
+        foreach ($relays as $destination => $refusals) {
             $session = $destination->get();
             if (count($refusals) > 0 && ($session === null || $session->endReason() !== null)) {
                 return true;

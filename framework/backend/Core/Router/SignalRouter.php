@@ -16,7 +16,9 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Core\Daemon\PageSubscriptionContext;
 use Hilos\Core\Daemon\CommandSignalCancellation;
 use Hilos\Core\Daemon\LocalRequestSource;
@@ -987,7 +989,33 @@ class SignalRouter
         if ($signal->localSend === null || !SignalDelivery::confirms($signal)) {
             return $signal;
         }
-        $next = $signal->withLocalSend($signal->localSend->offer($address));
+        return $this->inheritSignalGuard($signal, $signal->withLocalSend($signal->localSend->offer($address)));
+    }
+
+    /**
+     * @internal Give the router's action verdict a lifetime independent of its destination walk.
+     * @param SignalDTO $signal Action from the local socket before resolving its route
+     * @return SignalDTO Envelope with local refusal state when the action has a reply correlation
+     * @throws InvalidArgumentException When the original envelope is malformed
+     */
+    public function prepareActionRoute(SignalDTO $signal): SignalDTO
+    {
+        if ($signal->signalSource instanceof ActionRequestSource || ActionRequestSource::trackedAction($signal) === null) {
+            return $signal;
+        }
+        return $this->inheritSignalGuard($signal, new SignalDTO(
+            new ActionRequestSource($signal->signalSource), $signal->signalType,
+            $signal->signalName, $signal->data, $signal->meta, $signal->localSend,
+        ));
+    }
+
+    /**
+     * @param SignalDTO $signal Guarded source envelope
+     * @param SignalDTO $next Prepared local envelope for the same delivery
+     * @return SignalDTO Prepared envelope with the same application guard
+     */
+    private function inheritSignalGuard(SignalDTO $signal, SignalDTO $next): SignalDTO
+    {
         if (isset($this->signalGuards[$signal])) {
             $this->signalGuards[$next] = $this->signalGuards[$signal];
         }
@@ -2154,7 +2182,7 @@ class SignalRouter
 
     /**
      * Master-only lazy counterpart of getDestinations(); the worker's consuming API is unchanged.
-     * A null candidate still spends a visit, including a filtered subscription or duplicate.
+     * A null candidate still spends a visit, including a route check, filtered subscription or duplicate.
      * A project selecting USE_DESTINATION_CALLBACK retains its existing getDestinations()
      * callback and exact output. That project's atomic callback must itself remain bounded.
      *
@@ -2170,16 +2198,50 @@ class SignalRouter
         if ($send !== null) {
             $send->placing = null;
         }
+        $source = $signal->signalSource;
+        $actionSource = $source instanceof ActionRequestSource && !$source instanceof PeerActionRequestSource ? $source : null;
         if (static::USE_DESTINATION_CALLBACK) {
             $destinations = $this->getDestinations($signal);
             // A successful override owns the whole result, including a replacement browser-only route.
             if ($send !== null) {
                 $send->placing = self::firstAgentDestination($destinations);
             }
+            if ($actionSource !== null
+                && ($destinations === [] || (count($destinations) === 1 && $destinations[0] instanceof AgentAddressedDestination))) {
+                $actionSource->allowRefusal();
+            }
             return $this->walkDestinationArray($destinations);
         }
 
-        return $this->walkDestinationContributors($this->webSocketCandidates($signal), $this->destinationContributors($signal), $send);
+        $clients = $this->webSocketCandidates($signal);
+        $contributors = $this->destinationContributors($signal);
+        return $this->walkDestinationContributors($clients, $contributors, $send, $actionSource);
+    }
+
+    /**
+     * ACTION has no browser subscriptions to walk. Its fixed contributors contain the complete route.
+     *
+     * @param list<list<Destination>> $contributors Fixed action candidates in contributor order
+     * @param ActionRequestSource $source Original action's refusal authority
+     * @return Generator<int, null> One visit per checked candidate before granting refusal authority
+     */
+    private function walkActionRefusalCheck(array $contributors, ActionRequestSource $source): Generator
+    {
+        $first = null;
+        foreach ($contributors as $destinations) {
+            foreach ($destinations as $destination) {
+                yield null;
+                if (!$destination instanceof AgentAddressedDestination) {
+                    return;
+                }
+                $key = $this->destinationKey($destination);
+                $first ??= $key;
+                if ($key !== $first) {
+                    return;
+                }
+            }
+        }
+        $source->allowRefusal();
     }
 
     /**
@@ -2628,11 +2690,19 @@ class SignalRouter
      * @param Generator<int, ?Destination> $clients Lazy browser contributor
      * @param list<list<Destination>> $contributors Fixed framework contributors and the existing project callback result
      * @param ?LocalAgentSignalSend $send Original worker send during initial placement
+     * @param ?ActionRequestSource $actionSource Original action's refusal authority, if this node decides it
      * @return Generator<int, ?Destination> Ordered, deduplicated and placed candidates
      * @throws EnvException When placement configuration is invalid
      */
-    private function walkDestinationContributors(Generator $clients, array $contributors, ?LocalAgentSignalSend $send): Generator
-    {
+    private function walkDestinationContributors(
+        Generator $clients, array $contributors, ?LocalAgentSignalSend $send, ?ActionRequestSource $actionSource,
+    ): Generator {
+        if ($actionSource !== null) {
+            foreach ($this->walkActionRefusalCheck($contributors, $actionSource) as $visit) {
+                yield $visit;
+            }
+        }
+
         $seen = [];
         foreach ($this->walkUnplacedContributors($clients, $contributors) as $destination) {
             if ($destination === null) {

@@ -31,7 +31,8 @@ use Throwable;
  * {@see SignalDTO::toArray()} / {@see SignalDTO::fromArray()}, so the application signal
  * contract is unchanged by this transport.
  *
- * {@see $originNodeId} is carried for logging and tracing only; delivery keys off the target.
+ * Delivery uses the target. An addressed application return can check the reported origin
+ * against the ingress session.
  */
 final class PeerSignalDTO extends PeerDTO
 {
@@ -59,8 +60,11 @@ final class PeerSignalDTO extends PeerDTO
     /** @var string Peer-only admission for an original addressed page request */
     public const string FIELD_PAGE_ADMISSION_ID = 'pageAdmissionId';
 
+    /** @var string Peer-only permission for an ordinary browser action's known refusal */
+    public const string FIELD_ACTION_REFUSAL_ALLOWED = 'actionRefusalAllowed';
+
     /**
-     * @param string $originNodeId Id of the node that resolved and sent the signal (trace only)
+     * @param string $originNodeId Reported id of the node that resolved and sent the signal
      * @param string $targetNodeId Id of the node the signal is addressed to
      * @param string $agentType Resolved target agent type
      * @param ?string $agentIndex Resolved target agent index, or null for a singleton agent
@@ -69,6 +73,7 @@ final class PeerSignalDTO extends PeerDTO
      * @param bool $placementRecoveryRelay Whether a prior receiver relayed this frame after recovery
      * @param ?PeerFrameReply $localReply Application outcome owned by the sending session
      * @param ?string $pageAdmissionId Socket admission of this original page request
+     * @param bool $actionRefusalAllowed Original route's permission for a synthetic action refusal
      */
     public function __construct(
         public readonly string $originNodeId,
@@ -80,6 +85,7 @@ final class PeerSignalDTO extends PeerDTO
         public readonly bool $placementRecoveryRelay = false,
         public readonly ?PeerFrameReply $localReply = null,
         public readonly ?string $pageAdmissionId = null,
+        public readonly bool $actionRefusalAllowed = false,
     ) {
     }
 
@@ -151,6 +157,7 @@ final class PeerSignalDTO extends PeerDTO
             ...($this->uploadReservation === null ? [] : ['uploadReservation' => $this->uploadReservation->toArray()]),
             ...($this->placementRecoveryRelay ? [self::FIELD_PLACEMENT_RECOVERY_RELAY => true] : []),
             ...($this->pageAdmissionId === null ? [] : [self::FIELD_PAGE_ADMISSION_ID => $this->pageAdmissionId]),
+            ...($this->actionRefusalAllowed ? [self::FIELD_ACTION_REFUSAL_ALLOWED => true] : []),
         ];
     }
 
@@ -191,6 +198,13 @@ final class PeerSignalDTO extends PeerDTO
         }
 
         try {
+            $actionRefusalAllowed = array_key_exists(self::FIELD_ACTION_REFUSAL_ALLOWED, $data)
+                && self::requireBool($data, self::FIELD_ACTION_REFUSAL_ALLOWED);
+        } catch (InvalidFormatException $e) {
+            throw new PeerTransportException('Peer signal has an invalid action refusal flag: ' . $e->getMessage());
+        }
+
+        try {
             $signal = SignalDTO::fromArray($signalRaw);
             $uploadReservation = array_key_exists('uploadReservation', $data)
                 ? UploadMemoryReservationData::fromArray(self::requireArray($data, 'uploadReservation'))
@@ -218,6 +232,7 @@ final class PeerSignalDTO extends PeerDTO
             uploadReservation: $uploadReservation,
             placementRecoveryRelay: $placementRecoveryRelay,
             pageAdmissionId: $pageAdmissionId,
+            actionRefusalAllowed: $actionRefusalAllowed,
         );
     }
 

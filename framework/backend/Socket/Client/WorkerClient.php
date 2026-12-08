@@ -262,6 +262,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private array $waitingInTurn = [];
 
+    /** @var array<int, Closure(): void> Browser replies for actions this link has yet to hand to its byte writer */
+    private array $unwrittenActionTurns = [];
+
     /** @var ?SplQueue<WorkerWritePermission> Unstarted IPC lines that still need admission at write */
     private ?SplQueue $writePermissions = null;
 
@@ -431,7 +434,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->writeBuffer = '';
         $this->writePermissions = null;
         $this->writePosition = 0;
-        $this->retireIncomingAgentSends();
+        $this->retireIpcReplies();
     }
 
     /**
@@ -445,7 +448,22 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         if ($this->heldAgentSends !== [] || $this->interruptedAgentSend !== null) {
             $interrupted = $this->interruptedAgentSend;
             $this->interruptedAgentSend = null;
-            $this->workerServer->finishLostAgentSends($this->heldAgentSends, $interrupted);
+            $this->workerServer->finishLostIpcReplies($this->heldAgentSends, $interrupted);
+        }
+    }
+
+    /**
+     * Transfers unwritten application replies in both directions after this IPC stops writing.
+     * @throws InvalidFormatException When standalone cleanup cannot form an outcome
+     */
+    private function retireIpcReplies(): void
+    {
+        try {
+            $this->retireIncomingAgentSends();
+        } finally {
+            if ($this->unwrittenActionTurns !== []) {
+                $this->workerServer->finishLostIpcReplies($this->unwrittenActionTurns);
+            }
         }
     }
 
@@ -462,7 +480,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return;
         }
         try {
-            $this->retireIncomingAgentSends();
+            $this->retireIpcReplies();
         } finally {
             $this->takeLostAgentDeliveries()?->__invoke();
         }
@@ -1818,6 +1836,18 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     }
 
     /**
+     * @internal
+     * @param string $message Serialized ordinary browser action
+     * @param string $agentId Address whose subsequent named frames must follow this action
+     * @param ?Closure(): bool $permitted Authority retained until writing the first byte of the line
+     * @param Closure(bool): void $finishActionTurn Releases the slot and takes true if the byte writer never received the action
+     */
+    public function sendActionInTurn(string $message, string $agentId, ?Closure $permitted, Closure $finishActionTurn): void
+    {
+        $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted), $finishActionTurn);
+    }
+
+    /**
      * @param string $message Serialized upload IPC line without its delimiter
      * @param string $agentId Actual destination
      * @param UploadWorkerWrite $upload Admission shared by the RT turn and the byte writer
@@ -1832,13 +1862,16 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /**
      * @param ?string $agentId Address whose subsequent named frames must follow this one
      * @param Closure(self): void $write Append the line to this exact link at its RT turn
+     * @param ?Closure(bool): void $finishActionTurn Finishes the action's position with whether it was unwritten
      */
-    private function writeInAgentTurn(?string $agentId, Closure $write): void
+    private function writeInAgentTurn(?string $agentId, Closure $write, ?Closure $finishActionTurn = null): void
     {
         if ($this->shouldClose || $this->linkClosed) {
+            $finishActionTurn?->__invoke(true);
             return;
         }
         if ($this->rtSyncStream === null) {
+            $finishActionTurn?->__invoke(false);
             $write($this);
             return;
         }
@@ -1846,7 +1879,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
         }
         $link = WeakReference::create($this);
-        $this->rtSyncStream->writeInTurn(static function () use ($link, $agentId, $write): void {
+        $actionTurn = null;
+        if ($finishActionTurn !== null) {
+            $actionTurn = spl_object_id($finishActionTurn);
+            $this->unwrittenActionTurns[$actionTurn] = static fn () => $finishActionTurn(true);
+        }
+        $this->rtSyncStream->writeInTurn(static function () use ($link, $agentId, $write, $actionTurn, $finishActionTurn): void {
             $client = $link->get();
             if ($client === null) {
                 return;
@@ -1855,6 +1893,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 unset($client->waitingInTurn[$agentId]);
             }
             if (!$client->shouldClose && !$client->linkClosed) {
+                if ($actionTurn !== null) {
+                    unset($client->unwrittenActionTurns[$actionTurn]);
+                    $finishActionTurn(false);
+                }
                 $write($client);
             }
         });

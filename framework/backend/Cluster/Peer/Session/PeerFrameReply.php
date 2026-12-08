@@ -21,12 +21,14 @@ final class PeerFrameReply
      * @param Closure(string, ?string): void $refuse Answers for the destination and the leader known at session end
      * @param ?Closure(): void $offered Settles the application phase on the first handoff to a writer
      * @param ?WeakReference<PeerNodeSession> $uploadOrigin Original return session for a relayed file action
+     * @param ?WeakReference<PeerNodeSession> $actionOrigin Original return session for a relayed ordinary action
      */
     public function __construct(
         public readonly string $frameType,
         private ?Closure $refuse,
         private ?Closure $offered = null,
         private readonly ?WeakReference $uploadOrigin = null,
+        private readonly ?WeakReference $actionOrigin = null,
     ) {
     }
 
@@ -35,6 +37,14 @@ final class PeerFrameReply
     {
         if ($this->refuse !== null) {
             $this->uploadOrigin?->get()?->trackUploadRefusal($this->refuse, $destination);
+        }
+    }
+
+    /** @param PeerNodeSession $destination Session that owns the ordinary action until its writer first takes it */
+    public function relayingActionTo(PeerNodeSession $destination): void
+    {
+        if ($this->refuse !== null) {
+            $this->actionOrigin?->get()?->trackActionRefusal($this->refuse, $destination);
         }
     }
 

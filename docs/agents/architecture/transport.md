@@ -978,9 +978,11 @@ existing application channel. A still-current subscribe gets
 The master checks the exact attempt again at delivery, including whether it
 already entered recovery. A granted handoff can refuse only its subscription.
 A refused handoff, probe or unsubscribe has no waiting reply. Commands receive
-their correlated error and parked HTTP requests receive 503. An `unknown`
-position leaves those application waits open. Restart requests send any
-negative peer outcome to the original command node as a correlated error.
+their correlated error and parked HTTP requests receive 503. An ordinary
+browser action receives a correlated `action_error` if its peer position
+never reached a writer. An `unknown` position leaves those application waits
+open. Restart requests send any negative peer outcome to the original command
+node as a correlated error.
 
 **Refusal reasons.** The list is the framework's and it is closed:
 
@@ -1054,13 +1056,34 @@ keep their separate `Reliable` / `Data` declaration. Confirmed browser frames
 can wait in the peer session; unconfirmed browser frames use only the active
 connection. Browser frames return no delivery outcome to the sending agent.
 
-A browser action that nobody can be handed is not refused today: the tab waits
-30 seconds and shows "The action timed out".
+An ordinary browser action receives a correlated `action_error` for an empty
+route or as soon as delivery to its only possible executor is proved to have
+ended before handoff. The socket's node decides that permission from the
+original route before attempting delivery. A partial failure on a route with
+multiple destinations leaves the request awaiting its usual result.
 
-- Such an action is refused at once, with a reason the server words
-  (not in the code yet — HIL-2384).
-- On `unknown` the tab is not told that the action was refused
-  (not in the code yet — HIL-2384).
+`peer_signal` carries that permission in the optional boolean
+`actionRefusalAllowed`, written only when true. A receiving node also needs
+the original browser's confirmed peer session to return a proven refusal.
+The return rides the existing addressed browser channel (`WS_USER` in
+`peer_client_signal`) for the original connection and request. Without the
+permission, the browser keeps its usual wait.
+Upload initialization and cancellation keep their separate delivery handling.
+
+Closing a worker IPC settles the actions still waiting for its RT turn. The
+link keeps a place in the shared address capacity up to the byte writer, and
+keeps the original reply only when the route permits it. The link retires its
+position before scheduling the refusal.
+When a receiving node relays a held action to a new placement, the outgoing
+peer session carries the original permission and owns the refusal while its
+RT turn or numbered position has yet to reach a writer. Graceful shutdown
+allows a proven refusal to drain within its usual deadline, through cleanup
+and until the return is first offered to the original session's available
+writer. Losing the return path during shutdown releases that obligation.
+
+After possible handoff, a lost session or missing result leaves the browser's
+ordinary wait in place. The tab reports a timeout after 30 seconds if the result
+never arrives, and the SDK keeps the request ID for a late reply.
 
 ## The Master-Worker Channel
 
@@ -1575,8 +1598,8 @@ recovery.
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
-| `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
-| `peer_signal`, the portion of an upload | `reliable`, inside the upload's stream | `data` | no | — | today |
+| `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. Proven non-delivery of a single-destination browser action can return `action_error`; the receiver needs `actionRefusalAllowed: true` and the original browser session. Possible delivery without a result leaves the usual browser wait | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
+| `peer_signal`, the portion of an upload | unacknowledged portions replay on a replacement link within the same session | `reliable`, inside the upload's stream | `data` | no | — | today |
 | `peer_client_signal` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A missed browser action response can time out even when the action ran | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |

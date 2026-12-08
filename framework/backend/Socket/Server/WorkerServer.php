@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Server;
 
+use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Core\Daemon\DirectSignalDecision;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -229,6 +230,9 @@ abstract class WorkerServer extends AbstractServer implements
      *     The master's local delivery answer
      */
     private ?Closure $agentSignalOutcomeSink = null;
+
+    /** @var ?Closure(SignalDTO): ?Closure Factory for a refusal that retains only the browser correlation */
+    private ?Closure $undeliveredActionFactory = null;
 
     private ?AgentSignalHolds $agentSignalHolds = null;
 
@@ -4166,6 +4170,15 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
+     * @internal
+     * @param Closure(SignalDTO): ?Closure $factory Prepares the master's existing browser reply for an ordinary action
+     */
+    public function setUndeliveredActionFactory(Closure $factory): void
+    {
+        $this->undeliveredActionFactory = $factory;
+    }
+
+    /**
      * @internal Bind before delivery begins so startup holds and IPC share the address count.
      * @param AgentSignalHolds $holds This master's agent hold owner
      */
@@ -4190,6 +4203,7 @@ abstract class WorkerServer extends AbstractServer implements
      * @throws AgentNotLinkedToWorkerException If agent is not linked to worker
      * @throws WorkerClientNotFoundException If worker client is not found for agent
      * @throws InvalidFormatException When an admission or refusal cannot form its envelope
+     * @throws FrameworkLogicException When an unwritten position cannot reserve its checked capacity
      * @throws HilosException Whatever the project's agent-daemon factory raises
      */
     public function sendSignalToAgent(
@@ -4210,48 +4224,37 @@ abstract class WorkerServer extends AbstractServer implements
         $parsedAgentType = $parsed->type;
         $parsedAgentIndex = $parsed->index;
 
-        // The freeze settles the delivery here with start_refused for an agent or command.
+        // The freeze settles the delivery here with start_refused.
         // If it reached the gate in startAgent() it would look like AgentNotFoundException,
         // which would send a card to the project and an error page to the asker (HIL-999).
         // Delivery to the still-running initiator continues through the normal branch.
-        if (!$this->agentManager->hasAgent($agentId)) {
-            if ($this->protectedModeRefusesStart($parsedAgentType, $parsedAgentIndex)) {
-                $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::StartRefused);
-                return;
-            }
-            $this->startAgent($parsedAgentType, $parsedAgentIndex, $immediateStartSink);
-        } else {
-            $agentDaemon = $this->agentManager->getAgent($agentId);
-            if ($agentDaemon === null || !$agentDaemon->hasWorkerClient()) {
-                if ($this->protectedModeRefusesStart($parsedAgentType, $parsedAgentIndex)) {
-                    $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::StartRefused);
-                    return;
-                }
+        $needsStart = $this->agentManager->getAgent($agentId)?->hasWorkerClient() !== true;
+        if ($needsStart && $this->protectedModeRefusesStart($parsedAgentType, $parsedAgentIndex)) {
+            $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::StartRefused);
+            return;
+        }
+        $isAction = $messageDto->signal->signalType->getType() === SignalTypeConstants::ACTION;
+        try {
+            if ($needsStart) {
                 $this->startAgent($parsedAgentType, $parsedAgentIndex, $immediateStartSink);
             }
-        }
-
-        // At this point agent should exist
-        if (!$this->agentManager->hasAgent($agentId)) {
-            throw new AgentNotFoundException($agentId);
-        }
-
-        $agentDaemon = $this->agentManager->getAgent($agentId)
-            ?? throw new AgentNotFoundException($agentId);
-
-        // Get worker client from mapping
-        $workerInfo = $this->agentManager->getAgentWorkerInfo($agentId)
-            ?? throw new AgentNotLinkedToWorkerException($agentId);
-
-        // Ensure agent daemon has worker client set
-        if ($agentDaemon->hasWorkerClient()) {
-            $workerClient = $agentDaemon->getWorkerClient();
-        } else {
-            $workerClient = $this->findWorkerClientById($this->agentManager->getAgentWorkerId($agentId))
-                ?? throw new WorkerClientNotFoundException($agentId, $workerInfo->workerIndex, $workerInfo->isMonopolistic);
-
-            $agentDaemon->setWorkerClient($workerClient);
-            Hilos::$cluster?->protectedModeEntryGate()?->noteRosterChanged();
+            $agentDaemon = $this->agentManager->getAgent($agentId) ?? throw new AgentNotFoundException($agentId);
+            $workerInfo = $this->agentManager->getAgentWorkerInfo($agentId) ?? throw new AgentNotLinkedToWorkerException($agentId);
+            if ($agentDaemon->hasWorkerClient()) {
+                $workerClient = $agentDaemon->getWorkerClient();
+            } else {
+                $workerClient = $this->findWorkerClientById($this->agentManager->getAgentWorkerId($agentId))
+                    ?? throw new WorkerClientNotFoundException($agentId, $workerInfo->workerIndex, $workerInfo->isMonopolistic);
+                $agentDaemon->setWorkerClient($workerClient);
+                Hilos::$cluster?->protectedModeEntryGate()?->noteRosterChanged();
+            }
+        } catch (HilosException $failure) {
+            if (!$isAction) {
+                throw $failure;
+            }
+            Logger::warning("Action delivery to {$agentId} refused before reaching worker IPC: {$failure->getMessage()}");
+            $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::StartRefused);
+            return;
         }
 
         if ($this->uploadMemoryPoolSink !== null && $messageDto->signal->data instanceof WebSocketFrameBinarySignalDTO) {
@@ -4337,7 +4340,37 @@ abstract class WorkerServer extends AbstractServer implements
             ? static fn (): bool => $writePermitted?->__invoke() === true
                 && DaemonManager::isCurrentPageHandoffGrant($agentId, $signal)
             : $writePermitted;
-        $workerClient->sendInTurn($messageDto->toJson(), $agentId, $permitted);
+        $line = $messageDto->toJson();
+        if ($isAction && $line === DaemonAgentMessageDTO::JSON_ENCODING_FAILURE) {
+            Logger::error("Cannot encode action delivery to {$agentId} for worker IPC");
+            $this->reportAgentSignalRefusal($messageDto, null);
+            return;
+        }
+        if (ActionRequestSource::trackedAction($signal) === null) {
+            $workerClient->sendInTurn($line, $agentId, $permitted);
+            return;
+        }
+
+        $refuse = $this->undeliveredActionFactory?->__invoke($signal);
+        $slot = $messageDto->holdSlot;
+        if ($slot === null) {
+            $holds = $this->agentSignalHolds ??= new AgentSignalHolds();
+            if ($holds->isFull($agentId)) {
+                $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::HoldFull);
+                return;
+            }
+            $slot = $holds->reserveSlot($agentId);
+        } else {
+            $slot->retain();
+        }
+        $workerClient->sendActionInTurn($line, $agentId, $permitted, static function (bool $unwritten) use ($slot, $refuse): void {
+            if ($unwritten) {
+                $slot->finish();
+                $refuse?->__invoke();
+            } else {
+                $slot->release();
+            }
+        });
     }
 
     /** @param DeliveryCleanup $cleanup This master's existing scheduler of finite delivery work */
@@ -4347,14 +4380,14 @@ abstract class WorkerServer extends AbstractServer implements
     }
 
     /**
-     * @internal Moves the decoded sends out of a departing IPC before the first cleanup step.
-     * @param array<int, Closure(): void> $held Confirmed sends waiting for RT or replay
-     * @param ?Closure(): void $interrupted Send interrupted before ingress by the last read
+     * @internal Moves application replies out of a departing IPC before the first cleanup step.
+     * @param array<int, Closure(): void> $held Replies for confirmed sends awaiting ingress or actions awaiting the writer
+     * @param ?Closure(): void $interrupted Confirmed send interrupted before ingress by the last read
      * @throws InvalidFormatException When standalone cleanup cannot form an outcome
      */
-    public function finishLostAgentSends(array &$held, ?Closure $interrupted): void
+    public function finishLostIpcReplies(array &$held, ?Closure $interrupted = null): void
     {
-        $walk = $this->walkLostAgentSends($held, $interrupted);
+        $walk = $this->walkLostIpcReplies($held, $interrupted);
         $held = [];
         ++$this->agentLossWalks;
         $this->deliveryCleanup ??= new DeliveryCleanup();
@@ -4364,10 +4397,10 @@ abstract class WorkerServer extends AbstractServer implements
     /**
      * @param array<int, Closure(): void> $held Detached correlations in receipt order
      * @param ?Closure(): void $interrupted Last interrupted send, removed from the hold on failure
-     * @return Generator<int, void> One original sender outcome per cleanup step
+     * @return Generator<int, void> One original reply per cleanup step
      * @throws Throwable First failed outcome after all independent sends have had their attempt
      */
-    private function walkLostAgentSends(array $held, ?Closure $interrupted): Generator
+    private function walkLostIpcReplies(array $held, ?Closure $interrupted): Generator
     {
         try {
             yield;
@@ -5347,32 +5380,39 @@ abstract class WorkerServer extends AbstractServer implements
 
     /**
      * @param DaemonAgentMessageDTO $message Original envelope refused before IPC admission
-     * @param DeliveryRefusalReason $reason Terminal reason at this destination
+     * @param ?DeliveryRefusalReason $reason Terminal reason, absent when admission failed without a named refusal
      * @param ?int $until Exact UTC epoch milliseconds of a busy declaration
      * @throws InvalidFormatException When the refusal is inconsistent
      */
-    private function reportAgentSignalRefusal(DaemonAgentMessageDTO $message, DeliveryRefusalReason $reason, ?int $until = null): void
+    private function reportAgentSignalRefusal(DaemonAgentMessageDTO $message, ?DeliveryRefusalReason $reason, ?int $until = null): void
     {
         $signal = $message->signal;
-        $refusal = new DeliveryRefusal($reason, $until);
+        $refusal = $reason === null ? null : new DeliveryRefusal($reason, $until);
         $signalName = $signal->signalName->getName();
         if (SignalDelivery::of($signal) === SignalDelivery::Unconfirmed) {
-            Logger::debug($refusal->describe($signalName, $message->agentId));
+            Logger::debug($refusal?->describe($signalName, $message->agentId) ?? "Signal {$signalName} to {$message->agentId}: not_delivered");
             return;
         }
         if ($message->peerReply !== null) {
-            $message->peerReply->refuse($reason, $until);
+            if ($reason === null) {
+                $message->peerReply->notDelivered();
+            } else {
+                $message->peerReply->refuse($reason, $until);
+            }
             return;
         }
         if ($this->agentSignalOutcomeSink !== null) {
-            ($this->agentSignalOutcomeSink)(DeliveryOutcome::Refused, $refusal, $message->agentId, $signalName, $message->senderAgentId,
-                $message->localSend, $signal);
+            if ($signal->signalType->getType() === SignalTypeConstants::ACTION) {
+                $message->holdSlot?->finish();
+            }
+            ($this->agentSignalOutcomeSink)($reason === null ? DeliveryOutcome::NotDelivered : DeliveryOutcome::Refused,
+                $refusal, $message->agentId, $signalName, $message->senderAgentId, $message->localSend, $signal);
             return;
         }
 
         if ($reason === DeliveryRefusalReason::StartRefused) {
             Logger::debug($refusal->describe($signalName, $message->agentId));
-        } else {
+        } elseif ($refusal !== null) {
             Logger::warning($refusal->describe($signalName, $message->agentId));
         }
     }
