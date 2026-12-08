@@ -41,7 +41,9 @@ final class ProbeSignalGate
     private const string STATUS = 'status';
     private const string RELEASE = 'release';
     private const string CANCEL = 'cancel';
-    private const int ARM_TIMEOUT_SECONDS = 30;
+
+    /** Covers the harness cutting an island between hold and release: on a loaded box that cut took up to 59 s. */
+    private const int ARM_TIMEOUT_SECONDS = 120;
 
     /** Same token grammar as {@see ProbePingSignalData}; the gate has no index or hold time. */
     private const string TOKEN_PATTERN = '/\A[A-Za-z0-9_-]{1,64}\z/';

@@ -123,7 +123,10 @@ session window, sees a new live session, and that PID 1 stays the same.
 For the island step of scenario 62, the leader arms `test:cluster:signal:gate`
 for token A, sends A with the ordinary probe command, and waits for `held` to
 confirm its resolved node and send id. Once `cut` completes in both directions,
-the leader releases A once through peer admission. The harness records the
+the leader releases A once through peer admission. The gate keeps the slot for
+120 s from `arm`, with room for the cut between hold and release: the cut lays
+its routes with one docker run per node, all at once, and on a loaded box those
+runs one after another took up to 59 s. The harness records the
 opened request id and its session id or null. Within one deadline it checks
 that `settled` identifies that request with `accepted: true` and that the sender
 probe logged exactly one matching `not_delivered` or `unknown`. Either

@@ -298,7 +298,7 @@ final class PeerProbeSignalGateTest extends TestCase
         self::assertCount(1, $this->outcomes);
 
         $this->arm();
-        $this->now += 29.0;
+        $this->now += 119.0;
         $this->sendPing();
         self::assertSame('held', $this->gateCommand('status')->payload['phase']);
         $this->now += 1.0;
@@ -306,7 +306,7 @@ final class PeerProbeSignalGateTest extends TestCase
         self::assertFalse($this->gateCommand('status')->isOk());
 
         // Make the native timer ready immediately while the gate's test clock still allows a hold.
-        $this->now -= 61.0;
+        $this->now -= 241.0;
         $this->arm();
         $this->sendPing();
         self::assertSame('held', $this->gateCommand('status')->payload['phase']);

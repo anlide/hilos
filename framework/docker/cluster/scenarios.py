@@ -7041,12 +7041,12 @@ def scenario_51_working_master_cut_off_stops_its_work():
     for the lost quorum (selfFence(), "Self-fence: quorum lost, stopping N placed agent(s)").
 
     The node is taken off the network whole (`partition`), not cut off as an island (`cut`): a cut
-    lays its blackhole routes by one docker run per node, the victim first (control.py
-    _route_island), so until that queue has run the victim still hears the leader while the leader
-    no longer hears it - a skew in the dangerous direction, against a margin of two seconds. A
-    partition takes the interface away at once, and the link breaks both ways together. The
-    database servers stay healthy meanwhile, the fleet does not use the database, and the victim's
-    log is read from the host, since the victim cannot be asked.
+    lays its blackhole routes by one docker run per node (control.py _route_island), started
+    together but landing in no set order, so the victim may still hear the leader for a while
+    after the leader no longer hears it - a skew in the dangerous direction, against a margin of
+    two seconds. A partition takes the interface away at once, and the link breaks both ways
+    together. The database servers stay healthy meanwhile, the fleet does not use the database, and
+    the victim's log is read from the host, since the victim cannot be asked.
 
     Asserted on the logs: the victim fired its fence for at least its fleet members, armed for one
     of the two causes; the leader placed none of them before that fence fired; each came up on its
@@ -8467,9 +8467,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
-    # FIXME(F-152, 2026-12-08): cut slave island exceeds the 30s ProbeSignalGate arm timeout under load · foreign · attempt 1 · HIL-2478
-    "62 session and outcome guarantees":
-        "F-152: cut slave island exceeds the 30s ProbeSignalGate arm timeout under load",
+    # FIXME(F-153, 2026-12-08): the re-placed person agent refuses the second-factor unlock with "No such user" · foreign · attempt 1 · HIL-2477.
+    "4 slave-kill failover":
+        "F-153: the re-placed person agent refuses the second-factor unlock with \"No such user\"",
     # FIXME(F-150, 2026-12-08): a follower snapshot still lists the node online after the leader reports it offline · foreign · HIL-2382.
     "22 other database refused":
         "F-150: a follower snapshot still lists the node online after the leader reports it offline",

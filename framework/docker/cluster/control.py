@@ -38,6 +38,7 @@ import sys
 import tempfile
 import time
 from collections import namedtuple
+from concurrent.futures import ThreadPoolExecutor
 
 from stand import StandRefused, resolved_config
 
@@ -1199,15 +1200,18 @@ def _island(stand, node_ids, command):
 
 def _route_island(island, rest, verb, failed):
     """Lay or lift the blackhole routes on both sides of an island: in each node of the island to
-    every node of the rest, and in each node of the rest back to the island. Every node is visited
-    even after one refuses, so that lifting leaves no route behind; the first refusal answers."""
+    every node of the rest, and in each node of the rest back to the island. The nodes are visited
+    at once, one docker run each: one after another the runs took their sum, 17-23 s for five nodes
+    on a quiet box and up to 59 s on a loaded one, while scenario 62 holds a signal across the cut
+    for 30 s. Every node is visited even after one refuses, so that lifting leaves no route behind;
+    the first refusal in the order of the sides answers."""
     sides = [*((node, rest) for node in island), *((node, island) for node in rest)]
-    refused = None
-    for node, others in sides:
-        outcome = _blackhole(node, verb, [other.ip for other in others])
-        if outcome.code != 0 and refused is None:
-            refused = outcome._replace(out="", err=outcome.err + f"cluster: could not {failed} {node.container}\n")
-    return refused
+    with ThreadPoolExecutor(max_workers=len(sides)) as pool:
+        outcomes = list(pool.map(lambda side: _blackhole(side[0], verb, [other.ip for other in side[1]]), sides))
+    for (node, _others), outcome in zip(sides, outcomes):
+        if outcome.code != 0:
+            return outcome._replace(out="", err=outcome.err + f"cluster: could not {failed} {node.container}\n")
+    return None
 
 
 def cut(stand, *node_ids):
