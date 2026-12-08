@@ -398,7 +398,7 @@ final class HilosChangeLogAgentTest extends TestCase
         $databaseProperties = [];
         foreach ([
             'configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql', 'closedByHand',
-            'transactionIndex', 'transactionSessions',
+            'transactionIndex', 'sessionNumbers',
         ] as $property) {
             $reflection = new ReflectionProperty(Database::class, $property);
             $databaseProperties[] = [$reflection, $reflection->getValue()];

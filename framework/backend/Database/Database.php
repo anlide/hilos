@@ -86,14 +86,16 @@ class Database
      */
     private static array $transactions = [];
 
-    /** @var array<int, true> Connections still holding the usable SQL session of their last BEGIN */
-    private static array $transactionSessions = [];
-
-    /** @var array<int, true> Connections still owned by an opened snapshot after its level was popped for rollback */
-    private static array $rollingBackSnapshots = [];
-
-    /** @var array<int, true> Connections whose popped application savepoint is still rolling back */
-    private static array $rollingBackSavepoints = [];
+    /**
+     * Number of the current SQL session of each connection; only grows and is never reset in the process.
+     *
+     * {@see endSession()} moves it whenever the session ends or is replaced, and an opened level
+     * keeps the number it stood on ({@see TransactionLevel::session()}): a level whose number differs
+     * from its connection's belongs to a session that is gone.
+     *
+     * @var array<int, int>
+     */
+    private static array $sessionNumbers = [];
 
     /** The sole test harness owns these handles for one case; no other process reads them. */
     private static ?TestRollbackScope $testRollbackScope = null;
@@ -218,7 +220,8 @@ class Database
         self::$connections[$index] = null;
         self::$resultSets[$index] = null;
         self::$lastSql[$index] = '';
-        unset(self::$closedByHand[$index], self::$transactionSessions[$index]);
+        unset(self::$closedByHand[$index]);
+        self::endSession($index);
     }
 
     /**
@@ -353,13 +356,19 @@ class Database
      * Opens a connection and sets its session time zone to UTC before the handle is published.
      *
      * The time zone is set on every index, including a reconnect. A failed SET closes the
-     * fresh handle and is reported as a connection error; that handle is not stored.
+     * fresh handle and is reported as a connection error; that handle is not stored. The
+     * published handle starts a new session, and a level opened before belongs to the one that ended.
+     *
+     * A level whose BEGIN reached the server owns the connection while it stands on the stack,
+     * its rollback included, so a connect under it is refused before any handle opens: the new
+     * session would know nothing of the transaction. A level that already failed holds it no more.
+     * The root of an active test rollback scope holds its connection the same way.
      *
      * @param ?int $index Connection index (defaults to current)
      * @param bool $retryOnConnectionError Whether to retry temporary connection errors
      * @param ?int $maxRetries Max attempts (uses config when null)
      * @param ?int $retryDelaySeconds Delay between retries in seconds (uses config when null)
-     * @throws DatabaseConnectionException When the index is not configured, or charset or session time zone setup fails
+     * @throws DatabaseConnectionException When not configured, held by a transaction that reached the server, or charset or time zone setup fails
      * @throws CantConnectToMysqlServerException When retries are exhausted on temporary errors
      */
     public static function connect(
@@ -369,8 +378,13 @@ class Database
         ?int $retryDelaySeconds = null,
     ): void {
         $index = $index ?? self::$currentIndex;
-        if (isset(self::$rollingBackSnapshots[$index])) {
-            throw new DatabaseConnectionException('Cannot replace a connection while its snapshot is rolling back');
+        // A level whose BEGIN reached the server owns the session while it stands on the stack, its rollback included.
+        foreach (self::$transactions[$index] ?? [] as $level) {
+            if ($level->testScope === null && $level->isOpened() && !$level->isFailed()) {
+                throw new DatabaseConnectionException(
+                    "Cannot replace connection {$index} while a transaction that reached the server is open on it",
+                );
+            }
         }
         if (self::$testRollbackScope !== null && (self::$transactions[$index] ?? []) !== []) {
             $root = self::$transactions[$index][0];
@@ -470,7 +484,8 @@ class Database
                 }
 
                 self::$connections[$index] = $mysqli;
-                unset(self::$closedByHand[$index], self::$transactionSessions[$index]);
+                unset(self::$closedByHand[$index]);
+                self::endSession($index);
                 return; // Success
                 
             } catch (CantConnectToMysqlServerException $e) {
@@ -506,7 +521,12 @@ class Database
     }
 
     /**
-     * Drops a link without marking it closed by its caller. The next statement may reopen it.
+     * Drops an open link without marking it closed by its caller, and ends its session.
+     *
+     * The levels that reached the server on it fail here, and their memory goes back, unless a
+     * level is rolling back: its journal plays to the end first, and {@see rollBackLevel()} fails
+     * the levels under it afterwards. The next statement may reopen the link only while no
+     * transaction that sent its BEGIN on it stands on the stack.
      *
      * @param int $index Connection index
      */
@@ -525,24 +545,42 @@ class Database
             self::$connections[$index] = null;
             self::$resultSets[$index] = null;
             self::$lastSql[$index] = '';
-            unset(self::$transactionSessions[$index]);
-            // A popped snapshot finishes its own journal before restoring its parent.
-            if (!isset(self::$rollingBackSnapshots[$index])) {
+            self::endSession($index);
+            // A level that is rolling back finishes its own journal first: rollBackLevel() fails the levels under it afterwards.
+            if (self::rollingBackLevel($index) === null) {
                 self::failOpenedLevels($index);
             }
         }
     }
 
     /**
-     * Restores the memory of the levels that lost their session, innermost first.
-     * Failed levels stay on the stack for their callers to close.
+     * Notes that the SQL session of the connection ended or was replaced.
+     *
+     * Every level opened before keeps the old number, so none of them is taken for a level
+     * of the session that follows.
+     *
+     * @param int $index Connection index
+     */
+    private static function endSession(int $index): void
+    {
+        self::$sessionNumbers[$index] = (self::$sessionNumbers[$index] ?? 0) + 1;
+    }
+
+    /**
+     * Fails the standing levels that lost their session and restores their memory, innermost first.
+     *
+     * Nothing fails while the outermost level has not reached the server: no session held it. A
+     * level that is rolling back is not among them; it plays its own journal to the end, and its
+     * {@see rollBackLevel()} calls this afterwards. A failed level drops what it held and stays on
+     * the stack for its caller to close. With an application snapshot on top, the diagnostics never
+     * displace the caller's outcome, whatever the caller asked.
      *
      * @param int $index Connection whose link was dropped
-     * @param bool $snapshotCleanup Whether a popped snapshot owned the lost session
+     * @param bool $snapshotCleanup Whether the diagnostics must not displace an outcome the caller already holds
      */
     private static function failOpenedLevels(int $index, bool $snapshotCleanup = false): void
     {
-        $levels = self::$transactions[$index] ?? [];
+        $levels = self::standingLevels($index);
         if ($levels === [] || !$levels[0]->isOpened()) {
             return;
         }
@@ -573,13 +611,11 @@ class Database
             return self::$connections[$index];
         }
 
-        $levels = self::$transactions[$index] ?? [];
         if (
             !$tryReconnect
             || !isset(self::$configurations[$index])
             || isset(self::$closedByHand[$index])
-            || isset(self::$rollingBackSnapshots[$index])
-            || ($levels !== [] && $levels[0]->isOpened())
+            || self::rootReachedServer($index)
         ) {
             throw new DatabaseConnectionException("Not connected to database at index {$index}");
         }
@@ -626,6 +662,9 @@ class Database
      * Notes that a statement or a connect on the connection did not reach the server.
      *
      * Only the codes a reconnect waits out count; any other failure means the server answered.
+     * A statement that did not reach the server ends the session it ran on; a failed connect has
+     * no session of its own yet. The link is dropped at once under a test rollback scope, for an
+     * operation that must not retry, and while a snapshot that reached the server is rolling back.
      *
      * @param int $index Connection index
      * @param int $errno MySQL error code of the failure
@@ -636,9 +675,14 @@ class Database
         if (MysqlClientErrorCode::isRetriedOnReconnect($errno)) {
             self::$unreachable[$index] = true;
             if (!$opening) {
-                unset(self::$transactionSessions[$index]);
+                self::endSession($index);
             }
-            if (self::$testRollbackScope !== null || isset(self::$reconnectWithoutRetry[$index]) || isset(self::$rollingBackSnapshots[$index])) {
+            $rollingBack = self::rollingBackLevel($index);
+            if (
+                self::$testRollbackScope !== null
+                || isset(self::$reconnectWithoutRetry[$index])
+                || ($rollingBack !== null && $rollingBack->repeatableRead && $rollingBack->isOpened())
+            ) {
                 self::dropLink($index);
             }
         }
@@ -875,8 +919,7 @@ class Database
         } catch (mysqli_sql_exception $e) {
             if (MysqlClientErrorCode::isConnectionLost($e->getCode())) {
                 $failure = self::mapSqlFailure($index, $e, self::$lastSql[$index]);
-                $canReconnect = $tryReconnect && !isset(self::$rollingBackSnapshots[$index])
-                    && !(self::$transactions[$index][0] ?? null)?->isOpened();
+                $canReconnect = $tryReconnect && !self::rootReachedServer($index);
                 self::markUnreachable($index, $e->getCode());
                 self::dropLink($index);
                 if (!$canReconnect) {
@@ -903,8 +946,7 @@ class Database
         // it would autocommit, and the commit would then release announcements about rows the
         // broken transaction never wrote. A lost connection ends the transaction instead. Before
         // its BEGIN the server holds no transaction to lose, and a reconnect is as safe as ever.
-        $levels = self::$transactions[$index] ?? [];
-        if (isset(self::$rollingBackSnapshots[$index]) || ($levels !== [] && $levels[0]->isOpened())) {
+        if (self::rootReachedServer($index)) {
             $tryReconnect = false;
             $maxAttempts = DatabaseConnectionPolicy::ATTEMPTS_WITHOUT_RECONNECT;
         }
@@ -1237,8 +1279,12 @@ class Database
 
     /**
      * Inspects the named row connection for a usable application level.
-     * Reuse can open a lazy transaction. A known session loss after BEGIN ends admission.
-     * An application savepoint still owns its SQL changes during its undo.
+     *
+     * Reuse can open a lazy transaction. Admission ends with the session the outermost level's
+     * BEGIN went to, once the level's session number is no longer its connection's.
+     * Nothing is admitted while a level of the connection is rolling back, whatever its kind and
+     * whether it reached the server: a rollback step enters no level, neither its own nor the one
+     * under it.
      *
      * @internal For reads that need to see the caller's uncommitted writes.
      * @param string $database Logical database name
@@ -1250,12 +1296,12 @@ class Database
         $index = self::getDatabase($database)->connectionIndex;
         $level = self::topTransactionLevel($index);
         return $level !== null
+            && self::rollingBackLevel($index) === null
             && $level->testScope === null
             && !$level->isFailed()
             && !self::$cleaningTestScope
-            && !isset(self::$rollingBackSnapshots[$index])
-            && !isset(self::$rollingBackSavepoints[$index])
-            && (!self::$transactions[$index][0]->isOpened() || isset(self::$transactionSessions[$index]));
+            && (!self::rootReachedServer($index)
+                || self::$transactions[$index][0]->session() === self::$sessionNumbers[$index]);
     }
 
     /**
@@ -1282,8 +1328,7 @@ class Database
             self::startTransaction($index, $repeatableRead);
             $level = self::$transactions[$index][array_key_last(self::$transactions[$index])];
             $value = $operation();
-            $levels = self::$transactions[$index] ?? [];
-            if ($levels === [] || $levels[array_key_last($levels)] !== $level) {
+            if (self::topTransactionLevel($index) !== $level) {
                 throw TransactionNotOpenException::forEmptyStack($index);
             }
             if ($finish === null) {
@@ -1358,13 +1403,54 @@ class Database
 
     /**
      * @param int $index Physical connection
-     * @return ?TransactionLevel Innermost level, including a failed level still awaiting cleanup
+     * @return ?TransactionLevel Innermost standing level, including a failed level still awaiting cleanup
      */
     private static function topTransactionLevel(int $index): ?TransactionLevel
     {
-        $levels = self::$transactions[$index] ?? [];
+        $levels = self::standingLevels($index);
         $last = array_key_last($levels);
         return $last === null ? null : $levels[$last];
+    }
+
+    /**
+     * The stack of a connection as its readers see it: without the level that is rolling back.
+     *
+     * That level stays on the stack to keep the connection until its journal and its SQL are
+     * finished, but nothing new belongs to it. What a rollback step announces, remembers or
+     * prepares goes to the level under it, or happens at once when there is none.
+     *
+     * @param int $index Physical connection
+     * @return list<TransactionLevel> Levels that still stand, outermost first
+     */
+    private static function standingLevels(int $index): array
+    {
+        $levels = self::$transactions[$index] ?? [];
+        if (self::rollingBackLevel($index) !== null) {
+            array_pop($levels);
+        }
+
+        return $levels;
+    }
+
+    /**
+     * @param int $index Physical connection
+     * @return ?TransactionLevel Level whose rollback is running, always the innermost one, or null when none is
+     */
+    private static function rollingBackLevel(int $index): ?TransactionLevel
+    {
+        $levels = self::$transactions[$index] ?? [];
+        $last = array_key_last($levels);
+        return $last !== null && $levels[$last]->isRollingBack() ? $levels[$last] : null;
+    }
+
+    /**
+     * @param int $index Physical connection
+     * @return bool Whether the outermost level sent its BEGIN, from which point a statement does not reopen a lost link
+     */
+    private static function rootReachedServer(int $index): bool
+    {
+        $levels = self::$transactions[$index] ?? [];
+        return $levels !== [] && $levels[0]->isOpened();
     }
 
     /**
@@ -1376,11 +1462,11 @@ class Database
      */
     public static function assertCanWrite(int $index): void
     {
-        foreach (self::$transactions as $foreignIndex => $levels) {
+        foreach (array_keys(self::$transactions) as $foreignIndex) {
             if ($foreignIndex === $index) {
                 continue;
             }
-            foreach ($levels as $level) {
+            foreach (self::standingLevels($foreignIndex) as $level) {
                 if ($level->testScope === null) {
                     throw new CrossConnectionWriteException(
                         "Cannot write on connection {$index} while an application transaction remains open on connection {$foreignIndex}",
@@ -1405,8 +1491,12 @@ class Database
      * framework itself never calls. Inside a test rollback scope, the synthetic root is neutral:
      * the first application start is a savepoint, and a second plain application start still refuses.
      *
+     * A start from a rollback step is refused too, of any kind: the level being rolled back
+     * owns the connection until its rollback ends, and a BEGIN sent under it would commit the rows
+     * the rollback is taking back.
+     *
      * @param ?int $index Connection index, defaulting to the named scope or current connection
-     * @throws NestedTransactionRefusedException When an application transaction is already open, or test cleanup is running
+     * @throws NestedTransactionRefusedException When an application transaction is open or rolling back, or test cleanup is running
      */
     public static function transactionStart(?int $index = null): void
     {
@@ -1416,7 +1506,7 @@ class Database
     /**
      * @param int $index Connection selected by the caller
      * @param bool $repeatableRead Whether a new SQL transaction needs a stable snapshot
-     * @throws NestedTransactionRefusedException When an application level is already open, or test cleanup is running
+     * @throws NestedTransactionRefusedException When an application level is open or rolling back, or test cleanup is running
      */
     private static function startTransaction(int $index, bool $repeatableRead): void
     {
@@ -1453,7 +1543,7 @@ class Database
      * keeps it so - a framework method joins the caller's transaction instead.
      *
      * @param ?int $index Connection index, defaulting to the named scope or current connection
-     * @throws NestedTransactionRefusedException When a level of the open chain was started without the mark, or failed to commit
+     * @throws NestedTransactionRefusedException When a level of the chain lacks the mark, failed or is rolling back, or test cleanup is running
      */
     public static function transactionStartNestable(?int $index = null): void
     {
@@ -1493,8 +1583,8 @@ class Database
         if (self::$cleaningTestScope) {
             throw new NestedTransactionRefusedException('Cannot start a transaction while a test rollback scope is closing');
         }
-        if (isset(self::$rollingBackSnapshots[$index])) {
-            throw new NestedTransactionRefusedException('Cannot start a transaction while a snapshot is rolling back');
+        if (self::rollingBackLevel($index) !== null) {
+            throw NestedTransactionRefusedException::forRollingBackLevel($index, count(self::$transactions[$index]));
         }
     }
 
@@ -1510,10 +1600,12 @@ class Database
      * reached the server commits without SQL. A commit that fails rolls its own level back, puts
      * its memory back, drops what the level held and leaves the level standing as failed for the
      * caller's rollback to close - taken off here, that rollback would reach the parent level.
-     * A synthetic test root is never committed here: only an application level may commit.
+     * A synthetic test root is never committed here: only an application level may commit. A
+     * rollback step cannot commit the level it rolls back: the level is still the innermost one,
+     * and the commit is refused rather than handed to the level under it.
      *
      * @param ?int $index Connection index, defaulting to the named scope or current connection
-     * @throws TransactionNotOpenException When no application transaction is open, or its innermost level already failed
+     * @throws TransactionNotOpenException When no application transaction is open, or its innermost level already failed or is rolling back
      * @throws DatabaseConnectionException When not connected
      * @throws DatabaseRuntimeException When the commit or the savepoint release fails
      * @throws AnnouncementFailedException When an announcement the commit released failed and no handler is open to hold the failure
@@ -1528,6 +1620,9 @@ class Database
         $level = self::$transactions[$index][$depth - 1];
         if ($level->isFailed()) {
             throw TransactionNotOpenException::forFailedLevel($index, $depth);
+        }
+        if ($level->isRollingBack()) {
+            throw TransactionNotOpenException::forRollingBackLevel($index, $depth);
         }
 
         if ($level->isOpened()) {
@@ -1580,8 +1675,13 @@ class Database
      * Silent with no transaction open, like ROLLBACK in MySQL: after a commit made outside any
      * handler whose released announcement failed, the caller's catch rolls back a transaction
      * that already stands, and loses nothing by it. A level whose commit failed is already
-     * rolled back, its memory included, and is only closed here. The level leaves the stack
-     * and drops what it held before the SQL is sent, so a failing ROLLBACK still closes it.
+     * rolled back, its memory included, and is only closed here. The level drops what it held
+     * before the SQL is sent and leaves the stack whatever the SQL answers, so a failing ROLLBACK
+     * still closes it. Called from a rollback step of that very level, it does nothing.
+     *
+     * While its rollback runs, the level stands on the stack as rolling back and keeps its connection:
+     * once the transaction has sent its BEGIN, a step's query is not reconnected after a lost link,
+     * and the levels under it fall to that loss only after its whole journal has run.
      *
      * The memory the level's writes changed goes back first, step by step in the reverse order of
      * the writes, and then the SQL is sent - none when the level never reached the server. A step
@@ -1601,6 +1701,10 @@ class Database
         $index ??= self::$transactionIndex ?? self::$currentIndex;
         $depth = count(self::$transactions[$index] ?? []);
         if ($depth === 0 || self::$transactions[$index][$depth - 1]->testScope !== null) {
+            return;
+        }
+        // A rollback step cannot end the level it belongs to, nor hand that end to the level under it.
+        if (self::$transactions[$index][$depth - 1]->isRollingBack()) {
             return;
         }
         self::rollBackLevel($index);
@@ -1648,7 +1752,7 @@ class Database
         }
         $index ??= self::$transactionIndex ?? self::$currentIndex;
         self::ensureTestRoot($index);
-        $levels = self::$transactions[$index] ?? [];
+        $levels = self::standingLevels($index);
         for ($position = count($levels) - 1; $position >= 0; $position--) {
             if (!$levels[$position]->isFailed()) {
                 $levels[$position]->hold($announce);
@@ -1681,7 +1785,7 @@ class Database
         }
         $index ??= self::$transactionIndex ?? self::$currentIndex;
         self::ensureTestRoot($index);
-        $levels = self::$transactions[$index] ?? [];
+        $levels = self::standingLevels($index);
         for ($position = count($levels) - 1; $position >= 0; $position--) {
             if (!$levels[$position]->isFailed() || $levels[$position]->testScope !== null) {
                 return $levels[$position];
@@ -1714,7 +1818,7 @@ class Database
         }
         $index ??= self::$transactionIndex ?? self::$currentIndex;
         self::ensureTestRoot($index);
-        $levels = self::$transactions[$index] ?? [];
+        $levels = self::standingLevels($index);
         for ($position = count($levels) - 1; $position >= 0; $position--) {
             if (!$levels[$position]->isFailed() || $levels[$position]->testScope !== null) {
                 $levels[$position]->remember($undo);
@@ -1736,8 +1840,8 @@ class Database
         if (self::$testRollbackScope !== null) {
             return true;
         }
-        foreach (self::$transactions as $levels) {
-            if ($levels !== []) {
+        foreach (array_keys(self::$transactions) as $index) {
+            if (self::standingLevels($index) !== []) {
                 return true;
             }
         }
@@ -1940,7 +2044,12 @@ class Database
     }
 
     /**
-     * Pops one ordinary transaction or application savepoint, preserving its existing rollback semantics.
+     * Rolls back the innermost level of the connection, whatever its kind, and takes it off the stack.
+     *
+     * The level stands on the stack as rolling back while its journal runs and its SQL is rolled
+     * back, so it keeps the connection to the end, and leaves it then whatever the rollback raised,
+     * as long as it is still the innermost one. A connection lost on the way fails the levels under
+     * it only after that, innermost first. A failed level is only closed.
      *
      * @param int $index Connection owning the level
      * @throws DatabaseConnectionException When not connected
@@ -1951,45 +2060,37 @@ class Database
     private static function rollBackLevel(int $index): void
     {
         $depth = count(self::$transactions[$index]);
-        $level = array_pop(self::$transactions[$index]);
+        $level = self::$transactions[$index][$depth - 1];
         if ($level->isFailed()) {
-            return;
-        }
-        if (!$level->repeatableRead || !$level->isOpened()) {
-            $alreadyRollingBack = isset(self::$rollingBackSavepoints[$index]);
-            if ($level->savepoint !== null && $level->isOpened()) {
-                self::$rollingBackSavepoints[$index] = true;
-            }
-            try {
-                self::finishRollBackLevel($index, $depth, $level);
-            } finally {
-                if (!$alreadyRollingBack) {
-                    unset(self::$rollingBackSavepoints[$index]);
-                }
-            }
+            array_pop(self::$transactions[$index]);
 
             return;
         }
 
-        self::$rollingBackSnapshots[$index] = true;
+        $level->markRollingBack();
         try {
             self::finishRollBackLevel($index, $depth, $level);
         } finally {
-            try {
-                if (!self::isConnected($index)) {
-                    self::failOpenedLevels($index, snapshotCleanup: true);
-                }
-            } finally {
-                unset(self::$rollingBackSnapshots[$index]);
+            if (self::rollingBackLevel($index) === $level) {
+                array_pop(self::$transactions[$index]);
+            }
+            // The caller's failure may be in flight here, so the diagnostics of this fall must not displace it.
+            if (!self::isConnected($index)) {
+                self::failOpenedLevels($index, snapshotCleanup: true);
             }
         }
     }
 
     /**
-     * Restores the popped level and rolls back its SQL work if its session is still available.
+     * Restores the memory of the level that is rolling back, then rolls back its SQL work.
+     *
+     * The level drops what it held first. No SQL is sent for a level that never reached the server,
+     * nor for a snapshot whose link is already gone; an ordinary level whose link is gone fails on
+     * the missing connection. A failed SQL rollback is raised over a failed memory step, which is
+     * raised only when the SQL did not fail.
      *
      * @param int $index Connection owning the level
-     * @param int $depth Depth of the popped level
+     * @param int $depth Depth of the level, the outermost being 1
      * @param TransactionLevel $level Level whose rollback is in progress
      * @throws DatabaseConnectionException When the ordinary transaction's connection is missing
      * @throws DatabaseRuntimeException When rollback fails
@@ -2143,7 +2244,7 @@ class Database
                         self::$connections[$index] = null;
                         self::$resultSets[$index] = null;
                         self::$lastSql[$index] = '';
-                        unset(self::$transactionSessions[$index]);
+                        self::endSession($index);
                     }
                 } finally {
                     self::$transactions[$index] = [];
@@ -2178,7 +2279,7 @@ class Database
      */
     private static function openPendingLevels(int $index, mysqli $mysqli): void
     {
-        foreach (self::$transactions[$index] ?? [] as $level) {
+        foreach (self::standingLevels($index) as $level) {
             if ($level->isOpened() || $level->isFailed()) {
                 continue;
             }
@@ -2191,7 +2292,6 @@ class Database
                         $statement = DatabaseSql::START_TRANSACTION;
                     }
                     mysqli_begin_transaction($mysqli);
-                    self::$transactionSessions[$index] = true;
                 } else {
                     mysqli_savepoint($mysqli, $level->savepoint);
                 }
@@ -2204,7 +2304,7 @@ class Database
                 }
                 throw $failure;
             }
-            $level->markOpened();
+            $level->markOpened(self::$sessionNumbers[$index]);
         }
     }
 
@@ -2478,7 +2578,7 @@ class Database
             }
         }
         foreach ($affected as $target) {
-            foreach (self::$transactions[$target] ?? [] as $level) {
+            foreach (self::standingLevels($target) as $level) {
                 if ($level->testScope === null) {
                     throw new NamedDatabaseException(
                         "Cannot reconfigure connection {$index} while an application transaction uses connection {$target}",

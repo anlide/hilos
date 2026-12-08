@@ -91,6 +91,7 @@ use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\Exception\FileWriteException;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
+use Hilos\HilosException;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogEntryReadActionDTO;
 use Hilos\Pages\ChangeLog\DTO\HilosChangeLogReceiptReadActionDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
@@ -1664,6 +1665,57 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
             self::assertSame([$parentEntry], array_column($entries->toArray(), 'id'));
         } finally {
             Database::transactionRollback();
+        }
+    }
+
+    /** Reads the journal from an undo of the application's root transaction, before MySQL has rolled it back. */
+    public function testReceiptReadRefusesAnUndoOfAnOpenApplicationRootBeforeSql(): void
+    {
+        $this->createJournalMetadata();
+        $createdAt = ChangeLogMonth::fromString(self::MONTH)->startMs();
+        $receipt = $this->receipt($createdAt);
+        $undoRead = null;
+        $rollbackFailure = null;
+        Database::transactionStart();
+        try {
+            $this->entry($createdAt, $receipt);
+            $session = (int) Database::sql('SELECT CONNECTION_ID() AS id')->field('id');
+            $result = Database::getCachedResultSet();
+            self::assertNotNull($result);
+
+            Database::onRollback(static function () use ($receipt, &$undoRead): void {
+                try {
+                    $entries = Hilos::$db->changeLogEntries->receiptEntries($receipt, null, 10);
+                    $undoRead = array_column($entries->toArray(), 'id');
+                } catch (NestedTransactionRefusedException $refusal) {
+                    $undoRead = $refusal;
+                } catch (HilosException $failure) {
+                    $undoRead = $failure;
+                }
+            });
+            try {
+                Database::transactionRollback();
+            } catch (HilosException $failure) {
+                // Read after the undo's own outcome: a read let through from the undo is what can break the rollback
+                $rollbackFailure = $failure;
+            }
+
+            self::assertInstanceOf(
+                NestedTransactionRefusedException::class,
+                $undoRead,
+                match (true) {
+                    is_array($undoRead) => 'Undo read returned entries ' . implode(', ', $undoRead),
+                    $undoRead instanceof HilosException => 'Undo read failed with ' . $undoRead::class . ': ' . $undoRead->getMessage(),
+                    default => 'Undo must refuse the receipt read',
+                },
+            );
+            self::assertNull($rollbackFailure?->getMessage(), 'The rollback must pass after the refused read');
+            self::assertSame($result, Database::getCachedResultSet(), 'The refused read must leave the last SQL result intact');
+            self::assertSame($session, (int) Database::sql('SELECT CONNECTION_ID() AS id')->field('id'));
+            $entries = Hilos::$db->changeLogEntries->receiptEntries($receipt, null, 10);
+            self::assertSame([], array_column($entries->toArray(), 'id'), 'The rolled back entry must not stay in the journal');
+        } finally {
+            Database::transactionRollbackSilent();
         }
     }
 

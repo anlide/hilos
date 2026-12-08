@@ -45,4 +45,14 @@ class NestedTransactionRefusedException extends LogicException
             . ' commit did not stand, or its connection was closed - so roll it back to close it before starting another',
         );
     }
+
+    /**
+     * @param int $index Connection index the level that is rolling back is on
+     * @param int $depth Depth of the level that is rolling back
+     * @return self Refusal for a start made from a rollback step of that level
+     */
+    public static function forRollingBackLevel(int $index, int $depth): self
+    {
+        return new self("Cannot start a transaction on connection {$index} while its level at depth {$depth} is rolling back");
+    }
 }

@@ -221,8 +221,11 @@ levels stay unopened. So a transaction that touches only the runtime never opens
 its MySQL part at all — the master holds no database connection, and work of
 that kind needs none. A level that never reached the server commits and rolls
 back without SQL. The ban on reconnecting inside a transaction holds from the
-`BEGIN`: before it the server holds no transaction to lose. A closed connection
-fails only the levels that reached the server.
+`BEGIN` until the transaction leaves the stack — to the very end of its
+rollback, the steps of that rollback included: before the `BEGIN` the server
+holds no transaction to lose, and a level being rolled back still owns its
+session. A closed connection fails only
+the levels that reached the server.
 
 ## What a rollback restores
 
@@ -255,6 +258,16 @@ fails stops neither the other steps nor the SQL — memory half put back is wors
 than any error; the SQL's failure is raised if there is one, otherwise the first
 failed step's (`MemoryRollbackFailedException` around anything outside the Hilos
 tree), and the rest are logged with the connection and the level.
+
+The level stays on its stack until its rollback ends, and owns its connection
+that long. A step's own SQL runs on the level's session, but a step neither
+starts nor ends a transaction of that connection: a start is refused with
+`NestedTransactionRefusedException`, a commit with `TransactionNotOpenException`,
+and a rollback does nothing. Let through, a `BEGIN` would commit the rows the
+rollback is taking back, and a commit or a rollback would end the level under
+it. A connection lost on the way does not cut the journal short: the level being
+rolled back plays its whole journal first, and only then do the levels under it
+fail, innermost first.
 
 **Write through the doors.** Raw SQL, ordinary direct Entity saves and RT field
 edits without `sync()` leave no undo step. The rollback still forgets rows read
@@ -308,7 +321,12 @@ link is not reopened after `BEGIN`.
   would autocommit, and the commit would release announcements of rows the
   broken transaction never wrote. The query fails to the caller, whose catch
   rolls back. Closing the connection by hand under such a transaction leaves the
-  level failed the same way, with its memory already put back.
+  level failed the same way, with its memory already put back. Replacing the
+  session by hand is refused: `Database::connect()` under a transaction that
+  reached the server and has not failed throws `DatabaseConnectionException`
+  before a new session opens, and the transaction keeps its own. The query of a
+  rollback step after a lost link is not sent on a new session either: the step
+  hears the loss, since the level it rolls back still owns the connection.
 
 ## Anti-Patterns
 

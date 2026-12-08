@@ -125,7 +125,7 @@ final class TransactionMemoryRollbackTest extends TestCase
         parent::setUp();
 
         foreach (['configurations', 'databaseBindings', 'connections', 'resultSets', 'lastSql', 'closedByHand',
-            'currentIndex', 'transactionIndex', 'transactionSessions'] as $property) {
+            'currentIndex', 'transactionIndex', 'sessionNumbers'] as $property) {
             $reflection = new ReflectionProperty(Database::class, $property);
             $this->previousDatabaseConfiguration[$property] = $reflection->getValue();
             $reflection->setValue(null, match ($property) {

@@ -581,7 +581,7 @@ final class NamedDatabaseTest extends TestCase
         Database::transactionStart(2);
         $level = new ReflectionProperty(Database::class, 'transactions')->getValue()[2][0];
         if ($state === 'opened') {
-            $level->markOpened();
+            $level->markOpened(new ReflectionProperty(Database::class, 'sessionNumbers')->getValue()[2]);
         } elseif ($state === 'failed') {
             $level->markFailed();
         }
@@ -711,7 +711,7 @@ final class NamedDatabaseTest extends TestCase
         Database::transactionStart(1);
         $level = new ReflectionProperty(Database::class, 'transactions')->getValue()[1][0];
         if ($state === 'opened') {
-            $level->markOpened();
+            $level->markOpened(new ReflectionProperty(Database::class, 'sessionNumbers')->getValue()[1]);
         } elseif ($state === 'failed') {
             $level->markFailed();
         }

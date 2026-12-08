@@ -36,4 +36,14 @@ class TransactionNotOpenException extends LogicException
             . ' stand, or its connection was closed; roll it back to close it',
         );
     }
+
+    /**
+     * @param int $index Connection index the level that is rolling back is on
+     * @param int $depth Depth of the level that is rolling back
+     * @return self Refusal for a commit asked from a rollback step of that level
+     */
+    public static function forRollingBackLevel(int $index, int $depth): self
+    {
+        return new self("The transaction at depth {$depth} on connection {$index} is rolling back; a rollback step cannot commit it");
+    }
 }

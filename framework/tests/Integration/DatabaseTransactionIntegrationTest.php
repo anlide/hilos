@@ -29,6 +29,8 @@ use Hilos\Database\DatabaseSql;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\ObjectCollectionNotFoundException;
+use Hilos\Database\Exception\SqlRuntime\GoneAwayException;
+use Hilos\Database\Exception\SqlRuntime\LostConnectionException;
 use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
 use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Exception\Transaction\TransactionLeftOpenException;
@@ -502,6 +504,200 @@ final class DatabaseTransactionIntegrationTest extends HilosSessionIntegrationTe
         Database::close();
         Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
         self::assertSame(0, self::requestRows(), 'The writes went with the link');
+    }
+
+    /**
+     * A connect by hand under a transaction whose BEGIN reached the server would take its session
+     * away without a word: the next writes would autocommit, and the commit would release the
+     * announcements of rows the server rolled back. It is refused before a new session opens, and
+     * the transaction keeps its own one until its caller rolls it back.
+     *
+     * @throws HilosException When a write, a query or the rollback fails
+     */
+    public function testAConnectUnderATransactionThatReachedTheServerIsRefused(): void
+    {
+        Database::transactionStart();
+        try {
+            $this->request(self::FIRST_USER_ID);
+            Database::sql('SELECT CONNECTION_ID() AS id');
+            $session = (int)Database::field('id');
+            try {
+                Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+                self::fail('A connect must not replace the session of a transaction that reached the server');
+            } catch (DatabaseConnectionException $refusal) {
+                self::assertSame(
+                    'Cannot replace connection 0 while a transaction that reached the server is open on it',
+                    $refusal->getMessage(),
+                );
+            }
+            Database::sql('SELECT CONNECTION_ID() AS id');
+            self::assertSame($session, (int)Database::field('id'), 'The refused connect left the transaction its session');
+            Database::transactionRollback();
+
+            self::assertSame(0, self::requestRows());
+            self::assertSame([], Database::handlerEnd(), 'The rollback closed the transaction');
+        } finally {
+            self::releaseWhatTheCaseLeft();
+        }
+    }
+
+    /**
+     * A rollback step that starts a transaction on the connection whose level it rolls back is
+     * refused: let through, its BEGIN would commit the very rows the rollback is taking back.
+     *
+     * @throws HilosException When a write, the rollback or the count fails
+     */
+    public function testARollbackStepIsRefusedAStartOnTheConnectionItRollsBack(): void
+    {
+        $refusal = null;
+        Database::transactionStart();
+        try {
+            $this->request(self::FIRST_USER_ID);
+            Database::onRollback(static function () use (&$refusal): void {
+                try {
+                    Database::transactionStart();
+                } catch (NestedTransactionRefusedException $failure) {
+                    $refusal = $failure;
+                }
+            });
+            Database::transactionRollback();
+
+            self::assertInstanceOf(NestedTransactionRefusedException::class, $refusal, 'The rollback step started a transaction');
+            self::assertSame(0, self::requestRows());
+            self::assertSame([], Database::handlerEnd(), 'The rollback closed its transaction, and the step opened none');
+        } finally {
+            self::releaseWhatTheCaseLeft();
+        }
+    }
+
+    /**
+     * A rollback step cannot end the level it rolls back, nor pass that end on to the level under
+     * it: its commit is refused, its rollback does nothing, and the parent stays open for its own
+     * caller, who commits the parent's row without the child's.
+     *
+     * @throws HilosException When a write, a query or the transaction fails
+     */
+    public function testARollbackStepCannotEndTheLevelItRollsBack(): void
+    {
+        $commitRefusal = null;
+        $rollbackFailure = null;
+        Database::transactionStartNestable();
+        try {
+            $parent = $this->request(self::FIRST_USER_ID);
+            Database::sql('SELECT 1');
+            Database::transactionStartNestable();
+            $this->request(self::SECOND_USER_ID);
+            Database::sql('SELECT 1');
+            Database::onRollback(static function () use (&$commitRefusal): void {
+                try {
+                    Database::transactionCommit();
+                } catch (TransactionNotOpenException $refusal) {
+                    $commitRefusal = $refusal;
+                }
+                Database::transactionRollback();
+            });
+            try {
+                Database::transactionRollback();
+            } catch (HilosException $failure) {
+                // Read after the step's own outcome: a commit from the step is what takes the savepoint away
+                $rollbackFailure = $failure;
+            }
+
+            self::assertInstanceOf(TransactionNotOpenException::class, $commitRefusal, 'The rollback step committed a level');
+            self::assertNull($rollbackFailure?->getMessage(), 'The rollback of the child stands');
+            Database::transactionCommit();
+            self::assertSame(1, self::requestRows(), 'The parent row stands, the child row went with its rollback');
+            self::assertSame([$parent], $this->drainDbFrames());
+        } finally {
+            self::releaseWhatTheCaseLeft();
+        }
+    }
+
+    /**
+     * The SQL of a rollback step after the link was lost is not reconnected: reconnected, it would
+     * run with autocommit on a new session, outside the transaction it undoes. The step hears the
+     * driver's loss, and no return after a loss is counted.
+     *
+     * @throws HilosException When a write, the kill or the reconnect fails
+     */
+    public function testARollbackStepAfterALostLinkIsNotReconnected(): void
+    {
+        $returns = Database::returnsAfterLoss();
+        $stepOutcome = null;
+        Database::transactionStart();
+        try {
+            $this->request(self::FIRST_USER_ID);
+            Database::onRollback(static function () use (&$stepOutcome): void {
+                try {
+                    Database::sql('SELECT CONNECTION_ID() AS id');
+                    $stepOutcome = (int)Database::field('id');
+                } catch (GoneAwayException | LostConnectionException $loss) {
+                    $stepOutcome = $loss;
+                }
+            });
+            Database::sql('SELECT CONNECTION_ID() AS id');
+            $this->killFromAnotherSession((int)Database::field('id'));
+            Database::transactionRollbackSilent();
+
+            self::assertTrue(
+                $stepOutcome instanceof GoneAwayException || $stepOutcome instanceof LostConnectionException,
+                is_int($stepOutcome) ? "The rollback step reached a new session {$stepOutcome}" : 'The rollback step did not hear of the loss',
+            );
+            self::assertSame($returns, Database::returnsAfterLoss(), 'Nothing came back after the loss');
+
+            Database::close();
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            self::assertSame(0, self::requestRows(), 'The writes went with the link');
+        } finally {
+            self::releaseWhatTheCaseLeft();
+        }
+    }
+
+    /**
+     * A level that loses its connection while it rolls back plays its whole journal before the
+     * levels under it fall: a step that closes the connection does not run the parent's steps in
+     * the middle of the child's. The parent stands as failed until its own rollback closes it.
+     *
+     * @throws HilosException When a query or the reconnect fails
+     */
+    public function testARollingBackLevelPlaysItsWholeJournalBeforeTheLevelsUnderItFall(): void
+    {
+        $steps = [];
+        Database::transactionStartNestable();
+        try {
+            Database::sql('SELECT 1');
+            Database::onRollback(static function () use (&$steps): void {
+                $steps[] = 'P';
+            });
+            Database::transactionStartNestable();
+            Database::sql('SELECT 1');
+            Database::onRollback(static function () use (&$steps): void {
+                $steps[] = 'C1';
+            });
+            Database::onRollback(static function () use (&$steps): void {
+                $steps[] = 'C2';
+                Database::close();
+            });
+            try {
+                Database::transactionRollback();
+                self::fail('The rollback of the child reports the connection its step closed');
+            } catch (DatabaseConnectionException $failure) {
+                self::assertStringStartsWith('Not connected', $failure->getMessage());
+            }
+
+            self::assertSame(['C2', 'C1', 'P'], $steps, 'The child plays its whole journal before its parent falls');
+            try {
+                Database::transactionCommit();
+                self::fail('The parent fell with the connection, and its commit is refused');
+            } catch (TransactionNotOpenException) {
+                // The parent stands as failed until the rollback below closes it
+            }
+            Database::transactionRollback();
+            self::assertFalse(Database::hasOpenTransactions(), 'The rollback closed the failed parent');
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+        } finally {
+            self::releaseWhatTheCaseLeft();
+        }
     }
 
     /**
@@ -1384,6 +1580,22 @@ final class DatabaseTransactionIntegrationTest extends HilosSessionIntegrationTe
             Database::close(self::KILLER_INDEX);
             Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
         }
+    }
+
+    /**
+     * Rolls back every level a case left on a stack and opens a fresh session on the primary index.
+     *
+     * A case whose rollback step misbehaves, or whose session was closed or killed, can end with a
+     * level a step opened, a failed level, or no live session; none of it may reach the next case,
+     * and the stub tables are dropped over this session.
+     *
+     * @throws HilosException When the reconnect fails
+     */
+    private static function releaseWhatTheCaseLeft(): void
+    {
+        Database::handlerEnd();
+        Database::close();
+        Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 }
 

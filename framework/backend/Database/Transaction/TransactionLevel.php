@@ -28,6 +28,17 @@ use Hilos\Runtime\Snapshot\RtVersionTransaction;
  * connection — BEGIN for the outermost, SAVEPOINT for a nested one — so a transaction that
  * touched only the runtime never needs a connection at all.
  *
+ * An opened level remembers the number of the connection's session its BEGIN or SAVEPOINT
+ * stood on. The connection moves its own number whenever its session ends or is replaced, so a
+ * level whose number no longer matches the connection's belongs to a session that is gone.
+ *
+ * A rollback marks the level as rolling back and leaves it on the stack until its journal has
+ * run and its SQL is rolled back, so the level owns its connection through its own rollback:
+ * once the transaction's BEGIN reached the server the connection is neither reopened nor replaced, a
+ * rollback step neither starts nor ends a transaction on it, and the levels under it fall to a
+ * lost link only after its whole journal. The stack's readers see the level under it as the
+ * innermost one.
+ *
  * A level whose commit failed is marked failed rather than removed: the caller's own
  * rollback closes it, and removing it early would hand that rollback to the parent level.
  */
@@ -45,9 +56,13 @@ final class TransactionLevel
     /** @var array<int, RtVersionTransaction> Prepared selectors by retained store identity, never a row/history list */
     private array $runtime = [];
 
-    private bool $opened = false;
+    /** Number of the connection's session the level's BEGIN or SAVEPOINT stood on; null until it reaches the server */
+    private ?int $session = null;
 
     private bool $failed = false;
+
+    /** Whether the rollback of this level is running: its journal and its SQL are not finished, and it still stands on the stack */
+    private bool $rollingBack = false;
 
     /**
      * @param bool $nestable Whether this level allows another level to start inside it
@@ -175,10 +190,12 @@ final class TransactionLevel
 
     /**
      * Marks the MySQL part of the level as open: BEGIN sent for the outermost, SAVEPOINT for a nested one.
+     *
+     * @param int $session Number of the connection's session the statement stood on
      */
-    public function markOpened(): void
+    public function markOpened(int $session): void
     {
-        $this->opened = true;
+        $this->session = $session;
     }
 
     /**
@@ -186,7 +203,15 @@ final class TransactionLevel
      */
     public function isOpened(): bool
     {
-        return $this->opened;
+        return $this->session !== null;
+    }
+
+    /**
+     * @return ?int Number of the connection's session the level opened on, or null before it reached the server
+     */
+    public function session(): ?int
+    {
+        return $this->session;
     }
 
     /**
@@ -203,5 +228,24 @@ final class TransactionLevel
     public function isFailed(): bool
     {
         return $this->failed;
+    }
+
+    /**
+     * Marks the level as one whose rollback has begun and is not finished.
+     *
+     * The level keeps its place on the stack, and with it the connection, until its journal has
+     * run and its SQL is rolled back; the mark never comes off, the level leaves the stack instead.
+     */
+    public function markRollingBack(): void
+    {
+        $this->rollingBack = true;
+    }
+
+    /**
+     * @return bool Whether the rollback of this level is running
+     */
+    public function isRollingBack(): bool
+    {
+        return $this->rollingBack;
     }
 }
