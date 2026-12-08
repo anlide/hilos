@@ -22,9 +22,9 @@ php scripts/run-test-suite.php --list         the plan, without running it
 ```
 
 A target is a step id or a tag, and whatever it selects pulls its dependencies in.
-Steps run **concurrently up to a global limit**: the group whose longest member is
-longest goes first and, inside a group, the shortest step first — by the steps' own
-hinted durations, not by the chain waiting behind them
+Steps run **concurrently up to a global limit**: the step that starts the longest
+chain goes first — its own hinted duration, or its whole group's, plus the longest
+chain waiting behind it — and, inside a group, the shortest step first
 ([`scripts/launch-order.php`](../../../scripts/launch-order.php)). The limit is sized
 from the machine ([`scripts/lane-count.php`](../../../scripts/lane-count.php)): a
 lane per two cores, less one lane left to the machine itself, never more than one

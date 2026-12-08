@@ -40,10 +40,10 @@ require_once __DIR__ . '/framework-pieces.php';
  *            refreshed the eleven fleet steps from snapshot seconds in full run
  *            2550, 2026-11-16, n=1, rounded to 5 s. These are not kept current:
  *            specs land every day and move them. A scheduling
- *            HINT only, and a narrow one (`scripts/launch-order.php`): of the steps
- *            ready to go, the group whose longest member is longest goes first, its
- *            shortest step ahead of the rest, and nothing here looks at the work
- *            waiting behind a step. A stale number costs wall clock, never
+ *            HINT only (`scripts/launch-order.php`): of the steps ready to go, the
+ *            one that starts the longest chain goes first — its own seconds, or its
+ *            group's, plus the longest chain waiting behind it — and inside a group
+ *            the shortest step goes ahead of the rest. A stale number costs wall clock, never
  *            correctness — and with twelve demos the wall clock is minutes: in run
  *            2361 online-testing-e2e, hinted at 111 s for 500 s of work, started at
  *            18m30s and pushed its cluster browser step to the end of the run.
@@ -78,6 +78,12 @@ require_once __DIR__ . '/framework-pieces.php';
  * 18m28s and online-testing-e2e at 18m30s, both ranked late on hints far below their
  * work, and its last step ended at 28m42s. The lane count is still no lever: fifteen lanes
  * ran the box out of CPU (2026-10-02).
+ *
+ * Green full runs 3425…3451 (2026-12-05…08) at seven lanes took 41.8 minutes at the median.
+ * The steps add up to 36.7 minutes per lane. The gap was mostly a tail: the order ranked each
+ * step by its own hint, so ecommerce-shop-e2e started last and its cluster browser step ran
+ * alone for the last 2.5 minutes of every run. Since 2026-12-08 the order ranks by the chain
+ * behind a step (`scripts/launch-order.php` has the replay).
  *
  * THE FRAMEWORK SUITE IN PIECES (HIL-1328). The unit suite runs beside four
  * integration pieces, each using its own database in one MariaDB container. A
