@@ -40,22 +40,28 @@ trait PeerResendWindowScenario
     /**
      * @param ScriptedPeerPipe $pipe Working connection to fill
      * @param string $peer Receiving node
-     * @return list<string> Row ids held on the pipe after the sending socket drained its full window
+     * @param bool $holdReceipts Let the receiver read each row while its cumulative acknowledgements stay in flight
+     * @return list<string> Unacknowledged row ids after the sending socket drained its full window
      */
-    private function fillResendWindow(ScriptedPeerPipe $pipe, string $peer): array
+    private function fillResendWindow(ScriptedPeerPipe $pipe, string $peer, bool $holdReceipts = false): array
     {
-        $pipe->hold('a');
-        $server = $this->network->server('a');
-        $writer = $this->session('a', $peer)->link();
+        $source = $pipe->endFor($peer)->verifiedPeerName();
+        $pipe->hold($holdReceipts ? $peer : $source);
+        $server = $this->network->server($source);
+        $writer = $this->session($source, $peer)->link();
         $ids = [];
         $remaining = PeerSession::RESEND_LIMIT_BYTES;
         while ($remaining > 0) {
             $id = (string)count($ids);
             $size = min($remaining, self::WINDOW_PART_BYTES);
-            $padding = $size - strlen($this->fact($id, '')->toJson());
-            $frame = $this->fact($id, str_repeat('x', $padding));
-            self::assertTrue($this->network->within('a', static fn () => $server->sendToNode($peer, $frame)));
-            $this->network->within('a', $writer->write(...));
+            $padding = $size - strlen($this->fact($id, '', $source)->toJson());
+            $frame = $this->fact($id, str_repeat('x', $padding), $source);
+            self::assertTrue($this->network->within($source, static fn () => $server->sendToNode($peer, $frame)));
+            if ($holdReceipts) {
+                $this->network->run();
+            } else {
+                $this->network->within($source, $writer->write(...));
+            }
             self::assertFalse($writer->shouldClose());
             self::assertFalse($writer->hasPendingWrite());
             $ids[] = $id;

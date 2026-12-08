@@ -394,7 +394,7 @@ final class PeerDuplicateLinkTest extends TestCase
     {
         foreach (['a' => 'b', 'b' => 'a'] as $node => $peer) {
             $server = $this->network->server($node);
-            self::assertSame($pipe->endFor($node), $server->uploadLinkToNode($peer)?->getSocket(), "{$node} works on another link");
+            self::assertSame($pipe->endFor($node), $server->uploadSessionToNode($peer)?->writer()?->getSocket(), "{$node} works on another link");
             self::assertCount(1, $server->getClients(), "{$node} still holds the link that lost");
         }
     }

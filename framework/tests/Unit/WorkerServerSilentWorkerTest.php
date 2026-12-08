@@ -2773,8 +2773,9 @@ final class WorkerServerSilentWorkerTest extends TestCase
     #[TestWith(['next', false, false, PlacementState::Placing])]
     #[TestWith(['other', true, false, PlacementState::Placing])]
     #[TestWith(['next', false, false, PlacementState::Started])]
+    #[TestWith([null, false, false, null, true])]
     public function testReplacedPlacementRenewsTheOriginalSignalDemand(
-        ?string $host, bool $replyFirst, bool $onlyHold, ?PlacementState $newAssignment = null,
+        ?string $host, bool $replyFirst, bool $onlyHold, ?PlacementState $newAssignment = null, bool $firstStopped = false,
     ): void
     {
         [$master, $placement, $mesh] = $this->startManagedPolicy(follower: true);
@@ -2797,7 +2798,9 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $node === null ? [] : [$node => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, $revision, [$record])));
         };
-        $view(1, 'other', new PlacementId('leader', 6, 1));
+        if (!$firstStopped) {
+            $view(1, 'other', new PlacementId('leader', 6, 1));
+        }
         [$replacement, $peer] = $this->replaceHostedWorker();
         try {
             $master->dispatch();
@@ -2828,7 +2831,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 }
                 self::assertCount(1, $asks());
                 $mesh->answerRequest($asks()[0], $announcement);
-                self::assertSame('other', $placement->locate('policy', null)->nodeId);
+                self::assertSame($host, $placement->locate('policy', null)->nodeId);
             }
             $master->dispatch();
             if (!$alreadyStarted) {
@@ -2875,6 +2878,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
     #[TestWith(['ahead of view'])]
     #[TestWith(['lost ahead of view'])]
     #[TestWith(['moved after loss'])]
+    #[TestWith(['moved before local Started'])]
     #[TestWith(['announced start'])]
     #[TestWith(['announced request replaced'])]
     #[TestWith(['announced order replaced'])]
@@ -3365,12 +3369,26 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame(['other', 'routed-policy'], $forwarded[2]);
             return;
         }
-        if ($ending === 'moved after loss') {
+        if ($ending === 'moved after loss' || $ending === 'moved before local Started') {
+            $forwarded = [];
+            $master->mesh = $this->createStub(AgentSignalMesh::class);
+            $master->mesh->method('sendSignalToNode')->willReturnCallback(static function (
+                string $node, string $type, ?string $index, SignalDTO $signal,
+            ) use (&$forwarded): bool {
+                $forwarded[] = [$node, $signal->signalName->getName()];
+                return true;
+            });
             $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, 2, [new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 7, 3), workerStarted: true)])));
+            if ($ending === 'moved before local Started') {
+                $mesh->answerRequest($asks()[1], PeerPlacementVerdictDTO::placed('policy', null, 'follower'));
+            }
             $master->dispatch();
             self::assertSame([[1, 'A', 'policy', 'not_delivered', null]], $this->server->outcomes);
+            self::assertSame([['other', 'B']], $forwarded);
+            self::assertSame(0, $master->agentSignalHolds()->getParkedCount());
+            self::assertCount(2, $asks());
             return;
         }
         $this->pump();
@@ -4323,6 +4341,56 @@ final class WorkerServerSilentWorkerTest extends TestCase
             }
             self::assertFalse($holds->hasAgentCandidates('policy:room'));
             self::assertCount($requests, $asks());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    public function testOvertakenSharedStartedWakesTheOriginalIpcDelivery(): void
+    {
+        [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc(ordinaryFirst: true);
+        try {
+            $localOrder = new PlacementId('leader', 7, 2);
+            $older = new PlacementRecord('policy', 'room', 'other', PlacementState::Started,
+                placementId: new PlacementId('leader', 7, 1), workerStarted: true);
+            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
+                new PlacementSnapshot('next', 9, 1, [$older])));
+            $master->dispatch();
+            self::assertCount(1, $asks());
+            self::assertSame([], $this->server->outcomes);
+
+            $mesh->answerRequest($asks()[0][1], PeerPlacementVerdictDTO::placed('policy', 'room', 'next'));
+            self::assertSame('other', $placement->locate('policy', 'room')->nodeId);
+            self::assertFalse($placement->awaitsAnnouncedSignalStart('policy:room', $localOrder));
+            $master->dispatch();
+            self::assertCount(2, $asks());
+            [$leader, $ask] = $asks()[1];
+            self::assertSame('next', $leader);
+            self::assertSame(9, $ask->authorityTerm);
+            self::assertSame([], $this->server->outcomes);
+
+            $order = new PlacementId($leader, $ask->authorityTerm, 1);
+            PlaceRequestFixture::receive($placement, $leader, new PeerPlaceAgentDTO('policy', 'room', $order));
+            $replacement->write();
+            self::assertStringContainsString(AgentStartDTO::MESSAGE_TYPE, socket_read($peer, 8192));
+            socket_write($peer, (new WorkerAgentStartedDTO('policy:room', 'policy', 'room'))->toJson() . "\n");
+            $replacement->read();
+            self::assertTrue($order->equals($placement->confirmedLocalWorkerOrder('policy:room')));
+            $master->dispatch();
+            $replacement->write();
+            $frame = WorkerDTO::factoryWorkerDTO(trim(socket_read($peer, 8192)));
+            self::assertInstanceOf(DaemonAgentMessageDTO::class, $frame);
+            self::assertSame('policy:room', $frame->agentId);
+            self::assertSame('A', $frame->signal->signalName->getName());
+            self::assertSame(1, $frame->deliveryId);
+            self::assertSame(130000, $frame->deadlineAtMs);
+            socket_write($peer, (new WorkerAgentSignalOutcomeDTO($frame->deliveryId, DeliveryOutcome::Done))->toJson() . "\n");
+            $replacement->read();
+            $master->dispatch();
+            self::assertSame([[1, 'A', 'policy:room', 'done', null]], $this->server->outcomes);
+            self::assertFalse($this->server->hasPendingAgentOutcomes());
+            self::assertCount(2, $asks());
         } finally {
             $replacement->close();
             socket_close($peer);

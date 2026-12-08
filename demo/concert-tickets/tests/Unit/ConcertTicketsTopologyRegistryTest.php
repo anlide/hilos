@@ -214,6 +214,7 @@ use Hilos\Files\Image\ImagesAgentDaemon;
 use Hilos\Files\Image\ImageVariant;
 use Hilos\Files\Upload\DTO\UploadCancelActionDTO;
 use Hilos\Files\Upload\DTO\UploadHoldSettleSignalData;
+use Hilos\Files\Upload\DTO\UploadOwnerCheckSignalData;
 use Hilos\Files\Upload\DTO\UploadInitActionDTO;
 use Hilos\Files\Upload\DTO\UploadPublishSignalData;
 use Hilos\Files\Upload\ProfilePhotoUploadTarget;
@@ -789,6 +790,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
                 HilosSignalConstants::HILOS_IMAGE_RENDERED => HilosAgentType::HILOS_FILES_LIBRARY,
                 HilosSignalConstants::HILOS_UPLOAD_PUBLISH => HilosAgentType::HILOS_UPLOADS,
                 HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => HilosAgentType::HILOS_UPLOADS,
+                HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK => HilosAgentType::HILOS_UPLOADS,
                 HilosSignalConstants::HILOS_IMAGE_RENDER => HilosAgentType::HILOS_IMAGES,
                 HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED => HilosAgentType::HILOS_CHANGE_LOG,
                 HilosSignalConstants::CHANGE_LOG_ARCHIVER_PREPARE_BACKUP => HilosAgentType::HILOS_CHANGE_LOG_ARCHIVER,
@@ -1518,6 +1520,7 @@ final class ConcertTicketsTopologyRegistryTest extends TestCase
             HilosSignalConstants::HILOS_IMAGE_RENDERED => ImageRenderedSignalData::class,
             HilosSignalConstants::HILOS_UPLOAD_PUBLISH => UploadPublishSignalData::class,
             HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => UploadHoldSettleSignalData::class,
+            HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK => UploadOwnerCheckSignalData::class,
             HilosSignalConstants::HILOS_IMAGE_RENDER => ImageRenderSignalData::class,
         ] as $signal => $dtoClass) {
             self::assertSame($dtoClass, Hilos::getAgentSignalDtoRoutes()[$signal]);

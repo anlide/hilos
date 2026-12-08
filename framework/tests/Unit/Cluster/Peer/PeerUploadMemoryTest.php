@@ -69,7 +69,7 @@ final class PeerUploadMemoryTest extends TestCase
         self::assertTrue($stream->hasPassed('boot:window:2'));
     }
 
-    public function testAllControlFramesRoundTripWithoutExtraFields(): void
+    public function testAllControlPayloadsRoundTripWithStreamPositionsOutsideTheDto(): void
     {
         foreach ([
             new PeerUploadReserveDTO('boot:link:window', 65536),
@@ -77,7 +77,8 @@ final class PeerUploadMemoryTest extends TestCase
             new PeerUploadAcceptedDTO('boot:link:receipt'),
             new PeerUploadReleaseDTO('boot:link:window', 0),
         ] as $frame) {
-            $parsed = PeerDTO::fromWire($frame->toJson());
+            $wire = ['uploadSeq' => 1, 'uploadAck' => 0] + $frame->toArray();
+            $parsed = PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
             self::assertSame($frame::class, $parsed::class);
             self::assertSame($frame->toArray(), $parsed->toArray());
         }
@@ -181,7 +182,7 @@ final class PeerUploadMemoryTest extends TestCase
     public function testMalformedControlFramesAreTransportRefusals(array $wire): void
     {
         $this->expectException(PeerTransportException::class);
-        PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+        PeerDTO::fromWire(json_encode(['uploadSeq' => 1, 'uploadAck' => 0] + $wire, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
     }
 
     /** @return iterable<string, array{mixed}> Invalid optional envelopes */

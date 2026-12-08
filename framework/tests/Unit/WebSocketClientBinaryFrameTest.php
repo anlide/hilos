@@ -392,6 +392,26 @@ final class WebSocketClientBinaryFrameTest extends TestCase
         }
     }
 
+    public function testSignatureOnlyFragmentKeepsTheGrantItIdentified(): void
+    {
+        $probe = $this->handshakenProbe();
+        $pool = new UploadMemoryPool(8, 'node:boot');
+        $sink = new WebSocketBinaryMemorySink($pool);
+        $probe->setUploadMemoryPoolSink($sink);
+        $this->grantInput($pool, $sink, $probe->acceptKey, 'file', 8);
+        $probe->feed($this->binaryFrame("\x04file", true, false));
+        $sink->getUploadInput($probe->acceptKey)->cancel('file');
+        $this->grantInput($pool, $sink, $probe->acceptKey, 'file', 8);
+        try {
+            $probe->feed($this->binaryFrame('c', true, true, 0));
+            self::fail('A continuation cannot spend the replacement grant');
+        } catch (InvalidFrameException) {
+            self::assertSame([], $sink->receipts);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            self::assertSame(8, $pool->getUsedBytes());
+        }
+    }
+
     /** @return iterable<string, array{bool}> Incomplete physical frame and complete fragment */
     public static function retainedInputCases(): iterable
     {

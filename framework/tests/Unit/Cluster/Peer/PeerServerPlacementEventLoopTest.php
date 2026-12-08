@@ -10,6 +10,7 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\PeerWriteLane;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -98,7 +99,7 @@ final class PeerServerPlacementEventLoopTest extends TestCase
         );
         $link->attachEventLoop($this->loop, static function (): void {});
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($this->server, $link);
-        $link->sendEncodedFrame(str_repeat('x', 1024 * 1024));
+        $link->sendEncodedFrame(str_repeat('x', 1024 * 1024), PeerWriteLane::Unguaranteed);
         $this->server->prepareShutdown();
         $this->server->attachEventLoop($this->loop);
         $this->assertNotNull($timer->handle, 'Preparation cannot detach a deadline the old placement pass still owed');

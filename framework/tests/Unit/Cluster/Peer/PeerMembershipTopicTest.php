@@ -36,6 +36,7 @@ use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -77,7 +78,6 @@ use Hilos\Runtime\Stream\RtSyncStreamEncoder;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
-use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\TruthSource\RtNodeSourceMap;
 use Hilos\TruthSource\RtReplicaOriginMap;
 use Hilos\Runtime\View\Context\RtContext;
@@ -115,17 +115,19 @@ final class PeerMembershipTopicTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
         foreach (['a' => 'b', 'b' => 'a'] as $owner => $receiver) {
-            $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames($owner));
+            $numbered = array_filter($pipe->deliveredFrames($owner), static fn (string $line): bool =>
+                isset(json_decode($line, true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE]));
+            $frames = array_map(PeerDTO::fromWire(...), array_values($numbered));
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+            self::assertSame(1, $frames[0]->version);
+            self::assertSame([$owner], array_column($frames[0]->picture->nodes, 'nodeId'));
             self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[1]);
+            self::assertSame(PeerTopicName::Freeze, $frames[1]->topic);
             self::assertSame(1, $frames[1]->version);
-            self::assertSame([$owner], array_column($frames[1]->picture->nodes, 'nodeId'));
-            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[2]);
-            self::assertSame(PeerTopicName::Freeze, $frames[2]->topic);
-            self::assertSame(1, $frames[2]->version);
-            self::assertEquals(new FreezePicture(null, null), $frames[2]->picture);
-            self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[3]);
-            self::assertSame(2, $frames[3]->version);
-            self::assertSame($receiver, $frames[3]->change->value->nodeId);
+            self::assertEquals(new FreezePicture(null, null), $frames[1]->picture);
+            self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
+            self::assertSame(2, $frames[2]->version);
+            self::assertSame($receiver, $frames[2]->change->value->nodeId);
             self::assertTrue($this->copy($receiver, $owner)->fresh);
             self::assertSame(2, $this->copy($receiver, $owner)->version);
         }
@@ -334,19 +336,19 @@ final class PeerMembershipTopicTest extends TestCase
     }
 
     /**
-     * @param bool $creditFails Whether another callback in the same RT turn raises first
+     * @param bool $cut Whether the full session is between writers at admission
      * @param bool $entropyFails Whether the closing stream encounters an entropy refusal
      */
     #[TestWith([false, false], 'stream close')]
-    #[TestWith([true, false], 'earlier credit failure')]
+    #[TestWith([true, false], 'stream close between writers')]
     #[TestWith([false, true], 'entropy at stream close')]
-    #[TestWith([true, true], 'credit failure before entropy at stream close')]
-    public function testDeferredLeadershipClaimEndsTheFullSlaveSession(bool $creditFails, bool $entropyFails): void
+    #[TestWith([true, true], 'entropy between writers')]
+    public function testLeadershipClaimImmediatelyEndsTheFullSlaveSession(bool $cut, bool $entropyFails): void
     {
         $close = $entropyFails ? new RandomException('Entropy unavailable') : new PeerTransportException('Stream wake failed');
         $observer = $this->createMock(LeadershipObserver::class);
-        $observer->expects(self::once())->method('onBecameLeader')->with(1);
-        [$coordinator, $surviving, $slave] = $this->campaignWithSlave($observer, $close);
+        $observer->expects($entropyFails ? self::never() : self::once())->method('onBecameLeader')->with(1);
+        [$coordinator, $surviving, $slave, $slavePipe] = $this->campaignWithSlave($observer, $close);
         $copy = $this->copy('a', 's');
         $server = $this->network->server('a');
         $sink = $this->createMock(ContainedFailureSink::class);
@@ -355,35 +357,34 @@ final class PeerMembershipTopicTest extends TestCase
                 && $report->address === $server->getServerName() && $report->failure === $close),
         );
         $server->setContainedFailureSink($sink);
-        $credit = new PeerTransportException('Credit callback failed');
-        $this->network->within('a', function () use ($coordinator, $slave, $creditFails, $entropyFails, $credit, $close): void {
+        $this->network->within('a', function () use ($slave, $slavePipe): void {
             $stream = $slave->rtSyncStream();
             $stream->send(new RtSyncCreatedSignalData('orders', 'row', ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
             while ($stream->pump(new RtWorkBudget())) {
-            }
-            if ($creditFails) {
-                $stream->writeInTurn(static fn () => throw $credit);
             }
             $fact = $this->fact('window');
             $packed = str_pad($fact->toJson(), PeerSession::RESEND_LIMIT_BYTES);
             self::assertSame(PeerSendAdmission::Accepted, $slave->session->send($packed, $fact->getType()));
             self::assertSame(PeerSendAdmission::Accepted, $slave->session->send($packed, $fact->getType()));
-            $position = $slave->session->nextPosition();
-            $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
-            self::assertSame($position, $slave->session->nextPosition());
-            self::assertNull($slave->session->endReason());
-            self::assertTrue($coordinator->amLeader());
-
-            $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
-            $expected = $entropyFails ? $close : ($creditFails ? $credit : null);
-            try {
-                while ($stream->pump(new RtWorkBudget())) {
-                }
-                self::assertNull($expected);
-            } catch (PeerTransportException | RandomException $failure) {
-                self::assertSame($expected, $failure);
+            $slavePipe->hold('a');
+            while ($slave->link()->hasPendingWrite()) {
+                $slave->link()->write();
             }
         });
+        if ($cut) {
+            $slavePipe->cut();
+            $this->network->run();
+        }
+        self::assertSame($cut, $slave->writer() === null);
+        self::assertNull($slave->session->endReason());
+        self::assertTrue($slave->rtSyncStream()->isWriting());
+        try {
+            $this->network->within('a', static fn () => $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b')));
+            self::assertFalse($entropyFails);
+        } catch (RandomException $fatal) {
+            self::assertTrue($entropyFails);
+            self::assertSame($close, $fatal);
+        }
         self::assertSame(PeerSessionEndReason::ResendBufferFull, $slave->session->endReason());
         self::assertFalse($copy->fresh);
         $this->network->run();
@@ -439,7 +440,7 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertSame(5, $welcome->knownTerm);
     }
 
-    public function testReturningLeadersFreezeIntentFollowsItsQueuedClaim(): void
+    public function testReturningLeadersClaimPrecedesItsFreezeIntentDuringAnRtWrite(): void
     {
         $this->startSlave();
         $server = $this->network->server('a');
@@ -460,7 +461,7 @@ final class PeerMembershipTopicTest extends TestCase
             self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
         });
         $this->network->run();
-        self::assertNull($this->network->within('s', $slave->leaderNodeId(...)));
+        self::assertSame('a', $this->network->within('s', $slave->leaderNodeId(...)));
         $pipe->release('s');
         $this->network->run();
         self::assertSame('a', $this->network->within('s', $slave->leaderNodeId(...)));
@@ -881,7 +882,7 @@ final class PeerMembershipTopicTest extends TestCase
     /**
      * @param LeadershipObserver $observer Leader duties when B's vote arrives
      * @param PeerTransportException|RandomException $close Failure of the slave stream's wake at session end
-     * @return array{ClusterCoordinator, ScriptedPeerPipe, PeerNodeSession} Candidate A, link to voter B and exact slave session
+     * @return array{ClusterCoordinator, ScriptedPeerPipe, PeerNodeSession, ScriptedPeerPipe} Candidate A, voter link, slave session and its pipe
      */
     private function campaignWithSlave(LeadershipObserver $observer, PeerTransportException|RandomException $close): array
     {
@@ -892,7 +893,7 @@ final class PeerMembershipTopicTest extends TestCase
             }
         });
         $this->network->addNode('s', NodeRole::Slave);
-        $this->network->link('a', 's');
+        $slavePipe = $this->network->link('a', 's', PeerSession::RESEND_LIMIT_BYTES + self::WINDOW_PART_BYTES);
         $this->network->run();
         $surviving = $this->network->link('a', 'b');
         $this->network->run();
@@ -904,7 +905,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         $slave = $this->session('a', 's');
         $this->beginSlaveSnapshot($slave);
-        return [$coordinator, $surviving, $slave];
+        return [$coordinator, $surviving, $slave, $slavePipe];
     }
 
     /**

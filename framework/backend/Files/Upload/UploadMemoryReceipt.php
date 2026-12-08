@@ -18,12 +18,14 @@ final readonly class UploadMemoryReceipt
      * @param array<string, int> $reservationBytes Raw bytes taken from each published window
      * @param ?string $channel Destination incarnation, or null while retained by the master
      * @param int $byteCount Raw bytes retained, independent of encoded transport size
+     * @param ?UploadMemoryCreditDemand $source Issuing demand throughout browser admission and delivery
      */
     public function __construct(
         public string $id,
         public array $reservationBytes,
         public ?string $channel,
         public int $byteCount,
+        public ?UploadMemoryCreditDemand $source = null,
     ) {
     }
 }

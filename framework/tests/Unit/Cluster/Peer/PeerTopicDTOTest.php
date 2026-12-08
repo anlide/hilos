@@ -106,7 +106,7 @@ final class PeerTopicDTOTest extends TestCase
                 $frame->frameDelivery(),
             );
             self::assertTrue($frame->frameDelivery()->isNumbered());
-            self::assertTrue(PeerLink::readsBehindRtWrites($frame));
+            self::assertFalse(PeerLink::readsBehindRtWrites($frame));
         }
     }
 

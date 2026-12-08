@@ -22,6 +22,7 @@ use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
+use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Hilos;
 use Hilos\HilosException;
@@ -47,6 +48,7 @@ use Hilos\Database\ReHydrateRound;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Files\Upload\UploadMemoryPoolSink;
 use Hilos\Files\Upload\UploadMemoryDeliverySink;
+use Hilos\Files\Upload\UploadWorkerWrite;
 use Hilos\Log\LogWriteLevelApplier;
 use Hilos\ProtectedMode\ProtectedModeEntryGate;
 use Hilos\Runtime\RtStaleness;
@@ -116,6 +118,7 @@ use Hilos\Socket\Worker\DTO\WorkerTestOrmForgottenDTO;
 use LogicException as NativeLogicException;
 use SplQueue;
 use Throwable;
+use WeakMap;
 use WeakReference;
 
 /**
@@ -261,6 +264,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
     /** @var ?SplQueue<WorkerWritePermission> Unstarted IPC lines that still need admission at write */
     private ?SplQueue $writePermissions = null;
+
+    /** @var ?WeakMap<Closure, Closure(): void> First-byte outcomes keyed by the exact upload line's admission */
+    private ?WeakMap $uploadStarts = null;
 
     /** Framework-first: only this master and this physical link observe the transport's first byte. */
     private ?WorkerAgentDeliveries $agentDeliveries = null;
@@ -1657,7 +1663,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
     }
 
-    /** @return string Runnable IPC prefix ending before the next independently guarded line */
+    /**
+     * The upload's first-byte check can raise {@see RtActionsStateCollectionNullException} for a missing collection
+     * or {@see RtCollectionNotReadableException} for an unreadable declaration. Both reach the caller of {@see AbstractClient::write()}.
+     *
+     * @return string Runnable IPC prefix ending before the next independently guarded line
+     */
     protected function bytesToWrite(): string
     {
         if ($this->writePermissions === null) {
@@ -1704,10 +1715,16 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             }
         } finally {
             $startedThrough = $this->writePosition + max($written, $retained);
-            while ($this->writePermissions !== null && $this->writePermissions->bottom()->offset < $startedThrough) {
-                $this->forgetWritePermission();
-            }
             $this->writePosition = $written === strlen($this->writeBuffer) ? 0 : $end;
+            while ($this->writePermissions !== null && $this->writePermissions->bottom()->offset < $startedThrough) {
+                $line = $this->writePermissions->bottom();
+                $started = $this->uploadStarts[$line->permitted] ?? null;
+                if ($started !== null && $line->offset >= $end) {
+                    break;
+                }
+                $this->forgetWritePermission();
+                $started?->__invoke();
+            }
         }
     }
 
@@ -1798,6 +1815,18 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function sendInTurn(string $message, ?string $agentId = null, ?Closure $permitted = null): void
     {
         $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted));
+    }
+
+    /**
+     * @param string $message Serialized upload IPC line without its delimiter
+     * @param string $agentId Actual destination
+     * @param UploadWorkerWrite $upload Admission shared by the RT turn and the byte writer
+     */
+    public function sendUploadInTurn(string $message, string $agentId, UploadWorkerWrite $upload): void
+    {
+        $this->uploadStarts ??= new WeakMap();
+        $this->uploadStarts[$upload->permitted] = $upload->started;
+        $this->sendInTurn($message, $agentId, $upload->permitted);
     }
 
     /**
@@ -2443,7 +2472,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         $wasBusy = $this->busy() !== null;
         $this->silence->closed();
-        // EOF frees the transport queues. Upload receipts still wait for process exit.
+        // A started upload still needs process exit. A retired RT turn keeps its unwritten copy until cleanup.
         $this->discardUploadBuffers();
         if ($wasBusy) {
             $this->workerServer->noteWorkerBusyChanged($this);

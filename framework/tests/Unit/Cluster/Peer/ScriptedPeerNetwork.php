@@ -43,20 +43,26 @@ final class ScriptedPeerNetwork
     private array $events = [];
     private bool $closed = false;
 
-    /** @param int $readBufferBytes Bytes a scripted peer can read in one turn */
-    public function __construct(int $readBufferBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES)
+    /**
+     * @param int $readBufferBytes Bytes a scripted peer can read in one turn
+     * @param bool $useConfiguredLiveness Keep the configured keepalive and session deadlines for timer scenarios
+     */
+    public function __construct(int $readBufferBytes = ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES, bool $useConfiguredLiveness = false)
     {
         $this->previousEnv = Hilos::$env;
         $this->previousCluster = Hilos::$cluster;
         $this->previousRouter = Hilos::$sr;
         $this->previousRt = Hilos::$rt;
         Hilos::$env = new EnvAccessor();
-        foreach ([
+        $settings = [
             'SOCKET_READ_BUFFER_SIZE' => (string)$readBufferBytes,
             'CLUSTER_ENABLED' => 'true',
-            'CLUSTER_LINK_KEEPALIVE_INTERVAL_MS' => '60000',
-            'CLUSTER_LINK_TIMEOUT_MS' => '60000',
-        ] as $key => $value) {
+        ];
+        if (!$useConfiguredLiveness) {
+            $settings['CLUSTER_LINK_KEEPALIVE_INTERVAL_MS'] = '60000';
+            $settings['CLUSTER_LINK_TIMEOUT_MS'] = '60000';
+        }
+        foreach ($settings as $key => $value) {
             $this->previousSettings[$key] = getenv($key);
             putenv($key . '=' . $value);
         }

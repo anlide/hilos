@@ -2726,6 +2726,12 @@ final class HilosSignalConstants
      */
     public const string HILOS_UPLOAD_STATE = 'hilos_upload_state';
 
+    /** Socket master → uploads worker: check one exact declaration. */
+    public const string HILOS_UPLOAD_OWNER_CHECK = 'hilos_upload_owner_check';
+
+    /** Uploads worker → socket master: the outcome of that read. */
+    public const string HILOS_UPLOAD_OWNER_CHECK_RESULT = 'hilos_upload_owner_check_result';
+
     /** @var string Cumulative raw-byte permission from the master upload ledger */
     public const string HILOS_UPLOAD_CREDIT = 'hilos_upload_credit';
 

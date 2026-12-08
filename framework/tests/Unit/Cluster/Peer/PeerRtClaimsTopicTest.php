@@ -38,6 +38,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\RtClaimSink;
 use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
@@ -1831,7 +1832,7 @@ final class PeerRtClaimsTopicTest extends TestCase
             $leader->request('a', $restart, static function (): void {});
             self::assertTrue($held->waitsInTurn('first'));
             self::assertTrue($held->waitsInTurn('other:2'));
-            self::assertSame($before, $held->session->counters()->sent);
+            self::assertSame($before + 1, $held->session->counters()->sent);
         });
 
         $resumed = $this->network->link('a', 'b');
@@ -1848,7 +1849,7 @@ final class PeerRtClaimsTopicTest extends TestCase
                 $inOrder[] = $frame->topic;
             }
         }
-        self::assertEquals([PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerTopicName::Membership, PeerTopicName::RtClaimRefusals,
+        self::assertEquals([PeerTopicName::Membership, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerTopicName::RtClaimRefusals,
             PeerTopicName::RtClaimRefusals, $stop, $restart], $inOrder);
     }
 
@@ -2307,13 +2308,18 @@ final class PeerRtClaimsTopicTest extends TestCase
             });
             $position = $held->session->counters()->sent;
             if (!$learnOrder) {
-                $this->network->within('b', static function () use ($placement, $leader, $agent, $order): void {
+                $this->network->within('b', static function () use ($placement, $leader, $agent): void {
                     $placement->onPeerHandshaked('a', $leader->rtClaimRefusalStopRoute('a'));
+                    $leader->sendToNode('a', PeerAgentStatusDTO::started($agent, null, 1));
+                });
+                $this->network->run();
+                $position = $held->session->counters()->sent;
+                $this->network->within('b', static function () use ($placement, $agent, $order): void {
                     $placement->registry()->put(new PlacementRecord($agent, null, 'a', PlacementState::Started, placementId: $order));
                     $placement->restartElsewhere($agent, null, 'a', 'c', direct: true);
                 });
                 $ordinary = $stops->getValue($placement)[$agent];
-                self::assertTrue($held->waitsForPlacementTurn());
+                self::assertTrue($held->waitsInTurn($agent));
                 self::assertSame($position, $held->session->counters()->sent);
             }
             $this->network->within('b', static function () use ($leader, $placement, $refusal, $agent): void {

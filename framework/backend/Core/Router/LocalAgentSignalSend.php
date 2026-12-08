@@ -67,6 +67,12 @@ final class LocalAgentSignalSend
         return ($this->original ?? $this)->origin !== null;
     }
 
+    /** @param WorkerClient $worker Registered IPC expected to have submitted this send */
+    public function cameFrom(WorkerClient $worker): bool
+    {
+        return ($this->original ?? $this)->origin?->get() === $worker;
+    }
+
     /**
      * @param ?string $address Logical agent of the proposed successor, absent for the ordinary cursor
      * @return self Independent offer sharing only the original send's correlation and verdict

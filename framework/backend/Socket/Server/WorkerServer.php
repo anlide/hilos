@@ -77,6 +77,7 @@ use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Constants\TimeConstants;
+use Hilos\Files\Upload\UploadWorkerWrite;
 use Hilos\Files\Upload\UploadMemoryDeliverySink;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsSink;
@@ -4258,9 +4259,14 @@ abstract class WorkerServer extends AbstractServer implements
             if ($lifetime === null || $lifetime->processExited) {
                 throw new FrameworkLogicException('Upload worker delivery needs its registered live process incarnation');
             }
-            $receiptId = $this->uploadMemoryPoolSink->assignUploadFrame($messageDto->signal->data, $workerClient);
-            if ($receiptId !== null) {
-                $messageDto = new DaemonAgentMessageDTO($agentId, $messageDto->signal, $receiptId);
+            $assignment = $this->uploadMemoryPoolSink->assignUploadFrame($messageDto->signal->data, $workerClient,
+                static function (UploadWorkerWrite $upload) use ($workerClient, $agentId, $messageDto): void {
+                    $line = new DaemonAgentMessageDTO($agentId, $messageDto->signal, $upload->receiptId);
+                    $workerClient->sendUploadInTurn($line->toJson(), $agentId, $upload);
+                },
+            );
+            if ($assignment !== null) {
+                return;
             }
         }
 

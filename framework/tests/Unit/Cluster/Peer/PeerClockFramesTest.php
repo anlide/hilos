@@ -15,21 +15,18 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
-use Hilos\Socket\Client\AbstractClient;
-use Hilos\Socket\Transport\PlainSocketTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
-use Socket;
 
 /** Clock frames travel through the shared parser and the real link dispatch. */
 final class PeerClockFramesTest extends TestCase
 {
     private ?EnvAccessor $previousEnv;
 
-    /** @var list<Socket> Handles behind links whose outbound bytes remain buffered */
-    private array $sockets = [];
+    /** @var array<int, ScriptedPeerPipe> Scripted wire for each clock link */
+    private array $pipes = [];
 
     protected function setUp(): void
     {
@@ -39,9 +36,6 @@ final class PeerClockFramesTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach ($this->sockets as $socket) {
-            socket_close($socket);
-        }
         Hilos::$env = $this->previousEnv;
         parent::tearDown();
     }
@@ -182,16 +176,17 @@ final class PeerClockFramesTest extends TestCase
      */
     private function link(PeerServer $server): PeerLink
     {
-        $socket = socket_create(AF_UNIX, SOCK_STREAM, 0);
-        self::assertInstanceOf(Socket::class, $socket);
-        $this->sockets[] = $socket;
-        return new PeerLink(
-            $socket,
+        $pipe = new ScriptedPeerPipe('node-b', 'leader');
+        $end = $pipe->dialerEnd();
+        $link = new PeerLink(
+            $end,
             $server,
             NodeIdentity::of('node-b', 'Node node-b', NodeRole::Slave, []),
             false,
-            new PlainSocketTransport($socket),
+            $end,
         );
+        $this->pipes[spl_object_id($link)] = $pipe;
+        return $link;
     }
 
     /**
@@ -200,6 +195,6 @@ final class PeerClockFramesTest extends TestCase
      */
     private function buffer(PeerLink $link): string
     {
-        return new ReflectionProperty(AbstractClient::class, 'writeBuffer')->getValue($link);
+        return implode("\n", $this->pipes[spl_object_id($link)]->drainWriter($link));
     }
 }

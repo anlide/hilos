@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Collection;
 
+use Closure;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\InvalidStateException;
@@ -14,6 +16,8 @@ use Hilos\Files\Upload\UploadPhase;
 use Hilos\Files\Upload\UploadSnapshotCollection;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\Snapshot\RtPreparedIdentity;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Collection\RtCollectionActionsClassException;
 use Hilos\Runtime\Exception\Collection\RtCollectionPropertyNotFoundException;
@@ -23,6 +27,8 @@ use Hilos\Runtime\State\Item\HilosUpload as StateHilosUpload;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\HilosUploadsActions;
 use Hilos\Runtime\View\Item\HilosUpload;
+use LogicException as NativeLogicException;
+use Throwable;
 
 /**
  * Read-only wrapper around the files connections are sending or have sent (HIL-135).
@@ -56,6 +62,34 @@ final class HilosUploads extends RtCollection
     public function find(string $acceptKey, string $clientUploadId): ?HilosUpload
     {
         return $this[StateHilosUpload::keyFor($acceptKey, $clientUploadId)];
+    }
+
+    /**
+     * @internal The peer reserve has no file key until its first signed portion arrives.
+     * @return Closure(string): ?string Reads one temporary file identity as of this grant, throwing {@see LogicException} on a failed lookup
+     * @throws RtActionsStateCollectionNullException When the upload collection is unavailable
+     * @throws RtCollectionNotReadableException When the collection is unreadable
+     * @throws LogicException When the committed version selector has closed (wraps {@see NativeLogicException})
+     */
+    public function captureDeclarations(): Closure
+    {
+        try {
+            $cut = $this->getStateCollection()->versionCut();
+        } catch (NativeLogicException $failure) {
+            throw new LogicException('Cannot capture the upload declarations for a peer grant', 0, $failure);
+        }
+        return static function (string $file) use ($cut): ?string {
+            if ($cut === null) {
+                return null;
+            }
+            try {
+                $identity = RtRowValues::completed(RtPreparedIdentity::prepare(RtRowValues::fromNative($file)));
+                $row = RtRowValues::completed($cut->find($identity));
+                return $row?->values()->field(StateHilosUpload::tmpIndex)?->toNative();
+            } catch (Throwable $failure) {
+                throw new LogicException('Cannot read the upload declaration held by a peer grant', 0, $failure);
+            }
+        };
     }
 
     /**

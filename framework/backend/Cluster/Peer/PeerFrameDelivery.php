@@ -10,8 +10,8 @@ use Hilos\Socket\DeliveryClass;
 /**
  * A peer frame's delivery declaration from docs/agents/architecture/transport.md.
  *
- * The peer link uses the class and lane to choose numbered control frames. Separate lane
- * scheduling belongs to HIL-2382 and the after-write mark and order groups to HIL-2383.
+ * The session numbers guaranteed control. The writer uses the instance declaration to schedule its lane.
+ * HIL-2383 applies the after-write mark and order groups.
  */
 final readonly class PeerFrameDelivery
 {
@@ -48,5 +48,14 @@ final readonly class PeerFrameDelivery
     public function isNumbered(): bool
     {
         return $this->lane === PeerLane::Control && $this->deliveryClass !== DeliveryClass::Unguaranteed;
+    }
+
+    /** @return PeerWriteLane Writer destination for this declaration */
+    public function writeLane(): PeerWriteLane
+    {
+        if ($this->isNumbered()) {
+            return PeerWriteLane::Control;
+        }
+        return $this->deliveryClass === DeliveryClass::Unguaranteed ? PeerWriteLane::Unguaranteed : PeerWriteLane::Data;
     }
 }

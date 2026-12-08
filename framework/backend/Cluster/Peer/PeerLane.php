@@ -7,8 +7,8 @@ namespace Hilos\Cluster\Peer;
 /**
  * Lane declared by a peer frame in docs/agents/architecture/transport.md.
  *
- * The peer link reads the lane to choose numbered control frames. Separate lane scheduling
- * belongs to HIL-2382.
+ * The session numbers guaranteed control according to the frame's delivery declaration.
+ * The writer schedules control, data and unguaranteed output separately.
  */
 enum PeerLane: string
 {

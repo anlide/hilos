@@ -506,7 +506,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertFalse($first->isCut());
         $names = $this->network->within('a', static fn () => array_column(Hilos::$cluster->registry()->snapshot(), 'name', 'nodeId'));
         self::assertSame('Previous name', $names['b']);
-        self::assertSame($this->endpoint($second, 'a'), $this->network->server('a')->uploadLinkToNode('b'));
+        self::assertSame($this->endpoint($second, 'a'), $this->network->server('a')->uploadSessionToNode('b')?->writer());
 
         $this->network->restart('b', silently: true);
         $membership = $this->network->membership('a');
@@ -515,7 +515,7 @@ final class PeerServerRestartTest extends TestCase
             self::assertSame([], $membership->left, 'The session waits for the node: its new start is what ends it');
             self::assertTrue($second->isCut());
             self::assertFalse($first->isCut());
-            self::assertNull($this->network->server('a')->uploadLinkToNode('b'));
+            self::assertNull($this->network->server('a')->uploadSessionToNode('b')?->writer());
         }
         $atDonorClose = [];
         $first->afterCut(static function () use ($membership, &$atDonorClose): void {
@@ -561,19 +561,19 @@ final class PeerServerRestartTest extends TestCase
             $this->network->within('a', fn () => Hilos::$cluster->registerMembershipObserver($this->network->membership('a')));
         }
         self::assertFalse($old->isCut());
-        self::assertNull($server->uploadLinkToNode('b'));
+        self::assertNull($server->uploadSessionToNode('b')?->writer());
         if ($replace) {
             $preferred = $this->network->link('a', 'b');
             foreach ([['a', 'b'], ['b', 'a'], ['a', 'b'], ['b', 'a']] as [$from, $to]) {
                 $this->relay($preferred, $from, $to);
             }
-            self::assertNull($server->uploadLinkToNode('b'));
+            self::assertNull($server->uploadSessionToNode('b')?->writer());
         }
         $this->network->within('a', $server->onTick(...));
         self::assertTrue($old->isCut());
         if ($replace) {
             $this->network->run();
-            self::assertSame($this->endpoint($preferred, 'a'), $server->uploadLinkToNode('b'));
+            self::assertSame($this->endpoint($preferred, 'a'), $server->uploadSessionToNode('b')?->writer());
             self::assertTrue($fresh->isCut());
         } else {
             self::assertNull($server->sessionClaimFor('b'));
@@ -642,13 +642,13 @@ final class PeerServerRestartTest extends TestCase
         $server = $this->network->server('a');
         $workingPipe = $pipes[array_key_last($pipes)];
         $working = $this->endpoint($workingPipe, 'a');
-        self::assertSame($working, $server->uploadLinkToNode('b'));
+        self::assertSame($working, $server->uploadSessionToNode('b')?->writer());
         foreach (array_slice($pipes, 0, -1) as $old) {
             self::assertTrue($this->endpoint($old, 'a')->isReplaced());
         }
         $ping = new PeerPingDTO('before-close')->toJson();
         for ($frame = 0; $frame < PeerCleanup::STEPS_PER_TURN; ++$frame) {
-            $working->sendEncodedFrame($ping);
+            $working->sendEncodedFrame($ping, PeerPingDTO::delivery()->writeLane());
         }
         $end = $working->uploadOutboundPosition();
         $id = $server->sessionClaimFor('b')->id;
@@ -662,7 +662,7 @@ final class PeerServerRestartTest extends TestCase
         $this->relay($fresh, 'a', 'b');
         $this->relay($fresh, 'b', 'a');
         self::assertNull($server->sessionClaimFor('b'));
-        self::assertNull($server->uploadLinkToNode('b'));
+        self::assertNull($server->uploadSessionToNode('b')?->writer());
         self::assertCount(PeerCleanup::STEPS_PER_TURN, array_filter($pipes, static fn (ScriptedPeerPipe $old) => $old->isCut()));
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame(['b'], $this->network->membership('a')->joined);
@@ -688,7 +688,7 @@ final class PeerServerRestartTest extends TestCase
         $this->network->run();
         self::assertTrue(array_all($pipes, static fn (ScriptedPeerPipe $old) => $old->isCut()));
         self::assertNotSame($id, $server->sessionClaimFor('b')->id);
-        self::assertSame($this->endpoint($fresh, 'a'), $server->uploadLinkToNode('b'));
+        self::assertSame($this->endpoint($fresh, 'a'), $server->uploadSessionToNode('b')?->writer());
         self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
     }
 

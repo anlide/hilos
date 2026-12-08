@@ -227,22 +227,25 @@ final class PeerSessionRtStreamTest extends TestCase
         $first->hold($lost);
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r1', ['step' => 1]);
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r2', ['step' => 2]);
-        $this->send($this->fact('behind'));
+        $this->send($this->fact('independent'));
+        $this->send(new PeerAgentStatusDTO(self::AGENT_TYPE, self::AGENT_INDEX, PlacementState::Started, 3, null));
         $this->network->run();
         $first->cut();
         $this->network->run();
-        self::assertSame($lost === 'a' ? [] : ['rt r1', 'rt r2', 'db behind'], $this->applied);
+        self::assertSame($lost === 'a' ? [] : ['rt r1', 'db independent', 'rt r2'], $this->applied);
 
         $second = $this->network->link('a', 'b');
         $this->network->run();
 
-        self::assertSame(['rt r1', 'rt r2', 'db behind'], $this->applied, 'Each arrives once, the writes ahead of the frame sent behind them');
+        self::assertSame(['rt r1', 'db independent', 'rt r2'], $this->applied);
+        $ordered = [
+            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE,
+        ];
+        $control = static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO || $frame instanceof PeerAgentStatusDTO;
+        self::assertSame($lost === 'a' ? [] : $ordered, $this->order($first, $control));
         self::assertSame(
-            $lost === 'a'
-                ? [PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerDbSyncDTO::MESSAGE_TYPE]
-                // The frame was received and is not sent again; the writes are, their answers having been lost.
-                : [PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE],
-            $this->order($second, static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO),
+            $lost === 'a' ? $ordered : [PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE],
+            $this->order($second, $control),
         );
         $this->assertAnsweredWithoutLoss([$first, $second], 2);
         self::assertSame([], $this->session('b', 'a')->rtSyncStream()->heldRows(HilosSessionRotation::RT_COLLECTION));
@@ -358,11 +361,11 @@ final class PeerSessionRtStreamTest extends TestCase
         $numbered = $sender->session->counters()->sent;
         $this->send($this->fact('ahead'));
         $this->write($stream, self::COLLECTION, 'between', ['step' => 1]);
-        $behind = new PeerPlacementQueryDTO('behind', 1);
+        $behind = new PeerAgentStatusDTO(self::AGENT_TYPE, self::AGENT_INDEX, PlacementState::Started, 3, null);
         $this->send($behind);
-        self::assertSame($numbered + 2, $sender->session->counters()->sent,
-            'The write out whole holds the query back no longer: both frames are numbered');
         $this->network->run();
+        self::assertSame($numbered + 2, $sender->session->counters()->sent,
+            'Once the final part has a physical slot the status takes its numbered position');
         $first->cut();
         $this->network->run();
         self::assertSame([], $this->applied);
@@ -371,9 +374,9 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->network->run();
 
         self::assertSame(
-            [PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerPlacementQueryDTO::MESSAGE_TYPE],
+            [PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE],
             $this->order($second, static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO
-                || ($frame instanceof PeerPlacementQueryDTO && $frame->toJson() === $behind->toJson())),
+                || ($frame instanceof PeerAgentStatusDTO && $frame->toJson() === $behind->toJson())),
             'The write goes back behind the frame numbered before it and ahead of the one numbered after it',
         );
         self::assertSame(['db ahead', 'rt between'], $this->applied);

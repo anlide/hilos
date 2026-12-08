@@ -12,8 +12,9 @@ final readonly class UploadMemoryPeerReceipt
     /**
      * @param UploadMemoryReservationData $envelope Original sender identity and declared raw size
      * @param string $receiptId Receiver's independent pool receipt, surviving peer EOF
+     * @param ?string $file File whose next ordinary mutation waits for processing or final discard of this receipt
      */
-    public function __construct(public UploadMemoryReservationData $envelope, public string $receiptId)
+    public function __construct(public UploadMemoryReservationData $envelope, public string $receiptId, public ?string $file = null)
     {
     }
 }

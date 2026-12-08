@@ -46,6 +46,9 @@ use Hilos\Files\Upload\Check\StorageLimitCheck;
 use Hilos\Files\Upload\DTO\UploadCancelActionDTO;
 use Hilos\Files\Upload\DTO\UploadHoldSettleSignalData;
 use Hilos\Files\Upload\DTO\UploadInitActionDTO;
+use Hilos\Files\Upload\DTO\UploadOwnerCheckResultSignalData;
+use Hilos\Files\Upload\DTO\UploadOwnerCheckSignalData;
+use Hilos\Files\Upload\DTO\UploadInitReplyDTO;
 use Hilos\Files\Upload\DTO\UploadPublishSignalData;
 use Hilos\Files\Upload\DTO\UploadStateSignalData;
 use Hilos\Fs\Exception\DirectoryNotFoundException;
@@ -101,11 +104,12 @@ final class UploadsAgent extends AbstractAgent
     ];
 
     /**
-     * The consumer's publication request and final settlement of held bytes.
+     * Publication, settlement of held bytes and the socket master's addressed declaration check.
      */
     public const array AGENT_SIGNALS = [
         HilosSignalConstants::HILOS_UPLOAD_PUBLISH => UploadPublishSignalData::class,
         HilosSignalConstants::HILOS_UPLOAD_HOLD_SETTLE => UploadHoldSettleSignalData::class,
+        HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK => UploadOwnerCheckSignalData::class,
     ];
 
     /**
@@ -217,7 +221,7 @@ final class UploadsAgent extends AbstractAgent
      * @param string $acceptKey Acting connection accept key
      * @param string $action Owned action name from AGENT_ACTIONS
      * @param ActionPayloadDTO $dto Parsed action payload
-     * @return null Both actions answer with nothing: success is the whole answer
+     * @return ?ActionReplyDTO Internal file identity for a tracked declaration
      * @throws AgentUnknownActionException When the action is not one of the two
      * @throws ValidationException When the declaration is refused, with the sentence the person reads
      * @throws ActionViewModeException When the target is ADMIN and the connection is a viewer of the admin view mode
@@ -229,9 +233,9 @@ final class UploadsAgent extends AbstractAgent
     public function onAgentAction(string $acceptKey, string $action, ActionPayloadDTO $dto): ?ActionReplyDTO
     {
         if ($dto instanceof UploadInitActionDTO) {
-            $this->declare($acceptKey, $dto);
+            $tmpIndex = $this->declare($acceptKey, $dto);
 
-            return null;
+            return $this->currentActionRequestId() === null ? null : new UploadInitReplyDTO($tmpIndex);
         }
 
         if ($dto instanceof UploadCancelActionDTO) {
@@ -294,6 +298,19 @@ final class UploadsAgent extends AbstractAgent
     public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
     {
         switch ($name) {
+            case HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK:
+                $check = $data->data;
+                if (!$check instanceof UploadOwnerCheckSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, UploadOwnerCheckSignalData::class, $check);
+                }
+                $row = Hilos::$rt->hilosUploads->find($check->acceptKey, $check->clientUploadId);
+                if ($row?->staleSince() === null) {
+                    $this->sendToAgent(HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK_RESULT, new UploadOwnerCheckResultSignalData(
+                        $check->attemptId, $row?->tmpIndex === $check->tmpIndex && $row->phase->isReceiving(),
+                    ));
+                }
+                return;
+
             case HilosSignalConstants::HILOS_UPLOAD_PUBLISH:
                 $publish = $data->data;
                 if (!$publish instanceof UploadPublishSignalData) {
@@ -531,13 +548,14 @@ final class UploadsAgent extends AbstractAgent
      *
      * @param string $acceptKey Acting connection accept key
      * @param UploadInitActionDTO $dto Declaration, already in its checked form
+     * @return string Temporary file opened for this declaration
      * @throws ValidationException When the declaration is refused
      * @throws ActionViewModeException When the declared or replaced target is ADMIN and the connection is a viewer of the admin view mode
      * @throws ActionUnauthorizedException When the target's level requires a signed-in connection and it is anonymous
      * @throws ActionForbiddenException When the declared or replaced target is ADMIN and the connection does not act as an admin
      * @throws HilosException Whatever writing the upload row, deleting a replaced file or the administrator lookup raises
      */
-    private function declare(string $acceptKey, UploadInitActionDTO $dto): void
+    private function declare(string $acceptKey, UploadInitActionDTO $dto): string
     {
         $target = $this->targets[$dto->target] ?? throw new ValidationException(self::MESSAGE_NOT_ACCEPTED);
 
@@ -605,6 +623,7 @@ final class UploadsAgent extends AbstractAgent
         $this->hashes[$key] = ContentHash::start();
 
         $this->sendState($acceptKey, UploadStateSignalData::fromUpload($upload));
+        return $tmpIndex;
     }
 
     /**

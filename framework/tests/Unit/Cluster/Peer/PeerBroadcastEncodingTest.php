@@ -1064,13 +1064,10 @@ final class PeerBroadcastEncodingTest extends TestCase
     private function sentTo(array $pair): string
     {
         [$link, $far] = $pair;
-        $link->write();
-        $read = socket_read($far, 65536);
+        $read = PeerTestSession::drainWriter($link, $far);
 
-        if ($read !== false) {
-            $this->peerSession->record($link, $read);
-        }
-        return $read === false ? '' : $read;
+        $this->peerSession->record($link, $read);
+        return $read;
     }
 
     /**

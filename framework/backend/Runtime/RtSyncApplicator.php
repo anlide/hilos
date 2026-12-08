@@ -6,6 +6,7 @@ namespace Hilos\Runtime;
 
 use Generator;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\SourceChangeBus;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
@@ -13,6 +14,7 @@ use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Runtime\State\Item\HilosUpload;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\Row\RtRowRole;
@@ -85,7 +87,12 @@ final class RtSyncApplicator
             return;
         }
 
-        SourceChangeBus::whileApplyingRemote(static function () use ($stateCollection, $state): void {
+        SourceChangeBus::whileApplyingRemote(static function () use ($stateCollection, $state, $data): void {
+            if ($state instanceof HilosUpload) {
+                // A socket may still be waiting for this particular init when its declaration reaches the replica.
+                ExecutionContext::withOrigin($data->origin, $data->originRequestId, static fn () => $stateCollection->add($state));
+                return;
+            }
             $stateCollection->add($state);
         });
     }

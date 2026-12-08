@@ -64,11 +64,12 @@ namespace Hilos\Cluster\Peer;
  * 44 — reader interest becomes a versioned state topic, and an RT snapshot repair carries its own position
  *      in the exchange (HIL-2377).
  * 45 — peer_signal and peer_client_signal can carry the original addressed page admission (HIL-2377).
+ * 46 — the upload family carries uploadSeq and uploadAck and outlives a change of link (HIL-2382).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 45;
+    public const int VERSION = 46;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

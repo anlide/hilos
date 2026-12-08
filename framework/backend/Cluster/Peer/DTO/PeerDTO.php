@@ -14,8 +14,8 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * Thin envelope base for every framed message on the peer channel.
  *
  * Each frame type declares its delivery according to docs/agents/architecture/transport.md.
- * The peer link uses the class and lane to choose numbered control frames. Separate lane
- * scheduling belongs to HIL-2382 and the after-write mark and order groups to HIL-2383.
+ * The peer link uses the instance declaration to number guaranteed control and schedule each frame on its declared lane.
+ * HIL-2383 applies the after-write mark and order groups.
  *
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};

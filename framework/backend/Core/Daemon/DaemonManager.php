@@ -69,6 +69,7 @@ use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
@@ -171,7 +172,6 @@ use Hilos\Files\Upload\UploadMemoryTestDoor;
 use Hilos\Files\Upload\UploadMemoryTestDelivery;
 use Hilos\Files\Upload\DTO\UploadMemoryTestRequest;
 use Hilos\Cluster\Probe\ClusterProbe;
-use Hilos\Files\Upload\UploadPhase;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
@@ -3764,6 +3764,7 @@ abstract class DaemonManager extends BaseManager implements
                 getmypid(),
                 RandomHelper::secureHex(self::UPLOAD_MASTER_ID_BYTES),
             ));
+            $this->uploadMemory->bindOwnerRoster($this->agentManagerDaemon);
             if ($server instanceof WorkerServer || $server instanceof WebSocketServer) {
                 $server->setUploadMemoryPoolSink($this->uploadMemory);
             } elseif ($server instanceof PeerServer) {
@@ -6181,14 +6182,10 @@ abstract class DaemonManager extends BaseManager implements
 
             // Check if client should be closed
             if ($client->shouldClose()) {
-                $server->dropClient($client);
+                AbstractServer::dropClientAfterIo($server, $client);
             }
         } catch (RandomException $exception) {
-            // The connection asked for a secret and the secure source refused, so this
-            // is the node's business and not the connection's: the client is discarded
-            // like any other failed read, and the node stops (see requestEntropyStop()).
-            // Caught ahead of the catch-all below, which would log the refusal and leave
-            // the node serving handshakes it cannot mint secrets for.
+            // Record the first refusal before cleanup, which can run another peer callback.
             $this->requestEntropyStop($exception);
             $this->discardClient($server, $client);
         } catch (Throwable $e) {
@@ -6212,7 +6209,10 @@ abstract class DaemonManager extends BaseManager implements
                 $e
             ));
 
-            $this->discardClient($server, $client);
+            $refusal = $this->discardClient($server, $client);
+            if ($refusal !== null) {
+                $this->requestEntropyStop($refusal);
+            }
         }
     }
 
@@ -6243,19 +6243,22 @@ abstract class DaemonManager extends BaseManager implements
 
     /**
      * Drops a client the manager is done with, through the server's one exit door.
-     * Errors on the way out are ignored - the socket may be gone already, and this runs
-     * on a path that is already handling a failure.
+     * A caller already stopping for an earlier entropy refusal keeps that reason.
      *
      * @param ServerInterface $server Server the client belongs to
      * @param ClientInterface $client Client to discard
+     * @return ?RandomException Entropy refusal during cleanup, if any
      */
-    private function discardClient(ServerInterface $server, ClientInterface $client): void
+    private function discardClient(ServerInterface $server, ClientInterface $client): ?RandomException
     {
         try {
-            $server->dropClient($client);
-        } catch (Throwable $cleanupError) {
-            // Ignore errors during cleanup - socket may be already closed
+            AbstractServer::dropClientAfterIo($server, $client);
+        } catch (RandomException $refusal) {
+            return $refusal;
+        } catch (Throwable) {
+            // An ordinary cleanup failure belongs to the already failed connection.
         }
+        return null;
     }
 
     /**
@@ -6643,6 +6646,22 @@ abstract class DaemonManager extends BaseManager implements
         $dispatch->replaceSignal($signal);
         $this->acceptPageDeliveryControl($dispatch, $signal);
 
+        if ($signal->signalName->getName() === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK_RESULT && $signal->isAgentSend()
+            && $signal->signalSource->getType() === HilosAgentType::HILOS_UPLOADS && $signal->localSend !== null) {
+            $finish = static function (PeerRequestOutcome $result) use ($signal): void {
+                $refusal = $result->reason === null ? null : new DeliveryRefusal($result->reason, $result->until);
+                $signal->localSend->finish(HilosAgentType::HILOS_UPLOADS, $signal->signalName->getName(),
+                    SignalSource::DAEMON, $result->outcome, $refusal);
+                $signal->localSend->endRoute();
+            };
+            if ($this->uploadMemory === null) {
+                $finish(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+            } else {
+                $this->uploadMemory->returnOwnerResult($signal, $finish);
+            }
+            return SignalDispatchPhase::Terminal;
+        }
+
         if ($signal->signalType->getType() === SignalTypeConstants::UPLOAD_CREDIT_REQUEST) {
             if ($signal->signalSource->getSource() === SignalSource::WEBSOCKET
                 && $signal->data instanceof UploadCreditRequestSignalData) {
@@ -6796,12 +6815,29 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
 
-        if ($signal->data instanceof WebSocketSignalData
-            && $signal->data->data instanceof UploadStateSignalData
-            && $signal->data->targetAcceptKey !== null
-            && ($signal->data->data->phase === null || $signal->data->data->phase === UploadPhase::FAILED->value)) {
-            $this->uploadMemory?->cancel($signal->data->targetAcceptKey, $signal->data->data->clientUploadId);
-            $this->uploadMemory?->onUploadsChanged();
+        if ($signal->signalName->getName() === HilosSignalConstants::HILOS_UPLOAD_CANCEL && $signal->data instanceof WebSocketActionSignalDTO
+            && $signal->signalSource->getSource() === SignalSource::WEBSOCKET && $signal->signalType->getType() === SignalTypeConstants::ACTION
+            && $dispatch->clientTarget?->getClient() !== null) {
+            $this->uploadMemory?->rememberCancel($signal->data);
+        }
+        if ($signal->signalName->getName() === HilosSignalConstants::HILOS_UPLOAD_INIT && $signal->data instanceof WebSocketActionSignalDTO
+            && $signal->signalSource->getSource() === SignalSource::WEBSOCKET && $signal->signalType->getType() === SignalTypeConstants::ACTION
+            && $dispatch->clientTarget?->getClient() !== null
+            && (Hilos::appClass()::getAgentActionRoutes()[HilosSignalConstants::HILOS_UPLOAD_INIT] ?? null) === HilosAgentType::HILOS_UPLOADS) {
+            $this->uploadMemory?->getUploadInput($signal->data->acceptKey);
+            if ($this->uploadMemory?->rememberInit($signal->data) === false) {
+                Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                    new SignalName(SignalConstants::ACTION_ERROR), PeerUploadActionReply::refusal($signal->data));
+                return SignalDispatchPhase::Terminal;
+            }
+        }
+        if (in_array($signal->signalName->getName(), [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)
+            && $this->uploadMemory?->observeInitReply($signal) === false) {
+            return SignalDispatchPhase::Terminal;
+        }
+        if ($signal->data instanceof WebSocketSignalData && $signal->data->data instanceof UploadStateSignalData
+            && $this->uploadMemory?->acceptsUploadState($signal) === false) {
+            return SignalDispatchPhase::Terminal;
         }
         return SignalDispatchPhase::Destinations;
     }
@@ -16762,6 +16798,7 @@ abstract class DaemonManager extends BaseManager implements
                 $this->uploadMemory = new UploadMemoryMaster(sprintf('%s:%d:%s',
                     Hilos::$cluster?->localNodeId() ?? StateHilosClusterNode::STANDALONE_NODE_ID,
                     getmypid(), RandomHelper::secureHex(self::UPLOAD_MASTER_ID_BYTES)));
+                $this->uploadMemory->bindOwnerRoster($this->agentManagerDaemon);
                 foreach ($this->servers as $server) {
                     if ($server instanceof WorkerServer) {
                         $server->setUploadMemoryPoolSink($this->uploadMemory);
@@ -16789,7 +16826,7 @@ abstract class DaemonManager extends BaseManager implements
                         }
                     }
                     if (!$started || $destination->nodeId !== $test->targetNodeId
-                        || $this->findPeerServer()?->uploadLinkToNode($test->targetNodeId) === null) {
+                        || $this->findPeerServer()?->uploadSessionToNode($test->targetNodeId) === null) {
                         throw new InvalidFormatException('Upload fixture target has no matching live node');
                     }
                 } elseif (!$destination instanceof AgentDestination || $test->targetNodeId !== $localNodeId

@@ -149,6 +149,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream = $peer[0]->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
+        self::assertTrue($server->sendToNode('follower', $place));
         $query = new PeerPlacementQueryDTO('authority', 8);
         self::assertTrue($server->sendToNode('follower', $query));
         self::assertSame([PeerRtSyncStreamDTO::class], array_map(
@@ -167,11 +169,11 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$query, $stop], $frames);
+        self::assertEquals([$place, $query, $stop], $frames);
     }
 
-    /** The pending RT turn keeps the server draining even while the socket has no bytes. */
-    public function testShutdownWaitsForTheLeavingChangeBehindAnRtWrite(): void
+    /** Shutdown drains the numbered leaving change while the RT stream still awaits credit. */
+    public function testShutdownDrainsTheLeavingChangeWhileAnRtWriteWaitsForCredit(): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -181,25 +183,28 @@ final class ProtectedModePeerFrameTest extends TestCase
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
         $this->protectedModePeerFrames($peer);
         $server->prepareShutdown();
-        self::assertFalse($peer[0]->hasPendingWrite());
+        self::assertTrue($peer[0]->hasPendingWrite());
         self::assertFalse($server->isReadyToShutdown());
+        self::assertEquals([PeerTestMembership::change(3, new MembershipLeaving(null))], $this->protectedModePeerFrames($peer));
+        self::assertTrue($stream->isWriting());
+        self::assertTrue($server->isReadyToShutdown());
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         self::assertFalse($server->isReadyToShutdown());
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
-        self::assertEquals(PeerTestMembership::change(3, new MembershipLeaving(null)), $frames[1]);
+        self::assertCount(1, $frames);
         self::assertTrue($server->isReadyToShutdown());
     }
 
     /**
-     * @param bool $snapshot Whether a snapshot or a change waits behind the RT write
+     * @param bool $snapshot Whether the release is carried by a snapshot or a change
      * @param bool $stopFirst Whether the Stop was issued before the topic frame
      */
     #[TestWith([false, false])]
     #[TestWith([false, true])]
     #[TestWith([true, false])]
     #[TestWith([true, true])]
-    public function testTopicFramesAndStopsKeepTheirOrderBehindRtWrites(bool $snapshot, bool $stopFirst): void
+    public function testTopicFramesPassStopsAndQueriesWaitingForPlacement(bool $snapshot, bool $stopFirst): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -207,6 +212,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream = $peer[0]->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
+        self::assertTrue($server->sendToNode('follower', $place));
         $query = new PeerPlacementQueryDTO('authority', 8);
         $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
         $claim = new MembershipLeadershipClaim(8, false);
@@ -221,12 +228,12 @@ final class ProtectedModePeerFrameTest extends TestCase
         }
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertSame([], $frames);
+        self::assertEquals([$release], $frames);
 
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals($ordered, $frames);
+        self::assertEquals($stopFirst ? [$place, $query, $stop] : [$place, $stop, $query], $frames);
     }
 
     /** @param bool $replaceLink Whether another writer takes over before the pending topic is numbered */
@@ -265,8 +272,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         });
 
         $frames = $this->protectedModePeerFrames($peer);
-        self::assertCount(1, $frames);
+        self::assertCount(2, $frames);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+        self::assertEquals($membership, $frames[1]);
         self::assertSame(1, $admissionChecks);
         if ($replaceLink) {
             $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -276,7 +284,6 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals($membership, array_shift($frames));
         $pass = array_pop($frames);
         self::assertInstanceOf(PeerProtectedModePassDTO::class, $pass);
         self::assertSame('pass-hash', $pass->passHash);

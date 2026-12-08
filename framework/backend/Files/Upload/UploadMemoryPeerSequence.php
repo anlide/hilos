@@ -6,7 +6,7 @@ namespace Hilos\Files\Upload;
 
 use Hilos\Cluster\Exception\PeerTransportException;
 
-/** One ordered ID stream on one live link; stores no per-retired-ID tombstones. */
+/** One ordered ID stream in one node session; stores no per-retired-ID tombstones. */
 final class UploadMemoryPeerSequence
 {
     private ?string $prefix = null;
@@ -15,7 +15,7 @@ final class UploadMemoryPeerSequence
 
     /**
      * @param string $separator Existing minted ID suffix delimiter
-     * @param bool $contiguous Whether this link observes every position in the stream
+     * @param bool $contiguous Whether this session observes every position in the stream
      */
     public function __construct(private readonly string $separator, private readonly bool $contiguous)
     {

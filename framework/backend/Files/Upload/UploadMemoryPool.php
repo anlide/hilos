@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Files\Upload;
 
+use Closure;
 use Hilos\Core\Exception\LogicException;
 
 /**
@@ -192,10 +193,11 @@ final class UploadMemoryPool
 
     /**
      * @param string $receiptId Pending frame covering one or more published windows
+     * @param ?Closure(UploadMemoryReceipt): void $prepare Preflight each identified portion before replacing the pending receipt
      * @return list<UploadMemoryReceipt> One pending portion per window in original byte order
      * @throws LogicException When the receipt is absent or already assigned, or identities are exhausted
      */
-    public function splitPending(string $receiptId): array
+    public function splitPending(string $receiptId, ?Closure $prepare = null): array
     {
         $receipt = $this->receipts[$receiptId] ?? null;
         if ($receipt === null || $receipt->channel !== null) {
@@ -203,7 +205,9 @@ final class UploadMemoryPool
         }
         $parts = [];
         foreach ($receipt->reservationBytes as $reservationId => $bytes) {
-            $parts[] = new UploadMemoryReceipt($this->nextId(), [$reservationId => $bytes], null, $bytes);
+            $part = new UploadMemoryReceipt($this->nextId(), [$reservationId => $bytes], null, $bytes);
+            $prepare?->__invoke($part);
+            $parts[] = $part;
         }
         unset($this->receipts[$receiptId]);
         foreach ($parts as $part) {
@@ -376,10 +380,11 @@ final class UploadMemoryPool
      * Preflight every identity before replacing the pending parts with the first identity.
      *
      * @param list<string> $receiptIds Pending parts in admission order, without duplicates
+     * @param ?UploadMemoryCreditDemand $source Credit retained by the parser throughout this message
      * @return ?UploadMemoryReceipt Combined pending receipt, or null for a message with no raw bytes
      * @throws LogicException When a part is absent, duplicated or already assigned
      */
-    public function coalescePending(array $receiptIds): ?UploadMemoryReceipt
+    public function coalescePending(array $receiptIds, ?UploadMemoryCreditDemand $source = null): ?UploadMemoryReceipt
     {
         if ($receiptIds === []) {
             return null;
@@ -398,7 +403,7 @@ final class UploadMemoryPool
                 $reservationBytes[$reservationId] = ($reservationBytes[$reservationId] ?? 0) + $bytes;
             }
         }
-        $combined = new UploadMemoryReceipt($receiptIds[0], $reservationBytes, null, $byteCount);
+        $combined = new UploadMemoryReceipt($receiptIds[0], $reservationBytes, null, $byteCount, $source);
         foreach ($receiptIds as $receiptId) {
             unset($this->receipts[$receiptId]);
         }

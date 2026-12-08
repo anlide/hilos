@@ -7,12 +7,15 @@ namespace Hilos\Files\Upload;
 /**
  * Error codes an upload fails with after its start, as they travel on the wire (HIL-135).
  *
- * Only the failures the uploads agent itself concludes are named here. A refusal of the
+ * These failures come from the uploads agent or an addressed check of its declaration. A refusal of the
  * declaration is the action's error and carries no code; a check a project adds through
  * {@see AbstractUploadTarget::extraChecks()} brings its own code with its refusal.
  */
 final class UploadFailureCode
 {
+    /** The original declaration stopped accepting data before the socket could send its file. */
+    public const string INTERRUPTED = 'interrupted';
+
     /** More bytes arrived than the declaration named. */
     public const string SIZE_OVERFLOW = 'size_overflow';
 

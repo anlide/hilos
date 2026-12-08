@@ -9,7 +9,7 @@ use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 /** Ordinary wire lines interleaved with numbered runs. One directory entry covers a bounded block of lines. */
 final class PeerMixedLines
 {
-    /** @var array<int, list<int|string>> A string is one line. An integer is run bytes, preceded by a negative count for a multi-frame run. */
+    /** @var array<int, list<int|PeerWriteLane|string>> A lane precedes each line. Run bytes follow a negative count for a multi-frame run. */
     private array $blocks = [];
     /** @var array<int, array{int, int}> Numbered count and ordinary wire bytes before a block */
     private array $starts = [];
@@ -24,10 +24,11 @@ final class PeerMixedLines
 
     /**
      * @param string $line Packed ordinary frame
+     * @param PeerWriteLane $lane Writer destination of this link-local frame
      * @param int $numbered Numbered frames packed before the line
      * @param int $bytes Numbered payload bytes packed before the line
      */
-    public function append(string $line, int $numbered, int $bytes): void
+    public function append(string $line, PeerWriteLane $lane, int $numbered, int $bytes): void
     {
         $block = intdiv($this->count, PeerPayloadSpan::BLOCK_FRAMES);
         $this->starts[$block] ??= [$this->numbered, $this->rawBytes];
@@ -38,6 +39,7 @@ final class PeerMixedLines
         if ($run > 0) {
             $this->blocks[$block][] = $bytes - $this->bytes;
         }
+        $this->blocks[$block][] = $lane;
         $this->blocks[$block][] = $line;
         $this->numbered = $numbered;
         $this->bytes = $bytes;
@@ -70,9 +72,9 @@ final class PeerMixedLines
         $slots = count($block);
         for ($slot = 0; $slot < $slots; ++$slot) {
             $entry = $block[$slot];
-            if (is_string($entry)) {
+            if ($entry instanceof PeerWriteLane) {
                 ++$lines;
-                $raw += strlen($entry) + 1;
+                $raw += strlen($block[++$slot]) + 1;
                 continue;
             }
             $frames = $entry < 0 ? -$entry : 1;
@@ -88,7 +90,7 @@ final class PeerMixedLines
         return [$lines, $raw];
     }
 
-    /** @return array{int, int, string} Positions and payload bytes before the next ordinary line, and that line */
+    /** @return array{int, int, string, PeerWriteLane} Positions and payload bytes before the next line, its JSON and its lane */
     public function peek(): array
     {
         $block = intdiv($this->next, PeerPayloadSpan::BLOCK_FRAMES);
@@ -101,14 +103,15 @@ final class PeerMixedLines
             $this->payloadBytes += $value;
             ++$this->slot;
         }
-        return [$this->before, $this->payloadBytes, $this->blocks[$block][$this->slot]];
+        return [$this->before, $this->payloadBytes, $this->blocks[$block][$this->slot + 1], $this->blocks[$block][$this->slot]];
     }
 
     /** One ordinary line moved to its physical FIFO entry. */
     public function consume(): void
     {
         $block = intdiv($this->next, PeerPayloadSpan::BLOCK_FRAMES);
-        unset($this->blocks[$block][$this->slot++]);
+        unset($this->blocks[$block][$this->slot], $this->blocks[$block][$this->slot + 1]);
+        $this->slot += 2;
         ++$this->next;
         if ($this->next === $this->count || $this->next % PeerPayloadSpan::BLOCK_FRAMES === 0) {
             unset($this->blocks[$block], $this->starts[$block]);

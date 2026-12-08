@@ -10,6 +10,7 @@ use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 use SplQueue;
 use Throwable;
 
@@ -20,6 +21,7 @@ final class PeerSessionOutcomes
     private readonly SplQueue $cursors;
     /** @var list<Closure(PeerSessionEnd, PeerFrameOutcome): void> */
     private array $listeners = [];
+    private ?EventLoop $loop = null;
     private ?ReadyWork $ready = null;
     private bool $running = false;
     private bool $terminal = false;
@@ -39,7 +41,8 @@ final class PeerSessionOutcomes
     public function bind(?EventLoop $loop): void
     {
         $this->ready?->close();
-        $this->ready = $this->terminal ? null : $loop?->createReadyWork($this->advance(...));
+        $this->loop = $this->terminal ? null : $loop;
+        $this->ready = $this->loop?->createReadyWork($this->advance(...));
         if ($this->hasPending()) {
             $this->ready?->markReady();
         }
@@ -65,6 +68,7 @@ final class PeerSessionOutcomes
     /**
      * Spend one shared allowance. A listener may replace the loop or stop the master from inside its callback.
      *
+     * @throws RandomException When an unwritten upload cannot return its refusal
      * @throws LogicException If the packer omitted a numbered position's type
      */
     public function advance(): void
@@ -73,8 +77,14 @@ final class PeerSessionOutcomes
             return;
         }
         $this->running = true;
+        $handle = $this->ready;
         try {
             $this->runPortion();
+        } catch (RandomException $failure) {
+            if ($handle !== null && $this->ready === $handle) {
+                $this->bind($this->loop);
+            }
+            throw $failure;
         } finally {
             $this->running = false;
             if ($this->hasPending()) {
@@ -85,7 +95,10 @@ final class PeerSessionOutcomes
         }
     }
 
-    /** @throws LogicException If a numbered position has no type */
+    /**
+     * @throws LogicException If a numbered position has no type
+     * @throws RandomException After the observers of the failed upload position have been notified
+     */
     private function runPortion(): void
     {
         $handle = $this->ready;
@@ -96,8 +109,13 @@ final class PeerSessionOutcomes
             if ($last) {
                 $this->cursors->dequeue();
             }
+            $failure = null;
             if (!$this->terminal && $reply !== null && $frame->outcome === DeliveryOutcome::NotDelivered) {
-                $reply->reportUnwritten($cursor->end->nodeId, $cursor->leaderId);
+                try {
+                    $reply->reportUnwritten($cursor->end->nodeId, $cursor->leaderId);
+                } catch (RandomException $fatal) {
+                    $failure = $fatal;
+                }
             }
             foreach ($this->listeners as $listener) {
                 if ($this->terminal) {
@@ -105,12 +123,15 @@ final class PeerSessionOutcomes
                 }
                 try {
                     $listener($cursor->end, $frame);
-                } catch (Throwable $failure) {
-                    Logger::warning("Peer session frame outcome listener failed for {$cursor->end->nodeId}: {$failure->getMessage()}");
+                } catch (Throwable $observerFailure) {
+                    Logger::warning("Peer session frame outcome listener failed for {$cursor->end->nodeId}: {$observerFailure->getMessage()}");
                 }
             }
             if ($last) {
                 $cursor->report();
+            }
+            if ($failure !== null) {
+                throw $failure;
             }
         }
     }

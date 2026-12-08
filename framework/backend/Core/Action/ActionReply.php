@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Action;
 
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -17,10 +18,13 @@ use Hilos\Core\Page\Exception\ActionRateLimitedException;
 use Hilos\Core\Page\Exception\ActionUnauthorizedException;
 use Hilos\Core\Page\Exception\ActionViewModeException;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Files\Upload\DTO\UploadInitReplyDTO;
+use Hilos\Files\Upload\UploadsAgent;
 use Hilos\Hilos;
 use Throwable;
 
@@ -161,11 +165,18 @@ final class ActionReply
     ): void {
         $message = $this->pendingSuccessMessage;
         $this->pendingSuccessMessage = null;
-        $this->send(
-            SignalConstants::ACTION_SUCCESS,
-            $acceptKey,
-            new PageActionSuccessSignalData($action, $requestId, $message, $reply?->toArray()),
-        );
+        $data = new PageActionSuccessSignalData($action, $requestId, $message, $reply instanceof UploadInitReplyDTO ? null : $reply?->toArray());
+        if ($reply instanceof UploadInitReplyDTO && $this->host instanceof UploadsAgent && $action === HilosSignalConstants::HILOS_UPLOAD_INIT) {
+            Hilos::$sr->queueSignalEnvelope(new SignalDTO(
+                $this->host->getAgentSignalSource(),
+                new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName(SignalConstants::ACTION_SUCCESS),
+                new WebSocketSignalData($data, targetAcceptKey: $acceptKey),
+                $reply->toArray(),
+            ));
+            return;
+        }
+        $this->send(SignalConstants::ACTION_SUCCESS, $acceptKey, $data);
     }
 
     /**

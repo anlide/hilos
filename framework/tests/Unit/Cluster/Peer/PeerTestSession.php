@@ -13,6 +13,8 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use ReflectionMethod;
+use Socket;
 use Hilos\Socket\DeliveryClass;
 
 /** Session offers and receive positions for tests that drive a peer socket by hand. */
@@ -22,6 +24,25 @@ final class PeerTestSession
     private array $receivedThrough = [];
     /** @var array<string, int> Last outbound position of each simulated peer session */
     private array $sentThrough = [];
+
+    /**
+     * @param PeerLink $link Writer driven by the fixture
+     * @param Socket $far Nonblocking socket that receives its physical write portions
+     * @return string All available bytes, including data admitted as the previous portion drained
+     */
+    public static function drainWriter(PeerLink $link, Socket $far): string
+    {
+        $bytes = '';
+        do {
+            $link->write();
+            $read = socket_read($far, 65536);
+            if ($read === false || $read === '') {
+                break;
+            }
+            $bytes .= $read;
+        } while ($link->hasPendingWrite() || strlen($read) === 65536);
+        return $bytes;
+    }
 
     /**
      * @param PeerLink $link Connection on which the simulated peer writes
@@ -80,6 +101,17 @@ final class PeerTestSession
     {
         $session = $server->sessionClaimFor($nodeId);
         return $session === null ? null : new PeerHandshakeSession($session->id, $this->receivedThrough[$session->id] ?? 0);
+    }
+
+    /**
+     * @param PeerServer $server Server whose handshake agreement is being applied
+     * @param PeerLink $link Already activated fixture endpoint
+     */
+    public static function attach(PeerServer $server, PeerLink $link): void
+    {
+        $node = $link->remoteIdentity()->nodeId;
+        $plan = $server->planAcceptedSession($node, PeerTestStart::SAME, null);
+        new ReflectionMethod($server, 'applySession')->invoke($server, $link, $node, PeerTestStart::SAME, $plan);
     }
 
     /** @return PeerHandshakeSession Fixed identity with an empty receive prefix */

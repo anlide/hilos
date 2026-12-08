@@ -12,7 +12,9 @@ use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
@@ -306,8 +308,8 @@ final class PeerSessionWaitTest extends TestCase
         $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $before = $held->session->counters()->sent;
         $writer->markShouldClose();
-        $addressed = new PeerPlacementQueryDTO('addressed', 1);
-        $broadcast = new PeerPlacementQueryDTO('broadcast', 1);
+        $addressed = new PeerPlaceAgentDTO('addressed', null, new PlacementId('a', 1, 1));
+        $broadcast = new PeerPlaceAgentDTO('broadcast', null, new PlacementId('a', 1, 2));
         self::assertTrue($server->sendToNode('b', $addressed));
         $server->broadcastToNodes($broadcast);
         self::assertTrue($held->waitsForPlacementTurn(), 'Both wait behind the RT write the closing writer never carried');
@@ -327,7 +329,7 @@ final class PeerSessionWaitTest extends TestCase
             $frame = PeerDTO::fromWire($line);
             if ($frame instanceof PeerRtSyncStreamDTO) {
                 $order[] = PeerRtSyncStreamDTO::MESSAGE_TYPE;
-            } elseif ($frame instanceof PeerPlacementQueryDTO && in_array($frame->toJson(), [$addressed->toJson(), $broadcast->toJson()], true)) {
+            } elseif ($frame instanceof PeerPlaceAgentDTO && in_array($frame->toJson(), [$addressed->toJson(), $broadcast->toJson()], true)) {
                 $order[] = $frame->toJson();
                 $positions[] = json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE];
             }
@@ -349,7 +351,7 @@ final class PeerSessionWaitTest extends TestCase
         $before = $held->session->counters()->sent;
         $upload = new PeerSignalDTO('a', 'b', 'reader', null, $this->fact('chunk')->signal, new UploadMemoryReservationData('window', 'chunk', 1));
         self::assertFalse($server->sendToNode('b', new PeerPingDTO('requires-link')));
-        self::assertFalse($server->sendToNode('b', $upload));
+        self::assertTrue($server->sendToNode('b', $upload));
         self::assertSame($before, $held->session->counters()->sent);
         $outcomes = [];
         $server->request('b', new PeerAgentRestartDTO('pending', 'a', 'reader', null, 'b', false),
@@ -361,6 +363,7 @@ final class PeerSessionWaitTest extends TestCase
         self::assertFalse($server->sendToNode('b', $this->fact('ended')));
         $this->network->run();
         self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $outcomes);
+        self::assertFalse($server->sendToNode('b', $upload));
     }
 
     /** @param bool $prepared Whether the placement owner indexed the Stops before the cut */
@@ -477,9 +480,9 @@ final class PeerSessionWaitTest extends TestCase
         $server = $this->network->server('a');
         $old = $this->session('a', 'b');
         $guard = $server->nodeRouteGuard('b');
-        $query = new PeerPlacementQueryDTO('captured', 1);
-        $walk = $server->addressedDelivery('b', function () use ($server, $query, $restart): void {
-            self::assertSame(!$restart, $server->sendToNode('b', $query));
+        $place = new PeerPlaceAgentDTO('captured', null, new PlacementId('a', 1, 1));
+        $walk = $server->addressedDelivery('b', function () use ($server, $place, $restart): void {
+            self::assertSame(!$restart, $server->sendToNode('b', $place));
             self::assertFalse($server->sendToNode('b', new PeerPingDTO('old-slot')));
         });
         $walk->rewind();

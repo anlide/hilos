@@ -1307,6 +1307,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $server->setRtSyncStreamWake(static function (): void {});
         $stream = $held->link()->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $this->network->within('a', static fn () => $server->sendToNode('b', PeerAgentStatusDTO::started('render', '9', 1)));
         $placement = $this->placement(node: 'a');
         $placement->registry()->put(new PlacementRecord('render', '9', 'host', PlacementState::Started));
         $before = $held->session->counters()->sent;

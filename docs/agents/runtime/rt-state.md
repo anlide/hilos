@@ -394,9 +394,9 @@ The restriction on direct membership writes is checked automatically:
 
 A frame written on a link after an RT write goes in its turn behind that write
 when the receiver, acting on the frame, relies on the write being applied there.
-The sender holds the frame until the write's last part is out
-(`RtSyncStreamChannel::writeInTurn()`), and the receiver applies the write before
-it hands the frame on: a master holds such a frame of a worker while its stream
+The sender holds the frame until the write's last part or skip is staged for
+the physical writer (`RtSyncStreamChannel::writeInTurn()`). The receiver
+applies the write before it hands the frame on: a master holds such a frame of a worker while its stream
 reads (`WorkerClient::waitsForRtSyncStream()`), a worker holds such a frame of its
 master the same way (`WorkerManager::nextDaemonMessage()`), and a node queues such
 a frame of another node in its master's effect queue behind the read of the write
@@ -408,6 +408,11 @@ set puts it through the link's one door, `WorkerClient::sendInTurn()` -
 link's own `WorkerClient::sendAgentStart()`, `sendRtStaleness()` and
 `sendNamingAgent()`.
 
+For node-to-node frames, the nine types marked `after: yes` in the
+[transport table](../architecture/transport.md#delivery-class-of-every-message)
+keep this sender-side wait today. The `after` wire field and the receiver's
+hold are still future work.
+
 | What the receiver relies on | Worker → master | Master → worker | Node → node |
 |---|---|---|---|
 | (a) A signal to an agent | an agent's signal | a signal to an agent (`DaemonAgentMessageDTO`) | `PeerSignalDTO`, but the budgeted portion of an upload |
@@ -415,9 +420,16 @@ link's own `WorkerClient::sendAgentStart()`, `sendRtStaleness()` and
 | (c) An answer confirming the work is done | an agent's command reply, the outcome of a cron rule a console asked to fire, the response to a browser's handshake and what goes to the same socket behind it | - | a forwarded command reply (`PeerCommandReplyDTO`), the answer to a node's announcement of what it reads (`PeerSourceInterestAnsweredDTO`), behind the snapshots it owed |
 | (d) A decision that reads RT | an access re-decision of pages - by user, by connection, by session | the relays of those re-decisions | an access re-decision of pages (`PeerPageAccessReassessDTO`) |
 | (e) The freshness the write gave back | - | the thaw of a row (`WorkerRtStalenessMessageDTO` without a moment) | - |
-| Only behind a waiting frame of the same agent | the report of its start or stop | its stop, the answer to its protected-mode entry, the verdict on its re-hydrate announcement | its stop (`PeerStopAgentDTO`), its restart (`PeerAgentRestartDTO`) |
+| Only behind a waiting frame of the same agent | the report of its start or stop | its stop, the answer to its protected-mode entry, the verdict on its re-hydrate announcement | a placement verdict (`PeerRequestOutcomeDTO` carrying `PeerPlacementVerdictDTO`) |
+| Only behind a waiting placement frame | - | - | a placement query (`PeerPlacementQueryDTO`) behind a waiting place, stop or query |
 
-Everything else goes at once on either end, and may reach the other end first:
+At the node, stop and restart also wait behind a frame of the same agent or a
+placement frame already waiting on that connection (place, stop or query).
+Membership topic frames enter control immediately, without waiting behind an
+RT write. A receiver-side hold for the `placement` group is described in the
+transport specification and is still ahead. Everything else goes at once with
+respect to the write-behind rules,
+and may reach the other end first:
 transport control - ping and pong, heartbeat and votes, the clock, membership and a
 node's leave; the stream's own frames - an RT snapshot is an
 operation of the stream, cut when the stream takes it, and so already in its turn;
@@ -428,7 +440,9 @@ node holds; DB sync and re-hydrate; uploads; HTTP replies and the
 answers to browsers, which read no RT - all but the response to a browser's handshake,
 which waits in row (c): the browser acts on it with frames judged against RT, joining
 its groups on a worker that reads who the socket is from its copy of the connection row
-the agent wrote right before the response; the other lifecycle reports, placement queries, cron
+the agent wrote right before the response; the other lifecycle reports,
+placement queries with no earlier placement frame waiting on that connection,
+cron
 and system signals; a row's freeze; and protected mode, which cuts by its own quiesce
 and sync. A reader that must see a write before it acts is told by a signal to its
 agent.
@@ -443,11 +457,12 @@ was written. On the new writer the kept parts and the session's numbered frames 
 out again in the order the old link carried them (`PeerSession::attach()`), and the
 stream goes on where it stood: a write or a snapshot already begun is not begun
 again, and no snapshot is canceled or sent in its stead. A frame waiting behind a
-write not yet out waits in the session's stream, with a writer or without one, and
+write not yet staged waits in the session's stream, with a writer or without one, and
 only the end of the session surrenders it (`PeerServer::onSessionEnded()`). The waits
 for the stream's answers end the same way: neither a replacement nor the close of the
-replaced link ends one. The budgeted portion of an upload keeps its own count of the
-link's bytes.
+replaced link ends one. Upload positions and unacknowledged frames also belong to the
+session; the physical writer releases its byte charge when it removes or drops its
+staged bytes.
 
 The receiving side needs no fence of its own. The replaced connection parses nothing
 more (`PeerLink::markReplaced()`): what it had read and not parsed, and whatever it

@@ -147,7 +147,7 @@ final class PeerReaderRepairTest extends TestCase
         $change = PeerSourceInterestFrames::change($rt, $db, $empty ? 3 : 2);
         // The membership snapshot, freeze snapshot, membership change and interest snapshot take the first four positions in each direction.
         self::assertEquals($empty ? [new PeerSessionAckDTO(5), $change] : [$change], $this->relay($oldA, $oldB));
-        self::assertEquals([$change, new PeerSessionAckDTO($empty ? 6 : 5)], $this->relay($oldB, $oldA));
+        self::assertEquals([new PeerSessionAckDTO($empty ? 6 : 5), $change], $this->relay($oldB, $oldA));
         $oldCursors = [];
         foreach ($queues as $queue) {
             self::assertCount(1, $queue);
@@ -520,8 +520,12 @@ final class PeerReaderRepairTest extends TestCase
             array_push($written, ...$this->take($new[0]));
             $parts = array_values(array_filter([...$before, ...$written], $isPart));
             $last = $parts[array_key_last($parts)]->frame;
-            if ($last->final) {
+            if ($last->final && ($stage === null || $last->sequence === 2)) {
                 break;
+            }
+            if ($last->final) {
+                self::assertTrue($stream->hasWritableFrame(), 'The delta follows the final snapshot part');
+                continue;
             }
             $stream->receive(RtSyncStreamFrame::ack($last->streamId, $last->sequence, $last->part, RtSyncStreamStatus::Next));
         }
@@ -2387,15 +2391,17 @@ final class PeerReaderRepairTest extends TestCase
         self::assertSame([$stream, $stream], $woken, 'The session\'s one stream is woken by the snapshot, then by its new writer');
         $reader->wakeRtSyncStream($stream);
 
-        $part = $snapshot[0]->frame;
-        $expected = [
-            new PeerSessionAckDTO(5),
-            new PeerRtSyncStreamDTO(RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Refused)),
-        ];
+        $expected = [new PeerSessionAckDTO(5)];
         if ($interest === 'keep') {
             $expected[] = new PeerRtSnapshotRequestDTO('node-b', $collection, 1);
         }
         self::assertEquals($expected, $this->take($new[1]));
+        self::assertSame($stream, end($woken), 'Draining control wakes the same session for its RT answer');
+        $reader->wakeRtSyncStream($stream);
+        $part = $snapshot[0]->frame;
+        self::assertEquals([
+            new PeerRtSyncStreamDTO(RtSyncStreamFrame::ack($part->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Refused)),
+        ], $this->take($new[1]));
         if ($interest !== 'keep') {
             self::assertSame(PeerRtSnapshotOutcome::InterestRemoved, $previous->outcome);
             self::assertNull($session->rtSnapshotRepair(1));
@@ -2796,9 +2802,8 @@ final class PeerReaderRepairTest extends TestCase
      */
     private function relay(array $from, array $to): array
     {
-        $from[0]->write();
-        $bytes = socket_read($from[1], 65536);
-        if ($bytes === false) {
+        $bytes = PeerTestSession::drainWriter(...$from);
+        if ($bytes === '') {
             return [];
         }
         self::assertSame(strlen($bytes), socket_write($to[1], $bytes));
@@ -2812,9 +2817,8 @@ final class PeerReaderRepairTest extends TestCase
      */
     private function take(array $from): array
     {
-        $from[0]->write();
-        $bytes = socket_read($from[1], 65536);
-        return $bytes === false ? [] : $this->decode($bytes);
+        $bytes = PeerTestSession::drainWriter(...$from);
+        return $bytes === '' ? [] : $this->decode($bytes);
     }
 
     /**

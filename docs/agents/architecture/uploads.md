@@ -269,6 +269,58 @@ traffic continues. An increase wakes capacity waiters. A decrease does not
 revoke an issued window or discard bytes; `usedBytes` may temporarily exceed
 the new limit, with no new grants until capacity becomes available.
 
+The socket's master keeps each tracked init by request id, including a repeat
+for the same file. Each request occupies one of the connection's open-upload
+slots until its result or disconnection. If two successful openings still
+need ordering, the original request slot also holds the file check. A full
+connection refuses the next request. The outbound peer session charges the
+request's bytes until its action result or session end. A late result from the uploads agent can still
+reach the socket through a placement relay or a replacement session.
+
+On success the uploads agent echoes the request id and carries the new file's
+`uploadTmpIndex` in the internal signal metadata. The browser receives its
+ordinary action result. For a known successor the socket master retires the
+previous window and admits its READY before its success. A refusal frees its
+own request and preserves the previous window.
+
+An older request can execute last after a placement wait. When the socket
+master cannot order two successes, it delivers the addressed success once,
+with the original request id, and holds the READY and one early credit demand.
+After both that success and the end of the competing opening, the master
+sends `hilos_upload_owner_check` to the confirmed uploads worker. The request
+names the socket, original request, client file and exact temporary file.
+The worker reads its own receiving row and returns
+`hilos_upload_owner_check_result` with the attempt id and its verdict.
+
+The socket master captures the continuous placement and the exact peer
+session. The serving master binds the read on its worker IPC to its roster
+entry, worker connection and placement. It checks all three and the actual
+replying IPC before returning the original attempt id to the socket master.
+Both directions use a confirmed peer signal. The socket master joins the
+worker's verdict with completion of the original request on its session.
+An accepting result releases READY and the first credit from offset zero
+under their socket-write guards. Confirmed absence finishes the waiting file
+as `failed` with `interrupted`. An expired read or a lost session or
+assignment supplies no verdict. A normal replica repair can supply a file
+row for the credit ledger. It cannot answer this read.
+
+The master identifies the declaration from its committed Create with the
+original socket and request id, or from a fresh receiving row whose temporary
+file matches the owner's success. The row can arrive first in a snapshot.
+The credit request waits through the previous row and its deletion, even
+when both files have the same size. Its first window starts at byte zero.
+A snapshot followed by a Delete can identify the ended file even if its
+success arrives later. Live file labels stay with the socket until demand,
+replacement or completion. Cycling the history of finished ids leaves
+those labels available.
+
+A READY shared by several possible requests waits for an identifying fact.
+An original Create ordered after the competing file's removal on the same
+owner stream can identify its READY before the associated success. Progress
+and completion on a reused id follow the fresh phase and byte count of the
+identified file. A late state from the former owner cannot close the new
+window.
+
 The browser requests its full declared file size once, after init succeeds.
 The master validates the demand against the live upload and its placement.
 Waiting holds metadata, not an unreserved file payload. Local demands take
@@ -312,6 +364,23 @@ and worker-bound portions keep their receipts. Completion leaves no reserve
 waiting for later publication of the temporary file: processed bytes no
 longer occupy the pool.
 
+A browser grant captures the declaration's `tmpIndex` and the continuous
+assignment of the uploads agent. A signature identifies the issuing permission
+even when all its raw bytes arrive in a continuation. A queued credit checks
+that permission again at the socket write. A policy placement needs a
+worker-confirmed order. Placement facts wake waiting credit after dispatch,
+and a move away and back ends the previous assignment even between two drains.
+
+A terminal from the issuing worker or peer session can precede its RT change.
+READY identifies the issuer for an unambiguous opening. When several inits
+for one id await replies, their addressed results identify them. When a file id
+has been reused, the master waits for the RT verdict before settling an
+ambiguous status. It observes the creation of the replacement while the row
+is present, including when its deletion follows in the same drain. Each socket remembers recent openings up to
+its existing open-upload bound. After history is evicted, an unfamiliar id
+also needs RT confirmation. A newer demand withdraws any queued terminal for
+the previous opening.
+
 ### Across Two Nodes
 
 When the uploads agent is remote, the browser window needs reservations on
@@ -324,52 +393,119 @@ before the browser sees the window.
 
 Each budgeted `PeerSignalDTO` carries `uploadReservation` with the receiver's
 already granted `reservationId`, a distinct source `receiptId` and raw `bytes`.
-The receiver checks the original link/generation, reservation and remaining
-capacity, accepts the portion into its own ledger, then sends
-`peer_upload_accepted`. The source settles only after that acceptance **and**
-actual removal of its staged/native transport bytes and retained raw objects.
-The receiver keeps its obligation until its own worker receipt or final drop;
-source acceptance is not receiver consumption.
+The receiver checks the session, reservation and remaining capacity, accepts
+the portion into its own ledger, then sends `peer_upload_accepted`. The source
+settles only after that acceptance **and** actual removal of its staged/native
+transport bytes and retained raw objects. The receiver keeps its obligation
+until its own worker receipt or final drop; source acceptance is not worker
+consumption.
 
-Completed peer metadata is retired on the still-live link. After enqueueing a
-window's last portion, the sender queues its existing `release(0)` behind that
-portion and forgets the outgoing grant and that file's window. The receiver
-forgets a released window but retains each received envelope until its own
-pool receipt is consumed or finally discarded. Source transfers independently
-retain the acceptance, transport-removal and raw-reference obligations above.
+Every frame in the upload family — reserve, grant, accepted, release and the
+budgeted portion of `peer_signal` — carries integer `uploadSeq` and `uploadAck`
+at the top level. `uploadSeq` starts at 1 in each direction of a node session;
+`uploadAck` is the latest position from the other direction that this end has
+taken, or 0 if it has taken none. `PeerUploadStream` sets both fields when it
+stages a frame, not the caller. The sender retains a frame until the reverse
+`uploadAck` covers it, then replays unacknowledged frames in order when the
+same session gets a new writer. The receiver drops an already accepted
+position. `uploadAck` confirms taking the frame into the session stream;
+`peer_upload_accepted` separately confirms that raw bytes entered the receiver's
+pool, and neither means the worker consumed them.
+
+Completed peer metadata is retired in the session's upload stream. After
+enqueueing a window's last portion, the sender queues its existing `release(0)`
+behind that portion and forgets the outgoing grant and that file's window. The
+receiver forgets a released window but retains each received envelope until
+its own pool receipt is consumed or finally discarded. Source transfers
+independently retain the acceptance, physical-writer removal and raw-reference
+obligations above.
 
 Two constant-size sequence frontiers replace completed-ID tombstones. Window
 IDs already end in `:window:<sequence>`: `request()` increments and queues them
-synchronously, and the link's single FIFO delivers every reserve in that order.
+synchronously, and the session upload stream delivers every reserve in that
+order.
 An older still-live window is looked up before the frontier; a retired reserve
 is ignored, including a changed repeat. New reserves must follow the same
-boot/link/recipient prefix and the next sequence. Receipt IDs already carry
+boot/session/recipient prefix and the next sequence. Receipt IDs already carry
 the source pool's boot prefix and sequence. `sendPeerSignal()` always calls
-`splitPending()` immediately before synchronous FIFO enqueue, even for an
-older parked or coalesced input. Only these new portion IDs advance the receipt
-frontier. Pool allocations for other work may leave gaps; no link waits for
-those IDs, and no claim is made about admission-ID delivery order.
+`splitPending()` immediately before enqueueing portions in the session upload
+stream, even for an older parked or coalesced input. Only these new portion IDs
+advance the receipt frontier. Pool allocations for other work may leave gaps
+in receipt IDs; the upload stream does not wait for those IDs, and no claim is
+made about admission-ID delivery order.
 
 An exact duplicate whose envelope is still retained receives the old accepted
 ack without another delivery; a changed live envelope is refused. After that
 receipt's retirement, an unknown old portion is refused **without an ack**,
 including an unseen ID in a gap. It cannot spend a live window or acknowledge
-an unknown obligation. The first acceptance already queued its ack on this
-reliable FIFO; there is no application retransmit or lost-ack recovery on a
-live link. EOF follows the cleanup rule below. Late grants, accepted facts and
-absolute releases for absent IDs do nothing; cancellation before a grant
-already queued its release after the reserve. None can resurrect retired work.
-The frontiers and all remaining peer metadata belong only to that exact link;
-received pool debt survives forgetting a closed peer.
+an unknown obligation. The first acceptance queues `peer_upload_accepted` in
+the session upload stream; its own position makes it replayable after a writer
+change without delivering the portion twice. Late grants, accepted facts and
+absolute releases for absent IDs do nothing. Cancellation orders its release
+after its reserve. None of these frames can resurrect retired work.
+The frontiers and remaining peer metadata belong to the node session, not a
+physical link; received pool debt survives a writer change.
 
 `peer_upload_release` sets `remainingBytes` to an absolute unused upper bound,
-not a subtraction. Repeated or older larger bounds cannot free bytes twice,
-and release never frees an accepted portion. Loss of the link cancels unused
-grants/waits of that generation; already accepted receiver bytes survive peer
-EOF until processed or discarded. Source-side deletion after link loss still
-waits for all its retained references to go. Loss or change of the upload's
-owner interrupts it through the existing gone/interrupted path: old windows
-are not transferred to a new owner, and their portions are not replayed there.
+not a subtraction. A delivered release returns that unused capacity immediately.
+Repeated or older larger bounds cannot free bytes twice, and release never
+frees an accepted portion. Because `uploadAck` travels on the next frame in the
+opposite direction, a release with no reply can remain as an unacknowledged
+service tail until that frame arrives or the session ends. A physical link
+change does not cancel grants or waits; the session end does. Already accepted
+receiver bytes survive peer EOF until processed or discarded. Source-side
+deletion after session end still waits for all retained references to go. An
+end of the node session or a placement change of the upload's owner interrupts
+it through the existing gone/interrupted path: old windows are not transferred
+to a new owner, and their portions are not replayed there.
+
+At grant time the receiver knows only the reservation id and size. It pins the
+committed version of the upload collection in constant time. The first signed
+portion supplies the file key, so the receiver can read the original temporary
+file identity and release the version. The pending receipt keeps that identity
+and the worker assignment through IPC admission. An obsolete portion still
+earns peer acceptance, and the receiving ledger releases its raw debt after
+the last payload reference goes.
+
+Each direction permits 64 open outgoing windows and 64 unacknowledged
+reserve positions per session. The first limit includes acknowledged reserves
+that still await a grant. Their eventual cancellation needs one release each.
+A fresh acquisition waits before taking local capacity when its next slot is
+occupied. A reverse receipt reopens the slot even on a duplicate position.
+If the last such reserve is canceled before its grant, the local hold is
+returned immediately. Its remote request stays pending until a slot reopens
+or the receiver grants it, then the sender returns the window. Thus capacity
+becoming available produces a real grant even on an otherwise quiet stream.
+
+An issued window can still send portions, trim its unused grant and release
+the rest. A grant answers an admitted reserve. Each accepted frame answers a
+portion backed by at least one byte of pool capacity at both ends. New
+reserves are bounded separately so these replies and releases always fit.
+A receipt advances the replay cursor immediately. The master's shared
+cleanup queue disposes of a long prefix in portions, including on close.
+
+For the uploads agent, ordinary cancel and declaration actions follow earlier
+chunks of the same connection and upload id. The source waits for the real
+peer acceptance of every earlier portion, including the handoff of a browser
+frame parked before packing. The receiver waits for those portions to be
+processed by its worker or finally discarded. A quiet release or accepted
+tail is independent of these waits. The two queues belong to the exact node
+session. Other actions take their ordinary path through the control writer.
+A waiting action keeps its original request id across writer changes. The
+browser receives one `action_error` with that id when the waiting actions
+exceed their byte allowance or the source knows delivery was refused. The
+user may then submit a new action. At session end, actions still behind an
+RT write and numbered positions never handed to a writer receive this
+refusal. A live receiver whose file queue is full addresses its error to the
+source socket on the session that brought the action. That session can replay
+the answer on a replacement writer. A new session starts with its own queue.
+After a possible handoff, the receiver's ordinary reply settles the
+action if it reaches the browser node. Without a known result the outcome
+is unknown. The browser keeps waiting and the next session starts without
+replaying the action. The gone notification reports the upload's state.
+A portion of an ended session still parked before worker handoff is
+discarded with its raw debt once its last reference goes. A portion already
+handed to a worker keeps its worker receipt.
 
 Budgeted peer output spans remain covered by the raw pool while staged or
 partially written. Ordinary peer output retains its existing 8 MiB cap.

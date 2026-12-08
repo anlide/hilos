@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Hilos\Cluster\Peer\PeerLink;
 use InvalidArgumentException;
 
 /** A duplex peer connection whose writes and cuts are driven by the test. */
@@ -51,6 +52,22 @@ final class ScriptedPeerPipe
     public function acceptorEnd(): ScriptedPeerTransport
     {
         return $this->acceptor;
+    }
+
+    /**
+     * @param PeerLink $writer Link on this pipe whose write portions to advance
+     * @return list<string> All complete frames read from the writer, including earlier portions
+     */
+    public function drainWriter(PeerLink $writer): array
+    {
+        $reader = $writer->getSocket() === $this->dialer ? $this->acceptor : $this->dialer;
+        while ($writer->hasPendingWrite()) {
+            $writer->write();
+            if ($reader->read(self::DEFAULT_CAPACITY_BYTES) === '') {
+                break;
+            }
+        }
+        return $reader->deliveredFrames;
     }
 
     /** @param string $fromNodeId Sender whose subsequent writes stay in flight */

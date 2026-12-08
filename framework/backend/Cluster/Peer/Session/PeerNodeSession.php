@@ -8,12 +8,14 @@ use Closure;
 use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Core\Daemon\RtReadInterest;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\EventLoopTimer;
@@ -28,6 +30,7 @@ use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
+use Random\RandomException;
 use stdClass;
 use Throwable;
 use WeakMap;
@@ -63,6 +66,13 @@ final class PeerNodeSession
     public readonly PeerSession $session;
     /** @var WeakMap<PeerRequestReply, Closure(): void> Withdraws deferred demand on the exact session's end */
     public readonly WeakMap $deferredReplies;
+    /**
+     * @var WeakMap<WeakReference<PeerSession>, WeakMap<Closure, WeakReference<PeerSession>>> Pending file refusals by destination.
+     * Each callback keeps its destination's weak reference in this index until handoff or refusal.
+     */
+    private readonly WeakMap $uploadRefusals;
+    /** Highest numbered return of a known file refusal on this generation. */
+    public int $uploadRefusalPosition = 0;
     /** Last identity certified by a writer, kept across a cut for broadcast filters. */
     public private(set) ?NodeIdentity $identity = null;
     /** Monotonic expiry after a writer cut, retained while the master changes event loops. */
@@ -103,8 +113,13 @@ final class PeerNodeSession
     private ?PeerSessionBinding $lastBinding = null;
     /** @var ?Closure(): void Dispatches the already parsed frame on its source link during receive */
     private ?Closure $delivery = null;
+    /** Upload payloads kept for replay until a reverse upload receipt or the end of this generation. */
+    public private(set) ?PeerUploadStream $uploadStream = null;
+    /** Source portions awaiting acceptance, and receiver portions awaiting local consumption, respectively. */
+    public readonly PeerUploadFileOrder $sentUploadFiles;
+    public readonly PeerUploadFileOrder $receivedUploadFiles;
     /** The ordinary RT stream of this session, null until its first use */
-    private ?RtSyncStreamChannel $rtSyncStream = null;
+    public private(set) ?RtSyncStreamChannel $rtSyncStream = null;
     /** Whether the session ended or the master retired it: the stream takes no more, and nothing waits for it */
     private bool $rtSyncStreamClosed = false;
     private ?PeerSourceInterestAdmission $sourceInterestAttempt = null;
@@ -129,7 +144,9 @@ final class PeerNodeSession
     private array $rtRowHolds = [];
     /** @var array<string, int> Frames naming each agent that wait for their turn behind the stream's writes, until written */
     private array $waitingInTurn = [];
-    /** Placement queries and topic frames that a following Stop must not overtake. */
+    /** Host frames queued behind RT, including frames that name no agent. */
+    private int $waitingTurns = 0;
+    /** Places, stops and queries still waiting in the RT stream. */
     private int $waitingPlacementTurns = 0;
 
     /** @var array<int, PeerFrameReply> Application outcomes still waiting to take a position */
@@ -151,9 +168,12 @@ final class PeerNodeSession
         public readonly string $id,
         public readonly string $remoteStart,
         Closure $ended,
-        PeerCleanup $cleanup = new PeerCleanup(),
+        private readonly PeerCleanup $cleanup = new PeerCleanup(),
     ) {
         $this->deferredReplies = new WeakMap();
+        $this->uploadRefusals = new WeakMap();
+        $this->sentUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
+        $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
         $this->rtSnapshotEnd = new PeerRtSnapshotEnd();
         $this->session = new PeerSession(
             fn () => ($this->delivery)(),
@@ -175,6 +195,7 @@ final class PeerNodeSession
      */
     public function retire(): void
     {
+        $this->closeUploadStream();
         $this->releaseDisconnectTimer();
         try {
             $this->closeRtSyncStream();
@@ -189,6 +210,32 @@ final class PeerNodeSession
         }
     }
 
+    /**
+     * @param Closure $refuse Callback released on first handoff or after reporting the refusal
+     * @param PeerNodeSession $destination Generation that took the relayed action
+     */
+    public function trackUploadRefusal(Closure $refuse, PeerNodeSession $destination): void
+    {
+        $generation = WeakReference::create($destination->session);
+        $refusals = $this->uploadRefusals[$generation] ??= new WeakMap();
+        $refusals[$refuse] = $generation;
+    }
+
+    /** @return bool Whether a file action can still report a known refusal through this session */
+    public function hasKnownUploadRefusal(): bool
+    {
+        if ($this->uploadRefusalPosition > $this->session->writtenThrough()) {
+            return true;
+        }
+        foreach ($this->uploadRefusals as $destination => $refusals) {
+            $session = $destination->get();
+            if (count($refusals) > 0 && ($session === null || $session->endReason() !== null)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /** Withdraw only demands collected on this generation. A replacement writer keeps them. */
     public function releaseDeferredReplies(): void
     {
@@ -201,6 +248,50 @@ final class PeerNodeSession
                 Logger::warning("Failed to withdraw a deferred peer request: {$failure->getMessage()}");
             }
         }
+    }
+
+    /** @return bool Whether windows can still be used, including while this session awaits a writer */
+    public function acceptsUploads(): bool
+    {
+        return !$this->server->peerOwnersRetired && $this->session->endReason() === null;
+    }
+
+    /** @return PeerUploadStream The upload stream shared by every writer of this generation */
+    public function uploadStream(): PeerUploadStream
+    {
+        return $this->uploadStream ??= new PeerUploadStream($this, $this->cleanup);
+    }
+
+    /**
+     * @param PeerDTO $frame Upload control or reserved signal
+     * @param string $json Previously packed payload
+     * @param ?Closure(): bool $mayAdmit Permission checked before assigning a position
+     * @return PeerSendAdmission Disposition on this exact generation
+     */
+    public function admitUpload(PeerDTO $frame, string $json, ?Closure $mayAdmit): PeerSendAdmission
+    {
+        if ($mayAdmit !== null && !$mayAdmit()) {
+            return PeerSendAdmission::Accepted;
+        }
+        if ($this->server->uploadSessionToNode($this->nodeId) !== $this) {
+            return PeerSendAdmission::Refused;
+        }
+        try {
+            $this->uploadStream()->send($frame, $json);
+        } catch (PeerTransportException $failure) {
+            Logger::warning($failure->getMessage());
+            return PeerSendAdmission::Refused;
+        }
+        return PeerSendAdmission::Accepted;
+    }
+
+    /** Release the packed payloads when the generation ends. */
+    public function closeUploadStream(): void
+    {
+        $this->sentUploadFiles->close();
+        $this->receivedUploadFiles->close();
+        $this->uploadStream?->close();
+        $this->uploadStream = null;
     }
 
     /** @return ?PeerLink Current writer, or null between connections */
@@ -346,12 +437,14 @@ final class PeerNodeSession
         if ($placementTurn) {
             ++$this->waitingPlacementTurns;
         }
+        ++$this->waitingTurns;
         $replyId = null;
         if ($reply !== null) {
             $replyId = ++$this->turnReplySequence;
             $this->unsentTurnReplies[$replyId] = $reply;
         }
         $this->rtSyncStream->writeInTurn(function () use ($write, $agentIds, $placementTurn, $replyId): void {
+            --$this->waitingTurns;
             if ($replyId !== null) {
                 unset($this->unsentTurnReplies[$replyId]);
             }
@@ -367,6 +460,12 @@ final class PeerNodeSession
         });
     }
 
+    /** @return bool Whether a file action may have to wait behind an RT operation or another host frame */
+    public function hasUnsentTurns(): bool
+    {
+        return $this->waitingTurns > 0 || ($this->rtSyncStream?->isWriting() ?? false);
+    }
+
     /**
      * @param ?string $agentId Agent a frame names, or null when it names none
      * @return bool Whether a frame naming that agent still waits for its turn behind the stream's writes
@@ -376,7 +475,7 @@ final class PeerNodeSession
         return $agentId !== null && isset($this->waitingInTurn[$agentId]);
     }
 
-    /** @return bool Whether a placement query or topic frame still waits for its turn behind the stream's writes */
+    /** @return bool Whether a place, stop or query still waits for its turn behind the stream's writes */
     public function waitsForPlacementTurn(): bool
     {
         return $this->waitingPlacementTurns > 0;
@@ -710,6 +809,7 @@ final class PeerNodeSession
     public function takeUnsentTurns(): ?Closure
     {
         $this->waitingInTurn = [];
+        $this->waitingTurns = 0;
         $this->waitingPlacementTurns = 0;
 
         return $this->rtSyncStream?->takeUnsentWrites();
@@ -717,7 +817,7 @@ final class PeerNodeSession
 
     /**
      * @param ?string $leaderId Leader associated with the end of the session
-     * @return ?Closure(): bool Bounded report of application outcomes without a numbered position
+     * @return ?Closure(): bool Bounded report of unnumbered outcomes. The step rethrows RandomException after retaining the remaining replies.
      */
     public function takeUnsentTurnReplies(?string $leaderId): ?Closure
     {
@@ -727,11 +827,22 @@ final class PeerNodeSession
             return null;
         }
         $nodeId = $this->nodeId;
-        return static function () use ($nodeId, $leaderId, &$replies): bool {
+        $cleanup = $this->cleanup;
+        return static function () use ($nodeId, $leaderId, $cleanup, &$replies): bool {
+            if ($cleanup->terminal) {
+                return false;
+            }
             $id = array_key_first($replies);
             $reply = $replies[$id];
             unset($replies[$id]);
-            $reply->reportUnwritten($nodeId, $leaderId);
+            try {
+                $reply->reportUnwritten($nodeId, $leaderId);
+            } catch (RandomException $failure) {
+                if ($replies !== [] && !$cleanup->terminal) {
+                    $cleanup->schedule(Closure::getCurrent());
+                }
+                throw $failure;
+            }
             return $replies !== [];
         };
     }
@@ -865,7 +976,9 @@ final class PeerNodeSession
             $link->queueSessionRange(...),
             $marks,
             // Straight into the link's FIFO: the link is this session's writer only once the attach returns.
-            static fn (int $index) => $link->sendEncodedFrame(new PeerRtSyncStreamDTO($kept[$index]->frame)->toJson()),
+            static function (int $index) use ($link, $kept): void {
+                $link->replayRtFrame(new PeerRtSyncStreamDTO($kept[$index]->frame));
+            },
         );
         if (!$attached) {
             return false;
@@ -874,6 +987,7 @@ final class PeerNodeSession
         $this->link = $link;
         $this->identity = $link->remoteIdentity();
         $link->bindSession($this);
+        $this->uploadStream?->resume();
         return true;
     }
 
@@ -887,7 +1001,7 @@ final class PeerNodeSession
 
         return new RtSyncStreamChannel(
             static function (RtSyncStreamFrame $frame) use ($session): void {
-                $session->get()?->writer()?->sendFrame(new PeerRtSyncStreamDTO($frame));
+                $session->get()?->writer()?->writeRtFrame(new PeerRtSyncStreamDTO($frame));
             },
             static function (
                 RtSyncStreamOperation|RtSyncStreamSnapshot $operation,
@@ -915,7 +1029,8 @@ final class PeerNodeSession
                 $session->get()?->noteRtRowHold($collectionKey, $since);
             },
             hasWriter: static fn (): bool => $session->get()?->writer() !== null,
-            // A part is written only to the session's writer, so the session is there to be asked; zero is a mark of its own.
+            hasWriteSlot: static fn (): bool => $session->get()?->writer()?->hasRtWriteSlot() ?? false,
+            // At a data slot every already admitted control position precedes the part on this writer.
             mark: static fn (): int => $session->get()?->session->admittedThrough()
                 ?? throw new LogicException("The RT stream of the session to '{$nodeId}' wrote a part after its session was gone"),
         );

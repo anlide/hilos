@@ -2004,7 +2004,8 @@ final class RtSyncStreamTransportTest extends TestCase
                 $here->write();
             }
 
-            $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($there->getSocket()), 'The write goes out to node B');
+            $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->wireDtos($there->getSocket())),
+                'The write goes out to node B');
             $this->assertFalse($agents->rtNodeSourceMap()->owns(self::COLLECTION), 'The claim goes behind the write');
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
@@ -2430,9 +2431,10 @@ final class RtSyncStreamTransportTest extends TestCase
         $there->sendFrame($this->signalToReader());
         $there->sendFrame(new PeerPingDTO());
         $there->sendFrame(new PeerHeartbeatDTO(1, 'node-b', true));
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerPingDTO::class, PeerHeartbeatDTO::class], $this->wireFrames($socket),
+        $this->assertSame(
+            [PeerRtSyncStreamDTO::class, PeerPingDTO::class, PeerHeartbeatDTO::class],
+            $this->frameTypes($this->writtenBy($there, $socket)),
             'The first part, then the keepalive and the heartbeat; the signal waits for the last part');
     }
 
@@ -2449,14 +2451,13 @@ final class RtSyncStreamTransportTest extends TestCase
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
         $there->sendFrame(PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null));
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($socket), 'The status waits for the write\'s last part');
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
+            'The status waits for the write\'s last part');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerAgentStatusDTO::class], $this->wireFrames($socket),
+        $this->assertSame([PeerRtSyncStreamDTO::class, PeerAgentStatusDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
             'The status goes behind the write\'s last part');
     }
 
@@ -2472,20 +2473,19 @@ final class RtSyncStreamTransportTest extends TestCase
         $initial = [new PeerRtClaimEntry(RtSyncStreamTransportTestAgent::AGENT_TYPE,
             RtSyncStreamTransportTestAgent::AGENT_TYPE, null, [self::COLLECTION])];
         $remote->announceRtClaims($initial);
-        $there->write();
-        $this->assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture($initial))], $this->wireDtos($socket));
+        $this->assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture($initial))],
+            $this->writtenBy($there, $socket));
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
         $remote->announceRtClaims([]);
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($socket), 'The report waits for the write\'s last part');
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
+            'The report waits for the write\'s last part');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $there->write();
 
-        $frames = $this->wireDtos($socket);
+        $frames = $this->writtenBy($there, $socket);
         $this->assertCount(2, $frames);
         $this->assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
         $this->assertEquals(new PeerTopicChangeDTO(PeerTopicName::RtClaims, 2, new RtClaimsChange([])), $frames[1],
@@ -2505,22 +2505,21 @@ final class RtSyncStreamTransportTest extends TestCase
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
         $there->sendFrame(new PeerPlacementReportDTO([]));
         $there->sendFrame($this->commandReplyToNodeA());
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($socket),
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
             'The report and the reply wait for the write\'s last part');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $there->write();
 
         $this->assertSame([PeerRtSyncStreamDTO::class, PeerPlacementReportDTO::class, PeerCommandReplyDTO::class],
-            $this->wireFrames($socket), 'The report and the reply go behind the write\'s last part, in order');
+            $this->frameTypes($this->writtenBy($there, $socket)), 'The report and the reply go behind the write\'s last part, in order');
     }
 
     /**
      * A signal to an agent of the linked node waits behind a two-part write, and this node then restarts
      * and stops that agent: both go behind the signal, so the linked node never stops the agent ahead of a
-     * signal sent to it before. The stop of an agent no frame waits for goes at once.
+     * signal sent to it before. The waiting stop is a placement order, so the next stop follows it even
+     * when it addresses a different agent.
      */
     public function testAStopOrRestartOfAnAgentWhoseSignalWaitsForAWriteLeavesANodeBehindTheSignal(): void
     {
@@ -2533,19 +2532,24 @@ final class RtSyncStreamTransportTest extends TestCase
             static function (): void {});
         $remote->request('node-a', new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-1'), static function (): void {});
         $remote->request('node-a', new PeerStopAgentDTO('stream_bystander', null, 0, 'stop-2'), static function (): void {});
-        $there->write();
 
-        $atOnce = $this->wireDtos($socket);
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerStopAgentDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $atOnce), 'The first part, then the stop of the agent no frame waits for');
-        $this->assertInstanceOf(PeerStopAgentDTO::class, $atOnce[1]);
-        $this->assertSame('stream_bystander', $atOnce[1]->agentType);
+        $beforeNext = $this->writtenBy($there, $socket);
+        $this->assertSame([[1, 0, false]], $this->rtPartsAndReceipts($beforeNext, $there->rtSyncStream()),
+            'Only the first RT part goes out before Next');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerAgentRestartDTO::class, PeerStopAgentDTO::class],
-            $this->wireFrames($socket), 'The signal behind the write\'s last part, the restart and the stop of its agent behind the signal');
+        $afterNext = $this->writtenBy($there, $socket);
+        $this->assertSame(
+            [PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerAgentRestartDTO::class, PeerStopAgentDTO::class, PeerStopAgentDTO::class],
+            $this->frameTypes($afterNext),
+            'The signal follows the RT final part, then the restart and both stops go out in order',
+        );
+        $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$afterNext[0]], $there->rtSyncStream()));
+        $this->assertInstanceOf(PeerStopAgentDTO::class, $afterNext[3]);
+        $this->assertSame(RtSyncStreamTransportTestAgent::AGENT_TYPE, $afterNext[3]->agentType);
+        $this->assertInstanceOf(PeerStopAgentDTO::class, $afterNext[4]);
+        $this->assertSame('stream_bystander', $afterNext[4]->agentType);
     }
 
     /**
@@ -2564,16 +2568,15 @@ final class RtSyncStreamTransportTest extends TestCase
         $remote->request('node-a', new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-3', $order),
             static function (): void {});
         $there->sendFrame(new PeerPlacementQueryDTO('acknowledgement', 0));
-        $there->write();
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->wireFrames($socket), 'The placement frames wait for the last part');
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
+            'The placement frames wait for the last part');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $there->write();
 
         $this->assertSame(
             [PeerRtSyncStreamDTO::class, PeerPlaceAgentDTO::class, PeerStopAgentDTO::class, PeerPlacementQueryDTO::class],
-            $this->wireFrames($socket),
+            $this->frameTypes($this->writtenBy($there, $socket)),
             'The absence query follows the order and stop it is meant to judge',
         );
     }
@@ -2747,11 +2750,10 @@ final class RtSyncStreamTransportTest extends TestCase
             if (!$late) {
                 $stream->send($later, 'node-b');
             }
-            $this->drain($stream);
             $this->assertSame(
                 $late ? [PeerRtSyncStreamDTO::class, PeerSignalDTO::class]
                     : [PeerRtSyncStreamDTO::class, PeerSignalDTO::class, PeerRtSyncStreamDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->relayReplacement($new[1], $new[0])),
+                $this->frameTypes($this->relayReplacement($new[1], $new[0], scheduledStream: $stream)),
                 'W1, F1 and W2 follow the W0 written again behind the welcome',
             );
             $this->dispatchToReader(3);
@@ -2759,8 +2761,7 @@ final class RtSyncStreamTransportTest extends TestCase
                 $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, DaemonAgentMessageDTO::class],
                     $this->reader->received, 'F1 was parsed and handled after W1');
                 $stream->send($later, 'node-b');
-                $this->drain($stream);
-                $this->relayReplacement($new[1], $new[0]);
+                $this->relayReplacement($new[1], $new[0], scheduledStream: $stream);
                 $this->dispatchToReader(4);
             }
             $this->assertSame([0, 1, 2], $this->deliveredValues(), 'W0, W1 and W2 apply in the order sent, once each');
@@ -2820,8 +2821,7 @@ final class RtSyncStreamTransportTest extends TestCase
             $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 1], previous: ['value' => 0]), 'node-b');
             $new = $this->replacementPair($a, $b, true, [$final]);
             $stream->send(new RtSyncUpdatedSignalData(self::COLLECTION, 'row-1', ['value' => 2], previous: ['value' => 1]), 'node-b');
-            $this->drain($stream);
-            $this->relayReplacement($new[1], $new[0]);
+            $this->relayReplacement($new[1], $new[0], scheduledStream: $stream);
             $this->relayReplacement($old[1], $old[0]);
             $new[0][0]->read();
             $this->relayReplacement($old[0], $old[1]);
@@ -2986,8 +2986,7 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->deliverToReader();
         $this->assertSame(['write sent', 'write cut', 'write later'], $this->reader->applied,
             'The write sent whole is applied once, though written twice');
-        $new[0][0]->write();
-        $answers = $this->wireDtos($new[0][1]);
+        $answers = $this->writtenBy(...$new[0]);
         $this->assertSame([2, 3], array_map(static fn (PeerRtSyncStreamDTO $answer): int => $answer->frame->sequence, $answers));
         $this->assertSame(['sent only'], $told, 'Sending and applying still leave the answer of the cut write outstanding');
         $this->assertSame(strlen(self::wire($answers[0])), socket_write($new[1][1], self::wire($answers[0])));
@@ -3025,10 +3024,9 @@ final class RtSyncStreamTransportTest extends TestCase
         $middle = $this->replacementPair($a, $b, true, [$firstPart],
             [$this->answerOf($stream, 1, 0, RtSyncStreamStatus::Next)]);
         $this->drain($stream);
-        $middle[1][0]->write();
-        $lost = $this->wireDtos($middle[1][1]);
+        $lost = $this->writtenBy(...$middle[1]);
         $this->assertSame([PeerRtSyncStreamDTO::class, PeerSignalDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $lost), 'With its credit the write goes on, lost on its way');
+            $this->frameTypes($lost), 'With its credit the write goes on, lost on its way');
         $this->assertSame([$firstPart->frame->streamId, 1, 1, true],
             [$lost[0]->frame->streamId, $lost[0]->frame->sequence, $lost[0]->frame->part, $lost[0]->frame->final]);
         $late = 0;
@@ -3271,14 +3269,11 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->assertSame([0, 0], [$answered, $late], 'Neither the replacement nor the close of the old link ends a wait');
         $this->assertSame($new[1][0], new ReflectionProperty(PeerServer::class, 'activeLinks')->getValue($b)['node-a']);
         $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-2', ['owner' => null]), 'node-b');
-        $this->drain($stream);
-        $sent = $this->relayReplacement($new[1], $new[0]);
         $this->assertSame([PeerRtSyncStreamDTO::class, PeerRtSyncStreamDTO::class],
-            array_map(static fn (PeerDTO $frame): string => $frame::class, $sent), 'Stopped is still held');
+            $this->frameTypes($this->relayReplacement($new[1], $new[0], scheduledStream: $stream)), 'Stopped is still held');
         $this->drain($new[0][0]->rtSyncStream());
         $this->master->drain();
-        $new[0][0]->write();
-        $answers = $this->wireDtos($new[0][1]);
+        $answers = $this->writtenBy(...$new[0]);
         $this->assertCount(2, $answers);
         $this->assertSame([1, 2], [$answers[0]->frame->sequence, $answers[1]->frame->sequence]);
         $this->assertSame(strlen(self::wire($answers[0])), socket_write($new[1][1], self::wire($answers[0])));
@@ -3449,7 +3444,11 @@ final class RtSyncStreamTransportTest extends TestCase
                 new PlacementRecord($agentType, null, 'node-b', PlacementState::Stopped, placementId: $old),
             ]);
             $placement->onPlacementReport('node-c', new PeerPlacementReportDTO([], $snapshot, queryId: $query));
-            $this->writtenBy($leaderLink, $leaderSocket);
+            $setupFrames = $this->writtenBy($leaderLink, $leaderSocket);
+            $this->assertSame([PeerRtSyncStreamDTO::class, PeerPlacementQueryDTO::class], $this->frameTypes($setupFrames));
+            $this->assertInstanceOf(PeerPlacementQueryDTO::class, $setupFrames[1]);
+            $this->assertSame($query, $setupFrames[1]->queryId);
+            $this->assertSame(8, $setupFrames[1]->authorityTerm);
 
             $next = new PlacementId('node-c', 9, 1);
             $request = new PeerRequestWire(1, PHP_INT_MAX);
@@ -3671,10 +3670,8 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param PeerServer $a First owner
      * @param PeerServer $b Second owner
      * @param bool $replacement Whether A dials the preferred replacement
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $acceptorFrames Exactly what follows the welcome: the session's frames
-     *        sent again, the RT parts not answered yet among them, and the bootstrap
-     * @param ?list<PeerDTO|PeerSessionEnvelope> $dialerFrames The same of the dialer, once it read the welcome: its
-     *        bootstrap, then its answers to what it read behind the welcome, which the new link parses at once
+     * @param ?list<PeerDTO|PeerSessionEnvelope> $acceptorFrames Replay in its original order, including unanswered RT parts
+     * @param ?list<PeerDTO|PeerSessionEnvelope> $dialerFrames The dialer's replay and its replies to the frames after the welcome
      * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Endpoints with relay sockets
      */
     private function replacementPair(
@@ -3696,12 +3693,12 @@ final class RtSyncStreamTransportTest extends TestCase
             $received = $acceptor[0]->nodeSession()->session->receivedThrough();
             if (!array_any($acceptorFrames, static fn (PeerDTO|PeerSessionEnvelope $frame): bool =>
                 $frame instanceof PeerSessionEnvelope && $frame->acknowledged === $received)) {
-                $acceptorFrames[] = new PeerSessionAckDTO($received);
+                array_unshift($acceptorFrames, new PeerSessionAckDTO($received));
             }
             $dialerFrames ??= [];
         } else {
             $acceptorFrames ??= $this->freshTopicFrames('node-a', 'node-b');
-            $dialerFrames ??= [...$this->freshTopicFrames('node-b', 'node-a'), new PeerSessionAckDTO(4)];
+            $dialerFrames ??= [new PeerSessionAckDTO(4), ...$this->freshTopicFrames('node-b', 'node-a')];
         }
         $welcome = $this->relayReplacement($acceptor, $dialer, $acceptorFrames, behindWelcome: true)[0];
         $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
@@ -3710,7 +3707,9 @@ final class RtSyncStreamTransportTest extends TestCase
             $received = $dialer[0]->nodeSession()->session->receivedThrough();
             if (!array_any($dialerFrames, static fn (PeerDTO|PeerSessionEnvelope $frame): bool =>
                 $frame instanceof PeerSessionEnvelope && $frame->acknowledged === $received)) {
-                $dialerFrames[] = new PeerSessionAckDTO($received);
+                // Reading the frames after welcome can already put one RT answer in the physical buffer.
+                $ackIndex = ($dialerFrames[0] ?? null) instanceof PeerRtSyncStreamDTO ? 1 : 0;
+                array_splice($dialerFrames, $ackIndex, 0, [new PeerSessionAckDTO($received)]);
             }
         }
         $this->relayReplacement($dialer, $acceptor, $dialerFrames);
@@ -3802,21 +3801,30 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param array{PeerLink, Socket} $to Actual receiving parser
      * @param ?list<PeerDTO|PeerSessionEnvelope> $expected Complete expected wire sequence, including session positions
      * @param bool $behindWelcome Whether the sequence is expected behind a welcome, which the caller checks itself
+     * @param ?RtSyncStreamChannel $scheduledStream Outgoing stream to advance when the case drives its scheduled passes
      * @return list<PeerDTO> Frames delivered byte for byte
      */
-    private function relayReplacement(array $from, array $to, ?array $expected = null, bool $behindWelcome = false): array
-    {
-        $from[0]->write();
+    private function relayReplacement(
+        array $from,
+        array $to,
+        ?array $expected = null,
+        bool $behindWelcome = false,
+        ?RtSyncStreamChannel $scheduledStream = null,
+    ): array {
         $bytes = '';
-        while (($chunk = socket_read($from[1], 65536)) !== false && $chunk !== '') {
-            $bytes .= $chunk;
-        }
+        do {
+            if ($scheduledStream !== null) {
+                $this->drain($scheduledStream);
+            }
+            $portion = PeerTestSession::drainWriter(...$from);
+            $bytes .= $portion;
+        } while ($portion !== '' && $scheduledStream?->hasWritableFrame());
         if ($bytes !== '') {
             $this->assertSame(strlen($bytes), socket_write($to[1], $bytes));
         }
         $to[0]->read();
 
-        $lines = array_values(array_filter(explode("\n", $bytes), static fn (string $line): bool => $line !== ''));
+        $lines = $this->wireLines($bytes);
         if ($expected !== null) {
             $this->assertSame(array_map(static fn (PeerDTO|PeerSessionEnvelope $frame): string =>
                 $frame instanceof PeerDTO ? $frame->toJson() : PeerSessionWire::line($frame), $expected),
@@ -3855,13 +3863,11 @@ final class RtSyncStreamTransportTest extends TestCase
     /**
      * @param PeerLink $link Link over a pair whose far end the case holds
      * @param Socket $farEnd That far end
-     * @return list<PeerDTO> What the link wrote since it was last asked, in order
+     * @return list<PeerDTO> All frames the writer can emit in this stage, in wire order
      */
     private function writtenBy(PeerLink $link, Socket $farEnd): array
     {
-        $link->write();
-
-        return $this->wireDtos($farEnd);
+        return array_map(PeerDTO::fromWire(...), $this->wireLines(PeerTestSession::drainWriter($link, $farEnd)));
     }
 
     /**
@@ -4035,12 +4041,12 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
-     * @param Socket $socket One end of the pair, this node's unless a case reads what this node wrote
-     * @return list<class-string<PeerDTO>> Frames the other end wrote so far, in order
+     * @param list<PeerDTO> $frames Captured frames
+     * @return list<class-string<PeerDTO>> Frame types in wire order
      */
-    private function wireFrames(Socket $socket): array
+    private function frameTypes(array $frames): array
     {
-        return array_map(static fn (PeerDTO $frame): string => $frame::class, $this->wireDtos($socket));
+        return array_map(static fn (PeerDTO $frame): string => $frame::class, $frames);
     }
 
     /**
@@ -4054,8 +4060,16 @@ final class RtSyncStreamTransportTest extends TestCase
             $bytes .= $chunk;
         }
 
-        return array_map(static fn (string $line): PeerDTO => PeerDTO::fromWire($line),
-            array_values(array_filter(explode("\n", $bytes), static fn (string $line): bool => $line !== '')));
+        return array_map(PeerDTO::fromWire(...), $this->wireLines($bytes));
+    }
+
+    /**
+     * @param string $bytes Bytes drained from a peer socket
+     * @return list<string> Wire lines without their delimiters
+     */
+    private function wireLines(string $bytes): array
+    {
+        return array_values(array_filter(explode("\n", $bytes), static fn (string $line): bool => $line !== ''));
     }
 
     /**

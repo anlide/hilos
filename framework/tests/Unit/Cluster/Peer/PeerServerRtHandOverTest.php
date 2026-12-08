@@ -289,8 +289,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
-        $link->write();
-        $this->drain($far);
+        PeerTestSession::drainWriter($link, $far);
         $parts = [];
         $node = new RtSyncStreamChannel(
             static function (RtSyncStreamFrame $frame) use (&$parts): void {
@@ -308,8 +307,7 @@ final class PeerServerRtHandOverTest extends TestCase
 
         $refused('7');
         $refused('8');
-        $link->write();
-        $requests = array_values(array_filter($this->frameTypesOf($far), static fn (string $type): bool => $type
+        $requests = array_values(array_filter($this->frameTypesOf($far, $link), static fn (string $type): bool => $type
             === PeerRtSnapshotRequestDTO::MESSAGE_TYPE));
         $this->assertSame([PeerRtSnapshotRequestDTO::MESSAGE_TYPE], $requests, 'One request per collection waits at a time');
 
@@ -318,12 +316,10 @@ final class PeerServerRtHandOverTest extends TestCase
             $this->feed($link, $far, new PeerRtSyncStreamDTO($part));
         }
         $refused('9');
-        $link->write();
-        $this->assertNotContains(PeerRtSnapshotRequestDTO::MESSAGE_TYPE, $this->frameTypesOf($far), 'A snapshot does not settle the repair');
+        $this->assertNotContains(PeerRtSnapshotRequestDTO::MESSAGE_TYPE, $this->frameTypesOf($far, $link), 'A snapshot does not settle the repair');
         $this->feed($link, $far, PeerSourceInterestAnsweredDTO::forRepair('node-b', 1, false));
         $refused('10');
-        $link->write();
-        $requests = array_values(array_filter($this->frameTypesOf($far), static fn (string $type): bool => $type
+        $requests = array_values(array_filter($this->frameTypesOf($far, $link), static fn (string $type): bool => $type
             === PeerRtSnapshotRequestDTO::MESSAGE_TYPE));
         $this->assertSame([PeerRtSnapshotRequestDTO::MESSAGE_TYPE], $requests, 'The exact repair was answered, so a new hold asks again');
         RtStaleness::clear('unitRows', ['7', '8', '9', '10']);
@@ -346,8 +342,7 @@ final class PeerServerRtHandOverTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, $local, [], PeerTestTls::unread(), PeerTestMarkers::shared());
         [$link, $far] = $this->makeLinkedPair($server, $local);
         $this->handshake($link, $far);
-        $link->write();
-        $this->drain($far);
+        PeerTestSession::drainWriter($link, $far);
         $parts = [];
         $node = new RtSyncStreamChannel(
             static function (RtSyncStreamFrame $frame) use (&$parts): void {
@@ -373,9 +368,7 @@ final class PeerServerRtHandOverTest extends TestCase
             $feed();
         };
         $requests = function () use ($link, $far): int {
-            $link->write();
-
-            return count(array_filter($this->frameTypesOf($far), static fn (string $type): bool => $type
+            return count(array_filter($this->frameTypesOf($far, $link), static fn (string $type): bool => $type
                 === PeerRtSnapshotRequestDTO::MESSAGE_TYPE));
         };
         $sink->cancellations = [true, true, true, false, true];
@@ -609,18 +602,16 @@ final class PeerServerRtHandOverTest extends TestCase
         $this->attach($server, $link);
         $this->handshake($link, $far);
         $this->declareInterest($server, $link);
-        $link->write();
         // Clears the welcome and roster the handshake itself queued, so what is asserted below is
         // the two frames these cases are about and nothing else.
-        $this->drain($far);
+        PeerTestSession::drainWriter($link, $far);
 
         $server->streamRtSnapshotToNode('node-b', 'unitRows', RtSnapshotScope::rows(['7']), true);
         $server->broadcastRtSync(SignalTypeConstants::RT_SYNC_UPDATED, $this->rtSyncUpdated(), partialOwner: true);
-        $link->write();
 
         $this->assertSame(
             [self::SNAPSHOT_PART, PeerRtSyncStreamDTO::MESSAGE_TYPE],
-            $this->frameTypesOf($far),
+            $this->frameTypesOf($far, $link),
             'One link, one buffer, FIFO: the delta cannot arrive before the snapshot it follows',
         );
     }
@@ -1083,12 +1074,14 @@ final class PeerServerRtHandOverTest extends TestCase
      * Names the frame types that have arrived at the far end of a pair, in arrival order.
      *
      * @param Socket $far Far end of the pair
+     * @param ?PeerLink $writer Writer to flush through all available data slots before inspecting the frames
      * @return list<string> Wire message types, oldest first
      */
-    private function frameTypesOf(Socket $far): array
+    private function frameTypesOf(Socket $far, ?PeerLink $writer = null): array
     {
         $types = [];
-        foreach (explode("\n", $this->drain($far)) as $line) {
+        $wire = $writer === null ? $this->drain($far) : PeerTestSession::drainWriter($writer, $far);
+        foreach (explode("\n", $wire) as $line) {
             if ($line === '') {
                 continue;
             }

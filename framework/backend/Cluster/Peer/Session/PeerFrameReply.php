@@ -5,8 +5,11 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
+use Random\RandomException;
 use Hilos\Utils\Logger;
 use Throwable;
+use WeakReference;
 
 /** An existing waiter's refusal, captured without the request payload. */
 final class PeerFrameReply
@@ -17,12 +20,22 @@ final class PeerFrameReply
      * @param string $frameType Packed DTO type of the position that owns this reply
      * @param Closure(string, ?string): void $refuse Answers for the destination and the leader known at session end
      * @param ?Closure(): void $offered Settles the application phase on the first handoff to a writer
+     * @param ?WeakReference<PeerNodeSession> $uploadOrigin Original return session for a relayed file action
      */
     public function __construct(
         public readonly string $frameType,
         private ?Closure $refuse,
         private ?Closure $offered = null,
+        private readonly ?WeakReference $uploadOrigin = null,
     ) {
+    }
+
+    /** @param PeerNodeSession $destination Session that will either hand the file action to its writer or prove its refusal */
+    public function relayingUploadTo(PeerNodeSession $destination): void
+    {
+        if ($this->refuse !== null) {
+            $this->uploadOrigin?->get()?->trackUploadRefusal($this->refuse, $destination);
+        }
     }
 
     /** @param Closure(): void $wake Route fact that may have arrived before the application returned the phase */
@@ -48,6 +61,7 @@ final class PeerFrameReply
     /**
      * @param string $nodeId Original destination
      * @param ?string $leaderId Leader at session end
+     * @throws RandomException When cleanup during the upload refusal cannot obtain entropy
      */
     public function reportUnwritten(string $nodeId, ?string $leaderId): void
     {
@@ -60,6 +74,10 @@ final class PeerFrameReply
             $refuse?->__invoke($nodeId, $leaderId);
             $wake?->__invoke();
         } catch (Throwable $failure) {
+            $cause = $failure instanceof ClusterException ? $failure->getPrevious() : $failure;
+            if ($this->uploadOrigin !== null && $cause instanceof RandomException) {
+                throw $cause;
+            }
             Logger::warning("Peer frame refusal failed for {$nodeId}: {$failure->getMessage()}");
         }
     }

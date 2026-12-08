@@ -350,10 +350,11 @@ over; do not send it as a `reliable` frame and hope the session holds.
 ## The Node Session
 
 Two masters keep one node session across ordinary link cuts. The link discards
-its pending bytes on close. The session retains the guaranteed control payloads
-accepted for the node until the peer acknowledges them. Losing the working
-link is no departure of the node: the node goes offline, and failover of its
-agents follows, only with the end of its session.
+its pending bytes on close. The session retains guaranteed control payloads
+until the peer acknowledges them and upload-family frames until the peer's
+`uploadAck` covers them. Losing the working link is no departure of the node:
+the node goes offline, and failover of its agents follows, only with the end of
+its session.
 
 **The start number.**
 
@@ -377,9 +378,11 @@ A second link continuing the same session follows the rule for a duplicate link 
 **Numbers and acknowledgments.**
 
 - `PeerSession` (`framework/backend/Cluster/Peer/Session/PeerSession.php`)
-  numbers each payload, drops duplicate positions and includes the last
+  numbers each control payload, drops duplicate positions and includes the last
   accepted position in every outgoing numbered envelope. At the end of a read
-  pass it can send a standalone receipt for a position still owed.
+  pass it can send a standalone receipt for a position still owed. The upload
+  stream has its own positions and piggybacks its acknowledgment on its next
+  outgoing frame.
 - A receipt records acceptance into the session and frees the acknowledged
   prefix of the sender's resend buffer. The sender's delivery outcome is separate.
 - Numbered control frames begin with two integer fields, `seq` ≥ 1 and
@@ -407,11 +410,13 @@ prefix. The session admits as many consecutive waiting payloads as fit behind
 the retained suffix. A smaller payload behind the first one still waiting
 keeps its place. An ordinary cut or a writer replacement preserves both queues.
 
-The current writer reserves the wire span of the admitted range in its FIFO.
-The queued handshake prefix precedes it. Bootstrap, released RT turns, data
-and upload boundaries take their places behind it. The session
-owns each payload until its receipt. A position counts as handed to a writer
-when that writer takes the frame from the range.
+The current writer reserves the wire span of the admitted control range in its
+FIFO, after the queued handshake prefix. Bootstrap, released RT callbacks and
+other control frames keep their session order there. RT and upload data remain
+in their own session streams; the writer pulls from them only when its output
+buffer is empty. The session owns each control payload until its receipt. A
+position counts as handed to a writer when that writer takes the frame from
+the range.
 
 Peer-session work in one master turn is bounded independently of either
 window's size. A valid receipt or attach commits both byte totals, the
@@ -435,19 +440,22 @@ place until transport removal, including across partial writes. Ordinary
 output keeps its 8 MiB backpressure cap. Within a turn, each oversized
 numbered frame is paced individually and its ordinary neighbors retain their
 full wire charge. On another replacement, the replaced writer writes nothing
-more: what it still held, a partly written frame among it, is dropped
-(`PeerLink::markReplaced()`), and so is an upload release queued on it. The
-session's sole writer replays on the replacement every position after the one
-the peer's handshake says it received.
+more: what it still held, including a partly written frame, is dropped
+(`PeerLink::markReplaced()`). The session's sole writer replays every numbered
+control position after the one the peer's handshake says it received. The
+upload stream separately replays its unacknowledged frames, including a
+release, in upload order.
 
 The side that dialed the replacing link closes the replaced one as soon as it
 activates the replacement; the other side switched first, stops reading the
 replaced link and waits for that close or for its own silence deadline. Neither
 close is the node's departure. The close drops the replaced link's remaining
-output and unread input and settles unused upload capacity on the original
-channel. At master exit, the peer server finishes pending releases after the
-clients close and before the event loop is retired, including at the drain
-ceiling. Received worker debt stays charged until settlement.
+output and unread input. A link change alone does not settle the session's
+upload capacity; a delivered release returns its unused capacity, and the
+session end settles what remains. At master exit, the peer server finishes
+pending releases after the clients close and before the event loop is retired,
+including at the drain ceiling. Received worker debt stays charged until
+settlement.
 
 **A cut link.**
 
@@ -477,8 +485,9 @@ ceiling. Received worker debt stays charged until settlement.
   source build still requires its original transport slot.
 - A placement query and its ordered Stops pass packing together. An encoding
   failure consumes no positions. Only the numbered part of a mixed prefix
-  survives a cut. An unnumbered frame or a reserved upload portion requires
-  a working link.
+  survives a cut. An unnumbered frame requires a working link. An upload
+  portion waits in its session stream for a writer and is replayed if that
+  writer changes.
 
 The addressed port reports acceptance when the main frame gets a session
 position or enters its writer's RT queue. The latter can return before
@@ -582,8 +591,12 @@ A fresh session offered by the other peer records an end that happened there.
   turns waiting behind them across a change of writer.
   Ending the session surrenders those unsent turns. Terminal shutdown releases
   disconnected sessions and finishes surrendered work, including a running
-  continuation. Outgoing upload receipts settle after the original link has
-  physically removed their bytes and the last raw reference has gone.
+  continuation. Outgoing upload receipts settle after the physical writer has
+  removed the staged wire bytes and the last raw reference has gone.
+  During graceful shutdown a current writer drains a prepared RT answer even
+  if its last control frame has left the socket and the next RT pass is still
+  queued. An outgoing operation waiting for peer credit or a final answer
+  lets shutdown proceed when the local output has drained.
 - A fresh agreement with the same start ends the prior session with
   `PeerEnded`. This records the other side's end of the shared session. The
   node departs with that end, then joins again.
@@ -673,10 +686,9 @@ nothing at all.
 - Unnumbered frames of the old link — votes, the leader's heartbeat, the clock,
   a frozen node's report — are lost: they are `unguaranteed`, and the next one
   replaces the lost one.
-- An upload that ran over the replaced link is interrupted and its browser is
-  told, as on a cut. An upload outlives a change of link only once it is a
-  stream of its own
-  (not in the code yet — HIL-2382).
+- An upload that ran over the replaced link continues in the session's upload
+  stream. Its browser is told only when the session ends or the upload's owner
+  changes.
 - Source interest and addressed repair work can take snapshots and queue
   their answers for the exact session while it has no writer. A replacement
   resumes that work and keeps the accepted picture. A new session starts
@@ -699,8 +711,10 @@ of arrival — and gets the same result on every run.
 
 ## Lanes And The After-Write Mark
 
-There is one link per pair of nodes, and it stays one. Today it is also one
-queue: data and control wait in the same line.
+There is one physical link between a pair of nodes. Its writer fills one
+output buffer from three queues: unguaranteed, control and data. Frame types
+declare their lane through `PeerDTO::delivery()->lane`; the lane is not a wire
+field. Control positions belong to the node session, not to the physical link.
 
 **Two lanes.** The RT stream — operations and snapshots — already has positions
 of its own and answers every operation `applied`, `refused` or `gap`, and the
@@ -709,50 +723,48 @@ skip in the place of an operation dropped before its first part `skipped`
 one pair of directions per session, opened at the session's first use of it,
 with an id minted per session — a new session is a new stream.
 
-- The peer link submits `reliable`, `request` and `state` frames in the
-  control lane to `PeerSession` for numbering. The data lane keeps its
-  existing wire format.
-- A control frame that waited behind an RT write keeps its place when the
-  link changes. The stream keeps the bytes of what went out unanswered, each
-  with the session position already admitted to the old writer's queue when it
-  was written (`PeerSession::admittedThrough()`), and the new writer is handed
-  the kept parts and the session's numbered frames in the order the old link
-  carried them (`PeerSession::attach()`). A frame waiting behind a write not yet
-  out waits in the session's stream, with a writer or without one.
-- Control frames travel in a lane of their own, so that a large RT write holds
-  back no order, verdict or release
-  (not in the code yet — HIL-2382).
-- The data lane is the RT stream with the positions and answers it has, and it
-  gets no second row of session numbers
-  (not in the code yet — HIL-2382).
+- The peer link reads each type's declaration and puts control frames in the
+  session's numbered `PeerSession` stream. The control envelope carries
+  `seq` and `ack`, but not the lane.
+- A control frame that waits behind an RT write remains held at the sender.
+  `RtSyncStreamChannel::writeBehind()` releases its callback through
+  `PeerLink::queueInTurn()` after the final part or skip is staged. The frame
+  then enters the session's control stream. A writer change preserves this
+  order; unanswered numbered frames replay after the position the handshake
+  says the peer received (`PeerSession::attach()`).
 - The stream belongs to the session and goes on from the same place when the
   link changes: a write or a snapshot already begun is not begun again, and no
   snapshot is sent or asked for in its stead.
 - The upload family — `peer_upload_reserve`, `peer_upload_granted`,
   `peer_upload_accepted`, `peer_upload_release` and the portion of
   `peer_signal` that carries `uploadReservation` — is one ordered stream in the
-  data lane, and an upload outlives a change of link
-  (not in the code yet — HIL-2382).
-
-Today an upload's window is counted on the link instance that carries it.
-
-- The writer of a link sends `unguaranteed` frames first, then control, then
-  data, and hands data to the link only when its write buffer is empty
-  (not in the code yet — HIL-2382).
+  data lane per node session. Each frame carries integer `uploadSeq` and
+  `uploadAck` at the top level; `PeerUploadStream` sets them when it stages the
+  frame. The sender retains unacknowledged frames, replays them in order on a
+  replacement writer and the receiver drops positions it has already accepted.
+  Upload windows and acknowledgments survive a writer change within the same
+  session.
+- The writer sends all unguaranteed frames first, then control frames until its
+  output buffer is full. It pulls one data frame only while that buffer is
+  empty, alternating between the RT and upload streams. A ready control
+  callback follows the final RT part or skip. The upload budget is separate
+  from the ordinary output buffer's 8 MiB cap.
 
 **What a type declares.**
 
 Together with its class, each peer frame type declares its lane, whether it
-must follow preceding RT writes, and its order groups. The current RT queue
-reads the after-write declaration for topic frames. `PeerFrameDeliveryDeclarationTest` visits
-every concrete peer frame type and the upload portion of `peer_signal`,
-checking that each returns a declaration with a list of distinct order groups.
+must follow preceding RT writes, and its order groups. The writer reads the
+declared lane; the envelope carries no lane field.
+`PeerFrameDeliveryDeclarationTest` visits every concrete peer frame type and
+the upload portion of `peer_signal`, checking that each returns a declaration
+with a list of distinct order groups.
 
 **The mark.** Some control frames are read against the receiver's copy of RT:
 a signal an agent sent right after its write must not be handled before that
-write is applied. Today a hand-written list decides which frames wait —
-`PeerLink::readsBehindRtWrites()` — and they wait in the
-session's RT stream behind the write itself (`PeerNodeSession::writeInTurn()`).
+write is applied. Today the sender keeps these frames behind the write until
+its final part or skip is staged; `PeerLink::readsBehindRtWrites()` identifies
+frames that must follow writes, including the holder's RT replica offer. The receiver-side `after`
+field and hold are not in place yet.
 
 - A frame that must be read after a write carries `after`: the number of the
   last operation the RT stream *took* before the frame, and the transport sets
@@ -818,12 +830,11 @@ pass, not inside that call, and what it raises is reported on the peer server's
 connection card. That stays as it is.
 
 One known defect is cured only in part, and the norm says so. Today the word by
-which a leader releases a node waits behind RT writes like any frame of the
-list, so a slave cut off from its leader works longer than it should (recorded
-as P-1298).
+which a leader releases a node enters control immediately instead of waiting
+behind an RT write, so a slave cut off from its leader can act on the release
+without waiting for a large write (recorded as P-1298). The receiver rejects
+later place, query or stop commands that carry the released term.
 
-- With lanes the release no longer waits behind a large write
-  (not in the code yet — HIL-2382).
 - It may still stand behind a held place or stop of the same leader, because
   all three belong to the group `placement`
   (not in the code yet — HIL-2383).
@@ -1473,8 +1484,6 @@ The table of the channel between nodes has a row per frame type, and
 columns:
 
 - **Type** — the name on the wire, the type's `MESSAGE_TYPE`.
-- **Today** — what happens to a lost frame of the type in today's code, in one
-  phrase.
 - **Class** — its delivery class.
 - **Lane** — `control` or `data`.
 - **`after`** — whether the frame carries the mark.
@@ -1490,8 +1499,7 @@ How a row is read:
   mark and order groups. Signal-only frames select their effective class in
   `frameDelivery()` from the signal declaration. The upload portion has its own
   declaration in `PeerSignalDTO::uploadPortionDelivery()`.
-- The **Lane** column holds once control has a lane of its own
-  (not in the code yet — HIL-2382).
+- The writer selects the declared lane when staging each frame.
 - The **`after`** and **Order group** columns hold once the mark replaces
   today's list; a type that names a group and carries no mark is never held by
   itself, it waits behind a held frame of its group
@@ -1501,13 +1509,13 @@ How a row is read:
 - The handshake and the keepalive of a link stay below the session, which
   numbers none of their frames and carries none of them over to another link.
 
-Today the order behind RT writes is two lists in `PeerLink`:
-`readsBehindRtWrites()` covers the marked entries below, including
-`peer_rt_replica_offer`, and also `peer_placement_query` and
-`peer_request_outcome` when it carries a `peer_placement_verdict` or
-`peer_agent_status` reply. Topic frames use their topic's after-write
-declaration. Membership and freeze also wait behind RT writes on the current
-queue.
+The session's RT stream holds the marked frames, including
+`peer_rt_replica_offer`, until their preceding writes reach a final part or skip.
+Topic frames use their topic's after-write declaration. Membership takes
+a control position immediately. The freeze topic keeps its ordered turn
+so protected-mode messages can follow the version that enables them.
+A placement query follows a waiting place, stop or query. A verdict
+follows a waiting frame that names the same agent.
 `agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
 Restart, placement requests and placement replies. An outcome with a typed
 reply inherits that reply's after-write order and agent keys. An RT refusal snapshot
@@ -1566,7 +1574,7 @@ recovery.
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
 | **Signals, replies, connections and uploads** | | | | | | |
 | `peer_signal` | a confirmed agent signal returns its delivery outcome; an unconfirmed signal has no outcome. An unwritten position can refuse a waiting subscription, command or HTTP request. A browser action may still time out | of the signal: `request` when `confirmed`, `unguaranteed` when `unconfirmed` | `control` | yes | `agent` | today |
-| `peer_signal`, the portion of an upload | lost only with its link: the upload is interrupted and the browser is told | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_signal`, the portion of an upload | `reliable`, inside the upload's stream | `data` | no | — | today |
 | `peer_client_signal` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. A missed browser action response can time out even when the action ran | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
@@ -1574,10 +1582,10 @@ recovery.
 | `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
 | `peer_group_leave_all` | that node keeps the connection in the previous person's groups and keeps sending it their fan-outs | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
 | `peer_page_access_reassess` | pages on that node keep showing what the person may no longer see until something else re-decides them | `state` — part of browser connections | `control` | yes | — | (not in the code yet — HIL-2385) |
-| `peer_upload_reserve` | lost only with its link: the upload is interrupted and the browser is told | `request`, correlated by the upload itself | `data` | no | — | (not in the code yet — HIL-2382) |
-| `peer_upload_granted` | the sender waits with no clock until the link closes, and the upload is then interrupted | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
-| `peer_upload_accepted` | the transfer is settled anyway when the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
-| `peer_upload_release` | the receiver holds the capacity until the link closes | `reliable`, inside the upload's stream | `data` | no | — | (not in the code yet — HIL-2382) |
+| `peer_upload_reserve` | `request`, correlated by the upload itself | `data` | no | — | today |
+| `peer_upload_granted` | `reliable`, inside the upload's stream | `data` | no | — | today |
+| `peer_upload_accepted` | `reliable`, inside the upload's stream | `data` | no | — | today |
+| `peer_upload_release` | `reliable`, inside the upload's stream | `data` | no | — | today |
 | **RT** | | | | | | |
 | `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. A cut leaves the session and its accepted interest in place | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
 | `peer_rt_snapshot_query` | `nodeId` and `collectionKeys` ask for rows after the asker's interest picture is applied on the exact session | `state` — what a node reads | `control` | no | — | today |
@@ -1639,9 +1647,10 @@ Why a row stands as it does, where the row itself does not say:
   it answers an order, and it reports a stop nobody ordered. The first becomes
   the outcome of the request; the second cannot be a request's outcome and
   becomes part of what the node hosts.
-- **`peer_rt_sync_stream` and the upload family are `reliable` without session
-  numbers**: each is an ordered stream that keeps a count of its own — the RT
-  stream's is the revision an operation was taken under.
+- **`peer_rt_sync_stream` and the upload family are reliable without the
+  control stream's `seq` and `ack`**: each is an ordered stream with its own
+  positions. The RT stream's position is the revision an operation was taken
+  under; the upload family carries `uploadSeq` and `uploadAck`.
 - **`peer_db_sync` is `reliable`, not a topic**: the base of a cached row is
   the database, and a node that may have missed a change reads the row again.
 - **`peer_db_rehydrate` with `peer_db_rehydrated`** is the remaining exchange

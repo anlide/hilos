@@ -144,6 +144,8 @@ final class RtSyncStreamChannel
 
     /** @var SplQueue<RtSyncStreamOperation|RtSyncStreamSnapshot> Operations taken and not begun */
     private SplQueue $outbox;
+    /** @var SplQueue<RtSyncStreamFrame> Answers owed by this channel while its writer is busy */
+    private SplQueue $pendingAnswers;
 
     /** @var array<int, RtSyncStreamSnapshot> Cuts still open to metadata changes, by outgoing revision */
     private array $unstartedSnapshots = [];
@@ -274,6 +276,7 @@ final class RtSyncStreamChannel
      * @param ?Closure(): int $mark What the host says of its own writing as a part is written, kept with the part
      *        ({@see RtSyncStreamKeptFrame::$mark}): on a link that carries other frames it must send again, the place
      *        among them the part went out at. Null gives no mark
+     * @param ?Closure(): bool $hasWriteSlot Whether the writer can take one whole frame now
      */
     public function __construct(
         private readonly Closure $write,
@@ -284,9 +287,11 @@ final class RtSyncStreamChannel
         private readonly ?Closure $staleness = null,
         private readonly ?Closure $hasWriter = null,
         private readonly ?Closure $mark = null,
+        private readonly ?Closure $hasWriteSlot = null,
     ) {
         $this->streamId = RandomHelper::hex(RtSyncStreamFrame::STREAM_ID_BYTES);
         $this->outbox = new SplQueue();
+        $this->pendingAnswers = new SplQueue();
         $this->behind = new SplQueue();
         $this->answerWaits = new SplQueue();
         $this->incoming = new SplQueue();
@@ -969,11 +974,38 @@ final class RtSyncStreamChannel
         return $this->encoder !== null || !$this->outbox->isEmpty();
     }
 
+    /** @return bool Whether a prepared answer still needs a turn on the session writer */
+    public function hasPendingAnswer(): bool
+    {
+        return !$this->pendingAnswers->isEmpty();
+    }
+
+    /** @return bool Whether an empty writer can advance an answer or a sending position with credit */
+    public function hasWritableFrame(): bool
+    {
+        return $this->hasPendingAnswer() || (!$this->awaitingNext && ($this->encoder !== null
+            || (!$this->outbox->isEmpty() && $this->windowAdmits($this->outbox->bottom()->revision))));
+    }
+
+    /**
+     * Schedule the ordinary RT pass once the host has room for a waiting frame.
+     *
+     * @throws LogicException When a segmented lease closed or a work protocol broke
+     * @throws InvalidFormatException Never: the parts and answers this end writes are valid
+     * @throws InvalidArgumentException Never: a fresh allowance is valid
+     */
+    public function writerReady(): void
+    {
+        if ($this->hasWritableFrame()) {
+            $this->wakeUp();
+        }
+    }
+
     /** @return bool Whether nothing is queued, in flight, being applied or awaiting an answer in either direction */
     public function isIdle(): bool
     {
-        return $this->outbox->isEmpty() && $this->encoder === null && $this->awaiting === [] && $this->incoming->isEmpty()
-            && $this->delivering === null && $this->receiving === null;
+        return $this->pendingAnswers->isEmpty() && $this->outbox->isEmpty() && $this->encoder === null && $this->awaiting === []
+            && $this->incoming->isEmpty() && $this->delivering === null && $this->receiving === null;
     }
 
     /**
@@ -1194,8 +1226,12 @@ final class RtSyncStreamChannel
             if ($behind !== null) {
                 return $behind;
             }
-            if (!$this->canWrite()) {
+            if (!$this->canWrite() || ($this->hasWriteSlot !== null && !($this->hasWriteSlot)())) {
                 return false;
+            }
+            if (!$this->pendingAnswers->isEmpty()) {
+                $this->writeFrame($this->pendingAnswers->dequeue());
+                continue;
             }
             if ($this->encoder === null) {
                 if ($this->outbox->isEmpty() || !$this->windowAdmits($this->outbox->bottom()->revision)) {
@@ -1299,6 +1335,7 @@ final class RtSyncStreamChannel
     /**
      * Writes one frame of this channel's own, a part or an answer: never in the turn the frames of
      * another kind keep, even when the host's writer comes back through {@see self::writeInTurn()}.
+     * A live writer without a free slot owes its answers at the next pull.
      * Without a writer nothing is written, and nothing is lost by it: a part is kept for the next
      * writer, and an answer is given again to the repeat the other end sends for want of it.
      *
@@ -1309,6 +1346,17 @@ final class RtSyncStreamChannel
         if (!$this->canWrite()) {
             return;
         }
+        if ($frame->isAnswer() && $this->hasWriteSlot !== null
+            && (!$this->pendingAnswers->isEmpty() || !($this->hasWriteSlot)())) {
+            $this->pendingAnswers->enqueue($frame);
+            return;
+        }
+        $this->writeFrame($frame);
+    }
+
+    /** @param RtSyncStreamFrame $frame Part or answer admitted by the current writer */
+    private function writeFrame(RtSyncStreamFrame $frame): void
+    {
         $this->emitting = true;
         try {
             ($this->write)($frame);

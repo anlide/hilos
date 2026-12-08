@@ -51,6 +51,7 @@ final class CommandClientUploadPoolTest extends TestCase
         Hilos::$env = new EnvAccessor();
         Hilos::$cluster = null;
         $this->manager = new ReflectionClass(UploadPoolTestManager::class)->newInstanceWithoutConstructor();
+        new ReflectionProperty(DaemonManager::class, 'agentManagerDaemon')->setValue($this->manager, $this->createStub(AgentManagerDaemon::class));
         $this->server = new CommandServer('127.0.0.1', 0);
         $this->server->setUploadMemoryTestDoor($this->manager);
     }
@@ -178,6 +179,6 @@ final class UploadPoolTestManager extends DaemonManager
 
     protected function createAgentManagerDaemon(): AgentManagerDaemon
     {
-        throw new LogicException('No agent roster needed for command boundary checks');
+        throw new LogicException('The command pool test supplies its own agent roster');
     }
 }

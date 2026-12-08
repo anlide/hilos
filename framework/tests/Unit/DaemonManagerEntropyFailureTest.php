@@ -6,11 +6,17 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Core\EventLoop\EventLoop;
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\RtSyncSink;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Daemon\ContainedFailureSink;
+use Hilos\Core\Daemon\DaemonDeparture;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
@@ -19,7 +25,9 @@ use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Server\ServerInterface;
 use Hilos\Socket\SocketException;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use Random\RandomException;
 use ReflectionClass;
@@ -72,14 +80,82 @@ final class DaemonManagerEntropyFailureTest extends TestCase
     {
         $manager = new DaemonManagerEntropyFailureTestManager();
         $server = new DaemonManagerEntropyFailureTestServer(null);
-        $client = new DaemonManagerEntropyFailureTestClient(new RandomException(self::REFUSAL_MESSAGE));
+        $client = new DaemonManagerEntropyFailureTestClient(
+            new RandomException(self::REFUSAL_MESSAGE),
+            new ClusterException('Close failed', previous: new RandomException('Second refusal')),
+        );
 
         $manager->readClient($server, $client);
 
         $this->assertTrue($manager->exitRequested());
+        $this->assertSame(DaemonDeparture::Failed, $manager->departure());
         $this->assertTrue($client->closed);
         $this->assertSame([$client], $server->removedClients);
-        $this->assertStringContainsString(self::REFUSAL_MESSAGE, (string)file_get_contents($this->logFile));
+        $logged = (string)file_get_contents($this->logFile);
+        $this->assertStringContainsString(self::REFUSAL_MESSAGE, $logged);
+        $this->assertStringNotContainsString('Second refusal', $logged);
+    }
+
+    /**
+     * @param bool $manual Whether the unbound server ticks the link
+     * @param bool $readFails Whether a failed read triggers the close after an announced leave
+     */
+    #[TestWith([false, false], 'read callback closes a departing writer')]
+    #[TestWith([true, false], 'manual tick closes a silent writer')]
+    #[TestWith([false, true], 'read callback discards a writer after a read failure')]
+    #[TestWith([true, true], 'manual tick discards a writer after a read failure')]
+    public function testPeerCloseEntropyRefusalStopsTheNode(bool $manual, bool $readFails): void
+    {
+        $manager = new DaemonManagerEntropyFailureTestManager();
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $pipe = $network->link('b', 'a');
+            $network->run();
+            $network->registerMaster('a', $manager);
+            $server = $network->server('a');
+            $held = $server->uploadSessionToNode('b');
+            $writer = $held->link();
+            $silence = $manual && !$readFails;
+            if ($silence) {
+                Closure::bind(function (): void {
+                    $this->lastHeardAt -= $this->linkTimeoutSec;
+                }, $writer, PeerLink::class)();
+            } else {
+                $held->announcedLeave = true;
+                if ($readFails) {
+                    $pipe->acceptorEnd()->onFrameRead = static fn () => throw new SocketException('Scripted read failed');
+                    $pipe->dialerEnd()->write((new PeerPingDTO())->toJson() . "\n");
+                } else {
+                    $pipe->cut();
+                }
+            }
+            $sink = $this->createMock(RtSyncSink::class);
+            $sink->expects($this->once())->method('noteNodeUnreachable')->willThrowException(new RandomException(self::REFUSAL_MESSAGE));
+            $network->within('a', function () use ($sink, $manual, $manager, $server, $writer): void {
+                Hilos::$cluster->registerRtSyncSink($sink);
+                if ($manual) {
+                    $this->tickServers($manager);
+                } else {
+                    $manager->runReadyClient($server, $writer);
+                }
+            });
+
+            self::assertSame($silence ? PeerSessionEndReason::Silence : PeerSessionEndReason::Left, $held->session->endReason());
+            self::assertNull($held->link());
+            self::assertFalse($server->hasActiveLinkToNode('b'));
+            self::assertSame([], $server->getClients());
+            self::assertTrue($manager->exitRequested());
+            self::assertSame(DaemonDeparture::Failed, $manager->departure());
+            $logged = (string)file_get_contents($this->logFile);
+            self::assertStringContainsString('stopping this node: ' . self::REFUSAL_MESSAGE, $logged);
+            if ($readFails) {
+                self::assertStringContainsString('Scripted read failed', $logged);
+            }
+        } finally {
+            $network->close();
+        }
     }
 
     /**
@@ -91,11 +167,15 @@ final class DaemonManagerEntropyFailureTest extends TestCase
     {
         $manager = new DaemonManagerEntropyFailureTestManager();
         $server = new DaemonManagerEntropyFailureTestServer(null);
-        $client = new DaemonManagerEntropyFailureTestClient(new SocketException('read failed'));
+        $client = new DaemonManagerEntropyFailureTestClient(
+            new SocketException('read failed'),
+            new ClusterException('Close failed', previous: new SocketException(self::REFUSAL_MESSAGE)),
+        );
 
         $manager->readClient($server, $client);
 
         $this->assertFalse($manager->exitRequested());
+        $this->assertSame(DaemonDeparture::Stopped, $manager->departure());
         $this->assertTrue($client->closed);
         $this->assertSame([$client], $server->removedClients);
     }
@@ -178,6 +258,23 @@ final class DaemonManagerEntropyFailureTestManager extends DaemonManager
     public function exitRequested(): bool
     {
         return $this->shouldExit;
+    }
+
+    /** @return DaemonDeparture The recorded outcome of the requested stop */
+    public function departure(): DaemonDeparture
+    {
+        return $this->departure;
+    }
+
+    /**
+     * @param ServerInterface $server Server owning the scripted client
+     * @param ClientInterface $client Ready peer writer
+     */
+    public function runReadyClient(ServerInterface $server, ClientInterface $client): void
+    {
+        $this->eventLoop = new EventLoop();
+        $this->registerClientSocket($server, $client);
+        $this->eventLoop->tick();
     }
 
     /**
@@ -385,8 +482,9 @@ final class DaemonManagerEntropyFailureTestClient implements ClientInterface
 
     /**
      * @param Throwable $failure Failure the read hands back
+     * @param ?Throwable $closeFailure Failure from closing an already failed client
      */
-    public function __construct(private readonly Throwable $failure)
+    public function __construct(private readonly Throwable $failure, private readonly ?Throwable $closeFailure = null)
     {
     }
 
@@ -438,6 +536,9 @@ final class DaemonManagerEntropyFailureTestClient implements ClientInterface
     public function close(): void
     {
         $this->closed = true;
+        if ($this->closeFailure !== null) {
+            throw $this->closeFailure;
+        }
     }
 
     /** @throws Throwable The fixture's refusal also exercises the periodic client guard */

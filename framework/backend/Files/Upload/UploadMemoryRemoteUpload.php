@@ -51,6 +51,9 @@ final class UploadMemoryRemoteUpload
         if ($remainingBytes === 0 || !$this->peer->isOpen()) {
             return null;
         }
+        if ($this->acquiring === null && !$this->peer->canRequest()) {
+            return null;
+        }
         if ($this->localFirst && $this->held === null) {
             $this->held = $this->pool->hold($this->acceptKey, $this->clientUploadId, $this->desiredBytes);
             if ($this->held === null) {
@@ -58,7 +61,7 @@ final class UploadMemoryRemoteUpload
             }
         }
         $this->acquiring ??= $this->peer->request($this->held?->remainingBytes ?? $remainingBytes);
-        if ($this->acquiring->bytes === null || $this->acquiring->canceled) {
+        if ($this->acquiring?->bytes === null || $this->acquiring->canceled) {
             return null;
         }
         $this->held ??= $this->pool->hold($this->acceptKey, $this->clientUploadId, $this->desiredBytes);
@@ -82,22 +85,6 @@ final class UploadMemoryRemoteUpload
     }
 
     /**
-     * Preflight all contributions before the pool replaces a logical receipt with portions.
-     *
-     * @param array<string, int> $reservationBytes Source window contributions in original byte order
-     * @throws PeerTransportException When any part has lost its original receiver window
-     */
-    public function assertPortions(array $reservationBytes): void
-    {
-        foreach ($reservationBytes as $localWindowId => $bytes) {
-            $grant = $this->windows[$localWindowId] ?? null;
-            if ($grant === null || $grant->canceled || !$this->peer->isOpen() || $bytes <= 0 || $bytes > $grant->remainingBytes) {
-                throw new PeerTransportException('Upload portion has no live two-node window');
-            }
-        }
-    }
-
-    /**
      * @param string $localWindowId Source contribution in byte order
      * @param string $receiptId Distinct source portion identity
      * @param int $bytes Raw portion length
@@ -105,14 +92,12 @@ final class UploadMemoryRemoteUpload
      * @throws PeerTransportException When bytes exceed or leave the original two-node window
      * @throws InvalidFormatException When the portion envelope has invalid identities or size
      */
-    public function takePortion(string $localWindowId, string $receiptId, int $bytes): UploadMemoryReservationData
+    public function portionEnvelope(string $localWindowId, string $receiptId, int $bytes): UploadMemoryReservationData
     {
         $grant = $this->windows[$localWindowId] ?? null;
         if ($grant === null || $grant->canceled || !$this->peer->isOpen() || $bytes <= 0 || $bytes > $grant->remainingBytes) {
             throw new PeerTransportException('Upload portion has no live two-node window');
         }
-        $grant->remainingBytes -= $bytes;
-
         return new UploadMemoryReservationData($grant->id, $receiptId, $bytes);
     }
 
@@ -120,12 +105,14 @@ final class UploadMemoryRemoteUpload
      * The release must follow its last serialized portion in the peer FIFO.
      *
      * @param string $localWindowId Window whose portion was just queued on the original link
+     * @param int $bytes Part of the grant taken by that portion
      * @throws PeerTransportException When unused receiver metadata is inconsistent
      */
-    public function afterSend(string $localWindowId): void
+    public function afterSend(string $localWindowId, int $bytes): void
     {
-        $grant = $this->windows[$localWindowId] ?? null;
-        if ($grant !== null && $grant->remainingBytes === 0) {
+        $grant = $this->windows[$localWindowId];
+        $grant->remainingBytes -= $bytes;
+        if ($grant->remainingBytes === 0) {
             $this->peer->release($grant, 0);
             unset($this->windows[$localWindowId]);
         }
@@ -137,6 +124,7 @@ final class UploadMemoryRemoteUpload
      */
     public function cancel(): void
     {
+        $this->pool->cancel($this->acceptKey, $this->clientUploadId);
         if ($this->acquiring !== null) {
             $this->peer->release($this->acquiring, 0);
             $this->acquiring = null;
@@ -146,6 +134,5 @@ final class UploadMemoryRemoteUpload
         }
         $this->windows = [];
         $this->held = null;
-        $this->pool->cancel($this->acceptKey, $this->clientUploadId);
     }
 }

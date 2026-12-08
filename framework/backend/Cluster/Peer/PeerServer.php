@@ -63,6 +63,9 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
+use Hilos\Cluster\Peer\Session\PeerUploadFileOrder;
+use Hilos\Cluster\Peer\Session\PeerUploadStream;
 use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerSession;
@@ -149,6 +152,7 @@ use Hilos\Cluster\Tls\ClusterTlsConfig;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
@@ -158,11 +162,15 @@ use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Exception\LogicException as SessionLogicException;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -174,7 +182,10 @@ use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Database\ReHydrateBarrierSink;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\Files\Upload\DTO\UploadStateSignalData;
+use Hilos\Files\Upload\DTO\UploadOwnerCheckResultSignalData;
 use Hilos\Files\Upload\UploadMemoryMaster;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\HilosException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
@@ -444,6 +455,9 @@ final class PeerServer extends AbstractTlsServer implements
     /** @var ?UploadMemoryMaster The sole master ledger, injected alongside worker/command transports */
     private ?UploadMemoryMaster $uploadMemory = null;
 
+    /** @var WeakMap<WebSocketActionSignalDTO, PeerFrameReply> Transport refusal owed to the session that admitted each file action */
+    private readonly WeakMap $uploadActionReplies;
+
     /** @var ?ProtectedModeCoordinator Protected-mode freeze handler, registered by the leader-orchestration slice; null until then */
     private ?ProtectedModeCoordinator $protectedMode = null;
 
@@ -543,6 +557,7 @@ final class PeerServer extends AbstractTlsServer implements
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendMembershipFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
         );
+        $this->uploadActionReplies = new WeakMap();
         $this->positionedFreezeIntents = new WeakMap();
         $this->freezeTopic = new FreezeTopic(
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
@@ -613,15 +628,20 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param PeerDTO $frame Original frame at packing, before an RT turn can wait
+     * @param ?PeerWriteLane $lane Receives the writer destination from the same instance declaration
      * @return string|PeerFrameReply|null Type and any waiter of a numbered frame, null for a link-local line
      */
-    public function frameSlot(PeerDTO $frame): string|PeerFrameReply|null
+    public function frameSlot(PeerDTO $frame, ?PeerWriteLane &$lane = null): string|PeerFrameReply|null
     {
-        if (!$frame->frameDelivery()->isNumbered()) {
+        $lane = $frame->frameDelivery()->writeLane();
+        if ($lane !== PeerWriteLane::Control) {
             return null;
         }
         if (($frame instanceof PeerClientSignalDTO || $frame instanceof PeerSignalDTO) && $frame->localReply !== null) {
             return $frame->localReply;
+        }
+        if ($frame instanceof PeerSignalDTO && PeerUploadFileOrder::actionFile($frame) !== null) {
+            return PeerUploadActionReply::forAction($frame->signal->data);
         }
         $refuse = $this->prepareRefusal === null ? null : ($this->prepareRefusal)($frame);
         return $refuse === null ? $frame->getType() : new PeerFrameReply($frame->getType(), $refuse);
@@ -1076,8 +1096,13 @@ final class PeerServer extends AbstractTlsServer implements
     public function isReadyToShutdown(): bool
     {
         foreach ($this->sessions as $held) {
-            if ($held->leavingPosition !== null && $held->writer() !== null
-                && ($held->leavingPosition === 0 || $held->session->admittedThrough() < $held->leavingPosition)) {
+            $writer = $held->writer();
+            if ($writer === null) {
+                continue;
+            }
+            if ($held->hasKnownUploadRefusal() || ($held->rtSyncStream?->hasPendingAnswer() && $writer->hasRtWriteSlot())
+                || ($held->leavingPosition !== null
+                    && ($held->leavingPosition === 0 || $held->session->admittedThrough() < $held->leavingPosition))) {
                 return false;
             }
         }
@@ -1233,6 +1258,15 @@ final class PeerServer extends AbstractTlsServer implements
                 }
                 try {
                     $session->retire();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+                try {
+                    $this->uploadMemory?->onPeerClosed($session);
+                } catch (RandomException $fatal) {
+                    if (!$failure instanceof RandomException) {
+                        $failure = $fatal;
+                    }
                 } catch (Throwable $raised) {
                     $failure ??= $raised;
                 }
@@ -2647,7 +2681,8 @@ final class PeerServer extends AbstractTlsServer implements
      * contained and reported as the end of the session ({@see self::reportSessionEndFailure()}), so a timer,
      * a sender or a reader that ended the session carries on; an entropy refusal goes on at once. A master
      * past its last pass departs nobody: what it still ends there is its own disposal, not the node's
-     * leave.
+     * leave. The upload owner settles this generation's windows after departure. An interruption failure
+     * is reported on the ended session, including when a route lookup discovers the end between writers.
      *
      * @param int $slot Local generation slot assigned once at the fresh handshake
      * @param PeerNodeSession $ended Session that relinquished its resend buffer
@@ -2657,6 +2692,37 @@ final class PeerServer extends AbstractTlsServer implements
      * @throws HilosException When a membership wake fails or a stream close fails outside its membership admission
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
+    {
+        $ended->closeUploadStream();
+        $failure = null;
+        try {
+            $this->finishSessionDeparture($slot, $ended, $reason, $leftover);
+        } catch (Throwable $raised) {
+            $failure = $raised;
+        }
+        try {
+            $this->uploadMemory?->onPeerClosed($ended);
+        } catch (RandomException $fatal) {
+            throw $failure instanceof RandomException ? $failure : $fatal;
+        } catch (Throwable $raised) {
+            if (!$failure instanceof RandomException) {
+                $this->reportSessionEndFailure($ended, $raised);
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param int $slot Index of the ending transport generation
+     * @param PeerNodeSession $ended Session ending its streams, readers and membership
+     * @param PeerSessionEndReason $reason Reason reported to the departure observers
+     * @param PeerSessionRemainder $leftover Frames whose outcomes still need disposal
+     * @throws RandomException When cleanup or departure cannot obtain entropy
+     * @throws HilosException When membership or stream cleanup fails
+     */
+    private function finishSessionDeparture(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
         $failure = null;
         $freezeFailure = null;
@@ -2934,12 +3000,12 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Reports the session's failed answer wait, departure observer or membership recipient's stream close
+     * Reports the session's failed answer wait, departure observer, upload cleanup or membership recipient's stream close
      * through the same sink as a failed restart cleanup. The failure is named by the session's node and addressed
      * as any peer connection of this server is.
      *
      * @param PeerNodeSession $ended Session whose cleanup raised
-     * @param Throwable $failure Failure of its wait, membership recipient's stream close or departure observer
+     * @param Throwable $failure Failure during cleanup of this generation
      */
     private function reportSessionEndFailure(PeerNodeSession $ended, Throwable $failure): void
     {
@@ -3142,7 +3208,7 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param PeerNodeSession $held Exact recipient chosen by the publisher
-     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or change to admit behind earlier RT writes
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or change taking its numbered control position
      * @param string $json Wire payload shared by all recipients of this version
      * @return PeerSendAdmission Disposition of the publication, refused if the accepted frame lost its session
      * @throws RandomException When session cleanup encounters an entropy refusal
@@ -3209,20 +3275,20 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @internal Binds a stream-close report to the topic recipient only while its frame takes a position.
      * @param PeerNodeSession $held Exact recipient, including between writers
-     * @param Closure(): void $write Admits the frame through the writer available at execution
-     * @return Closure(): void Admission with the previous recipient restored on return or failure
+     * @param PeerPackedTurn $turn Packed topic snapshot or change
+     * @param ?Closure(PeerSession, int): void $positionAssigned Receives the numbered position of the frame
+     * @param ?Closure(): bool $mayAdmit Permission checked before the frame takes its position
+     * @return PeerSendAdmission Disposition in the recipient's resend window
      */
-    public function membershipWrite(PeerNodeSession $held, Closure $write): Closure
+    public function membershipWrite(PeerNodeSession $held, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
     {
-        return function () use ($held, $write): void {
-            $previous = $this->membershipRecipient;
-            $this->membershipRecipient = $held;
-            try {
-                $write();
-            } finally {
-                $this->membershipRecipient = $previous;
-            }
-        };
+        $previous = $this->membershipRecipient;
+        $this->membershipRecipient = $held;
+        try {
+            return $this->admitToSession($held, $turn, $positionAssigned, $mayAdmit);
+        } finally {
+            $this->membershipRecipient = $previous;
+        }
     }
 
     /**
@@ -4384,11 +4450,6 @@ final class PeerServer extends AbstractTlsServer implements
         } catch (Throwable $raised) {
             $failure = $raised;
         }
-        try {
-            $this->uploadMemory?->onPeerClosed($link);
-        } catch (Throwable $raised) {
-            $failure ??= $raised;
-        }
         if ($this->peerCleanup->terminal) {
             try {
                 $this->uploadMemory?->settlePeerTransfers();
@@ -4403,7 +4464,7 @@ final class PeerServer extends AbstractTlsServer implements
             }
         }
 
-        // An upload interruption or session-end callback can close or replace the route.
+        // A close observer can replace the route before this writer detaches.
         $remote = $link->remoteIdentity();
         if ($remote !== null) {
             $held = $this->sessions[$remote->nodeId] ?? null;
@@ -4765,11 +4826,15 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param string $nodeId Receiver identity captured by ordered acquisition
-     * @return ?PeerLink Current real incarnation, or null while unlinked
+     * @return ?PeerNodeSession Addressable upload generation, including its disconnect window
      */
-    public function uploadLinkToNode(string $nodeId): ?PeerLink
+    public function uploadSessionToNode(string $nodeId): ?PeerNodeSession
     {
-        return $this->activeLinkToNode($nodeId);
+        $held = $this->peerOwnersRetired ? null : $this->sessionForAdmission($nodeId);
+        if (!$held?->acceptsUploads() || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)) {
+            return null;
+        }
+        return $held;
     }
 
     /**
@@ -4985,7 +5050,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($link === null) {
             $held = $this->sessions[$nodeId] ?? null;
             if ($this->peerOwnersRetired || $held === null || ($this->deliveryNodeId === $nodeId && $this->deliverySession !== $held)
-                || !$frame->frameDelivery()->isNumbered()) {
+                || (!$frame->frameDelivery()->isNumbered() && !PeerUploadStream::carries($frame))) {
                 return PeerSendAdmission::Refused;
             }
             return $this->sendPackedToSession(
@@ -5010,6 +5075,9 @@ final class PeerServer extends AbstractTlsServer implements
         PeerNodeSession $held, PeerDTO $frame, string $json, ?Closure $mayAdmit = null, ?PeerPendingRequest $request = null,
         ?Closure $positionAssigned = null,
     ): PeerSendAdmission {
+        if (PeerUploadStream::carries($frame)) {
+            return $held->admitUpload($frame, $json, $mayAdmit);
+        }
         $writer = $held->writer();
         if ($writer !== null) {
             return $writer->sendPackedFrame($frame, $json, positionAssigned: $positionAssigned, mayAdmit: $mayAdmit, request: $request);
@@ -5022,8 +5090,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @internal Numbers one packed turn into a session that has no writer now, for its next connection to
-     *     carry. A link-local turn is refused: it needs a working link.
+     * @internal Numbers one packed turn into the exact session. Its writer carries it now or on the next connection.
      *
      * @param PeerNodeSession $held Exact generation receiving the turn
      * @param PeerPackedTurn $turn Packed prefix and main frame
@@ -5061,7 +5128,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * The router already resolved the final target on this node; this wraps it in a
      * {@see PeerSignalDTO} stamped with the local node as origin and hands it to the target
-     * through the addressed transport. A budgeted upload needs its active link and reservation.
+     * through the addressed transport. A budgeted upload needs its original session and reservation.
      *
      * @param string $targetNodeId Id of the node hosting the target agent
      * @param string $agentType Resolved target agent type
@@ -5088,12 +5155,12 @@ final class PeerServer extends AbstractTlsServer implements
             if ($placementRecoveryRelay) {
                 return false;
             }
-            $link = $this->activeLinkToNode($targetNodeId);
-            if ($link === null) {
+            $session = $this->uploadSessionToNode($targetNodeId);
+            if ($session === null) {
                 return false;
             }
             try {
-                $this->uploadMemory->sendPeerSignal($link, $agentType, $agentIndex, $signal);
+                $this->uploadMemory->sendPeerSignal($session, $agentType, $agentIndex, $signal);
             } catch (HilosException $e) {
                 Logger::warning('Budgeted upload peer delivery refused: ' . $e->getMessage());
                 return false;
@@ -5116,13 +5183,40 @@ final class PeerServer extends AbstractTlsServer implements
             $agentIndex,
             $signal,
             placementRecoveryRelay: $placementRecoveryRelay,
+            localReply: $placementRecoveryRelay ? ($this->uploadActionReplies[$signal->data] ?? null) : null,
             pageAdmissionId: $pageAdmission?->id,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
             $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit);
             return true;
         }
-        return $this->sendToNode($targetNodeId, $frame, $mayAdmit);
+        $file = PeerUploadFileOrder::actionFile($frame);
+        if ($file === null) {
+            return $this->sendToNode($targetNodeId, $frame, $mayAdmit);
+        }
+        $reply = $frame->localReply ?? PeerUploadActionReply::forAction($signal->data);
+        $session = $this->uploadSessionToNode($targetNodeId);
+        if ($session === null) {
+            $reply->reportUnwritten($targetNodeId, null);
+            return true;
+        }
+        $frame->localReply?->relayingUploadTo($session);
+        if (!$placementRecoveryRelay && $signal->signalSource->getSource() === SignalSource::WEBSOCKET
+            && $this->uploadMemory?->rememberInit($signal->data, $session) === false) {
+            $reply->reportUnwritten($targetNodeId, null);
+            return true;
+        }
+        $deliver = function (bool $live) use ($session, $frame, $mayAdmit, $reply): void {
+            if (!$live || $this->uploadSessionToNode($session->nodeId) !== $session
+                || $this->sendPackedToSession($session, $frame, $frame->toJson(), $mayAdmit) === PeerSendAdmission::Refused) {
+                $reply->reportUnwritten($session->nodeId, null);
+            }
+        };
+        $admission = $session->sentUploadFiles->defer($file, $frame, $deliver);
+        if ($admission !== PeerSendAdmission::Accepted) {
+            $deliver($admission === null);
+        }
+        return true;
     }
 
     /**
@@ -5157,15 +5251,39 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $session Generation that admitted the action before any placement recovery
+     * @param WebSocketActionSignalDTO $action Browser coordinates that the transport refusal must echo
+     * @return PeerFrameReply One refusal on the original session, including on its replacement writer
+     */
+    private function incomingUploadReply(PeerNodeSession $session, WebSocketActionSignalDTO $action): PeerFrameReply
+    {
+        $origin = WeakReference::create($session);
+        $refusal = PeerUploadActionReply::refusal($action);
+        return new PeerFrameReply(PeerSignalDTO::MESSAGE_TYPE, function () use ($origin, $refusal): void {
+            $held = $origin->get();
+            if ($held !== null && $this->isCurrentPeerSession($held)) {
+                $error = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+                    new SignalName(SignalConstants::ACTION_ERROR), $refusal);
+                $reply = new PeerClientSignalDTO($this->localIdentity->nodeId, $held->nodeId, $refusal->targetAcceptKey, $error);
+                $this->sendPackedToSession($held, $reply, $reply->toJson(), positionAssigned:
+                    static function (PeerSession $session, int $position) use ($held): void {
+                        $held->uploadRefusalPosition = max($held->uploadRefusalPosition, $position);
+                    });
+            }
+        }, uploadOrigin: $origin);
+    }
+
+    /**
      * Delivers a received cross-node signal to the resolved agent on this node.
      *
      * Verifies the frame is addressed to this node, then hands the already-resolved target
-     * straight to the local delivery sink with its relay and link-bound upload state.
+     * straight to the local delivery sink with its relay and session-bound upload state.
      * A confirmed request keeps its original session's reply until local delivery settles.
      *
      * @param PeerLink $link Link the signal arrived on
      * @param PeerSignalDTO $frame Received signal-forward frame
      * @param ?PeerRequestReply $peerReply Answer owed by a confirmed delivery on this session
+     * @throws RandomException When the delivery cannot obtain entropy
      */
     public function onSignalReceived(PeerLink $link, PeerSignalDTO $frame, ?PeerRequestReply $peerReply = null): void
     {
@@ -5205,6 +5323,31 @@ final class PeerServer extends AbstractTlsServer implements
                 }
                 $signal = new SignalDTO($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data, $meta);
             }
+            $name = $signal->signalName->getName();
+            if ($name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK || $name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK_RESULT) {
+                $session = $link->nodeSession();
+                $destination = $name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK ? HilosAgentType::HILOS_UPLOADS : SignalSource::DAEMON;
+                if ($session === null || !$this->isCurrentPeerSession($session, $link) || $session->nodeId !== $frame->originNodeId
+                    || $peerReply === null || $this->uploadMemory === null || $frame->agentType !== $destination || $frame->agentIndex !== null
+                    || $frame->placementRecoveryRelay || $signal->signalSource->getSource() !== SignalSource::DAEMON
+                    || $signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL || !$signal->data instanceof AgentSignalData) {
+                    $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
+                    return;
+                }
+                if ($name === HilosSignalConstants::HILOS_UPLOAD_OWNER_CHECK_RESULT) {
+                    if ($signal->data->data instanceof UploadOwnerCheckResultSignalData) {
+                        $this->uploadMemory->acceptOwnerResult($signal->data->data, $session);
+                    } else {
+                        $peerReply->refuse(DeliveryRefusalReason::HandlerFailed);
+                    }
+                    return;
+                }
+                $signal = $this->uploadMemory->bindOwnerCheck($signal, $session);
+                if ($signal === null) {
+                    $peerReply->refuse(DeliveryRefusalReason::NoAgent);
+                    return;
+                }
+            }
             $sink = Hilos::$cluster?->agentSignalSink();
             if ($sink === null) {
                 $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
@@ -5212,6 +5355,26 @@ final class PeerServer extends AbstractTlsServer implements
                     "Dropping peer signal for agent '{$frame->agentType}': no local agent signal sink registered",
                 );
                 return;
+            }
+            $file = PeerUploadFileOrder::actionFile($frame);
+            $session = $link->nodeSession();
+            if ($file !== null && $session !== null) {
+                $reply = $this->incomingUploadReply($session, $signal->data);
+                $this->uploadActionReplies[$signal->data] = $reply;
+                $admission = $session->receivedUploadFiles->defer($file, $frame,
+                    static function (bool $live) use ($sink, $frame, $signal): void {
+                        // The source may already have the transport receipt. An ended session leaves its browser waiting.
+                        if ($live) {
+                            $sink->deliverSignalToAgent($frame->agentType, $frame->agentIndex, $signal, $frame->placementRecoveryRelay);
+                        }
+                    },
+                );
+                if ($admission !== null) {
+                    if ($admission === PeerSendAdmission::Refused) {
+                        $reply->reportUnwritten($session->nodeId, null);
+                    }
+                    return;
+                }
             }
             $pageAdmission = null;
             if ($frame->pageAdmissionId !== null) {
@@ -5233,6 +5396,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $pageAdmission,
             );
             $peerReply?->defer();
+        } catch (RandomException $fatal) {
+            throw $fatal;
         } catch (Throwable $e) {
             $peerReply?->handlerFailed();
             Logger::warning("Failed to deliver peer signal to agent '{$frame->agentType}': {$e->getMessage()}");
@@ -7678,6 +7843,7 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link the signal arrived on
      * @param PeerClientSignalDTO $frame Received client signal-forward frame
+     * @throws RandomException When the addressed delivery cannot obtain entropy
      */
     public function onClientSignalReceived(PeerLink $link, PeerClientSignalDTO $frame): void
     {
@@ -7706,6 +7872,25 @@ final class PeerServer extends AbstractTlsServer implements
                     [...$signal->meta, PageHandoffIdentity::META_REPLY_NODE => $frame->originNodeId],
                 );
             }
+            if ($this->uploadMemory !== null && $signal->data instanceof WebSocketSignalData
+                && $signal->data->data instanceof UploadStateSignalData) {
+                $session = $link->nodeSession();
+                $write = fn (SignalDTO $state) => $sink->deliverSignalToClient($frame->acceptKey, $state);
+                if ($session === null || !$this->isCurrentPeerSession($session, $link) || $session->nodeId !== $frame->originNodeId
+                    || $signal->data->targetAcceptKey !== $frame->acceptKey || !$this->uploadMemory->acceptsUploadState($signal, $session, $write)) {
+                    return;
+                }
+            }
+            $result = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
+            if (($result instanceof PageActionSuccessSignalData || $result instanceof PageActionErrorSignalData)
+                && in_array($result->action, [HilosSignalConstants::HILOS_UPLOAD_INIT, HilosSignalConstants::HILOS_UPLOAD_CANCEL], true)) {
+                $session = $link->nodeSession();
+                if ($session === null || !$this->isCurrentPeerSession($session, $link) || $session->nodeId !== $frame->originNodeId
+                    || $signal->data->targetAcceptKey !== $frame->acceptKey || $this->uploadMemory?->observeInitReply($signal, $session,
+                        fn (SignalDTO $state) => $sink->deliverSignalToClient($frame->acceptKey, $state)) === false) {
+                    return;
+                }
+            }
             $sender = null;
             if (PeerClientSignalDTO::admitsPageCorrelation($signal, $frame->acceptKey)
                 || $signal->signalName->getName() === SignalConstants::DELIVERY_COMPLETE) {
@@ -7715,6 +7900,8 @@ final class PeerServer extends AbstractTlsServer implements
                 }
             }
             $sink->deliverSignalToClient($frame->acceptKey, $signal, $frame->pageRecoveryDeliveryId, $frame->pageAdmissionId, $sender);
+        } catch (RandomException $fatal) {
+            throw $fatal;
         } catch (Throwable $e) {
             Logger::warning("Failed to deliver peer client signal to '{$frame->acceptKey}': {$e->getMessage()}");
         }

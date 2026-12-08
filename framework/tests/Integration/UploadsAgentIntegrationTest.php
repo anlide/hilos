@@ -5,6 +5,23 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Generator;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\NodeRole;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Router\Destination\AgentAddressedDestination;
+use Hilos\Core\Router\Destination\RemoteAgentDestination;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalType;
+use Hilos\Files\Upload\DTO\UploadCreditRequestSignalData;
+use Hilos\Files\Upload\UploadMemoryMaster;
+use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Action\ActionMessages;
@@ -53,6 +70,7 @@ use Hilos\Runtime\View\Item\HilosUpload;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -163,6 +181,144 @@ final class UploadsAgentIntegrationTest extends TestCase
         Hilos::$rt = $this->previousRt;
 
         parent::tearDown();
+    }
+
+    /** @param bool $parked Whether the admitted browser frame is still waiting for its peer route when the actions arrive */
+    #[TestWith([false], 'queued at the data writer')]
+    #[TestWith([true], 'parked before the data writer')]
+    public function testPeerCancelAndRedeclarationFollowTheOldFilesWorkerReceipt(bool $parked): void
+    {
+        $this->declare(self::GUEST, 'file', size: 3);
+        $oldPath = $this->path($this->upload(self::GUEST, 'file'));
+        $sourceRouter = new class extends SignalRouter {
+            public function placeAgentDestination(AgentAddressedDestination $destination): AgentAddressedDestination
+            {
+                return new RemoteAgentDestination('b', $destination->agentType, $destination->agentIndex);
+            }
+        };
+        $receiverRouter = new class extends SignalRouter {
+            protected function hilosClass(): string
+            {
+                return UploadsTestHilos::class;
+            }
+        };
+        $pages = new PageSignalRouter(new HilosPageFactory($this->agent, UploadsTestHilos::class), new ActionRouteConfig());
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a', NodeRole::Slave, router: $sourceRouter, rt: $this->rt);
+            $network->addNode('b', NodeRole::Slave, router: $receiverRouter, rt: $this->rt);
+            $source = new UploadMemoryMaster('a');
+            $receiver = new UploadMemoryMaster('b');
+            $network->server('a')->setUploadMemoryMaster($source);
+            $network->server('b')->setUploadMemoryMaster($receiver);
+            $source->setTestLimit(3);
+            $receiver->setTestLimit(3);
+            $worker = $this->createStub(WorkerClient::class);
+            $worker->method('isRegistered')->willReturn(true);
+            $pending = [];
+            $sink = $this->createStub(AgentSignalSink::class);
+            $sink->method('deliverSignalToAgent')->willReturnCallback(static function (
+                string $type, ?string $index, SignalDTO $signal,
+            ) use ($pages, $receiver, $worker, &$pending): void {
+                $data = $signal->data;
+                if ($data instanceof WebSocketFrameBinarySignalDTO) {
+                    $pending[] = [$data, $receiver->assignUploadFrame($data, $worker)];
+                } elseif ($data instanceof WebSocketActionSignalDTO) {
+                    $pages->dispatchAction($data, SignalSource::WEBSOCKET);
+                }
+            });
+            $network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+            $pipe = $network->link('b', 'a');
+            $network->run();
+            $session = $network->server('a')->uploadSessionToNode('b');
+            $input = $source->getUploadInput(self::GUEST);
+            $credit = static function () use ($network, $source): void {
+                $network->within('a', static fn () => $source->requestCredit(new UploadCreditRequestSignalData(self::GUEST, 'file', 3)));
+                $network->run();
+                $network->within('a', $source->afterDispatch(...));
+            };
+            $prepare = static function (string $bytes) use ($input, $source): SignalDTO {
+                $raw = new WebSocketFrameBinarySignalDTO(self::GUEST, "\x04file" . $bytes);
+                $input->observe($raw->payload, strlen($raw->payload));
+                $receipt = $input->finishMessage();
+                self::assertNotNull($receipt);
+                $source->onUploadFrameQueued($raw, $receipt);
+                return new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::FRAME_BINARY),
+                    new SignalName(SignalTypeConstants::FRAME_BINARY), $raw);
+            };
+            $send = static function (SignalDTO $signal) use ($network): void {
+                self::assertTrue($network->server('a')->sendSignalToNode('b', HilosAgentType::HILOS_UPLOADS, null, $signal));
+            };
+            $action = static function (UploadInitActionDTO|UploadCancelActionDTO $dto, string $requestId) use ($network): void {
+                $name = $dto->getAction();
+                $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::ACTION), new SignalName($name),
+                    new WebSocketActionSignalDTO(self::GUEST, $name, $dto->toArray(), $requestId));
+                self::assertTrue($network->server('a')->sendSignalToNode('b', HilosAgentType::HILOS_UPLOADS, null, $signal));
+            };
+            $replies = static function () use ($receiverRouter, $source): array {
+                $ids = [];
+                while (($message = $receiverRouter->getNextQueuedSignal()) !== null) {
+                    if ($message->signalName->getName() === SignalConstants::ACTION_ERROR) {
+                        self::fail($message->data->data->reason);
+                    }
+                    if ($message->signalName->getName() === HilosSignalConstants::HILOS_UPLOAD_STATE && $message->data->data->phase === null) {
+                        $source->cancel($message->data->targetAcceptKey, $message->data->data->clientUploadId);
+                    }
+                    if ($message->signalName->getName() === SignalConstants::ACTION_SUCCESS) {
+                        $ids[] = $message->data->data->requestId;
+                    }
+                }
+                return $ids;
+            };
+            $credit();
+            $pipe->hold('a');
+            $oldSignal = $prepare('ab');
+            if (!$parked) {
+                $send($oldSignal);
+            }
+            $action(new UploadCancelActionDTO('file'), 'cancel');
+            $action(new UploadInitActionDTO(UploadsTestHilos::OPEN, 'file', 'new.txt', 'text/plain', 3), 'declare');
+            $action(new UploadCancelActionDTO('other'), 'independent');
+            if ($parked) {
+                $send($oldSignal);
+            }
+            unset($oldSignal);
+            $replacement = $network->link('a', 'b');
+            $network->run();
+            self::assertSame($session, $network->server('a')->uploadSessionToNode('b'));
+            self::assertSame($replacement->endFor('a'), $session->writer()->getSocket());
+            self::assertSame(['independent'], $replies());
+            self::assertCount(1, $pending);
+            [[$old, $receipt]] = $pending;
+            $this->agent->onSignalFrameBinary($old, SignalSource::WEBSOCKET, SignalTypeConstants::FRAME_BINARY);
+            self::assertSame('ab', file_get_contents($oldPath));
+            $network->within('b', static fn () => $receiver->onUploadConsumed($worker, [$receipt]));
+            $network->within('b', $receiver->afterDispatch(...));
+            self::assertSame(['cancel', 'declare'], $replies());
+            $new = $this->upload(self::GUEST, 'file');
+            $newPath = $this->path($new);
+            self::assertNotSame($oldPath, $newPath);
+            self::assertFileDoesNotExist($oldPath);
+
+            $network->run();
+            $network->within('a', $source->afterDispatch(...));
+            self::assertSame(0, $source->inspect()['usedBytes']);
+            self::assertSame(0, $receiver->inspect()['usedBytes']);
+            $credit();
+            $send($prepare('new'));
+            $network->run();
+            self::assertCount(2, $pending);
+            [$raw, $receipt] = $pending[1];
+            $this->agent->onSignalFrameBinary($raw, SignalSource::WEBSOCKET, SignalTypeConstants::FRAME_BINARY);
+            $network->within('b', static fn () => $receiver->onUploadConsumed($worker, [$receipt]));
+            $network->within('a', $source->afterDispatch(...));
+            self::assertSame('new', file_get_contents($newPath));
+            self::assertSame(UploadPhase::COMPLETE, $new->phase);
+            self::assertSame(0, $source->inspect()['usedBytes']);
+            self::assertSame(0, $receiver->inspect()['usedBytes']);
+        } finally {
+            $network->close();
+        }
     }
 
     public function testADeclarationOpensAReadyUploadWithAnEmptyFile(): void
@@ -792,6 +948,10 @@ final class UploadsTestHilos extends Hilos
     public const string ADMIN = 'admin';
 
     protected const array FEATURES = [HilosFeature::UPLOADS];
+
+    public const array AGENTS = [
+        UploadsAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => UploadsAgent::class],
+    ];
 
     public const array UPLOAD_TARGETS = [
         self::OPEN => UploadsTestOpenTarget::class,

@@ -395,14 +395,12 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
 
         $old->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', ['jobsDone' => 1]), 'node-a');
         $old->write();
-        $current->write();
         $this->assertSame([], $parts($this->readAvailable($oldFar)), 'Nothing goes on the replaced route');
-        $first = $parts($this->readAvailable($far));
+        $first = $parts(PeerTestSession::drainWriter($current, $far));
         $this->assertCount(1, $first, 'The write leaves by the session\'s writer');
 
         $current->rtSyncStream()->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w2', ['jobsDone' => 2]), 'node-a');
-        $current->write();
-        $second = $parts($this->readAvailable($far));
+        $second = $parts(PeerTestSession::drainWriter($current, $far));
         $this->assertCount(1, $second);
         $this->assertSame([$first[0]->frame->streamId, $first[0]->frame->sequence + 1], [$second[0]->frame->streamId, $second[0]->frame->sequence],
             'The next write is the next operation of the same stream');

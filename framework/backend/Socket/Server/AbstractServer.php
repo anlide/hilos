@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Socket\Server;
 
 use Closure;
+use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Constants\TimeConstants;
 use Generator;
 use Hilos\Constants\SocketConstants;
@@ -303,6 +304,26 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
     }
 
     /**
+     * @internal Used by the two client I/O guards, including when a failed I/O operation needs cleanup.
+     * @param ServerInterface $server Server that owns the connection
+     * @param ClientInterface $client Connection to detach, close and remove
+     * @throws RandomException The entropy refusal carried by a peer's close notification
+     * @throws HilosException When the socket close or its notification fails
+     */
+    public static function dropClientAfterIo(ServerInterface $server, ClientInterface $client): void
+    {
+        try {
+            $server->dropClient($client);
+        } catch (ClusterException $failure) {
+            $cause = $failure->getPrevious();
+            if ($cause instanceof RandomException) {
+                throw $cause;
+            }
+            throw $failure;
+        }
+    }
+
+    /**
      * Accept new connection - common implementation.
      *
      * Handles socket_accept and socket_set_nonblock.
@@ -428,7 +449,7 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
      * {@see dropClient()}, and leaves at once rather than after the walk.
      * Should be called regularly in main loop.
      *
-     * @throws RandomException When the secure random source refuses a handshake secret
+     * @throws RandomException When client I/O or close cannot obtain entropy
      * @throws HilosException Whatever the concrete server's own tick raises
      */
     public function onTick(): void
@@ -448,15 +469,10 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
 
                 // Check if client should be closed
                 if ($client->shouldClose()) {
-                    $this->dropClient($client);
+                    self::dropClientAfterIo($this, $client);
                 }
             } catch (RandomException $refusal) {
-                // The connection asked for a secret and the secure source refused. The
-                // node cannot mint one for the next connection either, so this is its
-                // business and not the connection's, and the decision to stop belongs to
-                // the manager, which a server knows nothing about: rethrown past the
-                // guard below, which would otherwise contain it and leave the node
-                // serving handshakes whose secrets are guessable.
+                // The manager stops the node when client I/O or close cannot obtain entropy.
                 throw $refusal;
             } catch (Throwable $exception) {
                 // Everything else belongs to one client and ends here - logged, closed
@@ -482,11 +498,12 @@ abstract class AbstractServer extends AbstractSocket implements ServerInterface
                     $exception
                 ));
 
-                // If client has error, drop it
                 try {
-                    $this->dropClient($client);
+                    self::dropClientAfterIo($this, $client);
+                } catch (RandomException $refusal) {
+                    throw $refusal;
                 } catch (Throwable) {
-                    // Ignore errors during close
+                    // The original connection failure has already been reported.
                 }
             }
         }

@@ -16,15 +16,13 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
-use Hilos\Socket\Client\AbstractClient;
-use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerPipe;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
-use Socket;
 
 /** Clock sources are advanced by the test; no exchange waits for real time. */
 final class ClusterClockTest extends TestCase
@@ -33,8 +31,8 @@ final class ClusterClockTest extends TestCase
     private string|false $previousThreshold;
     private string $logFile;
 
-    /** @var list<Socket> Unconnected handles; frames remain in the link's write buffer */
-    private array $sockets = [];
+    /** @var array<int, ScriptedPeerPipe> Scripted wire for each clock link */
+    private array $pipes = [];
 
     /** @var array<string, PeerLink> Current working links offered to the measurement */
     private array $links = [];
@@ -57,9 +55,6 @@ final class ClusterClockTest extends TestCase
 
     protected function tearDown(): void
     {
-        foreach ($this->sockets as $socket) {
-            socket_close($socket);
-        }
         Logger::resetLogFile();
         unlink($this->logFile);
         putenv($this->previousThreshold === false
@@ -287,12 +282,12 @@ final class ClusterClockTest extends TestCase
      */
     private function link(string $nodeId): PeerLink
     {
-        $socket = socket_create(AF_UNIX, SOCK_STREAM, 0);
-        self::assertInstanceOf(Socket::class, $socket);
-        $this->sockets[] = $socket;
+        $pipe = new ScriptedPeerPipe('leader', $nodeId);
+        $end = $pipe->dialerEnd();
         $identity = NodeIdentity::of('leader', 'Node leader', NodeRole::Master, []);
         $server = new PeerServer('127.0.0.1', 0, $identity, [], PeerTestTls::unread(), PeerTestMarkers::shared());
-        $link = new PeerLink($socket, $server, $identity, false, new PlainSocketTransport($socket));
+        $link = new PeerLink($end, $server, $identity, false, $end);
+        $this->pipes[spl_object_id($link)] = $pipe;
         new ReflectionProperty(PeerLink::class, 'remoteIdentity')->setValue($link, NodeIdentity::of($nodeId, 'Node ' . $nodeId, NodeRole::Slave, []));
         $this->links[$nodeId] = $link;
         return $link;
@@ -304,15 +299,11 @@ final class ClusterClockTest extends TestCase
      */
     private function probes(PeerLink $link): array
     {
-        $buffer = new ReflectionProperty(AbstractClient::class, 'writeBuffer')->getValue($link);
-        if ($buffer === '') {
-            return [];
-        }
         return array_map(static function (string $line): PeerClockProbeDTO {
             $frame = PeerDTO::fromWire($line);
             self::assertInstanceOf(PeerClockProbeDTO::class, $frame);
             return $frame;
-        }, explode("\n", rtrim($buffer, "\n")));
+        }, $this->pipes[spl_object_id($link)]->drainWriter($link));
     }
 
     /**

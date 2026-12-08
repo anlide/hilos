@@ -186,9 +186,16 @@ trait ProtectedModePeerFixture
     private function protectedModePeerFrames(array $pair): array
     {
         [$link, $far] = $pair;
-        $link->write();
-        $wire = socket_read($far, 65536);
-        if ($wire === false || $wire === '') {
+        $wire = '';
+        while (true) {
+            $link->write();
+            $chunk = socket_read($far, 65536);
+            if ($chunk === false || $chunk === '') {
+                break;
+            }
+            $wire .= $chunk;
+        }
+        if ($wire === '') {
             return [];
         }
 

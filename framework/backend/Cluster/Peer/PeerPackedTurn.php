@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerUploadStream;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Utils\Logger;
@@ -18,12 +19,14 @@ final readonly class PeerPackedTurn
 {
     /**
      * @param string $json Packed main frame
+     * @param PeerWriteLane $lane Writer destination of the main frame
      * @param string|PeerFrameReply|null $slot Numbered type or compact refusal of the main frame, or null for a link-local line
      * @param PeerPlacementPrefix|PeerMixedTurn|null $batch Complete ordered turn including the main frame, when it has a prefix
      * @param ?PeerPendingRequest $request Sender request to stamp at admission
      */
     private function __construct(
         public string $json,
+        public PeerWriteLane $lane,
         public string|PeerFrameReply|null $slot,
         public PeerPlacementPrefix|PeerMixedTurn|null $batch,
         public ?PeerPendingRequest $request = null,
@@ -44,24 +47,29 @@ final readonly class PeerPackedTurn
             Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
             return null;
         }
-        $slot = $server->frameSlot($frame);
+        $slot = $server->frameSlot($frame, $lane);
         if ($prefix instanceof PeerPlacementPrefix) {
-            return new self($json, $slot, $prefix->withQuery($json, $frame->getType()));
+            return new self($json, $lane, $slot, $prefix->withQuery($json, $frame->getType()));
         }
         if ($prefix === []) {
-            return new self($json, $slot, null, $request);
+            return new self($json, $lane, $slot, null, $request);
         }
         $turn = $server->newMixedTurn();
         foreach ($prefix as $item) {
+            if (PeerUploadStream::carries($item)) {
+                Logger::warning("Peer send refused: {$item->getType()} needs its own upload position");
+                return null;
+            }
             $line = $item->toJson();
             if ($line === PeerDTO::JSON_ENCODING_FAILURE) {
                 Logger::warning("Peer send refused: JSON encoding failed in the {$frame->getType()} turn");
                 return null;
             }
-            $turn->append($line, $server->frameSlot($item));
+            $itemSlot = $server->frameSlot($item, $itemLane);
+            $turn->append($line, $itemSlot, $itemLane);
         }
-        $turn->append($json, $slot);
-        return new self($json, $slot, $turn->hasLines() ? $turn : $turn->numbered);
+        $turn->append($json, $slot, $lane);
+        return new self($json, $lane, $slot, $turn->hasLines() ? $turn : $turn->numbered);
     }
 
     /**
@@ -79,7 +87,7 @@ final readonly class PeerPackedTurn
         return match ($batch) {
             null => null,
             $this->batch => $this,
-            default => new self($this->json, $this->slot, $batch, $this->request),
+            default => new self($this->json, $this->lane, $this->slot, $batch, $this->request),
         };
     }
 

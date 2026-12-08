@@ -25,7 +25,6 @@ final class PeerMixedTurn
     private int $takenPayloadBytes = 0;
     private int $first = 0;
     private int $ack = 0;
-    private int $position = 0;
     /** Numbered payloads on a physical link without an active session. */
     private ?PeerPayloadSnapshot $plain = null;
     /** @var array<int, array{int, int}> Payload offset and length of individually paced frames */
@@ -42,15 +41,16 @@ final class PeerMixedTurn
     /**
      * @param string $json Already validated by the packer before dispatch
      * @param string|PeerFrameReply|null $slot Packed type or compact reply, null for an ordinary line
+     * @param PeerWriteLane $lane Writer destination retained for link-local lines
      */
-    public function append(string $json, string|PeerFrameReply|null $slot): void
+    public function append(string $json, string|PeerFrameReply|null $slot, PeerWriteLane $lane): void
     {
         if ($slot !== null) {
             ++$this->numberedCount;
             $this->numberedBytes += strlen($json);
             $this->numbered->append($json, $slot);
         } else {
-            $this->lines->append($json, $this->numberedCount, $this->numberedBytes);
+            $this->lines->append($json, $lane, $this->numberedCount, $this->numberedBytes);
         }
     }
 
@@ -67,13 +67,11 @@ final class PeerMixedTurn
      * @param int $bytes Admitted payload bytes
      * @param int $ack Reverse receipt of this writer
      * @param ?int $refused Index of the first refused numbered frame
-     * @param int $position Current absolute FIFO end
      * @param int $cap Inclusive socket cap
-     * @return int End reserved for the whole physical turn
+     * @return int Wire bytes reserved for the whole turn
      */
-    public function reserve(PeerPayloadSpan $payloads, int $first, int $count, int $bytes, int $ack, ?int $refused, int $position, int $cap): int
+    public function reserve(PeerPayloadSpan $payloads, int $first, int $count, int $bytes, int $ack, ?int $refused, int $cap): int
     {
-        $this->position = $position;
         $this->first = $first;
         $this->ack = $ack;
         $this->numberedCount = $count;
@@ -89,7 +87,7 @@ final class PeerMixedTurn
                 $this->ordinaryBytes -= $this->wireBytes($index, 1, $length);
             }
         }
-        return $position + $size;
+        return $size;
     }
 
     /**
@@ -120,14 +118,12 @@ final class PeerMixedTurn
             ++$this->nextLine;
             $bytes = $line[2] . "\n";
             $this->ordinaryBytes -= strlen($bytes);
-            $this->position += strlen($bytes);
-            return new PeerOutboundSegment($bytes, $this->position, false);
+            return new PeerOutboundSegment($bytes, strlen($bytes), $line[3], false);
         }
         if ($this->plain !== null) {
             $bytes = $this->plain->payload($this->nextFrame++) . "\n";
             $this->ordinaryBytes -= strlen($bytes);
-            $this->position += strlen($bytes);
-            return new PeerOutboundSegment($bytes, $this->position, false);
+            return new PeerOutboundSegment($bytes, strlen($bytes), PeerWriteLane::Control, false);
         }
         $large = array_key_first($this->oversized);
         $paced = $large === $this->nextFrame;
@@ -148,11 +144,10 @@ final class PeerMixedTurn
         if (!$paced) {
             $this->ordinaryBytes -= $size;
         }
-        $this->position += $size;
         $this->nextFrame = $end;
         $this->takenPayloadBytes = $payloadEnd;
         $range = new PeerSessionRange($this->first + $end - 1, $this->ack, $size);
-        return new PeerOutboundSegment('', $this->position, $paced, $range);
+        return new PeerOutboundSegment('', $size, PeerWriteLane::Control, $paced, $range);
     }
 
     /** @return int Admitted numbered and ordinary frames in this reservation */

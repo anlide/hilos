@@ -18,7 +18,10 @@ use Hilos\Cluster\Peer\DTO\PeerUploadReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReserveDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerWriteLane;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerUploadStream;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -44,6 +47,7 @@ use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AbstractServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 use ReflectionMethod;
@@ -89,16 +93,11 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->sockets = $pair;
         foreach (['A', 'B'] as $index => $node) {
             socket_set_nonblock($pair[$index]);
-            $remote = $node === 'A' ? 'B' : 'A';
             $master = $this->masters[$node] = new UploadMemoryMaster($node . ':boot');
             $identity = NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []);
             $server = $this->servers[$node] = new PeerServer('127.0.0.1', 0, $identity, [],
                 PeerTestTls::unread(), PeerTestMarkers::shared());
-            $link = $this->links[$node] = new PeerLink($pair[$index], $server, $identity, false, new PlainSocketTransport($pair[$index]));
-            $link->activate(NodeIdentity::of($remote, 'Node ' . $remote, NodeRole::Master, []));
-            new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
-            new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
-            new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($server, [$remote => $link]);
+            $this->attachLink($node, $pair[$index]);
             $server->setUploadMemoryMaster($master);
             $context = $this->contexts[$node] = new ReflectionClass(ClusterContext::class)->newInstanceWithoutConstructor();
             $sink = $this->sinks[$node] = new UploadPoolSignalSink();
@@ -204,7 +203,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         }
         $retained = [];
         foreach (['A', 'B'] as $node) {
-            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters[$node], $this->links[$node]);
+            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters[$node], $this->links[$node]->nodeSession());
             foreach (['incoming', 'waitingIncoming', 'outgoing', 'received', 'transfers'] as $property) {
                 $retained[$node][$property] = count(new ReflectionProperty(UploadMemoryPeer::class, $property)->getValue($peer));
             }
@@ -220,7 +219,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->masters['A']->setTestLimit(4);
         $this->masters['B']->setTestLimit(4);
         $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($this->masters['A']);
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']->nodeSession());
         $remote = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'file', 1024, true);
         new ReflectionProperty(UploadMemoryMaster::class, 'remoteUploads')->setValue($this->masters['A'], ['browser' => ['file' => $remote]]);
         $input = $this->masters['A']->getUploadInput('browser');
@@ -276,7 +275,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->masters['B']->setTestLimit(8);
         $window = 'A:boot:peer:1:B:window:1';
         $this->control('B', new PeerUploadReserveDTO($window, 8));
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']->nodeSession());
         $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($this->masters['B']);
         $old = new UploadMemoryReservationData($window, 'A:boot:20', 1);
         $receipt = $peer->accept($old, 1);
@@ -322,7 +321,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
     public function testRetirementKeepsAnOlderLiveWindowAndUnconsumedDebtAcrossManyNewWindows(): void
     {
         $this->masters['B']->setTestLimit(8);
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']->nodeSession());
         $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($this->masters['B']);
         $first = 'A:boot:peer:1:B:window:1';
         $this->control('B', new PeerUploadReserveDTO($first, 3));
@@ -346,8 +345,8 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $last = $peer->accept(new UploadMemoryReservationData($first, 'A:boot:200', 1), 1);
         $this->control('B', new PeerUploadReleaseDTO($first, 0));
         self::assertSame(2, $this->used('B'));
-        $this->masters['B']->onPeerClosed($this->links['B']);
-        $this->masters['B']->onPeerClosed($this->links['B']);
+        $this->masters['B']->onPeerClosed($this->links['B']->nodeSession());
+        $this->masters['B']->onPeerClosed($this->links['B']->nodeSession());
         $this->masters['B']->afterDispatch();
         self::assertSame([], new ReflectionProperty(UploadMemoryMaster::class, 'peers')->getValue($this->masters['B']));
         self::assertSame(2, $this->used('B'), 'Forgetting the peer cannot forget its receiver pool receipts');
@@ -359,7 +358,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
     public function testCancelBeforeGrantRetiresBothEndsAndLateControlsCannotResurrectIt(): void
     {
         $this->masters['B']->setTestLimit(8);
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']->nodeSession());
         for ($turn = 0; $turn < 128; $turn++) {
             $this->masters['B']->setTestLimit($turn % 2 === 0 ? 0 : 8);
             $grant = $peer->request(3);
@@ -397,12 +396,98 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertSame(0, $this->used('B'));
     }
 
+    /** @param string $from Node originating ordinary reservations while the receiver's byte pool is full */
+    #[TestWith(['A'])]
+    #[TestWith(['B'])]
+    public function testCanceledReservationsHaveBoundedReplayAndWakeWhenCapacityReturns(string $from): void
+    {
+        $to = $from === 'A' ? 'B' : 'A';
+        $master = $this->masters[$from];
+        $session = $this->links[$from]->nodeSession();
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $session);
+        $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($master);
+        $master->setTestLimit(2);
+        $this->masters[$to]->setTestLimit(1);
+        $live = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'live', 1, $from === 'A');
+        self::assertNull($live->reserveNext());
+        $this->move($from);
+        $this->move($to);
+        self::assertNotNull($live->reserveNext());
+
+        $file = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'next', 1, $from === 'A');
+        $kept = new ReflectionProperty(PeerUploadStream::class, 'kept');
+        for ($turn = 0; $turn < PeerUploadStream::RESERVE_WINDOW * 2; ++$turn) {
+            self::assertNull($file->reserveNext());
+            $file->cancel();
+            $this->move($from);
+            $this->move($to);
+            self::assertLessThanOrEqual(2 * PeerUploadStream::RESERVE_WINDOW, count($kept->getValue($session->uploadStream)));
+        }
+        self::assertFalse($peer->canRequest());
+        self::assertNull($file->reserveNext());
+        self::assertSame(1, $this->used($from), 'Backpressure precedes the local hold');
+        self::assertSame(1, $this->used($to));
+        self::assertCount(2 * PeerUploadStream::RESERVE_WINDOW - 1, $kept->getValue($session->uploadStream));
+        $live->cancel();
+        $this->move($from);
+        self::assertSame(0, $this->used($from), 'A previously granted window can always return');
+        $this->masters[$to]->afterDispatch();
+        $this->move($to);
+        self::assertTrue($peer->canRequest(), 'The real grant for the canceled last reserve carries the reverse receipt');
+        self::assertNull($file->reserveNext());
+        $this->move($from);
+        $this->masters[$to]->afterDispatch();
+        $this->move($to);
+        self::assertSame(1, $file->reserveNext()?->sendUpToBytes);
+        $file->cancel();
+        $this->move($from);
+        self::assertSame(0, $this->used($from));
+        self::assertSame(0, $this->used($to));
+    }
+
+    public function testReceiptedRequestsStillHaveRoomForTheirEventualCancellation(): void
+    {
+        $this->masters['A']->setTestLimit(0);
+        $this->masters['B']->setTestLimit(0);
+        $peers = [];
+        foreach (['A', 'B'] as $node) {
+            $peers[$node] = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke(
+                $this->masters[$node], $this->links[$node]->nodeSession(),
+            );
+        }
+        $waiting = [];
+        for ($turn = 0; $turn < PeerUploadStream::RESERVE_WINDOW; ++$turn) {
+            $grant = $peers['B']->request(1);
+            self::assertNotNull($grant);
+            $waiting[] = $grant;
+            $this->move('B');
+            $reverse = $peers['A']->request(1);
+            $peers['A']->release($reverse, 0);
+            $this->move('A');
+        }
+        $stream = $this->links['B']->nodeSession()->uploadStream;
+        self::assertTrue($stream->canReserve(), 'The opposite upload traffic receipted all reserves');
+        self::assertNull($peers['B']->request(1), 'Every open window still needs its eventual release');
+        foreach ($waiting as $grant) {
+            $peers['B']->release($grant, 0);
+        }
+        $kept = new ReflectionProperty(PeerUploadStream::class, 'kept');
+        self::assertCount(PeerUploadStream::RESERVE_WINDOW, $kept->getValue($stream));
+        self::assertNotNull($peers['B']->request(1), 'Those release positions cannot block the next reserve');
+        $this->move('B');
+        $this->masters['A']->setTestLimit(1);
+        $this->masters['A']->afterDispatch();
+        $this->move('A');
+        self::assertSame(1, $this->used('A'));
+        self::assertCount(0, $kept->getValue($stream));
+    }
+
     public function testParkedOlderAdmissionGetsANewOrderedReceiptAtActualSend(): void
     {
         $this->masters['A']->setTestLimit(6);
         $this->masters['B']->setTestLimit(6);
         $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($this->masters['A']);
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']->nodeSession());
         $early = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'early', 3, true);
         $later = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'later', 3, true);
         new ReflectionProperty(UploadMemoryMaster::class, 'remoteUploads')->setValue($this->masters['A'],
@@ -448,7 +533,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertSame('aaa', UploadFrame::parse($this->sinks['B']->signals[1]->data->payload)?->bytes);
         $this->servers['B']->onSignalReceived($this->links['B'], $sentSecond);
         self::assertCount(2, $this->sinks['B']->signals);
-        self::assertStringContainsString($sentSecond->uploadReservation->receiptId, $this->outbound('B'));
+        self::assertStringContainsString($sentSecond->uploadReservation->receiptId, $this->nextOutbound('B'));
         $this->move('B');
         $this->sinks['B']->signals = [];
         $this->masters['B']->afterDispatch();
@@ -473,11 +558,11 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertStringNotContainsString('peer_signal', $this->outbound('A'));
         $this->move('A');
         self::assertSame(5, $this->used('B'));
-        self::assertStringContainsString('peer_upload_granted', $this->outbound('B'));
+        self::assertStringContainsString('peer_upload_granted', $this->nextOutbound('B'));
         self::assertSame([], $this->sinks['B']->signals);
         $this->move('B');
         $this->masters['A']->afterDispatch();
-        self::assertStringContainsString('uploadReservation', $this->outbound('A'));
+        self::assertStringContainsString('uploadReservation', $this->nextOutbound('A'));
         self::assertSame(5, $this->used('A'), 'Serialization is not receiver acceptance');
         $this->move('A');
         self::assertCount(1, $this->sinks['B']->signals);
@@ -504,7 +589,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType('frame_binary'),
             new SignalName('frame_binary'), new WebSocketFrameBinarySignalDTO('ordinary-browser', 'unsigned binary'));
         self::assertTrue($this->servers['A']->sendSignalToNode('B', 'ordinary-agent', null, $signal));
-        self::assertStringNotContainsString('uploadReservation', $this->outbound('A'));
+        self::assertStringNotContainsString('uploadReservation', $this->nextOutbound('A'));
         $this->move('A');
         self::assertSame('unsigned binary', $this->sinks['B']->signals[0]->data->payload);
         self::assertSame(0, $this->used('A'));
@@ -524,8 +609,9 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->move('A');
         $this->move('B');
         $this->masters['A']->afterDispatch();
+        $this->nextOutbound('A');
         $end = $this->links['A']->uploadOutboundPosition();
-        self::assertGreaterThan(8 * 1024 * 1024, $end);
+        self::assertGreaterThan($bytes, $end);
         self::assertSame(3 * $bytes, $this->used('A'));
         self::assertSame(3 * $bytes, $this->used('B'), 'All receiver grants precede serialization');
         self::assertLessThanOrEqual(8 * 1024 * 1024, strlen($this->outbound('A')));
@@ -547,19 +633,20 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertFalse($this->links['A']->shouldClose());
         self::assertFalse($this->links['A']->hasPendingWrite());
         self::assertTrue($this->links['A']->hasRemovedUploadThrough($end));
+        self::assertGreaterThan(8 * 1024 * 1024, $this->links['A']->uploadOutboundPosition());
         self::assertCount(4, $this->sinks['B']->signals);
-        for ($portion = 0; $portion < 3; $portion++) {
+        self::assertSame('control', $this->sinks['B']->signals[1]->signalName->getName());
+        foreach ([0, 2, 3] as $portion) {
             $signal = $this->sinks['B']->signals[$portion];
             self::assertSame(str_repeat('x', $bytes), UploadFrame::parse($signal->data->payload)?->bytes);
             self::assertSame('frame_binary', $signal->signalType->getType());
             self::assertSame('daemon', $signal->signalSource->getSource());
         }
-        self::assertSame('control', $this->sinks['B']->signals[3]->signalName->getName());
         self::assertSame(0, $this->used('A'));
         self::assertSame(3 * $bytes, $this->used('B'));
         $worker = new ReflectionClass(WorkerClient::class)->newInstanceWithoutConstructor();
         new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($worker, true);
-        for ($portion = 0; $portion < 3; $portion++) {
+        foreach ([0, 2, 3] as $portion) {
             $receipt = $this->masters['B']->assignUploadFrame($this->sinks['B']->signals[$portion]->data, $worker);
             $this->masters['B']->onUploadConsumed($worker, [$receipt, $receipt]);
         }
@@ -581,8 +668,9 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->move('A');
         $this->move('B');
         $this->masters['A']->afterDispatch();
+        $this->nextOutbound('A');
         $end = $this->links['A']->uploadOutboundPosition();
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['A'], $this->links['A']->nodeSession());
         $transfers = new ReflectionProperty(UploadMemoryPeer::class, 'transfers')->getValue($peer);
         self::assertCount(1, $transfers);
         $this->control('A', new PeerUploadAcceptedDTO(array_key_first($transfers)));
@@ -598,6 +686,11 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertCount(1, $this->sinks['B']->signals);
         self::assertSame(str_repeat('x', $bytes), UploadFrame::parse($this->sinks['B']->signals[0]->data->payload)?->bytes);
         $this->masters['A']->afterDispatch();
+        self::assertSame($bytes, $this->used('A'), 'The original stream still holds the unacknowledged portion');
+        unset($this->sockets[0]);
+        $this->links['A']->close();
+        PeerTestSession::outlast($this->servers['A'], 'B');
+        $this->masters['A']->afterDispatch();
         self::assertSame(0, $this->used('A'));
         self::assertSame($bytes, $this->used('B'));
     }
@@ -611,7 +704,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->move('A');
         $this->move('B');
         $this->masters['A']->afterDispatch();
-        $this->links['A']->sendEncodedFrame(str_repeat(' ', 8 * 1024 * 1024));
+        $this->links['A']->sendEncodedFrame(str_repeat(' ', 8 * 1024 * 1024), PeerWriteLane::Unguaranteed);
         $end = $this->links['A']->uploadOutboundPosition();
         $this->links['A']->write();
         self::assertTrue($this->links['A']->shouldClose());
@@ -622,6 +715,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         Hilos::$cluster = $this->contexts['A'];
         unset($this->sockets[0]);
         $this->links['A']->close();
+        PeerTestSession::outlast($this->servers['A'], 'B');
         self::assertFalse($this->links['A']->hasPendingWrite());
         self::assertTrue($this->links['A']->hasRemovedUploadThrough($end));
         self::assertSame($bytes, $this->used('A'));
@@ -633,7 +727,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
 
     public function testOldOrdinaryOverflowStillDropsWithoutAnyUploadBudget(): void
     {
-        $this->links['A']->sendEncodedFrame(str_repeat(' ', 8 * 1024 * 1024));
+        $this->links['A']->sendEncodedFrame(str_repeat(' ', 8 * 1024 * 1024), PeerWriteLane::Unguaranteed);
         $this->links['A']->write();
         self::assertTrue($this->links['A']->shouldClose());
         self::assertFalse($this->links['A']->hasPendingWrite());
@@ -664,6 +758,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         Hilos::$cluster = $this->contexts['A'];
         unset($this->sockets[0]);
         $this->links['A']->close();
+        PeerTestSession::outlast($this->servers['A'], 'B');
         self::assertFalse($this->links['A']->hasPendingWrite());
         self::assertSame('', $this->outbound('A'));
         self::assertSame(2 * $bytes, $this->used('A'));
@@ -672,6 +767,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         Hilos::$cluster = $this->contexts['B'];
         unset($this->sockets[1]);
         $this->links['B']->close();
+        PeerTestSession::outlast($this->servers['B'], 'A');
         $this->masters['B']->afterDispatch();
         self::assertSame($bytes, $this->used('B'), 'EOF releases unused windows, not the received receipt');
         $worker = new ReflectionClass(WorkerClient::class)->newInstanceWithoutConstructor();
@@ -691,6 +787,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->masters['A']->afterDispatch();
         [$fixture, $exchange] = $this->nativeTls();
         try {
+            $this->nextOutbound('A');
             $end = $this->links['A']->uploadOutboundPosition();
             $ready = new ReflectionProperty(AbstractClient::class, 'readyWork')->getValue($this->links['A']);
             $ready->run();
@@ -720,6 +817,67 @@ final class PeerUploadMemoryTransportTest extends TestCase
         }
     }
 
+    public function testReplacedWriterKeepsItsFifoPositionUntilItsNativeTlsPrefixIsReleased(): void
+    {
+        [$fixture, $exchange] = $this->nativeTls();
+        try {
+            $writer = $this->links['A'];
+            $writer->sendFrame(new PeerPingDTO('in flight'));
+            $end = $writer->uploadOutboundPosition();
+            $writer->write();
+            self::assertGreaterThan(0, $exchange->transports['accepting']->pendingWriteBytes());
+            $writer->markReplaced(close: false);
+            $writer->write();
+            self::assertFalse($writer->hasRemovedUploadThrough($end));
+            self::assertTrue($writer->hasPendingWrite());
+            Hilos::$cluster = $this->contexts['A'];
+            $writer->close();
+            self::assertTrue($writer->hasRemovedUploadThrough($end));
+            self::assertFalse($writer->hasPendingWrite());
+        } finally {
+            $exchange->close();
+            $fixture->close();
+        }
+    }
+
+    public function testAcceptanceOnReplacementWaitsForTheOldNativeTlsCopy(): void
+    {
+        $this->masters['A']->setTestLimit(8);
+        $this->masters['B']->setTestLimit(8);
+        $this->enqueue('A', 5);
+        $this->move('A');
+        $this->move('B');
+        $this->masters['A']->afterDispatch();
+        [$fixture, $exchange] = $this->nativeTls();
+        try {
+            $old = $this->links['A'];
+            $old->write();
+            $end = $old->uploadOutboundPosition();
+            self::assertGreaterThan(0, $exchange->transports['accepting']->pendingWriteBytes());
+            foreach (['A', 'B'] as $index => $node) {
+                $this->attachLink($node, $this->sockets[$index], $this->links[$node]->nodeSession());
+            }
+            $this->move('A');
+            $this->move('B');
+            $this->masters['A']->afterDispatch();
+            self::assertCount(1, $this->sinks['B']->signals);
+            self::assertFalse($this->links['A']->nodeSession()->uploadStream->retains(2));
+            self::assertTrue($this->links['A']->hasRemovedUploadThrough($this->links['A']->uploadOutboundPosition()));
+            self::assertFalse($old->hasRemovedUploadThrough($end));
+            self::assertSame(5, $this->used('A'));
+            self::assertSame(5, $this->used('B'));
+            $old->close();
+            $this->masters['A']->afterDispatch();
+            self::assertTrue($old->hasRemovedUploadThrough($end));
+            self::assertSame(0, $this->used('A'));
+            self::assertSame(5, $this->used('B'));
+            self::assertCount(1, $this->sinks['B']->signals);
+        } finally {
+            $exchange->close();
+            $fixture->close();
+        }
+    }
+
     public function testNativeTlsCloseDiscardsTheInFlightUploadDebtExactlyOnce(): void
     {
         $this->masters['A']->setTestLimit(8);
@@ -730,6 +888,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         $this->masters['A']->afterDispatch();
         [$fixture, $exchange] = $this->nativeTls();
         try {
+            $this->nextOutbound('A');
             $end = $this->links['A']->uploadOutboundPosition();
             $this->links['A']->write();
             self::assertTrue($this->links['A']->hasPendingWrite());
@@ -742,6 +901,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
             self::assertFalse($this->links['A']->hasRemovedUploadThrough($end), 'Native TLS still retains the dropped FIFO prefix');
             Hilos::$cluster = $this->contexts['A'];
             $this->links['A']->close();
+            PeerTestSession::outlast($this->servers['A'], 'B');
             self::assertFalse($this->links['A']->hasPendingWrite());
             $this->masters['A']->afterDispatch();
             self::assertSame(0, $this->used('A'));
@@ -769,6 +929,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         Hilos::$cluster = $this->contexts['A'];
         unset($this->sockets[0]);
         $this->links['A']->close();
+        PeerTestSession::outlast($this->servers['A'], 'B');
         self::assertFalse($this->links['A']->hasPendingWrite());
         self::assertSame(5, $this->used('A'), 'Do not infer raw reference deletion inside the close callback');
         $this->masters['A']->afterDispatch();
@@ -850,29 +1011,38 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertSame(5, $this->used('B'));
     }
 
-    public function testUnknownAndWrongLinkEnvelopesCannotSpendAnotherGeneration(): void
+    public function testANewSessionCannotSpendThePreviousGenerationsWindow(): void
     {
         $this->masters['B']->setTestLimit(7);
         $this->control('B', new PeerUploadReserveDTO('A:boot:peer:1:B:window:1', 7));
-        $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($this->masters['B']);
-        $other = new UploadMemoryPeer($pool, $this->links['B'], 'replacement-generation', 'A');
-        try {
-            $other->accept(new UploadMemoryReservationData('A:boot:peer:1:B:window:1', 'A:boot:1', 3), 3);
-            self::fail('Another incarnation must not spend an old window');
-        } catch (PeerTransportException) {
-            self::assertSame(7, $this->used('B'));
-        }
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $this->links['B']->nodeSession());
         try {
             $peer->accept(new UploadMemoryReservationData('A:boot:peer:1:B:window:1', 'A:boot:1', 3), 4);
             self::fail('Actual raw bytes must match the envelope');
         } catch (PeerTransportException) {
             self::assertSame(7, $this->used('B'));
         }
+        $previous = $this->links['B']->nodeSession();
+        unset($this->sockets[1]);
+        $this->links['B']->close();
+        PeerTestSession::outlast($this->servers['B'], 'A');
+        self::assertSame(0, $this->used('B'));
+        $pipe = new ScriptedPeerPipe('A', 'B');
+        $writer = $this->attachLink('B', $pipe->acceptorEnd());
+        self::assertNotSame($previous, $writer->nodeSession());
+        self::assertNotSame($previous->id, $writer->nodeSession()->id);
+        $this->control('B', new PeerUploadReserveDTO('A:boot:peer:2:B:window:1', 7));
+        $other = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters['B'], $writer->nodeSession());
+        try {
+            $other->accept(new UploadMemoryReservationData('A:boot:peer:1:B:window:1', 'A:boot:1', 3), 3);
+            self::fail('Another session must not spend an old window');
+        } catch (PeerTransportException) {
+            self::assertSame(7, $this->used('B'));
+        }
         $this->control('B', new PeerUploadGrantedDTO('unknown-generation', 7));
         $this->control('B', new PeerUploadAcceptedDTO('unknown-generation'));
         self::assertSame(7, $this->used('B'));
-        $this->masters['B']->onPeerClosed($this->links['B']);
+        $this->masters['B']->onPeerClosed($this->links['B']->nodeSession());
         self::assertSame(0, $this->used('B'));
     }
 
@@ -906,14 +1076,14 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertSame(0, $this->used('B'));
     }
 
-    public function testReceiverDuplicateReleaseAndUnknownOldLinkFactsNeverFreeReceivedDebt(): void
+    public function testReceiverDuplicateReleaseAndSessionEndNeverFreeReceivedDebt(): void
     {
         $master = $this->masters['B'];
         $master->setTestLimit(7);
         $this->control('B', new PeerUploadReserveDTO('A:boot:peer:1:B:window:1', 7));
         $this->control('B', new PeerUploadReserveDTO('A:boot:peer:1:B:window:1', 7));
         self::assertSame(7, $this->used('B'));
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $this->links['B']);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $this->links['B']->nodeSession());
         $envelope = new UploadMemoryReservationData('A:boot:peer:1:B:window:1', 'A:boot:1', 3);
         $receipt = $peer->accept($envelope, 3);
         self::assertNotNull($receipt);
@@ -926,7 +1096,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
         self::assertSame(5, $this->used('B'));
         $this->control('B', new PeerUploadReleaseDTO('A:boot:peer:1:B:window:1', 0));
         self::assertSame(3, $this->used('B'));
-        $master->onPeerClosed($this->links['B']);
+        $master->onPeerClosed($this->links['B']->nodeSession());
         self::assertSame(3, $this->used('B'), 'Link loss cannot free a receiver-owned portion');
         $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($master);
         $pool->discardPending($receipt->id);
@@ -937,11 +1107,12 @@ final class PeerUploadMemoryTransportTest extends TestCase
     {
         foreach ([true, false] as $localFirst) {
             $pool = new UploadMemoryPool($localFirst ? 9 : 4, 'isolated');
-            $peer = new UploadMemoryPeer($pool, $this->links['A'], 'isolated-link:' . (int)$localFirst, 'B');
+            $peer = new UploadMemoryPeer($pool, $this->links['A']->nodeSession(), 'isolated-link:' . (int)$localFirst, 'B');
             $upload = new UploadMemoryRemoteUpload($pool, $peer, 'browser', 'file', 9, $localFirst);
             self::assertNull($upload->reserveNext());
             self::assertSame($localFirst ? 9 : 0, $pool->getUsedBytes());
-            $wire = $this->outbound('A');
+            $wire = $this->nextOutbound('A');
+            $this->links['A']->write();
             $frames = array_filter(explode("\n", trim($wire)));
             $request = PeerDTO::fromWire(end($frames));
             self::assertInstanceOf(PeerUploadReserveDTO::class, $request);
@@ -951,11 +1122,40 @@ final class PeerUploadMemoryTransportTest extends TestCase
             self::assertSame(4, $window->sendUpToBytes);
             self::assertSame(4, $pool->getUsedBytes());
             if (!$localFirst) {
-                self::assertStringContainsString('"remainingBytes":4', $this->outbound('A'));
+                self::assertStringContainsString('"remainingBytes":4', $this->nextOutbound('A'));
             }
             $upload->cancel();
+            while ($this->links['A']->hasPendingWrite()) {
+                $this->links['A']->write();
+            }
             self::assertSame(0, $pool->getUsedBytes());
         }
+    }
+
+    /**
+     * @param string $node Owner of the endpoint
+     * @param Socket|ScriptedPeerTransport $socket New physical transport
+     * @param ?PeerNodeSession $resume Existing session on writer replacement
+     * @return PeerLink Activated writer
+     */
+    private function attachLink(string $node, Socket|ScriptedPeerTransport $socket, ?PeerNodeSession $resume = null): PeerLink
+    {
+        $server = $this->servers[$node];
+        $remote = $node === 'A' ? 'B' : 'A';
+        $identity = NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []);
+        $transport = $socket instanceof Socket ? new PlainSocketTransport($socket) : $socket;
+        $link = new PeerLink($socket, $server, $identity, false, $transport);
+        $link->activate(NodeIdentity::of($remote, 'Node ' . $remote, NodeRole::Master, []));
+        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
+        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
+        if ($resume === null) {
+            PeerTestSession::attach($server, $link);
+        } else {
+            self::assertTrue($resume->attachTo($link, $resume->session->counters()->acknowledged));
+            $this->links[$node]->markReplaced(close: false);
+        }
+        new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($server, [$remote => $link]);
+        return $this->links[$node] = $link;
     }
 
     /** @return array{MutualTlsFixture, TlsTestExchange} Native TLS under the existing active links and pools */
@@ -993,11 +1193,12 @@ final class PeerUploadMemoryTransportTest extends TestCase
     private function move(string $from): void
     {
         $to = $from === 'A' ? 'B' : 'A';
-        if ($this->links[$from]->hasPendingWrite()) {
+        do {
+            Hilos::$cluster = $this->contexts[$from];
             $this->links[$from]->write();
-        }
-        Hilos::$cluster = $this->contexts[$to];
-        $this->links[$to]->read();
+            Hilos::$cluster = $this->contexts[$to];
+            $this->links[$to]->read();
+        } while ($this->links[$from]->hasPendingWrite() && $this->outbound($from) === '');
     }
 
     private function used(string $node): int
@@ -1012,7 +1213,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
      */
     private function peerMetadataCount(string $node, string $property): int
     {
-        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters[$node], $this->links[$node]);
+        $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($this->masters[$node], $this->links[$node]->nodeSession());
 
         return count(new ReflectionProperty(UploadMemoryPeer::class, $property)->getValue($peer));
     }
@@ -1022,6 +1223,13 @@ final class PeerUploadMemoryTransportTest extends TestCase
         return new ReflectionProperty(AbstractClient::class, 'writeBuffer')->getValue($this->links[$node]);
     }
 
+    /** @param string $node Writer whose next physical frame the test observes before its socket write */
+    private function nextOutbound(string $node): string
+    {
+        new ReflectionMethod(PeerLink::class, 'fillOutboundBuffer')->invoke($this->links[$node]);
+        return $this->outbound($node);
+    }
+
     /**
      * @param string $node Sender whose already serialized FIFO is inspected
      * @return list<PeerSignalDTO> Upload signals in actual enqueue order
@@ -1029,7 +1237,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
     private function outboundUploadFrames(string $node): array
     {
         $signals = [];
-        foreach (explode("\n", trim($this->outbound($node))) as $wire) {
+        foreach (explode("\n", trim($this->nextOutbound($node))) as $wire) {
             $frame = PeerDTO::fromWire($wire);
             if ($frame instanceof PeerSignalDTO && $frame->uploadReservation !== null) {
                 $signals[] = $frame;

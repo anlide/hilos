@@ -40,6 +40,7 @@ use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipTerm;
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AgentRegistry;
@@ -380,6 +381,10 @@ final class ClusterPlacement implements WorkerPlacement
 
     private int $globalPlacementFact = 0;
 
+    private bool $observingUploads = false;
+
+    private ?UploadWorkerAssignment $uploadAssignment = null;
+
     /** @var ?Closure(?string): void Address fact, or newly available placement basis for unresolved demand */
     private ?Closure $holdWake = null;
 
@@ -710,12 +715,73 @@ final class ClusterPlacement implements WorkerPlacement
     public function captureOnDemandFact(?string $agentId): int
     {
         $fact = ++$this->placementFactSequence;
+        if ($this->observingUploads && ($agentId === null || $agentId === HilosAgentType::HILOS_UPLOADS)) {
+            $this->refreshUploadAssignment();
+        }
         if ($agentId === null) {
             $this->globalPlacementFact = $fact;
         } elseif (($pause = $this->placementAsks?->pauseOf($agentId)) !== null) {
             $pause->addressedFact = $fact;
         }
         return $fact;
+    }
+
+    /** @return ?UploadWorkerAssignment Continuous worker confirmation observed by this master's upload ledger */
+    public function uploadWorkerAssignment(): ?UploadWorkerAssignment
+    {
+        if (!$this->observingUploads) {
+            $this->observingUploads = true;
+            $this->refreshUploadAssignment();
+        }
+        return $this->uploadAssignment;
+    }
+
+    /** Sample the upload address on the placement fact itself, including transitions within one dispatch pass. */
+    private function refreshUploadAssignment(): void
+    {
+        $agent = HilosAgentType::HILOS_UPLOADS;
+        $entry = Hilos::appClass()::AGENTS[$agent] ?? null;
+        $order = null;
+        if ($entry !== null && AgentRegistry::scope($entry) === AgentScope::NODE) {
+            $node = $this->selfNodeId;
+            $leader = null;
+            $term = null;
+        } elseif ($entry !== null && AgentRegistry::placement($entry) === AgentPlacement::LEADER) {
+            try {
+                [$leader, $term] = $this->onDemandAuthority();
+            } catch (EnvException $failure) {
+                Logger::warning('Cannot confirm upload leadership: ' . $failure->getMessage());
+                $leader = null;
+            }
+            $node = $leader;
+        } else {
+            $record = $this->confirmedPlacementRecord($agent);
+            $node = $record?->nodeId;
+            $order = $record?->placementId;
+            if ($record?->state !== PlacementState::Started || !$record->workerStarted || $order === null
+                || $node !== $this->hostingNode($agent)) {
+                $node = null;
+            }
+            $leader = $this->isLeader ? $this->selfNodeId : $this->acceptedPlacementSnapshot?->leaderNodeId;
+            $term = $this->isLeader ? $this->leaderTerm : $this->acceptedPlacementSnapshot?->term;
+            $localOrder = $this->confirmedLocalWorkerOrder($agent);
+            if ($localOrder !== null && ($node !== $this->selfNodeId || !$localOrder->equals($order))) {
+                // This worker confirmed its start before the leader's complete view reached this node.
+                $node = $this->selfNodeId;
+                $order = $localOrder;
+                $leader = $order->leaderNodeId;
+                $term = $order->term;
+            }
+        }
+        if ($node === null) {
+            $this->uploadAssignment = null;
+            return;
+        }
+        $previous = $this->uploadAssignment;
+        if ($previous === null || $previous->nodeId !== $node || $previous->leader !== $leader || $previous->term !== $term
+            || ($order === null ? $previous->order !== null : !$order->equals($previous->order))) {
+            $this->uploadAssignment = new UploadWorkerAssignment($node, $node === $this->selfNodeId, $order, $leader, $term);
+        }
     }
 
     /** @return int Most recent common placement fact, including one received while the IPC wait set was detached */
@@ -1825,7 +1891,8 @@ final class ClusterPlacement implements WorkerPlacement
             return null;
         }
 
-        $ask = $asks->open($agentId, $leaderId, $term);
+        $ask = $asks->open($agentId, $leaderId, $term,
+            $this->placementView[$agentId] ?? null, $this->acceptedPlacementRecords[$agentId] ?? null);
         $recoveryBasis = $admittedOrder === null ? null : $this->bindSignalRecoveryAsk($ask, $admittedOrder);
         $handlingOutcome = false;
         try {
@@ -4961,6 +5028,7 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->placementHints = [];
         $this->placementView = $view;
+        $this->placementAsks?->acceptView($view, $this->acceptedPlacementRecords);
         foreach ($view as $agentKey => $nodeId) {
             $agentId = (string)$agentKey;
             $this->forgetPlacementVerdicts($agentId);
@@ -5024,10 +5092,9 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * Follower side: applies a leader's verdict on a placement this node asked for.
      *
-     * Ignored on the leader: it already applied the outcome to the registry. A started
-     * verdict writes the node into this node's copy of the view so a parked frame can
-     * leave before the next published view arrives. Any other state is a not-placed
-     * verdict and goes to the master through {@see PlacementVerdictSink}.
+     * An applicable Started reply supplies a routing hint until the next publication.
+     * If a view overtook the request, its published address serves the waiting frames.
+     * Other placement states go to the master through {@see PlacementVerdictSink}.
      *
      * @param PlacementAsk $ask Demand that installed this outcome handler
      * @param PeerRequestOutcome $outcome Decision of the transport or remote leader
@@ -5060,8 +5127,19 @@ final class ClusterPlacement implements WorkerPlacement
             $this->pausePlacementAsk($asks, $agentId);
             return;
         }
-        $asks->forget($agentId);
         $scope = $this->signalRecoveryAsks->get($agentId);
+        if ($frame->state === PlacementState::Started && !$ask->allowsStartHint($frame->nodeId)) {
+            $this->forgetOnDemandAsk($agentId);
+            $host = $this->placementView[$agentId] ?? null;
+            $refreshHolds = $host === null
+                || ($scope !== null && $host !== $this->selfNodeId && !$this->awaitsAnnouncedSignalStart($agentId, $scope->order));
+            // A FIFO that joined an ordinary request must check the published host against its own last order.
+            if ($refreshHolds || $recoveryBasis === null) {
+                $this->retryWake?->__invoke($agentId, $refreshHolds);
+            }
+            return;
+        }
+        $asks->forget($agentId);
         if ($frame->state !== PlacementState::Unplaced) {
             $this->signalRecoveryAsks->set($agentId, null);
         }

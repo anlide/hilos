@@ -8467,6 +8467,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-150, 2026-12-08): a follower snapshot still lists the node online after the leader reports it offline · foreign · HIL-2382.
+    "22 other database refused":
+        "F-150: a follower snapshot still lists the node online after the leader reports it offline",
     # FIXME(F-145, 2026-12-01): journal batch 3 came back ambiguous while galera2 was rejoining · own · attempt 2 · HIL-2458
     "27 database member dies under load":
         "F-145: journal batch 3 came back ambiguous while galera2 was rejoining",

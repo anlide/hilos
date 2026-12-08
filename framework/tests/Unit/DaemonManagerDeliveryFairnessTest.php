@@ -36,6 +36,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Files\Upload\UploadFrameAssignment;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Files\Upload\UploadMemoryRemoteUpload;
 use Hilos\Hilos;
@@ -43,6 +44,7 @@ use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Transport\TlsSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Socket\Server\WorkerServer;
@@ -425,6 +427,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
             new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
             new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
             new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($server, [$remote => $link]);
+            PeerTestSession::attach($server, $link);
             $server->setUploadMemoryMaster($node === 'A' ? $memory : $receiverMemory);
             $contexts[$node] = new ReflectionClass(ClusterContext::class)->newInstanceWithoutConstructor();
             $exchange?->bindClient($end, $link, static function () use ($contexts, $node): void { Hilos::$cluster = $contexts[$node]; });
@@ -453,7 +456,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
         $roster->handleAgentStarted(new WorkerAgentStartedDTO('later_peer_probe', 'later_peer_probe'));
         $sink = new DeliveryFairnessPeerSink($receiverMemory, $worker);
         $contexts['B']->registerAgentSignalSink($sink);
-        $pump = static function () use ($loop, $links, $contexts, &$ready): void {
+        $pump = static function () use ($loop, &$links, $contexts, &$ready): void {
             $loop->tick();
             foreach ($links as $node => $link) {
                 Hilos::$cluster = $contexts[$node];
@@ -482,11 +485,11 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
         $replacementLink = null;
         $captured = 0;
         $rebound = false;
-        $expectedCount = $outcome === 'replaced' ? 0 : (in_array($outcome, ['delayed', 'transport-rebound'], true) ? 2 : 1);
+        $expectedCount = in_array($outcome, ['canceled', 'failed'], true) ? 1 : 2;
         $deliver = new ReflectionMethod(DaemonManager::class, 'deliverToAgentDestination');
         try {
             $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($memory);
-            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($memory, $links['A']);
+            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($memory, $links['A']->nodeSession());
             $uploads = [];
             for ($index = 0; $index < 2; $index++) {
                 $acceptKey = 'peer-browser-' . $index;
@@ -555,7 +558,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                 && $receiverMemory->inspect()['usedBytes'] === count($sink->packets)
                 && count($sink->packets) === $expectedCount;
             $advance = static function () use ($queue, $manager, $laterEffect, $state, $identities, $late, $holds, $dispatch,
-                &$changed, &$captured, $raw, $memory, $outcome, $servers, &$sockets, &$replacementLink, $links, $pump,
+                &$changed, &$captured, $raw, $memory, $outcome, $servers, &$sockets, &$replacementLink, &$links, $pump,
                 $receiverMemory, &$rebound, $exchange, &$ready, $loop, $worker, &$wire, $workerPair): void {
                 $queue($manager, $laterEffect);
                 for ($later = 0; $later < 70; $later++) {
@@ -600,12 +603,23 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                         foreach ($routePair as $socket) {
                             socket_set_nonblock($socket);
                         }
-                        $replacementLink = new PeerLink($routePair[0], $servers['A'],
-                            NodeIdentity::of('A', 'Node A', NodeRole::Master, []), false, new PlainSocketTransport($routePair[0]));
-                        $replacementLink->activate(NodeIdentity::of('B', 'Node B', NodeRole::Master, []));
-                        new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($servers['A'], $replacementLink);
-                        new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($servers['A'], $replacementLink);
-                        new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($servers['A'], ['B' => $replacementLink]);
+                        foreach (['A' => 'B', 'B' => 'A'] as $node => $remote) {
+                            $old = $links[$node];
+                            $server = $servers[$node];
+                            $socket = $routePair[$node === 'A' ? 0 : 1];
+                            $link = new PeerLink($socket, $server, NodeIdentity::of($node, 'Node ' . $node, NodeRole::Master, []),
+                                false, new PlainSocketTransport($socket));
+                            $link->activate($old->remoteIdentity());
+                            new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($server, $link);
+                            new ReflectionMethod(PeerServer::class, 'attachClient')->invoke($server, $link);
+                            self::assertTrue($old->nodeSession()->attachTo($link, $old->nodeSession()->session->counters()->acknowledged));
+                            new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($server, [$remote => $link]);
+                            $old->markReplaced(close: false);
+                            $old->detachEventLoop();
+                            $links[$node] = $link;
+                            $link->attachEventLoop($loop, static function () use (&$ready, $node): void { $ready[$node] = true; });
+                        }
+                        $replacementLink = $links['A'];
                     } elseif ($outcome === 'reattached') {
                         $servers['A']->removeClient($links['A']);
                         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($servers['A'], $links['A']);
@@ -659,7 +673,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
             self::assertTrue($holds->hasReleased());
             self::assertTrue(Hilos::$sr->hasQueuedSignals());
             self::assertSame(0, $memory->inspect()['usedBytes'], 'Actual peer acceptance or raw deletion releases the source');
-            $delivered = $expectedCount === 2 ? $expected : ($expectedCount === 0 ? [] : [$expected[1]]);
+            $delivered = $expectedCount === 2 ? $expected : [$expected[1]];
             self::assertSame($delivered, $sink->packets, 'Only successful original attempts reach the receiver in order');
             $packets = [];
             $receipts = [];
@@ -698,7 +712,7 @@ final class DaemonManagerDeliveryFairnessTest extends TestCase
                 self::assertSame(0, $receiverMemory->inspect()['usedBytes'], 'Only the original channel consumes its real accepted receipts once');
             }
             if ($replacementLink !== null) {
-                self::assertFalse($replacementLink->hasPendingWrite(), 'No old granted raw or control migrates to a replacement peer');
+                self::assertFalse($replacementLink->hasPendingWrite(), 'The replacement writer drained the original session windows');
             }
             self::assertSame($outcome === 'transport-rebound', $rebound, 'The rebind case must cross the actual native output window');
             if ($exchange !== null) {
@@ -923,6 +937,9 @@ final class DeliveryFairnessWorkerServer extends WorkerServer
             }
             $roster = new ReflectionProperty(WorkerServer::class, 'agentManager')->getValue($this);
             $receipt = $this->memory->assignUploadFrame($messageDto->signal->data, $roster->getAgent($messageDto->agentId)->getWorkerClient());
+            if ($receipt === UploadFrameAssignment::Interrupted) {
+                return;
+            }
             $messageDto = new DaemonAgentMessageDTO($messageDto->agentId, $messageDto->signal, $receipt);
         }
         parent::sendSignalToAgent($agentType, $agentIndex, $messageDto);
@@ -1030,6 +1047,7 @@ final class DeliveryFairnessPeerSink implements AgentSignalSink
         TestCase::assertSame([], $signal->meta);
         $this->packets[] = $signal->data->toArray();
         $receipt = $this->memory->assignUploadFrame($signal->data, $this->worker);
+        TestCase::assertIsString($receipt);
         $this->worker->send(new DaemonAgentMessageDTO($agentType, $signal, $receipt)->toJson());
     }
 }

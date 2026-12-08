@@ -926,10 +926,12 @@ final class WebSocketClientDeliveryTest extends TestCase
 final class DeliveryTestClient extends WebSocketClient
 {
     public int $now = 0;
+    public bool $notifyClose = false;
     /** @var list<DeliveryFrame> Identity observations at the prepared-frame boundary */
     public array $prepared = [];
 
-    public function __construct(Socket $socket, ?SocketTransportInterface $transport = null)
+    /** @param string|list<string> $allowedAction Actions registered for this fixture socket */
+    public function __construct(Socket $socket, ?SocketTransportInterface $transport = null, private readonly string|array $allowedAction = 'allowed')
     {
         parent::__construct($socket, $transport);
         $this->handshakeCompleted = true;
@@ -972,7 +974,7 @@ final class DeliveryTestClient extends WebSocketClient
 
     protected function onActionValidated(string $actionName): void
     {
-        if ($actionName !== 'allowed') {
+        if (!in_array($actionName, (array)$this->allowedAction, true)) {
             throw new AgentUnknownActionException($actionName);
         }
     }
@@ -988,6 +990,9 @@ final class DeliveryTestClient extends WebSocketClient
 
     protected function onClose(): void
     {
+        if ($this->notifyClose) {
+            parent::onClose();
+        }
     }
 }
 

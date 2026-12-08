@@ -68,13 +68,29 @@ final class PlacementAsks
      * @param string $agentId Address whose request is being sent
      * @param string $leaderNodeId Destination of the request
      * @param int $authorityTerm Authority of the destination
+     * @param ?string $host Live address of the agent in the accepted view
+     * @param ?PlacementRecord $record Complete record of the agent at opening
      * @return PlacementAsk Exact request captured by its outcome handler
      */
-    public function open(string $agentId, string $leaderNodeId, int $authorityTerm): PlacementAsk
-    {
-        $ask = new PlacementAsk($agentId, $leaderNodeId, $authorityTerm);
+    public function open(
+        string $agentId, string $leaderNodeId, int $authorityTerm, ?string $host = null, ?PlacementRecord $record = null,
+    ): PlacementAsk {
+        $ask = new PlacementAsk($agentId, $leaderNodeId, $authorityTerm, $host, $record);
         $this->pending[$agentId] = $ask;
         return $ask;
+    }
+
+    /**
+     * @param array<string, string> $hosts Live addresses in the accepted view
+     * @param array<string, PlacementRecord> $records Complete records in the same revision
+     */
+    public function acceptView(array $hosts, array $records): void
+    {
+        foreach ($this->pending as $agentId => $ask) {
+            if ($ask instanceof PlacementAsk) {
+                $ask->acceptView($hosts[$agentId] ?? null, $records[$agentId] ?? null);
+            }
+        }
     }
 
     /**

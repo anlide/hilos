@@ -25,7 +25,9 @@ use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
 use Hilos\ProtectedMode\ProtectedModeSyncScheduler;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
@@ -62,6 +64,7 @@ use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\Transport\TlsSocketTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
 use Hilos\Utils\Logger;
@@ -150,6 +153,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
                 $writer->sendFrame($ping);
             }
             $writer->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+            PeerTestSession::attach($server, $writer);
             $server->setUploadMemoryMaster($master);
             new ReflectionProperty(DaemonManager::class, 'uploadMemory')->setValue($this->manager, $master);
             $pool = new ReflectionProperty(UploadMemoryMaster::class, 'pool')->getValue($master);
@@ -160,9 +164,8 @@ final class DaemonManagerNativeRetirementTest extends TestCase
             $raw = new WebSocketFrameBinarySignalDTO('browser', "\x04filez");
             $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType('frame_binary'), new SignalName('frame_binary'), $raw);
             $envelope = new UploadMemoryReservationData('window', $receipt->id, 1);
-            $writer->sendFrame(new PeerSignalDTO('local', 'remote', 'reader', null, $signal, $envelope));
-            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $writer);
-            $peer->track($receipt->id, $raw);
+            $peer = new ReflectionMethod(UploadMemoryMaster::class, 'peer')->invoke($master, $writer->nodeSession());
+            $peer->sendPortion($raw, new PeerSignalDTO('local', 'remote', 'reader', null, $signal, $envelope));
             // The loop is the final reader of both objects, beyond the initial peer finish.
             $this->loop->createReadyWork(static fn () => [$raw, $snapshot]);
             self::assertSame(1, $pool->getUsedBytes());
@@ -334,19 +337,20 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $server->activateCandidate($link, $remote);
         $held = $link->nodeSession();
         self::assertNotNull($held);
+        while ($link->hasPendingWrite()) {
+            $link->write();
+        }
+        [$pool, $raw] = $this->trackOutgoingByte($server, $link);
+        unset($raw);
         $server->setRtSyncStreamWake(static function (): void {});
         $channel = $held->rtSyncStream();
         $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'local');
-        $prefix = $server->newPlacementPrefix();
-        $prefix->append((new PeerPlacementQueryDTO('before', 0))->toJson(), PeerPlacementQueryDTO::MESSAGE_TYPE);
-        $link->sendFrame(new PeerPlacementQueryDTO('waiting', 0, $prefix));
+        $link->sendFrame(new PeerPlaceAgentDTO('waiting', null, new PlacementId('local', 1, 1)));
         self::assertTrue($held->waitsForPlacementTurn());
         $behind = new ReflectionProperty($channel, 'behind');
         $pending = WeakReference::create($behind->getValue($channel)->bottom()[1]);
         $answered = false;
         $held->afterRtWritesAnswered(static function () use (&$answered): void { $answered = true; });
-        [$pool, $raw] = $this->trackOutgoingByte($server, $link);
-        unset($raw);
         $end = $link->uploadOutboundPosition();
         self::assertGreaterThan(0, $end);
         $failure = new RuntimeException('watch still registered');
@@ -383,6 +387,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $link = new PeerLink($socket, $server, NodeIdentity::of('local', 'Local', NodeRole::Slave, []), false, new PlainSocketTransport($socket));
         $this->slot($server, $link);
         $link->activate(NodeIdentity::of('remote', 'Remote', NodeRole::Slave, []));
+        PeerTestSession::attach($server, $link);
         [$pool, $raw] = $this->trackOutgoingByte($server, $link);
         $end = $link->uploadOutboundPosition();
         $held = WeakReference::create($raw);
@@ -415,9 +420,10 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $receipt = $pool->acceptPending($reservation->requestId, 0, 1);
         $raw = new WebSocketFrameBinarySignalDTO('browser', "\x04filez");
         $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType('frame_binary'), new SignalName('frame_binary'), $raw);
-        $link->sendFrame(new PeerSignalDTO('local', 'remote', 'reader', null, $signal, new UploadMemoryReservationData('window', $receipt->id, 1)));
-        $peer = new ReflectionMethod($master, 'peer')->invoke($master, $link);
-        $peer->track($receipt->id, $raw);
+        $peer = new ReflectionMethod($master, 'peer')->invoke($master, $link->nodeSession());
+        $envelope = new UploadMemoryReservationData('window', $receipt->id, 1);
+        $peer->sendPortion($raw, new PeerSignalDTO('local', 'remote', 'reader', null, $signal, $envelope));
+        new ReflectionMethod(PeerLink::class, 'fillOutboundBuffer')->invoke($link);
         $peer->receive(new PeerUploadAcceptedDTO($receipt->id));
         return [$pool, $raw];
     }
