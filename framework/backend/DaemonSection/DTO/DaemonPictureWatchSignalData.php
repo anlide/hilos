@@ -6,10 +6,10 @@ namespace Hilos\DaemonSection\DTO;
 
 use Hilos\BaseDTO;
 use Hilos\Core\Exception\InvalidFormatException;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\UnconfirmedSignalData;
 
 /** Section viewer count: positive renews interest and zero cancels it. */
-final class DaemonPictureWatchSignalData extends BaseDTO implements SignalDataInterface
+final class DaemonPictureWatchSignalData extends BaseDTO implements UnconfirmedSignalData
 {
     public const string viewers = 'viewers';
 

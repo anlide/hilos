@@ -7,6 +7,9 @@ namespace Hilos\Tests\Unit\Core\Router;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
+use Hilos\DaemonSection\DTO\DaemonPictureWatchSignalData;
+use Hilos\Log\DTO\LogsIndexWatchSignalData;
+use Hilos\Log\DTO\NodeLogIndexSignalData;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -16,6 +19,9 @@ final class FrameworkSignalDeliveryTest extends TestCase
     /** @var array<class-string<UnconfirmedSignalData>, string> Why the next signal replaces a lost one */
     private const array UNCONFIRMED = [
         DaemonMasterMeasurementsSignalData::class => 'The next measurement carries a fresh, complete snapshot.',
+        NodeLogIndexSignalData::class => "The next report carries the node's whole log index.",
+        DaemonPictureWatchSignalData::class => 'The watch is renewed on a timer, and its lease ends a lost cancel.',
+        LogsIndexWatchSignalData::class => 'The viewer count is renewed on a timer within its lease.',
     ];
 
     /** Each unconfirmed framework payload must have a reason in the snapshot. */

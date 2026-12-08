@@ -7,7 +7,7 @@ namespace Hilos\Log\DTO;
 use Hilos\BaseDTO;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\Log\LogAggregatorAgent;
 use Hilos\Log\LogBatchSummary;
 use Hilos\Log\LogKeySummary;
@@ -54,7 +54,7 @@ use Hilos\Log\NodeLogIndex;
  * reads as "not being carried" when it is missing, and {@see self::recentFromArray()} reads a
  * missing tail of failures and a missing ring of warnings as empty ones.
  */
-final class NodeLogIndexSignalData extends BaseDTO implements SignalDataInterface
+final class NodeLogIndexSignalData extends BaseDTO implements UnconfirmedSignalData
 {
     /** Payload key: cluster node this index was measured on, absent in a single-node installation. */
     public const string nodeId = 'nodeId';

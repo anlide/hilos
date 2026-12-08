@@ -7,7 +7,7 @@ namespace Hilos\Log\DTO;
 use Hilos\BaseDTO;
 use Hilos\Core\Agent\Hilos\AbstractHilosLogsAgent;
 use Hilos\Core\Exception\InvalidFormatException;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\Log\LogAggregatorAgent;
 
 /**
@@ -23,7 +23,7 @@ use Hilos\Log\LogAggregatorAgent;
  * would send - the picture is handed over whole and the subscriber mirrors it - so a breakdown here
  * would be a field with no reader.
  */
-final class LogsIndexWatchSignalData extends BaseDTO implements SignalDataInterface
+final class LogsIndexWatchSignalData extends BaseDTO implements UnconfirmedSignalData
 {
     /** Payload key: number of viewers the sender has on the log screens right now. */
     public const string viewers = 'viewers';

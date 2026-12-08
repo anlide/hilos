@@ -1042,9 +1042,11 @@ delivery outcome. Master sends and browser sends do not return this number.
   U2's first byte; if its IPC is lost before that byte, U2 is not replayed and
   C3 follows C1 on the replacement. Known master-side drops of unconfirmed
   signals are logged at `DEBUG`.
-- Every demo runs on `confirmed` signals, and its chatty signal types are
-  declared `unconfirmed`
-  (not in the code yet — HIL-2365).
+- Every demo runs on `confirmed` signals. No demo type is a stream whose next
+  message replaces a lost one, so none is declared `unconfirmed`. The periodic
+  framework types that run in every demo — the node log-index report and the
+  two viewer leases (`NodeLogIndexSignalData`, `DaemonPictureWatchSignalData`,
+  `LogsIndexWatchSignalData`) — are `unconfirmed`.
 
 An unconfirmed peer agent signal uses `unguaranteed` delivery while retaining
 the `Control` lane, `afterWrites` mark and `Agent` order group. Upload portions

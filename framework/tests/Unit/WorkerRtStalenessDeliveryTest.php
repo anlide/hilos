@@ -61,8 +61,17 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
     /** @var int Number of the worker's interest report that named the collection, which the master's snapshot answers */
     private const int REPORT = 1;
 
-    /** @var int The most RT passes a case runs for what one hand-over of parts owes */
-    private const int MAX_OWED_PASSES = 16;
+    /**
+     * Most RT passes one hand-over of parts is given.
+     *
+     * A loaded box may cut a pass after one retirement round. That round's share
+     * is an eighth of the default allowance, and the arena leaves at most its
+     * shared byte bound to the share: 512 rounds. A debt still owed then has
+     * stopped clearing, and the loop fails the test.
+     *
+     * @var int Round count of that bound, so a stuck debt still fails the test
+     */
+    private const int MAX_OWED_PASSES = 512;
 
     /** @var string A second collection the page under test also reads */
     private const string OTHER_COLLECTION = 'jobs';
@@ -519,7 +528,8 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
      * Hands the worker every part the master's end wrote and has not handed yet, then runs the RT
      * passes the worker still owes for them. A pass ends at its wall-clock budget, so one pass under
      * a loaded box may stop short of a publication an idle one reaches; the loop takes what the
-     * worker's next loop iterations would.
+     * worker's next loop iterations would, up to the shared-backlog ceiling. Past that ceiling
+     * the debt has stopped clearing, and the assertion fails.
      *
      * @param WorkerRtStalenessDeliveryTestManager $worker Worker reading the stream
      * @param list<RtSyncStreamFrame> $parts Parts written so far; emptied as they are handed over
