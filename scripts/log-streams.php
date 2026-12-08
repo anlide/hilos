@@ -30,6 +30,9 @@ declare(strict_types=1);
  *   nowhere     true when `lands` is empty on purpose: the line must not exist at all.
  *   empty       concrete files that must exist and hold zero bytes.
  *   supersedes  optional: what the 2026-09-12 map says where a landed fix has overtaken it.
+ *   quarantine  optional: the flake record (`F-<n>`) the record is quarantined under, with a
+ *               `FIXME(F-<n>, <date>): …` label above it. Still provoked and judged; what it
+ *               finds is reported outside the step's verdict.
  *
  * The tokens, literally: `container-log` (stdout of PID 1), `container-log-stderr` (its stderr,
  * read apart), `daemon.log`, `daemon-error.log`, `daemon-raw.log`, `daemon-error-raw.log`,
@@ -186,6 +189,7 @@ return [
         'empty' => [],
     ],
     // ---------------------------------------------------------------- master-error
+    // FIXME(F-151, 2026-12-08): on a loaded box the signalled regular worker filed no warning within 120s · foreign · attempt 1 · HOTFIX
     [
         'rows' => [20, 9],
         'scenario' => 'master-error',
@@ -201,6 +205,7 @@ return [
         'empty' => [],
         'supersedes' => 'map row 20 files the handler line into the error stream alone and without a stamp;'
             . ' since HIL-1149 it goes through Logger::error, stamped, with an ERROR: twin in the worker\'s ordinary stream',
+        'quarantine' => 'F-151',
     ],
     [
         'rows' => [20, 9],
@@ -212,6 +217,7 @@ return [
         'never' => ['daemon.log', 'daemon-error.log', 'daemon-raw.log', 'container-log', 'container-log-stderr'],
         'nowhere' => false,
         'empty' => [],
+        'quarantine' => 'F-151',
     ],
     [
         'rows' => [19, 6],

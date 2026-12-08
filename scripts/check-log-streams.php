@@ -48,6 +48,13 @@ declare(strict_types=1);
  * ready, a probe that could not be installed — is its own red with its own wording and its own
  * exit code: "the stand did not come up" and "the stream moved" are read by different people.
  *
+ * A record the table quarantines under a flake record (`'quarantine' => 'F-<n>'`, with its
+ * `FIXME(F-<n>, …)` label in the table) is provoked and judged like any other, but what it finds
+ * is not red: its block begins with QUARANTINE and its flake record, and one `hilos-quarantine:`
+ * line says passed or failed, the line the runner counts outside the step's verdict
+ * (`scripts/quarantine-line.php`). A quarantined record whose label the table lacks is a broken
+ * table, said before any stand comes up.
+ *
  * The stand is left as it was found: the log directory is reset where a scenario needs a clean
  * one, every container the check started is stopped by the check, the probe and its ini are
  * removed, the freeze state file is deleted, the owner marker the foreign one replaced is put
@@ -73,6 +80,39 @@ const LOG_STREAMS_HARNESS = 2;
 
 /** The stand the check runs on, by its id in `scripts/test-stands.php`. */
 const LOG_STREAMS_STAND_ID = 'tasks';
+
+/** The table of records, relative to the repository root; a quarantine observation points into it. */
+const LOG_STREAMS_TABLE = 'scripts/log-streams.php';
+
+/** What begins a quarantine observation; `QUARANTINE_LINE_PATTERN` reads it back. */
+const LOG_STREAMS_QUARANTINE_PREFIX = 'hilos-quarantine: ';
+
+/** The project a quarantine observation names: the step of the full run that made it. */
+const LOG_STREAMS_QUARANTINE_PROJECT = 'log-streams';
+
+/** How a quarantined record's block begins, before its flake record. */
+const LOG_STREAMS_QUARANTINE_MARK = 'QUARANTINE';
+
+/** The status of a quarantined record every expectation of which held. */
+const LOG_STREAMS_QUARANTINE_PASSED = 'passed';
+
+/** The status of a quarantined record that disappointed at least one expectation. */
+const LOG_STREAMS_QUARANTINE_FAILED = 'failed';
+
+/** Where a quarantine observation's reasons are joined. */
+const LOG_STREAMS_QUARANTINE_REASON_GLUE = '; ';
+
+/** How a quarantined record's label begins in the table, before the date: `FIXME(F-<n>, <date>): …`. */
+const LOG_STREAMS_QUARANTINE_LABEL = 'FIXME(%s,';
+
+/** Lines of a file are counted from one, the indexes of its lines from zero. */
+const LOG_STREAMS_LINE_NUMBER_BASE = 1;
+
+/**
+ * Where the check keeps the line of a quarantined record's label once it has found it. It is
+ * added after the table is validated and read by nothing but `reportQuarantinedRecord()`.
+ */
+const LOG_STREAMS_QUARANTINE_LINE_KEY = 'quarantineLine';
 
 /**
  * The compose service the daemon runs as. It is also the network alias the cli container reaches
@@ -236,7 +276,7 @@ require_once $root . '/scripts/stand-registry.php';
 require_once $root . '/scripts/step-artifacts.php';
 require_once $root . '/scripts/log-stream-verdicts.php';
 
-exit(checkLogStreams($root, require $root . '/scripts/log-streams.php'));
+exit(checkLogStreams($root, require $root . '/' . LOG_STREAMS_TABLE));
 
 /**
  * Walk the six scenarios, print what went wrong, drop the stand, and say how it went.
@@ -253,6 +293,14 @@ function checkLogStreams(string $root, array $records): int
 
         return LOG_STREAMS_HARNESS;
     }
+    $labelled = withQuarantineLabelLines($root, $records);
+    if ($labelled['unlabelled'] !== []) {
+        fwrite(STDERR, 'log-streams: HARNESS: ' . LOG_STREAMS_TABLE . ' quarantines under ' . implode(', ', $labelled['unlabelled'])
+            . " without the FIXME label of that flake record in it\n");
+
+        return LOG_STREAMS_HARNESS;
+    }
+    $records = $labelled['records'];
     $stand = standById($root, LOG_STREAMS_STAND_ID);
     if ($stand === null) {
         fwrite(STDERR, 'log-streams: HARNESS: no stand ' . LOG_STREAMS_STAND_ID . " in scripts/test-stands.php\n");
@@ -1236,6 +1284,9 @@ function awaitLandings(array $box, string $container, array $marks, array $recor
 /**
  * Every disappointed expectation of the records, rendered, against the closing snapshot.
  *
+ * A quarantined record is judged too, but it is reported here and now, outside the verdict, and
+ * adds nothing to what the scenario returns.
+ *
  * @param array<int, array<string, mixed>> $records The scenario's records.
  * @param array<string, string> $snapshot The closing snapshot.
  * @return array<int, string>
@@ -1244,12 +1295,83 @@ function judgeScenario(array $records, array $snapshot): array
 {
     $failures = [];
     foreach ($records as $record) {
-        foreach (judgeLogStreamRecord($record, $snapshot) as $verdict) {
+        $verdicts = judgeLogStreamRecord($record, $snapshot);
+        if (array_key_exists(LOG_STREAM_RECORD_QUARANTINE_KEY, $record)) {
+            reportQuarantinedRecord($record, $verdicts, $snapshot);
+            continue;
+        }
+        foreach ($verdicts as $verdict) {
             $failures[] = renderLogStreamFailure($verdict, $snapshot);
         }
     }
 
     return $failures;
+}
+
+/**
+ * Print what a quarantined record found: its blocks under the quarantine mark, then the one
+ * observation line the runner counts outside the step's verdict.
+ *
+ * @param array<string, mixed> $record A quarantined record, its label line added.
+ * @param array<int, array{record: array<string, mixed>, stream: string, reason: string, line: int|null}> $verdicts
+ *     What the judges returned for it; none when every expectation held.
+ * @param array<string, string> $snapshot The closing snapshot.
+ */
+function reportQuarantinedRecord(array $record, array $verdicts, array $snapshot): void
+{
+    $flake = $record[LOG_STREAM_RECORD_QUARANTINE_KEY];
+    foreach ($verdicts as $verdict) {
+        fwrite(STDOUT, renderLogStreamFailure($verdict, $snapshot, LOG_STREAMS_QUARANTINE_MARK . ' ' . $flake));
+    }
+    $observation = json_encode([
+        'flake' => $flake,
+        'status' => $verdicts === [] ? LOG_STREAMS_QUARANTINE_PASSED : LOG_STREAMS_QUARANTINE_FAILED,
+        'file' => LOG_STREAMS_TABLE,
+        'line' => $record[LOG_STREAMS_QUARANTINE_LINE_KEY],
+        'project' => LOG_STREAMS_QUARANTINE_PROJECT,
+        'titlePath' => [$record['scenario'], $record['source']],
+        'reason' => implode(LOG_STREAMS_QUARANTINE_REASON_GLUE, array_column($verdicts, 'reason')),
+    ], QUARANTINE_JSON_FLAGS | JSON_INVALID_UTF8_SUBSTITUTE);
+    if ($observation === false) {
+        fwrite(STDOUT, sprintf("    %s %s: the observation could not be encoded: %s\n", LOG_STREAMS_QUARANTINE_MARK, $flake, json_last_error_msg()));
+
+        return;
+    }
+    fwrite(STDOUT, LOG_STREAMS_QUARANTINE_PREFIX . $observation . "\n");
+}
+
+/**
+ * The records, each quarantined one carrying the line of its label in the table.
+ *
+ * The label is the `FIXME(F-<n>, …)` comment the parking procedure puts beside a quarantined test.
+ * Its line is what a quarantine observation points at, and a quarantine without it is one nobody
+ * can trace back from the table to its flake record.
+ *
+ * @param string $root Repository root.
+ * @param array<int, array<string, mixed>> $records The validated table.
+ * @return array{records: array<int, array<string, mixed>>, unlabelled: array<int, string>} The records,
+ *     and the flake records quarantined under without a label.
+ */
+function withQuarantineLabelLines(string $root, array $records): array
+{
+    $table = file_get_contents($root . '/' . LOG_STREAMS_TABLE);
+    $lines = $table === false ? [] : logStreamLines($table);
+    $unlabelled = [];
+    foreach ($records as $index => $record) {
+        if (!array_key_exists(LOG_STREAM_RECORD_QUARANTINE_KEY, $record)) {
+            continue;
+        }
+        $flake = $record[LOG_STREAM_RECORD_QUARANTINE_KEY];
+        $label = sprintf(LOG_STREAMS_QUARANTINE_LABEL, $flake);
+        $labelled = array_keys(array_filter($lines, static fn(string $line): bool => str_contains($line, $label)));
+        if ($labelled === []) {
+            $unlabelled[$flake] = $flake;
+            continue;
+        }
+        $records[$index][LOG_STREAMS_QUARANTINE_LINE_KEY] = $labelled[0] + LOG_STREAMS_LINE_NUMBER_BASE;
+    }
+
+    return ['records' => $records, 'unlabelled' => array_values($unlabelled)];
 }
 
 // ------------------------------------------------------------------ commands

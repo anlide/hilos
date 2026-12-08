@@ -256,6 +256,16 @@ final class LogStreamVerdictsTest extends TestCase
         self::assertStringNotContainsString('worker-regular-1.log', $text);
     }
 
+    public function testAQuarantinedRecordNamesTheMarkItWasGivenInsteadOfRed(): void
+    {
+        $verdict = judgeLogStreamRecord(['pattern' => '/Daemon stopped/'] + self::SOUND, self::SETTLED)[0];
+
+        $text = renderLogStreamFailure($verdict, self::SETTLED, 'QUARANTINE F-151');
+
+        self::assertStringStartsWith('QUARANTINE F-151 map row 5, scenario alive: master INFO goes to daemon.log only', $text);
+        self::assertStringNotContainsString('RED', $text);
+    }
+
     /** The actual table keeps both its structural rules and the master warning's container prohibition. */
     public function testTheTableInTheRepositoryKeepsItsOwnRules(): void
     {
@@ -315,6 +325,14 @@ final class LogStreamVerdictsTest extends TestCase
         self::assertStringContainsString('is not one of', validateLogStreamRecords([['scenario' => 'idle'] + self::SOUND])[0]);
         self::assertStringContainsString('does not compile', validateLogStreamRecords([['pattern' => '/(/'] + self::SOUND])[0]);
         self::assertStringContainsString('source is not unique', validateLogStreamRecords([self::SOUND, self::SOUND])[0]);
+    }
+
+    public function testAQuarantineNamesAFlakeRecord(): void
+    {
+        self::assertSame([], validateLogStreamRecords([['quarantine' => 'F-151'] + self::SOUND]));
+        self::assertStringContainsString('must name a flake record', validateLogStreamRecords([['quarantine' => 'F-15'] + self::SOUND])[0]);
+        self::assertStringContainsString('must name a flake record', validateLogStreamRecords([['quarantine' => 'HIL-2477'] + self::SOUND])[0]);
+        self::assertStringContainsString('must name a flake record', validateLogStreamRecords([['quarantine' => true] + self::SOUND])[0]);
     }
 
     public function testAMissingOrUnknownKeyIsReportedBeforeAnythingElse(): void

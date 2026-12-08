@@ -27,8 +27,11 @@ declare(strict_types=1);
  * of the scenario has arrived. `judgeLogStreamLandings()` is the polled half; `judgeLogStreamRecord()`
  * is the whole verdict.
  *
- * This file only declares constants and functions and executes nothing.
+ * This file only declares constants and functions and executes nothing; the one file it requires,
+ * `scripts/quarantine-line.php`, does the same.
  */
+
+require_once __DIR__ . '/quarantine-line.php';
 
 /** Stand up, settle, and ask the live daemon for one line. */
 const LOG_STREAM_SCENARIO_ALIVE = 'alive';
@@ -109,14 +112,31 @@ const LOG_STREAM_TOKENS = [
 ];
 
 /**
- * The keys every record carries. `supersedes` is the one optional key and is not here.
+ * The keys every record carries. The keys a record may leave out are not here.
  *
  * @var array<int, string>
  */
 const LOG_STREAM_RECORD_KEYS = ['rows', 'scenario', 'source', 'pattern', 'lands', 'never', 'nowhere', 'empty'];
 
-/** The one key a record may leave out: what the 2026-09-12 map says where a landed fix has overtaken it. */
-const LOG_STREAM_RECORD_OPTIONAL_KEY = 'supersedes';
+/** A key a record may leave out: what the 2026-09-12 map says where a landed fix has overtaken it. */
+const LOG_STREAM_RECORD_SUPERSEDES_KEY = 'supersedes';
+
+/**
+ * A key a record may leave out: the flake record (`F-<n>`) it is quarantined under. The record is
+ * still provoked and judged, but what it finds is a quarantine observation outside the step's
+ * verdict, the way a Playwright test tagged `@quarantine:F-<n>` is reported (HIL-1796).
+ */
+const LOG_STREAM_RECORD_QUARANTINE_KEY = 'quarantine';
+
+/**
+ * Every key a record may leave out.
+ *
+ * @var array<int, string>
+ */
+const LOG_STREAM_RECORD_OPTIONAL_KEYS = [LOG_STREAM_RECORD_SUPERSEDES_KEY, LOG_STREAM_RECORD_QUARANTINE_KEY];
+
+/** How the text of a disappointed record that counts against the step begins. */
+const LOG_STREAM_MARK_RED = 'RED';
 
 /** How many rows the HIL-872 map has; a record naming a row outside 1..this names nothing. */
 const LOG_STREAM_MAP_ROWS = 23;
@@ -365,20 +385,23 @@ function logStreamLines(string $text): array
 }
 
 /**
- * The red text for one disappointed expectation: the map rows, the scenario, the literal pattern,
+ * The text for one disappointed expectation: the map rows, the scenario, the literal pattern,
  * which stream disappointed it and how, and the tail of every stream the record names.
  *
  * @param array{record: array{rows: array<int, int>, scenario: string, source: string, pattern: string|null,
  *     lands: array<int, string>, never: array<int, string>, empty: array<int, string>},
  *     stream: string, reason: string, line: int|null} $verdict What a judge returned.
  * @param array<string, string> $snapshot The streams the verdict was made on.
+ * @param string $mark How the text begins: red for a record that counts against the step, the
+ *     quarantine and its flake record for one that does not.
  * @return string Whole lines, ready to print.
  */
-function renderLogStreamFailure(array $verdict, array $snapshot): string
+function renderLogStreamFailure(array $verdict, array $snapshot, string $mark = LOG_STREAM_MARK_RED): string
 {
     $record = $verdict['record'];
     $text = sprintf(
-        "RED map row %s, scenario %s: %s\n  pattern: %s\n  %s\n",
+        "%s map row %s, scenario %s: %s\n  pattern: %s\n  %s\n",
+        $mark,
         implode('+', $record['rows']),
         $record['scenario'],
         $record['source'],
@@ -466,7 +489,7 @@ function logStreamRecordKeyProblems(array $record, string $where): array
         }
     }
     foreach (array_keys($record) as $key) {
-        if (!in_array($key, [...LOG_STREAM_RECORD_KEYS, LOG_STREAM_RECORD_OPTIONAL_KEY], true)) {
+        if (!in_array($key, [...LOG_STREAM_RECORD_KEYS, ...LOG_STREAM_RECORD_OPTIONAL_KEYS], true)) {
             $problems[] = $where . ': unknown key ' . $key;
         }
     }
@@ -489,10 +512,16 @@ function logStreamRecordKeyProblems(array $record, string $where): array
             $problems[] = $where . ': key ' . $key . ' has the wrong type';
         }
     }
-    if (array_key_exists(LOG_STREAM_RECORD_OPTIONAL_KEY, $record)) {
-        $supersedes = $record[LOG_STREAM_RECORD_OPTIONAL_KEY];
+    if (array_key_exists(LOG_STREAM_RECORD_SUPERSEDES_KEY, $record)) {
+        $supersedes = $record[LOG_STREAM_RECORD_SUPERSEDES_KEY];
         if (!is_string($supersedes) || $supersedes === '') {
-            $problems[] = $where . ': key ' . LOG_STREAM_RECORD_OPTIONAL_KEY . ' must be a non-empty string';
+            $problems[] = $where . ': key ' . LOG_STREAM_RECORD_SUPERSEDES_KEY . ' must be a non-empty string';
+        }
+    }
+    if (array_key_exists(LOG_STREAM_RECORD_QUARANTINE_KEY, $record)) {
+        $flake = $record[LOG_STREAM_RECORD_QUARANTINE_KEY];
+        if (!is_string($flake) || preg_match(QUARANTINE_FLAKE_PATTERN, $flake) !== 1) {
+            $problems[] = $where . ': key ' . LOG_STREAM_RECORD_QUARANTINE_KEY . ' must name a flake record, F-<n>';
         }
     }
 
