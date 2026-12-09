@@ -54,6 +54,8 @@ use Hilos\Backup\DeferredQueueHandover;
 use Hilos\Backup\DeferredQueueHandoverSink;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
 use Hilos\Backup\Ship\BackupShipCommand;
+use Hilos\Backup\Ship\BackupShipEncryption;
+use Hilos\Backup\Ship\BackupShipEncryptionState;
 use Hilos\Backup\Ship\BackupShipPlan;
 use Hilos\Backup\Ship\BackupShipPlanner;
 use Hilos\Backup\Ship\BackupShipStep;
@@ -300,6 +302,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private const int SHIP_POLL_MICROSECONDS = 20_000;
 
     /**
+     * Why an archive step sent nothing: the pass's snapshot owes a ciphertext and there is none,
+     * or it allows no copy at all. Written into the copy's record, so the Copy column says it.
+     */
+    private const string SHIP_UNSTAGED_REFUSAL = 'the encrypted copy of this archive is not staged; the stored archive is never sent in its place';
+
+    /**
      * Seconds an accepted restore may wait for its freeze before the wait is expired.
      * Generous against a real cluster quiesce (workers drain in well under a minute), tiny
      * against the alternative: a dropped enable wedging the subsystem until agent restart.
@@ -389,11 +397,16 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     private ?string $shipStagedPath = null;
 
     /**
-     * Fingerprint of the recipient set the pass in flight encrypts to, or null when it ships in
-     * the clear. Read once when the pass is planned, so every step of the chain records the shape
-     * the copy actually left in even if the value changes underneath mid-pass.
+     * Encryption snapshot the pass in flight was planned under, or null before the first pass.
+     *
+     * Read once when the pass is planned, and every step of its chain - the driver it asks for,
+     * the archive the push step sends, the shape the copy is recorded in - comes from it, so a
+     * recipients file rewritten mid-pass cannot make one copy a mixture of two readings. Null is
+     * never read as "off": a chain step that finds no snapshot ends the pass, the way a missing
+     * driver does. A value of one pass, held in the field that already carries the pass rather
+     * than in RT: nothing outside this pass reads it, and it never travels between processes.
      */
-    private ?string $shipEncryption = null;
+    private ?BackupShipEncryption $shipEncryption = null;
 
     /** Instant (microtime) the in-flight transfer was spawned; 0.0 when none is. */
     private float $shipStartedAt = 0.0;
@@ -1114,14 +1127,15 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $shipped = 0;
         $failed = 0;
         $root = Hilos::$env[EnvConstants::BACKUP_DIR]->string();
-        $shipper = $this->shipper();
+        // This pass's own snapshot, held in a local: the field belongs to the scheduled pass that
+        // may be in flight beside it, and this one must neither read nor replace it.
+        $encryption = BackupShipEncryption::fromEnv();
+        $shipper = $this->shipper($encryption);
 
         if ($shipper !== null && $root !== '') {
             $planner = new BackupShipPlanner();
             $attempts = [];
             $now = microtime(true);
-            $encryptor = BackupArchiveEncryptor::fromEnv();
-            $encryption = $encryptor?->fingerprint();
 
             while (true) {
                 $plan = $planner->plan(
@@ -1141,7 +1155,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                     ++$failed;
                     continue;
                 }
-                $error = $this->shipStepNow($shipper, $planner, $plan, $encryptor);
+                $error = $this->shipStepNow($shipper, $planner, $plan, $encryption);
 
                 if ($plan->step === BackupShipStep::MIRROR) {
                     continue;
@@ -1171,7 +1185,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param BackupShipperInterface $shipper Driver for the configured destination
      * @param BackupShipPlanner $planner Planner the sidecar half is derived from
      * @param BackupShipPlan $plan Transfer to run
-     * @param ?BackupArchiveEncryptor $encryptor Encryptor of this pass; null when it ships in the clear
+     * @param BackupShipEncryption $encryption Encryption snapshot of this pass
      * @return ?string Failure detail, or null when the backup reached the destination whole
      * @throws EnvException When a backup env value is missing or cannot be read as its type
      * @throws AgentException When the worker cannot declare a transfer before starting it
@@ -1180,7 +1194,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         BackupShipperInterface $shipper,
         BackupShipPlanner $planner,
         BackupShipPlan $plan,
-        ?BackupArchiveEncryptor $encryptor,
+        BackupShipEncryption $encryption,
     ): ?string {
         $timeout = (float)Hilos::$env[EnvConstants::BACKUP_SHIP_TIMEOUT]->int();
 
@@ -1209,15 +1223,17 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $staged = null;
         try {
             if ($plan->step === BackupShipStep::ENCRYPT_ARCHIVE) {
-                $command = $this->encryptionCommand($plan, $encryptor, $staged);
+                $command = $this->encryptionCommand($plan, $encryption->encryptor(), $staged);
                 $error = $command === null
                     ? 'no room to stage the encrypted copy'
                     : $this->runToCompletion($command, $timeout);
             }
 
             if ($error === null) {
-                $archive = $shipper->pushCommand($staged ?? $plan->localPath, $plan->scope);
-                $error = $this->runToCompletion($archive, $timeout);
+                $archivePath = $this->pushedArchivePath($plan, $encryption, $staged);
+                $error = $archivePath === null
+                    ? self::SHIP_UNSTAGED_REFUSAL
+                    : $this->runToCompletion($shipper->pushCommand($archivePath, $plan->scope), $timeout);
             }
         } finally {
             $this->discardStagedCiphertext($staged);
@@ -1228,7 +1244,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $error = $this->runToCompletion($shipper->pushCommand($sidecar->localPath, $sidecar->scope), $timeout);
         }
 
-        $this->recordShipOutcome($plan, $error === null, $error, $encryptor?->fingerprint());
+        $this->recordShipOutcome($plan, $error === null, $error, $encryption->fingerprint());
 
         return $error;
     }
@@ -2956,7 +2972,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             // culprit in its own stderr, and the operator's question is the same one either way -
             // the copy did not leave, and here is why.
             $this->discardStagedCiphertext($this->shipStagedPath);
-            $this->recordShipOutcome($plan, false, $error, $this->shipEncryption);
+            $this->recordShipOutcome($plan, false, $error, $this->shipEncryption?->fingerprint());
 
             return;
         }
@@ -2981,16 +2997,19 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        $this->recordShipOutcome($plan, true, null, $this->shipEncryption);
+        $this->recordShipOutcome($plan, true, null, $this->shipEncryption?->fingerprint());
     }
 
     /**
      * Spawns the step that follows a finished one, within the same pass.
      *
-     * The encryptor is re-read rather than held from the pass start, so a recipients file that
-     * became unusable mid-pass stops the chain here instead of pushing under a driver that no
-     * longer exists. What is RECORDED still comes from {@see self::$shipEncryption}, which was
-     * read when the pass was planned: the shape written down is the shape that actually left.
+     * The chain runs on the snapshot the pass was planned under ({@see self::$shipEncryption})
+     * and does not read the recipients file again. A file spoiled mid-pass therefore does not cut
+     * a copy already under way: the ciphertext staged under the old reading goes across, the
+     * record names the set it was encrypted to, and the next pass reads the file afresh and
+     * refuses. Nothing here needs a second reading: the one reading per pass is what keeps the
+     * stored archive from leaving in the clear, and the re-reading this chain once did only broke
+     * off a copy already under way.
      *
      * @param BackupShipPlan $plan Next step of the pass
      * @throws EnvException When a backup env value is missing or cannot be read as its type
@@ -2998,7 +3017,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private function chainShipStep(BackupShipPlan $plan): void
     {
-        $shipper = $this->shipper();
+        $shipper = $this->shipEncryption === null ? null : $this->shipper($this->shipEncryption);
         if ($shipper === null) {
             // The pass ends here, so the ciphertext staged for it has nowhere left to go. Leaving
             // it would leave a full-size copy of the archive under a dotted name the store scan
@@ -3009,7 +3028,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        $this->spawnShipStep($shipper, $plan, BackupArchiveEncryptor::fromEnv());
+        $this->spawnShipStep($shipper, $plan);
     }
 
     /**
@@ -3041,16 +3060,16 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        $shipper = $this->shipper();
+        // The one reading of the recipients file this pass makes: the driver, the plan and every
+        // step of the chain answer from it, so a file rewritten between two steps of one copy
+        // cannot make the pass a mixture of both readings.
+        $encryption = BackupShipEncryption::fromEnv();
+        $shipper = $this->shipper($encryption);
         if ($shipper === null) {
             return;
         }
 
-        // Read once per pass rather than per step: the chain records the shape the copy left in,
-        // and a recipients file rewritten between two steps of one copy must not make the record
-        // describe a mixture of both.
-        $encryptor = BackupArchiveEncryptor::fromEnv();
-        $this->shipEncryption = $encryptor?->fingerprint();
+        $this->shipEncryption = $encryption;
         $this->shipStagedPath = null;
 
         $plan = new BackupShipPlanner()->plan(
@@ -3058,29 +3077,28 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $root,
             $this->shipAttemptAt,
             microtime(true),
-            $this->shipEncryption,
+            $encryption,
         );
 
         if ($plan === null) {
             return;
         }
 
-        $this->spawnShipStep($shipper, $plan, $encryptor);
+        $this->spawnShipStep($shipper, $plan);
     }
 
     /**
      * Spawns one step of the pass and takes the slot.
      *
+     * The encryptor and the archive the push sends both come from the pass's snapshot
+     * ({@see self::$shipEncryption}), never from a fresh reading of the recipients file.
+     *
      * @param BackupShipperInterface $shipper Driver for the configured destination
      * @param BackupShipPlan $plan Step to run
-     * @param ?BackupArchiveEncryptor $encryptor Encryptor of this pass; null when it ships in the clear
      * @throws EnvException When a backup env value is missing or cannot be read as its type
      */
-    private function spawnShipStep(
-        BackupShipperInterface $shipper,
-        BackupShipPlan $plan,
-        ?BackupArchiveEncryptor $encryptor,
-    ): void {
+    private function spawnShipStep(BackupShipperInterface $shipper, BackupShipPlan $plan): void
+    {
         // Stamped before the spawn, so the mark names when this step started looking at the store
         // rather than when it stopped. A transfer that failed after running for a while is owed an
         // immediate retry; one that failed instantly is what the interval paces. It is stamped
@@ -3088,20 +3106,30 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->shipAttemptAt[self::shipAttemptKey($plan)] = microtime(true);
 
         if ($plan->step === BackupShipStep::ENCRYPT_ARCHIVE) {
-            $command = $this->encryptionCommand($plan, $encryptor, $this->shipStagedPath);
+            $command = $this->encryptionCommand($plan, $this->shipEncryption?->encryptor(), $this->shipStagedPath);
             if ($command === null) {
                 return;
             }
+        } elseif ($plan->step === BackupShipStep::PUSH_ARCHIVE) {
+            // The archive that goes across is chosen by the snapshot, while the plan keeps naming
+            // the STORED archive: that is what the sidecar step is derived from, and what the
+            // record is written against.
+            $archivePath = $this->pushedArchivePath($plan, $this->shipEncryption, $this->shipStagedPath);
+            if ($archivePath === null) {
+                $this->discardStagedCiphertext($this->shipStagedPath);
+                $this->recordShipOutcome(
+                    $plan,
+                    false,
+                    self::SHIP_UNSTAGED_REFUSAL,
+                    $this->shipEncryption?->fingerprint(),
+                );
+
+                return;
+            }
+            $command = $shipper->pushCommand($archivePath, $plan->scope);
         } else {
             $command = match ($plan->step) {
                 BackupShipStep::MIRROR => $shipper->mirrorCommand($plan->localPath, $plan->scope, $plan->bases),
-                // The archive that goes across is the staged ciphertext when there is one, while
-                // the plan keeps naming the STORED archive: that is what the sidecar step is
-                // derived from, and what the record is written against.
-                BackupShipStep::PUSH_ARCHIVE => $shipper->pushCommand(
-                    $this->shipStagedPath ?? $plan->localPath,
-                    $plan->scope,
-                ),
                 default => $shipper->pushCommand($plan->localPath, $plan->scope),
             };
         }
@@ -3112,7 +3140,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         } catch (Throwable $e) {
             $this->shipProcess = null;
             $this->discardStagedCiphertext($this->shipStagedPath);
-            $this->recordShipOutcome($plan, false, 'failed to spawn ' . $command->binary . ': ' . $e->getMessage(), $this->shipEncryption);
+            $this->recordShipOutcome(
+                $plan,
+                false,
+                'failed to spawn ' . $command->binary . ': ' . $e->getMessage(),
+                $this->shipEncryption?->fingerprint(),
+            );
 
             return;
         }
@@ -3170,6 +3203,30 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $staged = $path;
 
         return $encryptor->encryptCommand($plan->localPath, $staged);
+    }
+
+    /**
+     * What the archive step of one copy sends - the one answer both the ticking pass and the
+     * forced one take.
+     *
+     * Decided by the snapshot's state and nothing else: the stored archive goes across only when
+     * the pass ships in the clear, the staged ciphertext when it encrypts, and nothing in every
+     * other case - a missing ciphertext under encryption, an unusable recipient set, no snapshot
+     * at all. Null is that "nothing": the caller spawns no process and records the copy as
+     * refused, so the stored archive can never stand in for a ciphertext that is not there.
+     *
+     * @param BackupShipPlan $plan Archive step naming the stored archive
+     * @param ?BackupShipEncryption $encryption Encryption snapshot of the pass, or null when it has none
+     * @param ?string $staged Staged ciphertext of this pass, or null when none was staged
+     * @return ?string Absolute path of the file to send, or null when nothing may be sent
+     */
+    private function pushedArchivePath(BackupShipPlan $plan, ?BackupShipEncryption $encryption, ?string $staged): ?string
+    {
+        return match ($encryption?->state) {
+            BackupShipEncryptionState::OFF => $plan->localPath,
+            BackupShipEncryptionState::READY => $staged,
+            BackupShipEncryptionState::UNUSABLE, null => null,
+        };
     }
 
     /**
@@ -3321,15 +3378,16 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * An unusable destination is reported once and then treated as "off": it is a standing
      * configuration state, and a line per tick would bury the agent log it is written to.
      *
+     * @param BackupShipEncryption $encryption Encryption snapshot of the pass asking
      * @return ?BackupShipperInterface Driver, or null when shipping is off or unusable
      * @throws EnvException When a shipping env value is missing or cannot be read as its type
      */
-    private function shipper(): ?BackupShipperInterface
+    private function shipper(BackupShipEncryption $encryption): ?BackupShipperInterface
     {
         // Asked before the destination, because the factory refuses on this too and would other-
         // wise be reported as a destination problem - which is the one thing the operator would
         // then go and check.
-        if (BackupArchiveEncryptor::isConfigured() && BackupArchiveEncryptor::fromEnv() === null) {
+        if ($encryption->state === BackupShipEncryptionState::UNUSABLE) {
             $this->reportUnusableShipEncryption();
 
             return null;
@@ -3345,7 +3403,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return null;
         }
 
-        $shipper = BackupShipperFactory::fromTarget($target);
+        $shipper = BackupShipperFactory::fromTarget($target, $encryption);
         if ($shipper === null) {
             $this->reportUnusableShipTarget(
                 "names scheme '{$target->scheme}', which no driver serves "
@@ -3363,7 +3421,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      *
      * The same two questions {@see self::shipper()} asks, without its reporting: the ceiling
      * guard needs the answer on every rotation pass, and a pass is not the place to name a
-     * standing configuration state a second time.
+     * standing configuration state a second time. It is a question, not a shipping pass, so it
+     * takes a snapshot of its own for the one answer.
      *
      * @return bool True when a driver exists for the configured destination
      * @throws EnvException When a shipping env value is missing or cannot be read as its type
@@ -3372,7 +3431,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     {
         $target = BackupShipTarget::fromEnv();
 
-        return $target !== null && BackupShipperFactory::fromTarget($target) !== null;
+        return $target !== null && BackupShipperFactory::fromTarget($target, BackupShipEncryption::fromEnv()) !== null;
     }
 
     /**

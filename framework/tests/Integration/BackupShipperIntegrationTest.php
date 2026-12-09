@@ -12,6 +12,7 @@ use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
 use Hilos\Backup\Ship\BackupShipCommand;
+use Hilos\Backup\Ship\BackupShipEncryption;
 use Hilos\Backup\Ship\BackupShipPlan;
 use Hilos\Backup\Ship\BackupShipPlanner;
 use Hilos\Backup\Ship\BackupShipStep;
@@ -100,10 +101,10 @@ final class BackupShipperIntegrationTest extends TestCase
 
     private string $storeRoot = '';
 
-    /** Private half of the throwaway age pair; it stands in for the operator, never the machine. */
-    private string $agePrivateKey = '';
+    /** @var list<string> Private halves of the two throwaway age pairs; they stand in for the operators, never the machine */
+    private array $agePrivateKeys = [];
 
-    /** Recipients file the encryptor is pointed at: the public half, one key on a line. */
+    /** Recipients file the encryptor is pointed at: the public halves of both pairs, laid out by hand. */
     private string $ageRecipients = '';
 
     private ?EnvAccessor $previousEnv = null;
@@ -139,7 +140,7 @@ final class BackupShipperIntegrationTest extends TestCase
             self::RECEIVER_ROOT,
         ));
 
-        $this->mintAgeKeyPair();
+        $this->mintAgeKeyPairs();
         $this->waitForReceiver();
         $this->clearReceiver();
     }
@@ -164,7 +165,7 @@ final class BackupShipperIntegrationTest extends TestCase
         putenv('BACKUP_SHIP_SSH_KNOWN_HOSTS');
         putenv('BACKUP_SHIP_ENCRYPT_RECIPIENTS');
         $this->removeTree($this->storeRoot);
-        $this->removeTree(dirname($this->agePrivateKey));
+        $this->removeTree(dirname($this->ageRecipients));
 
         parent::tearDown();
     }
@@ -260,7 +261,7 @@ final class BackupShipperIntegrationTest extends TestCase
             $this->storeRoot,
             [],
             now: microtime(true),
-            encryption: null,
+            encryption: BackupShipEncryption::off(),
         );
         self::assertNotNull($mirror, 'a local deletion left nothing for the mirror to do');
         self::assertSame(BackupShipStep::MIRROR, $mirror->step);
@@ -311,7 +312,7 @@ final class BackupShipperIntegrationTest extends TestCase
         mkdir($receiver, 0700, true);
         $target = BackupShipTarget::parse('file://' . $receiver);
         self::assertNotNull($target);
-        $shipper = BackupShipperFactory::fromTarget($target);
+        $shipper = BackupShipperFactory::fromTarget($target, BackupShipEncryption::off());
         self::assertNotNull($shipper);
 
         $archivePath = $this->storeFixtureBackup();
@@ -334,8 +335,11 @@ final class BackupShipperIntegrationTest extends TestCase
     }
 
     /**
-     * The encrypted half, end to end: what leaves is ciphertext, and the operator gets the archive
-     * back from it with a private key this machine never held.
+     * The encrypted half, end to end: what leaves is ciphertext, and each operator the recipients
+     * file names gets the archive back from it with a private key this machine never held.
+     *
+     * Both keys opening the one ciphertext is what proves, on the real binary, that `age` takes a
+     * repeated `-r` and was handed the whole set the snapshot read - not only its first key.
      *
      * The only place the round trip is proven at all. Every other statement about encryption is
      * about argv - which flags `age` is handed, which step the planner picks - and argv cannot say
@@ -360,7 +364,8 @@ final class BackupShipperIntegrationTest extends TestCase
     public function testTheEncryptedCopyCrossesAndComesBackWhole(): void
     {
         putenv('BACKUP_SHIP_ENCRYPT_RECIPIENTS=' . $this->ageRecipients);
-        $encryptor = BackupArchiveEncryptor::fromEnv();
+        $encryption = BackupShipEncryption::fromEnv();
+        $encryptor = $encryption->encryptor();
         self::assertNotNull($encryptor, 'the minted recipients file was not usable');
 
         $archivePath = $this->storeFixtureBackup();
@@ -370,7 +375,7 @@ final class BackupShipperIntegrationTest extends TestCase
             $this->storeRoot,
             [],
             microtime(true),
-            $encryptor->fingerprint(),
+            $encryption,
         );
         self::assertNotNull($step, 'the stored backup was not offered for shipping');
         self::assertSame(BackupShipStep::ENCRYPT_ARCHIVE, $step->step);
@@ -400,28 +405,30 @@ final class BackupShipperIntegrationTest extends TestCase
 
         $landed = $this->storeRoot . '/landed.tar.gz';
         file_put_contents($landed, $this->remoteContents(basename($archivePath)));
-        $recovered = $this->storeRoot . '/recovered.tar.gz';
-        $this->runToSuccess(new BackupShipCommand(BackupArchiveEncryptor::BINARY, [
-            '-d',
-            '-i',
-            $this->agePrivateKey,
-            '-o',
-            $recovered,
-            $landed,
-        ]));
+        foreach ($this->agePrivateKeys as $operator => $privateKey) {
+            $recovered = $this->storeRoot . "/recovered-{$operator}.tar.gz";
+            $this->runToSuccess(new BackupShipCommand(BackupArchiveEncryptor::BINARY, [
+                '-d',
+                '-i',
+                $privateKey,
+                '-o',
+                $recovered,
+                $landed,
+            ]));
 
-        self::assertSame(
-            $this->fixturePayload(),
-            file_get_contents($recovered),
-            'the archive did not survive the encrypt-ship-decrypt round trip',
-        );
-        // The sidecar travels in the clear and describes the ARCHIVE, so the digest an operator
-        // checks after decrypting is the one that was written before encrypting.
-        self::assertSame(
-            hash('sha256', $this->fixturePayload()),
-            hash_file('sha256', $recovered),
-        );
-        self::assertSame($this->metadata()->sha256, hash_file('sha256', $recovered));
+            self::assertSame(
+                $this->fixturePayload(),
+                file_get_contents($recovered),
+                "the archive did not survive the encrypt-ship-decrypt round trip for key {$operator}",
+            );
+            // The sidecar travels in the clear and describes the ARCHIVE, so the digest an operator
+            // checks after decrypting is the one that was written before encrypting.
+            self::assertSame(
+                hash('sha256', $this->fixturePayload()),
+                hash_file('sha256', $recovered),
+            );
+            self::assertSame($this->metadata()->sha256, hash_file('sha256', $recovered));
+        }
     }
 
     /**
@@ -450,7 +457,7 @@ final class BackupShipperIntegrationTest extends TestCase
         $shipper = $this->shipper();
 
         $planner = new BackupShipPlanner();
-        $archiveStep = $planner->plan([$this->row()], $this->storeRoot, [], microtime(true), null);
+        $archiveStep = $planner->plan([$this->row()], $this->storeRoot, [], microtime(true), BackupShipEncryption::off());
         self::assertNotNull($archiveStep, 'the stored backup was not offered for shipping');
         self::assertSame(BackupShipStep::PUSH_ARCHIVE, $archiveStep->step);
 
@@ -478,7 +485,7 @@ final class BackupShipperIntegrationTest extends TestCase
         $target = BackupShipTarget::fromEnv();
         self::assertNotNull($target, 'the configured destination did not parse');
 
-        $shipper = BackupShipperFactory::fromTarget($target);
+        $shipper = BackupShipperFactory::fromTarget($target, BackupShipEncryption::fromEnv());
         self::assertNotNull($shipper, 'no driver serves the configured destination');
 
         return $shipper;
@@ -506,11 +513,16 @@ final class BackupShipperIntegrationTest extends TestCase
     }
 
     /**
-     * Mints the throwaway age pair the encrypted round trip is run with.
+     * Mints the two throwaway age pairs the encrypted round trip is run with.
      *
-     * The private half lives outside the store and stands in for the operator, who is the only
-     * one who ever has it: the machine holds nothing but the public recipient, so a test that
+     * The private halves live outside the store and stand in for the operators, who are the only
+     * ones who ever have them: the machine holds nothing but the public recipients, so a test that
      * planted a private key in the installation would prove a setup this leaf does not have.
+     *
+     * The recipients file is laid out the way an operator writes one by hand: a comment line, a
+     * blank line, and the second key indented. The snapshot's reading drops the first two and trims
+     * the third, so `age` is handed both keys as `-r` arguments; pointed at this file with `-R`, it
+     * would have refused the indented line.
      *
      * @throws CouldNotStartException When age-keygen cannot be spawned
      * @throws FailedToClosePipeException When age-keygen's pipes cannot be closed
@@ -521,29 +533,39 @@ final class BackupShipperIntegrationTest extends TestCase
      * @throws FailedToTerminateProcessException When age-keygen cannot be terminated
      * @throws FailedToWriteStdInException When age-keygen's stdin cannot be written
      */
-    private function mintAgeKeyPair(): void
+    private function mintAgeKeyPairs(): void
     {
         $keyDir = $this->storeRoot . '-age';
         $this->removeTree($keyDir);
         mkdir($keyDir, 0700, true);
 
-        $this->agePrivateKey = $keyDir . '/identity.txt';
         $this->ageRecipients = $keyDir . '/recipients.txt';
+        $this->agePrivateKeys = [];
+        $publicKeys = [];
 
-        $minted = $this->execute('age-keygen', ['-o', $this->agePrivateKey]);
-        self::assertSame(0, $minted['code'], 'age-keygen failed: ' . $minted['stderr']);
+        foreach (['first', 'second'] as $operator) {
+            $identity = $keyDir . "/{$operator}-identity.txt";
+            $minted = $this->execute('age-keygen', ['-o', $identity]);
+            self::assertSame(0, $minted['code'], 'age-keygen failed: ' . $minted['stderr']);
 
-        // Derived from the private half rather than scraped out of the line age-keygen prints,
-        // so the recipients file cannot end up naming a key the identity does not open.
-        $public = $this->execute('age-keygen', ['-y', $this->agePrivateKey]);
-        self::assertSame(0, $public['code'], 'age-keygen -y failed: ' . $public['stderr']);
-        file_put_contents($this->ageRecipients, trim($public['stdout']) . "\n");
+            // Derived from the private half rather than scraped out of the line age-keygen prints,
+            // so the recipients file cannot end up naming a key the identity does not open.
+            $public = $this->execute('age-keygen', ['-y', $identity]);
+            self::assertSame(0, $public['code'], 'age-keygen -y failed: ' . $public['stderr']);
+            $this->agePrivateKeys[] = $identity;
+            $publicKeys[] = trim($public['stdout']);
+        }
+
+        file_put_contents(
+            $this->ageRecipients,
+            "# backup operators\n{$publicKeys[0]}\n\n    {$publicKeys[1]}\n",
+        );
     }
 
     /**
      * Encrypts one stored archive into the staging directory the agent would use.
      *
-     * @param BackupArchiveEncryptor $encryptor Encryptor over the minted recipients file
+     * @param BackupArchiveEncryptor $encryptor Encryptor of the snapshot read over the minted recipients file
      * @param string $archivePath Absolute path of the stored archive
      * @return string Absolute path of the staged ciphertext
      * @throws CouldNotStartException When age cannot be spawned

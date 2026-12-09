@@ -5,37 +5,20 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
-use Hilos\Constants\EnvConstants;
-use Hilos\Environment\EnvAccessor;
-use Hilos\Environment\EnvCatalogStub;
-use Hilos\Hilos;
 use PHPUnit\Framework\TestCase;
 
 /**
  * Unit tests for the seam that turns the leaving copy into ciphertext.
  *
  * Asserted by argv and by fingerprint, with no key pair and no `age` binary anywhere: the seam
- * builds a command and never runs it, so this is where a wrong flag is caught. What the command
- * actually does to an archive is proven once, by the integration run against a real receiver.
+ * builds a command and never runs it, so this is where a wrong flag is caught. It is built from
+ * the contents of a recipients file and reads neither the environment nor the disk, so neither
+ * appears here; the reading and its three states are {@see BackupShipEncryptionTest}'s. What the
+ * command actually does to an archive is proven once, by the integration run against a real
+ * receiver.
  */
 final class BackupArchiveEncryptorTest extends TestCase
 {
-    private string $recipientsPath = '';
-
-    protected function setUp(): void
-    {
-        $this->recipientsPath = sys_get_temp_dir() . '/hilos-age-' . getmypid() . '-' . uniqid() . '.txt';
-        Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
-    }
-
-    protected function tearDown(): void
-    {
-        if (is_file($this->recipientsPath)) {
-            unlink($this->recipientsPath);
-        }
-        putenv(EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name);
-    }
-
     public function testTheCommandSpellsOutEveryArgumentAgeWillSee(): void
     {
         $command = $this->encryptor("age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpsw3xqq\n")
@@ -43,8 +26,27 @@ final class BackupArchiveEncryptorTest extends TestCase
 
         $this->assertSame('age', $command->binary);
         $this->assertSame([
-            '-R',
-            $this->recipientsPath,
+            '-r',
+            'age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpsw3xqq',
+            '-o',
+            '/var/backups/full/.tmp-shipenc-a-7/a.tar.gz',
+            '/var/backups/full/a.tar.gz',
+        ], $command->args);
+    }
+
+    public function testEveryRecipientGetsItsOwnFlagInTheOrderTheFingerprintIsTakenOver(): void
+    {
+        // Written the way an operator might keep the file - newest key first, a note between the
+        // two - and handed to age sorted, each value its own entry right after its own flag. The
+        // file itself is never named, so age encrypts to exactly the set the copy is recorded as.
+        $command = $this->encryptor("age1bbb\n# the old key, until the receiver is rotated\nage1aaa\n")
+            ->encryptCommand('/var/backups/full/a.tar.gz', '/var/backups/full/.tmp-shipenc-a-7/a.tar.gz');
+
+        $this->assertSame([
+            '-r',
+            'age1aaa',
+            '-r',
+            'age1bbb',
             '-o',
             '/var/backups/full/.tmp-shipenc-a-7/a.tar.gz',
             '/var/backups/full/a.tar.gz',
@@ -62,6 +64,13 @@ final class BackupArchiveEncryptorTest extends TestCase
         $this->assertSame($plain, $this->encryptor("age1aaa\r\nage1bbb\r\n")->fingerprint());
     }
 
+    public function testTheFingerprintOfAKnownSetKeepsTheValueEveryStoredCopyCarries(): void
+    {
+        // Pinned by value, computed before the seam stopped reading the file itself: every copy
+        // already across carries this mark, and a formula that moved would re-send the store.
+        $this->assertSame('8227b8c6253e', $this->encryptor("age1aaa\nage1bbb\n")->fingerprint());
+    }
+
     public function testAChangedRecipientSetChangesTheFingerprint(): void
     {
         // The other half of the same promise: adding or dropping a key is exactly the event that
@@ -72,35 +81,12 @@ final class BackupArchiveEncryptorTest extends TestCase
         $this->assertNotSame($one, $this->encryptor("age1ccc\n")->fingerprint());
     }
 
-    public function testAnUnusableFileIsConfiguredAndYetBuildsNothing(): void
+    public function testAFileNamingNoKeyBuildsNoEncryptor(): void
     {
-        // The pair the fail-closed gate is built on: "configured" and "usable" are two questions,
-        // and only both together tell a clear copy leaving on purpose from one leaving by mistake.
-        foreach (["\n", "# only a comment\n", '   '] as $contents) {
-            file_put_contents($this->recipientsPath, $contents);
-            putenv(EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name . '=' . $this->recipientsPath);
-
-            $this->assertTrue(BackupArchiveEncryptor::isConfigured());
-            $this->assertNull(BackupArchiveEncryptor::fromEnv());
+        // The snapshot reads this null as "configured and unusable", never as "off".
+        foreach (['', "\n", "# only a comment\n", '   '] as $contents) {
+            $this->assertNull(BackupArchiveEncryptor::fromRecipientsFile($contents));
         }
-    }
-
-    public function testAFileThatIsNotThereIsConfiguredAndYetBuildsNothing(): void
-    {
-        putenv(EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name . '=' . $this->recipientsPath . '-gone');
-
-        $this->assertTrue(BackupArchiveEncryptor::isConfigured());
-        $this->assertNull(BackupArchiveEncryptor::fromEnv());
-    }
-
-    public function testNoRecipientsAtAllIsTheAbsenceOfEncryptionRatherThanAThirdMode(): void
-    {
-        // An unset value must read as "ships in the clear, exactly as before", not as a refusal:
-        // that is what keeps an installation that never configured a key working untouched.
-        putenv(EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name . '=');
-
-        $this->assertFalse(BackupArchiveEncryptor::isConfigured());
-        $this->assertNull(BackupArchiveEncryptor::fromEnv());
     }
 
     public function testTheStagedCiphertextCarriesTheFinalNameInsideADirectoryOfItsOwn(): void
@@ -125,17 +111,14 @@ final class BackupArchiveEncryptorTest extends TestCase
     }
 
     /**
-     * Writes a recipients file and builds the encryptor over it.
+     * Builds the encryptor over a recipients file's contents.
      *
      * @param string $contents Recipients file as an operator would write it
      * @return BackupArchiveEncryptor Encryptor over that set
      */
     private function encryptor(string $contents): BackupArchiveEncryptor
     {
-        file_put_contents($this->recipientsPath, $contents);
-        putenv(EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name . '=' . $this->recipientsPath);
-
-        $encryptor = BackupArchiveEncryptor::fromEnv();
+        $encryptor = BackupArchiveEncryptor::fromRecipientsFile($contents);
         $this->assertNotNull($encryptor);
 
         return $encryptor;

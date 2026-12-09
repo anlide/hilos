@@ -319,7 +319,15 @@ also registers those. Generate, in any order:
    once in its log, and the Copy column reads such an installation as `none`.
    Changing the value re-sends the whole store — turning a key on, off, or over is
    the same event, and one mark beside the shipping outcome closes all three
-   without a migration command of its own.
+   without a migration command of its own. The file is read once, at the start of
+   a pass, and that one reading is the whole answer: it decides whether anything
+   leaves at all, it names the set the record carries, and it is the list `age`
+   is given — as `-r` arguments, one per key, never as the file's path. A file
+   rewritten in the middle of a pass does not change the copy already under way:
+   that copy arrives under the set of its own pass, and the next pass reads the
+   new set and re-sends. A line `age` does not take as a recipient fails the
+   encryption of that copy, with `age`'s own words in the Copy column, rather than
+   being skipped.
 
    **Restoring from the remote copy is an operator procedure, not code**, and one
    step longer than it was: `age -d -i <private key> -o <base>.tar.gz <what was

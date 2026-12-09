@@ -5,11 +5,6 @@ declare(strict_types=1);
 namespace Hilos\Backup\Ship;
 
 use Hilos\Backup\BackupCreator;
-use Hilos\Constants\EnvConstants;
-use Hilos\Environment\Exception\EnvException;
-use Hilos\Fs\FsException;
-use Hilos\Fs\FsPath;
-use Hilos\Hilos;
 
 /**
  * BackupArchiveEncryptor - turns the copy that leaves this machine into ciphertext.
@@ -24,6 +19,12 @@ use Hilos\Hilos;
  * Only the copy is encrypted; the stored archive never is. The private half of the key does not
  * live on this machine at all, which is what makes a break-in unable to read what has already
  * left - and, deliberately, what makes a framework-side restore from the remote copy impossible.
+ *
+ * It touches neither the environment nor the disk: it is built from the contents of the
+ * recipients file, read once per pass by {@see BackupShipEncryption}, the snapshot that also
+ * tells a configured-and-unusable file apart from none at all. The recipient list, its
+ * fingerprint and the argv are all derived from that one value, so what the copy is recorded as
+ * and whom `age` encrypts it to cannot come from two readings of the file.
  */
 final class BackupArchiveEncryptor
 {
@@ -44,60 +45,33 @@ final class BackupArchiveEncryptor
     private const int FINGERPRINT_LENGTH = 12;
 
     /**
-     * @param string $recipientsPath Absolute path of the age recipients file
-     * @param string $fingerprint Digest of the normalized recipient set
+     * @param list<string> $recipients Normalized recipient set, in the order its fingerprint is taken over
+     * @param string $fingerprint Digest of that set
      */
     private function __construct(
-        private readonly string $recipientsPath,
+        private readonly array $recipients,
         private readonly string $fingerprint,
     ) {
     }
 
     /**
-     * Builds the encryptor when a recipients file is configured AND usable.
+     * Builds the encryptor over the set a recipients file names.
      *
-     * Null on every other reading, the unusable one included: the caller pairs it with
-     * {@see self::isConfigured()} and turns shipping off altogether rather than letting a clear
-     * copy leave, because that copy is the exposure the file was configured against.
+     * Null when the file names no key once blank lines and comments are dropped: the snapshot
+     * reads that as the unusable state ({@see BackupShipEncryptionState::UNUSABLE}) and ships
+     * nothing, because a clear copy is the exposure the file was configured against.
      *
-     * @return ?self Encryptor, or null when no usable recipient set is configured
-     * @throws EnvException When the recipients path is malformed, uncataloged, or unreadable as a string
+     * @param string $contents Raw recipients file
+     * @return ?self Encryptor over the named set, or null when the file names none
      */
-    public static function fromEnv(): ?self
+    public static function fromRecipientsFile(string $contents): ?self
     {
-        $path = trim(Hilos::$env[EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS]->string());
-        if ($path === '') {
-            return null;
-        }
-
-        try {
-            $recipients = self::normalize(FsPath::read($path));
-        } catch (FsException) {
-            // A file that is configured and unreadable is a configuration state, not a crash: the
-            // caller names it and leaves shipping off, the way an unpinned ssh receiver already is.
-            return null;
-        }
-
+        $recipients = self::normalize($contents);
         if ($recipients === []) {
             return null;
         }
 
-        return new self($path, substr(hash('sha256', implode("\n", $recipients)), 0, self::FINGERPRINT_LENGTH));
-    }
-
-    /**
-     * Whether a recipients file is configured at all, however usable it turns out to be.
-     *
-     * The half of the pair that tells "this installation ships in the clear" from "this
-     * installation was told to encrypt and cannot": the first is today's behavior and ships, the
-     * second ships nothing.
-     *
-     * @return bool True when the environment names a recipients file
-     * @throws EnvException When the recipients path is malformed, uncataloged, or unreadable as a string
-     */
-    public static function isConfigured(): bool
-    {
-        return trim(Hilos::$env[EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS]->string()) !== '';
+        return new self($recipients, substr(hash('sha256', implode("\n", $recipients)), 0, self::FINGERPRINT_LENGTH));
     }
 
     /**
@@ -164,9 +138,11 @@ final class BackupArchiveEncryptor
     /**
      * Builds the command encrypting one stored archive into a staged ciphertext.
      *
-     * Built and not run, exactly as {@see BackupShipperInterface} builds its transfers: five argv
-     * entries handed to the kernel with no shell in between, so nothing in a path can be read as
-     * syntax.
+     * Built and not run, exactly as {@see BackupShipperInterface} builds its transfers: argv
+     * entries handed to the kernel with no shell in between, so nothing in a path or a recipient
+     * can be read as syntax. Each recipient is its own entry right after its own `-r`, in the
+     * order the fingerprint is taken over; the recipients file is not named at all, so `age`
+     * cannot read a set other than the one this copy is recorded as encrypted to.
      *
      * @param string $sourcePath Absolute path of the stored archive, which is left untouched
      * @param string $targetPath Absolute path the ciphertext is written to
@@ -174,13 +150,13 @@ final class BackupArchiveEncryptor
      */
     public function encryptCommand(string $sourcePath, string $targetPath): BackupShipCommand
     {
-        return new BackupShipCommand(self::BINARY, [
-            '-R',
-            $this->recipientsPath,
-            '-o',
-            $targetPath,
-            $sourcePath,
-        ]);
+        $args = [];
+        foreach ($this->recipients as $recipient) {
+            $args[] = '-r';
+            $args[] = $recipient;
+        }
+
+        return new BackupShipCommand(self::BINARY, [...$args, '-o', $targetPath, $sourcePath]);
     }
 
     /**

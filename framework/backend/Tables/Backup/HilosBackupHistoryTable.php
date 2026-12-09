@@ -15,6 +15,7 @@ use Hilos\Backup\BackupShipState;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\RestoreMigrationDecision;
 use Hilos\Backup\RestoreMigrationGuard;
+use Hilos\Backup\Ship\BackupShipEncryption;
 use Hilos\Backup\Ship\BackupShipTarget;
 use Hilos\Backup\Ship\BackupShipperFactory;
 use Hilos\Constants\EnvConstants;
@@ -778,7 +779,7 @@ class HilosBackupHistoryTable extends TableDefinition implements ViewportTable
         try {
             $target = BackupShipTarget::fromEnv();
 
-            return $target !== null && BackupShipperFactory::fromTarget($target) !== null;
+            return $target !== null && BackupShipperFactory::fromTarget($target, BackupShipEncryption::fromEnv()) !== null;
         } catch (Throwable) {
             return false;
         }

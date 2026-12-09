@@ -18,6 +18,7 @@ use Hilos\Backup\Agent\DTO\ChangeLogArchiverPrepareBackupSignalData;
 use Hilos\Backup\BackupConnectionMeta;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupCreator;
+use Hilos\Backup\BackupDeletionMarker;
 use Hilos\Backup\BackupDump;
 use Hilos\Backup\BackupJournalArchive;
 use Hilos\Backup\BackupJournalArchiveBatch;
@@ -27,9 +28,11 @@ use Hilos\Backup\BackupJournalArchivePlacer;
 use Hilos\Backup\BackupMetadata;
 use Hilos\Backup\BackupRunStage;
 use Hilos\Backup\BackupScope;
+use Hilos\Backup\BackupShipOutcome;
 use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\Ship\BackupArchiveEncryptor;
 use Hilos\Backup\Ship\BackupShipCommand;
+use Hilos\Backup\Ship\BackupShipEncryption;
 use Hilos\Backup\Ship\BackupShipTarget;
 use Hilos\Backup\Ship\LocalBackupShipper;
 use Hilos\Constants\CliCommands;
@@ -115,6 +118,12 @@ final class BackupAgentTest extends TestCase
 
     /** Environment name the sidecars of a journal case are written under. */
     private const string JOURNAL_ENV = 'test';
+
+    /** The age public key the recipients file of a shipping case names. */
+    private const string FIRST_RECIPIENT = 'age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq';
+
+    /** The key an operator rotates that file to. */
+    private const string ROTATED_RECIPIENT = 'age1qgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpquuzgag';
 
     private string $previousProcessZone;
 
@@ -314,14 +323,14 @@ final class BackupAgentTest extends TestCase
             });
             $poll = new ReflectionMethod(BackupAgent::class, 'pollShipping');
             file_put_contents($recipients, "age1qyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqs3290gq\n");
-            $firstKey = BackupArchiveEncryptor::fromEnv()->fingerprint();
+            $firstKey = BackupShipEncryption::fromEnv()->fingerprint();
             $poll->invoke($agent); // Start encryption.
             $poll->invoke($agent); // Encryption succeeded. Start pushing the archive.
             $poll->invoke($agent); // Archive succeeded. The sidecar now occupies the scheduled slot.
             self::assertEquals($this->shipCommands($scope, $id), $commands);
 
             file_put_contents($recipients, "age1qgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpqyqszqgpquuzgag\n");
-            $nextKey = BackupArchiveEncryptor::fromEnv()->fingerprint();
+            $nextKey = BackupShipEncryption::fromEnv()->fingerprint();
             self::assertNotSame($firstKey, $nextKey);
             $commands = [];
             $this->assertForcedCounts($agent, 1, 1);
@@ -352,6 +361,202 @@ final class BackupAgentTest extends TestCase
         }
     }
 
+    /**
+     * An installation that never configured a recipients file ships the way it did before
+     * encryption existed: the stored archive goes across as it is, then the sidecar, nothing is
+     * encrypted, and the record carries no key.
+     */
+    public function testScheduledCopyWithNoRecipientsConfiguredShipsTheStoredArchive(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $id = self::AFTER_UTC_NEW_YEAR;
+        try {
+            $scope = $this->mountShipStore($root, '', $id);
+            // No recipients path at all: the empty file the store writes would read as unusable, not off.
+            Hilos::$env = $this->env([
+                EnvConstants::BACKUP_DIR->name => $root,
+                EnvConstants::BACKUP_SHIP_TARGET->name => 'file://' . $root . '/receiver',
+                EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name => '',
+                EnvConstants::BACKUP_SHIP_TIMEOUT->name => 10,
+            ]);
+            $driver = new LocalBackupShipper(BackupShipTarget::fromEnv());
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands);
+            $poll = new ReflectionMethod(BackupAgent::class, 'pollShipping');
+
+            $poll->invoke($agent); // Push the stored archive.
+            $poll->invoke($agent); // Archive succeeded. Push the sidecar.
+            $poll->invoke($agent); // Sidecar succeeded. Record the copy.
+
+            self::assertEquals([
+                $driver->pushCommand($this->storedStem($scope, $id) . BackupCreator::ARCHIVE_EXTENSION, BackupScope::FULL->value),
+                $driver->pushCommand($this->storedStem($scope, $id) . BackupCreator::SIDECAR_EXTENSION, BackupScope::FULL->value),
+            ], $commands);
+            self::assertSame(BackupShipOutcome::OK->value, $this->histories()[$id]->shipOutcome);
+            self::assertNull($this->histories()[$id]->shipEncryption);
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
+    /**
+     * An operator who set the recipients file but left it empty gets nothing shipped by the test
+     * command: no process is launched, the receiver is never made, and the stored archive is
+     * left as it was.
+     */
+    public function testForcedShipWithAnEmptyRecipientsFileLaunchesNothing(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $id = self::AFTER_UTC_NEW_YEAR;
+        try {
+            $scope = $this->mountShipStore($root, '', $id);
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands);
+
+            $this->assertForcedCounts($agent, 0, 0);
+
+            self::assertSame([], $commands);
+            self::assertDirectoryDoesNotExist($root . '/receiver');
+            self::assertSame($id, file_get_contents($this->storedStem($scope, $id) . BackupCreator::ARCHIVE_EXTENSION));
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
+    /**
+     * The same empty recipients file on the scheduled pass: no copy is launched, and the mirror owed
+     * for a rotated-out archive is held back with it - its deletion marker stays where it was.
+     */
+    public function testScheduledShipWithAnEmptyRecipientsFileLaunchesNeitherACopyNorTheMirror(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        try {
+            $scope = $this->mountShipStore($root, '', self::AFTER_UTC_NEW_YEAR);
+            BackupDeletionMarker::write($scope, 'deleted-one');
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands);
+
+            new ReflectionMethod(BackupAgent::class, 'pollShipping')->invoke($agent);
+
+            self::assertSame([], $commands);
+            self::assertFileExists(BackupDeletionMarker::path($scope, 'deleted-one'));
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
+    /**
+     * The operator rewrites the recipients file in place, and it reads empty once the scheduled copy
+     * is already encrypted. The copy under way finishes under the reading its pass started with: the
+     * staged ciphertext goes across rather than the stored archive, then the sidecar, and the record
+     * names the set the copy was encrypted to. The next pass reads the empty file and sends nothing.
+     */
+    public function testScheduledCopyEncryptedBeforeTheRecipientsFileReadsEmptyFinishesUnderItsPassReading(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $id = self::AFTER_UTC_NEW_YEAR;
+        try {
+            $scope = $this->mountShipStore($root, self::FIRST_RECIPIENT . "\n", $id);
+            $expected = $this->shipCommands($scope, $id);
+            $passKey = BackupShipEncryption::fromEnv()->fingerprint();
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands);
+            $poll = new ReflectionMethod(BackupAgent::class, 'pollShipping');
+
+            $poll->invoke($agent); // Start encryption.
+            file_put_contents($root . '/recipients', '');
+            $poll->invoke($agent); // Encryption succeeded. Push the staged ciphertext.
+            $poll->invoke($agent); // Archive succeeded. Push the sidecar.
+            $poll->invoke($agent); // Sidecar succeeded. Record the copy.
+
+            self::assertEquals($expected, $commands);
+            self::assertSame(BackupShipOutcome::OK->value, $this->histories()[$id]->shipOutcome);
+            self::assertSame($passKey, $this->histories()[$id]->shipEncryption);
+            $sidecar = $this->storedStem($scope, $id) . BackupCreator::SIDECAR_EXTENSION;
+            self::assertSame($passKey, json_decode(file_get_contents($sidecar), true, flags: JSON_THROW_ON_ERROR)[BackupMetadata::shipEncryption]);
+
+            $commands = [];
+            $poll->invoke($agent); // The next pass reads the empty file.
+            self::assertSame([], $commands);
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
+    /**
+     * The operator rotates the recipients file to a new key while a test command is shipping two
+     * archives. The command keeps the set it read when it started: both archives are encrypted to the
+     * old key and recorded under it. The next command reads the rotated file and re-sends both under
+     * the new key.
+     */
+    public function testKeyRotatedDuringAForcedPassReachesBothArchivesOnTheNextPass(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $id = self::AFTER_UTC_NEW_YEAR;
+        $otherId = self::BEFORE_UTC_NEW_YEAR;
+        $recipients = $root . '/recipients';
+        try {
+            $scope = $this->mountShipStore($root, self::FIRST_RECIPIENT . "\n", $id, $otherId);
+            $expected = [...$this->shipCommands($scope, $id), ...$this->shipCommands($scope, $otherId)];
+            $firstKey = BackupShipEncryption::fromEnv()->fingerprint();
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands, static function () use ($recipients): void {
+                file_put_contents($recipients, self::ROTATED_RECIPIENT . "\n");
+            });
+
+            $this->assertForcedCounts($agent, 2, 0);
+
+            self::assertEquals($expected, $commands);
+            self::assertSame($firstKey, $this->histories()[$id]->shipEncryption);
+            self::assertSame($firstKey, $this->histories()[$otherId]->shipEncryption);
+
+            $expected = [...$this->shipCommands($scope, $id), ...$this->shipCommands($scope, $otherId)];
+            $rotatedKey = BackupShipEncryption::fromEnv()->fingerprint();
+            self::assertNotSame($firstKey, $rotatedKey);
+            $commands = [];
+
+            $this->assertForcedCounts($agent, 2, 0);
+
+            self::assertEquals($expected, $commands);
+            self::assertSame($rotatedKey, $this->histories()[$id]->shipEncryption);
+            self::assertSame($rotatedKey, $this->histories()[$otherId]->shipEncryption);
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
+    /**
+     * An archive step reached under a usable recipient set with no ciphertext staged for it sends
+     * nothing: the stored archive never stands in for the missing ciphertext, no transfer is
+     * launched, and the copy is recorded as refused with the reason.
+     */
+    public function testScheduledArchiveStepWithNoStagedCiphertextIsRecordedAsRefused(): void
+    {
+        $root = sys_get_temp_dir() . '/ship-' . bin2hex(random_bytes(8));
+        $id = self::AFTER_UTC_NEW_YEAR;
+        try {
+            $scope = $this->mountShipStore($root, self::FIRST_RECIPIENT . "\n", $id);
+            $encryption = $this->shipCommands($scope, $id)[0];
+            $commands = [];
+            $agent = $this->launchRecordingAgent($commands);
+            $poll = new ReflectionMethod(BackupAgent::class, 'pollShipping');
+
+            $poll->invoke($agent); // Start encryption.
+            new ReflectionProperty(BackupAgent::class, 'shipStagedPath')->setValue($agent, null);
+            $poll->invoke($agent); // Encryption succeeded, but the pass holds no ciphertext to push.
+
+            self::assertEquals([$encryption], $commands);
+            self::assertSame(BackupShipOutcome::FAILED->value, $this->histories()[$id]->shipOutcome);
+            self::assertSame(
+                'the encrypted copy of this archive is not staged; the stored archive is never sent in its place',
+                $this->histories()[$id]->shipError,
+            );
+            self::assertSame($id, file_get_contents($this->storedStem($scope, $id) . BackupCreator::ARCHIVE_EXTENSION));
+        } finally {
+            $this->removeShipStore($root);
+        }
+    }
+
     /** @return list<BackupShipCommand> Encryption and both transfers for precisely this archive */
     private function shipCommands(string $scopeDir, string $id): array
     {
@@ -360,7 +565,7 @@ final class BackupAgentTest extends TestCase
         $staged = BackupArchiveEncryptor::stagedArchivePath($scopeDir, $base, getmypid());
         $driver = new LocalBackupShipper(BackupShipTarget::fromEnv());
         return [
-            BackupArchiveEncryptor::fromEnv()->encryptCommand($stem . BackupCreator::ARCHIVE_EXTENSION, $staged),
+            BackupShipEncryption::fromEnv()->encryptor()->encryptCommand($stem . BackupCreator::ARCHIVE_EXTENSION, $staged),
             $driver->pushCommand($staged, BackupScope::FULL->value),
             $driver->pushCommand($stem . BackupCreator::SIDECAR_EXTENSION, BackupScope::FULL->value),
         ];
@@ -372,6 +577,93 @@ final class BackupAgentTest extends TestCase
         $reply = $this->nextSignalOfType(SignalTypeConstants::COMMAND_REPLY);
         self::assertInstanceOf(CommandReplyDTO::class, $reply);
         self::assertSame([BackupConstants::FIELD_SHIPPED_COUNT => $shipped, BackupConstants::FIELD_SHIP_FAILED_COUNT => $failed], $reply->payload);
+    }
+
+    /**
+     * Stores each backup's archive and sidecar in the full scope under the root, writes the recipients
+     * file beside them, and points shipping at a receiver under the same root.
+     *
+     * The index is mounted with the same rows and the daemon made its truth source, so an outcome a
+     * pass records lands in both the sidecar and the index.
+     *
+     * @param string $root Store root, created here and removed by {@see self::removeShipStore()}
+     * @param string $recipients Contents of the recipients file
+     * @param string ...$ids Backups to store, indexed in this order
+     * @return string Scope directory the archives were written into
+     */
+    private function mountShipStore(string $root, string $recipients, string ...$ids): string
+    {
+        $scope = $root . '/' . BackupScope::FULL->value;
+        mkdir($scope, recursive: true);
+        file_put_contents($root . '/recipients', $recipients);
+        Hilos::$env = $this->env([
+            EnvConstants::BACKUP_DIR->name => $root,
+            EnvConstants::BACKUP_SHIP_TARGET->name => 'file://' . $root . '/receiver',
+            EnvConstants::BACKUP_SHIP_ENCRYPT_RECIPIENTS->name => $root . '/recipients',
+            EnvConstants::BACKUP_SHIP_TIMEOUT->name => 10,
+        ]);
+        $this->mountIndex(...array_map($this->indexRow(...), $ids));
+        RtTruthSourceRegistry::registerDaemon(StateBackupHistory::RT_COLLECTION);
+        foreach ($ids as $id) {
+            file_put_contents($this->storedStem($scope, $id) . BackupCreator::ARCHIVE_EXTENSION, $id);
+            file_put_contents(
+                $this->storedStem($scope, $id) . BackupCreator::SIDECAR_EXTENSION,
+                json_encode($this->indexRow($id)->toArray(), JSON_THROW_ON_ERROR),
+            );
+        }
+
+        return $scope;
+    }
+
+    /**
+     * @param string $scopeDir Scope directory of the store
+     * @param string $id Backup id
+     * @return string Path of the backup's files without their extension
+     */
+    private function storedStem(string $scopeDir, string $id): string
+    {
+        return $scopeDir . '/' . BackupCreator::archiveBaseName($id, 'dev', BackupScope::FULL);
+    }
+
+    /**
+     * An agent whose every launch is recorded and finishes at once with exit code 0; nothing runs.
+     *
+     * @param list<BackupShipCommand> $commands Receives each launched command, in order
+     * @param ?Closure(): void $onFirstLaunch Runs once, as the agent launches its first command
+     * @return BackupAgent Agent launching through the recorder
+     */
+    private function launchRecordingAgent(array &$commands, ?Closure $onFirstLaunch = null): BackupAgent
+    {
+        $finished = $this->createStub(Process::class);
+        $finished->method('getStatus')->willReturn([Process::STATUS_RUNNING => false]);
+        $finished->method('getExitCode')->willReturn(0);
+
+        return new BackupAgent(static function (BackupShipCommand $command) use ($finished, &$commands, &$onFirstLaunch): Process {
+            if ($onFirstLaunch !== null) {
+                $onFirstLaunch();
+                $onFirstLaunch = null;
+            }
+            $commands[] = $command;
+
+            return $finished;
+        });
+    }
+
+    /**
+     * @param string $root Store root made by {@see self::mountShipStore()}, removed with everything under it
+     */
+    private function removeShipStore(string $root): void
+    {
+        if (!is_dir($root)) {
+            return;
+        }
+        foreach (new RecursiveIteratorIterator(
+            new RecursiveDirectoryIterator($root, FilesystemIterator::SKIP_DOTS),
+            RecursiveIteratorIterator::CHILD_FIRST,
+        ) as $entry) {
+            $entry->isDir() ? rmdir($entry->getPathname()) : unlink($entry->getPathname());
+        }
+        rmdir($root);
     }
 
     public function testShipTruncatesALongBinaryNameInTheDeclaration(): void

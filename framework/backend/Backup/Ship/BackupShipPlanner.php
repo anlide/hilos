@@ -54,13 +54,17 @@ final class BackupShipPlanner
      * tidy receiver: a mirror deletes remotely, so running it while pushes are outstanding would
      * spend the link removing files in the same pass that is trying to add them.
      *
+     * A recipient set that is configured and unusable plans nothing at all, mirrors included: the
+     * pass that would carry them refuses to exist ({@see BackupShipperFactory::fromTarget()}), and
+     * the planner says the same on its own rather than lean on that.
+     *
      * @param list<BackupHistory> $rows Current backup index rows (all scopes and statuses)
      * @param string $root Local storage root (`BACKUP_DIR`)
      * @param array<string, float> $lastAttemptAt When each backup id was last attempted, and
      *     when each {@see MIRROR_ATTEMPT_PREFIX} scope was last mirrored
      * @param float $now Current time as a unix timestamp
-     * @param ?string $encryption Fingerprint of the recipient set copies are encrypted to now;
-     *     null when this installation ships in the clear
+     * @param BackupShipEncryption $encryption Encryption snapshot of this pass; its state, not its
+     *     fingerprint, says whether the copy leaves in the clear
      * @return ?BackupShipPlan The transfer to run next, or null when there is nothing to do
      */
     public function plan(
@@ -68,8 +72,12 @@ final class BackupShipPlanner
         string $root,
         array $lastAttemptAt,
         float $now,
-        ?string $encryption,
+        BackupShipEncryption $encryption,
     ): ?BackupShipPlan {
+        if ($encryption->state === BackupShipEncryptionState::UNUSABLE) {
+            return null;
+        }
+
         $candidate = $this->nextCandidate($rows, $root, $lastAttemptAt, $now, $encryption);
         if ($candidate !== null) {
             return $candidate;
@@ -121,7 +129,7 @@ final class BackupShipPlanner
      * @param string $root Local storage root
      * @param array<string, float> $lastAttemptAt When each backup id was last attempted
      * @param float $now Current time as a unix timestamp
-     * @param ?string $encryption Fingerprint copies are encrypted to now; null for a clear copy
+     * @param BackupShipEncryption $encryption Encryption snapshot of this pass, never the unusable one
      * @return ?BackupShipPlan First step of that backup, or null when none is due
      */
     private function nextCandidate(
@@ -129,13 +137,13 @@ final class BackupShipPlanner
         string $root,
         array $lastAttemptAt,
         float $now,
-        ?string $encryption,
+        BackupShipEncryption $encryption,
     ): ?BackupShipPlan {
         $candidates = array_values(array_filter(
             $rows,
             static fn(BackupHistory $row): bool => BackupStatus::fromString($row->status) === BackupStatus::SUCCESS
                 && (BackupShipOutcome::fromString($row->shipOutcome) !== BackupShipOutcome::OK
-                    || $row->shipEncryption !== $encryption),
+                    || $row->shipEncryption !== $encryption->fingerprint()),
         ));
 
         usort($candidates, static fn(BackupHistory $a, BackupHistory $b): int => strcmp($b->createdAt, $a->createdAt));
@@ -150,7 +158,13 @@ final class BackupShipPlanner
                 continue;
             }
 
-            $step = $encryption === null ? BackupShipStep::PUSH_ARCHIVE : BackupShipStep::ENCRYPT_ARCHIVE;
+            // The clear step is reached from OFF alone. UNUSABLE never gets here - plan() refuses
+            // it first - and has no arm, so a path that skipped that refusal fails loudly instead
+            // of sending the stored archive.
+            $step = match ($encryption->state) {
+                BackupShipEncryptionState::OFF => BackupShipStep::PUSH_ARCHIVE,
+                BackupShipEncryptionState::READY => BackupShipStep::ENCRYPT_ARCHIVE,
+            };
 
             return new BackupShipPlan($step, $row->getId(), (string)$row->scope, $archivePath);
         }

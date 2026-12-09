@@ -22,12 +22,14 @@ final class BackupShipperFactory
     /**
      * Builds the driver for a destination.
      *
-     * An encryption key that is configured and unusable turns shipping off before the scheme is
-     * even looked at, whichever scheme it is. The alternative is a clear copy leaving under a
-     * setting that exists to stop exactly that, so there is no destination left to serve. Answering
-     * here rather than at the transfer is also what makes the Copy column right for free: the
-     * table asks this same method ({@see HilosBackupHistoryTable::shippingConfigured()}) and starts
-     * reading such an installation as shipping nowhere.
+     * An encryption snapshot in the unusable state turns shipping off before the scheme is even
+     * looked at, whichever scheme it is. The alternative is a clear copy leaving under a setting
+     * that exists to stop exactly that, so there is no destination left to serve. The factory does
+     * not read the recipients file itself: the caller hands it the snapshot its pass runs on, so
+     * the answer here and the copy that pass makes come from one reading. Answering here rather
+     * than at the transfer is also what makes the Copy column right for free: the table asks this
+     * same method ({@see HilosBackupHistoryTable::shippingConfigured()}) and starts reading such an
+     * installation as shipping nowhere.
      *
      * The ssh driver refuses to exist without {@see EnvConstants::BACKUP_SHIP_SSH_KNOWN_HOSTS}:
      * shipping is unattended, so there is nobody to answer the first-connection prompt, and the
@@ -37,12 +39,13 @@ final class BackupShipperFactory
      * legitimate setup, and ssh alone can tell.
      *
      * @param BackupShipTarget $target Parsed destination
+     * @param BackupShipEncryption $encryption Encryption snapshot the caller's pass runs on
      * @return ?BackupShipperInterface Driver for the destination, or null when nothing serves it
      * @throws EnvException When a credential key is malformed, uncataloged, or unreadable as a string
      */
-    public static function fromTarget(BackupShipTarget $target): ?BackupShipperInterface
+    public static function fromTarget(BackupShipTarget $target, BackupShipEncryption $encryption): ?BackupShipperInterface
     {
-        if (BackupArchiveEncryptor::isConfigured() && BackupArchiveEncryptor::fromEnv() === null) {
+        if ($encryption->state === BackupShipEncryptionState::UNUSABLE) {
             return null;
         }
 
