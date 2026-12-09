@@ -14,6 +14,9 @@ use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableRowMutationDTO;
 use Hilos\Core\Table\DTO\TableSnapshotDTO;
+use Hilos\Core\Table\DTO\TableSortDTO;
+use Hilos\Core\Table\DTO\TableSortOrderDTO;
+use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
 use Hilos\Core\Table\TableAnchorDirection;
@@ -31,7 +34,7 @@ use Hilos\Core\Table\TableWindowPlan;
 use Hilos\Hilos;
 use Hilos\HilosException;
 
-/** Frozen, server-windowed feed of nonempty receipts and bare journal writes. */
+/** Server-windowed feed of nonempty receipts and bare journal writes, newest first, joined by rows the journal publishes. */
 class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
 {
     public const string TABLE = 'hilosChangeLogFeed';
@@ -41,6 +44,21 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
 
     private const string ROW_SLOT = 'feed';
     private const int WINDOW_SIZE = 25;
+    /** The one order the feed's SQL cuts its windows by, in the names of its own boundaries. */
+    private const array KEY_ORDER = [
+        HilosChangeLogTableParts::ANCHOR_CREATED_AT => TableConstants::ORDER_DESC,
+        HilosChangeLogTableParts::ANCHOR_KIND => TableConstants::ORDER_ASC,
+        HilosChangeLogTableParts::ANCHOR_ID => TableConstants::ORDER_DESC,
+    ];
+
+    /**
+     * @param TableQueryDTO $query Window query
+     * @return ?string Journaled table the window's set is cut to, or null for every table
+     */
+    public static function feedTable(TableQueryDTO $query): ?string
+    {
+        return HilosChangeLogTableParts::optionalFilter($query->filter[self::FILTER_TABLE] ?? null);
+    }
 
     /** @return int Rows in the first window */
     public function windowSize(): int
@@ -48,10 +66,45 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
         return self::WINDOW_SIZE;
     }
 
-    /** @return ?TableRowMutationDTO No live row source belongs to this table */
+    /**
+     * Declares the one order the feed runs in, so that a window knows where a published row lands.
+     *
+     * The feed serves no other: a window asking for another order is still cut newest first, and
+     * its rows are not placed against its boundaries.
+     *
+     * @return TableSortOrderDTO Newest first
+     */
+    public function defaultSort(): ?TableSortOrderDTO
+    {
+        return TableSortOrderDTO::of(new TableSortDTO(HilosChangeLogFeedTableRow::createdAt, TableConstants::ORDER_DESC));
+    }
+
+    /** @return ?TableRowMutationDTO Always null: no DB or RT source feeds this table, its rows arrive by publicationMutations() */
     public function buildMutationForSourceEvent(SourceChange $change): ?TableRowMutationDTO
     {
         return null;
+    }
+
+    /**
+     * Builds what one write to the journal publishes into a window of this feed.
+     *
+     * Where the row lands is the window's own decision, made by containsRow() and the place of the
+     * row; this only reads the row as the feed shows it.
+     *
+     * @param ChangeLogFeedItemKind $kind Receipt or bare entry
+     * @param int $id Row number of that kind
+     * @param bool $first Whether this is the row's first publication: Create, otherwise Update
+     * @return list<TableRowMutationDTO> The row's one mutation, or none for an empty receipt or an entry that is not bare
+     * @throws HilosException When the journal or person reads fail
+     */
+    public function publicationMutations(ChangeLogFeedItemKind $kind, int $id, bool $first): array
+    {
+        $item = Hilos::$db->changeLogReceipts->feedItem($kind, $id);
+        if ($item === null) {
+            return [];
+        }
+        $row = HilosChangeLogFeedTableRow::fromItem($item);
+        return [$this->mutation($first ? TableMutationType::Create : TableMutationType::Update, $row->getRowKey(), $row)];
     }
 
     /**
@@ -95,6 +148,80 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
         ];
     }
 
+    /**
+     * Answers whether the set a window describes holds one feed row, read through the filter its window is read through.
+     *
+     * @param string|int $rowKey Feed row key, "receipt:<id>" or "entry:<id>"
+     * @param TableQueryDTO $query Window query whose search and filters describe the set, its search scoped
+     * @return ?bool Whether the row is in the set; false without SQL for a key no feed row carries or a search hidden
+     *     from the viewer
+     * @throws InvalidArgumentException When the channel or period filter is invalid
+     * @throws HilosException When the snapshot or journal or person reads fail
+     */
+    public function containsRow(string|int $rowKey, TableQueryDTO $query): ?bool
+    {
+        $key = HilosChangeLogFeedTableRow::readRowKey($rowKey);
+        $filter = self::feedFilter($query);
+        return $key !== null && $filter !== null && Hilos::$db->changeLogReceipts->feedHolds($filter, $key[0], $key[1]);
+    }
+
+    /**
+     * Reads one feed row by its key from the journal's index instead of walking the feed.
+     *
+     * @param string|int $rowKey Feed row key, "receipt:<id>" or "entry:<id>"
+     * @return ?AbstractTableRow The row as the feed shows it, or null for a key no feed row carries, an empty receipt
+     *     or an entry that is not bare
+     * @throws HilosException When the snapshot or journal or person reads fail
+     */
+    public function findRow(string|int $rowKey): ?AbstractTableRow
+    {
+        $key = HilosChangeLogFeedTableRow::readRowKey($rowKey);
+        $item = $key === null ? null : Hilos::$db->changeLogReceipts->feedItem($key[0], $key[1]);
+        return $item === null ? null : HilosChangeLogFeedTableRow::fromItem($item);
+    }
+
+    /**
+     * Places one feed row against a window boundary by the lossless key the feed's windows are cut by.
+     *
+     * @param AbstractTableRow $row Feed row to place
+     * @param TableAnchorDTO $anchor Boundary in the feed's own names: source moment, kind and row number
+     * @param TableQueryDTO $query Window query whose sort names the order the place is read in
+     * @return ?int Negative above the boundary, zero at it, positive below it, or null when anchorForRow() cannot
+     *     name the row's place or the boundary lacks a component
+     */
+    public function placeRowAgainst(AbstractTableRow $row, TableAnchorDTO $anchor, TableQueryDTO $query): ?int
+    {
+        $place = $this->anchorForRow($row, $query);
+        return $place === null ? null : HilosChangeLogTableParts::placeAgainst($place, $anchor, self::KEY_ORDER);
+    }
+
+    /**
+     * Names the place of one feed row in the names its window boundaries are written in.
+     *
+     * The place is the row's source moment, not the display time it shows, so it is the very key
+     * the window's boundaries and the next window's keyset are read by.
+     *
+     * @param AbstractTableRow $row Feed row to name the place of
+     * @param TableQueryDTO $query Window query whose sort names the order the place is read in
+     * @return ?TableAnchorDTO Place of the row, or null when the window runs in an order other than the declared one,
+     *     or the row was read back from its payload and carries no source moment
+     */
+    public function anchorForRow(AbstractTableRow $row, TableQueryDTO $query): ?TableAnchorDTO
+    {
+        if (!$row instanceof HilosChangeLogFeedTableRow || $row->sourceMoment === null
+            || $query->sort?->toArray() !== $this->defaultSort()?->toArray()) {
+            return null;
+        }
+        $key = HilosChangeLogFeedTableRow::readRowKey($row->rowKey);
+        return $key === null ? null : self::anchorOf($row->sourceMoment, $key[0], $key[1]);
+    }
+
+    /** @return array<string, string> The time the one declared order runs by, named for the sort vocabulary */
+    protected function sortableFields(): array
+    {
+        return [HilosChangeLogFeedTableRow::createdAt => 'created_at'];
+    }
+
     /** @return array<string, string> Search fields scoped by the viewer's visible values */
     protected function searchableFields(): array
     {
@@ -107,8 +234,10 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
     }
 
     /**
+     * Reads one window newest first, whatever order the request names.
+     *
      * @param TableQueryDTO $query Scoped viewport request
-     * @return TableSnapshotDTO Frozen journal window
+     * @return TableSnapshotDTO Journal window read in one snapshot
      * @throws InvalidArgumentException When a filter or anchor is invalid
      * @throws HilosException When the snapshot or journal or person reads fail
      */
@@ -117,15 +246,9 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
         $limit = $query->limit === TableConstants::NO_LIMIT
             ? ChangeLogEntries::MAX_WINDOW_ROWS : min($query->limit, ChangeLogEntries::MAX_WINDOW_ROWS);
         $served = $query->withLimit($limit);
-        $who = HilosChangeLogTableParts::who($query);
-        $filter = new ChangeLogFeedFilter(
-            who: $who === false ? null : $who,
-            channel: HilosChangeLogTableParts::optionalFilter($query->filter[self::FILTER_CHANNEL] ?? null),
-            table: HilosChangeLogTableParts::optionalFilter($query->filter[self::FILTER_TABLE] ?? null),
-            since: HilosChangeLogTableParts::since($query->filter[self::FILTER_PERIOD] ?? null),
-        );
+        $filter = self::feedFilter($query);
         $anchor = $query->anchor === null ? null : self::readAnchor($query->anchor);
-        if ($who === false) {
+        if ($filter === null) {
             return new TableSnapshotDTO(limit: $limit, rowsBefore: 0);
         }
         return ChangeLogReadSnapshot::read(static function (array $months) use ($query, $filter, $anchor, $limit, $served): TableSnapshotDTO {
@@ -181,6 +304,25 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
     }
 
     /**
+     * Builds the set one window describes; query() and containsRow() both read it, so a row is placed in the set it is served from.
+     *
+     * @param TableQueryDTO $query Scoped viewport request
+     * @return ?ChangeLogFeedFilter Receipt and bare-entry filters, or null when the search names people hidden from the viewer
+     * @throws InvalidArgumentException When the channel or period filter is invalid
+     */
+    private static function feedFilter(TableQueryDTO $query): ?ChangeLogFeedFilter
+    {
+        $who = HilosChangeLogTableParts::who($query);
+        $filter = new ChangeLogFeedFilter(
+            who: $who === false ? null : $who,
+            channel: HilosChangeLogTableParts::optionalFilter($query->filter[self::FILTER_CHANNEL] ?? null),
+            table: self::feedTable($query),
+            since: HilosChangeLogTableParts::since($query->filter[self::FILTER_PERIOD] ?? null),
+        );
+        return $who === false ? null : $filter;
+    }
+
+    /**
      * @param TableAnchorDTO $anchor Browser-returned boundary
      * @return ChangeLogFeedAnchor Reader key
      * @throws InvalidArgumentException When any key component is invalid
@@ -201,10 +343,21 @@ class HilosChangeLogFeedTable extends TableDefinition implements ViewportTable
     /** @return TableAnchorDTO Lossless key of a feed item */
     private static function anchorFor(ChangeLogFeedItem $item): TableAnchorDTO
     {
+        return self::anchorOf($item->createdAt, $item->kind, $item->receipt?->id ?? $item->entry?->id);
+    }
+
+    /**
+     * @param int $moment UTC source epoch milliseconds
+     * @param ChangeLogFeedItemKind $kind Receipt or bare entry
+     * @param ?int $id Row number of that kind
+     * @return TableAnchorDTO Lossless key in the feed's own boundary names
+     */
+    private static function anchorOf(int $moment, ChangeLogFeedItemKind $kind, ?int $id): TableAnchorDTO
+    {
         return new TableAnchorDTO([
-            HilosChangeLogTableParts::ANCHOR_CREATED_AT => HilosChangeLogTableParts::anchorTime($item->createdAt),
-            HilosChangeLogTableParts::ANCHOR_KIND => $item->kind->value,
-            HilosChangeLogTableParts::ANCHOR_ID => $item->receipt?->id ?? $item->entry?->id,
+            HilosChangeLogTableParts::ANCHOR_CREATED_AT => HilosChangeLogTableParts::anchorTime($moment),
+            HilosChangeLogTableParts::ANCHOR_KIND => $kind->value,
+            HilosChangeLogTableParts::ANCHOR_ID => $id,
         ]);
     }
 }

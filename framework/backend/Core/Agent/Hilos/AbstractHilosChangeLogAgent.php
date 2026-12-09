@@ -28,10 +28,12 @@ use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Pages\ChangeLog\ChangeLogLiveWindows;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\WiringRefusal;
+use LogicException;
 
 /** Cluster reader for the Change Log section, hosted in a dedicated worker. */
 abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
@@ -61,6 +63,9 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     /** PHP format of a UTC month label: year and month. */
     private const string YEAR_MONTH_FORMAT = 'Y-m';
 
+    /** What this worker published into the open feed and table-history windows, created on first use */
+    private ?ChangeLogLiveWindows $liveWindows = null;
+
     /**
      * Adds every mounted journaled collection using Entity metadata alone.
      *
@@ -70,6 +75,18 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     public static function readDbCollections(): array
     {
         return array_values(array_unique([...parent::readDbCollections(), ...array_keys(JournaledTables::mounted())]));
+    }
+
+    /**
+     * Publishes the receipts written since the last tick into the open feed and table-history windows.
+     *
+     * @throws HilosException When the parent tick fails or the worker's wiring does not admit the journal read
+     * @throws LogicException When a project item factory rejects a returned row
+     */
+    public function onTick(): void
+    {
+        parent::onTick();
+        $this->liveWindows()->flush();
     }
 
     /**
@@ -91,6 +108,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
                     throw new InvalidAgentSignalPayloadException($name, CustomTriggerFiredSignalData::class, $fired);
                 }
                 CustomTriggerDelivery::forward($fired, $this, $this->recordWriter(...));
+                $this->markLiveWindows($fired->receiptId);
                 return;
 
             default:
@@ -197,6 +215,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     private function recordWriterFromDbSync(DbSyncSignalDataInterface $data): void
     {
         $this->recordWriter($data->receiptId, $data->writerAgentId, $data->collectionKey);
+        $this->markLiveWindows($data->receiptId, $data->collectionKey);
     }
 
     /**
@@ -222,6 +241,37 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
         } catch (HilosException $failure) {
             $this->logAgentError("Cannot attribute journal receipt {$receiptId}: {$failure->getMessage()}");
         }
+    }
+
+    /**
+     * Hands a journaled write to the live windows after the handler's own work; a failure is only logged.
+     *
+     * Unlike attribution, a write without its writer still counts: the windows show what was written.
+     *
+     * @param ?int $receiptId Receipt carried by the committed write
+     * @param ?string $collectionKey For DB sync only, the source collection that must be journaled
+     */
+    private function markLiveWindows(?int $receiptId, ?string $collectionKey = null): void
+    {
+        if ($receiptId === null || $receiptId <= 0) {
+            return;
+        }
+
+        try {
+            if ($collectionKey !== null && !isset(JournaledTables::mounted()[$collectionKey])) {
+                return;
+            }
+
+            $this->liveWindows()->mark($receiptId);
+        } catch (InvalidMountedCollectionException $failure) {
+            $this->logAgentError("Cannot mark journal receipt {$receiptId} for live windows: {$failure->getMessage()}");
+        }
+    }
+
+    /** @return ChangeLogLiveWindows This worker's memory of the live windows */
+    private function liveWindows(): ChangeLogLiveWindows
+    {
+        return $this->liveWindows ??= new ChangeLogLiveWindows($this->logAgentError(...), $this->longOperation(...));
     }
 
     /**

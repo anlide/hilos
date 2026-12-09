@@ -417,25 +417,7 @@ class ChangeLogEntries extends Objects
                 if ($direction === TableAnchorDirection::Before) {
                     $ids = array_reverse($ids);
                 }
-                $entries = $this->sectionEntriesByIds($ids, false, $months);
-                $receiptIds = [];
-                foreach ($entries as $entry) {
-                    if ($entry->receiptId !== null) {
-                        $receiptIds[$entry->receiptId] = true;
-                    }
-                }
-                $headers = Hilos::$db->changeLogReceipts->sectionHeadersByIds(array_keys($receiptIds));
-                $rows = [];
-                foreach ($ids as $id) {
-                    $entry = $entries->get($id);
-                    if ($entry !== null) {
-                        $rows[] = new ChangeLogHistoryRow(
-                            $entry,
-                            $entry->receiptId === null ? null : $headers->get($entry->receiptId),
-                        );
-                    }
-                }
-                return ChangeLogReadCollection::fromArray($rows);
+                return ChangeLogReadCollection::fromArray(array_values($this->historyRows($ids, $months)->toArray()));
             },
             $openReceiptMonths,
         );
@@ -478,6 +460,73 @@ class ChangeLogEntries extends Objects
         $tableId = Hilos::$db->changeLogTables->sectionIdByName($table);
         return $tableId === null ? 0
             : $this->boundedHistoryCount($tableId, $table, $filter, $anchor, $newestFirst, $ceiling);
+    }
+
+    /**
+     * Selects the given ids of the table by primary key and hydrates them the way historyWindow hydrates its rows.
+     *
+     * @param string $table Live or formerly journaled table name
+     * @param list<int> $entryIds Selected journal row numbers, deduplicated and read in batches of at most MAX_WINDOW_ROWS
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return ChangeLogReadCollection<ChangeLogHistoryRow> Rows keyed by entry id in the given order, without absent or foreign ids
+     * @throws HilosException When journal, dictionary or person reads fail
+     */
+    public function historyRowsByIds(string $table, array $entryIds, ?array $openReceiptMonths = null): ChangeLogReadCollection
+    {
+        if ($entryIds === []) {
+            return ChangeLogReadCollection::fromArray([]);
+        }
+
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($table, $entryIds): ChangeLogReadCollection {
+                $tableId = Hilos::$db->changeLogTables->sectionIdByName($table);
+                if ($tableId === null) {
+                    return ChangeLogReadCollection::fromArray([]);
+                }
+                $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+                $entriesTable = $binding->getSqlTableName($this->getTableName());
+                $rows = [];
+                foreach (array_chunk(array_values(array_unique($entryIds)), ViewChangeLogEntries::MAX_WINDOW_ROWS) as $batch) {
+                    $placeholders = implode(', ', array_fill(0, count($batch), '?'));
+                    $selected = Database::sql(
+                        "SELECT l.`id` FROM {$entriesTable} l WHERE l.`table_id` = ? AND l.`id` IN ({$placeholders})",
+                        [$tableId, ...$batch],
+                        index: $binding->connectionIndex,
+                    )->rows();
+                    $held = array_fill_keys(array_map(static fn(array $row): int => (int)$row['id'], $selected), true);
+                    $ids = array_values(array_filter($batch, static fn(int $id): bool => isset($held[$id])));
+                    $rows += $this->historyRows($ids, $months)->toArray();
+                }
+                return ChangeLogReadCollection::fromArray($rows);
+            },
+            $openReceiptMonths,
+        );
+    }
+
+    /**
+     * @param string $table Live or formerly journaled table name
+     * @param ChangeLogHistoryFilter $filter Record, field, person and period filters
+     * @param int $entryId Journal row number
+     * @return bool Whether the entry is one of those historyCount counts for the filter, read without hydration
+     * @throws InvalidArgumentException When the record key does not match the live primary key
+     * @throws HilosException When journal, dictionary, schema or person reads fail
+     */
+    public function historyHolds(string $table, ChangeLogHistoryFilter $filter, int $entryId): bool
+    {
+        $tableId = Hilos::$db->changeLogTables->sectionIdByName($table);
+        if ($tableId === null) {
+            return false;
+        }
+        $params = [];
+        $where = $this->historyWhere($tableId, $table, $filter, $params);
+        $params[] = $entryId;
+        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+        $entries = $binding->getSqlTableName($this->getTableName());
+        return Database::sql(
+            "SELECT l.`id` FROM {$entries} l WHERE {$where} AND l.`id` = ? LIMIT 1",
+            $params,
+            index: $binding->connectionIndex,
+        )->row() !== null;
     }
 
     /**
@@ -531,6 +580,35 @@ class ChangeLogEntries extends Objects
             $groups[$id] = ChangeLogReadCollection::fromArray($fieldsForEntry);
         }
         return ChangeLogReadCollection::fromArray($groups);
+    }
+
+    /**
+     * @param list<int> $ids Selected journal row numbers of one table, unique and in output order
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
+     * @return ChangeLogReadCollection<ChangeLogHistoryRow> Rows keyed by journal row number in the given order, omitting vanished entries
+     * @throws HilosException When journal or person SQL fails
+     */
+    private function historyRows(array $ids, array $openReceiptMonths): ChangeLogReadCollection
+    {
+        $entries = $this->sectionEntriesByIds($ids, false, $openReceiptMonths);
+        $receiptIds = [];
+        foreach ($entries as $entry) {
+            if ($entry->receiptId !== null) {
+                $receiptIds[$entry->receiptId] = true;
+            }
+        }
+        $headers = Hilos::$db->changeLogReceipts->sectionHeadersByIds(array_keys($receiptIds));
+        $rows = [];
+        foreach ($ids as $id) {
+            $entry = $entries->get($id);
+            if ($entry !== null) {
+                $rows[$id] = new ChangeLogHistoryRow(
+                    $entry,
+                    $entry->receiptId === null ? null : $headers->get($entry->receiptId),
+                );
+            }
+        }
+        return ChangeLogReadCollection::fromArray($rows);
     }
 
     /**

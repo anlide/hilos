@@ -9,6 +9,6 @@ use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogAgent;
 /** Chat's Change Log section agent. */
 final class DemoHilosChangeLogAgent extends AbstractHilosChangeLogAgent
 {
-    /** Reads and writer attribution finish in their frame handlers. */
+    /** Frame handlers finish reads and attribution; the tick of the same pass publishes live windows. */
     protected const MAX_IDLE_SLEEP_SECONDS = 600;
 }

@@ -12,6 +12,7 @@ use Hilos\Database\Actions\Item\ChangeLogReceiptActions;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedAnchor;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedFilter;
 use Hilos\Database\ChangeLog\Section\ChangeLogFeedItem;
+use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt as SectionChangeLogReceipt;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceiptHeader;
@@ -112,6 +113,35 @@ class ChangeLogReceipts extends DbCollection
         ?array $openReceiptMonths = null,
     ): int {
         return $this->getObjectCollection()?->feedCountBefore($filter, $anchor, $ceiling, $openReceiptMonths) ?? 0;
+    }
+
+    /**
+     * @param ChangeLogFeedItemKind $kind Receipt or unattributed entry
+     * @param int $id Receipt or journal row number of that kind
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return ?ChangeLogFeedItem The row as feedWindow returns it, or null for a missing or empty receipt or an entry that is not bare
+     * @throws HilosException When journal or person SQL fails
+     */
+    public function feedItem(ChangeLogFeedItemKind $kind, int $id, ?array $openReceiptMonths = null): ?ChangeLogFeedItem
+    {
+        return $this->getObjectCollection()?->feedItem($kind, $id, $openReceiptMonths);
+    }
+
+    /**
+     * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
+     * @param ChangeLogFeedItemKind $kind Receipt or unattributed entry
+     * @param int $id Receipt or journal row number of that kind
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return bool Whether the row is one of those feedCount counts for the filter
+     * @throws HilosException When journal or person SQL fails
+     */
+    public function feedHolds(
+        ChangeLogFeedFilter $filter,
+        ChangeLogFeedItemKind $kind,
+        int $id,
+        ?array $openReceiptMonths = null,
+    ): bool {
+        return $this->getObjectCollection()?->feedHolds($filter, $kind, $id, $openReceiptMonths) ?? false;
     }
 
     /**

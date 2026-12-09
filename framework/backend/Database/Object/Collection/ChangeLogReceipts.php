@@ -135,29 +135,7 @@ class ChangeLogReceipts extends Objects
                 if ($direction === TableAnchorDirection::Before) {
                     $rows = array_reverse($rows);
                 }
-                $receiptIds = [];
-                $entryIds = [];
-                foreach ($rows as $row) {
-                    if ($row['kind'] === ChangeLogFeedItemKind::RECEIPT->value) {
-                        $receiptIds[] = (int)$row['id'];
-                    } else {
-                        $entryIds[] = (int)$row['id'];
-                    }
-                }
-                $receipts = $this->sectionReceiptsByIds($receiptIds);
-                $entries = Hilos::$db->changeLogEntries->sectionEntriesByIds($entryIds, false, $months);
-                $items = [];
-                foreach ($rows as $row) {
-                    $kind = ChangeLogFeedItemKind::from((string)$row['kind']);
-                    $id = (int)$row['id'];
-                    $items[] = new ChangeLogFeedItem(
-                        $kind,
-                        (int)$row['created_at'],
-                        $kind === ChangeLogFeedItemKind::RECEIPT ? $receipts->get($id) : null,
-                        $kind === ChangeLogFeedItemKind::ENTRY ? $entries->get($id) : null,
-                    );
-                }
-                return ChangeLogReadCollection::fromArray($items);
+                return $this->feedItems($rows, $months);
             },
             $openReceiptMonths,
         );
@@ -197,6 +175,46 @@ class ChangeLogReceipts extends Objects
     ): int {
         return ChangeLogReadSnapshot::read(
             fn (array $months): int => $this->boundedFeedCount($filter, $anchor, $ceiling, $months),
+            $openReceiptMonths,
+        );
+    }
+
+    /**
+     * Selects the key over the unfiltered feed sources and hydrates it the way feedWindow hydrates its rows.
+     *
+     * @param ChangeLogFeedItemKind $kind Receipt or unattributed entry
+     * @param int $id Receipt or journal row number of that kind
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return ?ChangeLogFeedItem The feed row, or null for a missing or empty receipt or an entry that is not bare
+     * @throws HilosException When journal or person SQL fails
+     */
+    public function feedItem(ChangeLogFeedItemKind $kind, int $id, ?array $openReceiptMonths = null): ?ChangeLogFeedItem
+    {
+        return ChangeLogReadSnapshot::read(
+            function (array $months) use ($kind, $id): ?ChangeLogFeedItem {
+                $row = $this->feedKeyRow(new ChangeLogFeedFilter(), $kind, $id, $months);
+                return $row === null ? null : $this->feedItems([$row], $months)->first();
+            },
+            $openReceiptMonths,
+        );
+    }
+
+    /**
+     * @param ChangeLogFeedFilter $filter Receipt and bare-entry filters
+     * @param ChangeLogFeedItemKind $kind Receipt or unattributed entry
+     * @param int $id Receipt or journal row number of that kind
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return bool Whether the row is one of those feedCount counts for the filter, read without hydration
+     * @throws HilosException When journal or person SQL fails
+     */
+    public function feedHolds(
+        ChangeLogFeedFilter $filter,
+        ChangeLogFeedItemKind $kind,
+        int $id,
+        ?array $openReceiptMonths = null,
+    ): bool {
+        return ChangeLogReadSnapshot::read(
+            fn (array $months): bool => $this->feedKeyRow($filter, $kind, $id, $months) !== null,
             $openReceiptMonths,
         );
     }
@@ -725,6 +743,63 @@ class ChangeLogReceipts extends Objects
         }
         self::appendPeriod('l', $filter->since, $filter->until, $entryWhere, $params);
         return $receiptSource . ' UNION ALL ' . $entrySource . ' WHERE ' . implode(' AND ', $entryWhere);
+    }
+
+    /**
+     * The key condition sits over the same sources feedCount counts; each source reaches the row by its primary key.
+     *
+     * @param ChangeLogFeedFilter $filter Source filters
+     * @param ChangeLogFeedItemKind $kind Kind of the selected row
+     * @param int $id Row number of that kind
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
+     * @return ?array<string, mixed> Time, kind and number of the row, or null when the filtered sources do not hold it
+     * @throws DatabaseException When journal or person SQL fails
+     */
+    private function feedKeyRow(ChangeLogFeedFilter $filter, ChangeLogFeedItemKind $kind, int $id, array $openReceiptMonths): ?array
+    {
+        $binding = $this->getDatabase() ?? throw new DatabaseException(self::DATABASE_REQUIRED_MESSAGE);
+        $params = [];
+        $sources = $this->feedSources($filter, $params, $openReceiptMonths);
+        array_push($params, $kind->value, $id);
+        return Database::sql(
+            "SELECT feed.`created_at`, feed.`kind`, feed.`id` FROM ({$sources}) feed"
+            . ' WHERE feed.`kind` = ? AND feed.`id` = ? LIMIT 1',
+            $params,
+            index: $binding->connectionIndex,
+        )->row();
+    }
+
+    /**
+     * @param list<array<string, mixed>> $rows Selected time, kind and number of each row, in output order
+     * @param array<int, string> $openReceiptMonths Archive facts from the journal snapshot
+     * @return ChangeLogReadCollection<ChangeLogFeedItem> Dense rows in the order of the selection
+     * @throws HilosException When journal or person SQL fails
+     */
+    private function feedItems(array $rows, array $openReceiptMonths): ChangeLogReadCollection
+    {
+        $receiptIds = [];
+        $entryIds = [];
+        foreach ($rows as $row) {
+            if ($row['kind'] === ChangeLogFeedItemKind::RECEIPT->value) {
+                $receiptIds[] = (int)$row['id'];
+            } else {
+                $entryIds[] = (int)$row['id'];
+            }
+        }
+        $receipts = $this->sectionReceiptsByIds($receiptIds);
+        $entries = Hilos::$db->changeLogEntries->sectionEntriesByIds($entryIds, false, $openReceiptMonths);
+        $items = [];
+        foreach ($rows as $row) {
+            $kind = ChangeLogFeedItemKind::from((string)$row['kind']);
+            $id = (int)$row['id'];
+            $items[] = new ChangeLogFeedItem(
+                $kind,
+                (int)$row['created_at'],
+                $kind === ChangeLogFeedItemKind::RECEIPT ? $receipts->get($id) : null,
+                $kind === ChangeLogFeedItemKind::ENTRY ? $entries->get($id) : null,
+            );
+        }
+        return ChangeLogReadCollection::fromArray($items);
     }
 
     /**

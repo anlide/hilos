@@ -941,7 +941,10 @@ change whose receipt is in the archive.
 - Feed, table history, entry and receipt details, and the Overview counters read
   directly from the database. Each Feed or history window shares a journal
   snapshot with its count and row position, and each detail shares a snapshot
-  across its related reads.
+  across its related reads. An open Feed or history window then takes the rows
+  of later writes under a receipt live, from the journal agent; the details and
+  the Overview counters are read again only when asked
+  ([Reading The Journal](#reading-the-journal)).
 - The journal snapshot supplies the archive batch map, the receipt's presence,
   and the change itself. A live receipt takes precedence, including during
   transfer and after return. If the receipt is absent and the batch lists it
@@ -1255,12 +1258,58 @@ are read afresh on reopening, independently of the feed filters. There is no
 polling, automatic continuation or live delivery into an open modal.
 
 The framework tables `hilosChangeLogFeed` and `hilosChangeLogHistory` serve
-the feed and one table's history from fresh collection snapshots. They are
-frozen windows:
-a filter, search, sort, page change, or reopening the page asks for a fresh one;
-journal writes do not stream into an open window. A period starts at the time
-the server reads the request. Both tables hide person names from an admin-view
-mode viewer and search only by person number there. Numbered pages skip from
+the feed and one table's history from fresh collection snapshots. A filter,
+search, sort, page change, or reopening the page asks for a fresh window. An
+open window is live by the general table rule: neither table has a DB or RT
+source, so the journal agent publishes their rows through
+`publishTableMutations`, and the window's own classifier places each row —
+an announcement above a newest-first window, an append at the end of an
+oldest-first window on its last page, a `row_updated` in place, and the count.
+`containsRow()` keeps the window's filters: the Feed asks `feedHolds`, the
+history asks `historyHolds`.
+
+- What wakes it: a committed write under a receipt — the DB-sync fact of a
+  journaled collection, or `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` for a write made
+  by a project's own trigger.
+- What it costs: the agent notes the receipt only while its worker serves a
+  Feed or table history page (`Hilos::$sr->getAcceptKeysForPage`). With no
+  open window nothing is read or kept. The agent's tick, in the same worker
+  pass that received the frame, reads the noted receipts' new entries with
+  `receiptEntries`, every portion of a receipt within one flush; a tick
+  without a note reads nothing. The read runs inside the build of the first
+  window and serves every window of the flush; the histories of one table
+  share one read of their rows. A receipt whose new entries take more than one
+  portion is read whole and published into every window as the agent's
+  declared `longOperation()`, so the worker is not replaced for its silence.
+- What it publishes: the Feed gets the receipt's row, or a bare entry's row,
+  placed newest first by its lossless key (moment in milliseconds, kind, id).
+  The history gets a Create for each entry of its own table.
+- What it remembers: per receipt, the last entry it published and the tables
+  its published entries touched, for up to 1024 receipts, the least recently
+  written forgotten first. A receipt it does not remember is a Feed Create and
+  is announced. A remembered one is an Update in place, without an
+  announcement, except in a Feed window cut to one table that this write is
+  the first to touch: the receipt has just entered that window's set, and
+  there it is a Create. An empty read past a remembered entry that has left
+  the journal (Clear, `test:change-log:age`) forgets the receipt and reads it
+  once more from its start; an empty read past an entry still there, as after
+  a write of noisy columns alone, publishes nothing. The memory is a field of
+  the agent instance, not `Hilos::$rt`: one monopolistic worker in the cluster
+  serves these windows and receives the frames, and a restart lawfully clears
+  it.
+- What a failure costs: a failed read reaches every window through the build
+  that asked for it, and each window freezes with the bar that says since when
+  it has not updated; the receipt is logged once, is not remembered, and the
+  next write under it reads again from what was published. Neither the
+  writer's attribution nor the forwarding of trigger rows to their owners
+  depends on it.
+- What stays out: a write without a receipt, the receipt and entry modal, and
+  rows leaving a window — archiving, `test:change-log:age`, Clear — reach an
+  open window only when it asks for a fresh one.
+
+A period starts at the time the server reads the request. Both tables hide
+person names from an admin-view mode viewer and search only by person number
+there. Numbered pages skip from
 the nearer edge of an exact set, while a count above the ceiling can only skip
 from the start. Their inline row slots have a `rowKey` but no `id` field: an
 `id` would make the frontend normalizer mistake the slot for an entity and
@@ -1273,7 +1322,7 @@ reports an exact count, searches by table name, filters the journal label by
 `tracked` or `untracked`, and sorts by name, writes in the last 24 hours, or the
 last change. Non-null ordering keys put untracked tables at the bottom when
 activity or last-change order descends, and at the top when it ascends. This is
-also a frozen window: only a person's window request or reopening reads the list
+a frozen window: only a person's window request or reopening reads the list
 again. Its row key is the live table name, which is also the `name` field of its
 inline `table` slot; the slot carries neither `id` nor `rowKey`, and no journal
 dictionary number appears in the browser row. The core formats column-mode

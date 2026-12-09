@@ -35,7 +35,11 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
     public const string changeCustomTriggerName = 'customTriggerName';
     public const string changeBodyOmitted = 'bodyOmitted';
 
-    /** @param list<array<string, mixed>> $changes Journal field changes */
+    /**
+     * @param list<array<string, mixed>> $changes Journal field changes
+     * @param ?int $sourceMoment UTC epoch milliseconds the entry was written at; kept off the wire, so a row read back
+     *     from its payload has none and only a row built from its reader item can be placed against a window boundary
+     */
     public function __construct(
         public int $rowKey,
         public string $createdAt,
@@ -51,6 +55,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
         public bool $subjectDeleted,
         public ?string $channel,
         public ?string $archivedReceiptMonth = null,
+        public ?int $sourceMoment = null,
     ) {
     }
 
@@ -89,6 +94,7 @@ final class HilosChangeLogHistoryTableRow extends AbstractTableRow
             $subject['deleted'],
             $receipt?->channel,
             $entry->archivedReceiptMonth,
+            $entry->createdAt,
         );
     }
 

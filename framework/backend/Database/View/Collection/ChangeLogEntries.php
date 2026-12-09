@@ -116,6 +116,32 @@ class ChangeLogEntries extends DbCollection
     }
 
     /**
+     * @param string $table Live or formerly journaled table name
+     * @param list<int> $entryIds Selected journal row numbers, deduplicated and read in batches of at most MAX_WINDOW_ROWS
+     * @param ?array<int, string> $openReceiptMonths Archive facts from the enclosing snapshot
+     * @return ChangeLogReadCollection<ChangeLogHistoryRow> historyWindow rows keyed by entry id in the given order, without absent or foreign ids
+     * @throws HilosException When journal, dictionary or person reads fail
+     */
+    public function historyRowsByIds(string $table, array $entryIds, ?array $openReceiptMonths = null): ChangeLogReadCollection
+    {
+        return $this->getObjectCollection()?->historyRowsByIds($table, $entryIds, $openReceiptMonths)
+            ?? ChangeLogReadCollection::fromArray([]);
+    }
+
+    /**
+     * @param string $table Live or formerly journaled table name
+     * @param ChangeLogHistoryFilter $filter Record, field, person and period filters
+     * @param int $entryId Journal row number
+     * @return bool Whether the entry is one of those historyCount counts for the filter
+     * @throws InvalidArgumentException When the record key does not match the live primary key
+     * @throws HilosException When journal, dictionary, schema or person reads fail
+     */
+    public function historyHolds(string $table, ChangeLogHistoryFilter $filter, int $entryId): bool
+    {
+        return $this->getObjectCollection()?->historyHolds($table, $filter, $entryId) ?? false;
+    }
+
+    /**
      * @param int $receiptId Receipt whose entries are read
      * @param ?int $afterEntryId Last entry of the preceding portion; an invalid cursor yields an empty snapshot
      * @param int $limit Requested rows, capped at MAX_WINDOW_ROWS

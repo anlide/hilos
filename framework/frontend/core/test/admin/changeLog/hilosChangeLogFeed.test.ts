@@ -196,7 +196,7 @@ describe('change-log feed viewport', () => {
       null,
       null,
       25,
-      undefined,
+      [{ field: 'createdAt', direction: 'desc' }],
       {},
       [],
     )
@@ -205,6 +205,8 @@ describe('change-log feed viewport', () => {
     expect(sent.at(-1)?.page).toBe(HilosPages.CHANGE_LOG_FEED)
     expect(sent.at(-1)?.tableKey).toBe('hilosChangeLogFeed')
     expect(sent.at(-1)?.descriptor.filter).toEqual({ channel: 'web' })
-    expect(sent.at(-1)?.descriptor.sort).toBeNull()
+    expect(sent.at(-1)?.descriptor.sort).toEqual([
+      { field: 'createdAt', direction: 'desc' },
+    ])
   })
 })

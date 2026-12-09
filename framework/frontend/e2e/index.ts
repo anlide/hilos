@@ -312,6 +312,7 @@ export {
   CHANGE_LOG_TABLES_LEAD,
   CHANGE_LOG_BLOCK_ACTION,
   chooseChangeLogFeedTable,
+  changeLogFeedRecordRows,
   expectChangeLogDashboardCard,
   expectChangeLogSectionHead,
   expectChangeLogOverview,

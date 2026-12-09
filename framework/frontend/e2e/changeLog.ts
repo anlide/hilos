@@ -12,7 +12,7 @@ import { clickSubmit } from './input.js'
 import { watchClientDocument } from './lazyBundles.js'
 import { readerMoment } from './moments.js'
 import type { SocketFrame } from './socket.js'
-import { shownByTestId, tableRowKeyByText } from './table.js'
+import { ROWS, TABLE, shownByTestId, tableRowKeyByText } from './table.js'
 import { dismissToasts } from './toasts.js'
 
 /**
@@ -48,6 +48,31 @@ export async function chooseChangeLogFeedTable(
     .getByTestId(/^hilos-dropdown-option-\d+$/)
     .filter({ hasText: new RegExp(`^\\s*${escapeRegExp(table)}\\s*$`) })
     .click()
+}
+
+/**
+ * Feed rows of the receipts that touched one record.
+ *
+ * @param page The page showing the Change Log Feed.
+ * @param table The record's journaled table.
+ * @param key The record's key as the Changed cell shows it after `#`.
+ */
+export function changeLogFeedRecordRows(
+  page: Page,
+  table: string,
+  key: string | number,
+): Locator {
+  // The Changed cell joins the touched tables with ", ", each as
+  // "table #key", then " · " and its details (formatChangeLogTouched). A
+  // row's own text runs its cells together, so the record is matched in the
+  // element that shows it.
+  const record = escapeRegExp(`${table} #${key}`)
+  return page
+    .getByTestId(TABLE)
+    .locator(ROWS)
+    .filter({
+      has: page.getByText(new RegExp(`(?:^|, )${record}(?: ·|,|$)`)),
+    })
 }
 
 /** The dashboard card carries the section's catalog lead. */

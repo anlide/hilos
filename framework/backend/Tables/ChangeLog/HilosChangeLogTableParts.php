@@ -10,6 +10,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\DTO\TableAnchorDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
+use Hilos\Core\Table\TableConstants;
 use Hilos\Core\Table\TableSearchTerm;
 use Hilos\Database\ChangeLog\Archive\ChangeLogMonth;
 use Hilos\Database\ChangeLog\Section\ChangeLogPerson;
@@ -38,6 +39,47 @@ final class HilosChangeLogTableParts
     public static function anchorTime(int $moment): int
     {
         return $moment;
+    }
+
+    /**
+     * Places a row's own key against a window boundary, in the sequence and directions the journal's SQL cuts its windows by.
+     *
+     * Both keys are the lossless one {@see anchorTime()} writes, so equal display times are still told apart by the
+     * components after the moment, exactly as the next window's keyset tells them apart.
+     *
+     * @param TableAnchorDTO $place Key of the row in the table's own boundary names
+     * @param TableAnchorDTO $anchor Boundary of the window
+     * @param array<string, string> $order Key component => TableConstants::ORDER_ASC or ORDER_DESC, the first deciding
+     * @return ?int Negative above the boundary, zero at it, positive below it, or null when a component is missing or
+     *     carried in another type on either side
+     */
+    public static function placeAgainst(TableAnchorDTO $place, TableAnchorDTO $anchor, array $order): ?int
+    {
+        foreach ($order as $component => $direction) {
+            $own = $place->values[$component] ?? null;
+            $bound = $anchor->values[$component] ?? null;
+            if (is_int($own) && is_int($bound)) {
+                $sign = $own <=> $bound;
+            } elseif (is_string($own) && is_string($bound)) {
+                $sign = strcmp($own, $bound) <=> 0;
+            } else {
+                return null;
+            }
+            if ($sign !== 0) {
+                return $direction === TableConstants::ORDER_DESC ? -$sign : $sign;
+            }
+        }
+        return 0;
+    }
+
+    /**
+     * @param string|int|null $raw Row number as a row key carries it
+     * @return ?int Positive journal or receipt row number, or null when the value is not one written in plain decimal
+     */
+    public static function rowNumber(string|int|null $raw): ?int
+    {
+        $number = (int) $raw;
+        return $number > 0 && (string) $number === (string) $raw ? $number : null;
     }
 
     /**

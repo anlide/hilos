@@ -34,7 +34,13 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
     public const string touchedMutation = 'mutation';
     public const string touchedChangedFields = 'changedFields';
 
-    /** @param list<array{table: string, records: int, recordKey: ?array, mutation: ?string, changedFields: ?int}> $touched */
+    private const string KEY_SEPARATOR = ':';
+
+    /**
+     * @param list<array{table: string, records: int, recordKey: ?array, mutation: ?string, changedFields: ?int}> $touched
+     * @param ?int $sourceMoment UTC epoch milliseconds the row was written at; kept off the wire, so a row read back
+     *     from its payload has none and only a row built from its reader item can be placed against a window boundary
+     */
     public function __construct(
         public string $rowKey,
         public string $kind,
@@ -51,6 +57,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
         public ?string $action,
         public array $touched,
         public ?string $archivedReceiptMonth = null,
+        public ?int $sourceMoment = null,
     ) {
     }
 
@@ -84,7 +91,7 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
         $id = $item->kind === ChangeLogFeedItemKind::RECEIPT ? $receipt?->id : $entry?->id;
 
         return new self(
-            $item->kind->value . ':' . $id,
+            $item->kind->value . self::KEY_SEPARATOR . $id,
             $item->kind->value,
             $receipt?->id,
             $entry?->id,
@@ -99,7 +106,20 @@ final class HilosChangeLogFeedTableRow extends AbstractTableRow
             $receipt?->action,
             $touched,
             $item->kind === ChangeLogFeedItemKind::ENTRY ? $entry?->archivedReceiptMonth : null,
+            $item->createdAt,
         );
+    }
+
+    /**
+     * @param string|int $rowKey Key as fromItem() writes it
+     * @return ?array{ChangeLogFeedItemKind, int} Kind and row number, or null when no feed row carries such a key
+     */
+    public static function readRowKey(string|int $rowKey): ?array
+    {
+        $parts = explode(self::KEY_SEPARATOR, (string) $rowKey, 2);
+        $kind = ChangeLogFeedItemKind::tryFrom($parts[0]);
+        $id = HilosChangeLogTableParts::rowNumber($parts[1] ?? null);
+        return $kind === null || $id === null ? null : [$kind, $id];
     }
 
     /** @return string Stable kind-prefixed row key */

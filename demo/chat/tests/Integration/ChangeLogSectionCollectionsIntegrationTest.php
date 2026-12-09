@@ -751,6 +751,215 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         Hilos::$db->changeLogEntries->historyCount('hilos_setting', new ChangeLogHistoryFilter(recordKey: []));
     }
 
+    public function testFeedItemReturnsTheRowFeedWindowReturns(): void
+    {
+        $since = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        $receiptId = JournalReceiptScope::run(
+            JournalReceiptData::web(11, null, 31, 'setting.create', 'section-test'),
+            static function (): ?int {
+                Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                    [self::KEY_PREFIX . 'item-receipt', 'string', 'first']);
+                return JournalReceiptScope::currentId();
+            },
+        );
+        $this->assertNotNull($receiptId);
+        Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [self::KEY_PREFIX . 'item-bare', 'string', 'second']);
+        $filter = new ChangeLogFeedFilter(table: 'hilos_setting', since: $since);
+        $feed = Hilos::$db->changeLogReceipts->feedWindow($filter, null, TableAnchorDirection::After, 50);
+        $this->assertCount(2, $feed);
+        $bare = $feed->get(0);
+        $this->assertSame(ChangeLogFeedItemKind::ENTRY, $bare->kind);
+        $this->assertEquals($bare, Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::ENTRY, $bare->entry->id));
+        $receiptItem = Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::RECEIPT, $receiptId);
+        $this->assertEquals($feed->get(1), $receiptItem);
+        $this->assertSame($feed->get(1)->createdAt, $receiptItem->createdAt);
+
+        $underReceipt = Hilos::$db->changeLogEntries->receiptEntries($receiptId, null, 50)->first();
+        $this->assertNull(Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::ENTRY, $underReceipt->id));
+        $this->assertNull(Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::RECEIPT, 999999999));
+        $this->assertNull(Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::ENTRY, 999999999));
+        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sql("INSERT INTO {$database}.`hilos_change_log_receipt` (`created_at`, `channel`, `action`)"
+            . " VALUES (TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000, 'web', 'empty')");
+        $this->assertNull(Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::RECEIPT, Database::lastInsertId()));
+
+        Database::sql("SELECT `id` FROM {$database}.`hilos_change_log_table` WHERE `name` = 'hilos_setting'");
+        $tableId = (int)Database::field('id');
+        $archivedReceiptId = 999999999;
+        Database::sql("INSERT INTO {$database}.`hilos_change_log`"
+            . ' (`created_at`, `receipt_id`, `table_id`, `record_key`, `record_key_hash`, `mutation_type`)'
+            . " VALUES (?, ?, ?, '[0]', UNHEX(SHA2('[0]', 256)), 'create')",
+            [$bare->createdAt, $archivedReceiptId, $tableId]);
+        $archivedEntryId = Database::lastInsertId();
+        $months = [$archivedReceiptId => '2001-03'];
+        $archived = null;
+        foreach (Hilos::$db->changeLogReceipts->feedWindow($filter, null, TableAnchorDirection::After, 50, 0, $months) as $item) {
+            if ($item->kind === ChangeLogFeedItemKind::ENTRY && $item->entry->id === $archivedEntryId) {
+                $archived = $item;
+            }
+        }
+        $this->assertNotNull($archived);
+        $this->assertSame('2001-03', $archived->entry->archivedReceiptMonth);
+        $this->assertEquals($archived, Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::ENTRY, $archivedEntryId, $months));
+        $this->assertSame(2, Hilos::$db->changeLogReceipts->feedCount($filter));
+        $this->assertNull(Hilos::$db->changeLogReceipts->feedItem(ChangeLogFeedItemKind::ENTRY, $archivedEntryId));
+    }
+
+    public function testFeedHoldsAgreesWithFeedWindowForEachFilter(): void
+    {
+        $since = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        $actorId = $this->createUser('Holds Actor 2481');
+        $receiptId = JournalReceiptScope::run(
+            JournalReceiptData::web($actorId, null, 31, 'setting.create', 'section-test'),
+            static function (): ?int {
+                Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                    [self::KEY_PREFIX . 'holds-receipt', 'string', 'first']);
+                return JournalReceiptScope::currentId();
+            },
+        );
+        $this->assertNotNull($receiptId);
+        Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [self::KEY_PREFIX . 'holds-bare', 'string', 'second']);
+        $settings = Hilos::$db->changeLogReceipts->feedWindow(
+            new ChangeLogFeedFilter(table: 'hilos_setting', since: $since), null, TableAnchorDirection::After, 50,
+        );
+        $this->assertCount(2, $settings);
+        $bareId = $settings->get(0)->entry->id;
+        $userEntryId = Hilos::$db->changeLogReceipts->feedWindow(
+            new ChangeLogFeedFilter(table: 'hilos_user', since: $since), null, TableAnchorDirection::After, 50,
+        )->first()->entry->id;
+        $underReceiptId = Hilos::$db->changeLogEntries->receiptEntries($receiptId, null, 50)->first()->id;
+
+        $receipt = 'receipt:' . $receiptId;
+        $bare = 'entry:' . $bareId;
+        $user = 'entry:' . $userEntryId;
+        $candidates = [$receipt, $bare, $user, 'entry:' . $underReceiptId, 'receipt:999999999', 'entry:999999999'];
+        $cases = [
+            [new ChangeLogFeedFilter(since: $since), [$receipt, $bare, $user]],
+            [new ChangeLogFeedFilter(table: 'hilos_setting', since: $since), [$receipt, $bare]],
+            [new ChangeLogFeedFilter(who: '#' . $actorId, since: $since), [$receipt]],
+            [new ChangeLogFeedFilter(who: 'Holds Actor', table: 'hilos_user', since: $since), []],
+            [new ChangeLogFeedFilter(channel: 'web', since: $since), [$receipt]],
+            [new ChangeLogFeedFilter(channel: 'migration', since: $since), []],
+            [new ChangeLogFeedFilter(until: $since), []],
+        ];
+        foreach ($cases as [$filter, $held]) {
+            $window = [];
+            foreach (Hilos::$db->changeLogReceipts->feedWindow($filter, null, TableAnchorDirection::After, 50) as $item) {
+                $window[] = $item->kind->value . ':' . ($item->receipt?->id ?? $item->entry->id);
+            }
+            if ($filter->until === null) {
+                $this->assertEqualsCanonicalizing($held, $window);
+                $this->assertSame(count($held), Hilos::$db->changeLogReceipts->feedCount($filter));
+            }
+            foreach ($candidates as $candidate) {
+                [$kind, $id] = explode(':', $candidate);
+                $this->assertSame(
+                    in_array($candidate, $held, true),
+                    Hilos::$db->changeLogReceipts->feedHolds($filter, ChangeLogFeedItemKind::from($kind), (int)$id),
+                    $candidate,
+                );
+            }
+        }
+    }
+
+    public function testHistoryRowsByIdsMatchHistoryWindowRowsInTheGivenOrder(): void
+    {
+        $since = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        $actorId = $this->createUser('Rows Actor 2481');
+        $key = self::KEY_PREFIX . 'rows';
+        Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [$key, 'string', 'first']);
+        JournalReceiptScope::run(
+            JournalReceiptData::web($actorId, null, 31, 'setting.update', 'rows-test'),
+            static function () use ($key): void {
+                Database::sqlRun('UPDATE `hilos_setting` SET `type` = ?, `value` = ? WHERE `key` = ?',
+                    ['boolean', '1', $key]);
+                Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
+            },
+        );
+        $window = Hilos::$db->changeLogEntries->historyWindow('hilos_setting', new ChangeLogHistoryFilter(since: $since),
+            true, null, TableAnchorDirection::After, 50);
+        $this->assertCount(3, $window);
+        $byId = [];
+        foreach ($window as $row) {
+            $byId[$row->entry->id] = $row;
+        }
+        [$newestId, $middleId, $oldestId] = array_keys($byId);
+        $userEntryId = Hilos::$db->changeLogEntries->historyWindow('hilos_user', new ChangeLogHistoryFilter(since: $since),
+            true, null, TableAnchorDirection::After, 50)->first()->entry->id;
+
+        $rows = Hilos::$db->changeLogEntries->historyRowsByIds('hilos_setting',
+            [$middleId, $oldestId, 999999999, $middleId, $userEntryId, $newestId]);
+        $this->assertSame([$middleId, $oldestId, $newestId], array_keys($rows->toArray()));
+        foreach ($rows as $id => $row) {
+            $this->assertEquals($byId[$id], $row);
+        }
+        $this->assertSame('Rows Actor 2481', $rows->get($middleId)->receipt->actor->label);
+        $this->assertNull($rows->get($oldestId)->receipt);
+        $this->assertSame([$userEntryId], array_keys(Hilos::$db->changeLogEntries->historyRowsByIds('hilos_user',
+            [$newestId, $userEntryId])->toArray()));
+        $this->assertSame([], Hilos::$db->changeLogEntries->historyRowsByIds('hilos_setting', [])->toArray());
+        $this->assertSame([], Hilos::$db->changeLogEntries->historyRowsByIds('event', [$newestId])->toArray());
+    }
+
+    public function testHistoryHoldsAgreesWithHistoryCountForEachFilter(): void
+    {
+        $since = new DateTimeImmutable('now', new DateTimeZone('UTC'));
+        $actorId = $this->createUser('Holds History Actor 2481');
+        $key = self::KEY_PREFIX . 'history-holds';
+        Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [$key, 'string', 'first']);
+        Database::sql('SELECT `id` FROM `hilos_setting` WHERE `key` = ?', [$key]);
+        $settingId = (int)Database::field('id');
+        JournalReceiptScope::run(
+            JournalReceiptData::web($actorId, null, 31, 'setting.update', 'history-holds-test'),
+            static function () use ($key): void {
+                Database::sqlRun('UPDATE `hilos_setting` SET `type` = ?, `value` = ? WHERE `key` = ?',
+                    ['boolean', '1', $key]);
+                Database::sqlRun('DELETE FROM `hilos_setting` WHERE `key` = ?', [$key]);
+            },
+        );
+        Database::sqlRun('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+            [self::KEY_PREFIX . 'history-holds-other', 'string', 'other']);
+        $ids = [];
+        foreach (Hilos::$db->changeLogEntries->historyWindow('hilos_setting', new ChangeLogHistoryFilter(since: $since),
+            true, null, TableAnchorDirection::After, 50) as $row) {
+            $record = $row->entry->recordKey === [$settingId] ? 'own' : 'other';
+            $ids[$record . '-' . $row->entry->mutation] = $row->entry->id;
+        }
+        $this->assertCount(4, $ids);
+        $userEntryId = Hilos::$db->changeLogEntries->historyWindow('hilos_user', new ChangeLogHistoryFilter(since: $since),
+            true, null, TableAnchorDirection::After, 50)->first()->entry->id;
+        $candidates = [...array_values($ids), $userEntryId, 999999999];
+        $cases = [
+            [new ChangeLogHistoryFilter(since: $since), array_values($ids)],
+            [new ChangeLogHistoryFilter(recordKey: [$settingId], since: $since),
+                [$ids['own-create'], $ids['own-update'], $ids['own-delete']]],
+            [new ChangeLogHistoryFilter(field: 'type', since: $since), [$ids['own-update']]],
+            [new ChangeLogHistoryFilter(who: '#' . $actorId, since: $since), [$ids['own-update'], $ids['own-delete']]],
+            [new ChangeLogHistoryFilter(until: $since), []],
+        ];
+        foreach ($cases as [$filter, $held]) {
+            if ($filter->until === null) {
+                $this->assertSame(count($held), Hilos::$db->changeLogEntries->historyCount('hilos_setting', $filter));
+            }
+            foreach ($candidates as $candidate) {
+                $this->assertSame(
+                    in_array($candidate, $held, true),
+                    Hilos::$db->changeLogEntries->historyHolds('hilos_setting', $filter, $candidate),
+                    (string)$candidate,
+                );
+            }
+        }
+        $this->assertTrue(Hilos::$db->changeLogEntries->historyHolds('hilos_user', new ChangeLogHistoryFilter(), $userEntryId));
+        $this->assertFalse(Hilos::$db->changeLogEntries->historyHolds('event', new ChangeLogHistoryFilter(), $userEntryId));
+
+        $this->expectException(InvalidArgumentException::class);
+        Hilos::$db->changeLogEntries->historyHolds('hilos_setting', new ChangeLogHistoryFilter(recordKey: []), $ids['own-create']);
+    }
+
     public function testFeedSkipWithAnAnchorIsRefused(): void
     {
         $this->expectException(InvalidArgumentException::class);

@@ -11,13 +11,19 @@ import { PAGE_ADMIN_PRODUCT_STOCK } from '../../../frontend/src/pages/keys.js'
 import { resolveHilosPath } from '../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
 import { HilosPages } from '../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import {
+  CHANGE_LOG_FEED_PATH,
   CHANGE_LOG_TABLES_PATH,
+  changeLogFeedRecordRows,
+  chooseChangeLogFeedTable,
   cleanupFixtures,
   expectChangeLogValues,
+  expectDocumentUnchanged,
   expectPageReady,
   gotoPage,
   grantAdminToSelf,
+  markDocument,
   PAGE_READY,
+  showAnnouncedRows,
   type TestCleanup,
   typeInto,
 } from '../../../../../framework/frontend/e2e/index.js'
@@ -40,6 +46,14 @@ test('an admin traces a warehouse stock change from its trigger to the receipt',
   const tableSearch = page.getByTestId('hilos-table-search')
   const sourceRow = page.getByTestId('hilos-table-row-product_warehouse_stock')
   const productRow = page.getByTestId('hilos-table-row-product')
+  const history = await page.context().newPage()
+  const feed = await page.context().newPage()
+  const historyTrigger = history
+    .getByTestId(/^hilos-change-log-history-custom-trigger-.+-stock_units$/)
+    .filter({ hasText: insertTrigger })
+  const historyRow = history
+    .getByTestId(/^hilos-table-row-/)
+    .filter({ has: historyTrigger })
 
   let stockEdit: { path: string; completed: boolean } | undefined
   const clearWrittenStock = async (path: string) => {
@@ -122,7 +136,7 @@ test('an admin traces a warehouse stock change from its trigger to the receipt',
   })
 
   const productId =
-    await test.step('set stock from zero to seven on a new product', async () => {
+    await test.step('keep the History of a new stock product and the product Feed open', async () => {
       const { productId } = await createStockProduct(
         expect,
         page,
@@ -130,43 +144,65 @@ test('an admin traces a warehouse stock change from its trigger to the receipt',
         'Pots & planters',
         'A stock product for the change log.',
       )
-      await page
-        .getByTestId(`hilos-page-tab-${PAGE_ADMIN_PRODUCT_STOCK}`)
-        .click()
-      await expectPageReady(expect, page)
+      await gotoPage(
+        expect,
+        history,
+        resolveHilosPath(HilosPages.CHANGE_LOG_TABLE_HISTORY, {
+          tableId: 'product',
+          record: String(productId),
+        }),
+      )
+      await gotoPage(expect, feed, CHANGE_LOG_FEED_PATH)
+      await chooseChangeLogFeedTable(feed, 'product')
       await expect(
-        warehouseRow(page).getByRole('cell', { name: '0', exact: true }),
-      ).toBeVisible()
-      stockEdit = { path: new URL(page.url()).pathname, completed: false }
-      await setStock(expect, page, '7')
-      stockEdit.completed = true
+        changeLogFeedRecordRows(feed, 'product', productId),
+      ).not.toHaveCount(0)
+      for (const reader of [history, feed]) {
+        await expect(reader.getByTestId('hilos-table-announce')).toBeHidden()
+        await markDocument(reader)
+      }
       return productId
     })
 
+  await test.step('set stock from zero to seven on the new product', async () => {
+    await page.getByTestId(`hilos-page-tab-${PAGE_ADMIN_PRODUCT_STOCK}`).click()
+    await expectPageReady(expect, page)
+    await expect(
+      warehouseRow(page).getByRole('cell', { name: '0', exact: true }),
+    ).toBeVisible()
+    stockEdit = { path: new URL(page.url()).pathname, completed: false }
+    await setStock(expect, page, '7')
+    stockEdit.completed = true
+  })
+
+  await test.step('Show brings the stock change into the open History and Feed', async () => {
+    // How many rows the bar counts is not pinned: one receipt may hold more
+    // than one product write.
+    const feedRow = changeLogFeedRecordRows(feed, 'product', productId).filter({
+      hasText: 'product_stock_set_units',
+    })
+    for (const [reader, row] of [
+      [history, historyRow],
+      [feed, feedRow],
+    ] as const) {
+      await expect(reader.getByTestId('hilos-table-announce')).toBeVisible()
+      await expect(row).toHaveCount(0)
+      await showAnnouncedRows(expect, reader)
+      await expect(row).toBeVisible()
+      await expectDocumentUnchanged(expect, reader)
+    }
+  })
+
   await test.step('read the trigger name and the stock values in the saved receipt', async () => {
-    await gotoPage(
-      expect,
-      page,
-      resolveHilosPath(HilosPages.CHANGE_LOG_TABLE_HISTORY, {
-        tableId: 'product',
-        record: String(productId),
-      }),
-    )
-    const historyTrigger = page
-      .getByTestId(/^hilos-change-log-history-custom-trigger-.+-stock_units$/)
-      .filter({ hasText: insertTrigger })
-    const historyRow = page
-      .getByTestId(/^hilos-table-row-/)
-      .filter({ has: historyTrigger })
     const receiptButton = historyRow.getByTestId(
       /^hilos-change-log-history-receipt-/,
     )
     await expect(receiptButton).toHaveAccessibleName(/^Receipt #\d+$/)
     await receiptButton.click()
 
-    const detail = page.getByTestId('hilos-change-log-detail')
+    const detail = history.getByTestId('hilos-change-log-detail')
     const entry = detail.getByTestId(/^hilos-change-log-entry-\d+$/).filter({
-      has: page.getByText(`product #${productId}`, { exact: true }),
+      has: history.getByText(`product #${productId}`, { exact: true }),
     })
     await expect(
       entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-stock_units$/),
@@ -174,6 +210,6 @@ test('an admin traces a warehouse stock change from its trigger to the receipt',
     await expect(
       detail.getByText('product_stock_set_units', { exact: true }),
     ).toBeVisible()
-    await expectChangeLogValues(expect, page, 'stock_units', '0', '7')
+    await expectChangeLogValues(expect, history, 'stock_units', '0', '7')
   })
 })

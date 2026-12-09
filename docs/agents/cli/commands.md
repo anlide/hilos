@@ -641,7 +641,9 @@ read, or a nested transaction answers `Change log age did not receive an age req
 `Change log age could not read the current instant`, or that transaction's own text.
 Aged rows land in the journal's first partition, which takes every moment before its upper
 bound; the command runs no DDL, and ChangeLogPartitions::ensure() accepts the shape unchanged.
-nothing is announced: no journal screen has a live source.
+Nothing is announced: the command moves journal rows rather than writing a journaled table under
+a receipt, so the journal agent has nothing to publish, and an open Feed or table History shows
+the move only when it asks for a fresh window.
 
 ### Change log batch state command
 

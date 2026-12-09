@@ -4,24 +4,29 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Closure;
 use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
+use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
@@ -34,6 +39,9 @@ use Hilos\Database\ChangeLog\CustomTriggerHeader;
 use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\ChangeLog\Section\ChangeLogEntry as SectionChangeLogEntry;
+use Hilos\Database\ChangeLog\Section\ChangeLogFeedItemKind;
+use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Entity\Item\ChangeLogEntry;
@@ -52,11 +60,15 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
+use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tests\Fixtures\TriggerSourceState;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
+use Throwable;
 
 /** The journal reader's interest follows mounted metadata without reading persisted rows. */
 final class HilosChangeLogAgentTest extends TestCase
@@ -72,6 +84,10 @@ final class HilosChangeLogAgentTest extends TestCase
 
     private ?HilosDbContext $previousDb;
 
+    private ?SignalRouter $previousRouter;
+
+    private ?BrowserContext $previousBrowser;
+
     private ?EnvAccessor $previousEnv = null;
 
     /** @var string|false APP_ENV the suite runs under, put back so this file does not decide what the next one reads */
@@ -83,6 +99,10 @@ final class HilosChangeLogAgentTest extends TestCase
         parent::setUp();
         $this->previousDb = Hilos::$db;
         Hilos::$db = null;
+        $this->previousRouter = Hilos::$sr;
+        Hilos::$sr = null;
+        $this->previousBrowser = Hilos::$browser;
+        Hilos::$browser = null;
         $this->previousAppEnv = getenv('APP_ENV');
         $this->previousEnv = isset(Hilos::$env) ? Hilos::$env : null;
         putenv('APP_ENV=test');
@@ -95,6 +115,8 @@ final class HilosChangeLogAgentTest extends TestCase
         TruthSourceRegistry::unregisterAgent(ChangeLogReceiverAgent::AGENT_TYPE);
         SourceInterestRegistry::releaseConsumer(SourceConsumer::agent(ChangeLogReceiverAgent::AGENT_TYPE));
         Hilos::$db = $this->previousDb;
+        Hilos::$sr = $this->previousRouter;
+        Hilos::$browser = $this->previousBrowser;
         if ($this->previousEnv !== null) {
             Hilos::$env = $this->previousEnv;
         }
@@ -286,6 +308,362 @@ final class HilosChangeLogAgentTest extends TestCase
         ]], $agent->outgoing);
     }
 
+    public function testWithoutAnOpenWindowAWriteIsNotRememberedAndNoTickReadsTheJournal(): void
+    {
+        [$agent, $objects, $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([]);
+        $entries->expects(self::never())->method('receiptEntries');
+        ExecutionContext::run(new ExecutionFrame($agent->getId()), static fn () => $agent->onSignalDbSyncCreated(
+            new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: 'writer'),
+            'source', SignalConstants::DB_SYNC_CREATED,
+        ));
+
+        // A window opened after the write does not bring the unremembered receipt back.
+        $windows->acceptKeys = [HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer']];
+        $agent->onTick();
+        $agent->onTick();
+
+        self::assertSame([[41, 'writer']], $objects->writers);
+        self::assertSame([], $windows->published);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testInvalidReceiptsAndNonjournaledCollectionsAreNeverPublished(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $entries->expects(self::never())->method('receiptEntries');
+        foreach ([null, 0, -1] as $receiptId) {
+            $agent->onSignalDbSyncCreated(
+                new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: $receiptId, writerAgentId: 'writer'),
+                'source', SignalConstants::DB_SYNC_CREATED,
+            );
+        }
+        foreach (['unmounted', ...self::JOURNAL_READS, HilosDbContext::changeLogReceipts] as $key) {
+            $agent->onSignalDbSyncUpdated(
+                new DbSyncUpdatedSignalData($key, '7', [], receiptId: 41, writerAgentId: 'writer'),
+                'source', SignalConstants::DB_SYNC_UPDATED,
+            );
+        }
+        $agent->onTick();
+
+        self::assertSame([], $windows->published);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testATickWithoutAWriteReadsNothing(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $entries->expects(self::never())->method('receiptEntries');
+        $agent->onTick();
+        $agent->onTick();
+
+        self::assertSame([], $windows->published);
+    }
+
+    public function testManyWritesUnderOneReceiptPublishItOnceAtTheNextTick(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $entries->expects(self::once())->method('receiptEntries')
+            ->with(41, null, DbChangeLogEntries::MAX_WINDOW_ROWS)
+            ->willReturn($this->receiptRows(41, [501, 502, 503]));
+        ExecutionContext::run(new ExecutionFrame($agent->getId()), static function () use ($agent): void {
+            $agent->onSignalDbSyncCreated(
+                new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: 'writer'),
+                'source', SignalConstants::DB_SYNC_CREATED,
+            );
+            $agent->onSignalDbSyncUpdated(
+                new DbSyncUpdatedSignalData('project_journaled', '7', [], receiptId: 41, writerAgentId: 'writer'),
+                'source', SignalConstants::DB_SYNC_UPDATED,
+            );
+            // A write without its writer is not attributed, but the windows still show it.
+            $agent->onSignalDbSyncDeleted(
+                new DbSyncDeletedSignalData(HilosDbContext::users, '8', [], receiptId: 41, writerAgentId: null),
+                'source', SignalConstants::DB_SYNC_DELETED,
+            );
+        });
+        $agent->onTick();
+        $agent->onTick();
+
+        self::assertSame([
+            [HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'feed-viewer', HilosChangeLogFeedTable::TABLE],
+            [HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY, 'history-viewer', HilosChangeLogHistoryTable::TABLE],
+        ], $windows->published);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
+        self::assertSame([[501, 502, 503]], $windows->history);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testFeedWindowsShareOneReadOfTheRow(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['first-viewer', 'second-viewer']]);
+        $entries->expects(self::once())->method('receiptEntries')->willReturn($this->receiptRows(41, [501]));
+        $agent->onSignalDbSyncCreated(
+            new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: null),
+            'source', SignalConstants::DB_SYNC_CREATED,
+        );
+        $agent->onTick();
+
+        self::assertSame([
+            [HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'first-viewer', HilosChangeLogFeedTable::TABLE],
+            [HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'second-viewer', HilosChangeLogFeedTable::TABLE],
+        ], $windows->published);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
+    }
+
+    public function testHistoryWindowsOfOneTableShareOneBuild(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['first-viewer', 'second-viewer', 'other-table-viewer'],
+        ]);
+        $journaled = new TableQueryDTO(filter: [HilosChangeLogHistoryTable::FILTER_TABLE => ChangeLogReadProjectEntity::_table]);
+        $windows->queries = [
+            'first-viewer' => $journaled,
+            'second-viewer' => $journaled,
+            'other-table-viewer' => new TableQueryDTO(filter: [HilosChangeLogHistoryTable::FILTER_TABLE => 'bot']),
+        ];
+        $entries->expects(self::once())->method('receiptEntries')->willReturn($this->receiptRows(41, [501, 502]));
+        $this->write($agent, 41);
+        $agent->onTick();
+
+        self::assertSame([[501, 502], [501, 502]], $windows->history);
+        self::assertCount(3, $windows->built);
+    }
+
+    public function testALaterWriteUnderAPublishedReceiptReadsOnlyItsNewRowsAndUpdatesTheFeedRow(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $reads = [];
+        $entries->expects(self::exactly(2))->method('receiptEntries')
+            ->willReturnCallback(function (int $receiptId, ?int $afterEntryId) use (&$reads): ChangeLogReadCollection {
+                $reads[] = [$receiptId, $afterEntryId];
+                return $this->receiptRows($receiptId, $afterEntryId === null ? [501, 502] : [503]);
+            });
+        foreach (['7', '8'] as $key) {
+            $agent->onSignalDbSyncUpdated(
+                new DbSyncUpdatedSignalData(HilosDbContext::users, $key, [], receiptId: 41, writerAgentId: null),
+                'source', SignalConstants::DB_SYNC_UPDATED,
+            );
+            $agent->onTick();
+        }
+
+        self::assertSame([[41, null], [41, 502]], $reads);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true], [ChangeLogFeedItemKind::RECEIPT, 41, false]], $windows->feed);
+        self::assertSame([[501, 502], [503]], $windows->history);
+    }
+
+    public function testAFullPortionIsFollowedWithinTheSameTick(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer']]);
+        $portion = range(1, DbChangeLogEntries::MAX_WINDOW_ROWS);
+        $reads = [];
+        $entries->expects(self::exactly(2))->method('receiptEntries')
+            ->willReturnCallback(function (int $receiptId, ?int $afterEntryId) use (&$reads, $portion): ChangeLogReadCollection {
+                $reads[] = $afterEntryId;
+                return $this->receiptRows($receiptId, $afterEntryId === null ? $portion : [count($portion) + 1]);
+            });
+        $agent->onSignalDbSyncCreated(
+            new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: null),
+            'source', SignalConstants::DB_SYNC_CREATED,
+        );
+        $agent->onTick();
+        self::assertSame([null, count($portion)], $reads);
+        $agent->onTick();
+
+        self::assertSame([null, count($portion)], $reads);
+        self::assertSame([[...$portion, count($portion) + 1]], $windows->history);
+    }
+
+    public function testAFailedPublicationIsLoggedAfterAttributionAndRowDelivery(): void
+    {
+        $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer']]);
+        [$agent, $objects] = $this->forwardCustomTriggerRows(
+            ChangeLogReadOwnerApp::class,
+            [[ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update']],
+            journalFailure: new DatabaseException('journal read failed'),
+        );
+        $agent->onTick();
+
+        self::assertSame([[41, 'business-writer']], $objects->writers);
+        self::assertEquals([[
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+            new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [[7, '001']], []),
+        ]], $agent->outgoing);
+        self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
+    }
+
+    public function testAFailedReadFreezesEveryWindowThroughItsDoorAndIsNotRemembered(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer', 'other-history-viewer'],
+        ]);
+        $journaled = new TableQueryDTO(filter: [HilosChangeLogHistoryTable::FILTER_TABLE => ChangeLogReadProjectEntity::_table]);
+        $windows->queries = ['history-viewer' => $journaled, 'other-history-viewer' => $journaled];
+        $reads = [];
+        $entries->expects(self::exactly(2))->method('receiptEntries')
+            ->willReturnCallback(function (int $receiptId, ?int $afterEntryId) use (&$reads): ChangeLogReadCollection {
+                $reads[] = $afterEntryId;
+                if (count($reads) === 1) {
+                    throw new DatabaseException('journal read failed');
+                }
+                return $this->receiptRows($receiptId, [501]);
+            });
+        $this->write($agent, 41);
+        $agent->onTick();
+
+        self::assertSame([
+            ['feed-viewer', 'journal read failed'],
+            ['history-viewer', 'journal read failed'],
+            ['other-history-viewer', 'journal read failed'],
+        ], $windows->frozen);
+        self::assertSame([], $windows->feed);
+        self::assertSame([], $windows->history);
+        self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
+
+        // Nothing was remembered: the next write reads the receipt from its start, and its row is still new.
+        $this->write($agent, 41);
+        $agent->onTick();
+
+        self::assertSame([null, null], $reads);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
+        self::assertSame([[501]], $windows->history);
+    }
+
+    public function testAnEmptyReadPastAGoneCursorReadsTheReceiptAgainFromItsStart(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $reads = [];
+        $entries->expects(self::exactly(3))->method('receiptEntries')
+            ->willReturnCallback(function (int $receiptId, ?int $afterEntryId) use (&$reads): ChangeLogReadCollection {
+                $reads[] = $afterEntryId;
+                return $this->receiptRows($receiptId, match (count($reads)) {
+                    1 => [501, 502],
+                    2 => [],
+                    default => [503],
+                });
+            });
+        $entries->expects(self::once())->method('sectionEntriesByIds')->with([502], false)
+            ->willReturn(ChangeLogReadCollection::fromArray([]));
+        $this->write($agent, 41);
+        $agent->onTick();
+        $this->write($agent, 41);
+        $agent->onTick();
+
+        self::assertSame([null, 502, null], $reads);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true], [ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
+        self::assertSame([[501, 502], [503]], $windows->history);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testAnEmptyReadPastAStandingCursorPublishesNothingAndKeepsTheReceipt(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer']]);
+        $reads = [];
+        $entries->expects(self::exactly(3))->method('receiptEntries')
+            ->willReturnCallback(function (int $receiptId, ?int $afterEntryId) use (&$reads): ChangeLogReadCollection {
+                $reads[] = $afterEntryId;
+                return $this->receiptRows($receiptId, match (count($reads)) {
+                    1 => [501],
+                    2 => [],
+                    default => [502],
+                });
+            });
+        $entries->expects(self::once())->method('sectionEntriesByIds')->with([501], false)
+            ->willReturn(ChangeLogReadCollection::fromArray([501 => $this->receiptRows(41, [501])->first()]));
+        // A write of noisy columns alone leaves no journal row; the next write under the receipt is no new row to the feed.
+        foreach (range(1, 3) as $tick) {
+            $this->write($agent, 41);
+            $agent->onTick();
+        }
+
+        self::assertSame([null, 501, 501], $reads);
+        self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true], [ChangeLogFeedItemKind::RECEIPT, 41, false]], $windows->feed);
+    }
+
+    public function testAReceiptPastOnePortionIsPublishedWholeAsADeclaredLongStep(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        $declared = [];
+        $agent->bindLongOperation(static function (string $what, float $seconds) use (&$declared): void {
+            $declared[] = $what;
+        });
+        $portion = range(1, DbChangeLogEntries::MAX_WINDOW_ROWS);
+        $entries->method('receiptEntries')->willReturnCallback(
+            fn (int $receiptId, ?int $afterEntryId): ChangeLogReadCollection => $this->receiptRows($receiptId, match ($afterEntryId) {
+                null => $receiptId === 41 ? $portion : [1],
+                count($portion) => [count($portion) + 1],
+                default => [],
+            }),
+        );
+        $this->write($agent, 42);
+        $agent->onTick();
+        self::assertSame([], $declared);
+
+        $this->write($agent, 41);
+        $agent->onTick();
+
+        self::assertSame(['publish journal receipt 41 to live windows'], $declared);
+        self::assertSame([
+            [ChangeLogFeedItemKind::RECEIPT, 42, true],
+            [ChangeLogFeedItemKind::RECEIPT, 41, true],
+        ], $windows->feed);
+        self::assertSame([[1], [...$portion, count($portion) + 1]], $windows->history);
+        self::assertSame([], $windows->frozen);
+        self::assertSame([], $agent->errors);
+    }
+
+    public function testAFeedWindowCutToOneTableIsToldTheReceiptIsNewWhenALaterWriteFirstTouchesThatTable(): void
+    {
+        [$agent, , $entries] = $this->windowReceiver();
+        $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['all-viewer', 'bot-viewer']]);
+        $windows->queries['bot-viewer'] = new TableQueryDTO(filter: [HilosChangeLogFeedTable::FILTER_TABLE => 'bot']);
+        $portions = [[501, 'setting'], [502, 'bot'], [503, 'bot']];
+        $entries->method('receiptEntries')->willReturnCallback(
+            function (int $receiptId, ?int $afterEntryId) use (&$portions): ChangeLogReadCollection {
+                [$id, $table] = array_shift($portions);
+                return $this->receiptRows($receiptId, [$id], $table);
+            },
+        );
+        foreach (range(1, 3) as $tick) {
+            $this->write($agent, 41);
+            $agent->onTick();
+        }
+
+        $created = [[ChangeLogFeedItemKind::RECEIPT, 41, true]];
+        $updated = [[ChangeLogFeedItemKind::RECEIPT, 41, false]];
+        self::assertSame([$created, $updated, $updated], $windows->built['all-viewer']);
+        self::assertSame([$created, $created, $updated], $windows->built['bot-viewer']);
+    }
+
     public function testTheRequestReachesAgeForTestAndTheReplyCarriesTheReceipts(): void
     {
         $monthsAgo = 2;
@@ -384,6 +762,7 @@ final class HilosChangeLogAgentTest extends TestCase
      * @param list<array{record_key: list<int|string>, mutation_type: string}> $touches Receipt rows for the affected table
      * @param ?string $writerAgentId Original writer carried by the trigger frame
      * @param ?DatabaseException $failure Failure returned by the writer update
+     * @param ?DatabaseException $journalFailure Failure returned by the live windows' journal read
      * @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Agent and recording ORM door
      */
     private function forwardCustomTriggerRows(
@@ -391,6 +770,7 @@ final class HilosChangeLogAgentTest extends TestCase
         array $touches,
         ?string $writerAgentId = 'business-writer',
         ?DatabaseException $failure = null,
+        ?DatabaseException $journalFailure = null,
     ): array {
         $triggerSource = new TriggerSourceState();
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');
@@ -413,6 +793,9 @@ final class HilosChangeLogAgentTest extends TestCase
                 DbChangeLogEntries::HAS_TARGET_ENTRIES => $touches !== [],
                 DbChangeLogEntries::ROWS_BY_TABLE => $touches === [] ? [] : [ChangeLogReadProjectEntity::_table => $touches],
             ]);
+        if ($journalFailure !== null) {
+            $entries->method('receiptEntries')->willThrowException($journalFailure);
+        }
         $db = $this->createStub(HilosDbContext::class);
         $db->method('__get')->willReturnMap([
             [HilosDbContext::changeLogEntries, $entries],
@@ -505,6 +888,95 @@ final class HilosChangeLogAgentTest extends TestCase
             ->modify('-' . $monthsAgo . ' months');
     }
 
+    /** @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects, DbChangeLogEntries&MockObject} Agent, ORM door and journal reads */
+    private function windowReceiver(): array
+    {
+        [$agent, $objects] = $this->receiver();
+        $entries = $this->createMock(DbChangeLogEntries::class);
+        $context = Hilos::$db;
+        self::assertInstanceOf(ChangeLogReadMetadataContext::class, $context);
+        $context->mountEntries($entries);
+
+        return [$agent, $objects, $entries];
+    }
+
+    /**
+     * Serves the pages from a router stub and records every publication, building it against table doubles.
+     *
+     * @param array<string, list<string>> $acceptKeys Connections per page this worker serves
+     * @return ChangeLogLiveWindowsRecorder Open pages, publications and what each build read
+     */
+    private function openWindows(array $acceptKeys): ChangeLogLiveWindowsRecorder
+    {
+        $windows = new ChangeLogLiveWindowsRecorder();
+        $windows->acceptKeys = $acceptKeys;
+        $router = $this->createStub(SignalRouter::class);
+        $router->method('getAcceptKeysForPage')
+            ->willReturnCallback(static fn (string $page): array => $windows->acceptKeys[$page] ?? []);
+        Hilos::$sr = $router;
+
+        $feed = $this->createStub(HilosChangeLogFeedTable::class);
+        $feed->method('publicationMutations')->willReturnCallback(
+            static function (ChangeLogFeedItemKind $kind, int $id, bool $first) use ($windows): array {
+                $windows->feed[] = [$kind, $id, $first];
+                return [[$kind, $id, $first]];
+            },
+        );
+        $history = $this->createStub(HilosChangeLogHistoryTable::class);
+        $history->method('publicationMutations')->willReturnCallback(
+            static function (array $entryIds) use ($windows): array {
+                $windows->history[] = $entryIds;
+                return [];
+            },
+        );
+        $browser = $this->createStub(BrowserContext::class);
+        $browser->method('publishTableMutations')->willReturnCallback(
+            static function (string $page, string $acceptKey, string $tableKey, Closure $build) use ($windows, $feed, $history): void {
+                $windows->published[] = [$page, $acceptKey, $tableKey];
+                // The door freezes the window its build failed for, and nothing leaves it.
+                try {
+                    $windows->built[$acceptKey][] = $build(
+                        $tableKey === HilosChangeLogFeedTable::TABLE ? $feed : $history,
+                        $windows->queries[$acceptKey] ?? new TableQueryDTO(),
+                    );
+                } catch (Throwable $failure) {
+                    $windows->frozen[] = [$acceptKey, $failure->getMessage()];
+                }
+            },
+        );
+        Hilos::$browser = $browser;
+
+        return $windows;
+    }
+
+    /**
+     * @param int $receiptId Receipt the rows were written under
+     * @param list<int> $entryIds Journal row numbers in source order
+     * @param string $table Journaled table the rows changed
+     * @return ChangeLogReadCollection<SectionChangeLogEntry> One portion of the receipt's rows
+     */
+    private function receiptRows(int $receiptId, array $entryIds, string $table = ChangeLogReadProjectEntity::_table): ChangeLogReadCollection
+    {
+        return ChangeLogReadCollection::fromArray(array_map(
+            static fn (int $id): SectionChangeLogEntry => new SectionChangeLogEntry(
+                $id, 1789473600000, $receiptId, $table, [7], 'update', [],
+            ),
+            $entryIds,
+        ));
+    }
+
+    /**
+     * @param ChangeLogReceiverAgent $agent Journal agent
+     * @param int $receiptId Receipt of the committed write
+     */
+    private function write(ChangeLogReceiverAgent $agent, int $receiptId): void
+    {
+        $agent->onSignalDbSyncUpdated(
+            new DbSyncUpdatedSignalData(HilosDbContext::users, '7', [], receiptId: $receiptId, writerAgentId: null),
+            'source', SignalConstants::DB_SYNC_UPDATED,
+        );
+    }
+
     /** @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Real agent and recording ORM door */
     private function receiver(): array
     {
@@ -567,6 +1039,37 @@ final class ChangeLogReadMetadataContext extends HilosDbContext
     {
         $this->_dbItemCollections[self::changeLogReceipts] = $receipts;
     }
+
+    /** @param DbChangeLogEntries $entries Journal reads the live windows make */
+    public function mountEntries(DbChangeLogEntries $entries): void
+    {
+        $this->_dbItemCollections[self::changeLogEntries] = $entries;
+    }
+}
+
+/** What the journal agent's live windows published, and what each publication read for its rows. */
+final class ChangeLogLiveWindowsRecorder
+{
+    /** @var array<string, list<string>> Connections per page the worker serves; a test may open a page later */
+    public array $acceptKeys = [];
+
+    /** @var list<array{string, string, string}> Page, connection and table of every publication */
+    public array $published = [];
+
+    /** @var list<array{ChangeLogFeedItemKind, int, bool}> Every feed row a publication read */
+    public array $feed = [];
+
+    /** @var list<list<int>> Journal rows every history publication read */
+    public array $history = [];
+
+    /** @var array<string, TableQueryDTO> Window query per connection; a connection without one shows the whole set */
+    public array $queries = [];
+
+    /** @var array<string, list<list<mixed>>> What each build gave its window, per connection */
+    public array $built = [];
+
+    /** @var list<array{string, string}> Connection and failure of every window the door froze */
+    public array $frozen = [];
 }
 
 final class ChangeLogReadProjectEntity extends Entity
