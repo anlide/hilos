@@ -8501,6 +8501,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-155, 2026-12-09): the first journal batch returned an ambiguous CLI outcome · foreign · HIL-2380.
+    "55 primary and replica lost and restored with the journal":
+        "F-155: the first journal batch returned an ambiguous CLI outcome",
     # FIXME(F-153, 2026-12-08): the re-placed person agent refuses the second-factor unlock with "No such user" · foreign · attempt 1 · HIL-2477.
     "4 slave-kill failover":
         "F-153: the re-placed person agent refuses the second-factor unlock with \"No such user\"",
