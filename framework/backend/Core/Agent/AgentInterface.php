@@ -100,7 +100,7 @@ interface AgentInterface
      *
      * Delivered on the initiator node after {@see AbstractAgent::requestProtectedModeEnable()} and
      * every node has frozen: the initiator may now run its destructive operation. Never called on a
-     * non-initiator agent.
+     * non-initiator agent. An explicit outcome recipient replaces this hook.
      *
      * @throws HilosException Whatever the concrete agent's protected operation raises
      * @throws InvalidArgumentException Whatever the concrete agent's protected operation raises from SPL
@@ -111,7 +111,7 @@ interface AgentInterface
      * Called on the initiator agent when its protected operation request is refused.
      *
      * Delivered on the initiator node after {@see AbstractAgent::requestProtectedModeEnable()}
-     * when the node or cluster cannot grant the requested freeze or re-entry.
+     * when the freeze could not be confirmed, unless an explicit outcome recipient was supplied.
      *
      * @param string $reason Human-readable operator-facing refusal message
      * @throws HilosException Whatever the concrete agent's refusal handling raises

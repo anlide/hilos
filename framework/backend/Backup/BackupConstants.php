@@ -21,6 +21,9 @@ use Hilos\Runtime\State\Item\RestoreRuntime;
  */
 final class BackupConstants
 {
+    /** Prefix of the terminal failure recorded when no import child ran. */
+    public const string RESTORE_IMPORT_NOT_STARTED = 'Import did not start.';
+
     /** CLI command name the supervisor spawns; the project registers a command under this name. */
     public const string RUN_COMMAND = 'backup:run';
 

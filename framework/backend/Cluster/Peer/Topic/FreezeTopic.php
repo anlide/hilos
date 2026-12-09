@@ -227,7 +227,7 @@ final class FreezeTopic
         return $this->publish(new FreezeChange(FreezeChange::KIND_APPLIED, $applied));
     }
 
-    /** @param VerifierCircleSnapshot $snapshot Photograph retained by a waiting broadcast */
+    /** @param VerifierCircleSnapshot $snapshot Photograph owned by the freeze delivery path */
     public function retainCircle(VerifierCircleSnapshot $snapshot): void
     {
         if ($this->deferRelease !== null) {

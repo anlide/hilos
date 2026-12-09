@@ -61,6 +61,7 @@ final class RandomSourceRule implements CodeStyleRule
         'Cluster/Peer/PeerServer.php',
         'Cluster/Peer/Topic/FreezeGeneration.php',
         'Cluster/Placement/ClusterPlacement.php',
+        'Core/Agent/AbstractAgent.php',
         'Core/Agent/Hilos/AbstractHilosSuperfanAgent.php',
         'Core/Analytics/AnalyticsCollector.php',
         'Core/Analytics/AnalyticsJournalDirectory.php',

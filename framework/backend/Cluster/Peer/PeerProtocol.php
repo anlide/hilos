@@ -68,11 +68,13 @@ namespace Hilos\Cluster\Peer;
  * 47 — hosted agents and the leader's placement view use versioned topics with exact-session resync.
  *      Place and Stop statuses travel as nested request replies (HIL-2375).
  * 48 — marked control carries the terminal RT prefix it requires on receipt (HIL-2383).
+ * 49 — protected-mode enable and disable are numbered requests, with ready nested in the enable outcome (HIL-2381).
+ *      Enable can condition a legacy repeat on the closed generation observed by the caller.
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 48;
+    public const int VERSION = 49;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

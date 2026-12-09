@@ -442,6 +442,11 @@ final class RtSnapshotImport
                 $this->collectionKey, $receivedMarks ?? $this->stale, preservesFreshness: $receivedMarks === null && !$this->scope->isWhole(),
             );
         } else {
+            if ($this->collectionKey === ProtectedModeRuntime::RT_ITEM && $receivedMarks !== null && $this->draft === null) {
+                $this->close(RtSnapshotStatus::Refused);
+
+                return;
+            }
             $this->publishItem();
             if ($receivedMarks !== null) {
                 RtStaleness::install($this->collectionKey, $receivedMarks);

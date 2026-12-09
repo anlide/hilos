@@ -34,16 +34,12 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
@@ -747,9 +743,7 @@ final class PeerLink extends AbstractClient
         }
         $keys = self::agentIdsOf($frame);
         $placement = $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO;
-        $followsPlacement = $placement || $frame instanceof PeerAgentRestartDTO
-            || $frame instanceof PeerProtectedModePassDTO || $frame instanceof PeerProtectedModeAdmitDTO
-            || $frame instanceof PeerProtectedModeCircleDTO;
+        $followsPlacement = $placement || $frame instanceof PeerAgentRestartDTO;
         if ($keys === [] && !$followsPlacement) {
             return $write();
         }
@@ -1978,10 +1972,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerConnectionDropDTO => $this->onConnectionDrop($frame),
             $frame instanceof PeerGroupLeaveAllDTO => $this->onGroupLeaveAll($frame),
             $frame instanceof PeerHttpReplyDTO => $this->onHttpReply($frame),
-            $frame instanceof PeerProtectedModeEnableDTO => $this->onProtectedModeEnable($frame),
-            $frame instanceof PeerProtectedModeReadyDTO => $this->onProtectedModeReady($frame),
-            $frame instanceof PeerProtectedModeRefusedDTO => $this->onProtectedModeRefused($frame),
-            $frame instanceof PeerProtectedModeDisableDTO => $this->onProtectedModeDisable($frame),
             $frame instanceof PeerProtectedModeNodeReportDTO => $this->onProtectedModeNodeReport($frame),
             $frame instanceof PeerDbReHydrateDTO => $this->onDbReHydrate($frame),
             $frame instanceof PeerDbReHydratedDTO => $this->onDbReHydrated($frame),
@@ -2302,59 +2292,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('group leave-all');
         $this->server->onGroupLeaveAllReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode enable request to the server for the leader to act on.
-     *
-     * @param PeerProtectedModeEnableDTO $frame Incoming protected-mode enable frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    private function onProtectedModeEnable(PeerProtectedModeEnableDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode enable');
-        $this->server->onProtectedModeEnableReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode ready confirmation to the server for the initiator to act on.
-     *
-     * @param PeerProtectedModeReadyDTO $frame Incoming protected-mode ready frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onProtectedModeReady(PeerProtectedModeReadyDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode ready');
-        $this->server->onProtectedModeReadyReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode refused notice to the server for the initiator to act on.
-     *
-     * @param PeerProtectedModeRefusedDTO $frame Incoming protected-mode refused frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EnvException When current leadership cannot be read
-     */
-    private function onProtectedModeRefused(PeerProtectedModeRefusedDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode refused');
-        $this->server->onProtectedModeRefusedReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode disable request to the server for the leader to act on.
-     *
-     * @param PeerProtectedModeDisableDTO $frame Incoming protected-mode disable frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws EnvException When current leadership cannot be read
-     */
-    private function onProtectedModeDisable(PeerProtectedModeDisableDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode disable');
-        $this->server->onProtectedModeDisableReceived($this, $frame);
     }
 
     /**

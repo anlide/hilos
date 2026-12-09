@@ -117,7 +117,7 @@ final class ClusterContext
     /** @var ?ClusterClock Clock exchanges registered by the peer transport; null off-cluster */
     private ?ClusterClock $clock = null;
 
-    /** @var ?ProtectedModeInitiatorRelay Local relay of the leader's ready/refusal to the initiator agent, registered by the daemon at start. */
+    /** @var ?ProtectedModeInitiatorRelay Observer of direct switch calls without an originating IPC request. */
     private ?ProtectedModeInitiatorRelay $protectedModeInitiatorRelay = null;
 
     /** @var ?ProtectedModeAgentFreezer Local port that stops this node's agents during the freeze, registered by the daemon at start. */
@@ -635,12 +635,9 @@ final class ClusterContext
     }
 
     /**
-     * Registers the local relay used to deliver the leader's ready to the initiator agent.
+     * Registers a local observer for direct switch calls without a numbered request.
      *
-     * The daemon registers its worker server here at start so the protected-mode executor can
-     * address the worker hosting the initiator agent. Symmetric to {@see registerAgentSignalSink()}.
-     *
-     * @param ProtectedModeInitiatorRelay $relay Local initiator relay for the initiator agent
+     * @param ProtectedModeInitiatorRelay $relay Observer of direct enable results
      */
     public function registerProtectedModeInitiatorRelay(ProtectedModeInitiatorRelay $relay): void
     {
@@ -661,7 +658,7 @@ final class ClusterContext
      * Registers the local port used to stop this node's agents while protected mode holds.
      *
      * The daemon registers its worker server here at start so the protected-mode executor can
-     * stop every hosted agent except the initiator. Symmetric to {@see registerProtectedModeInitiatorRelay()}.
+     * stop every hosted agent except the initiator.
      *
      * @param ProtectedModeAgentFreezer $freezer Local agent-freezer for the protected-mode freeze
      */

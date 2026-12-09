@@ -7,6 +7,8 @@ namespace Hilos\Tests\Unit;
 use Closure;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupRunKind;
+use Hilos\Backup\Agent\DTO\BackupRestoreProgressSignalData;
+use Hilos\Backup\Agent\DTO\BackupRestoreSignalData;
 use Hilos\Backup\BackupConstants;
 use Hilos\Backup\BackupJournalArchiveFileStatus;
 use Hilos\Backup\BackupJournalArchiveMeta;
@@ -20,15 +22,22 @@ use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\RestoreEnvDecision;
 use Hilos\Backup\RestorePhase;
+use Hilos\Backup\RestoreReleaseGate;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\Topic\FreezeGeneration;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Feature\Definition\BackupFeature;
 use Hilos\Core\Process;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Database\ChangeLog\Archive\ChangeLogBatchState;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
@@ -40,9 +49,17 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\FsPath;
 use Hilos\Hilos;
 use Hilos\Notification\DeferredNotificationQueue;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
 use Hilos\Runtime\State\Item\BackupRuntime as StateBackupRuntime;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
@@ -51,10 +68,14 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AdminAudience;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RuntimeException;
 
 /**
@@ -112,6 +133,8 @@ final class BackupAgentRestoreBarrierTest extends TestCase
 
     protected function tearDown(): void
     {
+        RtOrdinaryAdmission::reset();
+        RtStaleness::reset();
         RtTruthSourceRegistry::unregisterDaemon(StateBackupRuntime::RT_ITEM);
         RtTruthSourceRegistry::unregisterDaemon(StateRestoreRuntime::RT_ITEM);
         Hilos::$rt = null;
@@ -150,9 +173,14 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         );
 
         $agent->onSignalCommand(new CommandRequestDTO('open', CliCommands::BACKUP_TEST_FREEZE_OPEN, []), '', '');
-        $this->assertSame([SignalTypeConstants::PROTECTED_MODE_DISABLE], $this->queuedSignalTypes());
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $signal?->signalType->getType());
+        $request = $agent->takeProtectedModeRequest($signal->data);
+        $this->assertNotNull($request);
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
         $agent->onTick();
+        $this->assertSame([], $this->queuedSignalTypes());
+        $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $this->assertSame(
             StateProtectedModeRuntime::PHASE_INACTIVE,
             $this->driveReply()->payload[ProtectedModeCommandConstants::FIELD_PHASE],
@@ -173,7 +201,29 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $this->assertFalse($this->restoreRow()->running);
     }
 
-    public function testBusyBackupAndRestoreRefuseTheDriverAndRealReadyStillReachesRestore(): void
+    public function testTheBackupDriverReportsItsReleaseRefusalAfterAnotherOpen(): void
+    {
+        $agent = new BackupAgent();
+        $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING);
+        $agent->onSignalCommand(new CommandRequestDTO('open', CliCommands::BACKUP_TEST_FREEZE_OPEN, []), '', '');
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $signal?->signalType->getType());
+        $request = $agent->takeProtectedModeRequest($signal->data);
+        $this->assertNotNull($request);
+
+        $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $agent->onTick();
+        $this->assertSame([], $this->queuedSignalTypes());
+        $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Refused,
+            new DeliveryRefusal(DeliveryRefusalReason::FreezeMismatch)));
+
+        $reply = $this->driveReply(CommandConstants::STATUS_ERROR);
+        $this->assertSame('open', $reply->correlationId);
+        $this->assertSame('The freeze owner, attempt or generation no longer matches the requested release',
+            $reply->payload[CommandConstants::FIELD_MESSAGE]);
+    }
+
+    public function testBusyBackupAndRestoreRefuseTheDriver(): void
     {
         $agent = new BackupAgent();
         $setChild = Closure::bind(
@@ -198,20 +248,6 @@ final class BackupAgentRestoreBarrierTest extends TestCase
             );
             $this->assertSame($before, $this->restoreInternals($busyAgent));
         }
-
-        // Stop the real-ready path before it can construct a Process. Reaching this read and
-        // entering rehydration distinguish restore dispatch from a swallowed test-driver ready.
-        $environment = $this->createMock(EnvAccessor::class);
-        $environment->expects($this->once())->method('offsetGet')->with(EnvConstants::BACKUP_CLI_ENTRY)
-            ->willThrowException(new EnvException('unit refusal before child construction'));
-        Hilos::$env = $environment;
-        $restore->onProtectedModeReady();
-
-        $this->assertSame(RestorePhase::REHYDRATING->value, $this->restoreRow()->phase);
-        $this->assertFalse($this->restoreRow()->databaseTouched);
-        $this->assertContains(SignalTypeConstants::DB_REHYDRATE, $this->queuedSignalTypes());
-        $restore->onProtectedModeReady();
-        $this->assertSame([], $this->queuedSignalTypes());
     }
 
     public function testASucceededChildAnnouncesTheSwapInsteadOfFinishingTheRun(): void
@@ -381,38 +417,7 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         RtTruthSourceRegistry::registerDaemon(StateBackupHistory::RT_COLLECTION);
 
         try {
-            Hilos::$env = new class ($root) extends EnvAccessor {
-                /**
-                 * @param string $root Directory holding the notice queue
-                 */
-                public function __construct(private readonly string $root)
-                {
-                    parent::__construct();
-                }
-
-                /**
-                 * @return array<string, array<string, mixed>> Framework catalog with the fixture's CLI entry
-                 */
-                protected function getCatalog(): array
-                {
-                    return parent::getCatalog() + [
-                        EnvConstants::BACKUP_CLI_ENTRY->name => [EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_STRING],
-                    ];
-                }
-
-                /**
-                 * @param string $key Environment variable name
-                 * @return mixed Fixture override or normal environment value
-                 */
-                public function effectiveValueFor(string $key): mixed
-                {
-                    return match ($key) {
-                        EnvConstants::BACKUP_DIR->name => $this->root,
-                        EnvConstants::BACKUP_CLI_ENTRY->name => '/app/cli.php',
-                        default => parent::effectiveValueFor($key),
-                    };
-                }
-            };
+            Hilos::$env = new BackupAgentRestoreBarrierTestEnv($root);
             BackupAgentRestoreBarrierTestHilos::initBrowser();
             new BackupFeature()->mount(Hilos::$rt);
             $journalArchive = new BackupJournalArchiveMeta([
@@ -567,6 +572,202 @@ final class BackupAgentRestoreBarrierTest extends TestCase
         $this->assertFalse($this->restoreRow()->rehydrateComplete);
     }
 
+    public function testTheRestoreLaunchDeadlineEndsTheRunWithoutRehydrating(): void
+    {
+        Hilos::$env = new BackupAgentRestoreBarrierTestEnv();
+        $agent = new BackupAgent();
+        [$enable, $request] = $this->requestRestore($agent);
+        $this->rewindRun($agent, admittedSecondsAgo: 61.0, spawnedSecondsAgo: 0.0);
+        $ready = new ProtectedModeRequestOutcome(DeliveryOutcome::Done);
+        $agent->deliverProtectedModeOutcome($request, $ready);
+
+        $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
+        $this->assertFalse($this->restoreRow()->databaseTouched);
+        $this->assertFalse($this->restoreRow()->running);
+        $failure = $this->restoreRow()->failureReason;
+        $this->assertStringContainsString('Import did not start. The restore launch deadline elapsed.', $failure);
+        $this->assertStringContainsString('Check the current maintenance state.', $failure);
+        $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
+
+        $agent->onTick();
+        $this->assertSame([], $this->queuedSignalTypes());
+
+        // A live target can arrive after the reply. A replacement agent has no cleanup to send.
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, $enable);
+        new BackupAgent()->onTick();
+        $this->assertSame([], $this->queuedSignalTypes());
+        $agent->onTick();
+        $release = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $release);
+        $this->assertSame(ProtectedModeDisableSignalData::RELEASE_ATTEMPT, $release->releaseMode);
+        $this->assertSame($enable->freezeAttemptId, $release->expectedFreezeAttemptId);
+        $this->assertNull($release->expectedFreezeId);
+        $releaseRequest = $agent->takeProtectedModeRequest($release);
+        $this->assertNotNull($releaseRequest);
+        $this->expectOutputRegex('/Restore ' . preg_quote(self::BACKUP_ID, '/') . ' \(attempt '
+            . preg_quote($enable->freezeAttemptId, '/') . '\): Check the current maintenance state\./');
+        $agent->deliverProtectedModeOutcome($releaseRequest, new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+        $agent->onStop();
+        $agent->onTick();
+        $this->assertSame([], $this->queuedSignalTypes());
+        $this->assertSame($failure, $this->restoreRow()->failureReason);
+    }
+
+    public function testAnUnknownEntryReleasesItsInstalledClusterFreezeOnce(): void
+    {
+        $root = sys_get_temp_dir() . '/hilos-restore-cleanup-' . uniqid();
+        FsPath::ensureDirectory($root);
+        try {
+            Hilos::$env = new BackupAgentRestoreBarrierTestEnv($root, clusterEnabled: true);
+            BackupAgentRestoreBarrierTestHilos::initBrowser();
+            $agent = new BackupAgent();
+            [$enable, $request] = $this->requestRestore($agent);
+            $generation = new FreezeGeneration()->nextId();
+            $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVATING, $enable, $generation);
+            RtStaleness::mark(StateProtectedModeRuntime::RT_ITEM, [StateProtectedModeRuntime::ID], microtime(true));
+
+            $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown));
+            $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
+            $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
+            $this->assertFalse($this->restoreRow()->running);
+            $this->assertFalse($this->restoreRow()->databaseTouched);
+            $failure = $this->restoreRow()->failureReason;
+            $this->assertStringContainsString('Import did not start.', $failure);
+            $this->assertStringContainsString('Check the current maintenance state', $failure);
+
+            $batch = DeferredNotificationQueue::take();
+            $this->assertNotNull($batch);
+            $this->assertCount(1, $batch->drafts);
+            $this->assertSame(7, $batch->drafts[0]->userId);
+            $this->assertSame(BackupNotificationType::RESTORE_FAILED, $batch->drafts[0]->type);
+            $this->assertSame(BackupScope::FULL->value, $batch->drafts[0]->data[BackupConstants::FIELD_SCOPE]);
+            $this->assertStringContainsString('Import did not start.', $batch->drafts[0]->body);
+            DeferredNotificationQueue::release($batch->batch);
+
+            $agent->onTick();
+            $this->assertSame([], $this->queuedSignalTypes());
+            RtStaleness::clear(StateProtectedModeRuntime::RT_ITEM, [StateProtectedModeRuntime::ID]);
+            $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE);
+            $agent->onTick();
+            $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVATING);
+            $agent->onTick();
+            $this->assertSame([], $this->queuedSignalTypes());
+
+            $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVATING, $enable, $generation);
+            $agent->onSignalRtSyncUpdated(new RtSyncUpdatedSignalData(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::ID, []),
+                '', '');
+            $release = Hilos::$sr->getNextQueuedSignal()?->data;
+            $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $release);
+            $this->assertSame($enable->freezeAttemptId, $release->expectedFreezeAttemptId);
+            $this->assertSame($generation, $release->expectedFreezeId);
+            $this->assertSame(ProtectedModeDisableSignalData::RELEASE_ATTEMPT, $release->releaseMode);
+            $releaseRequest = $agent->takeProtectedModeRequest($release);
+            $this->assertNotNull($releaseRequest);
+            $this->expectOutputRegex('/Restore ' . preg_quote(self::BACKUP_ID, '/') . ' \(attempt '
+                . preg_quote($enable->freezeAttemptId, '/') . '\): maintenance release accepted/');
+            $agent->deliverProtectedModeOutcome($releaseRequest, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+            $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown));
+            $agent->onTick();
+            $this->assertSame([], $this->queuedSignalTypes());
+            $this->assertSame($failure, $this->restoreRow()->failureReason);
+            $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+        } finally {
+            Hilos::initBrowser();
+            Hilos::resetBrowser();
+            foreach (glob($root . '/' . DeferredNotificationQueue::FILE_NAME . '*') ?: [] as $leftover) {
+                FsPath::delete($leftover);
+            }
+            rmdir($root);
+        }
+    }
+
+    public static function deferredTerminalCases(): iterable
+    {
+        yield 'applied' => [false];
+        yield 'superseded by another run of the same archive' => [true];
+    }
+
+    #[DataProvider('deferredTerminalCases')]
+    public function testDeferredTerminalProgressBelongsToTheRunThatWasApplied(bool $superseded): void
+    {
+        Hilos::$env = new BackupAgentRestoreBarrierTestEnv();
+        $agent = new BackupAgent();
+        $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 3, maxCleanupOperations: 1);
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        Hilos::$rt->hilosBackupRuntime->actions->markRunning(self::BACKUP_ID, BackupScope::FULL);
+        $first = $this->requestBrowserRestore($agent, 'first-browser', BackupScope::FULL);
+        $room = false;
+        RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool {
+            return $room;
+        });
+        Hilos::$rt->hilosBackupRuntime->actions->clearRunning();
+
+        $agent->deliverProtectedModeOutcome($first, new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+        $this->assertSame(RestorePhase::PENDING->value, $this->restoreRow()->phase);
+        $this->assertSame(1, RtOrdinaryAdmission::owedRemovals());
+        $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
+
+        if ($superseded) {
+            $retry = $this->requestBrowserRestore($agent, 'second-browser', BackupScope::FULL);
+            $this->assertNotSame($first, $retry);
+        }
+        $room = true;
+        RtOrdinaryAdmission::handOnCommitted();
+        $this->assertSame(0, RtOrdinaryAdmission::owedRemovals());
+        if ($superseded) {
+            $this->assertSame(RestorePhase::PENDING->value, $this->restoreRow()->phase);
+            $this->assertSame([], $this->queuedSignalTypes());
+
+            return;
+        }
+
+        $this->assertSame(RestorePhase::FAILED->value, $this->restoreRow()->phase);
+        $addressed = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof WebSocketSignalData && $signal->data->data instanceof BackupRestoreProgressSignalData) {
+                $addressed[] = $signal->data;
+            }
+        }
+        $this->assertCount(1, $addressed);
+        $this->assertSame('first-browser', $addressed[0]->targetAcceptKey);
+        $this->assertSame(self::BACKUP_ID, $addressed[0]->data->backupId);
+        $this->assertSame(BackupScope::FULL->value, $addressed[0]->data->scope);
+        $this->assertSame(RestorePhase::FAILED->value, $addressed[0]->data->phase);
+        $this->assertSame($this->restoreRow()->failureReason, $addressed[0]->data->failureReason);
+        RtOrdinaryAdmission::handOnCommitted();
+        $this->assertSame([], $this->queuedSignalTypes());
+    }
+
+    public function testOnlyTheCurrentAttemptOfTheSameArchiveCanStartTheImport(): void
+    {
+        $environment = new BackupAgentRestoreBarrierTestEnv();
+        Hilos::$env = $environment;
+        $agent = new BackupAgent();
+        [$first, $firstRequest] = $this->requestRestore($agent);
+        $agent->deliverProtectedModeOutcome($firstRequest, new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+        $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
+        $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
+
+        [$retry, $retryRequest] = $this->requestRestore($agent);
+        $this->assertNotSame($first->freezeAttemptId, $retry->freezeAttemptId);
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, $retry);
+        $ready = new ProtectedModeRequestOutcome(DeliveryOutcome::Done);
+        $agent->deliverProtectedModeOutcome($firstRequest, $ready);
+        $agent->onProtectedModeReady();
+        $this->assertSame(RestorePhase::PENDING->value, $this->restoreRow()->phase);
+        $this->assertSame([], $this->queuedSignalTypes());
+
+        // Stop at the CLI entry read so the confirmed request reaches the launch path without a child process.
+        $environment->refuseLaunch = true;
+        $agent->deliverProtectedModeOutcome($retryRequest, $ready);
+        $this->assertSame(BackupStatus::ERROR->value, $this->restoreRow()->outcome);
+        $this->assertFalse($this->restoreRow()->databaseTouched);
+        $this->assertStringContainsString('Cannot prepare the import.', $this->restoreRow()->failureReason);
+        $this->assertContainsOnlyPreImportProgress($this->queuedSignalTypes());
+        $agent->deliverProtectedModeOutcome($retryRequest, $ready);
+        $this->assertSame([], $this->queuedSignalTypes());
+    }
+
     public function testAWaitTheDaemonHasNotAnsweredYetSurvivesAnyNumberOfTicks(): void
     {
         // The agent used to hold a second deadline over the same barrier, and two timers over one
@@ -637,16 +838,52 @@ final class BackupAgentRestoreBarrierTest extends TestCase
     {
         // The child slot stands free between the child's exit and the verdict, and a second child
         // let in there would replay the archive over the database the first one just wrote.
-        $agent = $this->admittedRestore();
+        Hilos::$env = new BackupAgentRestoreBarrierTestEnv();
+        $agent = new BackupAgent();
+        [$enable, $request] = $this->requestRestore($agent);
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
 
-        $agent->onProtectedModeReady();
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, $enable);
+        $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
 
         $this->assertSame(
             RestorePhase::REHYDRATING->value,
             $this->restoreRow()->phase,
             'A spawn would have moved the row back to the phase a child opens with',
         );
+    }
+
+    public function testAReleaseHeldForLoginsKeepsItsOriginalGenerationAndOperator(): void
+    {
+        $agent = new BackupAgent();
+        $gate = new ReflectionProperty(BackupAgent::class, 'restoreReleaseGate')->getValue($agent);
+        $this->assertInstanceOf(RestoreReleaseGate::class, $gate);
+        $gate->noteSessionsDeferred(1);
+        $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, generation: 'original-freeze');
+
+        $agent->onSignalCommand(new CommandRequestDTO('open-original', CliCommands::PROTECTED_MODE_OPEN, []), '', '');
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, generation: 'next-freeze');
+        $gate->noteSessionsCarriedOver(1, 0, 0);
+        $agent->onTick();
+        $request = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $request);
+        $this->assertSame('original-freeze', $request->expectedFreezeId);
+        $this->assertSame(ProtectedModeDisableSignalData::RELEASE_OPERATOR, $request->releaseMode);
+        $pending = $agent->takeProtectedModeRequest($request);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $pending);
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        $agent->deliverProtectedModeOutcome($pending, new ProtectedModeRequestOutcome(
+            DeliveryOutcome::Refused,
+            new DeliveryRefusal(DeliveryRefusalReason::FreezeMismatch),
+        ));
+        $reply = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(CommandReplyDTO::class, $reply);
+        $this->assertSame('open-original', $reply->correlationId);
+        $this->assertFalse($reply->isOk());
+        $this->assertStringContainsString('no longer matches the requested release', $reply->payload[CommandConstants::FIELD_MESSAGE]);
     }
 
     public function testTheLengthWrittenBackCoversTheFreezeTheOperatorWaitedThrough(): void
@@ -791,20 +1028,85 @@ final class BackupAgentRestoreBarrierTest extends TestCase
 
     /**
      * @param string $phase Freeze phase to expose to the driver
+     * @param ?ProtectedModeEnableSignalData $enable Restore request whose installed target is shown
+     * @param ?string $generation Cluster freeze generation, when published
      */
-    private function freeze(string $phase): void
+    private function freeze(string $phase, ?ProtectedModeEnableSignalData $enable = null, ?string $generation = null): void
     {
         Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
             StateProtectedModeRuntime::phase => $phase,
-            StateProtectedModeRuntime::operation => 'test-freeze',
+            StateProtectedModeRuntime::operation => $enable?->operation ?? 'test-freeze',
+            StateProtectedModeRuntime::entryMode => $enable?->entryMode,
+            StateProtectedModeRuntime::freezeId => $generation,
+            StateProtectedModeRuntime::freezeAttemptId => $enable?->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAgentType => BackupAgent::AGENT_TYPE,
             StateProtectedModeRuntime::initiatorAgentIndex => null,
+            StateProtectedModeRuntime::initiatorNodeId => $enable?->initiatorNodeId,
             StateProtectedModeRuntime::passHashes => [],
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]));
+    }
+
+    /**
+     * @param BackupAgent $agent Restore command handler
+     * @return array{ProtectedModeEnableSignalData, ProtectedModeAgentRequest} Queued enable and its continuation
+     */
+    private function requestRestore(BackupAgent $agent): array
+    {
+        $agent->onSignalCommand(new CommandRequestDTO('restore', BackupConstants::RESTORE_REQUEST_COMMAND, [
+            BackupConstants::FIELD_BACKUP_ID => self::BACKUP_ID,
+            BackupConstants::FIELD_SCOPE => BackupScope::FULL->value,
+            BackupConstants::FIELD_DECISION => RestoreEnvDecision::ALLOW->value,
+        ]), '', '');
+
+        $enable = null;
+        $reply = null;
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof ProtectedModeEnableSignalData) {
+                $this->assertNull($enable);
+                $enable = $signal->data;
+            } elseif ($signal->data instanceof CommandReplyDTO) {
+                $reply = $signal->data;
+            }
+        }
+        $this->assertInstanceOf(CommandReplyDTO::class, $reply);
+        $this->assertSame(CommandConstants::STATUS_OK, $reply->status);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
+        $this->assertNotEmpty($enable->freezeAttemptId);
+        $request = $agent->takeProtectedModeRequest($enable);
+        $this->assertNotNull($request);
+
+        return [$enable, $request];
+    }
+
+    private function requestBrowserRestore(BackupAgent $agent, string $address, BackupScope $scope): ProtectedModeAgentRequest
+    {
+        $agent->onSignalAgent(new AgentSignalData(new BackupRestoreSignalData(
+            self::BACKUP_ID, $scope->value, RestoreEnvDecision::ALLOW->value, $address,
+        )), 'backup-page', HilosSignalConstants::BACKUP_AGENT_RESTORE);
+        $request = null;
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof ProtectedModeEnableSignalData) {
+                $this->assertSame($address, $signal->data->initiatorAcceptKey);
+                $request = $agent->takeProtectedModeRequest($signal->data);
+            }
+        }
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $request);
+
+        return $request;
+    }
+
+    /** @param list<string> $signals Signals queued while ending a run before import */
+    private function assertContainsOnlyPreImportProgress(array $signals): void
+    {
+        $this->assertContains(SignalTypeConstants::PROTECTED_MODE_PROGRESS, $signals);
+        $this->assertNotContains(SignalTypeConstants::DB_REHYDRATE, $signals);
+        $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_VERIFY, $signals);
+        $this->assertNotContains(SignalTypeConstants::PROTECTED_MODE_DISABLE, $signals);
     }
 
     /**
@@ -899,5 +1201,49 @@ final class BackupAgentRestoreBarrierTestRtContext extends RtContext
 {
     public function configure(): void
     {
+    }
+}
+
+/** Project backup and cluster configuration for admission through the restore command. */
+final class BackupAgentRestoreBarrierTestEnv extends EnvAccessor
+{
+    public bool $refuseLaunch = false;
+
+    /**
+     * @param string $backupDir Backup and deferred notice directory
+     * @param bool $clusterEnabled Whether to require the local node and a generation
+     */
+    public function __construct(private readonly string $backupDir = '/backups', private readonly bool $clusterEnabled = false)
+    {
+        parent::__construct();
+    }
+
+    /** @return array<string, array<string, mixed>> Framework catalog with the fixture's CLI entry */
+    protected function getCatalog(): array
+    {
+        return parent::getCatalog() + [
+            EnvConstants::BACKUP_CLI_ENTRY->name => [EnvCatalogConstants::CATALOG_ENTRY_TYPE => EnvCatalogConstants::TYPE_STRING],
+        ];
+    }
+
+    /**
+     * @param string $key Requested environment value
+     * @return mixed Fixture value or the normal environment value
+     */
+    public function effectiveValueFor(string $key): mixed
+    {
+        if ($key === EnvConstants::BACKUP_CLI_ENTRY->name && $this->refuseLaunch) {
+            throw new EnvException('unit refusal before child construction');
+        }
+
+        return match ($key) {
+            EnvConstants::BACKUP_DIR->name => $this->backupDir,
+            EnvConstants::BACKUP_CLI_ENTRY->name => '/app/cli.php',
+            EnvConstants::CLUSTER_ENABLED->name => $this->clusterEnabled,
+            EnvConstants::CLUSTER_NODE_ID->name => 'node-1',
+            EnvConstants::CLUSTER_NODE_NAME->name => 'Node 1',
+            EnvConstants::CLUSTER_NODE_ROLE->name => NodeRole::Master->value,
+            default => parent::effectiveValueFor($key),
+        };
     }
 }

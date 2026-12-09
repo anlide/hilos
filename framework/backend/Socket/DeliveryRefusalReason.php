@@ -16,4 +16,12 @@ enum DeliveryRefusalReason: string
     case Busy = 'busy';
     case PageConnectionClosed = 'page_connection_closed';
     case TooLarge = 'too_large';
+    case FreezeConflict = 'freeze_conflict';
+    case FreezeMismatch = 'freeze_mismatch';
+    case FreezeUnavailable = 'freeze_unavailable';
+    case FreezeCanceledByDisable = 'freeze_canceled_by_disable';
+    case FreezeCanceledByVerify = 'freeze_canceled_by_verify';
+    case FreezeCanceledByRefreeze = 'freeze_canceled_by_refreeze';
+    case FreezeInitiatorMoved = 'freeze_initiator_moved';
+    case FreezeRequestReplaced = 'freeze_request_replaced';
 }

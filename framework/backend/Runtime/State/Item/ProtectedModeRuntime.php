@@ -71,6 +71,7 @@ final class ProtectedModeRuntime extends RtState
     public const string entryMode = 'entryMode';
     public const string operation = 'operation';
     public const string freezeId = 'freezeId';
+    public const string freezeAttemptId = 'freezeAttemptId';
     public const string initiatorAcceptKey = 'initiatorAcceptKey';
     public const string initiatorSessionTokenHash = 'initiatorSessionTokenHash';
     public const string initiatorAgentType = 'initiatorAgentType';
@@ -83,6 +84,7 @@ final class ProtectedModeRuntime extends RtState
     public const string admittedSessionTokenHashes = 'admittedSessionTokenHashes';
     public const string circleSessionTokenHashes = 'circleSessionTokenHashes';
     public const string circleNamedCount = 'circleNamedCount';
+    public const string circlePhotographed = 'circlePhotographed';
     public const string enteredFromBrowser = 'enteredFromBrowser';
     public const string diagnosticsNodeId = 'diagnosticsNodeId';
     public const string stoppedAgentCount = 'stoppedAgentCount';
@@ -117,6 +119,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => '?text',
         self::operation => '?text',
         self::freezeId => '?text',
+        self::freezeAttemptId => '?text',
         self::initiatorAcceptKey => '?text',
         self::initiatorSessionTokenHash => '?text',
         self::initiatorAgentType => '?text',
@@ -129,6 +132,7 @@ final class ProtectedModeRuntime extends RtState
         self::admittedSessionTokenHashes => 'list',
         self::circleSessionTokenHashes => 'list',
         self::circleNamedCount => 'int',
+        self::circlePhotographed => 'bool',
         self::enteredFromBrowser => 'bool',
         self::diagnosticsNodeId => '?text',
         self::stoppedAgentCount => '?int',
@@ -150,6 +154,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => null,
         self::operation => null,
         self::freezeId => null,
+        self::freezeAttemptId => null,
         self::initiatorAcceptKey => null,
         self::initiatorSessionTokenHash => null,
         self::initiatorAgentType => null,
@@ -162,6 +167,7 @@ final class ProtectedModeRuntime extends RtState
         self::admittedSessionTokenHashes => [],
         self::circleSessionTokenHashes => [],
         self::circleNamedCount => 0,
+        self::circlePhotographed => false,
         self::enteredFromBrowser => false,
         self::diagnosticsNodeId => null,
         self::stoppedAgentCount => null,
@@ -183,6 +189,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => true,
         self::operation => true,
         self::freezeId => true,
+        self::freezeAttemptId => true,
         self::initiatorAcceptKey => true,
         self::initiatorSessionTokenHash => true,
         self::initiatorAgentType => true,
@@ -195,6 +202,7 @@ final class ProtectedModeRuntime extends RtState
         self::admittedSessionTokenHashes => true,
         self::circleSessionTokenHashes => true,
         self::circleNamedCount => true,
+        self::circlePhotographed => true,
         self::enteredFromBrowser => true,
         self::diagnosticsNodeId => true,
         self::stoppedAgentCount => true,
@@ -241,6 +249,14 @@ final class ProtectedModeRuntime extends RtState
         get => ($this->rowValues()[self::freezeId] ?? null)?->toNative();
         set {
             $this->setRowValue(self::freezeId, $value === null ? null : RtRowValues::fromNative($value));
+        }
+    }
+
+    /** Enable attempt recorded for this generation, or null when no attempt was recorded. */
+    public ?string $freezeAttemptId {
+        get => ($this->rowValues()[self::freezeAttemptId] ?? null)?->toNative();
+        set {
+            $this->setRowValue(self::freezeAttemptId, $value === null ? null : RtRowValues::fromNative($value));
         }
     }
 
@@ -392,6 +408,14 @@ final class ProtectedModeRuntime extends RtState
         get => $this->rowValues()[self::circleNamedCount] ?? self::FIELD_DEFAULTS[self::circleNamedCount];
         set {
             $this->setRowValue(self::circleNamedCount, $value);
+        }
+    }
+
+    /** Whether this node has installed a photograph for the current full cluster freeze, even an empty one. */
+    public bool $circlePhotographed {
+        get => $this->rowValues()[self::circlePhotographed] ?? self::FIELD_DEFAULTS[self::circlePhotographed];
+        set {
+            $this->setRowValue(self::circlePhotographed, $value);
         }
     }
 
@@ -566,6 +590,7 @@ final class ProtectedModeRuntime extends RtState
         );
         $instance->operation = self::optionalString($row, self::operation);
         $instance->freezeId = self::optionalString($row, self::freezeId);
+        $instance->freezeAttemptId = self::optionalString($row, self::freezeAttemptId);
         $instance->initiatorAcceptKey = self::optionalString($row, self::initiatorAcceptKey);
         $instance->initiatorSessionTokenHash = self::optionalString($row, self::initiatorSessionTokenHash);
         $instance->initiatorAgentType = self::optionalString($row, self::initiatorAgentType);
@@ -578,6 +603,7 @@ final class ProtectedModeRuntime extends RtState
         $instance->admittedSessionTokenHashes = self::requireStringList($row, self::admittedSessionTokenHashes);
         $instance->circleSessionTokenHashes = self::requireStringList($row, self::circleSessionTokenHashes);
         $instance->circleNamedCount = self::requireInt($row, self::circleNamedCount);
+        $instance->circlePhotographed = self::requireBool($row, self::circlePhotographed);
         $instance->enteredFromBrowser = self::requireBool($row, self::enteredFromBrowser);
         $instance->diagnosticsNodeId = self::optionalString($row, self::diagnosticsNodeId);
         $instance->stoppedAgentCount = self::optionalInt($row, self::stoppedAgentCount);
@@ -632,6 +658,7 @@ final class ProtectedModeRuntime extends RtState
         $this->entryMode = self::validateEntryMode(self::patchOptionalString($diff, self::entryMode, $this->entryMode));
         $this->operation = self::patchOptionalString($diff, self::operation, $this->operation);
         $this->freezeId = self::patchOptionalString($diff, self::freezeId, $this->freezeId);
+        $this->freezeAttemptId = self::patchOptionalString($diff, self::freezeAttemptId, $this->freezeAttemptId);
         $this->initiatorAcceptKey = self::patchOptionalString($diff, self::initiatorAcceptKey, $this->initiatorAcceptKey);
         $this->initiatorSessionTokenHash = self::patchOptionalString($diff, self::initiatorSessionTokenHash, $this->initiatorSessionTokenHash);
         $this->initiatorAgentType = self::patchOptionalString($diff, self::initiatorAgentType, $this->initiatorAgentType);
@@ -644,6 +671,7 @@ final class ProtectedModeRuntime extends RtState
         $this->admittedSessionTokenHashes = self::patchStringList($diff, self::admittedSessionTokenHashes, $this->admittedSessionTokenHashes);
         $this->circleSessionTokenHashes = self::patchStringList($diff, self::circleSessionTokenHashes, $this->circleSessionTokenHashes);
         $this->circleNamedCount = self::patchInt($diff, self::circleNamedCount, $this->circleNamedCount);
+        $this->circlePhotographed = self::patchBool($diff, self::circlePhotographed, $this->circlePhotographed);
         $this->enteredFromBrowser = self::patchBool($diff, self::enteredFromBrowser, $this->enteredFromBrowser);
         $this->diagnosticsNodeId = self::patchOptionalString($diff, self::diagnosticsNodeId, $this->diagnosticsNodeId);
         $this->stoppedAgentCount = self::patchOptionalInt($diff, self::stoppedAgentCount, $this->stoppedAgentCount);
@@ -877,6 +905,7 @@ final class ProtectedModeRuntime extends RtState
             self::entryMode => $this->entryMode,
             self::operation => $this->operation,
             self::freezeId => $this->freezeId,
+            self::freezeAttemptId => $this->freezeAttemptId,
             self::initiatorAcceptKey => $this->initiatorAcceptKey,
             self::initiatorSessionTokenHash => $this->initiatorSessionTokenHash,
             self::initiatorAgentType => $this->initiatorAgentType,
@@ -889,6 +918,7 @@ final class ProtectedModeRuntime extends RtState
             self::admittedSessionTokenHashes => $this->admittedSessionTokenHashes,
             self::circleSessionTokenHashes => $this->circleSessionTokenHashes,
             self::circleNamedCount => $this->circleNamedCount,
+            self::circlePhotographed => $this->circlePhotographed,
             self::enteredFromBrowser => $this->enteredFromBrowser,
             self::diagnosticsNodeId => $this->diagnosticsNodeId,
             self::stoppedAgentCount => $this->stoppedAgentCount,

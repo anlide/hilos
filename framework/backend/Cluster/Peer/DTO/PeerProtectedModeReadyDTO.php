@@ -7,35 +7,20 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\PeerServer;
-use Hilos\ProtectedMode\DTO\ProtectedModeReadySignalData;
-use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryClass;
 
-/**
- * Peer frame the leader sends back to the initiator node once the freeze is active.
- *
- * The mirror of {@see PeerProtectedModeEnableDTO}: after every node has reported quiesced and
- * {@see ProtectedModeRuntime} has reached the active phase, the leader
- * routes this frame to the initiator node with {@see PeerServer::sendToNode} — the go-ahead for
- * the initiator to run its destructive operation. The freeze is already fully described by the
- * runtime item, so the carried {@see ProtectedModeReadySignalData} is empty; the frame itself is
- * the readiness.
- */
+/** Successful enable reply identifying the generation that closed its barrier. */
 final class PeerProtectedModeReadyDTO extends PeerDTO
 {
-    /** @var string Wire message type for the protected-mode ready frame */
     public const string MESSAGE_TYPE = 'peer_protected_mode_ready';
-
-    /** @var string Envelope key carrying the ready payload */
     public const string FIELD_PAYLOAD = 'payload';
+    public const string FIELD_FREEZE_ID = 'freezeId';
 
-    /**
-     * @param ProtectedModeReadySignalData $data Empty readiness payload
-     */
-    public function __construct(
-        public readonly ProtectedModeReadySignalData $data = new ProtectedModeReadySignalData(),
-    ) {
+    /** @param string $freezeId Generation whose closed target precedes this reply */
+    public function __construct(public readonly string $freezeId)
+    {
     }
 
     /**
@@ -53,7 +38,7 @@ final class PeerProtectedModeReadyDTO extends PeerDTO
      */
     public static function delivery(): PeerFrameDelivery
     {
-        return new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Control, afterWrites: false, orderGroups: []);
+        return new PeerFrameDelivery(DeliveryClass::Request, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::ProtectedMode]);
     }
 
     /**
@@ -65,7 +50,7 @@ final class PeerProtectedModeReadyDTO extends PeerDTO
     {
         return [
             self::TYPE => self::MESSAGE_TYPE,
-            self::FIELD_PAYLOAD => $this->data->toArray(),
+            self::FIELD_PAYLOAD => [self::FIELD_FREEZE_ID => $this->freezeId],
         ];
     }
 
@@ -74,15 +59,18 @@ final class PeerProtectedModeReadyDTO extends PeerDTO
      *
      * @param array<string, mixed> $data Frame payload
      * @return static Restored frame
-     * @throws PeerTransportException When the ready payload is not an object
+     * @throws PeerTransportException When the reply does not carry a generation
      */
     public static function fromArray(array $data): static
     {
-        $payload = $data[self::FIELD_PAYLOAD] ?? [];
-        if (!is_array($payload)) {
-            throw new PeerTransportException('Peer protected-mode ready frame carries a non-object payload');
+        try {
+            $freezeId = self::requireString(self::requireArray($data, self::FIELD_PAYLOAD), self::FIELD_FREEZE_ID);
+        } catch (InvalidFormatException $exception) {
+            throw new PeerTransportException('Peer protected-mode ready has no freeze generation', previous: $exception);
         }
-
-        return new static(ProtectedModeReadySignalData::fromArray($payload));
+        if ($freezeId === '') {
+            throw new PeerTransportException('Peer protected-mode ready has an empty freeze generation');
+        }
+        return new static($freezeId);
     }
 }

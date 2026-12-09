@@ -84,7 +84,31 @@ final class ProtectedModeAgentTriggerTest extends TestCase
         $this->assertSame(7, $signal->data->initiatorAgentIndex, 'Agent index is carried as an int');
         $this->assertSame('node-a', $signal->data->initiatorNodeId, 'The freeze names this node as initiator');
         $this->assertSame(ProtectedModeRuntime::ENTRY_MODE_FREEZE, $signal->data->entryMode);
+        $this->assertNotNull($signal->data->freezeAttemptId);
+        $this->assertNotSame('', $signal->data->freezeAttemptId);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Exactly one signal is queued');
+    }
+
+    public function testEnableQueuesADistinctAttemptEachTimeAndCanCarryAPreassignedOne(): void
+    {
+        $this->enableCluster();
+        $agent = new ProtectedModeTriggerTestAgent(null);
+        $agent->enable('restore', 'accept-key');
+        $agent->enable('restore', 'accept-key');
+        $agent->enable('restore', 'accept-key', freezeAttemptId: 'registered-attempt');
+
+        $first = Hilos::$sr->getNextQueuedSignal()?->data;
+        $second = Hilos::$sr->getNextQueuedSignal()?->data;
+        $registered = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $first);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $second);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $registered);
+        $this->assertNotSame($first->freezeAttemptId, $second->freezeAttemptId);
+        $this->assertSame('registered-attempt', $registered->freezeAttemptId);
+
+        $legacy = $registered->toArray();
+        unset($legacy[ProtectedModeEnableSignalData::freezeAttemptId]);
+        $this->assertNull(ProtectedModeEnableSignalData::fromArray($legacy)->freezeAttemptId);
     }
 
     public function testAgentCanRequestTheDirectWindowThroughTheSameSignal(): void
@@ -186,15 +210,17 @@ final class ProtectedModeTriggerTestAgent extends AbstractAgent
      * @param string $initiatorAcceptKey Accept key of the driving connection
      * @param ?string $initiatorSessionTokenHash Hash of the session behind it, or null when it carries none
      * @param string $entryMode Entry variant
+     * @param ?string $freezeAttemptId ID already assigned to the attempt, if any
      */
     public function enable(
         string $operation,
         string $initiatorAcceptKey,
         ?string $initiatorSessionTokenHash = null,
         string $entryMode = ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+        ?string $freezeAttemptId = null,
     ): void
     {
-        $this->requestProtectedModeEnable($operation, $initiatorAcceptKey, $initiatorSessionTokenHash, $entryMode);
+        $this->requestProtectedModeEnable($operation, $initiatorAcceptKey, $initiatorSessionTokenHash, $entryMode, $freezeAttemptId);
     }
 
     public function disable(): void

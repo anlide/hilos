@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
@@ -25,10 +26,12 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
@@ -36,16 +39,22 @@ use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\ProtectedModeMesh;
 use Hilos\ProtectedMode\ProtectedModeExecutor;
 use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\TestCase;
+use PHPUnit\Framework\Attributes\TestWith;
 
 /**
  * Unit tests for the operator half of the verification window (HIL-481).
@@ -84,6 +93,7 @@ final class ProtectedModeOperatorTest extends TestCase
 
     protected function tearDown(): void
     {
+        RtStaleness::reset();
         RtTruthSourceRegistry::unregisterDaemon(StateProtectedModeRuntime::RT_ITEM);
         Hilos::$sr = null;
         Hilos::$rt = null;
@@ -243,7 +253,7 @@ final class ProtectedModeOperatorTest extends TestCase
 
         $agent->handle($this->request(CliCommands::PROTECTED_MODE_OPEN));
 
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest());
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest($agent));
         $agent->onTick();
         $this->assertSame([], $this->replies(), 'Still frozen, so there is nothing to report yet.');
 
@@ -273,7 +283,7 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertSame([], $this->replies(), 'Still frozen, so there is nothing to report yet.');
 
         $agent->letReleaseGo();
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest());
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest($agent));
 
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null, []);
         $agent->onTick();
@@ -358,7 +368,7 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertRefused($this->singleReply(), 'a direct verification window cannot be refrozen');
         $this->assertSame('direct-generation', Hilos::$rt->hilosProtectedModeRuntime->freezeId);
         $agent->handle($this->request(CliCommands::PROTECTED_MODE_OPEN));
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest());
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest($agent));
         $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
         Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive();
         $agent->onTick();
@@ -475,6 +485,7 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertFalse($agent->isCloseInFlight());
 
         $agent->handle($this->request(CliCommands::PROTECTED_MODE_OPEN));
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest($agent));
         $this->assertFalse($agent->isCloseInFlight());
 
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null, []);
@@ -636,7 +647,7 @@ final class ProtectedModeOperatorTest extends TestCase
         $agent = new OperatorTestAgent(null);
         $agent->beginRestore($this->ask(MaintenanceRestoreControlSignalData::CONTROL_OPEN));
 
-        $queued = $this->taken();
+        $queued = $this->taken($agent);
         $this->assertSame([SignalTypeConstants::PROTECTED_MODE_DISABLE], $queued['exits']);
         $this->assertSame([], $queued['outcomes']);
 
@@ -652,6 +663,35 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertSame(HilosSignalConstants::MAINTENANCE_RESTORE_OPEN, $done->answer->action);
     }
 
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testABrowserOpenAnswersWhenTheLastFactArrivesBeforeTheDeadline(bool $outcomeLast): void
+    {
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, self::INITIATOR_TYPE, null, []);
+        $agent = new OperatorTestAgent(null);
+        $agent->beginRestore($this->ask(MaintenanceRestoreControlSignalData::CONTROL_OPEN, 'opening'));
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $signal?->data);
+        if (!$outcomeLast) {
+            $this->acceptRelease($agent, $signal->data);
+        }
+        $this->assertSame([], $this->taken()['outcomes']);
+
+        $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null, []);
+        $update = new RtSyncUpdatedSignalData(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::ID, []);
+        $agent->onSignalRtSyncUpdated($update, '', '');
+        if ($outcomeLast) {
+            $this->assertSame([], $this->taken()['outcomes']);
+            $this->acceptRelease($agent, $signal->data);
+        }
+        $agent->ageProtectedModeOperatorWait();
+        $agent->onTick();
+        $done = $this->singleOutcome();
+        $this->assertNull($done->answer->error);
+        $this->assertSame('opening', $done->answer->requestId);
+        $this->assertSame(HilosSignalConstants::MAINTENANCE_RESTORE_OPEN, $done->answer->action);
+    }
+
     public function testABrowserOpenHeldByTheCarrierAnswersOnlyOnceTheReleaseGoesOut(): void
     {
         $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, self::INITIATOR_TYPE, null, []);
@@ -663,7 +703,7 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertSame([], $held['outcomes']);
 
         $agent->letReleaseGo();
-        $this->assertSame([SignalTypeConstants::PROTECTED_MODE_DISABLE], $this->taken()['exits']);
+        $this->assertSame([SignalTypeConstants::PROTECTED_MODE_DISABLE], $this->taken($agent)['exits']);
 
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null, []);
         $agent->onTick();
@@ -703,6 +743,7 @@ final class ProtectedModeOperatorTest extends TestCase
 
         $this->assertFalse($agent->isCloseInFlight());
         $agent->beginRestore($this->ask(MaintenanceRestoreControlSignalData::CONTROL_OPEN));
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextExitRequest($agent));
         $this->assertFalse($agent->isCloseInFlight());
 
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null, []);
@@ -842,6 +883,7 @@ final class ProtectedModeOperatorTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]));
     }
@@ -873,6 +915,7 @@ final class ProtectedModeOperatorTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]));
     }
@@ -933,19 +976,30 @@ final class ProtectedModeOperatorTest extends TestCase
     /**
      * Consumes queued signals until an exit from the freeze appears, and names its type.
      *
+     * @param ?AbstractAgent $releaseAgent Agent receiving a successful disable outcome
      * @return ?string Signal type of the disable/refreeze request, or null when none was queued
      */
-    private function nextExitRequest(): ?string
+    private function nextExitRequest(?AbstractAgent $releaseAgent = null): ?string
     {
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
             $type = $signal->signalType->getType();
             if ($type === SignalTypeConstants::PROTECTED_MODE_DISABLE
                 || $type === SignalTypeConstants::PROTECTED_MODE_REFREEZE) {
+                if ($releaseAgent !== null && $signal->data instanceof ProtectedModeDisableSignalData) {
+                    $this->acceptRelease($releaseAgent, $signal->data);
+                }
                 return $type;
             }
         }
 
         return null;
+    }
+
+    private function acceptRelease(AbstractAgent $agent, ProtectedModeDisableSignalData $request): void
+    {
+        $pending = $agent->takeProtectedModeRequest($request);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $pending);
+        $agent->deliverProtectedModeOutcome($pending, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
     }
 
     /**
@@ -986,6 +1040,7 @@ final class ProtectedModeOperatorTest extends TestCase
     /**
      * Drains the queue into the three things an operator control can produce.
      *
+     * @param ?AbstractAgent $releaseAgent Agent receiving a successful disable outcome
      * @return array{
      *     replies: list<CommandReplyDTO>,
      *     outcomes: list<MaintenanceRestoreControlDoneSignalData>,
@@ -993,7 +1048,7 @@ final class ProtectedModeOperatorTest extends TestCase
      *     exits: list<string>
      * } What the agent queued since the last drain
      */
-    private function taken(): array
+    private function taken(?AbstractAgent $releaseAgent = null): array
     {
         $replies = [];
         $outcomes = [];
@@ -1019,6 +1074,9 @@ final class ProtectedModeOperatorTest extends TestCase
                 $type === SignalTypeConstants::PROTECTED_MODE_DISABLE
                 || $type === SignalTypeConstants::PROTECTED_MODE_REFREEZE
             ) {
+                if ($releaseAgent !== null && $signal->data instanceof ProtectedModeDisableSignalData) {
+                    $this->acceptRelease($releaseAgent, $signal->data);
+                }
                 $exits[] = $type;
             }
         }
@@ -1085,6 +1143,11 @@ final class OperatorTestAgent extends AbstractAgent
         $this->tickProtectedModeOperator();
     }
 
+    public function onSignalRtSyncUpdated(RtSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        $this->observeProtectedModeOperatorRuntime();
+    }
+
     /**
      * Public test wrapper checking whether a close command is in flight.
      *
@@ -1125,8 +1188,8 @@ final class HoldingOperatorTestAgent extends AbstractAgent
     /** @var bool True while the carrier holds the lift */
     private bool $releaseHeld = true;
 
-    /** @var bool True while a release request is parked */
-    private bool $releaseParked = false;
+    /** @var ?Closure():void Original lift parked by the carrier */
+    private ?Closure $releaseParked = null;
 
     /**
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -1165,7 +1228,12 @@ final class HoldingOperatorTestAgent extends AbstractAgent
      */
     public function reopen(): void
     {
-        $this->requestProtectedModeRelease();
+        $this->requestProtectedModeRelease(
+            $this->protectedModeDisableData(),
+            static function (ProtectedModeRequestOutcome $outcome): void {
+            },
+            TimeHelper::nowMs() + ProtectedModeAgentRequest::DEFAULT_DEADLINE_MS,
+        );
     }
 
     /**
@@ -1176,10 +1244,9 @@ final class HoldingOperatorTestAgent extends AbstractAgent
     public function letReleaseGo(): void
     {
         $this->releaseHeld = false;
-        if ($this->releaseParked) {
-            $this->releaseParked = false;
-            $this->requestProtectedModeDisable();
-        }
+        $release = $this->releaseParked;
+        $this->releaseParked = null;
+        $release?->__invoke();
     }
 
     /**
@@ -1187,7 +1254,7 @@ final class HoldingOperatorTestAgent extends AbstractAgent
      */
     protected function withdrawProtectedModeRelease(): void
     {
-        $this->releaseParked = false;
+        $this->releaseParked = null;
     }
 
     /**
@@ -1195,15 +1262,18 @@ final class HoldingOperatorTestAgent extends AbstractAgent
      *
      * @throws InvalidArgumentException When the queued protected-mode release cannot be named
      */
-    protected function requestProtectedModeRelease(): void
-    {
+    protected function requestProtectedModeRelease(
+        ProtectedModeDisableSignalData $request,
+        Closure $onOutcome,
+        int $deadlineAtMs,
+    ): void {
         if ($this->releaseHeld) {
-            $this->releaseParked = true;
+            $this->releaseParked = fn () => $this->queueProtectedModeRequest($request, $onOutcome, $deadlineAtMs);
 
             return;
         }
 
-        $this->requestProtectedModeDisable();
+        $this->queueProtectedModeRequest($request, $onOutcome, $deadlineAtMs);
     }
 
     public function onStop(): void

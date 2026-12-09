@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit;
 use Closure;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -28,9 +29,11 @@ use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -354,6 +357,64 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
         $this->assertNull(RtStaleness::staleSince(self::COLLECTION, 'row-1'));
     }
 
+    public function testTheProtectedModeSingletonTakesFreshnessFromItsAppliedSnapshot(): void
+    {
+        $previousRt = Hilos::$rt;
+        $key = ProtectedModeRuntime::RT_ITEM;
+        $id = ProtectedModeRuntime::ID;
+        $consumer = SourceConsumer::agent('unit_rt_staleness:1');
+        Hilos::$rt = new class extends RtContext {
+            public function configure(): void
+            {
+            }
+        };
+        Hilos::$rt->mountFeatureItem($key, ProtectedModeRuntime::create());
+        SourceInterestRegistry::register(SourceChange::KIND_RT, $key, $consumer);
+        $observed = [];
+        $agent = $this->createMock(AbstractAgent::class);
+        $agent->method('getId')->willReturn('unit_rt_staleness:1');
+        $agent->method('onSignalRtSyncUpdated')->willReturnCallback(static function ($data) use (&$observed, $key, $id): void {
+            $observed[] = [$data->collectionKey, $data->stateId, RtStaleness::staleSince($key, $id)];
+        });
+        $worker = new WorkerRtStalenessDeliveryTestManager($agent);
+        try {
+            self::reported($worker, $key);
+            $master = $this->master($parts);
+            $master->sendSnapshot($key, RtSnapshotScope::whole(), staleRows: [$id => self::FROZE_AT], announcement: self::REPORT);
+            $this->deliver($worker, $parts);
+            $this->assertSame(self::FROZE_AT, RtStaleness::staleSince($key, $id));
+            $this->assertSame([[$key, $id, self::FROZE_AT]], $observed);
+
+            // A worker cannot apply an operation addressed to a peer.
+            $master->send(new RtSyncCreatedSignalData($key, $id, [ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_INACTIVE]),
+                'unit-peer-node');
+            $this->deliver($worker, $parts);
+            $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO($key, [$id], null));
+            $this->assertSame(self::FROZE_AT, RtStaleness::staleSince($key, $id));
+            $this->assertCount(1, $observed);
+
+            $revocation = new WorkerRtStalenessMessageDTO($key, [$id], self::FROZE_LATER);
+            $parked = new ReflectionProperty(WorkerManager::class, 'heldForRtSyncStream');
+            $parked->setValue($worker, [$revocation]);
+            $master->sendSnapshot($key, RtSnapshotScope::whole(), announcement: self::REPORT);
+            $this->deliver($worker, $parts);
+            $this->assertSame(self::FROZE_LATER, RtStaleness::staleSince($key, $id));
+            $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO($key, [$id], null));
+            $this->assertSame(self::FROZE_LATER, RtStaleness::staleSince($key, $id));
+            $this->assertSame([[$key, $id, self::FROZE_AT], [$key, $id, self::FROZE_LATER]], $observed);
+
+            $next = new ReflectionMethod(WorkerManager::class, 'nextDaemonMessage');
+            $this->assertSame($revocation, $next->invoke($worker));
+            $worker->handleDaemonMessage($revocation);
+            $worker->handleDaemonMessage(new WorkerRtStalenessMessageDTO($key, [$id], null));
+            $this->assertNull(RtStaleness::staleSince($key, $id));
+            $this->assertSame([[$key, $id, self::FROZE_AT], [$key, $id, self::FROZE_LATER], [$key, $id, null]], $observed);
+        } finally {
+            Hilos::$rt = $previousRt;
+            SourceInterestRegistry::releaseConsumer($consumer);
+        }
+    }
+
     /**
      * The mark is addressed to the pages that read the collection, and to nothing else: it is
      * about what a reader is being shown, and one burning on a screen where everything is in
@@ -498,12 +559,13 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
      * worker the master sends snapshots to stands for in these cases (HIL-1817).
      *
      * @param WorkerManager $worker Worker reading the collection
+     * @param string $collectionKey Runtime source the worker reported
      */
-    private static function reported(WorkerManager $worker): void
+    private static function reported(WorkerManager $worker, string $collectionKey = self::COLLECTION): void
     {
         new ReflectionProperty(WorkerManager::class, 'rtInterestNumber')->setValue($worker, self::REPORT);
-        new ReflectionProperty(WorkerManager::class, 'rtInterestAddedAt')->setValue($worker, [self::COLLECTION => self::REPORT]);
-        new ReflectionProperty(WorkerManager::class, 'rtInterestAnswered')->setValue($worker, [self::COLLECTION => true]);
+        new ReflectionProperty(WorkerManager::class, 'rtInterestAddedAt')->setValue($worker, [$collectionKey => self::REPORT]);
+        new ReflectionProperty(WorkerManager::class, 'rtInterestAnswered')->setValue($worker, [$collectionKey => true]);
     }
 
     /**
@@ -624,7 +686,7 @@ final class WorkerRtStalenessDeliveryTest extends TestCase
  */
 final class WorkerRtStalenessDeliveryTestManager extends WorkerManager
 {
-    public function __construct()
+    public function __construct(private readonly ?AgentInterface $observer = null)
     {
         parent::__construct(1);
     }
@@ -636,7 +698,12 @@ final class WorkerRtStalenessDeliveryTestManager extends WorkerManager
 
     protected function createAgentManager(): AgentManager
     {
-        return new WorkerRtStalenessDeliveryTestAgentManager();
+        $manager = new WorkerRtStalenessDeliveryTestAgentManager();
+        if ($this->observer !== null) {
+            $manager->addAgent($this->observer->getId(), $this->observer);
+        }
+
+        return $manager;
     }
 }
 

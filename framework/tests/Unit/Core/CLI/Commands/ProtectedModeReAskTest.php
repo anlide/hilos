@@ -37,19 +37,23 @@ final class ProtectedModeReAskTest extends TestCase
         ], $command->calls);
     }
 
-    public function testATimeoutTriggersExactlyOneShortInspect(): void
+    public function testATimeoutTriggersOneShortInspectWithoutConfirmingOpen(): void
     {
         $command = new ProtectedModeOpenCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
             $this->reply(ProtectedModeRuntime::PHASE_INACTIVE),
         ]);
 
-        $this->expectOutputString("Protected mode lifted, the system is open (phase: inactive)\n");
-        self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
+        $this->expectOutputString('');
+        self::assertSame(ExitCode::ERROR, $command->execute([], []));
         self::assertSame([
             [CliCommands::PROTECTED_MODE_OPEN, null],
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
+        self::assertSame([
+            'The daemon did not answer protected-mode:open within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'inactive'. Check the current maintenance state before trying again.",
+        ], $command->standardError);
     }
 
     public function testAnUnreachableDriveAlsoTriggersOneInspect(): void
@@ -64,6 +68,10 @@ final class ProtectedModeReAskTest extends TestCase
             [CliCommands::PROTECTED_MODE_OPEN, null],
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
+        self::assertSame([
+            'Cannot reach the daemon command channel at ' . self::ADDRESS . '. The maintenance mode may already have changed.'
+            . " The node reports phase 'active'. Check the current maintenance state before trying again.",
+        ], $command->standardError);
     }
 
     public function testAReAskThatAlsoTimesOutReportsUnknown(): void
@@ -75,8 +83,8 @@ final class ProtectedModeReAskTest extends TestCase
 
         self::assertSame(ExitCode::ERROR, $command->execute([], []));
         self::assertSame([
-            "The daemon did not answer protected-mode:open within 15s, and did not answer"
-                . ' protected-mode:inspect either; whether the system opened is unknown',
+            'The daemon did not answer protected-mode:open within 15s. The maintenance mode may already have changed.'
+            . ' protected-mode:inspect returned no phase. Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 

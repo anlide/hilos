@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Hilos;
@@ -22,6 +28,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Utils\Logger;
+use Throwable;
 
 /**
  * The single-node protected mode: ordinary freeze and direct verification window.
@@ -78,6 +85,8 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      *     back from the window does not (HIL-1128)
      */
     private bool $readyOwed = false;
+
+    private ?PeerRequestReply $readyReply = null;
 
     /** Whether the direct window has accepted its one verifier-circle photograph. */
     private bool $directCircleReceived = false;
@@ -155,14 +164,25 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      * roster has stopped ({@see onRosterStopped()}).
      *
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
+     * @param ?int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @param ?PeerRequestReply $reply Exact originating request's response
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws PeerTransportException When the ready reply declares an invalid delivery class
      */
-    public function requestEnable(ProtectedModeEnableSignalData $data): void
+    public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
+        if ($deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs()) {
+            $reply?->expired();
+            return;
+        }
+        if ($data->expectedFreezeId !== null) {
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::ENABLE_FREEZE_MISMATCH, $reply);
+            return;
+        }
         if ($this->activeFreeze !== null) {
-            $this->answerFreezeAlreadyHeld($this->activeFreeze, $data);
+            $this->answerFreezeAlreadyHeld($this->activeFreeze, $data, $reply);
             return;
         }
         $view = $this->runtimeView();
@@ -171,11 +191,11 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
                 "Protected mode: cannot enter for '{$data->operation}' requested by agent "
                 . "'{$data->initiatorAgentType}' — this process holds no protected mode runtime state"
             );
-            $this->deliverRefusal($data, ProtectedModeRefusalCopy::NO_RUNTIME_ROW);
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::NO_RUNTIME_ROW, $reply);
             return;
         }
         if ($view->phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
-            $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION, $reply);
             return;
         }
 
@@ -185,17 +205,19 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             $data->initiatorAgentIndex,
             null,
             $data->initiatorSessionTokenHash,
+            freezeAttemptId: $data->freezeAttemptId,
         );
 
         if ($data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
             $this->directCircleReceived = false;
             $this->executor->enterVerificationWindow($this->activeFreeze, $data->initiatorAcceptKey);
-            $this->executor->notifyInitiatorReady();
+            $this->answerReady($reply, StateProtectedModeRuntime::PHASE_VERIFYING);
 
             return;
         }
 
         $this->readyOwed = true;
+        $this->readyReply = $reply;
         $this->executor->enterActivating($this->activeFreeze, $data->initiatorAcceptKey);
     }
 
@@ -203,27 +225,81 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      * Releases this node once the initiator that froze it says its operation has finished.
      *
      * @param ProtectedModeDisableSignalData $data Identity of the agent asking for the release
+     * @param ?int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @param ?PeerRequestReply $reply Exact originating request's response
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function requestDisable(ProtectedModeDisableSignalData $data): void
+    public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
-        if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'disable')) {
+        if ($deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs()) {
+            $reply?->expired();
+            return;
+        }
+        $view = $this->runtimeView();
+        if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'disable')
+            || !$this->matchesRelease($data, $view)) {
+            $reply?->refuse(DeliveryRefusalReason::FreezeMismatch);
             return;
         }
 
-        $directWindow = $this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
+        $freeze = $this->activeFreeze;
+        $directWindow = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
         if (!$directWindow) {
             $this->executor->enterDeactivating();
         }
-        $this->executor->enterInactive(onApplied: function () use ($directWindow): void {
-            $this->activeFreeze = null;
-            $this->readyOwed = false;
-            $this->directCircleReceived = false;
-            if ($directWindow) {
-                $this->executor->finishLift();
-            }
-        });
+        $expired = false;
+        $this->executor->enterInactive(
+            canLift: function () use ($freeze, $data, $directWindow, $deadlineAtMs, &$expired): bool {
+                if ($this->activeFreeze !== $freeze) {
+                    return false;
+                }
+                $current = $this->runtimeView();
+                if ($current?->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+                    // The runtime has already applied this cleanup and is about to report it.
+                    return true;
+                }
+                $expired = $directWindow && $deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs();
+                return !$expired && $this->matchesRelease($data, $current);
+            },
+            onApplied: function () use ($directWindow, $reply): void {
+                $ready = $this->readyReply;
+                $this->activeFreeze = null;
+                $this->readyOwed = false;
+                $this->readyReply = null;
+                $this->directCircleReceived = false;
+                $ready?->refuse(DeliveryRefusalReason::FreezeCanceledByDisable);
+                if ($directWindow) {
+                    $this->executor->finishLift();
+                }
+                $reply?->relay(new PeerRequestOutcome(DeliveryOutcome::Done));
+            },
+            onRejected: static function () use ($reply, &$expired): void {
+                if ($expired) {
+                    $reply?->expired();
+                } else {
+                    $reply?->refuse(DeliveryRefusalReason::FreezeMismatch);
+                }
+            },
+        );
+    }
+
+    /**
+     * @param ProtectedModeDisableSignalData $data Owner and conditions of the original request
+     * @param ?ProtectedModeRuntime $view Local row at the point of applying the release
+     * @return bool Whether the original request still names this live freeze
+     */
+    private function matchesRelease(ProtectedModeDisableSignalData $data, ?ProtectedModeRuntime $view): bool
+    {
+        return $data->hasReleaseCondition(clustered: false)
+            && $view !== null
+            && $view->initiatorAgentType === $data->initiatorAgentType
+            && $view->initiatorAgentIndex === $data->initiatorAgentIndex
+            && ($data->expectedFreezeAttemptId === null || $data->expectedFreezeAttemptId === $view->freezeAttemptId)
+            // Disk restores the row for operators. Automatic cleanup also needs the live descriptor.
+            && ($data->releaseMode === ProtectedModeDisableSignalData::RELEASE_OPERATOR
+                || $data->expectedFreezeAttemptId === $this->activeFreeze?->freezeAttemptId)
+            && ($data->expectedFreezeId === null || $data->expectedFreezeId === $view->freezeId);
     }
 
     /**
@@ -335,7 +411,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             return;
         }
         $view = $this->runtimeView();
-        if ($view === null || !in_array($view->phase, [
+        if ($data->freezeId !== null || $view === null || !in_array($view->phase, [
             StateProtectedModeRuntime::PHASE_ACTIVE,
             StateProtectedModeRuntime::PHASE_VERIFYING,
         ], true)) {
@@ -392,8 +468,12 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             return;
         }
 
+        $reply = $this->readyReply;
         $this->readyOwed = false;
-        $this->activeFreeze = $this->activeFreeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash);
+        $this->readyReply = null;
+        $reply?->refuse(DeliveryRefusalReason::FreezeCanceledByRefreeze);
+        $this->activeFreeze = $this->activeFreeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash)
+            ->withFreezeAttemptId(null);
         $this->executor->enterActivating($this->activeFreeze, $view->initiatorAcceptKey);
     }
 
@@ -409,20 +489,34 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      *
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws PeerTransportException When the ready reply declares an invalid delivery class
      */
     public function onRosterStopped(): void
     {
-        if ($this->activeFreeze === null || $this->runtimeView()?->phase !== StateProtectedModeRuntime::PHASE_ACTIVATING) {
+        $freeze = $this->activeFreeze;
+        if ($freeze === null || $this->runtimeView()?->phase !== StateProtectedModeRuntime::PHASE_ACTIVATING) {
             return;
         }
 
-        $this->executor->enterActive();
-        if (!$this->readyOwed) {
-            return;
+        $reply = $this->readyReply;
+        try {
+            $this->executor->enterActive();
+        } catch (Throwable $failure) {
+            if ($this->activeFreeze === $freeze && $this->readyReply === $reply) {
+                $this->readyOwed = false;
+                $this->readyReply = null;
+                // The physical stop already ran. Its completion will not be called again.
+                $reply?->unknown();
+            }
+            throw $failure;
         }
 
+        if ($this->activeFreeze !== $freeze || !$this->readyOwed || $this->readyReply !== $reply) {
+            return;
+        }
         $this->readyOwed = false;
-        $this->executor->notifyInitiatorReady();
+        $this->readyReply = null;
+        $this->answerReady($reply, StateProtectedModeRuntime::PHASE_ACTIVE);
     }
 
     /**
@@ -466,15 +560,18 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      *
      * @param ProtectedModeQuiesceData $freeze Freeze this node is holding
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the enable names
+     * @param ?PeerRequestReply $reply Exact originating IPC reply
+     * @throws PeerTransportException When the ready reply declares an invalid delivery class
      */
     private function answerFreezeAlreadyHeld(
         ProtectedModeQuiesceData $freeze,
         ProtectedModeEnableSignalData $data,
+        ?PeerRequestReply $reply,
     ): void {
         $view = $this->runtimeView();
         if ($view === null) {
             Logger::warning("Protected mode: dropping enable — a '{$freeze->operation}' freeze is already in flight");
-            $this->deliverRefusal($data, ProtectedModeRefusalCopy::NO_RUNTIME_ROW);
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::NO_RUNTIME_ROW, $reply);
             return;
         }
 
@@ -483,7 +580,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             || $view->initiatorAgentIndex !== $data->initiatorAgentIndex
         ) {
             Logger::warning("Protected mode: dropping enable — a '{$freeze->operation}' freeze is already in flight");
-            $this->deliverRefusal($data, ProtectedModeRefusalCopy::FOREIGN_FREEZE);
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::FOREIGN_FREEZE, $reply);
             return;
         }
 
@@ -491,16 +588,17 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             if (
                 $data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
                 && $data->operation === $freeze->operation
+                && ($data->freezeAttemptId === null || $data->freezeAttemptId === $freeze->freezeAttemptId)
             ) {
-                $this->executor->notifyInitiatorReady();
+                $this->answerReady($reply, StateProtectedModeRuntime::PHASE_VERIFYING);
             } else {
-                $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+                $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION, $reply);
             }
 
             return;
         }
         if ($data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+            $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION, $reply);
             return;
         }
 
@@ -511,7 +609,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
                     . "'{$freeze->operation}' freeze — the stub keeps naming the operation it was entered for"
                 );
             }
-            $this->executor->notifyInitiatorReady();
+            $this->answerReady($reply, StateProtectedModeRuntime::PHASE_ACTIVE);
             return;
         }
 
@@ -523,17 +621,52 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
                 );
             }
             $this->readyOwed = true;
-            $this->activeFreeze = $freeze->withInitiatorSessionTokenHash($data->initiatorSessionTokenHash);
+            $this->readyReply = $reply;
+            $this->activeFreeze = $freeze->withInitiatorSessionTokenHash($data->initiatorSessionTokenHash)
+                ->withFreezeAttemptId($data->freezeAttemptId);
             $this->executor->enterActivating($this->activeFreeze, $data->initiatorAcceptKey);
             return;
         }
 
         Logger::warning("Protected mode: dropping enable — a '{$freeze->operation}' freeze is already in flight");
-        $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION);
+        $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION, $reply);
     }
 
-    private function deliverRefusal(ProtectedModeEnableSignalData $data, string $reason): void
+    /**
+     * @param ?PeerRequestReply $reply Exact originating IPC reply
+     * @param string $phase Locally installed phase that earned ready
+     * @throws PeerTransportException When the ready reply declares an invalid delivery class
+     */
+    private function answerReady(?PeerRequestReply $reply, string $phase): void
     {
+        if ($reply === null) {
+            $this->executor->notifyInitiatorReady();
+        } else {
+            $freeze = $this->activeFreeze;
+            $attempt = $this->runtimeView()?->freezeAttemptId;
+            $reply->done(mayAdmit: function () use ($freeze, $phase, $attempt): bool {
+                $view = $this->runtimeView();
+                return $freeze !== null && $this->activeFreeze === $freeze
+                    && $view?->phase === $phase && $view->freezeAttemptId === $attempt;
+            });
+        }
+    }
+
+    /**
+     * @param ProtectedModeEnableSignalData $data Rejected enable
+     * @param string $reason Explanation for the legacy local relay
+     * @param ?PeerRequestReply $reply Exact originating IPC reply
+     */
+    private function deliverRefusal(ProtectedModeEnableSignalData $data, string $reason, ?PeerRequestReply $reply): void
+    {
+        if ($reply !== null) {
+            $reply->refuse(match ($reason) {
+                ProtectedModeRefusalCopy::NO_RUNTIME_ROW => DeliveryRefusalReason::FreezeUnavailable,
+                ProtectedModeRefusalCopy::ENABLE_FREEZE_MISMATCH => DeliveryRefusalReason::FreezeMismatch,
+                default => DeliveryRefusalReason::FreezeConflict,
+            });
+            return;
+        }
         Hilos::$cluster?->protectedModeInitiatorRelay()?->deliverProtectedModeRefused(
             $data->initiatorAgentType,
             $data->initiatorAgentIndex === null ? null : (string)$data->initiatorAgentIndex,

@@ -11,17 +11,22 @@ use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -29,6 +34,8 @@ use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\WorkerPlacement;
@@ -45,10 +52,13 @@ use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
+use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime as ProtectedModeView;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Tests\Unit\ProtectedMode\ClusterProtectedModeTestRtContext;
 use Hilos\Tests\Unit\ProtectedMode\FakeClusterInitiatorRelay;
 use Hilos\Tests\Unit\ProtectedMode\FakeProtectedModeExecutor;
@@ -92,6 +102,7 @@ final class PeerFreezeTopicTest extends TestCase
 
     private string $initiator = self::WITNESS;
     private int $now = 1000;
+    private int $requestMs = 1000;
 
     /** Mount the stable voting pair used during the cuts. */
     protected function setUp(): void
@@ -110,10 +121,6 @@ final class PeerFreezeTopicTest extends TestCase
         $this->tickConsensus();
         $this->settle();
         self::assertSame(self::LEADER, $this->masters[self::WITNESS]->leaderId());
-
-        $placement = $this->createStub(WorkerPlacement::class);
-        $placement->method('locate')->willReturnCallback(fn () => AgentLocation::onNode($this->initiator));
-        $this->network->within(self::LEADER, static fn () => Hilos::$cluster->registerWorkerPlacement($placement));
     }
 
     /** Restore the process-wide runtime registration and scripted transports. */
@@ -159,8 +166,7 @@ final class PeerFreezeTopicTest extends TestCase
         $this->network->run();
         $this->tickFreeze(self::LEADER);
         $this->network->run();
-        self::assertContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE,
-            array_map(ScriptedPeerTransport::frameType(...), $resumed->deliveredFrames(self::LEADER)));
+        self::assertCount(1, $this->readyOutcomes($resumed->deliveredFrames(self::LEADER)));
         self::assertSame(ProtectedModeRuntime::PHASE_ACTIVATING, $this->row($peer)->phase);
         $this->assertEffect($peer, 'notifyInitiatorReady', 0);
 
@@ -196,7 +202,13 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertFalse($this->row($peer)->locksOut(self::VISITOR_KEY, self::INITIATOR_HASH));
         self::assertTrue($this->row($peer)->locksOut(self::VISITOR_KEY, 'unrelated-session'));
 
+        $resumed->hold(self::LEADER);
         $this->photographCircle();
+        self::assertFalse($this->row($peer)->locksOut(self::VISITOR_KEY, self::CIRCLE_HASH));
+        self::assertFalse($this->row($peer)->circlePhotographed);
+        $this->assertEffect($peer, 'finishVerifying', 0);
+        $resumed->release(self::LEADER);
+        $this->settle();
         $this->assertEffect($peer, 'finishVerifying', 1);
         self::assertFalse($this->row($peer)->locksOut(self::VISITOR_KEY, self::CIRCLE_HASH));
         self::assertFalse($this->row(self::LEADER)->locksOut(self::VISITOR_KEY, self::CIRCLE_HASH));
@@ -211,7 +223,7 @@ final class PeerFreezeTopicTest extends TestCase
         $peer = $this->addParticipant(NodeRole::Slave);
         $this->initiator = $peer;
         $pipe = $this->connect($peer);
-        $generation = $this->enable($direct, beforeClosure: true);
+        $generation = $this->enable($direct, beforeClosure: true, freezeAttemptId: 'attempt-first');
         if (!$direct) {
             foreach ([self::LEADER, self::WITNESS, $peer] as $node) {
                 $this->network->within($node, $this->modes[$node]->onRosterStopped(...));
@@ -238,14 +250,14 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertSame($generation, $intent->target->descriptor->freezeId);
         self::assertSame($phase, $this->row(self::LEADER)->phase);
         self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
-        $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames(self::LEADER));
-        $closed = array_find_key($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO
-            && $frame->change instanceof FreezeChange && $frame->change->value instanceof FreezeIntent
-            && $frame->change->value->target?->barrierClosed === true);
-        $ready = array_find_key($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerProtectedModeReadyDTO);
+        $frames = array_column($this->numberedFrames($pipe->deliveredFrames(self::LEADER)), 1);
+        $closed = array_find_key($frames, self::intentFrame($phase, true));
+        $ready = array_find_key($frames, static fn (PeerDTO $frame): bool =>
+            $frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerProtectedModeReadyDTO);
         self::assertIsInt($closed);
         self::assertIsInt($ready);
         self::assertLessThan($ready, $closed);
+        self::assertSame($generation, $frames[$ready]->reply->freezeId);
         self::assertTrue($held->rtSyncStream()->isWriting());
         $this->assertEffect($peer, 'notifyInitiatorReady', 0);
 
@@ -255,28 +267,338 @@ final class PeerFreezeTopicTest extends TestCase
         $this->tickFreeze(self::LEADER);
         $this->network->run();
         self::assertTrue($this->picture($peer, self::LEADER)?->intent?->target?->barrierClosed);
+        self::assertSame('attempt-first', $this->picture($peer, self::LEADER)?->intent?->target?->descriptor->freezeAttemptId);
         self::assertSame($direct ? $phase : ProtectedModeRuntime::PHASE_ACTIVATING, $this->row($peer)->phase);
-        self::assertContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE,
-            array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER)));
+        self::assertCount(1, $this->readyOutcomes($pipe->deliveredFrames(self::LEADER)));
         $this->assertEffect($peer, 'notifyInitiatorReady', 0);
 
         $this->settle();
         $this->assertReady($peer, $pipe, $generation, $phase);
-        $this->network->within(self::LEADER, static fn () =>
-            $server->sendReady($held, static fn (): bool => $server->hasPositionedFreezeIntent($held, $intent)));
+        $original = $this->readyOutcomes($pipe->deliveredFrames(self::LEADER))[0];
+        $this->network->within(self::LEADER, static fn () => $server->sendToNode($peer, $original));
         $this->settle();
         $this->assertEffect($peer, 'notifyInitiatorReady', 1);
 
         $effects = $this->executors[$peer]->calls;
         $leaderEffects = $this->executors[self::LEADER]->calls;
         $beforeRetry = count($pipe->deliveredFrames(self::LEADER));
-        self::assertSame($generation, $this->enable($direct));
+        self::assertSame($generation, $this->enable($direct, freezeAttemptId: 'attempt-second'));
+        $retryFrames = array_slice($pipe->deliveredFrames(self::LEADER), $beforeRetry);
+        self::assertSame([DeliveryRefusalReason::FreezeConflict], $this->refusalReasons($retryFrames));
+        self::assertSame([], $this->readyOutcomes($retryFrames));
+
+        self::assertSame($generation, $this->enable($direct, freezeAttemptId: 'attempt-first'));
+        self::assertSame('attempt-first', $this->row($peer)->freezeAttemptId);
+        self::assertSame('attempt-first', $this->row(self::LEADER)->freezeAttemptId);
         self::assertSame([...$effects, 'notifyInitiatorReady'], $this->executors[$peer]->calls);
         self::assertSame($leaderEffects, $this->executors[self::LEADER]->calls);
         $retryFrames = array_slice($pipe->deliveredFrames(self::LEADER), $beforeRetry);
-        $retryTypes = array_map(ScriptedPeerTransport::frameType(...), $retryFrames);
-        self::assertCount(1, array_keys($retryTypes, PeerProtectedModeReadyDTO::MESSAGE_TYPE, true));
+        self::assertCount(1, $this->readyOutcomes($retryFrames));
         $this->assertApplied($peer, $generation, $phase, true);
+    }
+
+    /** @param string $initiator Node where the numbered repeat originates */
+    #[TestWith([self::WITNESS], 'follower')]
+    #[TestWith([self::LEADER], 'local leader')]
+    public function testANewRequestCanConfirmTheSameClosedFullFreeze(string $initiator): void
+    {
+        $this->initiator = $initiator;
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS);
+        $this->photographCircle();
+        $skippedFrames = count($this->votingPipe->deliveredFrames(self::LEADER));
+        $effects = array_map(static fn (FakeProtectedModeExecutor $executor): array => $executor->calls, $this->executors);
+        $repeat = new ProtectedModeEnableSignalData(
+            'restore', null, null, self::AGENT, null, $initiator, freezeAttemptId: 'repeat-attempt', expectedFreezeId: $generation,
+        );
+
+        $outcomes = $this->requestEnableWithReply($repeat);
+
+        $this->assertSame([DeliveryOutcome::Done], array_column($outcomes, 'outcome'));
+        $this->assertEquals(new PeerProtectedModeReadyDTO($generation), $outcomes[0]->reply);
+        $frames = array_slice($this->votingPipe->deliveredFrames(self::LEADER), $skippedFrames);
+        $this->assertCount($initiator === self::WITNESS ? 1 : 0, $this->readyOutcomes($frames));
+        $this->assertSame([], $this->refusalReasons($frames));
+        foreach ([self::LEADER, self::WITNESS] as $node) {
+            $this->assertSame($generation, $this->row($node)->freezeId);
+            $this->assertSame('original-attempt', $this->row($node)->freezeAttemptId);
+            $this->assertSame(1, $this->row($node)->circleNamedCount);
+            $this->assertSame([self::CIRCLE_HASH], $this->row($node)->circleSessionTokenHashes);
+            $this->assertSame($effects[$node], $this->executors[$node]->calls);
+        }
+    }
+
+    /**
+     * @param bool $empty Whether the leader accepted a photograph with no named verifiers
+     * @param int $namedCount Named verifiers in a nonempty photograph
+     */
+    #[TestWith([false], 'named photograph')]
+    #[TestWith([true], 'empty photograph')]
+    #[TestWith([false, 70], 'photograph larger than the retirement budget')]
+    public function testTheRestartedInitiatorReceivesTheAcceptedPhotographBeforeReady(bool $empty, int $namedCount = 1): void
+    {
+        $other = $this->addParticipant(NodeRole::Master);
+        $otherPipe = $this->connect($other);
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS, $other);
+        $hashes = $empty ? [] : ($namedCount === 1 ? [self::CIRCLE_HASH]
+            : array_map(static fn (int $number): string => hash('sha256', "verifier-{$number}"), range(1, $namedCount)));
+        $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+            $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, count($hashes), $hashes, $generation)));
+        self::assertTrue($this->row(self::LEADER)->circlePhotographed);
+        $stored = ProtectedModeRuntime::fromRow($this->row(self::WITNESS)->toArray());
+        $previous = $this->session(self::LEADER, self::WITNESS);
+        $this->votingPipe->cut();
+        $this->network->run();
+        $this->expire(self::WITNESS);
+        $this->addNode(self::WITNESS, NodeRole::Master, $stored);
+        $fresh = $this->connect(self::WITNESS);
+        self::assertNotSame($previous, $this->session(self::LEADER, self::WITNESS));
+        $this->stop(self::WITNESS);
+        $this->assertApplied(self::WITNESS, $generation, ProtectedModeRuntime::PHASE_ACTIVE, true);
+        self::assertFalse($this->row(self::WITNESS)->circlePhotographed);
+        $freshBefore = count($fresh->deliveredFrames(self::LEADER));
+        $otherBefore = count($otherPipe->deliveredFrames(self::LEADER));
+        $repeat = new ProtectedModeEnableSignalData(
+            'restore', null, null, self::AGENT, null, self::WITNESS, freezeAttemptId: 'repeat-attempt', expectedFreezeId: $generation,
+        );
+
+        $atReady = null;
+        $topic = new ReflectionProperty(PeerServer::class, 'freezeTopic')->getValue($this->network->server(self::LEADER));
+        $loop = new EventLoop();
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $outcomes = $this->requestEnableWithReply($repeat, static function () use (&$atReady): void {
+                $view = Hilos::$rt->hilosProtectedModeRuntime;
+                $atReady = [$view->circlePhotographed, $view->circleNamedCount, $view->circleSessionTokenHashes];
+            });
+            self::assertSame(!$empty, $topic->hasDelivery());
+            if ($namedCount > 32) {
+                $owedAfterOnePortion = null;
+                $loop->createReadyWork(static function () use ($topic, &$owedAfterOnePortion): void {
+                    $owedAfterOnePortion = $topic->hasDelivery();
+                })->markReady();
+                $this->network->within(self::LEADER, $loop->tick(...));
+                self::assertTrue($owedAfterOnePortion);
+            }
+            for ($turn = 0; $turn < 3 && $topic->hasDelivery(); ++$turn) {
+                $this->network->within(self::LEADER, $loop->tick(...));
+            }
+            self::assertFalse($topic->hasDelivery());
+        } finally {
+            $topic->bindDeliveryLoop(null);
+            $loop->close();
+        }
+
+        self::assertSame([DeliveryOutcome::Done], array_column($outcomes, 'outcome'));
+        $frames = array_slice($fresh->deliveredFrames(self::LEADER), $freshBefore);
+        $numbered = $this->numberedFrames($frames);
+        $photos = array_values(array_filter($numbered, static fn (array $pair): bool => $pair[1] instanceof PeerProtectedModeCircleDTO));
+        $ready = array_values(array_filter($numbered, static fn (array $pair): bool =>
+            $pair[1] instanceof PeerRequestOutcomeDTO && $pair[1]->reply instanceof PeerProtectedModeReadyDTO));
+        self::assertCount(1, $photos);
+        self::assertCount(1, $ready);
+        self::assertLessThan($ready[0][0], $photos[0][0]);
+        $snapshot = $photos[0][1]->snapshot;
+        self::assertSame($generation, $snapshot->freezeId);
+        self::assertSame(count($hashes), $snapshot->namedCount);
+        self::assertSame($hashes, $snapshot->sessionTokenHashes);
+        self::assertSame([true, $snapshot->namedCount, $snapshot->sessionTokenHashes], $atReady);
+        self::assertSame('original-attempt', $this->row(self::WITNESS)->freezeAttemptId);
+        self::assertSame($snapshot->sessionTokenHashes, $this->row(self::WITNESS)->circleSessionTokenHashes);
+        $otherFrames = array_slice($otherPipe->deliveredFrames(self::LEADER), $otherBefore);
+        self::assertNotContains(PeerProtectedModeCircleDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $otherFrames));
+    }
+
+    /**
+     * @param string $initiator Node where the repeat originates
+     * @param bool $replace Whether another full freeze follows the release
+     */
+    #[TestWith([self::WITNESS, false], 'follower after release')]
+    #[TestWith([self::WITNESS, true], 'follower after replacement')]
+    #[TestWith([self::LEADER, false], 'local leader after release')]
+    #[TestWith([self::LEADER, true], 'local leader after replacement')]
+    public function testADelayedRepeatRefusesAfterTheObservedFullFreezeEnds(string $initiator, bool $replace): void
+    {
+        $this->initiator = $initiator;
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS);
+        $repeat = new ProtectedModeEnableSignalData(
+            'restore', null, null, self::AGENT, null, $initiator, freezeAttemptId: 'repeat-attempt', expectedFreezeId: $generation,
+        );
+        $this->disable();
+        $this->resume(self::LEADER, self::WITNESS);
+
+        $current = null;
+        if ($replace) {
+            $current = $this->enable(freezeAttemptId: 'replacement-attempt');
+            $this->stop(self::LEADER, self::WITNESS);
+            $this->assertNotSame($generation, $current);
+        }
+        $effects = array_map(static fn (FakeProtectedModeExecutor $executor): array => $executor->calls, $this->executors);
+
+        $this->assertEquals(
+            [new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::FreezeMismatch)],
+            $this->requestEnableWithReply($repeat),
+        );
+        foreach ([self::LEADER, self::WITNESS] as $node) {
+            $this->assertSame($replace ? ProtectedModeRuntime::PHASE_ACTIVE : ProtectedModeRuntime::PHASE_INACTIVE, $this->row($node)->phase);
+            $this->assertSame($current, $this->row($node)->freezeId);
+            $this->assertSame($replace ? 'replacement-attempt' : null, $this->row($node)->freezeAttemptId);
+            $this->assertSame($effects[$node], $this->executors[$node]->calls);
+        }
+    }
+
+    /**
+     * @param ProtectedModeEnableSignalData $data Enable as carried from the initiating worker
+     * @param ?Closure(): void $onReady Inspects the runtime row at the ready handoff
+     * @return list<PeerRequestOutcome> Outcomes sent on the original local reply
+     */
+    private function requestEnableWithReply(ProtectedModeEnableSignalData $data, ?Closure $onReady = null): array
+    {
+        $outcomes = [];
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome, ?Closure $mayAdmit) use (&$outcomes, $onReady): void {
+            if ($mayAdmit !== null) {
+                self::assertTrue($mayAdmit());
+                $onReady?->__invoke();
+            }
+            $outcomes[] = $outcome;
+        });
+        $this->ask($this->initiator, static fn (ClusterProtectedMode $mode) =>
+            $reply->handle(static function (PeerRequestReply $answer) use ($mode, $data): void {
+                $answer->defer();
+                $mode->requestEnable($data, reply: $answer);
+            }));
+        return $outcomes;
+    }
+
+    #[TestWith([DeliveryOutcome::Done])]
+    #[TestWith([DeliveryOutcome::Refused])]
+    #[TestWith([DeliveryOutcome::NotDelivered])]
+    #[TestWith([DeliveryOutcome::Unknown])]
+    #[TestWith([DeliveryOutcome::Expired])]
+    public function testNumberedEnableOutcomes(DeliveryOutcome $expected): void
+    {
+        $held = $this->session(self::WITNESS, self::LEADER);
+        $prior = $expected === DeliveryOutcome::Refused ? $this->enable(direct: true, freezeAttemptId: 'earlier-attempt') : null;
+        $results = [];
+        $this->requestThroughPeer($expected, function (PeerServer $server, int $term, Closure $answer, ?int $deadline) use ($held): void {
+            $data = new ProtectedModeEnableSignalData(
+                'restore', null, self::INITIATOR_HASH, self::AGENT, null, self::WITNESS,
+                ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, 'new-attempt',
+            );
+            $server->sendEnable($held, $term, $data, $answer, $deadline);
+        }, $results);
+
+        if ($expected === DeliveryOutcome::Unknown) {
+            $this->tickFreeze(self::WITNESS);
+            $this->network->run();
+            $this->votingPipe->hold(self::LEADER);
+            $this->tickFreeze(self::LEADER);
+            $this->network->run();
+            self::assertTrue($this->picture(self::LEADER, self::WITNESS)->applied->barrierReady);
+            $this->loseRequestSession($results);
+        } else {
+            $this->settle();
+        }
+
+        self::assertCount(1, $results);
+        self::assertSame($expected, $results[0]->outcome);
+        self::assertSame($expected === DeliveryOutcome::Refused ? DeliveryRefusalReason::FreezeConflict : null, $results[0]->reason);
+        $generation = $this->row(self::LEADER)->freezeId;
+        if ($expected === DeliveryOutcome::Done || $expected === DeliveryOutcome::Unknown) {
+            self::assertNotNull($generation);
+            self::assertSame('new-attempt', $this->row(self::LEADER)->freezeAttemptId);
+        } else {
+            self::assertSame($prior, $generation);
+        }
+        if ($expected === DeliveryOutcome::Done) {
+            self::assertEquals(new PeerProtectedModeReadyDTO($generation), $results[0]->reply);
+        } else {
+            self::assertNull($results[0]->reply);
+        }
+    }
+
+    #[TestWith([DeliveryOutcome::Done])]
+    #[TestWith([DeliveryOutcome::Refused])]
+    #[TestWith([DeliveryOutcome::NotDelivered])]
+    #[TestWith([DeliveryOutcome::Unknown])]
+    #[TestWith([DeliveryOutcome::Expired])]
+    public function testNumberedDisableOutcomes(DeliveryOutcome $expected): void
+    {
+        $held = $this->session(self::WITNESS, self::LEADER);
+        $observed = $this->enable(direct: true, freezeAttemptId: 'observed-attempt');
+        $current = $observed;
+        if ($expected === DeliveryOutcome::Refused) {
+            $this->disable();
+            $current = $this->enable(direct: true, freezeAttemptId: 'later-attempt');
+        }
+        if ($expected === DeliveryOutcome::Unknown) {
+            $this->votingPipe->hold(self::LEADER);
+        }
+
+        $results = [];
+        $this->requestThroughPeer($expected, static function (
+            PeerServer $server, int $term, Closure $answer, ?int $deadline,
+        ) use ($held, $observed): void {
+            $data = new ProtectedModeDisableSignalData(self::AGENT, null, 'observed-attempt', $observed, 'attempt');
+            $server->sendDisable($held, $term, $data, $answer, $deadline);
+        }, $results);
+        if ($expected === DeliveryOutcome::Unknown) {
+            $this->loseRequestSession($results);
+        } else {
+            $this->settle();
+        }
+
+        self::assertEquals([new PeerRequestOutcome(
+            $expected, $expected === DeliveryOutcome::Refused ? DeliveryRefusalReason::FreezeMismatch : null,
+        )], $results);
+        if ($expected === DeliveryOutcome::Done || $expected === DeliveryOutcome::Unknown) {
+            self::assertNull($this->row(self::LEADER)->freezeId);
+            if ($expected === DeliveryOutcome::Done) {
+                self::assertTrue($this->picture(self::WITNESS, self::LEADER)->intent->allowsRelease($observed));
+            }
+        } else {
+            self::assertSame($current, $this->row(self::LEADER)->freezeId);
+        }
+    }
+
+    /**
+     * @param DeliveryOutcome $expected Scenario determining route or deadline setup
+     * @param Closure(PeerServer, int, Closure, ?int): void $send Request under test
+     * @param list<PeerRequestOutcome> $results Completions delivered to the fixture sender
+     */
+    private function requestThroughPeer(DeliveryOutcome $expected, Closure $send, array &$results): void
+    {
+        $sender = $this->network->server(self::WITNESS);
+        $term = $this->network->within(self::WITNESS, $sender->freezeTerm(...));
+        self::assertNotNull($term);
+        if ($expected === DeliveryOutcome::NotDelivered) {
+            $this->votingPipe->cut();
+            $this->network->run();
+        }
+        $deadline = $this->requestMs + 1;
+        $this->network->within(self::WITNESS, static function () use ($send, $sender, $term, &$results, $deadline): void {
+            $send($sender, $term, static function (PeerRequestOutcome $outcome) use (&$results): void {
+                $results[] = $outcome;
+            }, $deadline);
+        });
+        self::assertSame([], $results);
+        if ($expected === DeliveryOutcome::Expired) {
+            $this->requestMs = $deadline;
+        }
+        $this->network->run();
+        $this->requestMs = $deadline;
+    }
+
+    /** @param list<PeerRequestOutcome> $results Completions still waiting on the original session */
+    private function loseRequestSession(array $results): void
+    {
+        self::assertSame([], $results);
+        $this->votingPipe->cut();
+        $this->network->run();
+        $this->network->outlast(self::WITNESS, self::LEADER);
+        $this->network->run();
     }
 
     public function testTheLeaderCanRefuseAnEnableBeforePublishingAnyTarget(): void
@@ -289,8 +611,8 @@ final class PeerFreezeTopicTest extends TestCase
         $this->ask($peer, static fn (ClusterProtectedMode $mode) => $mode->requestEnable($data));
 
         self::assertNull($this->picture($peer, self::LEADER)?->intent?->target);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
+        $frames = $pipe->deliveredFrames(self::LEADER);
+        self::assertSame([DeliveryRefusalReason::FreezeConflict], $this->refusalReasons($frames));
         self::assertSame([
             ['agentType' => self::AGENT, 'agentIndex' => null, 'reason' => ProtectedModeRefusalCopy::ANOTHER_OPERATION],
         ], $relay->refusedCalls);
@@ -325,7 +647,7 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertSame($held, $this->session(self::WITNESS, self::LEADER));
         self::assertSame([
             $localRefusal,
-            ['agentType' => HilosAgentType::HILOS_INDEX, 'agentIndex' => null, 'reason' => ProtectedModeRefusalCopy::FOREIGN_FREEZE],
+            ['agentType' => HilosAgentType::HILOS_INDEX, 'agentIndex' => null, 'reason' => ProtectedModeRefusalCopy::ANOTHER_OPERATION],
         ], $relay->refusedCalls);
         self::assertSame($generation, $this->enable());
         $types = array_map(ScriptedPeerTransport::frameType(...), $resumed->deliveredFrames(self::WITNESS));
@@ -343,15 +665,15 @@ final class PeerFreezeTopicTest extends TestCase
         $this->settle();
         self::assertSame($held, $this->session(self::WITNESS, self::LEADER));
         self::assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $this->row(self::WITNESS)->phase);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $this->votingPipe->deliveredFrames(self::LEADER));
-        self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
-        self::assertNotContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $types);
+        $frames = $this->votingPipe->deliveredFrames(self::LEADER);
+        self::assertSame([DeliveryRefusalReason::FreezeCanceledByDisable], $this->refusalReasons($frames));
+        self::assertSame([], $this->readyOutcomes($frames));
 
         self::assertNotSame($generation, $this->enable(direct: true));
         $this->assertEffect(self::WITNESS, 'notifyInitiatorReady', 1);
         $this->disable();
-        $types = array_map(ScriptedPeerTransport::frameType(...), $this->votingPipe->deliveredFrames(self::LEADER));
-        self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
+        $frames = $this->votingPipe->deliveredFrames(self::LEADER);
+        self::assertSame([DeliveryRefusalReason::FreezeCanceledByDisable], $this->refusalReasons($frames));
     }
 
     public function testVerifyCanFollowAPositionedFullReadyDuringAnRtWrite(): void
@@ -379,14 +701,19 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $closed->target->phase);
         self::assertTrue($this->network->server(self::LEADER)->hasPositionedFreezeIntent($held, $closed));
 
+        $this->tickFreeze($peer);
+        self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $this->row($peer)->phase);
+        $this->assertEffect($peer, 'notifyInitiatorReady', 1);
+        self::assertCount(1, $this->readyOutcomes($pipe->deliveredFrames(self::LEADER)));
+        self::assertTrue($held->rtSyncStream()->isWriting());
         $this->network->within($peer, fn () => $this->modes[$peer]->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
         $pipe->release($peer);
         $this->settle();
         self::assertSame($held, $this->session(self::LEADER, $peer));
         self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $types);
-        self::assertNotContains(PeerProtectedModeRefusedDTO::MESSAGE_TYPE, $types);
+        $frames = $pipe->deliveredFrames(self::LEADER);
+        self::assertSame([], $this->refusalReasons($frames));
+        self::assertCount(1, $this->readyOutcomes($frames));
 
         $this->completeDatabase(self::WITNESS);
         $this->completeDatabase($peer);
@@ -395,10 +722,44 @@ final class PeerFreezeTopicTest extends TestCase
             $mode->requestRefreeze(new ProtectedModeRefreezeSignalData(self::AGENT, null)));
         $this->stop(self::LEADER, self::WITNESS, $peer);
         self::assertNotSame($generation, $this->enable());
-        $this->assertEffect($peer, 'notifyInitiatorReady', 1);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertNotContains(PeerProtectedModeRefusedDTO::MESSAGE_TYPE, $types);
-        self::assertCount(2, array_keys($types, PeerProtectedModeReadyDTO::MESSAGE_TYPE, true));
+        self::assertSame($held, $this->session(self::LEADER, $peer));
+        $this->assertEffect($peer, 'notifyInitiatorReady', 2);
+        $frames = $pipe->deliveredFrames(self::LEADER);
+        self::assertSame([], $this->refusalReasons($frames));
+        self::assertCount(2, $this->readyOutcomes($frames));
+    }
+
+    public function testVerifyRefusesTheLiveEnableStillWaitingForItsPhotograph(): void
+    {
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS);
+        $server = $this->network->server(self::LEADER);
+        $held = $this->session(self::LEADER, self::WITNESS);
+        $topic = new ReflectionProperty(PeerServer::class, 'freezeTopic')->getValue($server);
+        $loop = new EventLoop();
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $before = count($this->votingPipe->deliveredFrames(self::LEADER));
+            $this->photographCircle();
+            $this->issueEnable(direct: false, freezeAttemptId: 'original-attempt');
+            $this->settle();
+            $position = $server->freezeCirclePosition($held, $server->freezeTerm(), $generation);
+            self::assertNotNull($position);
+            self::assertNull($position->position);
+            self::assertSame([], $this->readyOutcomes(array_slice($this->votingPipe->deliveredFrames(self::LEADER), $before)));
+
+            $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+                $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
+            self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
+            $this->network->within(self::LEADER, $loop->tick(...));
+            $this->settle();
+            $frames = array_slice($this->votingPipe->deliveredFrames(self::LEADER), $before);
+            self::assertSame([DeliveryRefusalReason::FreezeCanceledByVerify], $this->refusalReasons($frames));
+            self::assertSame([], $this->readyOutcomes($frames));
+        } finally {
+            $topic->bindDeliveryLoop(null);
+            $loop->close();
+        }
     }
 
     #[TestWith(['ended'], 'positioned session ends before the first visit')]
@@ -685,12 +1046,13 @@ final class PeerFreezeTopicTest extends TestCase
         $loop = new EventLoop();
         $topic->bindDeliveryLoop($loop);
         try {
-            $this->network->within(self::LEADER, function (): void {
+            $generation = $this->row(self::LEADER)->freezeId;
+            $this->network->within(self::LEADER, function () use ($generation): void {
                 $mode = $this->modes[self::LEADER];
                 $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null));
                 $mode->requestPass(new ProtectedModePassSignalData(self::AGENT, null, self::PASS_HASH));
                 $mode->requestAdmit(self::PASS_HASH, self::ADMITTED_HASH);
-                $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, 1, [self::CIRCLE_HASH]));
+                $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, 1, [self::CIRCLE_HASH], $generation));
             });
             $this->network->run();
             self::assertSame([self::PASS_HASH], $this->row(self::LEADER)->passHashes);
@@ -747,6 +1109,10 @@ final class PeerFreezeTopicTest extends TestCase
 
             $this->network->within(self::LEADER, $loop->tick(...));
             $this->settle();
+            $circleAtAnnouncement = null;
+            $this->executors[$peer]->onFinishVerifying = function () use ($peer, &$circleAtAnnouncement): void {
+                $circleAtAnnouncement = $this->row($peer)->circleSessionTokenHashes;
+            };
             $this->resume(self::LEADER, self::WITNESS, $peer);
             $frames = $this->numberedFrames($pipe->deliveredFrames(self::LEADER));
             $changes = array_filter($frames, static fn (array $entry): bool => $verify($entry[1]));
@@ -768,6 +1134,8 @@ final class PeerFreezeTopicTest extends TestCase
             self::assertGreaterThan(reset($changes)[0], $actions[0][0]);
             self::assertGreaterThan($actions[0][0], $actions[1][0]);
             self::assertGreaterThan($actions[1][0], $actions[2][0]);
+            self::assertSame($generation, $actions[2][1]->snapshot->freezeId);
+            self::assertSame([self::CIRCLE_HASH], $circleAtAnnouncement);
             self::assertSame([self::PASS_HASH], $row->passHashes);
             self::assertSame([self::ADMITTED_HASH], $row->admittedSessionTokenHashes);
             self::assertSame([self::CIRCLE_HASH], $row->circleSessionTokenHashes);
@@ -796,8 +1164,19 @@ final class PeerFreezeTopicTest extends TestCase
         $topic->bindDeliveryLoop($loop);
         try {
             $hashes = array_map(static fn (int $number): string => hash('sha256', "verifier-{$number}"), range(1, 70));
-            $this->ask($this->initiator, static fn (ClusterProtectedMode $mode) =>
-                $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, count($hashes), $hashes)));
+            $generation = $this->row($this->initiator)->freezeId;
+            $diagnostics = new ReflectionProperty(ClusterProtectedMode::class, 'diagnosticWork');
+            $this->network->within($this->initiator, fn () => $this->modes[$this->initiator]
+                ->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, count($hashes), $hashes, $generation)));
+            $this->network->run();
+            foreach ([$this->initiator, self::LEADER] as $node) {
+                $queue = $diagnostics->getValue($this->modes[$node]);
+                self::assertFalse($queue->isEmpty());
+                $this->tickFreeze($node);
+                self::assertFalse($queue->isEmpty());
+                $this->tickFreeze($node);
+                self::assertTrue($queue->isEmpty());
+            }
             $seen = null;
             $loop->createReadyWork(static function () use (&$seen, $topic): void {
                 $seen = $topic->hasDelivery();
@@ -806,6 +1185,8 @@ final class PeerFreezeTopicTest extends TestCase
             self::assertTrue($seen);
             $this->network->run();
             self::assertSame($hashes, $this->row($peer)->circleSessionTokenHashes);
+            $this->assertEffect($peer, 'finishVerifying', 1);
+            $this->assertEffect($peer, 'announceVerifierCircle', 1);
             $this->network->within(self::LEADER, $loop->tick(...));
             self::assertTrue($topic->hasDelivery());
             $this->network->within(self::LEADER, $loop->tick(...));
@@ -971,7 +1352,7 @@ final class PeerFreezeTopicTest extends TestCase
     /** A late master can inherit a closed full target while its own roster finishes stopping. */
     public function testLateMasterPublishesTheProvenFullClosureInItsNewTerm(): void
     {
-        $generation = $this->enable();
+        $generation = $this->enable(freezeAttemptId: 'attempt-first');
         $this->stop(self::LEADER, self::WITNESS);
         $closed = $this->picture(self::WITNESS, self::LEADER)->intent;
         self::assertTrue($closed->target->barrierClosed);
@@ -981,6 +1362,8 @@ final class PeerFreezeTopicTest extends TestCase
         $this->network->link(self::FOLLOWER, self::WITNESS);
         $this->settle();
         self::assertSame($generation, $this->row(self::FOLLOWER)->freezeId);
+        self::assertSame('attempt-first', $this->picture(self::FOLLOWER, self::LEADER)?->intent?->target?->descriptor->freezeAttemptId);
+        self::assertSame('attempt-first', $this->row(self::FOLLOWER)->freezeAttemptId);
         self::assertNotContains(self::FOLLOWER, $closed->target->barrierNodeIds);
 
         $this->network->within(self::FOLLOWER, function (): void {
@@ -996,6 +1379,7 @@ final class PeerFreezeTopicTest extends TestCase
         $recovered = $this->picture(self::WITNESS, self::FOLLOWER)->intent;
         self::assertGreaterThan($closed->term, $recovered->term);
         self::assertEquals($closed->target, $recovered->target);
+        self::assertSame('attempt-first', $recovered->target->descriptor->freezeAttemptId);
         self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $this->row(self::FOLLOWER)->phase);
         $this->assertEffect(self::FOLLOWER, 'enterActivating', 1);
         $this->assertEffect(self::FOLLOWER, 'notifyInitiatorReady', 0);
@@ -1029,6 +1413,284 @@ final class PeerFreezeTopicTest extends TestCase
         $this->assertEffect($peer, 'enterActivating', 1);
         $this->assertEffect(self::WITNESS, 'notifyInitiatorReady', 1);
         $this->assertEffect($peer, 'notifyInitiatorReady', 0);
+    }
+
+    #[TestWith([false, null], 'named photograph on a new session')]
+    #[TestWith([true, null], 'empty photograph on a new session')]
+    #[TestWith([true, self::FOLLOWER], 'empty photograph with a new leader')]
+    #[TestWith([false, self::WITNESS], 'the live source takes leadership')]
+    public function testTheInitiatorOffersItsAcceptedFullPhotographAfterReconnecting(bool $empty, ?string $newLeader): void
+    {
+        $peer = $this->addParticipant(NodeRole::Master);
+        $this->connect($peer);
+        $generation = $this->enable();
+        $this->stop(self::LEADER, self::WITNESS, $peer);
+        $held = $this->session(self::LEADER, self::WITNESS);
+        $this->votingPipe->cut();
+        $this->network->run();
+        $this->expire(self::WITNESS);
+
+        $hashes = $empty ? [] : [self::CIRCLE_HASH];
+        $count = $empty ? 0 : 1;
+        $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+            $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, $count, $hashes, $generation)));
+        self::assertTrue($this->row(self::WITNESS)->circlePhotographed);
+        self::assertFalse($this->row(self::LEADER)->circlePhotographed);
+
+        if ($newLeader !== null) {
+            $this->network->link(self::WITNESS, $peer);
+            $this->settle();
+            $this->network->within($newLeader, function () use ($newLeader): void {
+                $this->masters[$newLeader]->triggerDesignatedElection();
+                $this->masters[$newLeader]->tick(++$this->now);
+            });
+            $this->network->run();
+            self::assertTrue($this->masters[$newLeader]->amLeader());
+            // The peer tick services the winner's immediate heartbeat before advancing its freeze.
+            $this->network->within($newLeader, fn () => $this->masters[$newLeader]->tick(++$this->now));
+            $this->settle();
+            self::assertSame($newLeader, $this->masters[self::WITNESS]->leaderId());
+        } else {
+            $this->connect(self::WITNESS);
+            self::assertNotSame($held, $this->session(self::LEADER, self::WITNESS));
+        }
+        $recipients = $newLeader === self::WITNESS ? [$peer, self::WITNESS] : [$peer, self::WITNESS, self::LEADER];
+        foreach ($recipients as $node) {
+            self::assertSame($generation, $this->row($node)->freezeId);
+            self::assertTrue($this->row($node)->circlePhotographed);
+            self::assertSame($count, $this->row($node)->circleNamedCount);
+            self::assertSame($hashes, $this->row($node)->circleSessionTokenHashes);
+        }
+    }
+
+    /** @param bool $onRequester Whether placement is holding the photograph on the requesting session */
+    #[TestWith([true], 'requesting session waits')]
+    #[TestWith([false], 'another session keeps making progress')]
+    public function testReadyFollowsThePhotographWhilePlacementWaits(bool $onRequester): void
+    {
+        $recipient = self::WITNESS;
+        if (!$onRequester) {
+            $recipient = $this->addParticipant(NodeRole::Master);
+            $this->connect($recipient);
+        }
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS);
+        if (!$onRequester) {
+            $this->stop($recipient);
+        }
+        $held = $this->session(self::LEADER, $recipient);
+        $hosted = $this->parkPlacementTurn(self::LEADER, $held);
+        $before = count($this->votingPipe->deliveredFrames(self::LEADER));
+        $this->photographCircle();
+        self::assertTrue($this->row(self::LEADER)->circlePhotographed);
+        $this->issueEnable(direct: false, freezeAttemptId: 'original-attempt');
+        $this->settle();
+        self::assertTrue($hosted->holdsAgent(PeerLink::orderAgentId('document', '1')));
+
+        $frames = array_slice($this->votingPipe->deliveredFrames(self::LEADER), $before);
+        $numbered = $this->numberedFrames($frames);
+        $photos = array_values(array_filter($numbered, static fn (array $pair): bool => $pair[1] instanceof PeerProtectedModeCircleDTO));
+        $ready = array_values(array_filter($numbered, static fn (array $pair): bool =>
+            $pair[1] instanceof PeerRequestOutcomeDTO && $pair[1]->reply instanceof PeerProtectedModeReadyDTO));
+        self::assertCount(1, $photos);
+        self::assertCount(1, $ready);
+        self::assertSame($generation, $photos[0][1]->snapshot->freezeId);
+        self::assertLessThan($ready[0][0], $photos[0][0]);
+        self::assertSame($held, $this->session(self::LEADER, $recipient));
+        $this->assertEffect(self::WITNESS, 'notifyInitiatorReady', 2);
+    }
+
+    /** @param bool $conditional Whether the repeat names a previously observed generation */
+    #[TestWith([false], 'original attempt')]
+    #[TestWith([true], 'conditional repeat')]
+    public function testReadyWaitsForItsNativePhotographVisitAcrossAWriterChange(bool $conditional): void
+    {
+        $peer = $this->addParticipant(NodeRole::Master);
+        $this->connect($peer);
+        $generation = $this->enable(freezeAttemptId: 'original-attempt');
+        $this->stop(self::LEADER, self::WITNESS, $peer);
+        $server = $this->network->server(self::LEADER);
+        $held = $this->session(self::LEADER, self::WITNESS);
+        $topic = new ReflectionProperty(PeerServer::class, 'freezeTopic')->getValue($server);
+        $loop = new EventLoop();
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $before = count($this->votingPipe->deliveredFrames(self::LEADER));
+            $this->photographCircle(empty: true);
+            self::assertTrue($this->row(self::LEADER)->circlePhotographed);
+            $repeat = new ProtectedModeEnableSignalData(
+                'restore', null, null, self::AGENT, null, self::WITNESS,
+                freezeAttemptId: $conditional ? 'repeat-attempt' : 'original-attempt',
+                expectedFreezeId: $conditional ? $generation : null,
+            );
+            $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) => $mode->requestEnable($repeat));
+            $frames = array_slice($this->votingPipe->deliveredFrames(self::LEADER), $before);
+            self::assertSame([], $this->readyOutcomes($frames));
+
+            $this->votingPipe->cut();
+            $this->network->run();
+            $resumed = $this->connect(self::WITNESS);
+            self::assertSame($held, $this->session(self::LEADER, self::WITNESS));
+            self::assertSame([], $this->readyOutcomes($resumed->deliveredFrames(self::LEADER)));
+
+            $this->network->within(self::LEADER, $loop->tick(...));
+            $this->settle();
+            $numbered = $this->numberedFrames($resumed->deliveredFrames(self::LEADER));
+            $photos = array_values(array_filter($numbered, static fn (array $pair): bool => $pair[1] instanceof PeerProtectedModeCircleDTO));
+            $ready = array_values(array_filter($numbered, static fn (array $pair): bool =>
+                $pair[1] instanceof PeerRequestOutcomeDTO && $pair[1]->reply instanceof PeerProtectedModeReadyDTO));
+            self::assertCount(1, $photos);
+            self::assertCount(1, $ready);
+            self::assertLessThan($ready[0][0], $photos[0][0]);
+            self::assertSame($generation, $photos[0][1]->snapshot->freezeId);
+            self::assertSame([], $photos[0][1]->snapshot->sessionTokenHashes);
+            $this->assertEffect(self::WITNESS, 'notifyInitiatorReady', 2);
+        } finally {
+            $topic->bindDeliveryLoop(null);
+            $loop->close();
+        }
+    }
+
+    public function testVerifyFollowsTheFullPhotographWhilePlacementWaits(): void
+    {
+        $generation = $this->enable();
+        $this->stop(self::LEADER, self::WITNESS);
+        $held = $this->session(self::WITNESS, self::LEADER);
+        $hosted = $this->parkPlacementTurn(self::WITNESS, $held, fillPortion: true);
+        $before = count($this->votingPipe->deliveredFrames(self::WITNESS));
+        $this->photographCircle();
+        self::assertTrue($this->row(self::LEADER)->circlePhotographed);
+        $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+            $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
+        self::assertTrue($hosted->holdsAgent(PeerLink::orderAgentId('document', '1')));
+
+        $frames = $this->numberedFrames(array_slice($this->votingPipe->deliveredFrames(self::WITNESS), $before));
+        $window = array_values(array_filter(array_column($frames, 1), static fn (PeerDTO $frame): bool =>
+            $frame instanceof PeerProtectedModeCircleDTO || $frame instanceof PeerProtectedModeVerifyDTO));
+        self::assertSame([PeerProtectedModeCircleDTO::class, PeerProtectedModeVerifyDTO::class],
+            array_map(static fn (PeerDTO $frame): string => $frame::class, $window));
+        self::assertSame($generation, $window[0]->snapshot->freezeId);
+        self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
+        self::assertSame([self::CIRCLE_HASH], $this->row(self::LEADER)->circleSessionTokenHashes);
+    }
+
+    public function testVerifyingIntentFollowsAnOfferedPhotographWhilePlacementWaits(): void
+    {
+        $peer = $this->addParticipant(NodeRole::Master);
+        $pipe = $this->connect($peer);
+        $generation = $this->enable();
+        $this->stop(self::LEADER, self::WITNESS, $peer);
+        $held = $this->session(self::LEADER, $peer);
+        $hosted = $this->parkPlacementTurn(self::LEADER, $held, fillPortion: true);
+        $before = count($pipe->deliveredFrames(self::LEADER));
+        $this->photographCircle();
+        self::assertTrue($this->row($peer)->circlePhotographed);
+        $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+            $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
+        self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
+        self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row($peer)->phase);
+        self::assertTrue($hosted->holdsAgent(PeerLink::orderAgentId('document', '1')));
+        $numbered = $this->numberedFrames(array_slice($pipe->deliveredFrames(self::LEADER), $before));
+        $verify = self::intentFrame(ProtectedModeRuntime::PHASE_VERIFYING, true);
+        $ordered = array_values(array_filter(array_column($numbered, 1), static fn (PeerDTO $frame): bool =>
+            $frame instanceof PeerProtectedModeCircleDTO || $frame instanceof PeerProtectedModeVerifyDTO || $verify($frame)));
+        self::assertSame([PeerProtectedModeCircleDTO::class, PeerTopicChangeDTO::class, PeerProtectedModeVerifyDTO::class],
+            array_map(static fn (PeerDTO $frame): string => $frame::class, $ordered));
+        self::assertSame($generation, $ordered[0]->snapshot->freezeId);
+        self::assertSame([self::CIRCLE_HASH], $this->row($peer)->circleSessionTokenHashes);
+    }
+
+    public function testVerifyIsWithheldWhenItsPhotographCannotTakeAPosition(): void
+    {
+        $generation = $this->enable();
+        $this->stop(self::LEADER, self::WITNESS);
+        $held = $this->session(self::WITNESS, self::LEADER);
+        $server = $this->network->server(self::WITNESS);
+        $intent = $this->picture(self::WITNESS, self::LEADER)->intent;
+        $before = count($this->votingPipe->deliveredFrames(self::WITNESS));
+        $this->network->within(self::WITNESS, static function () use ($server, $held, $intent, $generation): void {
+            $checks = 0;
+            $server->sendCircleToSession(
+                $held, $intent->target->descriptor, new VerifierCircleSnapshot(1, [self::CIRCLE_HASH], $generation),
+                static function () use (&$checks): bool {
+                    return ++$checks === 1;
+                },
+            );
+            self::assertSame(2, $checks);
+            self::assertFalse($server->freezeCirclePosition($held, $intent->term, $generation)?->position);
+        });
+        $this->ask(self::WITNESS, static fn (ClusterProtectedMode $mode) =>
+            $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
+
+        $frames = $this->numberedFrames(array_slice($this->votingPipe->deliveredFrames(self::WITNESS), $before));
+        self::assertSame([], array_filter(array_column($frames, 1), static fn (PeerDTO $frame): bool =>
+            $frame instanceof PeerProtectedModeCircleDTO || $frame instanceof PeerProtectedModeVerifyDTO));
+        self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $this->row(self::LEADER)->phase);
+        self::assertFalse($this->row(self::LEADER)->circlePhotographed);
+    }
+
+    /**
+     * @param string $from Publisher of the hosted snapshot owed before a placement turn
+     * @param PeerNodeSession $held Live recipient of both the fact and the placement turn
+     * @param bool $fillPortion Whether the placement turn should be the last turn of a portion
+     */
+    private function parkPlacementTurn(string $from, PeerNodeSession $held, bool $fillPortion = false): PeerPlacementTopicSession
+    {
+        $server = $this->network->server($from);
+        $picture = new HostedAgentsPicture([new PeerPlacedAgentEntry('document', '1')], null);
+        $this->network->within($from, static function () use ($server, $held, $picture): void {
+            $server->registerPlacementTopic(PeerTopicName::HostedAgents, $picture, static function (): void {}, snapshotKeys:
+                static fn (): array => $picture->entriesByOrderKey());
+            $server->startPlacementTopic($held, PeerTopicName::HostedAgents);
+        });
+        $this->network->run();
+        $hosted = $held->placementTopic(PeerTopicName::HostedAgents);
+        self::assertNotNull($hosted);
+        $key = PeerLink::orderAgentId('document', '1');
+        $portion = $fillPortion ? Closure::bind(
+            static fn (): int => PeerPlacementTopicSession::DEPENDENT_TURNS_PER_PASS, null, PeerPlacementTopicSession::class,
+        )() : 1;
+        $this->network->within($from, static function () use ($hosted, $key, $portion): void {
+            $hosted->requestSnapshot();
+            self::assertTrue($hosted->holdsAgent($key));
+            for ($left = $portion; $left > 0; --$left) {
+                $hosted->writeAfterPublication(
+                    [$key], $hosted->requiredPositionFor([$key]), static function (): void {},
+                    placementTurn: $left === 1, followsPlacementTurn: true,
+                );
+            }
+        });
+        self::assertTrue($hosted->holdsAgent(PeerLink::orderAgentId('document', '1')));
+        return $hosted;
+    }
+
+    public function testVerifyFollowsTheFullPhotographWhileRtWritesAreOpen(): void
+    {
+        $generation = $this->enable();
+        $this->stop(self::LEADER, self::WITNESS);
+        $held = $this->session(self::WITNESS, self::LEADER);
+        $stream = $held->rtSyncStream();
+        $before = count($this->votingPipe->deliveredFrames(self::WITNESS));
+        $this->votingPipe->hold(self::LEADER);
+        $this->network->within(self::WITNESS, function () use ($stream, $generation): void {
+            $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
+                ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), self::WITNESS);
+            $mode = $this->modes[self::WITNESS];
+            $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, 1, [self::CIRCLE_HASH], $generation));
+            $mode->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null));
+        });
+        $this->settle();
+        self::assertTrue($stream->isWriting());
+        $this->votingPipe->release(self::LEADER);
+
+        $frames = $this->numberedFrames(array_slice($this->votingPipe->deliveredFrames(self::WITNESS), $before));
+        $window = array_values(array_filter(array_column($frames, 1), static fn (PeerDTO $frame): bool =>
+            $frame instanceof PeerProtectedModeCircleDTO || $frame instanceof PeerProtectedModeVerifyDTO));
+        self::assertSame([PeerProtectedModeCircleDTO::class, PeerProtectedModeVerifyDTO::class],
+            array_map(static fn (PeerDTO $frame): string => $frame::class, $window));
+        self::assertSame($generation, $window[0]->snapshot->freezeId);
+        self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
+        self::assertSame([self::CIRCLE_HASH], $this->row(self::LEADER)->circleSessionTokenHashes);
     }
 
     /** A missed release must replay before local DB catch-up and roster resume can lift a full freeze. */
@@ -1613,11 +2275,15 @@ final class PeerFreezeTopicTest extends TestCase
     {
         $rt = new ClusterProtectedModeTestRtContext();
         if ($stored === null) {
-            $this->network->addNode($id, $role, rt: $rt);
+            $this->network->addNode($id, $role, rt: $rt, requestNowMs: fn (): int => $this->requestMs);
         } else {
             $this->network->restart($id, rt: $rt);
         }
         $this->network->within($id, function () use ($id, $role, $rt, $stored): void {
+            $placement = $this->createStub(WorkerPlacement::class);
+            $placement->method('locate')->willReturnCallback(fn () =>
+                $this->initiator === $id ? AgentLocation::here() : AgentLocation::onNode($this->initiator));
+            Hilos::$cluster->registerWorkerPlacement($placement);
             $rt->mountFeatureRuntime([]);
             if ($stored !== null) {
                 $rt->hilosProtectedModeRuntime->actions->restoreFromDisk($stored);
@@ -1730,11 +2396,12 @@ final class PeerFreezeTopicTest extends TestCase
     /**
      * @param bool $direct Whether to open verification without a full stop
      * @param bool $beforeClosure Whether to stop after the followers report their first local facts
+     * @param ?string $freezeAttemptId ID carried by the enable, if any
      * @return string Generation minted for the request
      */
-    private function enable(bool $direct = false, bool $beforeClosure = false): string
+    private function enable(bool $direct = false, bool $beforeClosure = false, ?string $freezeAttemptId = null): string
     {
-        $this->issueEnable($direct);
+        $this->issueEnable($direct, $freezeAttemptId);
         if ($beforeClosure) {
             $this->network->run();
             foreach (array_keys($this->modes) as $node) {
@@ -1751,11 +2418,17 @@ final class PeerFreezeTopicTest extends TestCase
         return $generation;
     }
 
-    /** @param bool $direct Whether to request a verification window without a full stop */
-    private function issueEnable(bool $direct): void
+    /**
+     * @param bool $direct Whether to request a verification window without a full stop
+     * @param ?string $freezeAttemptId ID carried by the enable, if any
+     */
+    private function issueEnable(bool $direct, ?string $freezeAttemptId = null): void
     {
-        $data = new ProtectedModeEnableSignalData('restore', 'accept-key', self::INITIATOR_HASH, self::AGENT, null,
-            $this->initiator, $direct ? ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW : ProtectedModeRuntime::ENTRY_MODE_FREEZE);
+        $data = new ProtectedModeEnableSignalData(
+            'restore', 'accept-key', self::INITIATOR_HASH, self::AGENT, null, $this->initiator,
+            $direct ? ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW : ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            $freezeAttemptId,
+        );
         $this->network->within($this->initiator, fn () => $this->modes[$this->initiator]->requestEnable($data));
     }
 
@@ -1769,8 +2442,14 @@ final class PeerFreezeTopicTest extends TestCase
     /** @param bool $empty Whether the photograph contains no named verifiers */
     private function photographCircle(bool $empty = false): void
     {
-        $this->ask($this->initiator, static fn (ClusterProtectedMode $mode) =>
-            $mode->requestCircle(new ProtectedModeCircleSignalData(self::AGENT, null, $empty ? 0 : 1, $empty ? [] : [self::CIRCLE_HASH])));
+        $photo = new ProtectedModeCircleSignalData(
+            self::AGENT,
+            null,
+            $empty ? 0 : 1,
+            $empty ? [] : [self::CIRCLE_HASH],
+            $this->row($this->initiator)->freezeId,
+        );
+        $this->ask($this->initiator, static fn (ClusterProtectedMode $mode) => $mode->requestCircle($photo));
     }
 
     /** Mint and spend a pass through the established window actions. */
@@ -2004,6 +2683,27 @@ final class PeerFreezeTopicTest extends TestCase
     }
 
     /**
+     * @param list<string> $frames Frames observed on the wire
+     * @return list<PeerRequestOutcomeDTO> Successful enable outcomes
+     */
+    private function readyOutcomes(array $frames): array
+    {
+        return array_values(array_filter(array_column($this->numberedFrames($frames), 1),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerProtectedModeReadyDTO));
+    }
+
+    /**
+     * @param list<string> $frames Frames observed on the wire
+     * @return list<DeliveryRefusalReason> Request refusals sent over this hop
+     */
+    private function refusalReasons(array $frames): array
+    {
+        $refused = array_filter(array_column($this->numberedFrames($frames), 1),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO && $frame->outcome === DeliveryOutcome::Refused);
+        return array_values(array_column($refused, 'reason'));
+    }
+
+    /**
      * @param string $peer Initiator waiting on this session
      * @param ScriptedPeerPipe $pipe Writer delivering the closure and ready
      * @param string $generation Generation ready is for
@@ -2019,7 +2719,9 @@ final class PeerFreezeTopicTest extends TestCase
                 self::assertSame($generation, $frame->change->value->target->descriptor->freezeId);
                 $closedPosition = $position;
             }
-            if ($frame instanceof PeerProtectedModeReadyDTO) {
+            if ($frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerProtectedModeReadyDTO) {
+                self::assertSame(DeliveryOutcome::Done, $frame->outcome);
+                self::assertSame($generation, $frame->reply->freezeId);
                 $readyPositions[] = $position;
             }
         }

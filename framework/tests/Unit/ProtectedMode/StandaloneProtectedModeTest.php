@@ -7,6 +7,11 @@ namespace Hilos\Tests\Unit\ProtectedMode;
 use Closure;
 
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
@@ -28,6 +33,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
+use RuntimeException;
 
 /**
  * Unit tests for the single-node freeze.
@@ -84,6 +90,104 @@ final class StandaloneProtectedModeTest extends TestCase
         $this->assertNull($this->executor->freeze?->initiatorNodeId);
     }
 
+    public function testEnableOutcomeWaitsForRosterAndAnAlreadyExpiredRequestDoesNotStartIt(): void
+    {
+        $outcomes = [];
+        $outcome = static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome->outcome;
+        };
+        $expired = new PeerRequestReply($outcome);
+        $expired->handle(fn (PeerRequestReply $reply) => $this->mode->requestEnable(
+            $this->enableData(),
+            TimeHelper::nowMs() - 1,
+            $reply,
+        ));
+        self::assertSame([DeliveryOutcome::Expired], $outcomes);
+        self::assertSame([], $this->executor->calls);
+
+        $held = new PeerRequestReply($outcome);
+        $held->handle(function (PeerRequestReply $reply): void {
+            $reply->defer();
+            $this->mode->requestEnable($this->enableData(), reply: $reply);
+        });
+        self::assertSame([DeliveryOutcome::Expired], $outcomes);
+        $this->recordInitiatorOnTheRuntimeRow(self::INITIATOR_TYPE, self::INITIATOR_INDEX, activate: false);
+
+        $this->mode->onRosterStopped();
+
+        self::assertSame([DeliveryOutcome::Expired, DeliveryOutcome::Done], $outcomes);
+        self::assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
+    }
+
+    public function testTheStoppedRosterSettlesEnableWhenTheActiveWriteFails(): void
+    {
+        $outcomes = [];
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome->outcome;
+        });
+        $reply->handle(function (PeerRequestReply $reply): void {
+            $reply->defer();
+            $this->mode->requestEnable($this->enableData(), reply: $reply);
+        });
+        $this->recordInitiatorOnTheRuntimeRow(self::INITIATOR_TYPE, self::INITIATOR_INDEX, activate: false);
+        $this->executor->failEnterActive = true;
+
+        try {
+            $this->mode->onRosterStopped();
+            self::fail('The failed active write must reach the roster error handler.');
+        } catch (RuntimeException $failure) {
+            self::assertSame('Active write failed', $failure->getMessage());
+        }
+
+        self::assertSame([DeliveryOutcome::Unknown], $outcomes);
+        self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+        self::assertSame(['enterActivating', 'enterActive'], $this->executor->calls);
+    }
+
+    public function testAnAttemptReleaseChecksTheRoundAgainWhenTheCleanupCanRun(): void
+    {
+        $this->executor->holdLift = true;
+        $first = $this->enableData(entryMode: StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, freezeAttemptId: 'first-attempt');
+        $this->mode->requestEnable($first);
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        $this->withDaemonTruthSource(fn () => $view->actions->enterVerificationWindow($this->executor->freeze, 'accept-9'));
+
+        $outcomes = [];
+        $release = function (string $attempt) use (&$outcomes): void {
+            $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome;
+            });
+            $reply->handle(function (PeerRequestReply $reply) use ($attempt): void {
+                $reply->defer();
+                $this->mode->requestDisable(new ProtectedModeDisableSignalData(
+                    self::INITIATOR_TYPE,
+                    self::INITIATOR_INDEX,
+                    expectedFreezeAttemptId: $attempt,
+                    releaseMode: ProtectedModeDisableSignalData::RELEASE_ATTEMPT,
+                ), reply: $reply);
+            });
+        };
+        $release('first-attempt');
+        self::assertSame([], $outcomes);
+
+        // A second release finishes the original window and the same agent opens a new one.
+        $this->executor->holdLift = false;
+        $this->mode->requestDisable($this->disableData(self::INITIATOR_TYPE, self::INITIATOR_INDEX));
+        $this->withDaemonTruthSource(fn () => $view->actions->enterInactive());
+        $this->mode->requestEnable($this->enableData(
+            entryMode: StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
+            freezeAttemptId: 'second-attempt',
+        ));
+        $this->withDaemonTruthSource(fn () => $view->actions->enterVerificationWindow($this->executor->freeze, 'accept-9'));
+        ($this->executor->heldLift)();
+
+        self::assertSame(DeliveryOutcome::Refused, $outcomes[0]->outcome);
+        self::assertSame(DeliveryRefusalReason::FreezeMismatch, $outcomes[0]->reason);
+        self::assertSame('second-attempt', $view->freezeAttemptId);
+        $release('second-attempt');
+        self::assertSame(DeliveryOutcome::Done, $outcomes[1]->outcome);
+    }
+
     public function testDirectEntrySignalsReadyWithoutWalkingTheRoster(): void
     {
         $this->mode->requestEnable($this->enableData(entryMode: StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW));
@@ -126,6 +230,25 @@ final class StandaloneProtectedModeTest extends TestCase
         $this->assertSame(ProtectedModeRefusalCopy::FOREIGN_FREEZE, $this->relay->refusedCalls[2]['reason']);
     }
 
+    public function testANewDirectRequestCannotConfirmTheEarlierWindow(): void
+    {
+        $first = $this->enableData(entryMode: StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, freezeAttemptId: 'first-attempt');
+        $this->mode->requestEnable($first);
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        $this->withDaemonTruthSource(fn () => $view->actions->enterVerificationWindow($this->executor->freeze, 'accept-9'));
+        $outcomes = [];
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome;
+        });
+        $reply->handle(fn (PeerRequestReply $reply) => $this->mode->requestEnable(
+            $this->enableData(entryMode: $first->entryMode, freezeAttemptId: 'second-attempt'), reply: $reply,
+        ));
+
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::FreezeConflict)], $outcomes);
+        self::assertSame('first-attempt', $view->freezeAttemptId);
+        self::assertSame(['enterVerificationWindow', 'notifyInitiatorReady'], $this->executor->calls);
+    }
+
     public function testDirectWindowRejectsRefreezeAndLiftsImmediately(): void
     {
         $this->enterDirectWindowOnTheRuntimeRow();
@@ -154,6 +277,7 @@ final class StandaloneProtectedModeTest extends TestCase
         // its initiator was told ready when the freeze first took hold - a second ready would
         // restart the operation behind the operator's back.
         $this->closeTheWindowBack();
+        $this->assertNull($this->executor->freeze?->freezeAttemptId);
         $this->recordInitiatorOnTheRuntimeRow(self::INITIATOR_TYPE, self::INITIATOR_INDEX, activate: false);
         $this->executor->calls = [];
 
@@ -299,7 +423,8 @@ final class StandaloneProtectedModeTest extends TestCase
 
     public function testEnableInsideTheVerificationWindowEntersAgainAndWaitsForTheRoster(): void
     {
-        $this->mode->requestEnable($this->enableData());
+        $this->mode->requestEnable($this->enableData(freezeAttemptId: 'attempt-first'));
+        $this->assertSame('attempt-first', $this->executor->freeze?->freezeAttemptId);
         $this->recordInitiatorOnTheRuntimeRow(self::INITIATOR_TYPE, self::INITIATOR_INDEX);
         $this->enterVerifyingOnTheRuntimeRow();
         $this->executor->calls = [];
@@ -311,6 +436,7 @@ final class StandaloneProtectedModeTest extends TestCase
             initiatorAgentType: self::INITIATOR_TYPE,
             initiatorAgentIndex: self::INITIATOR_INDEX,
             initiatorNodeId: null,
+            freezeAttemptId: 'attempt-second',
         );
         $this->mode->requestEnable($enable);
 
@@ -318,6 +444,7 @@ final class StandaloneProtectedModeTest extends TestCase
         $this->assertSame('accept-second', $this->executor->activatingAcceptKey);
         $this->assertSame('session-hash-second', $this->executor->activatingSessionTokenHash);
         $this->assertSame('restore', $this->executor->freeze?->operation);
+        $this->assertSame('attempt-second', $this->executor->freeze?->freezeAttemptId);
     }
 
     public function testTheRosterStoppedAfterEnteringAgainSignalsTheInitiatorReady(): void
@@ -869,6 +996,7 @@ final class StandaloneProtectedModeTest extends TestCase
                 StateProtectedModeRuntime::admittedSessionTokenHashes => [],
                 StateProtectedModeRuntime::circleSessionTokenHashes => [],
                 StateProtectedModeRuntime::circleNamedCount => 0,
+                StateProtectedModeRuntime::circlePhotographed => false,
                 StateProtectedModeRuntime::enteredFromBrowser => false,
             ]);
             $this->withDaemonTruthSource(static fn() => $view->actions->restoreFromDisk($row));
@@ -886,7 +1014,7 @@ final class StandaloneProtectedModeTest extends TestCase
      */
     private function closeTheWindowBack(): void
     {
-        $this->mode->requestEnable($this->enableData());
+        $this->mode->requestEnable($this->enableData(freezeAttemptId: 'attempt-first'));
         $this->recordInitiatorOnTheRuntimeRow(self::INITIATOR_TYPE, self::INITIATOR_INDEX);
         $this->enterVerifyingOnTheRuntimeRow();
         $this->mode->requestRefreeze(new ProtectedModeRefreezeSignalData(self::INITIATOR_TYPE, self::INITIATOR_INDEX));
@@ -941,12 +1069,14 @@ final class StandaloneProtectedModeTest extends TestCase
      * @param string $agentType Agent type asking to enter, the recorded initiator by default
      * @param ?int $agentIndex Agent index asking to enter
      * @param string $entryMode Entry variant
+     * @param ?string $freezeAttemptId ID minted for the enable, if available
      * @return ProtectedModeEnableSignalData Enable request of the single-node initiator
      */
     private function enableData(
         string $agentType = self::INITIATOR_TYPE,
         ?int $agentIndex = self::INITIATOR_INDEX,
         string $entryMode = StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
+        ?string $freezeAttemptId = null,
     ): ProtectedModeEnableSignalData {
         return new ProtectedModeEnableSignalData(
             operation: 'restore',
@@ -956,6 +1086,7 @@ final class StandaloneProtectedModeTest extends TestCase
             initiatorAgentIndex: $agentIndex,
             initiatorNodeId: null,
             entryMode: $entryMode,
+            freezeAttemptId: $freezeAttemptId,
         );
     }
 
@@ -1020,6 +1151,10 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
     /** @var array<string> Ordered method names invoked */
     public array $calls = [];
 
+    public bool $failEnterActive = false;
+    public bool $holdLift = false;
+    public ?Closure $heldLift = null;
+
     /** @var ?string Accept key passed to the most recent enterActivating call */
     public ?string $activatingAcceptKey = null;
 
@@ -1063,11 +1198,15 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         ?string $initiatorAcceptKey,
     ): void {
         $this->calls[] = 'enterVerificationWindow';
+        $this->freeze = $freeze;
     }
 
     public function enterActive(): void
     {
         $this->calls[] = 'enterActive';
+        if ($this->failEnterActive) {
+            throw new RuntimeException('Active write failed');
+        }
     }
 
     public function enterDeactivating(): void
@@ -1091,6 +1230,11 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         $this->calls[] = 'finishVerifying';
     }
 
+    public function announceVerifierCircle(string $freezeId): void
+    {
+        $this->calls[] = 'announceVerifierCircle';
+    }
+
     public function announcePassIssued(): void
     {
         $this->calls[] = 'announcePassIssued';
@@ -1101,10 +1245,21 @@ final class FakeStandaloneExecutor implements ProtectedModeExecutor
         $this->calls[] = 'admitVerifier';
     }
 
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void
     {
         $this->calls[] = 'enterInactive';
-        $onApplied?->__invoke();
+        $apply = static function () use ($canLift, $onApplied, $onRejected): void {
+            if ($canLift === null || $canLift()) {
+                $onApplied?->__invoke();
+            } else {
+                $onRejected?->__invoke();
+            }
+        };
+        if ($this->holdLift) {
+            $this->heldLift = $apply;
+        } else {
+            $apply();
+        }
     }
 
     public function finishLift(): void

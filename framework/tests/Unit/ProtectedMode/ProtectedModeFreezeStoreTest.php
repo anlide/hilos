@@ -112,7 +112,8 @@ final class ProtectedModeFreezeStoreTest extends TestCase
     public function testExecutorPersistsGenerationAcrossEveryOccupiedPhaseAndRestart(): void
     {
         $executor = $this->executorOnAMountedNode();
-        $executor->enterActivating($this->freeze()->withFreezeId('generation-a'), 'operator');
+        $freeze = $this->freeze()->withFreezeId('generation-a')->withFreezeAttemptId('attempt-a');
+        $executor->enterActivating($freeze, 'operator');
         $this->assertSame('generation-a', new ProtectedModeFreezeStore()->load()?->freezeId);
         $executor->enterActive();
         $this->assertSame('generation-a', new ProtectedModeFreezeStore()->load()?->freezeId);
@@ -121,9 +122,11 @@ final class ProtectedModeFreezeStoreTest extends TestCase
 
         $restored = new ProtectedModeFreezeStore()->load();
         $this->assertNotNull($restored);
+        $this->assertSame('attempt-a', $restored->freezeAttemptId);
         $this->mountNode();
         Hilos::$rt?->hilosProtectedModeRuntime?->actions->restoreFromDisk($restored);
         $this->assertSame('generation-a', Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
+        $this->assertSame('attempt-a', Hilos::$rt?->hilosProtectedModeRuntime?->freezeAttemptId);
 
         $executor->enterInactive();
         $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
@@ -133,12 +136,13 @@ final class ProtectedModeFreezeStoreTest extends TestCase
     public function testLegacyVersionTwoFileRestoresAnUnknownGeneration(): void
     {
         $row = $this->row(StateProtectedModeRuntime::PHASE_ACTIVE);
-        unset($row[StateProtectedModeRuntime::freezeId]);
+        unset($row[StateProtectedModeRuntime::freezeId], $row[StateProtectedModeRuntime::freezeAttemptId]);
         file_put_contents($this->freezeFile(), (string)json_encode(['version' => 2, 'row' => $row]));
 
         $restored = new ProtectedModeFreezeStore()->load();
         $this->assertNotNull($restored);
         $this->assertNull($restored->freezeId);
+        $this->assertNull($restored->freezeAttemptId);
         $this->mountNode();
         Hilos::$rt?->hilosProtectedModeRuntime?->actions->restoreFromDisk($restored);
         $this->assertNull(Hilos::$rt?->hilosProtectedModeRuntime?->freezeId);
@@ -487,9 +491,10 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertStringNotContainsString(StateProtectedModeRuntime::maintenanceNodes, $json);
     }
 
-    public function testFreezeSaveExcludesWatchdogPresentationAndNodeReports(): void
+    public function testFreezeSaveExcludesLiveCircleEvidenceWatchdogPresentationAndNodeReports(): void
     {
         $row = $this->row(StateProtectedModeRuntime::PHASE_ACTIVE);
+        $row[StateProtectedModeRuntime::circlePhotographed] = true;
         $row[StateProtectedModeRuntime::diagnosticsNodeId] = 'node-a';
         $row[StateProtectedModeRuntime::stoppedAgentCount] = 4;
         $snapshot = $this->watchdogSnapshot();
@@ -500,6 +505,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertIsString($json);
         $this->assertSame(['version' => 2, 'row' => array_diff_key($row, [
             ...$snapshot->toArray(), StateProtectedModeRuntime::maintenanceNodes => null,
+            StateProtectedModeRuntime::circlePhotographed => null,
             StateProtectedModeRuntime::diagnosticsNodeId => null,
             StateProtectedModeRuntime::stoppedAgentCount => null,
             StateProtectedModeRuntime::preservedAgentTypes => null,
@@ -511,6 +517,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertStringNotContainsString('ops@example.test', $json);
         $this->assertStringNotContainsString('quiesce-overdue', $json);
         $this->assertStringNotContainsString('node-pending', $json);
+        $this->assertFalse(new ProtectedModeFreezeStore()->load()->circlePhotographed);
     }
 
     public function testVersionTwoWithoutWatchdogKeysLoadsWithUnpublishedDefaults(): void
@@ -666,6 +673,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ])->toArray();
     }
@@ -699,6 +707,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-9'],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => true,
         ]);
     }

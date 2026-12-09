@@ -324,6 +324,34 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
         $this->assertSame(['session-hash-7', 'circle-hash-1'], $this->notifier->reassessedSessions);
     }
 
+    public function testTheLateFullPhotographOnlyReassessesNewCircleSessions(): void
+    {
+        $generation = 'f1:issuer:1';
+        $freeze = $this->freeze()->withFreezeId($generation)->withInitiatorSessionTokenHash('session-hash-7');
+        $this->executor->enterActivating($freeze, 'accept-7');
+        $this->executor->enterActive();
+        $this->executor->enterVerifying();
+        $this->executor->finishVerifying();
+
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        $view->actions->issuePass('pass-hash');
+        $this->executor->admitVerifier('admitted-hash');
+        $view->actions->admitCircle(new VerifierCircleSnapshot(
+            3,
+            ['session-hash-7', 'admitted-hash', 'new-circle-hash'],
+            $generation,
+        ));
+        $this->executor->announceVerifierCircle($generation);
+
+        $this->assertSame(
+            ['session-hash-7', 'admitted-hash', 'new-circle-hash'],
+            array_column($this->notifier->sessionFrames, 1),
+        );
+        $this->assertSame(['session-hash-7', 'admitted-hash', 'new-circle-hash'], $this->notifier->reassessedSessions);
+        $this->assertSame([], $this->notifier->lockedOutFrames);
+        $this->assertTrue($this->notifier->sessionFrames[2][0]->passIssued);
+    }
+
     public function testAnEmptyCircleLeavesTheOperatorAlone(): void
     {
         // A freeze that named a circle nobody of which was online photographs nothing; the window

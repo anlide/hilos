@@ -4,36 +4,46 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Socket\Worker;
 
-use Hilos\Socket\Worker\DTO\ProtectedModeReadyDTO;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-/**
- * Tests the protected-mode ready relay frame (HIL-267 slice 5f).
- *
- * Once the leader learns every node has quiesced, the daemon on the initiator node relays the ready
- * to the worker hosting the initiator agent over this daemon->worker frame. The frame only names the
- * agent — the arrival is the whole message. Here we lock the wire shape and that
- * {@see WorkerDTO::factoryWorkerDTO()} dispatches the type back to its class. The daemon-side
- * resolution to the agent's worker is exercised by the cluster e2e slice.
- */
 final class ProtectedModeReadyFrameTest extends TestCase
 {
-    public function testReadyFrameRoundTripsThroughTheWire(): void
+    #[DataProvider('outcomes')]
+    public function testOutcomeRoundTripsThroughWorkerFactory(ProtectedModeRequestOutcome $result, array $fields): void
     {
-        $frame = new ProtectedModeReadyDTO('backup:0');
+        $frame = new ProtectedModeRequestOutcomeDTO('backup:0', 2, $result);
+        $wire = [
+            'type' => 'protected_mode_request_outcome',
+            'agentId' => 'backup:0',
+            'requestId' => 2,
+            'outcome' => $result->outcome->value,
+        ] + $fields;
 
-        $restored = ProtectedModeReadyDTO::fromJson($frame->toJson());
-
-        $this->assertSame(ProtectedModeReadyDTO::MESSAGE_TYPE, $restored->getType());
-        $this->assertSame('backup:0', $restored->agentId);
+        self::assertSame($wire, $frame->toArray());
+        self::assertEquals($frame, WorkerDTO::factoryWorkerDTO(json_encode($wire, JSON_THROW_ON_ERROR)));
     }
 
-    public function testFactoryDispatchesReadyFrameToItsClass(): void
+    public static function outcomes(): iterable
     {
-        $restored = WorkerDTO::factoryWorkerDTO(new ProtectedModeReadyDTO('backup:0')->toJson());
-
-        $this->assertInstanceOf(ProtectedModeReadyDTO::class, $restored);
-        $this->assertSame('backup:0', $restored->agentId);
+        yield 'clustered enable' => [new ProtectedModeRequestOutcome(DeliveryOutcome::Done, freezeId: 'freeze-1'), ['freezeId' => 'freeze-1']];
+        yield 'standalone enable or release' => [new ProtectedModeRequestOutcome(DeliveryOutcome::Done), []];
+        yield 'changed freeze' => [
+            new ProtectedModeRequestOutcome(DeliveryOutcome::Refused, new DeliveryRefusal(DeliveryRefusalReason::FreezeMismatch)),
+            ['reason' => 'freeze_mismatch'],
+        ];
+        yield 'busy' => [
+            new ProtectedModeRequestOutcome(DeliveryOutcome::Refused, new DeliveryRefusal(DeliveryRefusalReason::Busy, 1800000000000)),
+            ['reason' => 'busy', 'until' => 1800000000000],
+        ];
+        yield 'expired at recipient' => [new ProtectedModeRequestOutcome(DeliveryOutcome::Expired), []];
+        yield 'unwritten' => [new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered), []];
+        yield 'connection lost after write' => [new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown), []];
     }
 }

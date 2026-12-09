@@ -50,10 +50,13 @@ use Hilos\ProtectedMode\DTO\ManualMaintenancePassSignalData;
 use Hilos\ProtectedMode\DTO\ManualMaintenancePassDoneSignalData;
 use Hilos\ProtectedMode\ManualMaintenanceOutcome;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeReleaseConfirmation;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Users\AccountErasureProgressResolver;
@@ -78,10 +81,7 @@ use Throwable;
 abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
 {
     use ProtectedModeOperatorTrait;
-    use ProtectedModeTestDriverTrait {
-        onProtectedModeReady as private onProtectedModeTestReady;
-        onProtectedModeRefused as private onProtectedModeTestRefused;
-    }
+    use ProtectedModeTestDriverTrait;
 
     public const string AGENT_TYPE = HilosAgentType::HILOS_INDEX;
 
@@ -181,6 +181,8 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
 
     /** @var float Time at which the pending manual request was queued */
     private float $manualMaintenanceSince = 0.0;
+
+    private ?ProtectedModeReleaseConfirmation $manualMaintenanceRelease = null;
 
     /** @var string Hash whose arrival confirms a pending pass */
     private string $manualMaintenancePassHash = '';
@@ -295,7 +297,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
             return;
         }
 
-        $this->armManualMaintenance(self::MANUAL_ENABLE, $reply);
+        $waiter = $this->armManualMaintenance(self::MANUAL_ENABLE, $reply);
 
         try {
             $this->requestProtectedModeEnable(
@@ -303,6 +305,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
                 $acceptKey,
                 $sessionHash,
                 StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
+                onOutcome: fn (ProtectedModeRequestOutcome $outcome) => $this->handleManualMaintenanceOutcome($waiter, $outcome),
             );
         } catch (Throwable $e) {
             $this->finishManualMaintenance(ManualMaintenanceOutcome::refused('enable request failed: ' . $e->getMessage()));
@@ -310,20 +313,26 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     }
 
     /**
-     * Opens a manual maintenance window to all visitors after its runtime row becomes inactive.
+     * Opens a manual maintenance window and waits for acceptance and local application.
      *
      * @param Closure(ManualMaintenanceOutcome):void $reply One result after confirmation or refusal
      */
     protected function disableManualMaintenance(Closure $reply): void
     {
-        if (!$this->admitManualMaintenanceRequest($reply)) {
+        $freeze = $this->admitManualMaintenanceRequest($reply);
+        if ($freeze === null) {
             return;
         }
 
-        $this->armManualMaintenance(self::MANUAL_DISABLE, $reply);
+        $waiter = $this->armManualMaintenance(self::MANUAL_DISABLE, $reply);
+        $release = $this->manualMaintenanceRelease = new ProtectedModeReleaseConfirmation($freeze);
 
         try {
-            $this->requestProtectedModeDisable();
+            $this->requestProtectedModeDisable(
+                expectedFreezeAttemptId: $release->freezeAttemptId,
+                expectedFreezeId: $release->freezeId,
+                onOutcome: fn (ProtectedModeRequestOutcome $outcome) => $this->handleManualMaintenanceOutcome($waiter, $outcome),
+            );
         } catch (Throwable $e) {
             $this->finishManualMaintenance(ManualMaintenanceOutcome::refused('disable request failed: ' . $e->getMessage()));
         }
@@ -336,7 +345,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
      */
     protected function mintManualMaintenancePass(Closure $reply): void
     {
-        if (!$this->admitManualMaintenanceRequest($reply)) {
+        if ($this->admitManualMaintenanceRequest($reply) === null) {
             return;
         }
 
@@ -401,38 +410,11 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     public function onSignalRtSyncUpdated(RtSyncUpdatedSignalData $data, string $source, string $name): void
     {
         if ($data->collectionKey === StateProtectedModeRuntime::RT_ITEM) {
+            $this->observeManualMaintenanceRelease($this->manualMaintenanceRow());
+            $this->observeProtectedModeOperatorRuntime();
+            $this->observeProtectedModeTestRuntime();
             AbstractHilosMaintenancePage::markStale();
         }
-    }
-
-    /**
-     * Routes the ready relay to the one pending enable request.
-     */
-    public function onProtectedModeReady(): void
-    {
-        if ($this->manualMaintenanceAction === self::MANUAL_ENABLE) {
-            $this->finishManualMaintenance(ManualMaintenanceOutcome::succeeded(StateProtectedModeRuntime::PHASE_VERIFYING));
-
-            return;
-        }
-
-        $this->onProtectedModeTestReady();
-    }
-
-    /**
-     * Routes a core refusal to the one pending enable request.
-     *
-     * @param string $reason Reason from the protected-mode daemon
-     */
-    public function onProtectedModeRefused(string $reason): void
-    {
-        if ($this->manualMaintenanceAction === self::MANUAL_ENABLE) {
-            $this->finishManualMaintenance(ManualMaintenanceOutcome::refused($reason));
-
-            return;
-        }
-
-        $this->onProtectedModeTestRefused($reason);
     }
 
     /**
@@ -793,8 +775,13 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
             }
 
             $reason = (string)$outcome->reason;
-            if ($outcome->status === ManualMaintenanceOutcome::UNCONFIRMED && $outcome->phase !== null) {
-                $reason .= " (phase: {$outcome->phase})";
+            if ($outcome->status === ManualMaintenanceOutcome::UNCONFIRMED) {
+                if ($outcome->phase !== null) {
+                    $reason .= " (phase: {$outcome->phase})";
+                }
+                if ($command->command !== CliCommands::MAINTENANCE_PASS) {
+                    $reason .= '. Check the current maintenance state before trying again.';
+                }
             }
 
             $this->replyToCommand(CommandReplyDTO::error($command->correlationId, $reason)->forAttempt($command->commandAttemptId));
@@ -805,27 +792,27 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
      * Admits a manual disable or pass only for this index agent's direct window.
      *
      * @param Closure(ManualMaintenanceOutcome):void $reply Refusal receiver
-     * @return bool Whether the request may be sent to the protected-mode core
+     * @return ?ProtectedModeRuntime The window this request can drive
      */
-    private function admitManualMaintenanceRequest(Closure $reply): bool
+    private function admitManualMaintenanceRequest(Closure $reply): ?ProtectedModeRuntime
     {
         if ($this->protectedModeRequestInFlight()) {
             $reply(ManualMaintenanceOutcome::refused('another protected-mode request is still in flight'));
 
-            return false;
+            return null;
         }
 
         $freeze = $this->manualMaintenanceRow();
         if ($freeze === null) {
             $reply(ManualMaintenanceOutcome::refused('protected mode is not mounted on this node'));
 
-            return false;
+            return null;
         }
 
         if ($freeze->phase !== StateProtectedModeRuntime::PHASE_VERIFYING) {
             $reply(ManualMaintenanceOutcome::refused("the mode is '{$freeze->phase}', not verifying"));
 
-            return false;
+            return null;
         }
 
         if (
@@ -834,7 +821,7 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         ) {
             $reply(ManualMaintenanceOutcome::refused('the current window is not manual maintenance'));
 
-            return false;
+            return null;
         }
 
         $index = $this->getIndex();
@@ -844,10 +831,10 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         ) {
             $reply(ManualMaintenanceOutcome::refused('manual maintenance was initiated by another agent'));
 
-            return false;
+            return null;
         }
 
-        return true;
+        return $freeze;
     }
 
     /**
@@ -863,12 +850,40 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
     /**
      * @param string $action Manual request kind
      * @param Closure(ManualMaintenanceOutcome):void $reply Result receiver
+     * @return Closure(ManualMaintenanceOutcome):void Receiver unique to this wait
      */
-    private function armManualMaintenance(string $action, Closure $reply): void
+    private function armManualMaintenance(string $action, Closure $reply): Closure
     {
-        $this->manualMaintenanceReply = $reply;
+        $this->manualMaintenanceReply = static fn (ManualMaintenanceOutcome $outcome) => $reply($outcome);
         $this->manualMaintenanceAction = $action;
         $this->manualMaintenanceSince = microtime(true);
+
+        return $this->manualMaintenanceReply;
+    }
+
+    /**
+     * Takes the outcome only while the original operator wait is live.
+     *
+     * @param Closure(ManualMaintenanceOutcome):void $waiter Receiver unique to the originating wait
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of its enable or disable
+     */
+    private function handleManualMaintenanceOutcome(Closure $waiter, ProtectedModeRequestOutcome $outcome): void
+    {
+        if ($this->manualMaintenanceReply !== $waiter) {
+            return;
+        }
+
+        $phase = $this->manualMaintenanceRow()?->phase;
+        if ((microtime(true) - $this->manualMaintenanceSince) >= CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            $this->expireManualMaintenance($phase);
+        } elseif ($outcome->outcome !== DeliveryOutcome::Done) {
+            $this->finishManualMaintenance(ManualMaintenanceOutcome::fromFailedRequest($outcome, $phase));
+        } elseif ($this->manualMaintenanceRelease !== null) {
+            $this->manualMaintenanceRelease->accept();
+            $this->observeManualMaintenanceRelease($this->manualMaintenanceRow());
+        } else {
+            $this->finishManualMaintenance(ManualMaintenanceOutcome::succeeded(StateProtectedModeRuntime::PHASE_VERIFYING));
+        }
     }
 
     /**
@@ -891,8 +906,19 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         $this->manualMaintenanceReply = null;
         $this->manualMaintenanceAction = null;
         $this->manualMaintenanceSince = 0.0;
+        $this->manualMaintenanceRelease = null;
         $this->manualMaintenancePassHash = '';
         $this->manualMaintenancePass = null;
+    }
+
+    /** @param ?ProtectedModeRuntime $freeze Current local protected-mode row */
+    private function observeManualMaintenanceRelease(?ProtectedModeRuntime $freeze): void
+    {
+        $this->manualMaintenanceRelease?->observe($freeze);
+        if ($this->manualMaintenanceRelease?->confirmsOpening($freeze)
+            && (microtime(true) - $this->manualMaintenanceSince) < CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            $this->finishManualMaintenance(ManualMaintenanceOutcome::succeeded(StateProtectedModeRuntime::PHASE_INACTIVE));
+        }
     }
 
     /**
@@ -900,20 +926,17 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
      */
     private function tickManualMaintenance(): void
     {
-        if ($this->manualMaintenanceReply === null) {
+        $waiter = $this->manualMaintenanceReply;
+        if ($waiter === null) {
             return;
         }
 
         $freeze = $this->manualMaintenanceRow();
         $phase = $freeze?->phase;
 
-        if (
-            $this->manualMaintenanceAction === self::MANUAL_DISABLE
-            && $freeze !== null
-            && $phase === StateProtectedModeRuntime::PHASE_INACTIVE
-        ) {
-            $this->finishManualMaintenance(ManualMaintenanceOutcome::succeeded($phase));
-
+        $waitExpired = (microtime(true) - $this->manualMaintenanceSince) >= CommandChannelWindows::AGENT_WAIT_SECONDS;
+        $this->observeManualMaintenanceRelease($freeze);
+        if ($this->manualMaintenanceReply !== $waiter) {
             return;
         }
 
@@ -927,10 +950,14 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
             return;
         }
 
-        if ((microtime(true) - $this->manualMaintenanceSince) < CommandChannelWindows::AGENT_WAIT_SECONDS) {
-            return;
+        if ($waitExpired) {
+            $this->expireManualMaintenance($phase);
         }
+    }
 
+    /** @param ?string $phase Last local phase at expiration of the operator's wait */
+    private function expireManualMaintenance(?string $phase): void
+    {
         $waited = CommandChannelWindows::AGENT_WAIT_SECONDS;
         $reason = $this->manualMaintenanceAction === self::MANUAL_PASS
             ? "protected mode did not record the pass within {$waited}s; if it lands late, close and reopen the window to void it"

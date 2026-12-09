@@ -153,8 +153,6 @@ abstract class PeerDTO extends BaseDTO
             PeerHttpReplyDTO::MESSAGE_TYPE => PeerHttpReplyDTO::fromArray($data),
             PeerCommandReplyDTO::MESSAGE_TYPE => PeerCommandReplyDTO::fromArray($data),
             PeerProtectedModeEnableDTO::MESSAGE_TYPE => PeerProtectedModeEnableDTO::fromArray($data),
-            PeerProtectedModeReadyDTO::MESSAGE_TYPE => PeerProtectedModeReadyDTO::fromArray($data),
-            PeerProtectedModeRefusedDTO::MESSAGE_TYPE => PeerProtectedModeRefusedDTO::fromArray($data),
             PeerProtectedModeDisableDTO::MESSAGE_TYPE => PeerProtectedModeDisableDTO::fromArray($data),
             PeerProtectedModeNodeReportDTO::MESSAGE_TYPE => PeerProtectedModeNodeReportDTO::fromArray($data),
             PeerDbReHydrateDTO::MESSAGE_TYPE => PeerDbReHydrateDTO::fromArray($data),

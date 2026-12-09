@@ -67,9 +67,10 @@ The nested enable payload carries `entryMode`: `freeze` keeps the two-phase
 restore path, and `verification_window` enters `verifying` directly on a single
 node or on the cluster leader and its linked peers of both roles. Old payloads
 without the key mean `freeze`.
-The worker envelope and route stay the same. The runtime row records `entryMode`
-while occupied and clears it on lift; an old version-one state file without it
-means `freeze` while occupied. See *Manual Maintenance* for the cluster round.
+The worker envelope carries the request ID and deadline. The daemon answers on
+the originating connection. The runtime row records `entryMode` while occupied
+and clears it on lift. An old version-one state file without it means `freeze`
+while occupied. See *Manual Maintenance* for the cluster round.
 
 A CLI command never enters the mode itself. It sends its request down the
 command channel to the agent that owns the operation — `backup:restore-request`
@@ -151,18 +152,15 @@ A follower's fail-closed refusal is not exercised on a live stand.
 
 Two properties are worth keeping when this code is touched:
 
-- **Every drive command answers on the move, not on acceptance.** Enter answers
-  from `onProtectedModeReady()`, leave when this node's row reads verifying, open
-  when it is back to inactive, close when it reads active again. That is what
-  makes the reply a verdict and lets a test act on the next line instead of
-  polling.
-- **The pre-checks exist because the core answers nobody.** A disable with no
-  freeze and a disable from the wrong agent are log-and-return paths. Reading
-  the row first turns each into a stated reason rather than a mute timeout. A
-  repeat enable no longer needs it: since HIL-909 the core answers it itself,
-  with ready or with a refusal that names its reason. The agent's wait window is
-  deliberately the innermost of three, so the informative refusal is the one
-  that fires first.
+- Enter answers from `onProtectedModeReady()`, leave when this node's row reads
+  verifying, and close when it reads active again. Open requires the numbered
+  outcome accepting that release and the fresh local move to inactive. The
+  operator can use the reply as a verdict and act on the next line.
+- The drive checks the row and its initiator before sending a release. The
+  recipient checks the owner and release conditions again and answers the
+  numbered request if the freeze changed. A repeat enable can return ready
+  for the same closed freeze observed by the legacy hook's caller. The agent's
+  wait window is the innermost of three, so the informative refusal fires first.
 - **Three windows, but two chains.** The nesting is agent inside caller inside
   channel, and the middle link is a different program depending on who is driving:
   a PHP CLI process for an operator, the Playwright e2e client for the test path —
@@ -200,8 +198,9 @@ records.
 
 `protected-mode:inspect` is the production state question beside them, but it is
 answered synchronously by the master rather than routed to an agent. A drive command
-whose reply was lost asks it once, with its own short deadline, and reads the fact from
-this node's snapshot instead of retrying the drive. It keeps answering mid-freeze,
+whose reply was lost asks it once with its own short deadline. For production
+open and manual enable or disable, the snapshot reports the current local phase
+without confirming the unanswered command. It keeps answering mid-freeze,
 when ordinary agents are stopped apart from the recorded initiator and the
 preserved mail and Status types. Its phase is only this node's view: on a
 cluster it must not be read as proof that every node has quiesced.
@@ -270,12 +269,27 @@ world immediately. Anything that has to be true for those questions must be true
 
 The worked example is the session carry-over (HIL-479). A restore replaces the
 database, so every session created after the archive was taken is gone from it —
-including the one belonging to the operator watching the restore. `BackupAgent`
-therefore photographs the live authenticated sessions in
-`onProtectedModeReady()`, while the node is frozen and the old database is still
-mounted, and re-creates them once the restore is over. `SessionCarrier` owns both
-halves; sessions are matched by `hilos_identity` pairs rather than by user id,
-because the same id in another installation's archive is another person.
+including the one belonging to the operator watching the restore. During its
+60-second launch wait, `BackupAgent` starts the import only when its typed
+enable outcome confirms readiness and the local active freeze matches the
+attempt and generation. It photographs live authenticated sessions before
+starting the import, while the old database is still mounted, and re-creates
+them once the restore is over. `SessionCarrier` matches sessions by
+`hilos_identity` pairs because the same user ID in another archive may belong
+to another person.
+
+An unknown enable outcome or an elapsed launch wait ends the unstarted
+restore. The terminal row reports that the import did not start, and the
+addressed browser receives it once the RT cleanup applies. If a new run
+supersedes the cleanup, its row and address belong to the new run. The CLI
+reports the original failure and, when the result was uncertain, directs the
+operator to check the current maintenance state.
+
+The first fresh local fact of the matching freeze permits one conditional
+release for the attempt. The expected attempt ID is required in both
+topologies. The cluster also requires the observed freeze generation. A
+stale copy, a different round or an inactive row leaves the observation
+pending. The release outcome is reported separately from the restore's result.
 
 **The order is a contract, and since HIL-436 it is enforced by a barrier.** The
 run does not end where its SQL ends: `finishRestore()` announces the swap, enters
@@ -448,16 +462,42 @@ a retry. Only a request live under the current authority can relay the answer.
 When the serving leader cancels an enable before assigning its reply a
 position, it refuses the request on the original session. Disable, opening
 verification, refreeze and a change of initiator host can cancel that promise.
-A numbered ready stays in the session's tail.
+The outcome stays in the session's tail and a successful outcome carries the
+closed generation in its nested ready. A request that may have taken effect
+can end as `unknown`, including when the outcome is lost with its session.
+
+A clustered legacy full-freeze enable that observes its own closed freeze
+carries that generation as `expectedFreezeId` on both request hops. The
+leader can only confirm the matching generation in its current closed full
+round under the recorded owner. A released, replaced or no longer closed
+round returns `freeze_mismatch`. The standing attempt and circle photograph
+stay in force on success. If the leader holds the accepted photograph, the
+conditional repeat uses the position of the photograph on its own session,
+including an accepted empty photograph. The leader addresses the stored
+photograph there if the session has no common broadcast obligation or prior
+offer for that generation. The requesting master applies the photograph
+before relaying ready to the worker. Ordinary catch-up retains its phase
+and code admission behavior.
 
 The leader publishes the closed target before sending ready. A remote
 initiator's session must have assigned that target a position. The local
 initiator relay checks the current leader, exact session, term and live
 request. The local slot stays occupied while a received ready waits for its
 own applied fact to match the closed target. If a later decision revokes that
-phase or generation, the node releases the local slot. The worker's circle
-photograph follows the relay, including an empty photograph. A full refreeze
-closes a barrier without owing another ready.
+phase or generation, or local application fails, the initiator's node reports
+uncertainty and releases the slot. This check also applies at the original IPC
+link's RT write turn. The worker photographs the exact applied attempt,
+including an empty photograph, before delivering ready. On a standalone node,
+a failed final active write after the roster stopped settles the waiting enable
+as uncertain and leaves the existing freeze in force. A full refreeze closes a
+barrier without owing another ready.
+
+A release by attempt names both the attempt and generation. The leader checks
+the owner and both identities at admission and again before publication.
+Operator releases can cover an already accepted successor according to the
+freeze topic's release evidence. A successful disable outcome confirms the
+publication of the release. A local application failure is logged and the topic
+continues to drive convergence. Each node reopens when its local work allows.
 
 ### Applying A Freeze Decision
 
@@ -480,15 +520,25 @@ notifications still follow the accepted circle photograph.
 
 A verifying intent carries the four hashed rights fields of the slave
 snapshot. A slave can import them on catch-up. A master receives rights
-through the existing pass, admission and circle actions, ordered after the
-verifying publication in its logical session. A follower waiting for the local
-effect retains the actions in session order. It spends its local work budget
-on applying the actions and on retiring them after a release, a new generation
-or departure of the authority. In a closed direct
-target, a nonempty photograph in that intent is evidence for the generation
-even on a master. A photograph with zero named verifiers requires receipt of
-the circle frame. A successor applies either proof to its own installed direct
-window after any roster resume. A follower can finish from a circle accepted
+through the existing pass, admission and circle actions. Pass and admission
+follow the verifying publication in the logical session. A full photograph
+can follow the closed active target. A follower waiting for the local effect
+retains the actions in session order. It spends its local work budget on
+applying the actions and on retiring them after a release, a new generation
+or departure of the authority. It applies the already delivered photograph
+before relaying ready or announcing the returned roster to browsers. A
+photograph installed later brings only newly admitted sessions into the
+window and reassesses their pages. A window can open with code admission
+when no photograph has arrived.
+
+In a closed direct target, the initiating follower applies a nonempty
+photograph from its own worker after checking the exact generation. Its
+local row can admit those sessions while it waits for the leader's
+publication. The authoritative window notification still uses the
+leader's evidence. A nonempty photograph in the intent is evidence for the
+generation even on a master. A photograph with zero named verifiers requires
+receipt of the circle frame. A successor applies either proof to its installed
+direct window after any roster resume. A follower can finish from a circle accepted
 before a loss of quorum once it has rechecked the same authority and target.
 The local notification runs once for that generation. A full roster's
 verification notification is due only for the full generation that began
@@ -916,31 +966,41 @@ closing is chosen by rule rather than forced by a swap; see *Manual Maintenance*
 The read and the write sit on opposite sides of a process boundary and neither
 may cross it. The circle is three database queries, which the master is forbidden
 (`antipatterns/heavy-work-in-master.md`), while the freeze row is the master's to
-write. So the worker that hosts the initiator photographs it on the ready relay
-and sends the result under the initiator's name on the `PROTECTED_MODE_CIRCLE`
-frame — the twin of `PROTECTED_MODE_PASS`, whole rather than one entry at a time,
-because there is exactly one moment when the list is knowable. No agent sends the
-circle itself. Only hashes and a count travel; no address of anybody named
-reaches the master. In a cluster the photograph is fanned to every linked peer the
-way a code is: the initiator's node sends it to the leader on the
-`peer_protected_mode_circle` frame, and the leader writes its own row and sends
-it on to every follower node. A member's tab connects to whichever node the
-balancer hands it, and each node decides admission against its own copy of the
-row. A follower initiator writes its own row before it sends, so with no leader
-known that row still holds it and the rest of the cluster lets the circle in by
-code alone. An initiator on a slave has the same local freeze row and sends its
-photograph to the leader over the placement-aware peer link. The leader checks
-the agent type and index carried in the frame, as it does for every frame of
-the window; neither half uses the phase as authorization.
+write. The worker hosting the initiator photographs it after the successful
+enable outcome and the corresponding local RT write. It sends the result
+under the initiator's name on the `PROTECTED_MODE_CIRCLE`
+frame, with the hashes, count and cluster generation together. The worker
+queues the first full photograph before the hook, including an empty one.
+A repeat for the same generation reuses the photograph already queued or
+accepted. The master's live RT row records acceptance together with the
+count and hashes. The version 2 freeze file carries no live acceptance bit.
 
-Whatever the operation, the photograph is taken for the initiator of the
-mode, on its ready path; a restore is today's only destructive
-operation, not a condition. `WorkerManager::handleProtectedModeReady()` takes it
-before it calls the initiator's `onProtectedModeReady()` — the relay is the one
-point every ready passes on its way to any initiator, while the hook is
-overridden without `parent::` — and queues the frame, so whatever the hook
-queues next, a test drive's answer to its enter among it, leaves after the
-circle. An empty photograph is sent too: in a direct window the master must
+The initiator's node offers the saved photograph on
+`peer_protected_mode_circle`. The current leader checks the full closed
+target, the initiator's placement and the exact source session. It writes
+its own row and relays the same generation to the current publication
+cohort. Each follower checks the authority on its exact session and applies
+the photograph to its matching local round. During a break the source keeps
+its accepted photograph and nodes without it can admit by code. A live
+source can offer the same saved photograph when the current leader and
+local application confirm that generation again. A continuing session can
+replay its numbered frame. A fresh master that missed the full publication
+can still catch up to the phase and its code window.
+
+`WorkerManager::handleProtectedModeOutcome()` consumes the successful request
+on the original live initiator. For a newly ready attempt it queues the
+photograph before calling the typed recipient or the legacy
+`onProtectedModeReady()` hook, so an answer the recipient queues leaves
+after the circle. A conditional full-freeze repeat uses that generation's
+standing photograph. If its first ready was revoked before the worker got
+it, the first successful repeat queues the missing photograph before the hook.
+The worker remembers the generation it queued on its IPC connection until
+the master's RT write can be observed. The master's `circlePhotographed`
+field distinguishes an accepted empty photograph from an untouched full
+freeze. It stays with the generation when local catch-up installs that same
+freeze under a new authority.
+
+An empty photograph is sent too: in a direct window the master must
 receive it before it can finish opening, and a failed read is logged and sent
 as an empty photograph. Until HIL-1118 two carriers each took it in their own hook, the backup
 agent and the test drive, each under a declaration of its own; declared by one
@@ -1225,11 +1285,22 @@ The index agent accepts manual entry only from `inactive` and asks for
 carries both its accept key and session hash; a CLI request carries an empty key
 and no session hash. Disable and mint require this exact verifying window and
 the index agent's recorded type and index. One request may await confirmation at
-a time across manual, test, and operator paths: the ready/refused relay carries
-no request id. Enable answers on ready, disable on `inactive`, and mint only when
-its hash appears on the row. An expired wait is *unconfirmed*, since a late
-signal may still change the row; a late mint can leave a hash whose clear pass
-has been discarded, so close and reopen the window to void it.
+a time across manual, test, and operator paths. Enable answers when its own
+numbered IPC outcome confirms readiness of the direct window. Disable captures
+the occupied window's known IDs before queueing and waits for both acceptance
+of that release and the fresh local `inactive` row. Either may arrive first.
+An observed replacement generation breaks the association between that
+release and a later inactive snapshot. The final fact settles the original
+wait in the handler that receives it. An ordered thaw or a repaired snapshot
+can be that fact if it makes the locally installed inactive row fresh again.
+Mint observes its own hash on the row.
+
+The numbered outcomes belong to their original worker connection and agent
+instance. The manual path registers an explicit recipient for each request.
+The operator's 13-second wait is independent of the transport deadline.
+When the operator wait elapses, the result is unconfirmed because the
+request can still change the row. A late mint can leave a hash whose clear
+pass has been discarded. Closing and reopening the window voids that hash.
 
 The test family cannot drive a manual window. `test:protected-mode:enter` refuses
 the reserved `manual_maintenance` operation even from `inactive`, so it cannot
@@ -1242,7 +1313,9 @@ operator commands retain their own paths.
 Visitors get the stub; inside are the initiating browser (when one exists),
 the circle photographed at closing, and code holders. The master waits for the
 worker's photograph, including an empty one, before it sends the locked-out
-frame and personal admission frames. The `passIssued` bit is read from the row,
+frame and personal admission frames. In a cluster the photograph carries
+the exact successful enable's `freezeId`; a superseded generation cannot
+supply the current circle. The `passIssued` bit is read from the row,
 so a code minted before the photograph is not hidden by the opening frame.
 The browser uses the same accept-key and session halves; two nulls never meet,
 so CLI entry has no initiating browser. With the node running and no database
@@ -1326,14 +1399,14 @@ from their owners' declarations. The correlation travels with the ask and
 answer, so the page may be recreated and re-answered on admission before the
 action completes; no pending request is held on the page instance.
 
-Only `ManualMaintenanceOutcome::SUCCEEDED`, after protected-mode ready, produces
+Only `ManualMaintenanceOutcome::SUCCEEDED`, after a successful enable outcome, produces
 success and the sentence "Maintenance is on — the system is closed to visitors".
 A state push showing manual maintenance is not the action's answer. `REFUSED`
 carries the agent's reason. `UNCONFIRMED` carries "The result of turning on
 maintenance is unconfirmed. Check the state in Maintenance before trying again."
 followed by the original reason: it does not claim the system stayed open. The
-existing 13-second agent wait remains the only server wait, within the client's
-30-second action timeout, and a late ready produces no second answer. The
+13-second agent wait remains within the client's 30-second action timeout.
+A late enable outcome produces no second action answer. The
 session hash stays inside the request and is absent from the outcome and ack.
 
 The open-state banner carries a yellow **Turn on maintenance** button,
@@ -1359,12 +1432,15 @@ the system stayed open.
 
 Disable answers through `maintenance_disable_done` and the existing
 `HandoverAnswerSignalData`, preserving correlation after page recreation and
-keeping the session hash off the answer. Only observed `inactive` succeeds;
-queueing the request or receiving a state push does not. Refusal carries its
-reason; an unconfirmed result says "The result of turning off maintenance is
-unconfirmed. Check the state in Maintenance before trying again." followed by
-the reason. The same 13-second server wait and 30-second client timeout apply,
-with no retry or extra waiter. A late inactive produces no second answer.
+keeping the session hash off the answer. The success message follows only
+after the agent has joined the accepted outcome to local application. Both
+manual actions distinguish a refusal, a request that did not arrive and an
+expired recipient deadline. When the transport outcome is unknown, the
+browser and CLI tell the operator that maintenance may have changed and to
+check its current state. The browser wraps an unconfirmed result with the
+action-specific instruction to check Maintenance. The same 13-second server
+wait and 30-second client timeout apply. A late outcome or inactive update
+leaves the completed wait alone.
 
 The manual card alone offers the yellow **Turn off maintenance** button.
 Its confirmation explains opening to everyone, every page reloading itself,
@@ -1446,10 +1522,11 @@ from a nonempty photograph already carried in its window snapshot. An empty
 snapshot by itself leaves the node waiting for the frame. The existing pass
 and admission actions still reach linked peers.
 
-A repeat enable can use a closed barrier established in the
-current term or recovered from the original fixed selection. Disable
-publishes explicit release evidence. A direct window
-clears its rights and file on lift and has no ordinary roster to resume.
+A retry of the same direct enable attempt can use its closed barrier in the
+current term or one recovered from the original fixed selection. A new attempt
+cannot confirm the earlier direct window. Disable publishes explicit release
+evidence. A direct window clears its rights and file on lift and has no
+ordinary roster to resume.
 
 A late master or slave catches up from its leader's fresh freeze topic.
 A node opening an occupied window uses the permissions for its role.
@@ -1476,10 +1553,13 @@ It is not a field of the runtime row.
 
 A pass is disclosed once, after its own hash stands on the row, and only after
 the page repeats the admission check. Open goes through
-`BackupAgent::requestProtectedModeRelease()` and `RestoreReleaseGate`. Close
-returns the node to a full freeze and withdraws a release the gate is still
-holding; a reopen asked while that close is in flight does not win. A wait
-that runs out refuses the ask. It does not open the system.
+`BackupAgent::requestProtectedModeRelease()` and `RestoreReleaseGate`. While
+restored logins are pending, the agent holds the original release conditions,
+deadline and outcome recipient. The operator gets success after that release
+is accepted and applied on this worker. Close returns the node to a full freeze
+and withdraws a release the gate is still holding. A reopen asked while that
+close is in flight is refused. When the operator wait runs out, the release
+continues according to its own outcome.
 
 A full freeze still stops the page agent. The preserved list and the delivery
 silence were not given an exception so the modal could stay up. Close sends

@@ -1426,7 +1426,11 @@ final class RtResumableSnapshotTest extends TestCase
         $row[ProtectedModeRuntime::passHashes] = ['same', $long, 'same'];
         $row[ProtectedModeRuntime::preservedAgentTypes] = [];
         $row[ProtectedModeRuntime::watchdogAlertEmails] = null;
-        unset($row[ProtectedModeRuntime::entryMode], $row[ProtectedModeRuntime::watchdogPendingNodeIds]);
+        unset(
+            $row[ProtectedModeRuntime::entryMode],
+            $row[ProtectedModeRuntime::watchdogPendingNodeIds],
+            $row[ProtectedModeRuntime::freezeAttemptId],
+        );
         for ($index = 0; $index < 95; ++$index) {
             $row[ProtectedModeRuntime::maintenanceNodes][] = [
                 'nodeId' => 'node-' . $index,
@@ -1450,6 +1454,7 @@ final class RtResumableSnapshotTest extends TestCase
         $this->assertSame([], $state->watchdogPendingNodeIds);
         $this->assertSame([], $state->preservedAgentTypes);
         $this->assertNull($state->watchdogAlertEmails);
+        $this->assertNull($state->freezeAttemptId);
         $output = $this->exportRow($state, $wire);
         $this->assertSame($expected, $output->toNative());
         $changes = [ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_INACTIVE];
@@ -1489,6 +1494,30 @@ final class RtResumableSnapshotTest extends TestCase
         $this->drain($wire);
         $this->assertSame(0, $arena->retention()->physicalBytes);
         $this->assertSame(0, $wire->retention()->physicalBytes);
+    }
+
+    public function testProtectedModeAttemptSurvivesSegmentedRestoreAndOmittedPatch(): void
+    {
+        $arena = new RtRowArena();
+        $row = ProtectedModeRuntime::create();
+        $row->applyDiff([
+            ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_ACTIVE,
+            ProtectedModeRuntime::freezeAttemptId => 'attempt-a',
+        ]);
+        $codec = $row->rowCodec();
+        $export = $this->exportRow($row, $arena);
+        $restore = new RtWorkDriver($codec->restore($export->reader()));
+        $this->complete($restore);
+        $state = $restore->result();
+        $this->assertSame('attempt-a', $state->freezeAttemptId);
+
+        $omitted = RtRowValues::fromNative([ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_VERIFYING], $arena);
+        $this->complete(new RtWorkDriver($codec->patch($state, $omitted->reader())));
+        $this->assertSame('attempt-a', $state->freezeAttemptId);
+
+        $cleared = RtRowValues::fromNative([ProtectedModeRuntime::freezeAttemptId => null], $arena);
+        $this->complete(new RtWorkDriver($codec->patch($state, $cleared->reader())));
+        $this->assertNull($state->freezeAttemptId);
     }
 
     /** Catalog membership, uniqueness and cross-field ordering are validated before publication. */

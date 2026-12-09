@@ -35,8 +35,11 @@ use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\Pages\Maintenance\DTO\HilosMaintenanceStateSignalData;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
@@ -46,6 +49,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
@@ -143,11 +147,18 @@ final class MaintenanceRestoreControlIntegrationTest extends TestCase
         $this->row->phase = StateProtectedModeRuntime::PHASE_VERIFYING;
         $this->dispatch(HilosSignalConstants::MAINTENANCE_RESTORE_OPEN);
         $this->deliverAsk();
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextNamed(
-            SignalTypeConstants::PROTECTED_MODE_DISABLE,
-        )->signalName->getName());
+        $disable = $this->nextNamed(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $disable->signalName->getName());
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable->data);
         $this->tick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Still verifying, so open has nothing to report');
+
+        $release = $this->operator->takeProtectedModeRequest($disable->data);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $release);
+        $this->operator->deliverProtectedModeOutcome($release, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+        $this->tick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'An accepted release still waits for the local inactive phase');
+
         $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
         $this->tick();
         $openDone = $this->takeDone();

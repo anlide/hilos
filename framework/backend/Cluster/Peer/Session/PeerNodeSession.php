@@ -156,6 +156,7 @@ final class PeerNodeSession
      * @param string $remoteStart Peer master start from the handshake
      * @param Closure(self, PeerSessionEndReason, PeerSessionRemainder): void $ended Reports the session and its outstanding frames
      * @param PeerCleanup $cleanup Server-owned release queue
+     * @param ?int $slot Monotone server roster slot, retained through writer changes
      */
     public function __construct(
         private readonly PeerServer $server,
@@ -164,6 +165,7 @@ final class PeerNodeSession
         public readonly string $remoteStart,
         Closure $ended,
         private readonly PeerCleanup $cleanup = new PeerCleanup(),
+        public readonly ?int $slot = null,
     ) {
         $this->deferredReplies = new WeakMap();
         $this->uploadRefusals = new WeakMap();

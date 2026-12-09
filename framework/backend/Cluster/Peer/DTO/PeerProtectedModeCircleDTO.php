@@ -41,6 +41,7 @@ final class PeerProtectedModeCircleDTO extends PeerDTO
 
     /** @var string Frame key carrying how many people the circle named at the freeze */
     public const string FIELD_NAMED_COUNT = 'namedCount';
+    public const string FIELD_FREEZE_ID = 'freezeId';
 
     /** @var string Frame key carrying the session token hashes of the named people who were online */
     public const string FIELD_SESSION_TOKEN_HASHES = 'sessionTokenHashes';
@@ -93,6 +94,7 @@ final class PeerProtectedModeCircleDTO extends PeerDTO
             self::FIELD_INITIATOR_AGENT_INDEX => $this->initiatorAgentIndex,
             self::FIELD_NAMED_COUNT => $this->snapshot->namedCount,
             self::FIELD_SESSION_TOKEN_HASHES => $this->snapshot->sessionTokenHashes,
+            self::FIELD_FREEZE_ID => $this->snapshot->freezeId,
         ];
     }
 
@@ -113,6 +115,7 @@ final class PeerProtectedModeCircleDTO extends PeerDTO
             $agentType = self::requireString($data, self::FIELD_INITIATOR_AGENT_TYPE);
             $agentIndex = self::optionalInt($data, self::FIELD_INITIATOR_AGENT_INDEX);
             $namedCount = self::requireInt($data, self::FIELD_NAMED_COUNT);
+            $freezeId = self::optionalString($data, self::FIELD_FREEZE_ID);
             $rawHashes = self::requireArray($data, self::FIELD_SESSION_TOKEN_HASHES);
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException(
@@ -139,6 +142,6 @@ final class PeerProtectedModeCircleDTO extends PeerDTO
             $sessionTokenHashes[] = $sessionTokenHash;
         }
 
-        return new static($agentType, $agentIndex, new VerifierCircleSnapshot($namedCount, $sessionTokenHashes));
+        return new static($agentType, $agentIndex, new VerifierCircleSnapshot($namedCount, $sessionTokenHashes, $freezeId));
     }
 }

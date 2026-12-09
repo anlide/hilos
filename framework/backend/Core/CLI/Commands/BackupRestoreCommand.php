@@ -679,10 +679,14 @@ HELP;
                 // external-boundary: the neutral element of the message — an unnamed failure adds nothing
                 $detail = is_string($failure) && $failure !== '' ? ": {$failure}" : '';
                 echo "Error: restore failed{$detail}\n";
-                echo (bool)($reply->payload[BackupConstants::FIELD_DATABASE_TOUCHED] ?? false)
+                $databaseTouched = (bool)($reply->payload[BackupConstants::FIELD_DATABASE_TOUCHED] ?? false);
+                echo $databaseTouched
                     ? "The database may be left partially replaced - check it before opening the system\n"
                     : "The database was not touched\n";
-                echo self::closedSystemLine($rehydrated);
+                if ($databaseTouched || $rehydrated || !is_string($failure)
+                    || !str_starts_with($failure, BackupConstants::RESTORE_IMPORT_NOT_STARTED . ' ')) {
+                    echo self::closedSystemLine($rehydrated);
+                }
 
                 return ExitCode::ERROR;
             }
@@ -812,8 +816,8 @@ HELP;
     /**
      * Says what the system is still closed to, and which command opens it.
      *
-     * A restore never opens anything by itself (HIL-481), so every terminal line has to end by
-     * telling the operator what is waiting for them. Which of the two it is depends on the barrier:
+     * After an import child ran, opening is left to the operator (HIL-481).
+     * Which instruction to print depends on the barrier:
      * a node whose processes all re-read moved on to the verification window and lets pass holders
      * in, while one that did not stays shut to everybody - deliberately, because a verifier reading
      * caches of a database that no longer exists would confirm a fiction.

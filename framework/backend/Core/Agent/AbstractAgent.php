@@ -90,6 +90,10 @@ use LogicException as NativeLogicException;
 use Random\RandomException;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
+use WeakMap;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
@@ -120,6 +124,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Theme\DTO\ThemeSettingsSignalData;
+use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Throwable;
@@ -336,6 +341,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
 
     private const float CRON_REPORT_REANNOUNCE_SECONDS = 60.0;
 
+    private const int FREEZE_ATTEMPT_ID_BYTES = 16;
+
     /** @var ?string Agent index for multi-instance agents (null for singletons) */
     protected ?string $agentIndex = null;
 
@@ -388,6 +395,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     private ?float $cronDeadlineBasis = null;
     private ?EnvAccessor $cronDeadlineEnv = null;
     private ?string $cronDeadlineZone = null;
+
+    /** @var ?WeakMap<ProtectedModeEnableSignalData|ProtectedModeDisableSignalData, ProtectedModeAgentRequest> */
+    private ?WeakMap $queuedProtectedModeRequests = null;
 
     /**
      * Resolves DB read declarations before an instance or its start hook exists.
@@ -1108,6 +1118,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * The agent asks the same way whether or not the installation clusters: which machinery answers
      * is a topology decision that lives in the daemon. A single node names no node id - it has none,
      * and asking for one off-cluster throws.
+     * The attempt ID correlates the enable with the freeze it starts. A legacy full repeat also
+     * carries the standing generation seen by this call, before the signal can wait in the queue.
      *
      * This is the only entry into the mode, and no second one is to be added: there is no facade
      * method, no static switch and no env lever, in production or in a test. A CLI command never
@@ -1122,15 +1134,21 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      * @param ?string $initiatorSessionTokenHash Hash of the session token behind that connection, or null when
      *                                           the operation was asked for by something with no browser at all
      * @param string $entryMode Freeze or direct verification-window entry
+     * @param ?string $freezeAttemptId Attempt registered by the caller, or null to mint an ID here
+     * @param ?Closure(ProtectedModeRequestOutcome): void $onOutcome Explicit recipient instead of the legacy hooks
+     * @param ?int $deadlineAtMs Earlier absolute recipient deadline, in UTC milliseconds
      * @throws EnvException When a cluster environment value cannot be read
      * @throws ClusterConfigurationException When cluster mode is on but the local node config is missing or invalid
-     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     * @throws InvalidArgumentException When the entry mode, attempt ID or queued signal is malformed
      */
     protected function requestProtectedModeEnable(
         string $operation,
         string $initiatorAcceptKey,
         ?string $initiatorSessionTokenHash,
         string $entryMode = ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+        ?string $freezeAttemptId = null,
+        ?Closure $onOutcome = null,
+        ?int $deadlineAtMs = null,
     ): void {
         if (!in_array($entryMode, [
             ProtectedModeRuntime::ENTRY_MODE_FREEZE,
@@ -1138,52 +1156,165 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
         ], true)) {
             throw new InvalidArgumentException("Unknown protected-mode entry mode '{$entryMode}'");
         }
+        if ($freezeAttemptId === '') {
+            throw new InvalidArgumentException('A protected-mode attempt ID cannot be empty');
+        }
 
         $cluster = Hilos::$cluster;
         $clustered = $cluster !== null && $cluster->isEnabled();
 
         $index = $this->getIndex();
-        Hilos::$sr->queueSignal(
-            signalSource: $this->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::PROTECTED_MODE_ENABLE),
-            signalName: new SignalName(SignalTypeConstants::PROTECTED_MODE_ENABLE),
-            signalData: new ProtectedModeEnableSignalData(
-                operation: $operation,
-                initiatorAcceptKey: $initiatorAcceptKey,
-                initiatorSessionTokenHash: $initiatorSessionTokenHash,
-                initiatorAgentType: $this->getType(),
-                initiatorAgentIndex: $index === null ? null : (int)$index,
-                initiatorNodeId: $clustered ? $cluster->identity()->nodeId : null,
-                entryMode: $entryMode,
-            ),
+        $data = new ProtectedModeEnableSignalData(
+            operation: $operation,
+            initiatorAcceptKey: $initiatorAcceptKey,
+            initiatorSessionTokenHash: $initiatorSessionTokenHash,
+            initiatorAgentType: $this->getType(),
+            initiatorAgentIndex: $index === null ? null : (int)$index,
+            initiatorNodeId: $clustered ? $cluster->identity()->nodeId : null,
+            entryMode: $entryMode,
+            freezeAttemptId: $freezeAttemptId ?? RandomHelper::hex(self::FREEZE_ATTEMPT_ID_BYTES),
+        );
+        if ($onOutcome === null && $entryMode === ProtectedModeRuntime::ENTRY_MODE_FREEZE) {
+            $view = Hilos::$rt?->hilosProtectedModeRuntime;
+            if ($view?->phase === ProtectedModeRuntime::PHASE_ACTIVE && $view->entryMode === $entryMode
+                && $view->initiatorAgentType === $data->initiatorAgentType && $view->initiatorAgentIndex === $data->initiatorAgentIndex
+                && $view->freezeAttemptId !== $data->freezeAttemptId && $view->freezeId !== null && trim($view->freezeId) !== '') {
+                $data = $data->withExpectedFreezeId($view->freezeId);
+            }
+        }
+        $this->queueProtectedModeRequest($data, $onOutcome, $deadlineAtMs);
+    }
+
+    /**
+     * Requests release of this agent's freeze.
+     *
+     * @param ?string $expectedFreezeAttemptId Exact attempt for a conditional release
+     * @param ?string $expectedFreezeId Observed generation, if already fixed by the caller
+     * @param string $releaseMode Operator release or automatic attempt cleanup
+     * @param ?Closure(ProtectedModeRequestOutcome): void $onOutcome Recipient of this release's outcome
+     * @param ?int $deadlineAtMs Earlier absolute recipient deadline, in UTC milliseconds
+     * @throws InvalidArgumentException When the queued signal is malformed
+     */
+    protected function requestProtectedModeDisable(
+        ?string $expectedFreezeAttemptId = null,
+        ?string $expectedFreezeId = null,
+        string $releaseMode = ProtectedModeDisableSignalData::RELEASE_OPERATOR,
+        ?Closure $onOutcome = null,
+        ?int $deadlineAtMs = null,
+    ): void {
+        $this->queueProtectedModeRequest(
+            $this->protectedModeDisableData($expectedFreezeAttemptId, $expectedFreezeId, $releaseMode),
+            $onOutcome,
+            $deadlineAtMs,
         );
     }
 
     /**
-     * Request the cluster to leave protected mode once the destructive operation is done.
-     *
-     * The mirror of {@see requestProtectedModeEnable()}: queues a worker-drained
-     * {@see SignalTypeConstants::PROTECTED_MODE_DISABLE} signal that {@see WorkerManager} sends to
-     * this node's daemon, which routes it to {@see ProtectedModeSwitch::requestDisable()}.
-     * The agent names itself in the payload: a leader lifts only a freeze the requesting node
-     * initiated, and a single node - where every request comes from the same node - authorizes the
-     * release by this identity instead. Nothing here depends on the topology, so unlike
-     * {@see requestProtectedModeEnable()} this side reads no cluster state at all.
-     *
-     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     * @param ?string $expectedFreezeAttemptId Attempt named by the caller, when applicable
+     * @param ?string $expectedFreezeId Generation already fixed by the caller, when applicable
+     * @param string $releaseMode Operator release or automatic attempt cleanup
+     * @return ProtectedModeDisableSignalData Release condition fixed before a caller can park it
      */
-    protected function requestProtectedModeDisable(): void
-    {
+    protected function protectedModeDisableData(
+        ?string $expectedFreezeAttemptId = null,
+        ?string $expectedFreezeId = null,
+        string $releaseMode = ProtectedModeDisableSignalData::RELEASE_OPERATOR,
+    ): ProtectedModeDisableSignalData {
         $index = $this->getIndex();
+        if ($releaseMode === ProtectedModeDisableSignalData::RELEASE_OPERATOR && $expectedFreezeId === null) {
+            $expectedFreezeId = Hilos::$rt?->hilosProtectedModeRuntime?->freezeId;
+        }
+        return new ProtectedModeDisableSignalData(
+            $this->getType(),
+            $index === null ? null : (int)$index,
+            $expectedFreezeAttemptId,
+            $expectedFreezeId,
+            $releaseMode,
+        );
+    }
+
+    /**
+     * Records the original release's transport result while an operator observes the row independently.
+     *
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of this release
+     */
+    protected function observeProtectedModeRelease(ProtectedModeRequestOutcome $outcome): void
+    {
+        if ($outcome->outcome !== DeliveryOutcome::Done) {
+            $this->logAgentWarning(ProtectedModeRefusalCopy::forOutcome($outcome));
+        }
+    }
+
+    /**
+     * @param ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $data Request for this agent
+     * @param ?Closure(ProtectedModeRequestOutcome): void $onOutcome Explicit terminal recipient
+     * @param ?int $deadlineAtMs Earlier absolute recipient deadline in UTC milliseconds
+     * @throws InvalidArgumentException When the queued signal is malformed
+     */
+    protected function queueProtectedModeRequest(
+        ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $data,
+        ?Closure $onOutcome = null,
+        ?int $deadlineAtMs = null,
+    ): void {
+        $type = $data instanceof ProtectedModeEnableSignalData
+            ? SignalTypeConstants::PROTECTED_MODE_ENABLE : SignalTypeConstants::PROTECTED_MODE_DISABLE;
+        $deadline = TimeHelper::nowMs() + ProtectedModeAgentRequest::DEFAULT_DEADLINE_MS;
+        $this->queuedProtectedModeRequests ??= new WeakMap();
+        $this->queuedProtectedModeRequests[$data] = new ProtectedModeAgentRequest(
+            min($deadline, $deadlineAtMs ?? $deadline),
+            $onOutcome,
+            $data instanceof ProtectedModeEnableSignalData ? $data->entryMode : null,
+            $data instanceof ProtectedModeEnableSignalData ? $data->freezeAttemptId : null,
+        );
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
-            signalType: new SignalType(SignalTypeConstants::PROTECTED_MODE_DISABLE),
-            signalName: new SignalName(SignalTypeConstants::PROTECTED_MODE_DISABLE),
-            signalData: new ProtectedModeDisableSignalData(
-                initiatorAgentType: $this->getType(),
-                initiatorAgentIndex: $index === null ? null : (int)$index,
-            ),
+            signalType: new SignalType($type),
+            signalName: new SignalName($type),
+            signalData: $data,
         );
+    }
+
+    /**
+     * @internal Worker-only transfer from the agent's signal queue to the originating IPC connection.
+     * @param ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $data Exact queued payload
+     * @return ?ProtectedModeAgentRequest Its continuation, if this instance queued it
+     */
+    final public function takeProtectedModeRequest(
+        ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $data,
+    ): ?ProtectedModeAgentRequest {
+        $request = $this->queuedProtectedModeRequests[$data] ?? null;
+        if ($request !== null) {
+            unset($this->queuedProtectedModeRequests[$data]);
+        }
+        return $request;
+    }
+
+    /** @return list<ProtectedModeAgentRequest> Requests left in this instance's signal queue at IPC loss */
+    final public function takeQueuedProtectedModeRequests(): array
+    {
+        $requests = $this->queuedProtectedModeRequests;
+        $this->queuedProtectedModeRequests = null;
+        return $requests === null ? [] : iterator_to_array($requests, preserve_keys: false);
+    }
+
+    /**
+     * @internal Worker-only dispatch of the exact request after the verifier photograph is queued.
+     * @param ProtectedModeAgentRequest $request Original continuation
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of this request
+     * @throws HilosException Whatever the concrete agent's callback or hook raises
+     * @throws InvalidArgumentException Whatever the concrete agent's callback or hook raises from SPL
+     */
+    final public function deliverProtectedModeOutcome(ProtectedModeAgentRequest $request, ProtectedModeRequestOutcome $outcome): void
+    {
+        if ($request->onOutcome !== null) {
+            ($request->onOutcome)($outcome);
+        } elseif ($request->entryMode !== null) {
+            if ($outcome->outcome === DeliveryOutcome::Done) {
+                $this->onProtectedModeReady();
+            } else {
+                $this->onProtectedModeRefused(ProtectedModeRefusalCopy::forOutcome($outcome, enable: true));
+            }
+        }
     }
 
     /**

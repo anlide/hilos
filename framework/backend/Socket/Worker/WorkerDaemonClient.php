@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Worker;
 
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
 use Event;
 use EventBase;
 use Hilos\Constants\EnvConstants;
@@ -43,6 +44,12 @@ class WorkerDaemonClient extends AbstractSocket
 
     /** @var string Write buffer */
     private string $writeBuffer = '';
+
+    private int $protectedModeRequestSequence = 0;
+    private int $bytesWritten = 0;
+
+    /** @var array<int, int> Byte offset of each pending protected-mode request's first byte */
+    private array $protectedModeRequestOffsets = [];
 
     /** @var array<WorkerDTO> Message queue for received messages */
     private array $messageQueue = [];
@@ -319,6 +326,7 @@ class WorkerDaemonClient extends AbstractSocket
             return;
         }
 
+        $this->bytesWritten += $written;
         $this->writeBuffer = substr($this->writeBuffer, $written);
     }
 
@@ -421,6 +429,40 @@ class WorkerDaemonClient extends AbstractSocket
     public function send(WorkerDTO|array $data): void
     {
         $this->sendEncodedLine(self::encodeLine($data));
+    }
+
+    /** @return int Next protected-mode request number on this connection */
+    public function nextProtectedModeRequestId(): int
+    {
+        return ++$this->protectedModeRequestSequence;
+    }
+
+    /**
+     * @param WorkerProtectedModeRequestDTO $request Numbered request whose first byte is tracked
+     * @throws InvalidFormatException When the request cannot be packed
+     */
+    public function sendProtectedModeRequest(WorkerProtectedModeRequestDTO $request): void
+    {
+        if (!$this->isConnected()) {
+            return;
+        }
+        $line = $request->toJson();
+        if ($line === WorkerDTO::JSON_ENCODING_FAILURE) {
+            throw new InvalidFormatException('Protected-mode IPC request cannot be encoded');
+        }
+        $this->protectedModeRequestOffsets[$request->requestId] = $this->bytesWritten + strlen($this->writeBuffer);
+        $this->sendEncodedLine($line . "\n");
+    }
+
+    /**
+     * @param int $requestId Original request on this connection
+     * @return bool Whether any byte of the request entered the transport
+     */
+    public function retireProtectedModeRequest(int $requestId): bool
+    {
+        $offset = $this->protectedModeRequestOffsets[$requestId] ?? null;
+        unset($this->protectedModeRequestOffsets[$requestId]);
+        return $offset !== null && $offset < $this->bytesWritten;
     }
 
     /**

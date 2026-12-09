@@ -449,6 +449,46 @@ final class BackupRestoreCommandTest extends TestCase
         $this->assertStringNotContainsString('  Not restored:', $output['text']);
     }
 
+    public function testHotPathReportsAnUnstartedImportWithoutAnOpeningInstruction(): void
+    {
+        $this->storeBackup('b1', 'archive payload');
+        $probe = new BackupRestoreCommandProbe();
+        $probe->replies = [
+            CommandReplyDTO::ok('r1'),
+            CommandReplyDTO::ok('r2', [
+                BackupConstants::FIELD_RESTORE_RUNNING => false,
+                BackupConstants::FIELD_RESTORE_PHASE => RestorePhase::FAILED->value,
+                BackupConstants::FIELD_RESTORE_OUTCOME => BackupStatus::ERROR->value,
+                BackupConstants::FIELD_RESTORE_FAILURE => 'Import did not start. Check the current maintenance state.',
+                BackupConstants::FIELD_DATABASE_TOUCHED => false,
+                BackupConstants::FIELD_REHYDRATE_COMPLETE => false,
+            ]),
+        ];
+
+        $output = $this->runCommand($probe, ['b1'], [BackupConstants::YES_OPTION => true]);
+
+        $this->assertSame(ExitCode::ERROR, $output['code']);
+        $this->assertStringContainsString('Import did not start. Check the current maintenance state.', $output['text']);
+        $this->assertStringContainsString('The database was not touched', $output['text']);
+        $this->assertStringNotContainsString('pass holders', $output['text']);
+
+        $probe->replies = [
+            CommandReplyDTO::ok('r3'),
+            CommandReplyDTO::ok('r4', [
+                BackupConstants::FIELD_RESTORE_RUNNING => false,
+                BackupConstants::FIELD_RESTORE_PHASE => RestorePhase::FAILED->value,
+                BackupConstants::FIELD_RESTORE_OUTCOME => BackupStatus::ERROR->value,
+                BackupConstants::FIELD_RESTORE_FAILURE => 'The child exited before writing.',
+                BackupConstants::FIELD_DATABASE_TOUCHED => false,
+                BackupConstants::FIELD_REHYDRATE_COMPLETE => true,
+            ]),
+        ];
+        $output = $this->runCommand($probe, ['b1'], [BackupConstants::YES_OPTION => true]);
+
+        $this->assertSame(ExitCode::ERROR, $output['code']);
+        $this->assertStringContainsString('The system is open to pass holders only', $output['text']);
+    }
+
     public function testSilentDaemonIsAnErrorSuggestingColdNotAFallback(): void
     {
         $this->storeBackup('b1', 'archive payload');

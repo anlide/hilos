@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Runtime\Ordinary;
 
 use Closure;
+use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\RtState;
@@ -27,17 +29,28 @@ final readonly class RtOrdinaryCleanup
     /** @var WeakReference<RtState> The very row to remove or to write */
     private WeakReference $row;
 
+    public ExecutionFrame $writer;
+
     /**
      * @param ?RtStates $states Collection the row stands in, null for a transition
      * @param string $collection Registered collection or item key
      * @param RtState $row Row to remove or to write
      * @param ?Closure(): void $transition The row's own write door making its terminal values, run on
      *        the service reserve; null for a removal
+     * @param ?Closure(): void $onDiscarded Continuation if a waiting transition will no longer run
      */
-    public function __construct(?RtStates $states, public string $collection, RtState $row, public ?Closure $transition = null)
-    {
+    public function __construct(
+        ?RtStates $states,
+        public string $collection,
+        RtState $row,
+        public ?Closure $transition = null,
+        public ?Closure $onDiscarded = null,
+    ) {
         $this->holder = $states === null ? null : WeakReference::create($states);
         $this->row = WeakReference::create($row);
+        $this->writer = new ExecutionFrame(
+            ExecutionContext::currentAgentId(), ExecutionContext::currentAcceptKey(), ExecutionContext::currentRequestId(),
+        );
     }
 
     /**

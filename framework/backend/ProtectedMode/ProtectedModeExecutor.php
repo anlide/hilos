@@ -141,6 +141,13 @@ interface ProtectedModeExecutor
     public function finishVerifying(): void;
 
     /**
+     * Brings newly admitted circle sessions into an already announced full verification window.
+     *
+     * @param string $freezeId Generation whose photograph has just been installed
+     */
+    public function announceVerifierCircle(string $freezeId): void;
+
+    /**
      * Tells this node's locked-out connections that the verification window now has a code to take.
      *
      * Called at zero-to-one and nowhere else: the window opens saying nothing has been minted, and
@@ -166,10 +173,11 @@ interface ProtectedModeExecutor
      *
      * @param ?Closure(): bool $canLift Whether this exact local lift still holds authority
      * @param ?Closure(): void $onApplied Continuation after the inactive phase is installed
+     * @param ?Closure(): void $onRejected Local continuation when a deferred cleanup lost its authority
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void;
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void;
 
     /**
      * Tells this node's connections that the mode has lifted.

@@ -24,8 +24,12 @@ final class PeerRequestReply
     /** Absolute deadline while a request is held or a confirmed signal is still unwritten. */
     public private(set) ?int $signalDeadlineAtMs = null;
 
-    /** @var ?Closure(PeerRequestOutcome): void Alive until the first answer */
+    /** @var ?Closure(PeerRequestOutcome, ?Closure(): bool=): void Alive until the first answer */
     private ?Closure $send;
+
+    /** @var ?Closure(): bool Whether a successful reply is still valid when numbered */
+    private ?Closure $mayAdmitDone = null;
+
     private ?PeerSignalDeadlines $signalDeadlines = null;
     /** @var ?Closure(self): void Withdrawal at the current hold, dispatch or IPC owner */
     private ?Closure $withdrawSignal = null;
@@ -35,7 +39,7 @@ final class PeerRequestReply
     private ?PeerRequestOutcome $prepared = null;
 
     /**
-     * @param Closure(PeerRequestOutcome): void $send Delivers to the original session while it lives
+     * @param Closure(PeerRequestOutcome, ?Closure(): bool=): void $send Delivers to the original session while it lives
      * @param ?WeakMap<self, Closure(): void> $deferredReplies Withdrawals owned by the admitting session
      * @param ?int $deadlineAtMs UTC deadline of the received request
      */
@@ -120,11 +124,15 @@ final class PeerRequestReply
 
     /**
      * @param ?PeerDTO $reply Typed answer, if the handler produces one
+     * @param ?Closure(): bool $mayAdmit Whether the successful reply is still valid when numbered
      * @throws PeerTransportException When the reply declares the data lane
      */
-    public function done(?PeerDTO $reply = null): void
+    public function done(?PeerDTO $reply = null, ?Closure $mayAdmit = null): void
     {
         $reply?->frameDelivery()->requireControlReply();
+        if ($this->send !== null && $this->prepared === null) {
+            $this->mayAdmitDone = $mayAdmit;
+        }
         $this->answer(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $reply));
     }
 
@@ -304,11 +312,13 @@ final class PeerRequestReply
     private function publish(PeerRequestOutcome $outcome): void
     {
         $send = $this->send;
+        $mayAdmit = $outcome->outcome === DeliveryOutcome::Done ? $this->mayAdmitDone : null;
         $this->send = null;
         $this->prepared = null;
+        $this->mayAdmitDone = null;
         if ($this->deferredReplies !== null) {
             unset($this->deferredReplies[$this]);
         }
-        $send($outcome);
+        $send($outcome, $mayAdmit);
     }
 }

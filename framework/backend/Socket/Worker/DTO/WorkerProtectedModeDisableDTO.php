@@ -9,8 +9,6 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
-use Hilos\Socket\DeliveryClass;
-use Hilos\Socket\Worker\WorkerDTO;
 
 /**
  * WorkerProtectedModeDisableDTO - worker -> daemon request to leave protected mode.
@@ -22,7 +20,7 @@ use Hilos\Socket\Worker\WorkerDTO;
  * node leads or forwards to the current leader otherwise. The frame is a thin transport envelope;
  * the contract-gated field shape lives in the wrapped payload.
  */
-class WorkerProtectedModeDisableDTO extends WorkerDTO
+class WorkerProtectedModeDisableDTO extends WorkerProtectedModeRequestDTO
 {
     /** @var string Envelope key carrying the disable payload */
     public const string FIELD_PAYLOAD = 'payload';
@@ -32,18 +30,16 @@ class WorkerProtectedModeDisableDTO extends WorkerDTO
 
     /**
      * @param ProtectedModeDisableSignalData $data Identity of the agent asking for the release
+     * @param int $requestId Request number on the originating connection
+     * @param int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @throws InvalidFormatException When the address or deadline is not positive
      */
     public function __construct(
         public readonly ProtectedModeDisableSignalData $data,
+        int $requestId,
+        int $deadlineAtMs,
     ) {
-    }
-
-    /**
-     * @return DeliveryClass Unfreeze request
-     */
-    public static function delivery(): DeliveryClass
-    {
-        return DeliveryClass::Request;
+        parent::__construct($requestId, $deadlineAtMs);
     }
 
     /**
@@ -65,6 +61,8 @@ class WorkerProtectedModeDisableDTO extends WorkerDTO
     {
         return [
             self::TYPE => self::MESSAGE_TYPE,
+            self::REQUEST_ID => $this->requestId,
+            self::DEADLINE_AT_MS => $this->deadlineAtMs,
             self::FIELD_PAYLOAD => $this->data->toArray(),
         ];
     }
@@ -84,6 +82,11 @@ class WorkerProtectedModeDisableDTO extends WorkerDTO
             throw new InvalidArgumentException('Worker protected-mode disable frame carries a non-object payload');
         }
 
-        return new static(ProtectedModeDisableSignalData::fromArray($payload));
+        self::requireString($payload, ProtectedModeDisableSignalData::releaseMode);
+        return new static(
+            ProtectedModeDisableSignalData::fromArray($payload),
+            self::requireInt($data, self::REQUEST_ID),
+            self::requireInt($data, self::DEADLINE_AT_MS),
+        );
     }
 }

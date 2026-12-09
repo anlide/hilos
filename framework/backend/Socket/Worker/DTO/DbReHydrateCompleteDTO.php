@@ -17,7 +17,7 @@ use Hilos\Socket\Worker\WorkerDTO;
  * Sent daemon -> worker once the node's {@see ReHydrateRound} settles, or once its deadline
  * passes. It names the agent that announced the swap and carries the one thing that agent is
  * waiting for: whether the whole node - and, in a cluster, the whole mesh - finished re-reading,
- * and who did not. The direct mirror of {@see ProtectedModeReadyDTO}, down to the routing;
+ * and who did not. The re-hydration barrier addresses the worker hosting the announcing agent;
  * unlike that frame it has a payload, because "everyone is ready" is a verdict here, not a fact
  * implied by arrival.
  *

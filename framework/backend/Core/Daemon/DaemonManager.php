@@ -213,6 +213,7 @@ use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterReportNowSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterStandingSignalData;
+use Hilos\ProtectedMode\ProtectedModeWorkerDispatch;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\ProtectedMode\Exception\ProtectedModeFreezeUnreadableException;
@@ -1668,7 +1669,6 @@ abstract class DaemonManager extends BaseManager implements
             // Expose the worker server as the relay the protected-mode executor uses to hand the
             // leader's ready or refusal to the worker hosting the initiator agent on this node.
             if ($workerServer instanceof ProtectedModeInitiatorRelay) {
-                Hilos::$cluster?->registerProtectedModeInitiatorRelay($workerServer);
             }
             // Expose the worker server as the port the protected-mode executor uses to stop this
             // node's agents (leaving the initiator running) while the freeze holds.
@@ -6644,6 +6644,10 @@ abstract class DaemonManager extends BaseManager implements
         if ($signal === null) {
             return SignalDispatchPhase::Terminal;
         }
+        if ($signal instanceof ProtectedModeWorkerDispatch) {
+            $signal->send();
+            return SignalDispatchPhase::Terminal;
+        }
         // Sync signals: always send to workers and daemon
         $syncTypes = [
             SignalTypeConstants::DB_SYNC_CREATED,
@@ -6718,7 +6722,8 @@ abstract class DaemonManager extends BaseManager implements
             // that row stays stale until the peer handshake (HIL-876).
             $thawed = [];
             if ($signal->data instanceof RtSyncSignalDataInterface
-                && $signal->data->collectionKey !== StateHilosClusterNode::RT_COLLECTION) {
+                && $signal->data->collectionKey !== StateHilosClusterNode::RT_COLLECTION
+                && $signal->data->collectionKey !== StateProtectedModeRuntime::RT_ITEM) {
                 $thawed = $this->liftStaleness($signal->data->collectionKey, [$signal->data->stateId]);
                 $this->agentManagerDaemon->rtReplicaOriginMap()->forget($signal->data->collectionKey, $signal->data->stateId);
             }
@@ -11866,6 +11871,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param list<string> $stateIds Rows held, or let go of
      * @param ?float $since Microtime the hold began, or null when the rows have a base again
      * @param ?SignalDispatch $origin Causal operation, or null for an independent fact
+     * @throws InvalidArgumentException When the protected-mode thaw cannot be named
      */
     private function markRtSyncStreamHold(
         ?int $workerIndex,
@@ -11877,6 +11883,10 @@ abstract class DaemonManager extends BaseManager implements
     {
         if ($since === null) {
             $stateIds = $this->liftStaleness($collectionKey, $stateIds);
+            if ($collectionKey === StateProtectedModeRuntime::RT_ITEM && $stateIds !== [] && Hilos::$sr !== null) {
+                $this->queueProtectedModeThaw($stateIds);
+                return;
+            }
             if ($stateIds !== [] && $origin === null && ($this->signalDispatcher?->isAttached() ?? false)) {
                 $owner = WeakReference::create($this);
                 $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use (
@@ -11889,6 +11899,27 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
         $this->markRtSyncStreamHoldInDispatch($origin ?? $this->directSignalDispatch(null), $workerIndex, $collectionKey, $stateIds, $since);
+    }
+
+    /**
+     * @param list<string> $stateIds Thawed singleton row, after the master installed its decision
+     * @throws InvalidArgumentException When the queued signal cannot be named
+     */
+    private function queueProtectedModeThaw(array $stateIds): void
+    {
+        $collectionKey = StateProtectedModeRuntime::RT_ITEM;
+        $revision = RtStaleness::revision($collectionKey);
+        $owner = WeakReference::create($this);
+        // The general effect FIFO can run ahead of ordinary signals. Take the same queue position
+        // as a ready outcome, after the source write and before any result of that write.
+        Hilos::$sr?->queueSignalEnvelope(new ProtectedModeWorkerDispatch(
+            new RtSyncUpdatedSignalData($collectionKey, StateProtectedModeRuntime::ID, []),
+            static function () use ($owner, $collectionKey, $stateIds, $revision): void {
+                if (RtStaleness::revision($collectionKey) === $revision) {
+                    $owner->get()?->thawOnWorkers($collectionKey, $stateIds);
+                }
+            },
+        ));
     }
 
     /**
@@ -11909,7 +11940,7 @@ abstract class DaemonManager extends BaseManager implements
         $workerServer = $this->findWorkerServer();
         if ($workerServer !== null && $stateIds !== []) {
             $this->writeFrameToWorkers($workerServer, new WorkerRtStalenessMessageDTO($collectionKey, $stateIds, $since),
-                SourceChange::KIND_RT, $collectionKey, $workerIndex, preserveThaws: true);
+                SourceChange::KIND_RT, $collectionKey, $workerIndex, preserveThaws: $collectionKey !== StateProtectedModeRuntime::RT_ITEM);
         }
     }
 

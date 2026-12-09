@@ -85,6 +85,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::entryMode => $row->entryMode,
             StateProtectedModeRuntime::operation => $row->operation,
             StateProtectedModeRuntime::freezeId => $row->freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $row->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => null,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $row->isManualMaintenanceWindow()
                 ? null
@@ -99,6 +100,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => $row->enteredFromBrowser,
             StateProtectedModeRuntime::diagnosticsNodeId => null,
             StateProtectedModeRuntime::stoppedAgentCount => null,
@@ -155,11 +157,13 @@ final class ProtectedModeRuntimeActions extends RtActions
         $freeze = $target->descriptor;
         $window = $target->window;
         $sameGeneration = $this->state->freezeId === $freeze->freezeId;
+        $fullClusterFreeze = $freeze->freezeId !== null && $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
         $diff = [
             StateProtectedModeRuntime::phase => $target->phase,
             StateProtectedModeRuntime::entryMode => $target->entryMode,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
             StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null
                 || ($sameGeneration && $this->state->enteredFromBrowser),
@@ -168,9 +172,12 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::initiatorNodeId => $freeze->initiatorNodeId,
             StateProtectedModeRuntime::passHashes => $window->passHashes,
             StateProtectedModeRuntime::admittedSessionTokenHashes => $window->admittedSessionTokenHashes,
-            StateProtectedModeRuntime::circleNamedCount => $window->circleNamedCount,
-            StateProtectedModeRuntime::circleSessionTokenHashes => $window->circleSessionTokenHashes,
         ];
+        if (!$sameGeneration || !$fullClusterFreeze || !$this->state->circlePhotographed) {
+            $diff[StateProtectedModeRuntime::circleNamedCount] = $window->circleNamedCount;
+            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = $window->circleSessionTokenHashes;
+            $diff[StateProtectedModeRuntime::circlePhotographed] = $fullClusterFreeze && $window->hasCircleEvidence();
+        }
         if (!$sameGeneration) {
             $diff[StateProtectedModeRuntime::initiatorAcceptKey] = null;
             $diff[StateProtectedModeRuntime::startedAt] = TimeHelper::nowMs();
@@ -278,14 +285,8 @@ final class ProtectedModeRuntimeActions extends RtActions
      * The descriptor carries the operator's session hash to every master (HIL-1305), while the
      * accept key stays on the node of its socket. Neither admits anyone during frozen phases.
      *
-     * A new freeze starts with no passes, nobody admitted and nobody named, and that is written
-     * rather than assumed: {@see ViewProtectedModeRuntime::admits()} reads the frozen phases as
-     * empty by construction, and three paths can arrive here holding an abandoned window's hashes -
-     * a demoted leader still on verifying, quiesced again by whoever took leadership, a repeat
-     * entry from the verification window (HIL-1057), and the close back from it (HIL-1128). Every
-     * other way in passes through a clear already, so this costs three assignments and closes the
-     * one hole where a voided pass, or a circle photographed for the previous operation, could
-     * admit its holder to the next one.
+     * A new freeze starts with no passes, admitted sessions or photograph. Catch-up can reinstall
+     * the same generation under another authority, and keeps any photograph already accepted for it.
      *
      * @param ProtectedModeQuiesceData $freeze Operation and initiator identity the freeze protects
      * @param ?string $initiatorAcceptKey Accept key recorded here and admitted once the verification
@@ -302,11 +303,12 @@ final class ProtectedModeRuntimeActions extends RtActions
     ): void {
         $this->ensureCanWrite();
 
-        $this->applyDiffWithSync([
+        $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVATING,
             StateProtectedModeRuntime::entryMode => StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
             StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null,
@@ -318,11 +320,15 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::progressAt => null,
             StateProtectedModeRuntime::passHashes => [],
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
-            StateProtectedModeRuntime::circleSessionTokenHashes => [],
-            StateProtectedModeRuntime::circleNamedCount => 0,
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
-        ]);
+        ];
+        if ($freeze->freezeId !== $this->state->freezeId || !$this->state->circlePhotographed) {
+            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
+            $diff[StateProtectedModeRuntime::circleNamedCount] = 0;
+            $diff[StateProtectedModeRuntime::circlePhotographed] = false;
+        }
+        $this->applyDiffWithSync($diff);
     }
 
     /**
@@ -348,6 +354,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::entryMode => StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
             StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null,
@@ -361,6 +368,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
         ]);
@@ -369,12 +377,8 @@ final class ProtectedModeRuntimeActions extends RtActions
     /**
      * Marks the freeze fully established: every node has quiesced.
      *
-     * Every way into active now runs through {@see enterActivating()}, the operator closing the
-     * system back from {@see enterVerifying()} included (HIL-1128), so the passes, the admissions
-     * they earned and the photographed circle are already empty here and the clear costs nothing.
-     * It stays as a guard: a pass that outlived the verification it was minted for would let its
-     * holder in during the next operation, and a circle photographed before one database
-     * replacement says nothing about who should be inside the next.
+     * Every new generation clears the verification rights in {@see enterActivating()}.
+     * The photograph of a reinstalled full cluster generation can already be present.
      *
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
@@ -386,14 +390,17 @@ final class ProtectedModeRuntimeActions extends RtActions
     {
         $this->ensureCanWrite();
 
-        $this->applyDiffWithSync([
+        $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVE,
             StateProtectedModeRuntime::activatedAt => time(),
             StateProtectedModeRuntime::passHashes => [],
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
-            StateProtectedModeRuntime::circleSessionTokenHashes => [],
-            StateProtectedModeRuntime::circleNamedCount => 0,
-        ]);
+        ];
+        if (!$this->state->circlePhotographed) {
+            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
+            $diff[StateProtectedModeRuntime::circleNamedCount] = 0;
+        }
+        $this->applyDiffWithSync($diff);
     }
 
     /**
@@ -512,11 +519,9 @@ final class ProtectedModeRuntimeActions extends RtActions
      * replaced; for direct entry it is read at closing. The standalone switch accepts only the
      * first direct photograph, so a repeat ready cannot replace who was admitted.
      *
-     * A freeze of an installation that named nobody writes nothing and syncs nothing: the row is
-     * already empty there - both ways into the freeze clear it - so the diff to every worker on
-     * the node would say nothing anyway. A circle that WAS named syncs even when the photograph
-     * came out empty, because the count is the difference between "nobody was named" and "nobody
-     * named was online", and only the row can still tell them apart afterwards.
+     * A full cluster freeze records the first photograph with its generation, including an
+     * empty one. The worker needs this proof when it relays a repeat ready. Standalone and
+     * direct entries keep their existing empty-row behavior.
      *
      * @param VerifierCircleSnapshot $snapshot Circle photographed on the initiator's ready relay
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
@@ -529,13 +534,21 @@ final class ProtectedModeRuntimeActions extends RtActions
     {
         $this->ensureCanWrite();
 
-        if ($snapshot->namedCount === 0) {
+        $fullClusterFreeze = $this->state->freezeId !== null && $this->state->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
+        if ($fullClusterFreeze || $snapshot->freezeId !== null) {
+            if (!$fullClusterFreeze || $snapshot->freezeId !== $this->state->freezeId || $this->state->circlePhotographed
+                || !in_array($this->state->phase, [StateProtectedModeRuntime::PHASE_ACTIVE, StateProtectedModeRuntime::PHASE_VERIFYING], true)
+            ) {
+                return;
+            }
+        } elseif ($snapshot->namedCount === 0) {
             return;
         }
 
         $this->applyDiffWithSync([
             StateProtectedModeRuntime::circleSessionTokenHashes => $snapshot->sessionTokenHashes,
             StateProtectedModeRuntime::circleNamedCount => $snapshot->namedCount,
+            StateProtectedModeRuntime::circlePhotographed => $fullClusterFreeze,
         ]);
     }
 
@@ -570,12 +583,13 @@ final class ProtectedModeRuntimeActions extends RtActions
      *
      * @param ?Closure(): bool $canLift Authority check on each attempt, including a reserve retry
      * @param ?Closure(): void $onApplied Local continuation once this row has reached inactive
+     * @param ?Closure(): void $onRejected Local continuation when a deferred cleanup lost its authority
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void
     {
         $this->ensureCanWrite();
         $generation = $this->state->freezeId;
@@ -584,6 +598,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::entryMode => null,
             StateProtectedModeRuntime::operation => null,
             StateProtectedModeRuntime::freezeId => null,
+            StateProtectedModeRuntime::freezeAttemptId => null,
             StateProtectedModeRuntime::initiatorAcceptKey => null,
             StateProtectedModeRuntime::initiatorSessionTokenHash => null,
             StateProtectedModeRuntime::enteredFromBrowser => false,
@@ -597,24 +612,29 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
         ];
-        if ($canLift === null && $onApplied === null) {
+        if ($canLift === null && $onApplied === null && $onRejected === null) {
             $this->applyDiffAsCleanup($diff);
             return;
         }
         RtOrdinaryAdmission::updateAsCleanup(StateProtectedModeRuntime::RT_ITEM, $this->state,
-            function () use ($generation, $diff, $canLift, $onApplied): void {
+            function () use ($generation, $diff, $canLift, $onApplied, $onRejected): void {
                 if ($this->state->freezeId !== $generation || $this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE
                     || ($canLift !== null && !$canLift())) {
+                    $onRejected?->__invoke();
                     return;
                 }
                 $this->applyDiffWithSync($diff);
                 if ($this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE && ($canLift === null || $canLift())) {
                     $onApplied?->__invoke();
+                } else {
+                    $onRejected?->__invoke();
                 }
             },
+            $onRejected,
         );
     }
 

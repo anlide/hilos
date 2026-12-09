@@ -308,7 +308,9 @@ pays for the topic's retirement of historical rosters, window rights, release
 evidence and broadcast photographs after their last reader leaves. A temporary
 loop detach keeps those retirement cursors with the live topic. Rebinding
 queues the next portion in the new loop's FIFO. A terminal topic releases
-its retirement registrations. The same owner puts pass, admission and circle
+its retirement registrations. Addressed photographs use the same retirement
+budget. The coordinator's local budget pays for accepted inbound photographs.
+The same publisher puts pass, admission, circle and raw verify
 broadcasts after the freeze publications that precede them. A fresh session
 starts at the current snapshot and receives subsequent deliveries. Applied facts stay fresh
 across a writer change on the exact session and become stale when that session
@@ -322,13 +324,16 @@ fact that roster names. See [Protected Mode](protected-mode.md#the-freeze-topic-
 for the barrier and local effects.
 
 Protected-mode enable replies share the numbered session order. A replacement
-writer can replay a refusal from an earlier term on the same logical session.
-Since the refusal carries only its reason, the follower keeps that reply's
-place reserved until it is read or the exact session ends. Loss of authority
-or a local wait deadline can end the wait while the reply is still in flight.
+writer can replay an outcome from an earlier term on the same logical session.
+The follower keeps that request's reply slot reserved until its numbered answer
+is read or the exact session ends. Loss of authority can end the local wait
+while the outcome is still in flight.
 While it holds authority, the leader can cancel an enable whose reply has
 yet to take a position. It sends a refusal to the original session. If the
-ready already has a position, the session delivers its numbered tail.
+ready already has a position, the session delivers its numbered tail. The
+initiator node checks the current closed generation and its own application
+before handing a successful outcome back to the IPC request. Losing authority
+between the peer's possible effect and local confirmation yields `unknown`.
 
 During graceful drain an enable on the exact live session receives the
 existing no-leader refusal. Numbered output and session acknowledgements
@@ -365,9 +370,10 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` before activating the link. Version 48 carries
-the receiver-side after-write mark on marked control and uses two placement
-topics with a repair frame.
+`PeerProtocol::VERSION` before activating the link. Version 49 carries
+the receiver-side after-write mark on marked control, uses two placement
+topics with a repair frame, and numbers protected-mode enable and disable
+with ready nested in the enable outcome.
 
 **The start number.**
 
@@ -431,6 +437,20 @@ in their own session streams; the writer pulls from them only when its output
 buffer is empty. The session owns each control payload until its receipt. A
 position counts as handed to a writer when that writer takes the frame from
 the range.
+
+The freeze publisher records the original session slots and subscription
+version of a full photograph when it queues the broadcast. A ready for one
+of those sessions waits for its own photograph's position, including before
+the publisher visits it. Each visit can put the photograph behind RT writes
+or placement. A following verify or verifying intent keeps that order across
+placement portions. Ready and raw verify require its successful position.
+A verifying intent can still publish after the photograph's final refusal
+so phase and code admission can catch up. The publisher's visit or completion
+records no wire position. A replacement writer preserves the waits and
+positions of its logical session. A new session starts with its own snapshot.
+The receiving master applies a delivered photograph before relaying dependent
+ready. A failed local write settles that request as `unknown`, including
+when ready arrives on a replacement writer.
 
 Peer-session work in one master turn is bounded independently of either
 window's size. A valid receipt or attach commits both byte totals, the
@@ -763,8 +783,8 @@ admission. Resending uses the same value.
 - The reader validates the mark before changing session state. A missing
   required key, an extra key, or a value that is null, a string, a fraction,
   a boolean or negative is a protocol error. A future integer position is
-  valid. Peers must agree on protocol version. Version 48 requires this
-  shape and is incompatible with version 47.
+  valid. Peers must agree on protocol version. Version 49 requires this
+  shape and is incompatible with earlier versions.
 
 **Terminal RT prefix.** The receiving master releases control with
 `after: N` only once every position through N has an `applied`, `refused`
@@ -836,11 +856,11 @@ lets it conclude something different:
 
 | Outcome | What the sender may conclude | Status |
 |---|---|---|
-| `done` | the recipient's handler returned without throwing | today on the peer channel |
-| `refused` | the recipient's side said no and named a reason from the closed list below | today on the peer channel |
-| `not_delivered` | the recipient certainly never saw the message | today on the peer channel |
-| `unknown` | the recipient may have carried out the request | today on the peer channel |
-| `expired` | the recipient did not carry it out before its deadline and will not | today on the peer channel |
+| `done` | the recipient's handler returned without throwing | peer requests and protected-mode IPC |
+| `refused` | the recipient's side said no and named a reason from the closed list below | peer requests and protected-mode IPC |
+| `not_delivered` | the recipient certainly never saw the message | peer requests and protected-mode IPC |
+| `unknown` | the recipient may have carried out the request | peer requests and protected-mode IPC |
+| `expired` | the deadline passed before the recipient could begin handling it | peer requests and protected-mode IPC |
 
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
@@ -853,10 +873,24 @@ have finished. Both statuses use `peer_agent_status` only as the typed
 `hosted_agents`. A restart's `done` means the handler accepted the handoff.
 Its command result returns separately in `peer_command_reply`. A
 `peer_placement_request` returns its typed
-`peer_placement_verdict` in `reply`. A confirmed agent signal can return all
+`peer_placement_verdict` in `reply`. A protected-mode enable returns
+`peer_protected_mode_ready` with the closed generation in `reply`. A disable's
+`done` confirms publication of the release. Each node applies the decision
+through the freeze topic. A confirmed agent signal can return all
 five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
 request ID and outcome.
+
+Protected-mode enable and disable expose those same five outcomes to the
+originating worker. A successful enable confirms readiness of the exact
+generation in a cluster. Standalone enable confirms local readiness. Disable
+confirms the leader's release publication or the standalone inactive
+transition. A disable with `releaseMode=attempt` names the live attempt and,
+in a cluster, its observed generation. Each receiving owner checks the
+condition again before acting. Manual maintenance and restore operators
+include their observed generation and attempt when available. The maintenance
+command reports opening once its own disable succeeds and its worker has applied the release.
+Application on other nodes follows the topic independently.
 
 A known Stop `done` settles the original live obligation by its host, term,
 stop ID and placement ID even if a rejoin has already numbered a retry. A
@@ -997,6 +1031,14 @@ node as a correlated error.
 | `handler_failed` | the handler threw, or the worker received an agent signal without its required wrapper | returned through local and peer delivery |
 | `page_connection_closed` | closing a page connection removed the signal from its source wait before its handler could run | returned through local and peer delivery |
 | `too_large` | the signal to an agent exceeds the allowed size | supported by the peer outcome frame |
+| `freeze_conflict` | the requested entry conflicts with the current operation or phase | protected-mode enable |
+| `freeze_mismatch` | the release condition fails to identify the currently owned freeze | protected-mode disable |
+| `freeze_unavailable` | the receiving leader has no coordinator or runtime state for the request | protected-mode requests |
+| `freeze_canceled_by_disable` | a release superseded an enable awaiting readiness | protected-mode enable |
+| `freeze_canceled_by_verify` | verification superseded an enable awaiting readiness | protected-mode enable |
+| `freeze_canceled_by_refreeze` | a refreeze superseded an enable awaiting readiness | protected-mode enable |
+| `freeze_initiator_moved` | the initiating agent moved away from the requester before readiness | protected-mode enable |
+| `freeze_request_replaced` | a later enable took over the unpositioned reply slot | protected-mode enable |
 
 The placement and restart cases in `not_leader` do not change the closed
 refusal set for a confirmed `peer_signal`.
@@ -1097,6 +1139,46 @@ opens a fresh connection.
 writes streamed to the worker before it, and holds a later frame that names the
 same agent behind it. That stays as it is: the mark `after` is not brought to
 this channel.
+
+**Protected-mode requests.** Enable and disable carry a positive, connection-local
+`requestId`, an absolute `deadlineAtMs`, and the operation payload. The ordinary
+budget is 30 seconds, bounded by any earlier caller deadline. A hold at the
+recipient keeps the original response and deadline. If the deadline passes
+before the first effect, the recipient returns `expired`. An admitted
+request settles at readiness or completion even if the caller's own wait has
+ended. A release held by the backup agent while it awaits restored logins
+carries its original deadline through the hold.
+
+`protected_mode_request_outcome` names the original `agentId` and `requestId`.
+The worker retains the originating instance before sending and consumes the
+wait before its callback. A newly placed instance with the same agent ID
+inherits no callback. A definite result read before EOF, including a successful
+disable, takes precedence over loss classification. A pending enable success
+still needs local RT application and a live path for the photograph. Loss
+before that step settles it as `unknown`. Without an answer, the first IPC byte
+distinguishes `unknown` from `not_delivered`.
+
+A successful outcome joins the master's signal queue behind its RT publications,
+then waits for its turn in the originating link's RT stream. At that turn the
+master admits ready only while its authority and the installed freeze still
+support it. A revoked ready becomes `unknown` under the same request number.
+The worker checks the locally applied phase, owner, and generation before
+handing the outcome to the initiator. It photographs a matching attempt before
+calling the initiator. The legacy full-freeze call binds its repeat to the
+generation it observed with `expectedFreezeId` before queuing the signal.
+Both hops carry that condition. When the repeat succeeds, the worker checks
+that generation again and queues its first photograph if still missing
+before calling the hook. A typed enable requires its own attempt to become
+ready.
+
+The protected-mode singleton carries its freshness through the existing
+`rt_staleness` freeze and thaw notices and the marks on initial and repair
+snapshots. A clustered master freezes the mark when it loses authority and
+thaws it once the decision of the current authority is installed locally,
+including confirmation of unchanged values. A local RT write alone does
+not restore that authority. Thaws follow the relevant RT work in the stream,
+and a revocation cancels a thaw still queued for the earlier confirmation.
+A worker's own held row remains stale until its repair snapshot applies.
 
 **Lifecycle orders.** A repeat start reports `agent_started` once the
 instance has completed startup, including its RT registration. A repeat that
@@ -1712,9 +1794,15 @@ updates within the same window preserve that authority. A full window's
 circle can follow its generation from closed active into verifying.
 A closed freeze intent takes its position in the initiator's session before
 the leader assigns ready. The sender checks that position and its current
-authority. The recipient retains ready until it has applied the closed
-target for its live request. A recovered barrier provides closure for a
-live request in the new term.
+authority. When a full photograph is owed to the session, ready waits for
+its position there. Pass, Admit and Circle take their positions independently
+of hosted Place and Stop publication. Before numbering a verify, the sender
+checks the fresh intent on the same authority session and the position of its
+preceding photograph, or the leader's current verifying target for a broadcast.
+Numbered frames remain in the session's replay tail. The recipient retains
+ready until it has applied the closed target for its live request. A recovered
+barrier provides closure for a live request in the new term. A request lost
+with the previous authority receives no ready from recovery.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -1770,10 +1858,9 @@ live request in the new term.
 | `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
 | `peer_db_rehydrated` | as `peer_db_rehydrate` | `request`, with a deadline of its own | `control` | no | — | today |
 | **Freeze** | | | | | | |
-| `peer_protected_mode_enable` | no freeze starts, and the initiator gives up at its own deadline | `request` | `control` | no | — | (not in the code yet — HIL-2381) |
-| `peer_protected_mode_disable` | the freeze stays until the watchdog's alert, 600 s later, brings a person | `request` | `control` | no | — | (not in the code yet — HIL-2381) |
-| `peer_protected_mode_ready` | the operation never starts, and the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
-| `peer_protected_mode_refused` | the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
+| `peer_protected_mode_enable` | asks the leader to publish a freeze and report closure for its generation | `request` | `control` | no | `protected_mode` | today |
+| `peer_protected_mode_disable` | asks the leader to publish permission to release the named freeze, with flat release mode and expected IDs | `request` | `control` | no | `protected_mode` | today |
+| `peer_protected_mode_ready` | identifies the closed generation in a successful enable outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `protected_mode` | today |
 | `peer_protected_mode_verify` | a lost request leaves the leader on its current phase | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_progress` | the next mark of progress replaces it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
@@ -1858,8 +1945,7 @@ connection, or dropped by its receiver. **Today** says what follows.
 | **Signals to agents, master to worker** | | | |
 | `daemon_agent_message` | for a confirmed delivery, first byte accepted and no report before close gives `unknown`; an unwritten confirmed signal goes through local recovery. An unconfirmed signal keeps its address position until the first byte, has no `deliveryId` or outcome, and is not replayed to a replacement worker connection | `request` for a confirmed agent signal | today |
 | `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | carries the original `sendId`, `agentId`, `signalName` and one of `done`, `refused`, `expired`, `not_delivered` or `unknown`. Only `refused` has a reason and only `busy` has `until`. The master omits `addressee` only for an unrouted `refused/no_agent` or a `not_delivered` before address resolution |
-| `protected_mode_ready` | the agent that asked for the freeze waits out its own deadline | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
-| `protected_mode_refused` | as `protected_mode_ready` | `request` — the outcome of the freeze request | (not in the code yet — HIL-2381) |
+| `protected_mode_request_outcome` | confirms an enable or disable on its originating IPC and exact live agent instance | `reliable` | carries `agentId`, `requestId` and terminal outcome, with refusal details or the ready cluster generation where applicable |
 | **Signal outcome, worker to master** | | | |
 | `worker_agent_signal_outcome` | a complete report settles its delivery on this connection before EOF | `reliable` | today |
 | **Signals from agents, worker to master** | | | |
@@ -1869,8 +1955,8 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `page_access_reassess_user` | lost with the worker process; the master also sends it on to every worker | `reliable` | today |
 | `page_access_reassess_connections` | as `page_access_reassess_user` | `reliable` | today |
 | `worker_agent_restart_request` | lost with the worker process | `reliable` | today |
-| `worker_protected_mode_enable` | lost with the worker process; a master with no freeze switch ignores it | `request` | (not in the code yet — HIL-2381) |
-| `worker_protected_mode_disable` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2381) |
+| `worker_protected_mode_enable` | asks for readiness, with `requestId`, `deadlineAtMs` and payload | `request` | today |
+| `worker_protected_mode_disable` | asks to release the freeze, with the same envelope and a payload carrying the release mode and expected IDs | `request` | today |
 | `worker_protected_mode_verify` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
 | `worker_protected_mode_progress` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
 | `worker_protected_mode_pass` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |

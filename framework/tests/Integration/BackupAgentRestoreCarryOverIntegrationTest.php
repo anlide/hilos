@@ -33,6 +33,8 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Notification\DeferredNotificationQueue;
 use Hilos\Notification\NotificationDraft;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
@@ -41,6 +43,7 @@ use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
 use Hilos\Runtime\State\Item\BackupRuntime as StateBackupRuntime;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RestoreRuntime as StateRestoreRuntime;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Actions\Collection\BackupHistoriesActions;
@@ -51,6 +54,7 @@ use Hilos\Runtime\View\Collection\HilosSessionConnections as ViewHilosSessionCon
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosSessionConnection as ViewHilosSessionConnection;
 use Hilos\Runtime\View\Item\RestoreRuntime;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -164,9 +168,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     public function testTheSessionsArePhotographedBeforeTheChildIsLetNearTheDatabase(): void
     {
         $this->seedLiveSession();
-        $agent = $this->admittedRestore();
-
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
 
         $this->assertCount(
             1,
@@ -181,8 +183,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     public function testTheSessionsAreHandedOverOnlyAfterTheBarrierHasClosed(): void
     {
         $this->seedLiveSession();
-        $agent = $this->admittedRestore();
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
@@ -214,8 +215,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     public function testAFailedImportCarriesNothingOverAtAll(): void
     {
         $this->seedLiveSession();
-        $agent = $this->admittedRestore();
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::ERROR);
@@ -235,8 +235,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     public function testTheOutcomeIsAnnouncedToTheInitiatorInTheDatabaseThatReplacedTheirs(): void
     {
         $this->seedLiveSession();
-        $agent = $this->admittedRestore();
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::SUCCESS);
@@ -259,8 +258,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     public function testARestoreThatDidNotComeBackIsAnnouncedAsAFailure(): void
     {
         $this->seedLiveSession();
-        $agent = $this->admittedRestore();
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
         $this->swapDatabase();
 
         $this->endRestoreChild($agent, ExitCode::ERROR);
@@ -290,8 +288,7 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
 
         $worker->handleDaemonMessage(new AgentStopDTO(CarryOverTestOwnerAgent::AGENT_TYPE));
 
-        $agent = $this->admittedRestore();
-        $agent->onProtectedModeReady();
+        $agent = $this->readyRestore();
 
         $this->assertCount(
             1,
@@ -448,36 +445,48 @@ final class BackupAgentRestoreCarryOverIntegrationTest extends HilosSessionInteg
     }
 
     /**
-     * Builds an agent standing where an admitted restore leaves it, with the freeze still ahead.
+     * Admits a restore for the old initiator and delivers readiness for its installed freeze.
      *
-     * Admission is driven from the command channel against project configuration a framework test
-     * has no catalog for, so the state that path produces is set rather than re-enacted - the same
-     * technique, and the same reason, as the restore barrier unit cases.
-     *
-     * @return BackupAgent Agent holding an admitted restore
+     * @return BackupAgent Agent that photographed the sessions and launched the fixture child
      */
-    private function admittedRestore(): BackupAgent
+    private function readyRestore(): BackupAgent
     {
-        $this->restoreRow()->actions->markRunning(self::BACKUP_ID, BackupScope::FULL);
-
         $agent = new BackupAgent();
-        $enter = Closure::bind(
-            static function (BackupAgent $agent, string $backupId): void {
-                $agent->pendingRestoreId = $backupId;
-                $agent->pendingRestoreScope = BackupScope::FULL;
-                $agent->pendingRestoreDecision = RestoreEnvDecision::ALLOW;
-                $agent->pendingRestoreSince = microtime(true);
-                // Admission's own step, taken here for the same reason as the three above: it reads
-                // the initiator's identities while the database that knows them is still the live one.
-                $agent->pendingRestoreInitiatorIdentities = $agent->captureInitiatorIdentities(
-                    BackupAgentRestoreCarryOverIntegrationTest::OLD_USER_ID,
-                );
-            },
+        $admit = Closure::bind(
+            static fn (BackupAgent $agent, string $backupId, int $initiatorId): ?string =>
+                $agent->admitRestore($backupId, BackupScope::FULL, RestoreEnvDecision::ALLOW, null, null, $initiatorId),
             null,
             BackupAgent::class,
         );
+        $this->assertNull($admit($agent, self::BACKUP_ID, self::OLD_USER_ID));
 
-        $enter($agent, self::BACKUP_ID);
+        $enable = null;
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof ProtectedModeEnableSignalData) {
+                $this->assertNull($enable);
+                $enable = $signal->data;
+            }
+        }
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
+        $request = $agent->takeProtectedModeRequest($enable);
+        $this->assertNotNull($request);
+
+        Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
+            StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVE,
+            StateProtectedModeRuntime::entryMode => $enable->entryMode,
+            StateProtectedModeRuntime::operation => $enable->operation,
+            StateProtectedModeRuntime::freezeAttemptId => $enable->freezeAttemptId,
+            StateProtectedModeRuntime::initiatorAgentType => $enable->initiatorAgentType,
+            StateProtectedModeRuntime::initiatorAgentIndex => $enable->initiatorAgentIndex,
+            StateProtectedModeRuntime::initiatorNodeId => $enable->initiatorNodeId,
+            StateProtectedModeRuntime::passHashes => [],
+            StateProtectedModeRuntime::admittedSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
+            StateProtectedModeRuntime::enteredFromBrowser => false,
+        ]));
+        $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
 
         return $agent;
     }

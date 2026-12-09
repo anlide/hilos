@@ -7,7 +7,6 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\TruthSource\RtReplicaOriginMap;
 use Hilos\TruthSource\RtNodeSourceMap;
-use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Cluster\RtSyncSink;
@@ -27,6 +26,8 @@ use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Closure;
 use Hilos\Core\EventLoop\EventLoop;
@@ -57,6 +58,7 @@ use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
@@ -84,13 +86,11 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
-use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -685,7 +685,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $executor->expects(self::never())->method('enterVerificationWindow');
         $sync = new ClusterProtectedMode('node-a', $server, $executor);
         try {
-            $this->leadProtectedModePeer($server, $sync, $loop);
+            $term = $this->leadProtectedModePeer($server, $sync, $loop);
             $peer = $this->protectedModePeerLink($server, 'node-b', NodeRole::Master);
             [$link, $far] = $peer;
             $held = $server->freezeSession('node-b');
@@ -693,16 +693,16 @@ final class ProtectedModePeerFrameTest extends TestCase
             $enable = new PeerProtectedModeEnableDTO(new ProtectedModeEnableSignalData(
                 'manual_maintenance', null, null, 'index', null, 'node-b',
                 entryMode: ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
-            ));
-            socket_write($far, $this->peerSession->lines($link, $enable));
+            ), $term);
+            socket_write($far, $this->peerSession->requestLine($link, $enable, new PeerRequestWire(1, PHP_INT_MAX)));
             $server->prepareShutdown();
             $link->read();
 
             self::assertSame($held, $server->freezeSession('node-b'));
             $frames = $this->protectedModePeerFrames($peer);
-            self::assertEquals([new PeerProtectedModeRefusedDTO(ProtectedModeRefusalCopy::NO_LEADER)], array_values(array_filter(
+            self::assertEquals([new PeerRequestOutcomeDTO(1, DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)], array_values(array_filter(
                 $frames,
-                static fn(PeerDTO $frame): bool => $frame instanceof PeerProtectedModeRefusedDTO,
+                static fn(PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO,
             )));
             self::assertSame(ProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
             self::assertNull($sync->quiesceRoster());
@@ -913,11 +913,12 @@ final class ProtectedModePeerFrameTest extends TestCase
         $server->publishFreezeIntent($intent);
         $server->publishFreezeApplied(new FreezeApplied('generation-a', ProtectedModeRuntime::PHASE_ACTIVATING, true));
         $server->broadcastDbReHydrate(5);
-        $server->broadcastVerify('backup', null);
         $isCurrent = static fn (): bool => true;
+        $server->broadcastVerify('backup', null, $freeze->freezeId, $isCurrent);
         $server->broadcastPass('backup', null, 'pass-hash', $isCurrent);
         $server->broadcastAdmit('pass-hash', 'session-hash', $isCurrent);
-        $server->broadcastCircle('backup', null, new VerifierCircleSnapshot(1, ['session-hash']), $isCurrent);
+        $server->broadcastCircle('backup', null, new VerifierCircleSnapshot(1, ['session-hash'], $freeze->freezeId),
+            $isCurrent, static function (): void {});
         $server->publishFreezeIntent($intent->withRelease('generation-a', null));
 
         $expected = [
@@ -937,11 +938,12 @@ final class ProtectedModePeerFrameTest extends TestCase
             $this->assertTrue($frames[1]->change->value->barrierReady);
             $this->assertSame(5, $frames[2]->round);
             $this->assertSame(['session-hash'], $frames[6]->snapshot->sessionTokenHashes);
+            $this->assertSame('generation-a', $frames[6]->snapshot->freezeId);
             $this->assertTrue($frames[7]->change->value->allowsRelease('generation-a'));
         }
     }
 
-    public function testReadyAndRefusedAreAddressedToASlave(): void
+    public function testGuardedOutcomeAndRefusalAreAddressedToTheRequestingSlave(): void
     {
         $server = $this->protectedModePeerServer();
         $master = $this->protectedModePeerLink($server, 'master', NodeRole::Master);
@@ -949,16 +951,20 @@ final class ProtectedModePeerFrameTest extends TestCase
         $this->protectedModePeerFrames($master);
         $this->protectedModePeerFrames($slave);
 
-        $server->sendReady($server->freezeSession('slave'), static fn (): bool => true);
-        $server->sendRefused('slave', 'The freeze is occupied.');
+        $held = $server->freezeSession('slave');
+        $server->receiveRequest($held, new PeerRequestWire(1, PHP_INT_MAX), static fn ($reply) =>
+            $reply->done(new PeerProtectedModeReadyDTO('generation-a'), static fn (): bool => true));
+        $server->receiveRequest($held, new PeerRequestWire(2, PHP_INT_MAX), static fn ($reply) =>
+            $reply->refuse(DeliveryRefusalReason::FreezeConflict));
+        $server->receiveRequest($held, new PeerRequestWire(3, PHP_INT_MAX), static fn ($reply) =>
+            $reply->done(new PeerProtectedModeReadyDTO('generation-b'), static fn (): bool => false));
 
-        $this->assertSame([], $this->protectedModePeerFrames($master));
-        $frames = $this->protectedModePeerFrames($slave);
-        $this->assertSame([
-            PeerProtectedModeReadyDTO::MESSAGE_TYPE,
-            PeerProtectedModeRefusedDTO::MESSAGE_TYPE,
-        ], array_map(static fn(PeerDTO $frame): string => $frame->getType(), $frames));
-        $this->assertSame('The freeze is occupied.', $frames[1]->reason);
+        self::assertSame([], $this->protectedModePeerFrames($master));
+        self::assertEquals([
+            new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerProtectedModeReadyDTO('generation-a')),
+            new PeerRequestOutcomeDTO(2, DeliveryOutcome::Refused, DeliveryRefusalReason::FreezeConflict),
+            new PeerRequestOutcomeDTO(3, DeliveryOutcome::Unknown),
+        ], $this->protectedModePeerFrames($slave));
     }
 
     public function testConsensusBroadcastStillReachesOnlyMasters(): void
@@ -969,23 +975,30 @@ final class ProtectedModePeerFrameTest extends TestCase
         $this->protectedModePeerFrames($master);
         $this->protectedModePeerFrames($slave);
 
-        $server->broadcastToMasters(new PeerProtectedModeReadyDTO());
+        $server->broadcastToMasters(new PeerHeartbeatDTO(7, 'node-a', true));
 
         $frames = $this->protectedModePeerFrames($master);
         $this->assertCount(1, $frames);
-        $this->assertInstanceOf(PeerProtectedModeReadyDTO::class, $frames[0]);
+        $this->assertInstanceOf(PeerHeartbeatDTO::class, $frames[0]);
         $this->assertSame([], $this->protectedModePeerFrames($slave));
     }
 
     public function testDescriptorCopiesPreserveGenerationAndStandaloneAllowsNull(): void
     {
-        $standalone = new ProtectedModeQuiesceData('restore', 'backup', null, null, null);
+        $standalone = new ProtectedModeQuiesceData('restore', 'backup', null, null, null, freezeAttemptId: 'attempt-a');
         $this->assertNull(ProtectedModeQuiesceData::fromArray($standalone->toArray())->freezeId);
+        $legacy = $standalone->toArray();
+        unset($legacy[ProtectedModeQuiesceData::freezeAttemptId]);
+        $this->assertNull(ProtectedModeQuiesceData::fromArray($legacy)->freezeAttemptId);
+
         $cluster = $standalone->withFreezeId('generation-a');
         $this->assertSame('generation-a', $cluster->withInitiatorSessionTokenHash('operator')->freezeId);
         $this->assertSame('generation-a', ProtectedModeQuiesceData::fromArray($cluster->toArray())->freezeId);
         $this->assertSame('generation-b', $cluster->withFreezeId('generation-b')->freezeId);
         $this->assertSame('generation-a', $cluster->freezeId);
+        $this->assertSame('attempt-a', $cluster->freezeAttemptId);
+        $this->assertSame('attempt-a', $cluster->withInitiatorSessionTokenHash('operator')->freezeAttemptId);
+        $this->assertSame('attempt-a', ProtectedModeQuiesceData::fromArray($cluster->toArray())->freezeAttemptId);
     }
 
     public function testEnableFrameRoundTripsThroughTheWire(): void
@@ -997,7 +1010,9 @@ final class ProtectedModePeerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 0,
             initiatorNodeId: 'node-a',
-        ));
+            freezeAttemptId: 'attempt-a',
+            expectedFreezeId: 'freeze-a',
+        ), 7);
 
         $restored = PeerProtectedModeEnableDTO::fromJson($frame->toJson());
 
@@ -1007,6 +1022,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         $this->assertSame('backup', $restored->data->initiatorAgentType);
         $this->assertSame(0, $restored->data->initiatorAgentIndex);
         $this->assertSame('node-a', $restored->data->initiatorNodeId);
+        $this->assertSame('attempt-a', $restored->data->freezeAttemptId);
+        $this->assertSame('freeze-a', $restored->data->expectedFreezeId);
     }
 
     public function testEnableFrameKeepsNullAgentIndex(): void
@@ -1018,11 +1035,22 @@ final class ProtectedModePeerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: null,
             initiatorNodeId: 'node-a',
-        ));
+        ), 7);
 
         $restored = PeerProtectedModeEnableDTO::fromArray($frame->toArray());
 
         $this->assertNull($restored->data->initiatorAgentIndex);
+        $this->assertNull($restored->data->expectedFreezeId);
+        $this->assertArrayNotHasKey(ProtectedModeEnableSignalData::expectedFreezeId, $frame->toArray()[PeerProtectedModeEnableDTO::FIELD_PAYLOAD]);
+    }
+
+    public function testEnableFrameRefusesABlankExpectedFreezeId(): void
+    {
+        $data = new ProtectedModeEnableSignalData('restore', null, null, 'backup', null, 'node-a', expectedFreezeId: '');
+        $frame = new PeerProtectedModeEnableDTO($data, 7);
+
+        $this->expectException(PeerTransportException::class);
+        PeerProtectedModeEnableDTO::fromArray($frame->toArray());
     }
 
     public function testEnableFrameRejectsNonObjectPayload(): void
@@ -1034,21 +1062,21 @@ final class ProtectedModePeerFrameTest extends TestCase
         ]);
     }
 
-    public function testReadyFrameRoundTripsAsEmptyPayload(): void
+    public function testReadyRoundTripsInsideTheNumberedOutcome(): void
     {
-        $frame = new PeerProtectedModeReadyDTO();
+        $frame = new PeerRequestOutcomeDTO(4, DeliveryOutcome::Done, reply: new PeerProtectedModeReadyDTO('generation-a'));
 
-        $restored = PeerProtectedModeReadyDTO::fromJson($frame->toJson());
+        $restored = PeerDTO::fromWire($frame->toJson());
 
-        $this->assertSame(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $restored->getType());
-        $this->assertSame([], $restored->data->toArray());
+        self::assertInstanceOf(PeerRequestOutcomeDTO::class, $restored);
+        self::assertEquals($frame, $restored);
+        self::assertSame(['freezeId' => 'generation-a'], $restored->reply->toArray()['payload']);
     }
 
     public function testInitiatorFramesRoundTripWithIdentityAndNullableIndex(): void
     {
         foreach ([0, null] as $index) {
             $frames = [
-                new PeerProtectedModeDisableDTO('backup', $index),
                 new PeerProtectedModeVerifyDTO('backup', $index),
                 new PeerProtectedModeProgressDTO('backup', $index),
                 new PeerProtectedModeRefreezeDTO('backup', $index),
@@ -1083,28 +1111,45 @@ final class ProtectedModePeerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 2,
             initiatorNodeId: 'node-a',
-        ));
+        ), 7);
 
-        $parsed = PeerDTO::fromWire($frame->toJson());
+        $wire = new PeerRequestWire(4, 1000);
+        $line = $wire->line($frame);
+        $parsed = PeerDTO::fromWire($line);
 
+        self::assertEquals($wire, PeerRequestWire::envelopeOf(json_decode($line, true)));
+        self::assertSame(7, $parsed->authorityTerm);
         $this->assertInstanceOf(PeerProtectedModeEnableDTO::class, $parsed);
         $this->assertSame('restore', $parsed->data->operation);
         $this->assertSame(2, $parsed->data->initiatorAgentIndex);
         $this->assertSame('node-a', $parsed->data->initiatorNodeId);
     }
 
-    public function testReadyFrameDispatchesThroughTheSharedWireParser(): void
+    public function testReadyIsOnlyAcceptedInsideAnOutcome(): void
     {
-        $parsed = PeerDTO::fromWire(new PeerProtectedModeReadyDTO()->toJson());
+        $this->expectException(PeerTransportException::class);
 
-        $this->assertInstanceOf(PeerProtectedModeReadyDTO::class, $parsed);
+        PeerDTO::fromWire(new PeerProtectedModeReadyDTO('generation-a')->toJson());
     }
 
     public function testDisableFrameDispatchesThroughTheSharedWireParser(): void
     {
-        $parsed = PeerDTO::fromWire(new PeerProtectedModeDisableDTO('backup', 0)->toJson());
+        $wire = new PeerRequestWire(5, 1200);
+        foreach ([0, null] as $index) {
+            $data = new ProtectedModeDisableSignalData('backup', $index, 'attempt-a', 'generation-a', 'attempt');
+            $line = $wire->line(new PeerProtectedModeDisableDTO($data, 7));
+            $parsed = PeerDTO::fromWire($line);
 
-        $this->assertInstanceOf(PeerProtectedModeDisableDTO::class, $parsed);
+            self::assertEquals($wire, PeerRequestWire::envelopeOf(json_decode($line, true)));
+            self::assertInstanceOf(PeerProtectedModeDisableDTO::class, $parsed);
+            self::assertSame(7, $parsed->authorityTerm);
+            self::assertSame('backup', $parsed->data->initiatorAgentType);
+            self::assertSame($index, $parsed->data->initiatorAgentIndex);
+            self::assertArrayHasKey('initiatorAgentIndex', $parsed->toArray());
+            self::assertSame('attempt', $parsed->data->releaseMode);
+            self::assertSame('attempt-a', $parsed->data->expectedFreezeAttemptId);
+            self::assertSame('generation-a', $parsed->data->expectedFreezeId);
+        }
     }
 
     public function testAdmissionFrameRoundTripsAndDispatchesThroughTheWireParser(): void
@@ -1360,12 +1405,14 @@ final class ProtectedModePeerFrameTest extends TestCase
         $server->publishFreezeIntent($intent);
         self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
         self::assertFalse($server->hasPositionedFreezeIntent($held, new FreezeIntent(1, $target, [], [])));
-        $server->sendReady($held, static fn (): bool => $server->hasPositionedFreezeIntent($held, $intent));
+        $ready = new PeerProtectedModeReadyDTO($freeze->freezeId);
+        $server->receiveRequest($held, new PeerRequestWire(1, PHP_INT_MAX), static fn (PeerRequestReply $reply) =>
+            $reply->done($ready, static fn (): bool => $server->hasPositionedFreezeIntent($held, $intent)));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
         self::assertEquals([
             new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, new FreezeChange(FreezeChange::KIND_INTENT, $intent)),
-            new PeerProtectedModeReadyDTO(),
+            new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $ready),
         ], $frames);
         self::assertTrue($stream->isWriting());
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));

@@ -28,6 +28,7 @@ use WeakReference;
  * @property-read ?string $entryMode How the mode was entered; null when inactive
  * @property-read ?string $operation Operation the initiator is running; null when inactive
  * @property-read ?string $freezeId Cluster barrier generation; null for inactive, standalone or legacy freezes
+ * @property-read ?string $freezeAttemptId Enable attempt recorded for this generation; null when none was recorded
  * @property-read ?string $initiatorAcceptKey Accept key admitted in the verification window; null when none
  * @property-read ?string $initiatorSessionTokenHash Hash of the initiator browser's session token; null when none
  * @property-read ?string $initiatorAgentType Agent type of the initiator agent; null when inactive
@@ -40,6 +41,7 @@ use WeakReference;
  * @property-read list<string> $admittedSessionTokenHashes Session token hashes let in by a pass; empty otherwise
  * @property-read list<string> $circleSessionTokenHashes Session token hashes of the circle photographed at the freeze; empty otherwise
  * @property-read int $circleNamedCount How many people the circle named at the freeze; zero otherwise
+ * @property-read bool $circlePhotographed Whether the current full cluster freeze has an installed photograph
  * @property-read bool $enteredFromBrowser Whether the freeze was opened from a browser session
  * @property-read ?string $diagnosticsNodeId Node these diagnostics describe; null until the master publishes them
  * @property-read ?int $stoppedAgentCount Agents this node is holding stopped; null until published
@@ -79,6 +81,7 @@ final class ProtectedModeRuntime extends RtItem
             StateProtectedModeRuntime::entryMode => $this->_state->entryMode,
             StateProtectedModeRuntime::operation => $this->_state->operation,
             StateProtectedModeRuntime::freezeId => $this->_state->freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $this->_state->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $this->_state->initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $this->_state->initiatorSessionTokenHash,
             StateProtectedModeRuntime::initiatorAgentType => $this->_state->initiatorAgentType,
@@ -91,6 +94,7 @@ final class ProtectedModeRuntime extends RtItem
             StateProtectedModeRuntime::admittedSessionTokenHashes => $this->_state->admittedSessionTokenHashes,
             StateProtectedModeRuntime::circleSessionTokenHashes => $this->_state->circleSessionTokenHashes,
             StateProtectedModeRuntime::circleNamedCount => $this->_state->circleNamedCount,
+            StateProtectedModeRuntime::circlePhotographed => $this->_state->circlePhotographed,
             StateProtectedModeRuntime::enteredFromBrowser => $this->_state->enteredFromBrowser,
             StateProtectedModeRuntime::diagnosticsNodeId => $this->_state->diagnosticsNodeId,
             StateProtectedModeRuntime::stoppedAgentCount => $this->_state->stoppedAgentCount,

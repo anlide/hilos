@@ -5,13 +5,10 @@ declare(strict_types=1);
 namespace Hilos\Core\CLI\Commands;
 
 use Hilos\Constants\CliCommands;
-use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
-use Hilos\ProtectedMode\ProtectedModeReAskVerdict;
-use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 
 /**
  * MaintenanceEnableCommand - close the system to visitors with the manual maintenance screen.
@@ -97,53 +94,13 @@ HELP;
     {
         try {
             $result = $this->sendCommand($this->getName(), []);
+            if ($result->reply === null) {
+                return $this->reportUnconfirmedProtectedModeCommand($result, $this->getName());
+            }
         } catch (EnvException $e) {
             echo "Error: {$e->getMessage()}\n";
 
             return ExitCode::CONFIG_ERROR;
-        }
-
-        if ($result->reply === null) {
-            try {
-                $outcome = $this->reAskProtectedMode(
-                    $this->getName(),
-                    ProtectedModeRuntime::OPERATION_MANUAL_MAINTENANCE,
-                    [ProtectedModeRuntime::PHASE_VERIFYING],
-                );
-            } catch (EnvException $e) {
-                echo "Error: {$e->getMessage()}\n";
-
-                return ExitCode::CONFIG_ERROR;
-            }
-
-            $seconds = (int)CommandChannelWindows::CALLER_WAIT_SECONDS;
-            if ($outcome->verdict === ProtectedModeReAskVerdict::UNKNOWN) {
-                return $this->printToStandardError(
-                    "The daemon did not answer {$outcome->driveCommand} within {$seconds}s, and did not answer "
-                        . CliCommands::PROTECTED_MODE_INSPECT
-                        . ' either; whether the system closed to visitors is unknown',
-                );
-            }
-
-            $phase = $outcome->snapshot[ProtectedModeCommandConstants::FIELD_PHASE] ?? null;
-            $phaseText = is_string($phase) ? $phase : 'unknown';
-            if ($outcome->verdict !== ProtectedModeReAskVerdict::TAKEN) {
-                return $this->printToStandardError(
-                    "The daemon did not answer {$outcome->driveCommand} within {$seconds}s;"
-                        . " the node reads phase '{$phaseText}', so the system is NOT closed to visitors",
-                );
-            }
-
-            $this->writeToStandardError(
-                "The daemon did not answer {$outcome->driveCommand} within {$seconds}s;"
-                    . ' asked the node for its state instead',
-            );
-            $pass = CliCommands::MAINTENANCE_PASS;
-            $disable = CliCommands::MAINTENANCE_DISABLE;
-            echo "Manual maintenance is on: visitors see the maintenance screen (phase: {$phaseText})\n";
-            echo "Let someone in with {$pass}; open the system again with {$disable}.\n";
-
-            return ExitCode::SUCCESS;
         }
 
         $reply = $result->reply;

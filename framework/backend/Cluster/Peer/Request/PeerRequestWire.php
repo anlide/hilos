@@ -9,6 +9,8 @@ use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
@@ -49,7 +51,8 @@ final readonly class PeerRequestWire
     public static function isApplicationRequest(mixed $type): bool
     {
         return $type === PeerPlacementRequestDTO::MESSAGE_TYPE || $type === PeerAgentRestartDTO::MESSAGE_TYPE
-            || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE;
+            || $type === PeerStopAgentDTO::MESSAGE_TYPE || $type === PeerPlaceAgentDTO::MESSAGE_TYPE
+            || $type === PeerProtectedModeEnableDTO::MESSAGE_TYPE || $type === PeerProtectedModeDisableDTO::MESSAGE_TYPE;
     }
 
     /**

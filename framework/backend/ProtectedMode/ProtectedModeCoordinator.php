@@ -8,10 +8,14 @@ use Random\RandomException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\HilosException;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
@@ -38,6 +42,9 @@ interface ProtectedModeCoordinator
      */
     public function onFreezeIntentPositioned(PeerNodeSession $held, ?FreezeIntentPosition $intent): void;
 
+    /** @param PeerNodeSession $held Exact recipient whose full photograph acquired a position or was refused */
+    public function onFreezeCircleSettled(PeerNodeSession $held): void;
+
     /** @param PeerNodeSession $held Ready peer session whose owner may join an open full barrier */
     public function onFreezeSessionReady(PeerNodeSession $held): void;
 
@@ -59,6 +66,8 @@ interface ProtectedModeCoordinator
      *
      * @param string $fromNodeId Node id of the initiator that sent the request
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
+     * @param ?PeerNodeSession $held Exact session of a peer caller
+     * @param ?PeerRequestReply $reply Original peer request's answer
      * @throws EnvException When the cluster-enabled flag value is invalid during initiator placement lookup
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
@@ -66,41 +75,22 @@ interface ProtectedModeCoordinator
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function onEnable(string $fromNodeId, ProtectedModeEnableSignalData $data): void;
+    public function onEnable(
+        string $fromNodeId, ProtectedModeEnableSignalData $data, ?PeerNodeSession $held = null, ?PeerRequestReply $reply = null,
+    ): void;
 
     /**
-     * @param PeerNodeSession $held Exact owner session that sent the ready
-     * @throws EnvException When current leadership cannot be read
-     */
-    public function onReady(PeerNodeSession $held): void;
-
-    /**
-     * Handles the leader's refusal to freeze for this node's initiator (HIL-909).
-     *
-     * Arrives on the initiator's node; the refusal is relayed to the initiator agent, which stops
-     * waiting for a ready that is not coming and reports the reason.
-     *
-     * @param PeerNodeSession $held Exact session that sent the refusal
-     * @param string $reason Human-readable operator-facing refusal reason
-     * @throws EnvException When current leadership cannot be read
-     */
-    public function onRefused(PeerNodeSession $held, string $reason): void;
-
-    /**
-     * Handles an initiator's request to lift the freeze once its operation has finished.
-     *
-     * Arrives on the leader; the leader drives the cluster-wide release.
-     *
-     * @param string $fromNodeId Node id of the initiator that released the freeze
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
+     * @param PeerNodeSession $held Exact session of the requesting node
+     * @param int $term Authority named by the request
+     * @param ProtectedModeDisableSignalData $data Initiator identity and release condition
+     * @return PeerRequestOutcome Result of attempting to publish the release
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
      * @throws EnvException When current leadership cannot be read
      */
-    public function onDisable(string $fromNodeId, string $agentType, ?int $agentIndex): void;
+    public function onPeerDisable(PeerNodeSession $held, int $term, ProtectedModeDisableSignalData $data): PeerRequestOutcome;
 
     /**
      * Handles the move into the verification window.
@@ -171,10 +161,9 @@ interface ProtectedModeCoordinator
      * Handles the verifier circle photographed at the freeze, either sent by the initiator's node
      * or fanned out by the leader.
      *
-     * The photograph replaces whatever circle the row held, so a repeat - the sender receiving its
-     * own photograph back from the leader - writes the same thing twice and changes nothing.
+     * The first full photograph belongs to its exact, locally applied generation.
      *
-     * @param string $fromNodeId Node id the frame came from
+     * @param ?PeerNodeSession $held Exact peer source, or null for this node's worker
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param VerifierCircleSnapshot $snapshot The circle as the initiator's node photographed it
@@ -183,8 +172,9 @@ interface ProtectedModeCoordinator
      * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws HilosException When the photograph cannot be committed to local runtime
      */
-    public function onCircle(string $fromNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void;
+    public function onCircle(?PeerNodeSession $held, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void;
 
     /**
      * Handles the close-back out of the verification window, from the initiator's node to the leader.

@@ -4,17 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
-use Hilos\Cluster\Placement\PlacementExecutor;
-
 /**
- * Local port the daemon uses to relay the leader's ready or refusal to the initiator agent on this node.
+ * Observer for direct local switch calls made without a numbered transport request.
  *
- * The final hop of the two-phase freeze: once {@see ClusterProtectedMode} learns every node has
- * quiesced, {@see DaemonProtectedModeExecutor::notifyInitiatorReady()} hands the initiator's
- * agent identity to this seam so the daemon can address the worker hosting it. If refused,
- * refusal is delivered over the same seam. The worker server implements it by reusing its
- * send-to-agent-worker path, mirroring how {@see PlacementExecutor} exposes the worker server
- * to the peer transport. A test supplies a fake so the executor runs without a worker pool.
+ * The worker IPC uses the originating connection's outcome instead. Direct
+ * callers can supply this observer when they run the switch outside that path.
  */
 interface ProtectedModeInitiatorRelay
 {

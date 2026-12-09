@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Actions\Item;
 
+use Closure;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\TruthSource\TruthSourceOperation;
@@ -245,10 +246,11 @@ abstract class RtActions
         try {
             $state->publishDraft($draft);
             $this->sync();
+            // Settling can retry the FIFO's cleanup debt. This write has already replaced it.
+            RtOrdinaryAdmission::supersedeOwed($collectionKey, $state->getId());
         } finally {
             $admission->settle();
         }
-        RtOrdinaryAdmission::supersedeOwed($collectionKey, $state->getId());
     }
 
     /**
@@ -260,16 +262,18 @@ abstract class RtActions
      * later ordinary write of the row supersedes it ({@see RtOrdinaryAdmission::updateAsCleanup()}).
      *
      * @param array<string, mixed> $diff The row's terminal values
+     * @param ?Closure(): void $onApplied Runs after the terminal values are applied to this row
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source of the row or of its edited set
      * @throws HilosException Whatever the concrete state's read of the diff raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    protected function applyDiffAsCleanup(array $diff): void
+    protected function applyDiffAsCleanup(array $diff, ?Closure $onApplied = null): void
     {
         $this->ensureCanWrite();
-        RtOrdinaryAdmission::updateAsCleanup($this->getRtCollectionKey(), $this->state, function () use ($diff): void {
+        RtOrdinaryAdmission::updateAsCleanup($this->getRtCollectionKey(), $this->state, function () use ($diff, $onApplied): void {
             $this->applyDiffWithSync($diff);
+            $onApplied?->__invoke();
         });
     }
 
@@ -290,9 +294,9 @@ abstract class RtActions
         try {
             $this->state->applyDiff($diff);
             $this->sync();
+            RtOrdinaryAdmission::supersedeOwed($this->getRtCollectionKey(), $this->state->getId());
         } finally {
             $admission->settle();
         }
-        RtOrdinaryAdmission::supersedeOwed($this->getRtCollectionKey(), $this->state->getId());
     }
 }

@@ -13,7 +13,8 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerFrameIndex;
@@ -1558,8 +1559,9 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             self::assertGreaterThan(0, $respondent->currentRound());
 
             $first->hold('b');
+            $ready = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerProtectedModeReadyDTO('generation-a'));
             if (!$full) {
-                self::assertTrue($network->within('b', static fn () => $network->server('b')->sendToNode('a', new PeerProtectedModeReadyDTO())));
+                self::assertTrue($network->within('b', static fn () => $network->server('b')->sendToNode('a', $ready)));
             }
             $network->run();
             $first->cut();
@@ -1587,13 +1589,13 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
             $control = [];
             foreach ($redial->deliveredFrames('b') as $wire) {
                 $frame = PeerDTO::fromWire($wire);
-                if ($frame instanceof PeerProtectedModeReadyDTO || $frame instanceof PeerDbReHydratedDTO) {
+                if ($frame instanceof PeerRequestOutcomeDTO || $frame instanceof PeerDbReHydratedDTO) {
                     $control[] = $frame->toJson();
                 }
             }
             $problems = $problem === null ? [] : ['worker #1: read failed: ' . $problem];
             self::assertSame([
-                (new PeerProtectedModeReadyDTO())->toJson(),
+                $ready->toJson(),
                 (new PeerDbReHydratedDTO('b', $round, $problem === null, $problems))->toJson(),
             ], $control);
             $announcer->tickBarrier();
@@ -1609,8 +1611,9 @@ final class DaemonManagerDbReHydrateBarrierTest extends TestCase
     {
         $blockSize = PeerPayloadSpan::BLOCK_FRAMES;
         $frameSize = intdiv(PeerSession::RESEND_LIMIT_BYTES, $blockSize);
-        $empty = (new PeerProtectedModeRefusedDTO(''))->toJson();
-        $frame = new PeerProtectedModeRefusedDTO(str_repeat('x', $frameSize - strlen($empty)));
+        $empty = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: new PeerProtectedModeReadyDTO(''));
+        $ready = new PeerProtectedModeReadyDTO(str_repeat('x', $frameSize - strlen($empty->toJson())));
+        $frame = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $ready);
         $window = PeerPayloadSpan::block(
             array_fill(0, $blockSize, $frame->toJson()),
             PeerSession::RESEND_LIMIT_BYTES,

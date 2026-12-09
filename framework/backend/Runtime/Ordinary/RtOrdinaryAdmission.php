@@ -77,6 +77,8 @@ final class RtOrdinaryAdmission
     private static bool $retrying = false;
     /** Whether the next reservation is a terminal transition's, taken from the service reserve */
     private static bool $serviceLane = false;
+    /** A terminal transition running inside its own write door. */
+    private static ?RtOrdinaryCleanup $applyingCleanup = null;
     /** @var ?Closure(): bool Whether the stream sender consuming this process's FIFOs has room now; null hands on at once */
     private static ?Closure $consumer = null;
     /** Whether a FIFO kept committed cells for want of the consumer's room */
@@ -257,20 +259,27 @@ final class RtOrdinaryAdmission
      * @param string $collection Registered collection or item key of the row
      * @param RtState $row Row the transition writes
      * @param Closure(): void $transition The row's write door with the terminal values, reserving once
+     * @param ?Closure(): void $onDiscarded Called if the waiting transition is taken out of the FIFO without running
      * @throws RtTruthSourceWriteNotAllowedException When the door finds the caller is not the truth source
      * @throws HilosException Whatever the door's read of the values or the preparation of its operation raises
      * @throws InvalidArgumentException When a retirement allowance of the hand-off is invalid
      * @throws FrameworkLogicException When a retained cell of the FIFO unexpectedly closed
      */
-    public static function updateAsCleanup(string $collection, RtState $row, Closure $transition): void
-    {
-        $cleanup = new RtOrdinaryCleanup(null, $collection, $row, $transition);
+    public static function updateAsCleanup(
+        string $collection, RtState $row, Closure $transition, ?Closure $onDiscarded = null,
+    ): void {
+        $cleanup = new RtOrdinaryCleanup(null, $collection, $row, $transition, $onDiscarded);
+        $previous = null;
         try {
+            $queue = self::sourceQueue();
+            $previous = self::$owedCleanups[$queue][$collection][$row->getId()] ?? null;
+            if ($previous?->onDiscarded !== null) {
+                self::forgetOwed($queue, $collection, $row->getId());
+            }
             try {
                 self::cleanUp($cleanup);
-                self::forgetOwed(self::sourceQueue(), $collection, $row->getId());
+                self::forgetOwed($queue, $collection, $row->getId());
             } catch (RtWriteBackpressureException) {
-                $queue = self::sourceQueue();
                 self::$owedCleanups ??= new WeakMap();
                 $owed = self::$owedCleanups[$queue] ?? [];
                 $owed[$collection][$row->getId()] = $cleanup;
@@ -278,6 +287,8 @@ final class RtOrdinaryAdmission
             }
         } catch (LogicException $broken) {
             throw self::brokenInvariant($broken);
+        } finally {
+            $previous?->onDiscarded?->__invoke();
         }
     }
 
@@ -292,8 +303,12 @@ final class RtOrdinaryAdmission
     {
         $agentId = ExecutionContext::currentAgentId();
         $queue = $agentId === null ? self::$unattendedQueue : self::$agentQueues[$agentId] ?? null;
-        if ($queue !== null && (self::$owedCleanups[$queue][$collection][$id] ?? null)?->transition !== null) {
+        $cleanup = $queue === null ? null : (self::$owedCleanups[$queue][$collection][$id] ?? null);
+        if ($cleanup?->transition !== null) {
             self::forgetOwed($queue, $collection, $id);
+            if ($cleanup !== self::$applyingCleanup) {
+                $cleanup->onDiscarded?->__invoke();
+            }
         }
     }
 
@@ -551,11 +566,14 @@ final class RtOrdinaryAdmission
     private static function cleanUp(RtOrdinaryCleanup $cleanup): void
     {
         if ($cleanup->transition !== null) {
+            $original = self::$applyingCleanup;
+            self::$applyingCleanup = $cleanup;
             self::$serviceLane = true;
             try {
                 ($cleanup->transition)();
             } finally {
                 self::$serviceLane = false;
+                self::$applyingCleanup = $original;
             }
 
             return;
@@ -594,11 +612,13 @@ final class RtOrdinaryAdmission
         try {
             foreach (self::$owedCleanups[$queue] as $collection => $rows) {
                 foreach ($rows as $id => $cleanup) {
+                    $ranTransition = false;
                     try {
                         $row = $cleanup->row();
                         if ($cleanup->transition !== null) {
                             if ($cleanup->standsInRuntime()) {
-                                self::cleanUp($cleanup);
+                                ExecutionContext::run($cleanup->writer, static fn () => self::cleanUp($cleanup));
+                                $ranTransition = true;
                             }
                         } elseif ($cleanup->standingIn() !== null && $row !== null) {
                             RtTruthSourceRegistry::checkCanWriteState(
@@ -619,6 +639,9 @@ final class RtOrdinaryAdmission
                         ));
                     }
                     self::forgetOwed($queue, $collection, (string)$id);
+                    if (!$ranTransition) {
+                        $cleanup->onDiscarded?->__invoke();
+                    }
                 }
             }
         } finally {

@@ -17,7 +17,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
  * The verifier circle as it was when the initiator was told the mode was ready (HIL-643).
  *
  * Photographed by the worker that hosts the initiator, on the ready relay and
- * before the initiator's own hook runs ({@see WorkerManager::handleProtectedModeReady()}), because
+ * before the initiator's own hook runs ({@see WorkerManager::handleProtectedModeOutcome()}), because
  * that is the first settled moment for an ordinary freeze - the set of live connections has
  * stopped growing - and, for a restore, the last one it exists at all: the circle table is about
  * to be overwritten by the archive's own. The hall ({@see SessionCarrier::capture()}) is
@@ -43,10 +43,12 @@ final class VerifierCircleSnapshot
     /**
      * @param int $namedCount How many people the circle named at the photograph
      * @param list<string> $sessionTokenHashes Session token hashes of the named people who were online
+     * @param ?string $freezeId Generation the source worker photographed
      */
     public function __construct(
         public readonly int $namedCount,
         array $sessionTokenHashes,
+        public readonly ?string $freezeId = null,
     ) {
         $this->hashes = FreezePayloadRetirement::copy($sessionTokenHashes);
     }

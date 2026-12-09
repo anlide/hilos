@@ -40,17 +40,21 @@ final class ProtectedModeCircleSignalData extends BaseDTO implements SignalDataI
     /** Payload key: session token hashes of the named people who were online. */
     public const string sessionTokenHashes = 'sessionTokenHashes';
 
+    public const string freezeId = 'freezeId';
+
     /**
      * @param string $initiatorAgentType Type of the initiator the circle was photographed for
      * @param ?int $initiatorAgentIndex Agent index, or null for a singleton agent
      * @param int $namedCount How many people the circle named at the freeze
      * @param list<string> $sessionTokenHashes Session token hashes of the named people who were online
+     * @param ?string $freezeId Exact generation from the clustered enable outcome
      */
     public function __construct(
         public readonly string $initiatorAgentType,
         public readonly ?int $initiatorAgentIndex,
         public readonly int $namedCount,
         public readonly array $sessionTokenHashes,
+        public readonly ?string $freezeId = null,
     ) {
     }
 
@@ -64,6 +68,7 @@ final class ProtectedModeCircleSignalData extends BaseDTO implements SignalDataI
             self::initiatorAgentIndex => $this->initiatorAgentIndex,
             self::namedCount => $this->namedCount,
             self::sessionTokenHashes => $this->sessionTokenHashes,
+            self::freezeId => $this->freezeId,
         ];
     }
 
@@ -88,6 +93,7 @@ final class ProtectedModeCircleSignalData extends BaseDTO implements SignalDataI
             initiatorAgentIndex: $agentIndex === null ? null : (int)$agentIndex,
             namedCount: self::requireInt($data, self::namedCount),
             sessionTokenHashes: $sessionTokenHashes,
+            freezeId: self::optionalString($data, self::freezeId),
         );
     }
 }

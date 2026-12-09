@@ -23,15 +23,23 @@ use Hilos\Hilos;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\ProtectedMode\DTO\ManualMaintenanceEnableSignalData;
 use Hilos\ProtectedMode\DTO\ManualMaintenanceDisableSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\ManualMaintenanceOutcome;
 use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -58,6 +66,7 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
     protected function tearDown(): void
     {
         AbstractHilosMaintenancePage::reset();
+        RtStaleness::reset();
         Hilos::$sr = null;
         Hilos::$rt = null;
         Hilos::$browser = null;
@@ -82,6 +91,8 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         $agent->onTick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'The row alone does not confirm entry');
         $agent->onProtectedModeReady();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'The legacy hook does not confirm manual entry');
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $entry), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $this->assertNull($this->browserAnswer()->error);
         $agent->onProtectedModeReady();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -104,22 +115,28 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
 
         $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
         $this->askFromBrowser($agent);
-        $this->assertNotNull($this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE));
+        $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
         $this->askFromBrowser($agent, 'second-submit');
         $busy = $this->browserAnswer('second-submit');
         $this->assertSame('another protected-mode request is still in flight', $busy->error);
-        $agent->onProtectedModeRefused('cluster refuses direct entry');
-        $this->assertSame('cluster refuses direct entry', $this->browserAnswer()->error);
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $entry), new ProtectedModeRequestOutcome(
+            DeliveryOutcome::Refused,
+            new DeliveryRefusal(DeliveryRefusalReason::FreezeConflict),
+        ));
+        $this->assertSame('Another operation is already running on this node; wait for it to finish', $this->browserAnswer()->error);
         $agent->onProtectedModeReady();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
-    public function testBrowserTimeoutIsExplicitlyUnconfirmedAndLateReadyDoesNotAnswerAgain(): void
+    public function testBrowserTimeoutIsUnconfirmedAndLateOutcomeCannotAnswerTheNextRequest(): void
     {
         $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
         $agent = new ManualMaintenanceTestAgent();
         $this->askFromBrowser($agent);
-        $this->assertNotNull($this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE));
+        $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
+        $original = $this->continuation($agent, $entry);
         $agent->ageManualWait();
         $agent->onTick();
         $error = $this->browserAnswer()->error;
@@ -129,10 +146,46 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
             $error,
         );
         $this->assertStringContainsString('protected mode did not complete enable within 13s', $error);
+
+        $this->askFromBrowser($agent, 'next-submit');
+        $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
+        $next = $this->continuation($agent, $entry);
         $this->row(StateProtectedModeRuntime::PHASE_VERIFYING);
-        $agent->onProtectedModeReady();
+        $ready = new ProtectedModeRequestOutcome(DeliveryOutcome::Done);
+        $agent->deliverProtectedModeOutcome($original, $ready);
         $agent->onTick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        $agent->deliverProtectedModeOutcome($next, $ready);
+        $this->assertNull($this->browserAnswer('next-submit')->error);
+    }
+
+    #[DataProvider('failedRequests')]
+    public function testBrowserEnableReportsDistinctTransportFailures(DeliveryOutcome $kind, string $reason): void
+    {
+        $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $agent = new ManualMaintenanceTestAgent();
+        $this->askFromBrowser($agent);
+        $request = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $request);
+
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $request), new ProtectedModeRequestOutcome($kind));
+
+        $this->assertSame($reason, $this->browserAnswer()->error);
+        $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
+    }
+
+    public static function failedRequests(): array
+    {
+        return [
+            'not delivered' => [DeliveryOutcome::NotDelivered, 'the maintenance request was not delivered'],
+            'recipient expired' => [DeliveryOutcome::Expired, 'the maintenance request expired before the recipient could act'],
+            'unknown' => [
+                DeliveryOutcome::Unknown,
+                'The result of turning on maintenance is unconfirmed. Check the state in Maintenance before trying again.'
+                . ' the maintenance mode may already have changed',
+            ],
+        ];
     }
 
     public function testOnlyProtectedModeRtSyncMarksTheMaintenanceStateStale(): void
@@ -179,7 +232,7 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         $this->assertNull($request->initiatorAgentIndex);
         $this->assertSame([], $outcomes);
 
-        $agent->onProtectedModeReady();
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $request), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $agent->onProtectedModeReady();
 
         $this->assertCount(1, $outcomes);
@@ -202,9 +255,12 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         $this->assertSame('', $request->initiatorAcceptKey);
         $this->assertNull($request->initiatorSessionTokenHash);
 
-        $agent->onProtectedModeRefused('cluster refuses direct entry');
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $request), new ProtectedModeRequestOutcome(
+            DeliveryOutcome::Refused,
+            new DeliveryRefusal(DeliveryRefusalReason::NotLeader),
+        ));
         $this->assertSame(ManualMaintenanceOutcome::REFUSED, $outcomes[0]->status);
-        $this->assertSame('cluster refuses direct entry', $outcomes[0]->reason);
+        $this->assertSame('The cluster has no leader right now; try again in a moment', $outcomes[0]->reason);
 
         $agent->enable('', null, $reply);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE));
@@ -289,11 +345,15 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         };
 
         $agent->disable($reply);
-        $this->assertNotNull($this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE));
+        $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
         $agent->onTick();
         $this->assertSame([], $outcomes);
 
         $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $agent->onTick();
+        $this->assertSame([], $outcomes, 'Inactive without acceptance cannot answer the operator');
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $agent->onTick();
         $this->assertSame(ManualMaintenanceOutcome::SUCCEEDED, $outcomes[0]->status);
         $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $outcomes[0]->phase);
@@ -356,7 +416,7 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
 
         $this->row(StateProtectedModeRuntime::PHASE_VERIFYING);
         $agent->onTick();
-        $agent->onProtectedModeReady();
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $enable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $reply = $this->nextSignal(SignalTypeConstants::COMMAND_REPLY);
         $this->assertInstanceOf(CommandReplyDTO::class, $reply);
         $this->assertSame(CommandConstants::STATUS_OK, $reply->status);
@@ -382,7 +442,10 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
 
         $agent->onSignalCommand(new CommandRequestDTO('corr-disable', CliCommands::MAINTENANCE_DISABLE, []), '', '');
         $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
-        $this->assertNotNull($disable);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+        $agent->onTick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Acceptance alone cannot answer the operator');
 
         $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
         $agent->onTick();
@@ -501,7 +564,9 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         $agent->disable(static function (ManualMaintenanceOutcome $outcome) use (&$outcomes): void {
             $outcomes[] = $outcome;
         });
-        $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
 
         Hilos::$rt = null;
         $agent->onTick();
@@ -543,7 +608,8 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
             HilosSignalConstants::MAINTENANCE_DISABLE_DONE, 'Maintenance is off — pages are reloading',
         );
         $agent->onSignalAgent(new AgentSignalData($ask), 'agent/hilos_index', HilosSignalConstants::MAINTENANCE_AGENT_DISABLE);
-        $this->assertNotNull($this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE));
+        $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
         $agent->onProtectedModeReady();
         $agent->onTick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
@@ -556,10 +622,94 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
 
         $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
         $agent->onTick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+        $agent->onTick();
         $done = Hilos::$sr->getNextQueuedSignal();
         $this->assertSame(HilosSignalConstants::MAINTENANCE_DISABLE_DONE, $done?->signalName->getName());
         $this->assertNull($done?->data->data->error);
         $agent->onTick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testAcceptedDisableDoesNotConfirmAnInactiveSnapshotAfterAnotherGeneration(): void
+    {
+        $this->row(StateProtectedModeRuntime::PHASE_VERIFYING, freezeId: 'original-freeze', attemptId: 'original-attempt');
+        $agent = new ManualMaintenanceTestAgent();
+        $outcomes = [];
+        $agent->disable(static function (ManualMaintenanceOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome;
+        });
+        $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
+        $this->assertSame(ProtectedModeDisableSignalData::RELEASE_OPERATOR, $disable->releaseMode);
+        $this->assertSame('original-freeze', $disable->expectedFreezeId);
+        $this->assertSame('original-attempt', $disable->expectedFreezeAttemptId);
+        $agent->deliverProtectedModeOutcome($this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+
+        $this->row(StateProtectedModeRuntime::PHASE_VERIFYING, freezeId: 'next-freeze', attemptId: 'next-attempt');
+        $agent->onSignalRtSyncUpdated(new RtSyncUpdatedSignalData(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::ID, []), '', '');
+        $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $agent->onTick();
+        $this->assertSame([], $outcomes);
+
+        $agent->ageManualWait();
+        $agent->onTick();
+        $this->assertSame(ManualMaintenanceOutcome::UNCONFIRMED, $outcomes[0]->status);
+    }
+
+    public static function disableCompletionOrders(): iterable
+    {
+        yield 'outcome last' => [true, false, false];
+        yield 'local row last' => [false, false, false];
+        yield 'local freshness last' => [false, true, false];
+        yield 'local freshness after the deadline' => [false, true, true];
+    }
+
+    #[DataProvider('disableCompletionOrders')]
+    public function testDisableAnswersOnTheLastFreshFact(bool $outcomeLast, bool $stale, bool $tooLate): void
+    {
+        $this->row(StateProtectedModeRuntime::PHASE_VERIFYING);
+        $agent = new ManualMaintenanceTestAgent();
+        $agent->onSignalCommand(new CommandRequestDTO('opening', CliCommands::MAINTENANCE_DISABLE, []), '', '');
+        $disable = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
+        $accepted = fn () => $agent->deliverProtectedModeOutcome(
+            $this->continuation($agent, $disable), new ProtectedModeRequestOutcome(DeliveryOutcome::Done),
+        );
+        $update = new RtSyncUpdatedSignalData(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::ID, []);
+        if (!$outcomeLast) {
+            $accepted();
+        }
+        if ($stale) {
+            RtStaleness::mark(StateProtectedModeRuntime::RT_ITEM, [StateProtectedModeRuntime::ID], microtime(true));
+        }
+        $this->row(StateProtectedModeRuntime::PHASE_INACTIVE);
+        if ($outcomeLast || $stale) {
+            $agent->onSignalRtSyncUpdated($update, '', '');
+            $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        }
+        if ($tooLate) {
+            $agent->ageManualWait();
+        }
+        if ($outcomeLast) {
+            $accepted();
+        } else {
+            RtStaleness::clear(StateProtectedModeRuntime::RT_ITEM, [StateProtectedModeRuntime::ID]);
+            $agent->onSignalRtSyncUpdated($update, '', '');
+        }
+        if ($tooLate) {
+            $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+            $agent->onTick();
+            $this->assertRefusedCommand('did not complete disable');
+        } else {
+            $reply = $this->nextSignal(SignalTypeConstants::COMMAND_REPLY);
+            $this->assertInstanceOf(CommandReplyDTO::class, $reply, 'The last fact answers without a tick');
+            $this->assertSame(CommandConstants::STATUS_OK, $reply->status);
+            $this->assertSame('opening', $reply->correlationId);
+            $this->assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $reply->payload['phase']);
+            $agent->onTick();
+        }
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
     }
 
@@ -610,6 +760,8 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
      * @param ?string $entryMode How the row was entered
      * @param list<string> $passHashes Pass hashes on the row
      * @param list<string> $admitted Admitted browser session hashes
+     * @param ?string $freezeId Cluster generation on the row
+     * @param ?string $attemptId Enable attempt on the row
      */
     private function row(
         string $phase,
@@ -618,6 +770,8 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
         ?string $entryMode = StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
         array $passHashes = [],
         array $admitted = [],
+        ?string $freezeId = null,
+        ?string $attemptId = null,
     ): void {
         Hilos::$rt = new ManualMaintenanceTestRtContext();
         Hilos::$rt->mountFeatureRuntime([]);
@@ -625,14 +779,28 @@ final class ManualMaintenanceIndexAgentTest extends TestCase
             StateProtectedModeRuntime::phase => $phase,
             StateProtectedModeRuntime::entryMode => $phase === StateProtectedModeRuntime::PHASE_INACTIVE ? null : $entryMode,
             StateProtectedModeRuntime::operation => $phase === StateProtectedModeRuntime::PHASE_INACTIVE ? null : $operation,
+            StateProtectedModeRuntime::freezeId => $freezeId,
+            StateProtectedModeRuntime::freezeAttemptId => $attemptId,
             StateProtectedModeRuntime::initiatorAgentType => $phase === StateProtectedModeRuntime::PHASE_INACTIVE ? null : $initiatorType,
             StateProtectedModeRuntime::initiatorAgentIndex => null,
             StateProtectedModeRuntime::passHashes => $passHashes,
             StateProtectedModeRuntime::admittedSessionTokenHashes => $admitted,
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]));
+    }
+
+    private function continuation(
+        ManualMaintenanceTestAgent $agent,
+        ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $request,
+    ): ProtectedModeAgentRequest {
+        $continuation = $agent->takeProtectedModeRequest($request);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $continuation);
+        $this->assertNotNull($continuation->onOutcome);
+
+        return $continuation;
     }
 
     /**

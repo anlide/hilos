@@ -41,6 +41,9 @@ final class ProtectedModeQuiesceData extends BaseDTO
     /** Payload key: the cluster barrier generation, or null for standalone and legacy freezes. */
     public const string freezeId = 'freezeId';
 
+    /** Payload key: the enable attempt that started this generation, when recorded. */
+    public const string freezeAttemptId = 'freezeAttemptId';
+
     /**
      * @param string $operation Operation the freeze protects
      * @param string $initiatorAgentType Agent type left running during the freeze
@@ -51,6 +54,7 @@ final class ProtectedModeQuiesceData extends BaseDTO
      *                                 argument of {@see ProtectedModeExecutor::enterActivating()}
      * @param ?string $initiatorSessionTokenHash Operator session hash, or null without a browser
      * @param ?string $freezeId Barrier generation, or null for standalone and legacy freezes
+     * @param ?string $freezeAttemptId Enable attempt that started this generation, or null for legacy freezes and refreezes
      */
     public function __construct(
         public readonly string $operation,
@@ -59,6 +63,7 @@ final class ProtectedModeQuiesceData extends BaseDTO
         public readonly ?string $initiatorNodeId,
         public readonly ?string $initiatorSessionTokenHash,
         public readonly ?string $freezeId = null,
+        public readonly ?string $freezeAttemptId = null,
     ) {
     }
 
@@ -74,13 +79,14 @@ final class ProtectedModeQuiesceData extends BaseDTO
             self::initiatorNodeId => $this->initiatorNodeId,
             self::initiatorSessionTokenHash => $this->initiatorSessionTokenHash,
             self::freezeId => $this->freezeId,
+            self::freezeAttemptId => $this->freezeAttemptId,
         ];
     }
 
     /**
      * @param array<string, mixed> $data Source data
      * @return static DTO instance
-     * @throws InvalidFormatException When the payload names no operation or no initiator agent type
+     * @throws InvalidFormatException When a payload field is malformed or a required field is missing
      */
     public static function fromArray(array $data): static
     {
@@ -91,6 +97,7 @@ final class ProtectedModeQuiesceData extends BaseDTO
             initiatorNodeId: self::optionalString($data, self::initiatorNodeId),
             initiatorSessionTokenHash: self::optionalString($data, self::initiatorSessionTokenHash),
             freezeId: self::optionalString($data, self::freezeId),
+            freezeAttemptId: self::optionalString($data, self::freezeAttemptId),
         );
     }
 
@@ -107,6 +114,7 @@ final class ProtectedModeQuiesceData extends BaseDTO
             $this->initiatorNodeId,
             $initiatorSessionTokenHash,
             $this->freezeId,
+            $this->freezeAttemptId,
         );
     }
 
@@ -123,6 +131,24 @@ final class ProtectedModeQuiesceData extends BaseDTO
             $this->initiatorNodeId,
             $this->initiatorSessionTokenHash,
             $freezeId,
+            $this->freezeAttemptId,
+        );
+    }
+
+    /**
+     * @param ?string $freezeAttemptId Attempt behind the freeze, or null when no enable started it
+     * @return static Freeze descriptor carrying the attempt ID
+     */
+    public function withFreezeAttemptId(?string $freezeAttemptId): static
+    {
+        return new static(
+            $this->operation,
+            $this->initiatorAgentType,
+            $this->initiatorAgentIndex,
+            $this->initiatorNodeId,
+            $this->initiatorSessionTokenHash,
+            $this->freezeId,
+            $freezeAttemptId,
         );
     }
 }

@@ -19,6 +19,7 @@ use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Collection\HilosProbeNotes;
 use Hilos\Runtime\State\Item\HilosProbeNote;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamEncoder;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
@@ -341,6 +342,42 @@ final class WorkerClientRtStalenessTest extends TestCase
         $turns->cancel('unrelated-8191', [self::ROW]);
         self::assertNull($capture->queuedRevision(self::OTHER, self::ROW));
         self::assertSame(1, $capture->queuedRevision('unrelated-8191', self::ROW));
+    }
+
+    public function testProtectedModeThawWaitsForFreshnessThroughTheFirstByte(): void
+    {
+        $client = $this->worker();
+        $stream = $client->rtSyncStream();
+        $peer = $this->peers[array_key_last($this->peers)];
+        $collection = ProtectedModeRuntime::RT_ITEM;
+        $rows = [ProtectedModeRuntime::ID];
+        $thaw = new WorkerRtStalenessMessageDTO($collection, $rows, null);
+        $ready = false;
+        $stream->reserveFreezeTurn(static function () use (&$ready): bool {
+            return $ready;
+        }, static fn (): bool => true);
+
+        RtStaleness::mark($collection, $rows, self::OLD);
+        RtStaleness::clear($collection, $rows);
+        $client->sendRtStaleness($thaw, $thaw->toJson());
+        self::assertFalse($client->hasPendingWrite());
+
+        $ready = true;
+        $stream->pump(new RtWorkBudget());
+        self::assertTrue($client->hasPendingWrite());
+        RtStaleness::mark($collection, $rows, self::EFFECTIVE);
+        $freeze = new WorkerRtStalenessMessageDTO($collection, $rows, self::EFFECTIVE);
+        $client->sendRtStaleness($freeze, $freeze->toJson());
+
+        RtStaleness::clear($collection, $rows);
+        $client->sendRtStaleness($thaw, $thaw->toJson());
+        for ($pass = 0; $pass < self::MAX_PASSES && $client->hasPendingWrite(); ++$pass) {
+            $client->write();
+        }
+
+        self::assertFalse($client->hasPendingWrite());
+        self::assertTrue(socket_set_nonblock($peer));
+        self::assertSame($freeze->toJson() . "\n" . $thaw->toJson() . "\n", socket_read($peer, 8192));
     }
 
     public function testExactAndOrdinaryReadersKeepTheirPositionsThroughLaterThawsAndCancellation(): void

@@ -56,7 +56,7 @@ final class MaintenanceCommandsTest extends TestCase
         self::assertSame(['Refused: another protected-mode request is still in flight'], $command->standardError);
     }
 
-    public function testEnableLostReplyReAskTakenPrintsSuccess(): void
+    public function testEnableLostReplyReportsManualWindowWithoutConfirmingEnable(): void
     {
         $command = new MaintenanceEnableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -66,21 +66,20 @@ final class MaintenanceCommandsTest extends TestCase
             ),
         ]);
 
-        $this->expectOutputString(
-            "Manual maintenance is on: visitors see the maintenance screen (phase: verifying)\n"
-            . "Let someone in with maintenance:pass; open the system again with maintenance:disable.\n"
-        );
-        self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
+        $this->expectOutputString('');
+        self::assertSame(ExitCode::ERROR, $command->execute([], []));
         self::assertSame([
             [CliCommands::MAINTENANCE_ENABLE, null],
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            'The daemon did not answer maintenance:enable within 15s; asked the node for its state instead',
+            'The daemon did not answer maintenance:enable within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'verifying' for 'manual_maintenance'."
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
-    public function testEnableLostReplyReAskNotTakenWrongPhasePrintsNotClosed(): void
+    public function testEnableLostReplyReportsTheObservedPhase(): void
     {
         $command = new MaintenanceEnableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -96,11 +95,13 @@ final class MaintenanceCommandsTest extends TestCase
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            "The daemon did not answer maintenance:enable within 15s; the node reads phase 'active', so the system is NOT closed to visitors",
+            'The daemon did not answer maintenance:enable within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'active' for 'manual_maintenance'."
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
-    public function testEnableLostReplyReAskForeignOperationPrintsNotClosed(): void
+    public function testEnableLostReplyReportsTheObservedOperation(): void
     {
         $command = new MaintenanceEnableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -113,11 +114,13 @@ final class MaintenanceCommandsTest extends TestCase
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            "The daemon did not answer maintenance:enable within 15s; the node reads phase 'verifying', so the system is NOT closed to visitors",
+            'The daemon did not answer maintenance:enable within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'verifying' for 'restore'."
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
-    public function testEnableLostReplyReAskUnknownPrintsUnknown(): void
+    public function testEnableLostReplyWithoutSnapshotPrintsUnknown(): void
     {
         $command = new MaintenanceEnableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -130,8 +133,9 @@ final class MaintenanceCommandsTest extends TestCase
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            'The daemon did not answer maintenance:enable within 15s, and did not answer '
-            . 'protected-mode:inspect either; whether the system closed to visitors is unknown',
+            'The daemon did not answer maintenance:enable within 15s. The maintenance mode may already have changed.'
+            . ' protected-mode:inspect returned no phase.'
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
@@ -162,25 +166,27 @@ final class MaintenanceCommandsTest extends TestCase
         self::assertSame(['Refused: mode is not active'], $command->standardError);
     }
 
-    public function testDisableLostReplyReAskTakenPrintsSuccess(): void
+    public function testDisableLostReplyReportsInactiveWithoutConfirmingDisable(): void
     {
         $command = new MaintenanceDisableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
             $this->inspectReply(null, ProtectedModeRuntime::PHASE_INACTIVE),
         ]);
 
-        $this->expectOutputString("Manual maintenance is off, the system is open (phase: inactive)\n");
-        self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
+        $this->expectOutputString('');
+        self::assertSame(ExitCode::ERROR, $command->execute([], []));
         self::assertSame([
             [CliCommands::MAINTENANCE_DISABLE, null],
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            'The daemon did not answer maintenance:disable within 15s; asked the node for its state instead',
+            'The daemon did not answer maintenance:disable within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'inactive'."
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
-    public function testDisableLostReplyReAskNotTakenPrintsNotOpen(): void
+    public function testDisableLostReplyReportsTheObservedPhase(): void
     {
         $command = new MaintenanceDisableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -193,11 +199,13 @@ final class MaintenanceCommandsTest extends TestCase
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            "The daemon did not answer maintenance:disable within 15s; the node reads phase 'verifying', so the system is NOT open",
+            'The daemon did not answer maintenance:disable within 15s. The maintenance mode may already have changed.'
+            . " The node reports phase 'verifying'."
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 
-    public function testDisableLostReplyReAskUnknownPrintsUnknown(): void
+    public function testDisableLostReplyWithoutSnapshotPrintsUnknown(): void
     {
         $command = new MaintenanceDisableCommandDouble([
             CommandChannelResult::timedOut(self::ADDRESS),
@@ -210,8 +218,9 @@ final class MaintenanceCommandsTest extends TestCase
             [CliCommands::PROTECTED_MODE_INSPECT, CommandChannelWindows::RE_ASK_WAIT_SECONDS],
         ], $command->calls);
         self::assertSame([
-            'The daemon did not answer maintenance:disable within 15s, and did not answer '
-            . 'protected-mode:inspect either; whether the system opened is unknown',
+            'The daemon did not answer maintenance:disable within 15s. The maintenance mode may already have changed.'
+            . ' protected-mode:inspect returned no phase.'
+            . ' Check the current maintenance state before trying again.',
         ], $command->standardError);
     }
 

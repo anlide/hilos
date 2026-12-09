@@ -4,12 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Actions\Item;
 
+use Closure;
 use DateTimeImmutable;
 use Hilos\Backup\BackupScope;
 use Hilos\Backup\BackupStatus;
 use Hilos\Backup\RestorePhase;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\State\Item\RestoreRuntime as StateRestoreRuntime;
 use Hilos\Runtime\View\Item\RestoreRuntime as ViewRestoreRuntime;
 use Hilos\Utils\Helpers\UtcMoment;
@@ -70,6 +72,8 @@ final class RestoreRuntimeActions extends RtActions
             StateRestoreRuntime::rehydrateProblems => [],
             StateRestoreRuntime::databaseTouched => false,
         ]);
+        // A new run of the same archive can still have the same pending values.
+        RtOrdinaryAdmission::supersedeOwed(StateRestoreRuntime::RT_ITEM, $this->state->getId());
     }
 
     /**
@@ -188,12 +192,13 @@ final class RestoreRuntimeActions extends RtActions
      *
      * @param BackupStatus $outcome How the run ended
      * @param ?string $failureReason Operator-facing failure detail; null on success
+     * @param ?Closure(): void $onApplied Receives the applied terminal row while it still belongs to this run
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function finish(BackupStatus $outcome, ?string $failureReason = null): void
+    public function finish(BackupStatus $outcome, ?string $failureReason = null, ?Closure $onApplied = null): void
     {
         $this->ensureCanWrite();
 
@@ -207,7 +212,7 @@ final class RestoreRuntimeActions extends RtActions
             StateRestoreRuntime::finishedAt => UtcMoment::format(new DateTimeImmutable()),
             StateRestoreRuntime::outcome => $outcome->value,
             StateRestoreRuntime::failureReason => $failureReason,
-        ]);
+        ], $onApplied);
     }
 
     /**

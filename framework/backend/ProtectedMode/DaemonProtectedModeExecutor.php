@@ -316,8 +316,35 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
             $admitted[$circleSessionTokenHash] = true;
         }
 
+        $this->notifyVerifyingSessions($view, array_keys($admitted));
+    }
+
+    /**
+     * @param string $freezeId Generation whose first full photograph just reached this open window
+     */
+    public function announceVerifierCircle(string $freezeId): void
+    {
+        $view = $this->runtimeView();
+        if ($view?->freezeId !== $freezeId || $view->phase !== StateProtectedModeRuntime::PHASE_VERIFYING
+            || $view->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE || !$view->circlePhotographed) {
+            return;
+        }
+        $alreadyInside = array_fill_keys($view->admittedSessionTokenHashes, true);
+        if ($view->initiatorSessionTokenHash !== null) {
+            $alreadyInside[$view->initiatorSessionTokenHash] = true;
+        }
+        $newSessions = array_diff_key(array_fill_keys($view->circleSessionTokenHashes, true), $alreadyInside);
+        $this->notifyVerifyingSessions($view, array_keys($newSessions));
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Local verification window
+     * @param list<string> $sessionTokenHashes Admitted sessions owed a personal verdict
+     */
+    private function notifyVerifyingSessions(ProtectedModeRuntime $view, array $sessionTokenHashes): void
+    {
         $copy = ProtectedModeStubCopy::forOperation($view->operation);
-        foreach (array_keys($admitted) as $sessionTokenHash) {
+        foreach ($sessionTokenHashes as $sessionTokenHash) {
             // One session failing must not cost the others their window, so each is tried alone.
             try {
                 Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeSessionState(
@@ -461,13 +488,15 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     /**
      * @param ?Closure(): bool $canLift Whether this exact local lift still holds authority
      * @param ?Closure(): void $onApplied Continuation after the inactive phase is installed
+     * @param ?Closure(): void $onRejected Local continuation when a deferred cleanup lost its authority
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null): void
+    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
+            $onRejected?->__invoke();
             return;
         }
 
@@ -480,7 +509,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
             if (!$directWindow) {
                 $this->resumeStoppedRoster();
             }
-        });
+        }, $onRejected);
     }
 
     /**

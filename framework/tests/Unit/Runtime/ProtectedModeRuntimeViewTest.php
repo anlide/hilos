@@ -65,26 +65,39 @@ final class ProtectedModeRuntimeViewTest extends TestCase
         $state = StateProtectedModeRuntime::create();
         $view = $this->viewWithActions($state);
         Hilos::$sr = $recorder = new WatchdogViewChangeRecorder();
-        $view->actions->enterActivating($this->freeze()->withFreezeId('generation-a'), self::INITIATOR_KEY);
+        $freeze = $this->freeze()->withFreezeId('generation-a')->withFreezeAttemptId('attempt-a');
+        $view->actions->enterActivating($freeze, self::INITIATOR_KEY);
         $this->assertSame('generation-a', $view->freezeId);
         $this->assertSame('generation-a', $recorder->changes[0]->row[StateProtectedModeRuntime::freezeId]);
+        $this->assertSame('attempt-a', $view->freezeAttemptId);
+        $this->assertSame('attempt-a', $recorder->changes[0]->row[StateProtectedModeRuntime::freezeAttemptId]);
 
-        $replica = StateProtectedModeRuntime::fromRow($state->toArray());
+        $row = $view->toArray();
+        $replica = StateProtectedModeRuntime::fromRow($row);
+        unset($row[StateProtectedModeRuntime::freezeAttemptId]);
+        $this->assertNull(StateProtectedModeRuntime::fromRow($row)->freezeAttemptId);
+
         $replica->applyDiff([StateProtectedModeRuntime::progressAt => 123]);
         $this->assertSame('generation-a', $replica->freezeId);
+        $this->assertSame('attempt-a', $replica->freezeAttemptId);
         $replica->applyDiff([StateProtectedModeRuntime::freezeId => 'generation-b']);
         $this->assertSame('generation-b', new ProtectedModeRuntime($replica)->freezeId);
-        $replica->applyDiff([StateProtectedModeRuntime::freezeId => null]);
+        $replica->applyDiff([StateProtectedModeRuntime::freezeId => null, StateProtectedModeRuntime::freezeAttemptId => null]);
         $this->assertNull($replica->freezeId);
+        $this->assertNull($replica->freezeAttemptId);
 
         $view->actions->enterActive();
         $view->actions->enterVerifying();
         $this->assertSame('generation-a', $view->freezeId);
+        $this->assertSame('attempt-a', $view->freezeAttemptId);
         $view->actions->enterDeactivating();
         $this->assertSame('generation-a', $view->freezeId);
+        $this->assertSame('attempt-a', $view->freezeAttemptId);
         $view->actions->enterInactive();
         $this->assertNull($view->freezeId);
+        $this->assertNull($view->freezeAttemptId);
         $this->assertNull($recorder->changes[array_key_last($recorder->changes)]->row[StateProtectedModeRuntime::freezeId]);
+        $this->assertNull($recorder->changes[array_key_last($recorder->changes)]->row[StateProtectedModeRuntime::freezeAttemptId]);
     }
 
     public function testDirectWindowAndDiskRestoreRetainGenerationUntilLift(): void
@@ -93,15 +106,20 @@ final class ProtectedModeRuntimeViewTest extends TestCase
         $state = StateProtectedModeRuntime::create();
         $view = $this->viewWithActions($state);
         $this->assertNull($view->freezeId);
-        $view->actions->enterVerificationWindow($this->freeze()->withFreezeId('window-a'), self::INITIATOR_KEY);
+        $this->assertNull($view->freezeAttemptId);
+        $freeze = $this->freeze()->withFreezeId('window-a')->withFreezeAttemptId('attempt-window');
+        $view->actions->enterVerificationWindow($freeze, self::INITIATOR_KEY);
         $this->assertSame('window-a', $view->freezeId);
+        $this->assertSame('attempt-window', $view->freezeAttemptId);
 
         $restored = $this->viewWithActions(StateProtectedModeRuntime::create());
         $restored->actions->restoreFromDisk(StateProtectedModeRuntime::fromRow($state->toArray()));
         $this->assertSame('window-a', $restored->freezeId);
+        $this->assertSame('attempt-window', $restored->freezeAttemptId);
         $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $restored->phase);
         $restored->actions->enterInactive();
         $this->assertNull($restored->freezeId);
+        $this->assertNull($restored->freezeAttemptId);
     }
 
     public function testAnInactiveFreezeLocksNobodyOut(): void
@@ -715,6 +733,7 @@ final class ProtectedModeRuntimeViewTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 

@@ -95,11 +95,8 @@ final class WorkerConstants
     /** @var string Agent stop signal */
     public const string MESSAGE_AGENT_STOP = 'agent_stop';
 
-    /** @var string Protected-mode ready relay (daemon -> initiator worker): cluster quiesced, proceed */
-    public const string MESSAGE_PROTECTED_MODE_READY = 'protected_mode_ready';
-
-    /** @var string Protected-mode refused relay (daemon -> initiator worker): freeze refused, cancel */
-    public const string MESSAGE_PROTECTED_MODE_REFUSED = 'protected_mode_refused';
+    /** Terminal outcome of a protected-mode enable or disable on its original worker connection. */
+    public const string MESSAGE_PROTECTED_MODE_REQUEST_OUTCOME = 'protected_mode_request_outcome';
 
     /** @var string Agent message signal (worker -> daemon) */
     public const string MESSAGE_AGENT_MESSAGE = 'agent_message';

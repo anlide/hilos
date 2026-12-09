@@ -124,7 +124,7 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testFreezeSnapshotCarriesTheTargetBarrierAndSlaveWindow(): void
     {
-        $descriptor = self::freezeDescriptor();
+        $descriptor = self::freezeDescriptor()->withFreezeAttemptId('attempt-a');
         $window = new FreezeWindowSnapshot(['pass-hash'], ['admitted-hash'], 1, ['circle-hash']);
         $target = new FreezeTarget('verifying', 'freeze', true, ['leader', 'follower'], $descriptor, $window);
         $intent = new FreezeIntent(3, $target, ['issuer' => 1], ['legacy-round']);
@@ -149,6 +149,7 @@ final class PeerTopicDTOTest extends TestCase
                             'initiatorNodeId' => 'operator-node',
                             'initiatorSessionTokenHash' => 'operator-hash',
                             'freezeId' => 'f1:issuer:2',
+                            'freezeAttemptId' => 'attempt-a',
                         ],
                         'slaveWindow' => [
                             'passHashes' => ['pass-hash'],
@@ -170,6 +171,10 @@ final class PeerTopicDTOTest extends TestCase
             new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, false, [PeerOrderGroup::ProtectedMode]),
             $frame->frameDelivery(),
         );
+
+        $legacy = $frame->toArray();
+        unset($legacy['picture']['intent']['target']['descriptor']['freezeAttemptId']);
+        self::assertNull(PeerTopicSnapshotDTO::fromArray($legacy)->picture->intent->target->descriptor->freezeAttemptId);
     }
 
     public function testFreezeChangesCarryOneTypedFactOrItsExplicitRemoval(): void

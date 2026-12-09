@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket\Worker;
 
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
@@ -34,7 +35,9 @@ final class ProtectedModeWorkerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 0,
             initiatorNodeId: 'node-a',
-        ));
+            freezeAttemptId: 'attempt-a',
+            expectedFreezeId: 'freeze-a',
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $restored = WorkerProtectedModeEnableDTO::fromJson($frame->toJson());
 
@@ -44,6 +47,10 @@ final class ProtectedModeWorkerFrameTest extends TestCase
         $this->assertSame('backup', $restored->data->initiatorAgentType);
         $this->assertSame(0, $restored->data->initiatorAgentIndex);
         $this->assertSame('node-a', $restored->data->initiatorNodeId);
+        $this->assertSame('attempt-a', $restored->data->freezeAttemptId);
+        $this->assertSame('freeze-a', $restored->data->expectedFreezeId);
+        $this->assertSame(7, $restored->requestId);
+        $this->assertSame(1800000000000, $restored->deadlineAtMs);
     }
 
     public function testEnableFrameKeepsNullAgentIndex(): void
@@ -55,11 +62,22 @@ final class ProtectedModeWorkerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: null,
             initiatorNodeId: 'node-a',
-        ));
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $restored = WorkerProtectedModeEnableDTO::fromArray($frame->toArray());
 
         $this->assertNull($restored->data->initiatorAgentIndex);
+        $this->assertNull($restored->data->expectedFreezeId);
+        $this->assertArrayNotHasKey(ProtectedModeEnableSignalData::expectedFreezeId, $frame->toArray()[WorkerProtectedModeEnableDTO::FIELD_PAYLOAD]);
+    }
+
+    public function testEnableFrameRefusesABlankExpectedFreezeId(): void
+    {
+        $data = new ProtectedModeEnableSignalData('restore', null, null, 'backup', null, 'node-a', expectedFreezeId: '');
+        $frame = new WorkerProtectedModeEnableDTO($data, requestId: 7, deadlineAtMs: 1800000000000);
+
+        $this->expectException(InvalidFormatException::class);
+        WorkerProtectedModeEnableDTO::fromArray($frame->toArray());
     }
 
     public function testDirectEntryStaysInsideTheExistingWorkerEnvelope(): void
@@ -67,7 +85,7 @@ final class ProtectedModeWorkerFrameTest extends TestCase
         $frame = new WorkerProtectedModeEnableDTO(new ProtectedModeEnableSignalData(
             'maintenance', null, null, 'index', null, null,
             ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
-        ));
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $restored = WorkerProtectedModeEnableDTO::fromArray($frame->toArray());
         $this->assertSame(WorkerProtectedModeEnableDTO::MESSAGE_TYPE, $restored->getType());
@@ -88,13 +106,21 @@ final class ProtectedModeWorkerFrameTest extends TestCase
         $frame = new WorkerProtectedModeDisableDTO(new ProtectedModeDisableSignalData(
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 2,
-        ));
+            expectedFreezeAttemptId: 'attempt-b',
+            expectedFreezeId: 'freeze-b',
+            releaseMode: ProtectedModeDisableSignalData::RELEASE_ATTEMPT,
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $restored = WorkerProtectedModeDisableDTO::fromJson($frame->toJson());
 
         $this->assertSame(WorkerProtectedModeDisableDTO::MESSAGE_TYPE, $restored->getType());
         $this->assertSame('backup', $restored->data->initiatorAgentType);
         $this->assertSame(2, $restored->data->initiatorAgentIndex);
+        $this->assertSame(7, $restored->requestId);
+        $this->assertSame(1800000000000, $restored->deadlineAtMs);
+        $this->assertSame(ProtectedModeDisableSignalData::RELEASE_ATTEMPT, $restored->data->releaseMode);
+        $this->assertSame('attempt-b', $restored->data->expectedFreezeAttemptId);
+        $this->assertSame('freeze-b', $restored->data->expectedFreezeId);
     }
 
     public function testDisableFrameRejectsNonObjectPayload(): void
@@ -115,7 +141,7 @@ final class ProtectedModeWorkerFrameTest extends TestCase
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 2,
             initiatorNodeId: 'node-a',
-        ));
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $parsed = WorkerDTO::factoryWorkerDTO($frame->toJson());
 
@@ -129,7 +155,7 @@ final class ProtectedModeWorkerFrameTest extends TestCase
         $frame = new WorkerProtectedModeDisableDTO(new ProtectedModeDisableSignalData(
             initiatorAgentType: 'backup',
             initiatorAgentIndex: null,
-        ));
+        ), requestId: 7, deadlineAtMs: 1800000000000);
 
         $parsed = WorkerDTO::factoryWorkerDTO($frame->toJson());
 

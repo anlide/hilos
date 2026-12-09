@@ -601,6 +601,7 @@ final class WorkerManagerIdleWaitSchedulerTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]));
         $manager->tickAgents();

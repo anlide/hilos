@@ -14,11 +14,14 @@ use Hilos\Core\Agent\ProtectedModeTestDriverTrait;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -240,7 +243,11 @@ final class ProtectedModeTestDriverTest extends TestCase
         $agent = new DriverTestAgent(null);
         $agent->handle($this->request(CliCommands::PROTECTED_MODE_TEST_OPEN));
 
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextProtectedModeRequest());
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $signal?->signalType->getType());
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $signal->data);
+        $release = $agent->takeProtectedModeRequest($signal->data);
+        $this->assertNotNull($release);
 
         $agent->onTick();
         $this->assertSame([], $this->replies(), 'Still frozen, so there is nothing to report yet.');
@@ -249,6 +256,8 @@ final class ProtectedModeTestDriverTest extends TestCase
         // agents coming back up.
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null);
         $agent->onTick();
+        $this->assertSame([], $this->replies(), 'The local phase waits for this release to be accepted.');
+        $agent->deliverProtectedModeOutcome($release, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
 
         $reply = $this->singleReply();
         $this->assertSame(CommandConstants::STATUS_OK, $reply->status);
@@ -361,7 +370,13 @@ final class ProtectedModeTestDriverTest extends TestCase
         $this->assertSame([], $this->replies());
 
         $agent->handle($this->request(CliCommands::BACKUP_TEST_FREEZE_OPEN));
-        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $this->nextProtectedModeRequest());
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        $this->assertSame(SignalTypeConstants::PROTECTED_MODE_DISABLE, $signal?->signalType->getType());
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $signal->data);
+        $release = $agent->takeProtectedModeRequest($signal->data);
+        $this->assertNotNull($release);
+        $agent->deliverProtectedModeOutcome($release, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+        $this->assertSame([], $this->replies(), 'An accepted release waits for the local phase.');
         $this->freeze(StateProtectedModeRuntime::PHASE_INACTIVE, null, null);
         $agent->onTick();
         $this->assertSame(
@@ -406,6 +421,7 @@ final class ProtectedModeTestDriverTest extends TestCase
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::circleSessionTokenHashes => [],
             StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::enteredFromBrowser => false,
         ]));
     }

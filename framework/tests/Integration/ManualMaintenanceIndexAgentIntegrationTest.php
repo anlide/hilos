@@ -7,6 +7,8 @@ namespace Hilos\Tests\Integration;
 use Closure;
 use Generator;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
@@ -39,7 +41,8 @@ use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
 use Hilos\ProtectedMode\ProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
 use Hilos\ProtectedMode\ProtectedModeFreezeStore;
-use Hilos\ProtectedMode\ProtectedModeInitiatorRelay;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\ProtectedMode\StandaloneProtectedMode;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
@@ -52,6 +55,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryRefusal;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -90,7 +94,6 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
 
         $this->agent = new IntegrationManualIndexAgent();
-        Hilos::$cluster->registerProtectedModeInitiatorRelay(new IntegrationManualRelay($this->agent));
         $this->mode = new StandaloneProtectedMode(new DaemonProtectedModeExecutor());
     }
 
@@ -124,7 +127,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
         $this->assertSame([], $outcomes);
 
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
         $row = Hilos::$rt?->hilosProtectedModeRuntime;
         $this->assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $row?->phase);
         $this->assertSame(ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW, $row?->entryMode);
@@ -168,7 +171,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
         $this->agent->onTick();
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'No done before inactive');
-        $this->mode->requestDisable($disable);
+        $this->driveModeRequest($disable);
         $this->agent->onTick();
         $this->assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $row?->phase);
         $this->assertSame([], $row?->passHashes);
@@ -190,7 +193,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $sessionHash = ProtectedModeRuntime::hashSessionToken('browser-session');
         $this->agent->enable('browser-key', $sessionHash, static function (ManualMaintenanceOutcome $outcome): void {
         });
-        $this->mode->requestEnable($this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE));
+        $this->driveModeRequest($this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE));
         $ask = new ManualMaintenancePassSignalData(
             'browser-key', $sessionHash, 'browser-pass', HilosSignalConstants::MAINTENANCE_PASS,
             HilosSignalConstants::MAINTENANCE_PASS_DONE, 'Code issued',
@@ -237,7 +240,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         } else {
             $this->agent->disable(static function (ManualMaintenanceOutcome $outcome): void {
             });
-            $this->mode->requestDisable($this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE));
+            $this->driveModeRequest($this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE));
             $this->agent->onTick();
             $this->assertSame(ProtectedModeRuntime::PHASE_INACTIVE, Hilos::$rt->hilosProtectedModeRuntime->phase);
         }
@@ -283,7 +286,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->enable('', null, $reply);
         $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
 
         $row = Hilos::$rt?->hilosProtectedModeRuntime;
         $this->assertSame('', $row?->initiatorAcceptKey);
@@ -300,7 +303,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-enable', CliCommands::MAINTENANCE_ENABLE, []), '', '');
         $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
 
         $row = Hilos::$rt?->hilosProtectedModeRuntime;
         $this->assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $row?->phase);
@@ -336,7 +339,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-disable', CliCommands::MAINTENANCE_DISABLE, []), '', '');
         $disable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE);
         $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
-        $this->mode->requestDisable($disable);
+        $this->driveModeRequest($disable);
         $this->agent->onTick();
 
         $row = Hilos::$rt?->hilosProtectedModeRuntime;
@@ -358,7 +361,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         ]), '', '');
         $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
         // No worker server here to walk the roster, so its stop is reported the way it reports one.
         $this->mode->onRosterStopped();
 
@@ -375,7 +378,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-open', CliCommands::PROTECTED_MODE_TEST_OPEN, []), '', '');
         $disable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE);
         $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
-        $this->mode->requestDisable($disable);
+        $this->driveModeRequest($disable);
         $this->agent->onTick();
 
         $this->assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $row?->phase);
@@ -394,7 +397,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-enable', CliCommands::MAINTENANCE_ENABLE, []), '', '');
         $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
         $this->assertFileExists($this->logDirectory . '/' . ProtectedModeFreezeStore::FILE_NAME);
 
         $this->restartTheNode();
@@ -417,7 +420,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-disable', CliCommands::MAINTENANCE_DISABLE, []), '', '');
         $disable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE);
         $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
-        $this->mode->requestDisable($disable);
+        $this->driveModeRequest($disable);
         $this->agent->onTick();
 
         $this->assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $row?->phase);
@@ -435,7 +438,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->enable('browser-key', 'session-hash', $reply);
         $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
         $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
-        $this->mode->requestEnable($enable);
+        $this->driveModeRequest($enable);
         $this->assertSame('session-hash', Hilos::$rt?->hilosProtectedModeRuntime?->initiatorSessionTokenHash);
 
         $this->restartTheNode();
@@ -453,7 +456,7 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->agent->onSignalCommand(new CommandRequestDTO('cli-disable', CliCommands::MAINTENANCE_DISABLE, []), '', '');
         $disable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_DISABLE);
         $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
-        $this->mode->requestDisable($disable);
+        $this->driveModeRequest($disable);
         $this->agent->onTick();
         $this->assertSame(ProtectedModeRuntime::PHASE_INACTIVE, $row?->phase);
     }
@@ -489,9 +492,33 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         Hilos::$rt->hilosProtectedModeRuntime?->actions->restoreFromDisk($row);
 
         $this->agent = new IntegrationManualIndexAgent();
-        Hilos::$cluster->registerProtectedModeInitiatorRelay(new IntegrationManualRelay($this->agent));
         $this->mode = new StandaloneProtectedMode(new DaemonProtectedModeExecutor());
         $this->mode->adoptStandingFreeze();
+    }
+
+    /**
+     * Hands the queued continuation to the switch and returns its actual result to the same agent.
+     *
+     * @param ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $request Original agent signal
+     */
+    private function driveModeRequest(ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $request): void
+    {
+        $agent = $this->agent;
+        $pending = $agent->takeProtectedModeRequest($request);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $pending);
+        $reply = new PeerRequestReply(static function (PeerRequestOutcome $outcome) use ($agent, $pending): void {
+            $agent->deliverProtectedModeOutcome($pending, new ProtectedModeRequestOutcome(
+                $outcome->outcome,
+                $outcome->reason === null ? null : new DeliveryRefusal($outcome->reason, $outcome->until),
+            ));
+        }, deadlineAtMs: $pending->deadlineAtMs);
+        $reply->defer();
+        if ($request instanceof ProtectedModeEnableSignalData) {
+            $this->mode->requestEnable($request, $pending->deadlineAtMs, $reply);
+        } else {
+            $this->mode->requestDisable($request, $pending->deadlineAtMs, $reply);
+        }
+        $reply->returned();
     }
 
     /**
@@ -594,23 +621,5 @@ final class IntegrationManualConnection extends HilosSessionConnection
     protected function applyOwnDiff(RtRowReader $diff): Generator
     {
         yield new RtWork();
-    }
-}
-
-/** Delivers a real switch's ready relay to its index-agent initiator. */
-final readonly class IntegrationManualRelay implements ProtectedModeInitiatorRelay
-{
-    public function __construct(private IntegrationManualIndexAgent $agent)
-    {
-    }
-
-    public function deliverProtectedModeReady(string $agentType, ?string $agentIndex): void
-    {
-        $this->agent->onProtectedModeReady();
-    }
-
-    public function deliverProtectedModeRefused(string $agentType, ?string $agentIndex, string $reason): void
-    {
-        $this->agent->onProtectedModeRefused($reason);
     }
 }

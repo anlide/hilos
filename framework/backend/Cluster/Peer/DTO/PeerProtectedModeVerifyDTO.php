@@ -38,10 +38,12 @@ final class PeerProtectedModeVerifyDTO extends PeerDTO
     /**
      * @param string $initiatorAgentType Type of the agent that initiated the freeze
      * @param ?int $initiatorAgentIndex Index of that agent, or null for a singleton
+     * @param ?string $freezeId Sender's locally known generation for transport order only
      */
     public function __construct(
         public readonly string $initiatorAgentType,
         public readonly ?int $initiatorAgentIndex,
+        public readonly ?string $freezeId = null,
     ) {
     }
 

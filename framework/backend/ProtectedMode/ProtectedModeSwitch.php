@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Random\RandomException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\HilosException;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
@@ -37,6 +39,8 @@ interface ProtectedModeSwitch
      * Asks for the freeze that protects a destructive operation.
      *
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
+     * @param ?int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @param ?PeerRequestReply $reply Exact originating request's response
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
@@ -44,7 +48,7 @@ interface ProtectedModeSwitch
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function requestEnable(ProtectedModeEnableSignalData $data): void;
+    public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void;
 
     /**
      * Asks to lift the freeze once the destructive operation has finished.
@@ -53,13 +57,15 @@ interface ProtectedModeSwitch
      * agent type and index. The cluster uses the same identity after the agent changes nodes.
      *
      * @param ProtectedModeDisableSignalData $data Identity of the agent asking for the release
+     * @param ?int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @param ?PeerRequestReply $reply Exact originating request's response
      * @throws EnvException When the cluster-enabled flag value is invalid
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function requestDisable(ProtectedModeDisableSignalData $data): void;
+    public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void;
 
     /**
      * Asks to open the verification window once the destructive operation has finished.
@@ -131,9 +137,8 @@ interface ProtectedModeSwitch
      * live connections are both readable only from a worker, and the row they answer onto is the
      * master's. What arrives is hashes and a count, never an address.
      *
-     * Refused unless the mode has settled on a freeze - the moment the initiator is told ready,
-     * and the only one at which the photograph is both taken and still true. It is written whole,
-     * so a second photograph of the same hall replaces the first instead of doubling it.
+     * The photograph is written whole after the mode settles. A full cluster freeze accepts the
+     * first photograph of its exact generation, including an empty one.
      *
      * @param ProtectedModeCircleSignalData $data Initiator identity and the circle photographed for it
      * @throws EnvException When the cluster-enabled flag value is invalid
@@ -141,6 +146,7 @@ interface ProtectedModeSwitch
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws HilosException When the photograph cannot be committed to local runtime
      */
     public function requestCircle(ProtectedModeCircleSignalData $data): void;
 

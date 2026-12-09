@@ -59,6 +59,22 @@ const status: HilosRestoreStatus = {
 }
 
 describe('formatRestoreOutcomeLine', () => {
+  it('shows the full server reason when the import did not start', () => {
+    const failureReason =
+      'Import did not start. The backup agent stopped. Check the current maintenance state.'
+
+    expect(
+      formatRestoreOutcomeLine({
+        ...status,
+        running: false,
+        outcome: 'error',
+        failureReason,
+        databaseTouched: false,
+        rehydrateComplete: false,
+      }),
+    ).toBe(failureReason)
+  })
+
   it.each([true, false])(
     'names both exits after failed rehydration with databaseTouched=%s',
     (databaseTouched) => {

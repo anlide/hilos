@@ -297,9 +297,11 @@ export function formatRestorePhaseLine(status: HilosRestoreStatus): string {
  * going: a restore in flight has no outcome, and a sentence that appears before there
  * is one would be read as the answer.
  *
- * The failure wording carries the two facts a shuttered tab cannot find anywhere else
+ * An import failure carries the two facts a shuttered tab cannot find anywhere else
  * — whether the database was already being replaced, and whether the node stays closed
- * because not every process re-read it. The closed-state explanation names both exits:
+ * because not every process re-read it. A failure before import starts returns the
+ * server's detail without claiming that the database was replaced or the system stays
+ * closed. The closed-state explanation names both exits:
  * the Maintenance section and the CLI command. The placeholder only explains them;
  * it does not offer an action of its own.
  *
@@ -319,7 +321,16 @@ export function formatRestoreOutcomeLine(status: HilosRestoreStatus): string {
     return ''
   }
 
-  const sentences = [status.failureReason ?? 'The restore failed.']
+  const failureReason = status.failureReason ?? 'The restore failed.'
+  if (
+    !status.databaseTouched &&
+    !status.rehydrateComplete &&
+    failureReason.startsWith('Import did not start. ')
+  ) {
+    return failureReason
+  }
+
+  const sentences = [failureReason]
   if (status.databaseTouched) {
     sentences.push('The database was already being replaced when this failed.')
   }

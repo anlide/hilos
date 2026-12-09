@@ -9,8 +9,6 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
-use Hilos\Socket\DeliveryClass;
-use Hilos\Socket\Worker\WorkerDTO;
 
 /**
  * WorkerProtectedModeEnableDTO - worker -> daemon request to enter protected mode.
@@ -21,9 +19,9 @@ use Hilos\Socket\Worker\WorkerDTO;
  * {@see ProtectedModeEnableSignalData} and sends this frame; the daemon hands the payload to
  * {@see ClusterProtectedMode::requestEnable()}, which either freezes the
  * cluster locally when this node leads or forwards the request to the current leader. The frame
- * is a thin transport envelope; the contract-gated field shape lives in the wrapped payload.
+ * is a thin transport envelope; the wrapped payload carries any expected generation.
  */
-class WorkerProtectedModeEnableDTO extends WorkerDTO
+class WorkerProtectedModeEnableDTO extends WorkerProtectedModeRequestDTO
 {
     /** @var string Envelope key carrying the enable payload */
     public const string FIELD_PAYLOAD = 'payload';
@@ -33,18 +31,16 @@ class WorkerProtectedModeEnableDTO extends WorkerDTO
 
     /**
      * @param ProtectedModeEnableSignalData $data Initiator identity and operation the freeze protects
+     * @param int $requestId Request number on the originating connection
+     * @param int $deadlineAtMs Recipient deadline in UTC milliseconds
+     * @throws InvalidFormatException When the address or deadline is not positive
      */
     public function __construct(
         public readonly ProtectedModeEnableSignalData $data,
+        int $requestId,
+        int $deadlineAtMs,
     ) {
-    }
-
-    /**
-     * @return DeliveryClass Freeze request
-     */
-    public static function delivery(): DeliveryClass
-    {
-        return DeliveryClass::Request;
+        parent::__construct($requestId, $deadlineAtMs);
     }
 
     /**
@@ -66,6 +62,8 @@ class WorkerProtectedModeEnableDTO extends WorkerDTO
     {
         return [
             self::TYPE => self::MESSAGE_TYPE,
+            self::REQUEST_ID => $this->requestId,
+            self::DEADLINE_AT_MS => $this->deadlineAtMs,
             self::FIELD_PAYLOAD => $this->data->toArray(),
         ];
     }
@@ -76,7 +74,7 @@ class WorkerProtectedModeEnableDTO extends WorkerDTO
      * @param array<string, mixed> $data Source data (payload)
      * @return static DTO instance
      * @throws InvalidArgumentException When the enable payload is not an object
-     * @throws InvalidFormatException When the enable payload is missing a field of the freeze request
+     * @throws InvalidFormatException When the request address, deadline or enable payload is malformed
      */
     public static function fromArray(array $data): static
     {
@@ -85,6 +83,10 @@ class WorkerProtectedModeEnableDTO extends WorkerDTO
             throw new InvalidArgumentException('Worker protected-mode enable frame carries a non-object payload');
         }
 
-        return new static(ProtectedModeEnableSignalData::fromArray($payload));
+        return new static(
+            ProtectedModeEnableSignalData::fromArray($payload),
+            self::requireInt($data, self::REQUEST_ID),
+            self::requireInt($data, self::DEADLINE_AT_MS),
+        );
     }
 }

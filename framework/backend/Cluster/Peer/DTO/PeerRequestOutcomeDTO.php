@@ -118,6 +118,8 @@ final class PeerRequestOutcomeDTO extends PeerDTO
                 $fields = self::requireArray($data, self::FIELD_REPLY);
                 if (($fields[self::TYPE] ?? null) === PeerAgentStatusDTO::MESSAGE_TYPE) {
                     $reply = PeerAgentStatusDTO::fromArray($fields);
+                } elseif (($fields[self::TYPE] ?? null) === PeerProtectedModeReadyDTO::MESSAGE_TYPE) {
+                    $reply = PeerProtectedModeReadyDTO::fromArray($fields);
                 } else {
                     $replyPayload = $json === null ? $fields : (json_decode($json)->{self::FIELD_REPLY} ?? $fields);
                     $replyJson = json_encode($replyPayload, JSON_PRESERVE_ZERO_FRACTION);

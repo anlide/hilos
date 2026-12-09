@@ -32,6 +32,8 @@ use Hilos\Hilos;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\ProtectedMode\DTO\ManualMaintenanceEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
@@ -41,6 +43,9 @@ use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Runtime\View\Actions\Collection\HilosClusterNodesActions;
 use Hilos\Runtime\View\Collection\HilosClusterNodes;
 use Hilos\Runtime\View\Context\RtContext;
@@ -128,7 +133,7 @@ final class HilosMaintenanceEnableActionTest extends TestCase
         $this->nextSignal(SignalTypeConstants::PAGE_RESPONSE);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'A manual state and page response do not ack the action');
 
-        $this->agent->onProtectedModeReady();
+        $this->agent->deliverProtectedModeOutcome($this->queuedEnable($entry), new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $this->deliverDone();
         $ack = $this->nextBrowserAnswer(SignalConstants::ACTION_SUCCESS);
         $this->assertInstanceOf(PageActionSuccessSignalData::class, $ack);
@@ -143,13 +148,17 @@ final class HilosMaintenanceEnableActionTest extends TestCase
     {
         $this->dispatch();
         $this->deliverAsk();
-        $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE)->data;
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
         $this->recreatePages();
-        $this->agent->onProtectedModeRefused('cluster refuses direct entry');
+        $this->agent->deliverProtectedModeOutcome($this->queuedEnable($entry), new ProtectedModeRequestOutcome(
+            DeliveryOutcome::Refused,
+            new DeliveryRefusal(DeliveryRefusalReason::FreezeConflict),
+        ));
         $this->deliverDone();
         $error = $this->nextBrowserAnswer(SignalConstants::ACTION_ERROR);
         $this->assertInstanceOf(PageActionErrorSignalData::class, $error);
-        $this->assertSame('cluster refuses direct entry', $error->reason);
+        $this->assertSame('Another operation is already running on this node; wait for it to finish', $error->reason);
         $this->assertNull($error->errorType);
         $this->assertNull($error->errorDetail);
         $this->agent->onProtectedModeReady();
@@ -160,7 +169,9 @@ final class HilosMaintenanceEnableActionTest extends TestCase
     {
         $this->dispatch();
         $this->deliverAsk();
-        $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE)->data;
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
+        $pending = $this->queuedEnable($entry);
         $this->recreatePages();
         new ReflectionProperty(AbstractHilosIndexAgent::class, 'manualMaintenanceSince')->setValue(
             $this->agent, microtime(true) - CommandChannelWindows::AGENT_WAIT_SECONDS - 1.0,
@@ -174,8 +185,17 @@ final class HilosMaintenanceEnableActionTest extends TestCase
             . 'protected mode did not complete enable within 13s',
             $error->reason,
         );
-        $this->agent->onProtectedModeReady();
+        $this->agent->deliverProtectedModeOutcome($pending, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    private function queuedEnable(ProtectedModeEnableSignalData $request): ProtectedModeAgentRequest
+    {
+        $pending = $this->agent->takeProtectedModeRequest($request);
+        $this->assertInstanceOf(ProtectedModeAgentRequest::class, $pending);
+        $this->assertNotNull($pending->onOutcome);
+
+        return $pending;
     }
 
     #[DataProvider('deniedActors')]

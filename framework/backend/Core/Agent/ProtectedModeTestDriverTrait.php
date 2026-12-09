@@ -12,6 +12,10 @@ use Hilos\Core\CLI\Commands\TestOnlyCommand;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
+use Hilos\ProtectedMode\ProtectedModeReleaseConfirmation;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Socket\Client\CommandClient;
@@ -82,6 +86,8 @@ trait ProtectedModeTestDriverTrait
     /** @var string Phase whose arrival answers the awaited command; empty while an enter awaits its ready relay */
     private string $protectedModeTestAwaitedPhase = '';
 
+    private ?ProtectedModeReleaseConfirmation $protectedModeTestRelease = null;
+
     /**
      * Whether this command is one of the three this trait drives.
      *
@@ -147,17 +153,8 @@ trait ProtectedModeTestDriverTrait
     /**
      * Answers a pending enter once the freeze has actually taken hold.
      *
-     * A ready with nothing pending is ignored: this node can be relayed a ready for a freeze
-     * some other caller drove.
-     *
-     * Reports the relay's own meaning rather than this worker's copy of the row, and that is
-     * not a shortcut - reading the row here answers wrongly twice over. The relay reaches this
-     * agent by its own path, so the phase written on the master has not necessarily synced
-     * into this worker yet (it read `inactive` in a live run); and an initiator sitting on a
-     * cluster follower reaches `active` only on the leader's word that every node has quiesced
-     * (HIL-1128), a frame of its own that this worker's copy of the row may not have caught up
-     * with either. Ready means every node has quiesced, on every topology, which is exactly what
-     * the caller asked.
+     * The result belongs to the particular enter that earned readiness. It arrives after the
+     * local RT stream applies the freeze, including on an initiator node following a leader.
      *
      * The verifier circle is photographed before this hook, by the worker's ready relay
      * (HIL-1118), so the drive sees the circle without a line of its own: it freezes without
@@ -192,10 +189,8 @@ trait ProtectedModeTestDriverTrait
     /**
      * Finishes a pending leave or open, and expires any command whose window ran out.
      *
-     * The carrier calls this from its own onTick. Neither of those two has a ready relay to
-     * answer from - each is observed as this node's row reaching the phase it asked for, which
-     * for the open is also exactly the moment a caller may load a page without racing the agents
-     * coming back up.
+     * The carrier calls this from its own onTick. Leave answers from the local verification
+     * phase. Open also requires the outcome of the release that this command sent.
      */
     protected function tickProtectedModeTestDriver(): void
     {
@@ -204,7 +199,13 @@ trait ProtectedModeTestDriverTrait
         }
 
         $phase = $this->protectedModeTestRow()?->phase ?? StateProtectedModeRuntime::PHASE_INACTIVE;
-        if ($this->protectedModeTestAwaitedPhase !== '' && $phase === $this->protectedModeTestAwaitedPhase) {
+        if ($this->protectedModeTestRelease !== null) {
+            $release = $this->protectedModeTestRelease;
+            $this->observeProtectedModeTestRuntime();
+            if ($release !== $this->protectedModeTestRelease) {
+                return;
+            }
+        } elseif ($this->protectedModeTestAwaitedPhase !== '' && $phase === $this->protectedModeTestAwaitedPhase) {
             $this->answerProtectedModeTest($phase);
 
             return;
@@ -224,6 +225,17 @@ trait ProtectedModeTestDriverTrait
             $this->protectedModeTestAttemptId,
         );
         $this->clearProtectedModeTest();
+    }
+
+    /** Checks whether the stand's release and the fresh local opening have both arrived. */
+    protected function observeProtectedModeTestRuntime(): void
+    {
+        $freeze = $this->protectedModeTestRow();
+        $this->protectedModeTestRelease?->observe($freeze);
+        if ($this->protectedModeTestRelease?->confirmsOpening($freeze)
+            && (microtime(true) - $this->protectedModeTestSince) < CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            $this->answerProtectedModeTest(StateProtectedModeRuntime::PHASE_INACTIVE);
+        }
     }
 
     /**
@@ -263,6 +275,7 @@ trait ProtectedModeTestDriverTrait
         $sessionToken = $data->payload[ProtectedModeCommandConstants::FIELD_SESSION_TOKEN] ?? null;
 
         $this->armProtectedModeTest($data->correlationId, '');
+        $attemptId = $this->protectedModeTestAttemptId;
 
         try {
             // external-boundary: no accept key is a CLI initiator, the identity BackupAgent restores with
@@ -277,6 +290,17 @@ trait ProtectedModeTestDriverTrait
                 is_string($sessionToken) && $sessionToken !== ''
                     ? StateProtectedModeRuntime::hashSessionToken($sessionToken)
                     : $this->resolveInitiatorSessionTokenHash($initiatorAcceptKey),
+                onOutcome: function (ProtectedModeRequestOutcome $outcome) use ($data, $attemptId): void {
+                    if ($this->protectedModeTestCorrelationId !== $data->correlationId
+                        || $this->protectedModeTestAttemptId !== $attemptId) {
+                        return;
+                    }
+                    if ($outcome->outcome === DeliveryOutcome::Done) {
+                        $this->onProtectedModeReady();
+                    } else {
+                        $this->onProtectedModeRefused(ProtectedModeRefusalCopy::forOutcome($outcome));
+                    }
+                },
             );
         } catch (Throwable $e) {
             // Cluster config is read on this path, so the request can fail before it is even
@@ -356,8 +380,40 @@ trait ProtectedModeTestDriverTrait
         }
 
         $this->armProtectedModeTest($data->correlationId, StateProtectedModeRuntime::PHASE_INACTIVE);
+        $release = $this->protectedModeTestRelease = new ProtectedModeReleaseConfirmation($freeze);
 
-        $this->requestProtectedModeDisable();
+        try {
+            $this->requestProtectedModeDisable(
+                expectedFreezeAttemptId: $release->freezeAttemptId,
+                expectedFreezeId: $release->freezeId,
+                onOutcome: fn (ProtectedModeRequestOutcome $outcome) => $this->handleProtectedModeTestRelease($release, $outcome),
+            );
+        } catch (InvalidArgumentException $failure) {
+            $this->clearProtectedModeTest();
+            $this->refuseProtectedModeTest($data->correlationId, 'release request failed: ' . $failure->getMessage(), $data->commandAttemptId);
+        }
+    }
+
+    /**
+     * @param ProtectedModeReleaseConfirmation $release The exact wait attached to this command
+     * @param ProtectedModeRequestOutcome $outcome Result of its own release
+     */
+    private function handleProtectedModeTestRelease(ProtectedModeReleaseConfirmation $release, ProtectedModeRequestOutcome $outcome): void
+    {
+        $this->observeProtectedModeRelease($outcome);
+        $correlationId = $this->protectedModeTestCorrelationId;
+        if ($this->protectedModeTestRelease !== $release || $correlationId === null
+            || (microtime(true) - $this->protectedModeTestSince) >= CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            return;
+        }
+        if ($outcome->outcome === DeliveryOutcome::Done) {
+            $release->accept();
+            $this->observeProtectedModeTestRuntime();
+        } else {
+            $attemptId = $this->protectedModeTestAttemptId;
+            $this->clearProtectedModeTest();
+            $this->refuseProtectedModeTest($correlationId, ProtectedModeRefusalCopy::forOutcome($outcome), $attemptId);
+        }
     }
 
     /**
@@ -470,6 +526,7 @@ trait ProtectedModeTestDriverTrait
         $this->protectedModeTestAttemptId = null;
         $this->protectedModeTestSince = 0.0;
         $this->protectedModeTestAwaitedPhase = '';
+        $this->protectedModeTestRelease = null;
     }
 
     /**

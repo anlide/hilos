@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\EnvConstants;
@@ -736,11 +737,11 @@ final class RosterStepTestSwitch implements ProtectedModeSwitch
 
     public ?Closure $afterStop = null;
 
-    public function requestEnable(ProtectedModeEnableSignalData $data): void
+    public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
     }
 
-    public function requestDisable(ProtectedModeDisableSignalData $data): void
+    public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
     }
 

@@ -65,6 +65,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::entryMode => ProtectedModeRuntime::ENTRY_MODE_FREEZE,
             ProtectedModeRuntime::operation => 'restore',
             ProtectedModeRuntime::freezeId => 'freeze-round-9',
+            ProtectedModeRuntime::freezeAttemptId => 'attempt-9',
             ProtectedModeRuntime::initiatorAcceptKey => 'accept-9',
             ProtectedModeRuntime::initiatorSessionTokenHash => 'session-hash-9',
             ProtectedModeRuntime::initiatorAgentType => 'backup',
@@ -77,6 +78,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => true,
             ProtectedModeRuntime::enteredFromBrowser => true,
             ProtectedModeRuntime::diagnosticsNodeId => null,
             ProtectedModeRuntime::stoppedAgentCount => null,
@@ -98,6 +100,8 @@ final class ProtectedModeContractTest extends TestCase
         $this->assertSame(0, $runtime->initiatorAgentIndex);
         $this->assertSame(1_700_000_000, $runtime->startedAt);
         $this->assertTrue($runtime->enteredFromBrowser);
+        $runtime->applyDiff([ProtectedModeRuntime::phase => ProtectedModeRuntime::PHASE_VERIFYING]);
+        $this->assertTrue($runtime->circlePhotographed);
     }
 
     public function testVerifyingRuntimeRoundTripsBothLists(): void
@@ -107,6 +111,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::entryMode => ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
             ProtectedModeRuntime::operation => 'restore',
             ProtectedModeRuntime::freezeId => 'window-9',
+            ProtectedModeRuntime::freezeAttemptId => null,
             ProtectedModeRuntime::initiatorAcceptKey => 'accept-initiator',
             ProtectedModeRuntime::initiatorSessionTokenHash => 'session-hash-initiator',
             ProtectedModeRuntime::initiatorAgentType => 'backup',
@@ -119,6 +124,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-verifier'],
             ProtectedModeRuntime::circleSessionTokenHashes => ['session-hash-circle'],
             ProtectedModeRuntime::circleNamedCount => 3,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => true,
             ProtectedModeRuntime::diagnosticsNodeId => null,
             ProtectedModeRuntime::stoppedAgentCount => null,
@@ -324,6 +330,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -362,6 +369,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -388,6 +396,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -412,6 +421,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -451,6 +461,7 @@ final class ProtectedModeContractTest extends TestCase
                 ProtectedModeRuntime::admittedSessionTokenHashes => [],
                 ProtectedModeRuntime::circleSessionTokenHashes => [],
                 ProtectedModeRuntime::circleNamedCount => 0,
+                ProtectedModeRuntime::circlePhotographed => false,
                 ProtectedModeRuntime::enteredFromBrowser => false,
             ]);
 
@@ -468,6 +479,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
         $fullFreeze = ProtectedModeRuntime::fromRow([
@@ -478,6 +490,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
         $restoreWindow = ProtectedModeRuntime::fromRow([
@@ -488,6 +501,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -508,6 +522,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -528,6 +543,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -546,6 +562,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -562,6 +579,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-verifier'],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -583,6 +601,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-verifier'],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -597,6 +616,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-verifier'],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -619,6 +639,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-a', 'session-hash-b'],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -646,6 +667,7 @@ final class ProtectedModeContractTest extends TestCase
                 ProtectedModeRuntime::admittedSessionTokenHashes => ['session-hash-verifier'],
                 ProtectedModeRuntime::circleSessionTokenHashes => [],
                 ProtectedModeRuntime::circleNamedCount => 0,
+                ProtectedModeRuntime::circlePhotographed => false,
                 ProtectedModeRuntime::enteredFromBrowser => false,
             ]);
 
@@ -891,6 +913,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 
@@ -913,6 +936,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]);
 

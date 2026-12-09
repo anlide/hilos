@@ -481,6 +481,7 @@ final class AdminViewModeGateTest extends IntegrationTestCase
             ProtectedModeRuntime::admittedSessionTokenHashes => [],
             ProtectedModeRuntime::circleSessionTokenHashes => [],
             ProtectedModeRuntime::circleNamedCount => 0,
+            ProtectedModeRuntime::circlePhotographed => false,
             ProtectedModeRuntime::enteredFromBrowser => false,
         ]));
 

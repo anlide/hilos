@@ -5,6 +5,17 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Core\Daemon\BaseManager;
+use Hilos\Core\Agent\AbstractAgent;
+use Hilos\Core\Agent\AgentInterface;
+use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Daemon\WorkerManager;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Hilos;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
+use ReflectionMethod;
 use Hilos\Socket\Exception\Base\BrokenPipeException;
 use Hilos\Socket\Exception\Base\ConnectionResetException;
 use Hilos\Socket\Worker\DaemonConnectionState;
@@ -81,6 +92,84 @@ final class WorkerDaemonClientConnectionLossTest extends TestCase
         $queued = $client->getNextMessage();
         $this->assertInstanceOf(AgentStartDTO::class, $queued);
         $this->assertSame('unit-liveness-agent', $queued->agentId);
+    }
+
+    public function testProtectedModeLossDistinguishesWrittenAndQueuedRequestsAndKeepsTheLastAnswer(): void
+    {
+        $client = $this->connectedClient($daemonEnd);
+        $previousRouter = Hilos::$sr;
+        $previousCluster = Hilos::$cluster;
+        try {
+            Hilos::$cluster = null;
+            $worker = new ProtectedModeLossWorker(1);
+            $worker->useClient($client);
+            $agent = $worker->hostInitiator();
+
+            $agent->disable();
+            $agent->disable();
+            $agent->enable();
+            $worker->dispatchRequests();
+            $client->write();
+            // Drain the written requests from the master end before closing it normally.
+            socket_set_nonblock($daemonEnd);
+            $requests = socket_read($daemonEnd, 8192);
+            self::assertIsString($requests);
+            self::assertSame(3, substr_count($requests, "\n"));
+
+            $agent->disable();
+            $worker->dispatchRequests();
+            $agent->disable();
+            socket_write($daemonEnd, WorkerDaemonClient::encodeLine(new ProtectedModeRequestOutcomeDTO(
+                $agent->getId(),
+                1,
+                new ProtectedModeRequestOutcome(DeliveryOutcome::Done),
+            )));
+            // The final answer was read, but its freeze RT has not been applied locally.
+            socket_write($daemonEnd, WorkerDaemonClient::encodeLine(new ProtectedModeRequestOutcomeDTO(
+                $agent->getId(),
+                3,
+                new ProtectedModeRequestOutcome(DeliveryOutcome::Done, freezeId: 'stopping-round'),
+            )));
+            socket_close($daemonEnd);
+            array_pop($this->daemonEnds);
+            $client->read();
+            $client->read();
+
+            $worker->loseMaster();
+            self::assertSame(
+                [
+                    DeliveryOutcome::Done, DeliveryOutcome::Unknown, DeliveryOutcome::Unknown,
+                    DeliveryOutcome::NotDelivered, DeliveryOutcome::NotDelivered,
+                ],
+                $agent->outcomes,
+            );
+        } finally {
+            Hilos::$sr = $previousRouter;
+            Hilos::$cluster = $previousCluster;
+        }
+    }
+
+    public function testAnImmediateOutcomeOnlyReachesTheExactRequestOnce(): void
+    {
+        $previousRouter = Hilos::$sr;
+        try {
+            $worker = new ProtectedModeLossWorker(1);
+            $agent = $worker->hostInitiator();
+            $worker->useClient(new ProtectedModeImmediateWorkerClient($worker, $agent->getId()));
+            $agent->disable();
+            $worker->dispatchRequests();
+
+            self::assertSame([DeliveryOutcome::Done], $agent->outcomes);
+            $replacement = $worker->hostInitiator();
+            $worker->handleDaemonMessage(new ProtectedModeRequestOutcomeDTO(
+                $agent->getId(),
+                1,
+                new ProtectedModeRequestOutcome(DeliveryOutcome::Done),
+            ));
+            self::assertSame([], $replacement->outcomes);
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     public function testWriteAfterLossIsNoOp(): void
@@ -235,5 +324,94 @@ final class WorkerDaemonClientConnectionLossTestClient extends WorkerDaemonClien
     public function currentState(): DaemonConnectionState
     {
         return $this->state;
+    }
+}
+
+final class ProtectedModeLossWorker extends WorkerManager
+{
+    protected function createSignalRouter(): SignalRouter
+    {
+        return new SignalRouter();
+    }
+
+    protected function createAgentManager(): AgentManager
+    {
+        return new class extends AgentManager {
+            protected function createAgent(string $agentType, ?string $agentIndex): AgentInterface
+            {
+                return new ProtectedModeLossInitiator();
+            }
+        };
+    }
+
+    public function useClient(WorkerDaemonClient $client): void
+    {
+        $this->daemonClient = $client;
+    }
+
+    public function hostInitiator(): ProtectedModeLossInitiator
+    {
+        $agent = new ProtectedModeLossInitiator();
+        $this->agentManager->addAgent($agent->getId(), $agent);
+        return $agent;
+    }
+
+    public function dispatchRequests(): void
+    {
+        new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($this);
+    }
+
+    public function loseMaster(): void
+    {
+        $this->checkDaemonLiveness(microtime(true));
+    }
+}
+
+final class ProtectedModeLossInitiator extends AbstractAgent
+{
+    public const string AGENT_TYPE = 'protected-mode-loss';
+
+    /** @var list<DeliveryOutcome> */
+    public array $outcomes = [];
+
+    public function onStop(): void
+    {
+    }
+
+    public function enable(): void
+    {
+        $this->requestProtectedModeEnable('restore', 'accept-loss', null, onOutcome: function (ProtectedModeRequestOutcome $outcome): void {
+            $this->outcomes[] = $outcome->outcome;
+        });
+    }
+
+    public function disable(): void
+    {
+        $this->requestProtectedModeDisable(onOutcome: function (ProtectedModeRequestOutcome $outcome): void {
+            $this->outcomes[] = $outcome->outcome;
+        });
+    }
+}
+
+final class ProtectedModeImmediateWorkerClient extends WorkerDaemonClient
+{
+    public function __construct(private readonly WorkerManager $worker, private readonly string $agentId)
+    {
+    }
+
+    public function isConnected(): bool
+    {
+        return true;
+    }
+
+    public function sendProtectedModeRequest(WorkerProtectedModeRequestDTO $request): void
+    {
+        $frame = new ProtectedModeRequestOutcomeDTO(
+            $this->agentId,
+            $request->requestId,
+            new ProtectedModeRequestOutcome(DeliveryOutcome::Done),
+        );
+        $this->worker->handleDaemonMessage($frame);
+        $this->worker->handleDaemonMessage($frame);
     }
 }

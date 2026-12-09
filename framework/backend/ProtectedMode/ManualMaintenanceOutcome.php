@@ -4,11 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Hilos\Socket\DeliveryOutcome;
+
 /**
  * Result of one index-agent manual maintenance request after its protected-mode wait.
  *
- * A timed-out request is unconfirmed: the daemon may still apply it after this agent
- * has forgotten the waiter. The clear pass exists only on a confirmed mint result.
+ * A lost transport outcome or an elapsed operator wait leaves the effect unconfirmed.
+ * The clear pass exists only on a confirmed mint result.
  */
 final readonly class ManualMaintenanceOutcome
 {
@@ -44,7 +46,22 @@ final readonly class ManualMaintenanceOutcome
     }
 
     /**
-     * @param string $reason What the agent could not confirm before its wait expired
+     * @param ProtectedModeRequestOutcome $outcome Unsuccessful outcome of the exact request
+     * @param ?string $phase Last local phase
+     * @return self Result for the operator
+     */
+    public static function fromFailedRequest(ProtectedModeRequestOutcome $outcome, ?string $phase): self
+    {
+        return match ($outcome->outcome) {
+            DeliveryOutcome::Unknown => self::unconfirmed('the maintenance mode may already have changed', $phase),
+            DeliveryOutcome::NotDelivered => self::refused('the maintenance request was not delivered'),
+            DeliveryOutcome::Expired => self::refused('the maintenance request expired before the recipient could act'),
+            default => self::refused(ProtectedModeRefusalCopy::forOutcome($outcome)),
+        };
+    }
+
+    /**
+     * @param string $reason What the agent could not confirm
      * @param ?string $phase Last phase observed on the local runtime row
      * @return self Unconfirmed result
      */

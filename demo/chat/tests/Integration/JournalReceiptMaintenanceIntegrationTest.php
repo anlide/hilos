@@ -74,6 +74,10 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Log\LogAggregatorAgent;
 use Hilos\Log\LogStoreAgent;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
@@ -121,6 +125,7 @@ final class JournalReceiptMaintenanceIntegrationTest extends IntegrationTestCase
     private ?BackupAgent $backup = null;
     private string $directory;
     private int $writeCount = 0;
+    private bool $protectedModeRuntimeMounted = false;
 
     private ?string $recipientSettingKey = null;
 
@@ -191,6 +196,12 @@ PHP);
                     self::setProperty($this->backup, 'shipProcess', null);
                     self::setProperty($this->backup, 'pendingScope', null);
                     $this->underAgent($this->backup, fn () => $this->backup->onStop());
+                }
+            },
+            function (): void {
+                if ($this->protectedModeRuntimeMounted) {
+                    Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::create());
+                    $this->protectedModeRuntimeMounted = false;
                 }
             },
             function (): void {
@@ -804,7 +815,33 @@ PHP);
         $this->fireBackup(false);
         self::assertNull(self::property($agent, 'cronReceiptId'));
         self::assertNull(self::property($agent, 'childProcess'));
-        $this->underAgent($agent, fn () => $agent->onProtectedModeReady());
+        $enable = null;
+        while (($signal = $this->router->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof ProtectedModeEnableSignalData) {
+                self::assertNull($enable);
+                $enable = $signal->data;
+            }
+        }
+        self::assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
+        $request = $agent->takeProtectedModeRequest($enable);
+        self::assertNotNull($request);
+        $this->protectedModeRuntimeMounted = true;
+        Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
+            StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVE,
+            StateProtectedModeRuntime::entryMode => $enable->entryMode,
+            StateProtectedModeRuntime::operation => $enable->operation,
+            StateProtectedModeRuntime::freezeAttemptId => $enable->freezeAttemptId,
+            StateProtectedModeRuntime::initiatorAgentType => $enable->initiatorAgentType,
+            StateProtectedModeRuntime::initiatorAgentIndex => $enable->initiatorAgentIndex,
+            StateProtectedModeRuntime::initiatorNodeId => $enable->initiatorNodeId,
+            StateProtectedModeRuntime::passHashes => [],
+            StateProtectedModeRuntime::admittedSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
+            StateProtectedModeRuntime::enteredFromBrowser => false,
+        ]));
+        $agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
         self::assertSame(BackupRunKind::RESTORE, self::property($agent, 'runKind'));
         self::assertInstanceOf(Process::class, self::property($agent, 'childProcess'));
         $this->replaceChild(function (): void {
@@ -819,9 +856,6 @@ PHP);
         self::assertSame(1, $this->logCount($id));
         self::assertNull(self::property($agent, 'cronReceiptId'));
         $this->assertClear();
-        // The harmless fixture imported nothing, so finish through the pre-import refusal path.
-        self::setProperty($agent, 'childProcess', null);
-        $this->underAgent($agent, fn () => $agent->onProtectedModeRefused('fixture canceled before import'));
     }
 
     /** @param bool $daemon Schedule entrance when the optional journal connection is absent */

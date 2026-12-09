@@ -565,9 +565,9 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->fleetItem('w2')->actions->finish([HilosProbeFleetStatus::jobsDone => 30]);
         $this->fleetItem('w1')->actions->finish([HilosProbeFleetStatus::jobsDone => 40]);
         $this->assertSame(1, RtOrdinaryAdmission::owedRemovals());
-        $this->fleetItem('w1')->actions->patchWithSync([HilosProbeFleetStatus::jobsDone => 50]);
-        $this->assertSame(0, RtOrdinaryAdmission::owedRemovals(), 'A later ordinary write supersedes the owed transition');
         $room = true;
+        $this->fleetItem('w1')->actions->patchWithSync([HilosProbeFleetStatus::jobsDone => 50]);
+        $this->assertSame(0, RtOrdinaryAdmission::owedRemovals(), 'The new write supersedes the debt before its settlement retries the FIFO');
         RtOrdinaryAdmission::handOnCommitted();
         $this->assertSame(50, $this->fleet()->get('w1')?->jobsDone, 'The last value wins');
     }

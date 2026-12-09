@@ -86,6 +86,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Exception\Process\CouldNotStartException;
 use Hilos\Core\Exception\Process\FailedToClosePipeException;
 use Hilos\Core\Exception\Process\FailedToGetStatusException;
 use Hilos\Core\Exception\Process\FailedToReadStdOutException;
@@ -94,6 +95,7 @@ use Hilos\Core\Exception\Process\FailedToTerminateProcessException;
 use Hilos\Core\Exception\Process\FailedToWriteStdInException;
 use Hilos\Core\Exception\ProcessException;
 use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\ChangeLog\JournalReceiptData;
@@ -105,6 +107,7 @@ use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\RtStaleness;
 use Hilos\Core\Daemon\Cron\CronRule;
 use Hilos\Core\Daemon\Cron\Exception\CronRuleNameException;
 use Hilos\Core\Execution\Exception\FramePopOrderException;
@@ -123,6 +126,9 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
+use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\State\Item\BackupHistory as StateBackupHistory;
 use Hilos\Runtime\State\Item\BackupRuntime as StateBackupRuntime;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
@@ -132,9 +138,11 @@ use Hilos\Runtime\View\Actions\Item\RestoreRuntimeActions;
 use Hilos\Runtime\View\Collection\BackupHistories;
 use Hilos\Runtime\View\Item\BackupHistory;
 use Hilos\Runtime\View\Item\BackupRuntime;
+use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Utils\Helpers\RandomHelper;
@@ -169,9 +177,9 @@ use Throwable;
  * command channel ({@see handleRestoreRequest()}) and the backup page asks over an agent signal
  * ({@see handleRestoreSignal()}, HIL-276) - both through the one admission
  * ({@see admitRestore()}); the agent freezes the node through
- * protected mode, spawns the `backup:restore-run` child once the freeze is ready
- * ({@see onProtectedModeReady()}), polls it under {@see EnvConstants::BACKUP_RESTORE_TIMEOUT},
- * and lifts the freeze when the run ends ({@see finishRestore()}). Create and restore share
+ * protected mode, spawns the `backup:restore-run` child on that attempt's confirmed readiness
+ * ({@see handleRestoreFreezeOutcome()}), then polls it under {@see EnvConstants::BACKUP_RESTORE_TIMEOUT}.
+ * After the child, the re-hydration barrier precedes verification and operator release. Create and restore share
  * the one child slot, so the monopoly lock keeps them mutually exclusive by construction;
  * {@see BackupRunKind} routes the poll's finish.
  *
@@ -314,6 +322,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private const int RESTORE_FREEZE_WAIT_SECONDS = 60;
 
+    /** Bytes of entropy distinguishing repeated restores of the same archive. */
+    private const int RESTORE_FREEZE_ATTEMPT_BYTES = 16;
+
     /**
      * @var string Where the "your backup is ready" card leads (HIL-768)
      *
@@ -452,6 +463,15 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
 
     /** Id of a restore accepted but not yet spawned (waiting for the freeze), or null. */
     private ?string $pendingRestoreId = null;
+
+    /** Attempt entitled to start the child on a valid ready outcome, or null once that right ends. */
+    private ?string $pendingRestoreFreezeAttemptId = null;
+
+    /**
+     * @var array<string, string> Archive ID by closed attempt whose freeze may still appear.
+     *     Only this instance can act on its waits. The master-owned RT row carries the shared evidence.
+     */
+    private array $restoreFreezeCleanup = [];
 
     /** Scope of the accepted restore, or null when none is pending. */
     private ?BackupScope $pendingRestoreScope = null;
@@ -629,6 +649,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private RestoreReleaseGate $restoreReleaseGate;
 
+    /** @var ?Closure(?ProtectedModeRequestOutcome):void Original release waiting for restored logins */
+    private ?Closure $heldProtectedModeRelease = null;
+
     /**
      * Cluster node this agent runs on, learned on start; null on an installation without clustering.
      * Storage is a local directory, so every index row a scan here writes lies on this node's disk.
@@ -754,6 +777,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 $this->finishCronAttempt();
             }
         }
+        $this->observeRestoreFreezeCleanup();
         // A queued manual CREATE starts after the finished cron part restored the connection.
         if (!$this->runSlotTaken() && !$this->restoreEngaged()) {
             $this->drainPendingCreate();
@@ -798,13 +822,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /**
      * Kills any in-flight child and clears the runtime flag on shutdown.
      *
-     * A restore engaged at this moment is finished as failed, so a monitor still polling learns
-     * how the run ended, and its freeze is moved on through the one finalizer.
+     * The monitor learns whether the restore stopped before the import or while the database
+     * could already have been replaced. Any remaining freeze is left for the operator.
      *
-     * **It is not lifted, and that is the point of HIL-481:** a restore that died halfway is the
-     * last thing allowed to reopen a half-written database by itself. The node is left closed
-     * for a human to look at, which also means a stop that lands before the freeze even
-     * completed leaves it frozen where it stood - the verify is fail-closed on the active phase.
      * {@see CliCommands::PROTECTED_MODE_OPEN} is the way out of every such phase, and the same
      * agent type answers it after a restart, because the row records an identity rather than an
      * instance.
@@ -815,6 +835,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     public function onStop(): void
     {
+        $this->restoreFreezeCleanup = [];
         try {
             if ($this->childProcess !== null) {
                 JournalReceiptScope::runPart($this->cronReceiptId, $this->getId(), fn () => $this->childProcess->halt());
@@ -838,20 +859,11 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 // second time would re-announce the swap and overwrite what the child actually did
                 // with "stopped during restore".
                 if (!$this->awaitingRehydrate()) {
-                    // A restore admitted but not yet spawned holds the freeze under its pending id
-                    // alone, so the finalizer is given that id the same way expireStalePendingRestore()
-                    // gives it: without one it refuses to run, and the node stays frozen with nobody
-                    // left to lift it.
-                    $this->currentBackupId ??= $this->pendingRestoreId;
-                    // Through the one finalizer, so a stopping agent records the outcome and lifts
-                    // the freeze exactly like any other failed run. Only a child that actually ran
-                    // can have been writing: a restore still waiting for its freeze touched nothing,
-                    // which is the same answer expireStalePendingRestore() gives in that state.
-                    $this->finishRestore(
-                        false,
-                        'backup agent stopped during restore',
-                        databaseTouched: $this->childProcess !== null,
-                    );
+                    if ($this->runKind === BackupRunKind::RESTORE) {
+                        $this->finishRestore(false, 'backup agent stopped during restore', databaseTouched: $this->childProcess !== null);
+                    } else {
+                        $this->finishUnstartedRestore('The backup agent stopped. Check the current maintenance state.');
+                    }
                 }
                 // Whether the barrier was already open or the finalizer just opened it, an agent that
                 // is going away cannot wait for it: settled here as unclosed, so the node stays shut -
@@ -868,6 +880,21 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         } finally {
             $this->cronOrigin = null;
             $this->finishCronAttempt();
+        }
+    }
+
+    /**
+     * @param RtSyncUpdatedSignalData $data Updated runtime item
+     * @param string $source Signal source (unused)
+     * @param string $name Signal name (unused)
+     * @throws HilosException When the operator outcome or local freeze cannot be handled
+     */
+    public function onSignalRtSyncUpdated(RtSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        if ($data->collectionKey === StateProtectedModeRuntime::RT_ITEM) {
+            $this->observeProtectedModeOperatorRuntime();
+            $this->observeProtectedModeTestRuntime();
+            $this->observeRestoreFreezeCleanup();
         }
     }
 
@@ -1512,18 +1539,42 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     /**
      * Parks the freeze-lift while restored logins are still owed and their owner can still answer.
      *
+     * @param ProtectedModeDisableSignalData $request Original release conditions
+     * @param Closure(ProtectedModeRequestOutcome):void $onOutcome Original outcome recipient
+     * @param int $deadlineAtMs Absolute recipient deadline set before the hold
      * @throws InvalidArgumentException When the queued protected-mode release cannot be named
      */
-    protected function requestProtectedModeRelease(): void
-    {
+    protected function requestProtectedModeRelease(
+        ProtectedModeDisableSignalData $request,
+        Closure $onOutcome,
+        int $deadlineAtMs,
+    ): void {
+        if ($this->heldProtectedModeRelease !== null) {
+            $onOutcome(new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+            return;
+        }
+
         if ($this->restoreReleaseGate->holdRelease(
             microtime(true),
             !($this->deferredQueueHandover?->sessionsQueueHasNoOwner() ?? false),
         )) {
+            $this->heldProtectedModeRelease = function (?ProtectedModeRequestOutcome $canceled) use ($request, $onOutcome, $deadlineAtMs): void {
+                if ($canceled !== null) {
+                    $onOutcome($canceled);
+                    return;
+                }
+
+                try {
+                    $this->queueProtectedModeRequest($request, $onOutcome, $deadlineAtMs);
+                } catch (InvalidArgumentException $failure) {
+                    $this->logAgentWarning($failure->getMessage());
+                    $onOutcome(new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+                }
+            };
             return;
         }
 
-        $this->requestProtectedModeDisable();
+        $this->queueProtectedModeRequest($request, $onOutcome, $deadlineAtMs);
     }
 
     /**
@@ -1532,6 +1583,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     protected function withdrawProtectedModeRelease(): void
     {
         $this->restoreReleaseGate->forgetSessionsOwed();
+        $release = $this->heldProtectedModeRelease;
+        $this->heldProtectedModeRelease = null;
+        $release?->__invoke(new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
     }
 
     /**
@@ -1541,9 +1595,12 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      */
     private function releaseProtectedModeIfDue(): void
     {
-        if ($this->restoreReleaseGate->releaseDue(microtime(true))) {
-            $this->requestProtectedModeDisable();
+        if (!$this->restoreReleaseGate->releaseDue(microtime(true))) {
+            return;
         }
+        $release = $this->heldProtectedModeRelease;
+        $this->heldProtectedModeRelease = null;
+        $release?->__invoke(null);
     }
 
     /**
@@ -1568,7 +1625,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      *   may not carry.
      *
      * On accept the restore runtime row starts in {@see RestorePhase::PENDING} and the child is
-     * spawned only once the freeze is ready ({@see onProtectedModeReady()}); the freeze and the
+     * spawned only once the freeze is ready ({@see handleRestoreFreezeOutcome()}); the freeze and the
      * restore both outlive any reply window, which is why acceptance is answered immediately and
      * the outcome is not.
      *
@@ -1615,7 +1672,10 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return 'Cannot restore: missing configuration (' . implode(', ', $missing) . ')';
         }
 
+        $attemptId = RandomHelper::hex(self::RESTORE_FREEZE_ATTEMPT_BYTES);
+        $this->restoreView()?->actions->markRunning($id, $scope, $this->restoreEstimate($id, $scope));
         $this->pendingRestoreId = $id;
+        $this->pendingRestoreFreezeAttemptId = $attemptId;
         $this->pendingRestoreScope = $scope;
         $this->pendingRestoreDecision = $decision;
         $this->pendingRestoreMigrationIndex = $migrationIndex;
@@ -1627,13 +1687,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $histories = $this->historiesView();
         $history = $histories === null ? null : $histories[$id];
         $this->pendingRestoreJournalArchiveOmissions = $history?->scope === $scope->value ? $history->journalArchiveOmissions : [];
-        $this->restoreView()?->actions->markRunning($id, $scope, $this->restoreEstimate($id, $scope));
         $this->reportRestoreProgress();
-        $this->restoreReleaseGate->forgetSessionsOwed();
+        $this->withdrawProtectedModeRelease();
+        $onOutcome = fn (ProtectedModeRequestOutcome $outcome) => $this->handleRestoreFreezeOutcome($attemptId, $outcome);
         if ($initiator === null) {
             // Empty accept key: the initiator is a CLI, not a browser connection, so the freeze
             // has no connection to keep alive on its behalf and no session to recognize either.
-            $this->requestProtectedModeEnable(self::RESTORE_OPERATION, '', null);
+            $this->requestProtectedModeEnable(self::RESTORE_OPERATION, '', null, freezeAttemptId: $attemptId, onOutcome: $onOutcome);
         } else {
             // The browser that asked stays inside through the freeze - protected mode lets its
             // accept key AND its session through - because it is the one being shown the operation.
@@ -1642,6 +1702,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
                 self::RESTORE_OPERATION,
                 $initiator,
                 $this->pendingRestoreInitiatorSessionTokenHash,
+                freezeAttemptId: $attemptId,
+                onOutcome: $onOutcome,
             );
         }
         $this->logAgentInfo("Restore accepted: {$id} (scope={$scope->value}); requesting protected mode");
@@ -1713,8 +1775,18 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
+        $this->sendRestoreProgress($view, $initiator, $this->pendingRestoreInitiatorSessionTokenHash);
+    }
+
+    /**
+     * @param RestoreRuntime $view Applied status of the restore being reported
+     * @param string $initiator Original accept key, used when there is no session hash
+     * @param ?string $sessionTokenHash Original browser session
+     * @throws InvalidArgumentException When the progress signal cannot be named
+     */
+    private function sendRestoreProgress(RestoreRuntime $view, string $initiator, ?string $sessionTokenHash): void
+    {
         $progress = BackupRestoreProgressSignalData::fromRuntime($view);
-        $sessionTokenHash = $this->pendingRestoreInitiatorSessionTokenHash;
         if ($sessionTokenHash === null) {
             // Nothing with a session asked, or its token could not be read at admission (the warning
             // is already in the log): the one socket that asked is all there is to answer.
@@ -2101,123 +2173,128 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         }
     }
 
-    /**
-     * Spawns the restore child once the cluster freeze is ready (HIL-274).
-     *
-     * Reached over the daemon->worker ready relay after {@see handleRestoreRequest()} asked
-     * for the freeze. With no restore pending, ready is offered to the test driver. A duplicate
-     * ready while the child already runs is ignored. Spawn failure finishes the run as failed,
-     * which also lifts the freeze -
-     * the node must never stay frozen for a child that never lived.
-     *
-     * This is also where the live sessions are photographed (HIL-479): the node is frozen, so
-     * the set of connections is final, and the database the sessions live in is still the old
-     * one. A moment later the child starts replacing it. The verifier circle is photographed
-     * already: the worker's ready relay takes it before calling this hook (HIL-1118).
-     *
-     * @throws RtActionsCollectionNameNullException When the restore row's collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this agent is not the row's truth source
-     * @throws HilosException Whatever finishing a restore whose child never started raises
-     * @throws InvalidArgumentException When the failure notice to the initiator cannot be named
-     */
+    /** Receives the legacy enable hook for the test driver. */
     public function onProtectedModeReady(): void
     {
-        if ($this->pendingRestoreId === null) {
-            $this->onProtectedModeTestReady();
+        $this->onProtectedModeTestReady();
+    }
+
+    /**
+     * Receives the legacy refusal hook for the test driver.
+     *
+     * @param string $reason Human-readable operator-facing refusal reason
+     */
+    public function onProtectedModeRefused(string $reason): void
+    {
+        if ($this->protectedModeTestCorrelationId === null) {
+            $this->logAgentWarning("Protected mode refused ('{$reason}') with no test driver waiting");
 
             return;
         }
 
+        $this->onProtectedModeTestRefused($reason);
+    }
+
+    /**
+     * Admits the child only on the matching live attempt's confirmed readiness.
+     *
+     * @param string $attemptId Attempt bound to the exact enable continuation
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of that enable request
+     * @throws FramePopOrderException When a stamped index rescan leaves the execution frame stack imbalanced
+     * @throws HilosException When the restore row, local freeze or its progress cannot be handled
+     * @throws InvalidArgumentException When a restore progress signal cannot be named
+     */
+    private function handleRestoreFreezeOutcome(string $attemptId, ProtectedModeRequestOutcome $outcome): void
+    {
+        if ($this->pendingRestoreFreezeAttemptId !== $attemptId || $this->runKind === BackupRunKind::RESTORE) {
+            return;
+        }
+
+        if ($outcome->outcome !== DeliveryOutcome::Done) {
+            $this->finishUnstartedRestore(
+                ProtectedModeRefusalCopy::forOutcome($outcome),
+                observeFreeze: $outcome->outcome === DeliveryOutcome::Unknown,
+            );
+
+            return;
+        }
+
+        $this->expireStalePendingRestore();
+        if ($this->pendingRestoreFreezeAttemptId !== $attemptId) {
+            return;
+        }
+
+        $freeze = $this->observedRestoreFreeze();
+        if ($freeze?->phase !== StateProtectedModeRuntime::PHASE_ACTIVE
+            || $freeze->freezeAttemptId !== $attemptId || $freeze->freezeId !== $outcome->freezeId) {
+            $this->finishUnstartedRestore('The ready freeze no longer matches this restore. Check the current maintenance state.');
+
+            return;
+        }
+
+        $this->startRestoreImport();
+    }
+
+    /**
+     * Photographs the live sessions while the old database is still mounted and starts the child.
+     *
+     * The worker has already queued the verifier circle photograph for this ready outcome.
+     *
+     * @throws FramePopOrderException When a stamped index rescan leaves the execution frame stack imbalanced
+     * @throws HilosException When updating the restore row or finalizing a failed launch fails
+     * @throws InvalidArgumentException When a restore progress signal cannot be named
+     */
+    private function startRestoreImport(): void
+    {
         $id = $this->pendingRestoreId;
         $scope = $this->pendingRestoreScope;
         $decision = $this->pendingRestoreDecision;
         if ($id === null || $scope === null || $decision === null) {
             return;
         }
-        if ($this->childProcess !== null || $this->awaitingRehydrate()) {
-            // A duplicate ready relay must not spawn a second child over the running one - nor
-            // over one that is already done. The run outlives its child now (HIL-436): between
-            // that child's exit and the barrier's verdict the slot stands free while the restore
-            // is not over, and a child spawned there would replay the archive over the database
-            // the first one just wrote.
-            $this->logAgentWarning("Ignoring duplicate protected-mode ready for restore {$id}");
+
+        try {
+            $args = self::buildRestoreChildArgs(
+                Hilos::$env[EnvConstants::BACKUP_CLI_ENTRY]->string(),
+                $id,
+                $scope,
+                $decision,
+                $this->pendingRestoreMigrationIndex,
+            );
+        } catch (EnvException $failure) {
+            $this->finishUnstartedRestore('Cannot prepare the import. Check the current maintenance state. ' . $failure->getMessage());
 
             return;
         }
 
+        $this->pendingCarryover = $this->captureSessions();
+        $this->expireStalePendingRestore();
+        if ($this->pendingRestoreFreezeAttemptId === null) {
+            return;
+        }
         $this->currentBackupId = $id;
         $this->currentScope = $scope;
         $this->startedAt = microtime(true);
         $this->timeoutSeconds = $this->pendingRestoreTimeout;
         $this->runKind = BackupRunKind::RESTORE;
-        $this->pendingCarryover = $this->captureSessions();
-        // The phase the child opens with, marked before it can say so itself: from here on the
-        // child announces each one on its stdout and {@see consumeChildProgress()} follows along.
-        // A child too old to announce anything therefore reports the truth up to this point
-        // rather than standing in PENDING for the whole run.
-        $this->restoreView()?->actions->markPhase(RestorePhase::VERIFYING);
-        $this->reportRestoreProgress();
 
         try {
-            $this->childProcess = new Process(
-                self::PHP_BINARY,
-                self::buildRestoreChildArgs(
-                    Hilos::$env[EnvConstants::BACKUP_CLI_ENTRY]->string(),
-                    $id,
-                    $scope,
-                    $decision,
-                    $this->pendingRestoreMigrationIndex,
-                ),
-            );
-        } catch (Throwable $e) {
-            // A child that never started wrote nothing.
-            $this->finishRestore(false, 'failed to spawn child: ' . $e->getMessage(), databaseTouched: false);
+            $this->childProcess = new Process(self::PHP_BINARY, $args);
+        } catch (CouldNotStartException $failure) {
+            $this->finishUnstartedRestore('Cannot start the import. Check the current maintenance state. ' . $failure->getMessage());
+
+            return;
+        } catch (Throwable $failure) {
+            // The process may already be running when pipe setup fails.
+            $this->finishRestore(false, 'failed to spawn child: ' . $failure->getMessage(), databaseTouched: true);
 
             return;
         }
 
-        $this->logAgentInfo("Restore started: {$id} (scope={$scope->value})");
-    }
-
-    /**
-     * Answers a refusal delivered for the freeze this agent requested.
-     *
-     * Delivered when protected mode cannot be entered — another operation is active, the freeze
-     * belongs to another agent, no leader exists to coordinate it, or this process holds no
-     * runtime state. The restore fails immediately with the reason rather than waiting out the
-     * freeze timeout, while the node's phase and freeze state are left untouched.
-     *
-     * @param string $reason Human-readable operator-facing refusal reason
-     * @throws DatabaseException When recording the failure or re-reading state fails
-     * @throws LogicException When the database handler state is inconsistent
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this agent is not the row's truth source
-     * @throws HilosException Whatever finishing a restore raises
-     * @throws InvalidArgumentException When the failure notice to the initiator cannot be named
-     */
-    public function onProtectedModeRefused(string $reason): void
-    {
-        if ($this->pendingRestoreId === null) {
-            if ($this->protectedModeTestCorrelationId === null) {
-                $this->logAgentWarning("Protected mode refused ('{$reason}') but no restore is pending");
-
-                return;
-            }
-
-            $this->onProtectedModeTestRefused($reason);
-
-            return;
-        }
-
-        $this->currentBackupId = $this->pendingRestoreId;
-        $this->startedAt = $this->pendingRestoreSince;
-        $this->runKind = BackupRunKind::RESTORE;
-        $this->finishRestore(
-            false,
-            $reason,
-            // Nothing was ever spawned, so nothing can have been written.
-            databaseTouched: false,
-        );
+        $this->pendingRestoreFreezeAttemptId = null;
+        $this->restoreView()?->actions->markPhase(RestorePhase::VERIFYING);
+        $this->reportRestoreProgress();
+        $this->logAgentInfo("Restore {$id} (scope={$scope->value}) started");
     }
 
     /**
@@ -3684,15 +3761,13 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
-     * Expires a restore that was admitted but whose freeze never became ready.
+     * Ends the local launch wait. The original delivery outcome belongs to its transport.
      *
-     * A freeze request that cannot enter is answered with a refusal ({@see onProtectedModeRefused()}),
-     * so this timeout is no longer the primary rejection path — it stands as a safety net against
-     * a lost frame or a dead coordinator. Left alone, the pending state would suppress the schedule
-     * and refuse every create and restore until an agent restart, while the CLI monitor polls a
-     * PENDING row forever. Expiring finishes the run as failed through the one finalizer, which also
-     * sends the disable — a no-op warning on a node that never froze, the needed lift on one that
-     * froze after the deadline.
+     * Any release after this point requires a separate observation of the attempt's live freeze.
+     *
+     * @throws FramePopOrderException When a stamped index rescan leaves the execution frame stack imbalanced
+     * @throws HilosException When finalizing the unstarted restore fails
+     * @throws InvalidArgumentException When a restore progress signal cannot be named
      */
     private function expireStalePendingRestore(): void
     {
@@ -3703,15 +3778,90 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             return;
         }
 
-        $this->currentBackupId = $this->pendingRestoreId;
-        $this->startedAt = $this->pendingRestoreSince;
-        $this->runKind = BackupRunKind::RESTORE;
-        $this->finishRestore(
-            false,
-            'the node did not freeze in time, nothing was restored',
-            // Nothing was ever spawned, so nothing can have been written.
-            databaseTouched: false,
+        $this->finishUnstartedRestore(
+            'The restore launch deadline elapsed. Check the current maintenance state.',
+            observeFreeze: true,
         );
+    }
+
+    /**
+     * @return ?ProtectedModeRuntime This agent's installed full freeze, or null without evidence from the local master
+     * @throws HilosException When the cluster mode or node identity cannot be read
+     */
+    private function observedRestoreFreeze(): ?ProtectedModeRuntime
+    {
+        $freeze = Hilos::$rt?->hilosProtectedModeRuntime;
+        if ($freeze === null || RtStaleness::staleSince(StateProtectedModeRuntime::RT_ITEM, $freeze->getId()) !== null
+            || $freeze->operation !== self::RESTORE_OPERATION || $freeze->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE
+            || !in_array($freeze->phase, [StateProtectedModeRuntime::PHASE_ACTIVATING, StateProtectedModeRuntime::PHASE_ACTIVE], true)
+            || !$this->isProtectedModeOperatorInitiator($freeze)) {
+            return null;
+        }
+
+        $cluster = Hilos::$cluster;
+        if ($cluster !== null && $cluster->isEnabled()) {
+            return $freeze->freezeId !== null && $freeze->freezeId !== ''
+                && $freeze->initiatorNodeId === $cluster->identity()->nodeId ? $freeze : null;
+        }
+
+        return $freeze->initiatorNodeId === null && $freeze->freezeId === null ? $freeze : null;
+    }
+
+    /**
+     * Sends one conditional release when the local master shows a closed restore's own freeze.
+     *
+     * The end of the launch wait, RT publications and ticks can each find the first fresh proof.
+     * A disk-restored row cannot match a new instance's freshly minted attempt.
+     * A disconnected worker stops with its observation; nobody resumes it from RT or disk.
+     *
+     * @throws HilosException When the cluster mode or node identity cannot be read
+     */
+    private function observeRestoreFreezeCleanup(): void
+    {
+        if ($this->restoreFreezeCleanup === []) {
+            return;
+        }
+        $freeze = $this->observedRestoreFreeze();
+        $attemptId = $freeze?->freezeAttemptId;
+        if ($attemptId === null || !isset($this->restoreFreezeCleanup[$attemptId])) {
+            return;
+        }
+
+        $id = $this->restoreFreezeCleanup[$attemptId];
+        unset($this->restoreFreezeCleanup[$attemptId]);
+        try {
+            $this->requestProtectedModeDisable(
+                expectedFreezeAttemptId: $attemptId,
+                expectedFreezeId: $freeze->freezeId,
+                releaseMode: ProtectedModeDisableSignalData::RELEASE_ATTEMPT,
+                onOutcome: fn (ProtectedModeRequestOutcome $outcome) => $this->reportRestoreFreezeRelease($id, $attemptId, $outcome),
+            );
+        } catch (InvalidArgumentException $failure) {
+            $this->logAgentWarning(
+                "Restore {$id} (attempt {$attemptId}): check the current maintenance state. " . $failure->getMessage(),
+            );
+        }
+    }
+
+    /**
+     * Records the release independently of the import result and of the current restore slot.
+     *
+     * @param string $id Archive of the closed restore
+     * @param string $attemptId Exact restore attempt that requested release
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of the release request
+     */
+    private function reportRestoreFreezeRelease(string $id, string $attemptId, ProtectedModeRequestOutcome $outcome): void
+    {
+        if ($outcome->outcome === DeliveryOutcome::Done) {
+            $this->logAgentInfo("Restore {$id} (attempt {$attemptId}): maintenance release accepted");
+
+            return;
+        }
+
+        $detail = $outcome->outcome === DeliveryOutcome::Unknown
+            ? 'The maintenance release may have taken effect. Check the current maintenance state.'
+            : 'Check the current maintenance state. ' . ProtectedModeRefusalCopy::forOutcome($outcome);
+        $this->logAgentWarning("Restore {$id} (attempt {$attemptId}): {$detail}");
     }
 
     /**
@@ -3945,6 +4095,48 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
     }
 
     /**
+     * Records a terminal restore failure before a child could touch the database.
+     *
+     * @param string $reason Why the import did not start
+     * @param bool $observeFreeze Whether this attempt may still need a separate conditional release
+     * @throws FramePopOrderException When a stamped index rescan leaves the execution frame stack imbalanced
+     * @throws HilosException When the restore row or its notification cannot be handled
+     * @throws InvalidArgumentException When a restore progress signal cannot be named
+     */
+    private function finishUnstartedRestore(string $reason, bool $observeFreeze = false): void
+    {
+        $id = $this->pendingRestoreId;
+        $attemptId = $this->pendingRestoreFreezeAttemptId;
+        $this->pendingRestoreFreezeAttemptId = null;
+        if ($id === null) {
+            return;
+        }
+        if ($observeFreeze && $attemptId !== null) {
+            $this->restoreFreezeCleanup[$attemptId] = $id;
+        }
+
+        $detail = BackupConstants::RESTORE_IMPORT_NOT_STARTED . ' ' . $reason;
+        $this->logAgentError($attemptId === null ? "Restore {$id}: {$detail}" : "Restore {$id} (attempt {$attemptId}): {$detail}");
+        $this->currentScope = $this->pendingRestoreScope;
+        try {
+            // Admission initialized databaseTouched to false. Only the child path can change it.
+            $view = $this->restoreView();
+            $initiator = $this->pendingRestoreInitiator;
+            $sessionTokenHash = $this->pendingRestoreInitiatorSessionTokenHash;
+            $view?->actions->finish(BackupStatus::ERROR, $detail, $initiator === null
+                ? null : fn () => $this->sendRestoreProgress($view, $initiator, $sessionTokenHash));
+            $this->reportProtectedModeProgress();
+            $this->announceRestoreOutcome($id, false, [], $detail);
+        } finally {
+            $this->resetRun();
+        }
+        if ($observeFreeze) {
+            $this->observeRestoreFreezeCleanup();
+        }
+        $this->drainPendingCreate();
+    }
+
+    /**
      * Finishes a restore once every process has answered the re-hydrate announcement, or stopped.
      *
      * The half of {@see finishRestore()} that runs after the barrier, and the terminal outcome is
@@ -4031,6 +4223,8 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * that did not close it lands anyway, waiting in the queue until a human opens the node,
      * because that is the only trace the administrators will ever get.
      *
+     * A restore stopped before the import uses the current database and supplies its own detail.
+     *
      * The state it needs is still in memory and is gone one statement later ({@see resetRun()}),
      * which is what fixes this call's position rather than taste.
      *
@@ -4042,8 +4236,9 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
      * @param string $id Backup id that was replayed
      * @param bool $complete Whether every process confirmed re-reading the replaced database
      * @param list<string> $problems Processes that failed to re-read or never answered
+     * @param ?string $unstartedDetail Failure before import, when there was no barrier to report
      */
-    private function announceRestoreOutcome(string $id, bool $complete, array $problems): void
+    private function announceRestoreOutcome(string $id, bool $complete, array $problems, ?string $unstartedDetail = null): void
     {
         $scope = $this->currentScope;
         if ($scope === null) {
@@ -4059,7 +4254,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
             $id,
             $scope,
             $this->rehydrateChildSucceeded && $complete,
-            $this->restoreFailureDetail($complete, $problems),
+            $unstartedDetail ?? $this->restoreFailureDetail($complete, $problems),
             UtcMoment::format(new DateTimeImmutable('@' . (int)$this->pendingRestoreSince)),
             $this->restoreElapsedSeconds(),
             $complete,
@@ -4578,6 +4773,7 @@ final class BackupAgent extends AbstractAgent implements DeferredQueueHandoverSi
         $this->startedAt = 0.0;
         $this->timeoutSeconds = 0.0;
         $this->pendingRestoreId = null;
+        $this->pendingRestoreFreezeAttemptId = null;
         $this->pendingRestoreScope = null;
         $this->pendingRestoreDecision = null;
         $this->pendingRestoreMigrationIndex = null;

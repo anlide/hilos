@@ -35,6 +35,7 @@ use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\Pages\Maintenance\DTO\MaintenanceDisableActionDTO;
 use Hilos\ProtectedMode\DTO\ManualMaintenanceDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
@@ -47,6 +48,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Collection\HilosClusterNodesActions;
 use Hilos\Runtime\View\Collection\HilosClusterNodes;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
@@ -139,6 +141,9 @@ final class HilosMaintenanceDisableActionTest extends TestCase
         $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'A manual state and page response do not ack the action');
 
         $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
+        $this->agent->onTick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Local inactive still needs confirmation of this disable');
+        $this->confirmProtectedModeDisable($exit);
         $this->agent->onTick();
         $this->deliverDone();
         $ack = $this->nextBrowserAnswer(SignalConstants::ACTION_SUCCESS);
@@ -247,8 +252,12 @@ final class HilosMaintenanceDisableActionTest extends TestCase
         }
         $this->dispatch();
         $this->deliverAsk();
-        $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE);
+        $exit = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE)->data;
+        $this->assertInstanceOf(ProtectedModeDisableSignalData::class, $exit);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        $this->confirmProtectedModeDisable($exit);
+        $this->agent->onTick();
+        $this->assertNull(Hilos::$sr->getNextQueuedSignal(), 'Confirmation still needs the local inactive state');
         $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
         $this->agent->onTick();
         $this->deliverDone();
@@ -419,6 +428,15 @@ final class HilosMaintenanceDisableActionTest extends TestCase
         $this->agent->onSignalAgent($envelope, SignalSource::describe($signal->signalSource), $signal->signalName->getName());
 
         return $envelope->data;
+    }
+
+    /** @param ProtectedModeDisableSignalData $disable Exact payload queued by the agent */
+    private function confirmProtectedModeDisable(ProtectedModeDisableSignalData $disable): void
+    {
+        $request = $this->agent->takeProtectedModeRequest($disable);
+        $this->assertNotNull($request);
+        $this->assertNotNull($request->onOutcome);
+        $this->agent->deliverProtectedModeOutcome($request, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
     }
 
     private function deliverDone(): void

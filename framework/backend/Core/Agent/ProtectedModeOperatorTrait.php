@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Agent;
 
+use Closure;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Core\Action\ActionRefusal;
@@ -14,15 +15,22 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
+use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
+use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
+use Hilos\ProtectedMode\ProtectedModeReleaseConfirmation;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Socket\Client\CommandClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Helpers\RandomHelper;
+use Hilos\Utils\Helpers\TimeHelper;
 use Random\RandomException;
 
 /**
@@ -119,6 +127,8 @@ trait ProtectedModeOperatorTrait
 
     /** @var string Phase whose arrival answers the awaited command; empty while a pass is awaited */
     private string $protectedModeOperatorAwaitedPhase = '';
+
+    private ?ProtectedModeReleaseConfirmation $protectedModeOperatorRelease = null;
 
     /** @var string Hash whose arrival on the row answers an awaited pass; empty otherwise */
     private string $protectedModeOperatorPassHash = '';
@@ -275,9 +285,8 @@ trait ProtectedModeOperatorTrait
      * Idle is both addressees empty. The one in flight is copied and cleared before the reply, so a
      * hash or a phase that lands late cannot close the next wait.
      *
-     * The carrier calls this from its own onTick. There is no ready relay to answer from here -
-     * all three outcomes are observed as this node's row changing, which is also exactly the
-     * moment the operator may act on the result.
+     * The carrier calls this from its own onTick. Opening also needs the accepted outcome of
+     * the original release before a local transition can answer the operator.
      *
      * @throws InvalidFormatException When the browser outcome frame cannot be built
      */
@@ -290,7 +299,14 @@ trait ProtectedModeOperatorTrait
         $freeze = $this->protectedModeOperatorRow();
         $phase = $freeze?->phase ?? StateProtectedModeRuntime::PHASE_INACTIVE;
 
-        if ($this->protectedModeOperatorPassHash !== '') {
+        $waitExpired = (microtime(true) - $this->protectedModeOperatorSince) >= CommandChannelWindows::AGENT_WAIT_SECONDS;
+        if ($this->protectedModeOperatorRelease !== null) {
+            $release = $this->protectedModeOperatorRelease;
+            $this->observeProtectedModeOperatorRuntime();
+            if ($release !== $this->protectedModeOperatorRelease) {
+                return;
+            }
+        } elseif ($this->protectedModeOperatorPassHash !== '') {
             if ($freeze !== null && in_array($this->protectedModeOperatorPassHash, $freeze->passHashes, true)) {
                 $this->answerProtectedModeOperator($phase, $this->protectedModeOperatorPass);
 
@@ -302,29 +318,46 @@ trait ProtectedModeOperatorTrait
             return;
         }
 
-        if ((microtime(true) - $this->protectedModeOperatorSince) < CommandChannelWindows::AGENT_WAIT_SECONDS) {
+        if (!$waitExpired) {
             return;
         }
 
-        $correlationId = $this->protectedModeOperatorCorrelationId;
-        $attemptId = $this->protectedModeOperatorAttemptId;
-        $ask = $this->protectedModeOperatorAsk;
         $expired = $this->protectedModeOperatorPassHash !== ''
             ? $this->passWaitExpiredReason($phase)
             : $this->phaseWaitExpiredReason($phase);
-        $this->clearProtectedModeOperator();
-        $this->replyProtectedModeRefusal($correlationId, $ask, $expired, $attemptId);
+        $this->finishProtectedModeOperatorRefusal($expired);
+    }
+
+    /** Joins the release outcome and the local phase as soon as the last fact arrives. */
+    protected function observeProtectedModeOperatorRuntime(): void
+    {
+        $freeze = $this->protectedModeOperatorRow();
+        $this->protectedModeOperatorRelease?->observe($freeze);
+        if ($this->protectedModeOperatorRelease?->confirmsOpening($freeze)
+            && (microtime(true) - $this->protectedModeOperatorSince) < CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            try {
+                $this->answerProtectedModeOperator(StateProtectedModeRuntime::PHASE_INACTIVE, null);
+            } catch (InvalidFormatException $failure) {
+                $this->logAgentWarning('Cannot report the confirmed opening: ' . $failure->getMessage());
+            }
+        }
     }
 
     /**
      * Asks for the freeze to lift. A carrier that owes restored logins may hold the request
      * and must send it later itself; the default sends it now.
      *
+     * @param ProtectedModeDisableSignalData $request Original release conditions
+     * @param Closure(ProtectedModeRequestOutcome):void $onOutcome Original outcome recipient
+     * @param int $deadlineAtMs Absolute recipient deadline set when the release was requested
      * @throws InvalidArgumentException When the queued protected-mode release cannot be named
      */
-    protected function requestProtectedModeRelease(): void
-    {
-        $this->requestProtectedModeDisable();
+    protected function requestProtectedModeRelease(
+        ProtectedModeDisableSignalData $request,
+        Closure $onOutcome,
+        int $deadlineAtMs,
+    ): void {
+        $this->queueProtectedModeRequest($request, $onOutcome, $deadlineAtMs);
     }
 
     /**
@@ -365,6 +398,10 @@ trait ProtectedModeOperatorTrait
     private function phaseWaitExpiredReason(string $phase): string
     {
         $waited = CommandChannelWindows::AGENT_WAIT_SECONDS;
+        if ($this->protectedModeOperatorRelease !== null) {
+            return "protected mode did not confirm opening within {$waited}s (phase: {$phase})."
+                . ' Check the current maintenance state before trying again.';
+        }
 
         return "protected mode did not reach '{$this->protectedModeOperatorAwaitedPhase}' within {$waited}s (phase: {$phase}) "
             . '— the switch is not undone and goes on by itself; check the protected-mode status before asking again';
@@ -490,7 +527,7 @@ trait ProtectedModeOperatorTrait
         string $unknownName,
     ): void {
         if ($control === MaintenanceRestoreControlSignalData::CONTROL_OPEN) {
-            $this->openProtectedModeForOperator($correlationId, $ask);
+            $this->openProtectedModeForOperator($freeze, $correlationId, $ask);
 
             return;
         }
@@ -589,17 +626,51 @@ trait ProtectedModeOperatorTrait
      * lever that gets a node out of a freeze, and an operator holding a system stuck mid-restore
      * must not be told to reach the verification window first.
      *
+     * @param ProtectedModeRuntime $freeze Local freeze authorized for this release
      * @param ?string $correlationId CLI correlation id, or null when a browser ask is the addressee
      * @param ?MaintenanceRestoreControlSignalData $ask Browser ask, or null when a CLI command is the addressee
-     * @throws InvalidArgumentException When the queued protected-mode release cannot be named
+     * @throws InvalidFormatException When a browser refusal frame cannot be built
      */
     private function openProtectedModeForOperator(
+        ProtectedModeRuntime $freeze,
         ?string $correlationId,
         ?MaintenanceRestoreControlSignalData $ask,
     ): void {
         $this->armProtectedModeOperator($correlationId, $ask, StateProtectedModeRuntime::PHASE_INACTIVE);
+        $release = $this->protectedModeOperatorRelease = new ProtectedModeReleaseConfirmation($freeze);
 
-        $this->requestProtectedModeRelease();
+        try {
+            $this->requestProtectedModeRelease(
+                $this->protectedModeDisableData($release->freezeAttemptId, $release->freezeId),
+                fn (ProtectedModeRequestOutcome $outcome) => $this->handleProtectedModeOperatorRelease($release, $outcome),
+                TimeHelper::nowMs() + ProtectedModeAgentRequest::DEFAULT_DEADLINE_MS,
+            );
+        } catch (InvalidArgumentException $failure) {
+            $this->finishProtectedModeOperatorRefusal('release request failed: ' . $failure->getMessage());
+        }
+    }
+
+    /**
+     * @param ProtectedModeReleaseConfirmation $release Original operator wait
+     * @param ProtectedModeRequestOutcome $outcome Terminal outcome of its release
+     * @throws InvalidFormatException When a browser refusal frame cannot be built
+     */
+    private function handleProtectedModeOperatorRelease(
+        ProtectedModeReleaseConfirmation $release,
+        ProtectedModeRequestOutcome $outcome,
+    ): void {
+        $this->observeProtectedModeRelease($outcome);
+        if ($this->protectedModeOperatorRelease !== $release
+            || (microtime(true) - $this->protectedModeOperatorSince) >= CommandChannelWindows::AGENT_WAIT_SECONDS) {
+            return;
+        }
+
+        if ($outcome->outcome === DeliveryOutcome::Done) {
+            $release->accept();
+            $this->observeProtectedModeOperatorRuntime();
+        } else {
+            $this->finishProtectedModeOperatorRefusal(ProtectedModeRefusalCopy::forOutcome($outcome));
+        }
     }
 
     /**
@@ -716,6 +787,19 @@ trait ProtectedModeOperatorTrait
     }
 
     /**
+     * @param string $reason Why the active operator wait ended without confirmation
+     * @throws InvalidFormatException When the browser refusal frame cannot be built
+     */
+    private function finishProtectedModeOperatorRefusal(string $reason): void
+    {
+        $correlationId = $this->protectedModeOperatorCorrelationId;
+        $attemptId = $this->protectedModeOperatorAttemptId;
+        $ask = $this->protectedModeOperatorAsk;
+        $this->clearProtectedModeOperator();
+        $this->replyProtectedModeRefusal($correlationId, $ask, $reason, $attemptId);
+    }
+
+    /**
      * Refuses whichever addressee this attempt belongs to, without touching the one already armed.
      *
      * @param ?string $correlationId CLI correlation id of this attempt, or null for a browser ask
@@ -777,6 +861,7 @@ trait ProtectedModeOperatorTrait
         $this->protectedModeOperatorAsk = null;
         $this->protectedModeOperatorSince = 0.0;
         $this->protectedModeOperatorAwaitedPhase = '';
+        $this->protectedModeOperatorRelease = null;
         $this->protectedModeOperatorPassHash = '';
         $this->protectedModeOperatorPass = null;
     }

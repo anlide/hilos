@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Core\EventLoop\EventLoop;
@@ -382,13 +383,13 @@ final class FakeFreezeSwitch implements ProtectedModeSwitch
     /** @var ?Closure(ProtectedModeEnableSignalData): void Reentrant external switch effect */
     public ?Closure $afterEnter = null;
 
-    public function requestEnable(ProtectedModeEnableSignalData $data): void
+    public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
         $this->entered[] = $data->operation;
         ($this->afterEnter)?->__invoke($data);
     }
 
-    public function requestDisable(ProtectedModeDisableSignalData $data): void
+    public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
     }
 

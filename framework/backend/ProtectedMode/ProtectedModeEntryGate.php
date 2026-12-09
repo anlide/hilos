@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\ProtectedMode;
 
 use Hilos\Constants\TimeConstants;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -54,6 +57,8 @@ final class ProtectedModeEntryGate
 
     /** @var ?ProtectedModeEnableSignalData Enable held until the roster settles, or null when none is */
     private ?ProtectedModeEnableSignalData $pendingEnable = null;
+
+    private ?PeerRequestReply $pendingReply = null;
 
     /** @var float Monotonic seconds at admission, retained across loop bindings */
     private float $pendingSince = 0.0;
@@ -126,33 +131,37 @@ final class ProtectedModeEntryGate
      *
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
      * @param ?float $now Explicit monotonic admission observation, current clock by default
+     * @param ?PeerRequestReply $reply Original IPC request retained through the hold
      * @throws EventLoopException When the settle deadline cannot be armed or canceled
      */
-    public function requestEnter(ProtectedModeEnableSignalData $data, ?float $now = null): void
+    public function requestEnter(ProtectedModeEnableSignalData $data, ?float $now = null, ?PeerRequestReply $reply = null): void
     {
         $held = $this->pendingEnable;
         if ($held !== null) {
+            $heldReply = $this->pendingReply;
             $this->consumePending();
-            $this->enter($held);
-            $this->enter($data);
+            $this->enter($held, $heldReply);
+            $this->enter($data, $reply);
 
             return;
         }
 
         if ($data->entryMode === ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            $this->enter($data);
+            $this->enter($data, $reply);
 
             return;
         }
 
         $starting = $this->agentsStillStarting();
         if ($starting === []) {
-            $this->enter($data);
+            $this->enter($data, $reply);
 
             return;
         }
 
         $this->pendingEnable = $data;
+        $this->pendingReply = $reply;
+        $reply?->defer();
         $this->pendingSince = $now ?? hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $this->pendingDeadline = $this->pendingSince + self::SETTLE_DEADLINE_SECONDS;
         $this->checkReady = false;
@@ -177,6 +186,7 @@ final class ProtectedModeEntryGate
             return;
         }
 
+        $reply = $this->pendingReply;
         $this->checkReady = false;
         $this->work?->cancel();
         $now ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
@@ -186,7 +196,7 @@ final class ProtectedModeEntryGate
             $this->consumePending();
             Logger::info("Protected mode: the roster settled after {$waitedMs}ms, entering the freeze"
                 . " for '{$held->operation}'");
-            $this->enter($held);
+            $this->enter($held, $reply);
 
             return;
         }
@@ -199,13 +209,14 @@ final class ProtectedModeEntryGate
         $this->consumePending();
         Logger::warning("Protected mode: the roster did not settle in {$waitedMs}ms, entering the freeze"
             . " for '{$held->operation}' on top of: " . implode(', ', $starting));
-        $this->enter($held);
+        $this->enter($held, $reply);
     }
 
     /** @throws EventLoopException When canceling the consumed request's native deadline fails */
     private function consumePending(): void
     {
         $this->pendingEnable = null;
+        $this->pendingReply = null;
         $this->pendingSince = 0.0;
         $this->pendingDeadline = null;
         $this->checkReady = false;
@@ -214,16 +225,26 @@ final class ProtectedModeEntryGate
     }
 
     /**
-     * Hands one enable to this node's freeze switch.
-     *
-     * A node with no switch ignores the request, exactly as it did before this gate stood in
-     * front of it.
-     *
-     * @param ProtectedModeEnableSignalData $data Request to enter with
+     * @param ProtectedModeEnableSignalData $data Held request
+     * @param ?PeerRequestReply $reply Original IPC response with its recipient deadline
      */
-    private function enter(ProtectedModeEnableSignalData $data): void
+    private function enter(ProtectedModeEnableSignalData $data, ?PeerRequestReply $reply): void
     {
-        Hilos::$cluster?->protectedMode()?->requestEnable($data);
+        $deadline = $reply?->deadlineAtMs;
+        if ($deadline !== null && $deadline <= TimeHelper::nowMs()) {
+            $reply->expired();
+            return;
+        }
+        $switch = Hilos::$cluster?->protectedMode();
+        if ($switch === null) {
+            $reply?->refuse(DeliveryRefusalReason::FreezeUnavailable);
+            return;
+        }
+        if ($reply === null) {
+            $switch->requestEnable($data);
+        } else {
+            $reply->handle(static fn (PeerRequestReply $reply) => $switch->requestEnable($data, $deadline, $reply), resume: true);
+        }
     }
 
     /**

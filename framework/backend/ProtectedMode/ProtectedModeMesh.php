@@ -8,14 +8,16 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Random\RandomException;
 use Closure;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
+use Hilos\Cluster\Peer\Topic\FreezeCirclePosition;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 
@@ -90,6 +92,14 @@ interface ProtectedModeMesh
     public function hasPositionedFreezeIntent(PeerNodeSession $held, FreezeIntent $intent): bool;
 
     /**
+     * @param PeerNodeSession $held Exact session of the dependent frame
+     * @param int $term Authority for the dependent frame
+     * @param string $generation Round for which the photograph is needed
+     * @return ?FreezeCirclePosition Preceding obligation and position, if owed or offered to this session
+     */
+    public function freezeCirclePosition(PeerNodeSession $held, int $term, string $generation): ?FreezeCirclePosition;
+
+    /**
      * Finds the agent using the same placement lookup as signal routing.
      *
      * @param string $agentType Initiator agent type
@@ -100,53 +110,37 @@ interface ProtectedModeMesh
     public function locateAgent(string $agentType, ?int $agentIndex): AgentLocation;
 
     /**
-     * Forwards this initiator node's freeze request to the leader.
-     *
-     * @param PeerNodeSession $held Exact working session of the leader
-     * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the freeze protects
-     * @return PeerSendAdmission Whether the session took responsibility for the enable
+     * @param PeerNodeSession $held Exact working session of the current leader
+     * @param int $term Authority seen when the initiator opened the request
+     * @param ProtectedModeEnableSignalData $data Initiator identity and operation
+     * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
+     * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
      */
-    public function sendEnable(PeerNodeSession $held, ProtectedModeEnableSignalData $data): PeerSendAdmission;
+    public function sendEnable(
+        PeerNodeSession $held, int $term, ProtectedModeEnableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,
+    ): void;
 
     /**
-     * Forwards this initiator node's release request to the leader.
-     *
-     * @param string $leaderNodeId Node id of the current leader
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
+     * @param PeerNodeSession $held Exact working session of the current leader
+     * @param int $term Authority seen when the initiator opened the request
+     * @param ProtectedModeDisableSignalData $data Initiator identity and release condition
+     * @param Closure(PeerRequestOutcome): void $onOutcome Completion on the initiator master
+     * @param ?int $deadlineAtMs Absolute upper bound supplied by the initiator
      */
-    public function sendDisable(string $leaderNodeId, string $agentType, ?int $agentIndex): void;
-
-    /**
-     * Signals the initiator that every node has quiesced and its operation may proceed.
-     *
-     * @param PeerNodeSession $held Exact session of the node where the initiator runs
-     * @param Closure(): bool $isCurrent Admission guard for the current decision
-     */
-    public function sendReady(PeerNodeSession $held, Closure $isCurrent): void;
-
-    /**
-     * Signals the initiator node that the freeze was refused and cannot be entered.
-     *
-     * @param string $initiatorNodeId Node id that hosts the initiator agent
-     * @param string $reason Human-readable operator-facing refusal reason
-     */
-    public function sendRefused(string $initiatorNodeId, string $reason): void;
-
-    /**
-     * @param PeerNodeSession $held Exact requesting session whose unpositioned reply was canceled
-     * @param string $reason Human-readable operator-facing cancellation
-     */
-    public function sendRefusedToSession(PeerNodeSession $held, string $reason): void;
+    public function sendDisable(
+        PeerNodeSession $held, int $term, ProtectedModeDisableSignalData $data, Closure $onOutcome, ?int $deadlineAtMs = null,
+    ): void;
 
     /**
      * Forwards this initiator node's request to open the verification window to the leader.
      *
-     * @param string $leaderNodeId Node id of the current leader
+     * @param PeerNodeSession $held Exact authority session for the verify
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
+     * @param string $freezeId Local generation whose already queued photograph precedes verify
+     * @param Closure(): bool $isCurrent Authority still permitting this verify at numbering
      */
-    public function sendVerify(string $leaderNodeId, string $agentType, ?int $agentIndex): void;
+    public function sendVerify(PeerNodeSession $held, string $agentType, ?int $agentIndex, string $freezeId, Closure $isCurrent): void;
 
     /**
      * Broadcasts the verification window to every follower node.
@@ -155,8 +149,12 @@ interface ProtectedModeMesh
      * decides admission against its own copy of the row.
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
+     * @param ?string $freezeId Local generation whose already queued photograph precedes verify
+     * @param Closure(): bool $isCurrent Authority still permitting the verifying publication
+     * @throws PeerTransportException When the window frame cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastVerify(string $agentType, ?int $agentIndex): void;
+    public function broadcastVerify(string $agentType, ?int $agentIndex, ?string $freezeId, Closure $isCurrent): void;
 
     /**
      * Forwards this initiator node's progress mark to the leader.
@@ -219,8 +217,11 @@ interface ProtectedModeMesh
      * @param string $agentType Initiator agent type
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param VerifierCircleSnapshot $snapshot The circle as this node photographed it
+     * @param ?Closure(): bool $isCurrent Authority still permitting this offer when it takes its turn
      */
-    public function sendCircle(string $leaderNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot): void;
+    public function sendCircle(
+        string $leaderNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, ?Closure $isCurrent = null,
+    ): void;
 
     /**
      * Broadcasts the photographed circle to every follower node.
@@ -232,18 +233,21 @@ interface ProtectedModeMesh
      * @param ?int $agentIndex Initiator index, or null for a singleton
      * @param VerifierCircleSnapshot $snapshot The circle as the initiator's node photographed it
      * @param Closure(): bool $isCurrent Authority still permitting this action
+     * @param ?Closure(): void $afterFanOut Notifies the caller when the cohort has taken its send turns
      * @throws PeerTransportException When the window frame cannot be published
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastCircle(string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, Closure $isCurrent): void;
+    public function broadcastCircle(
+        string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, Closure $isCurrent, ?Closure $afterFanOut = null,
+    ): void;
 
     /**
-     * @param PeerNodeSession $held Exact recipient whose closed direct target has a position
+     * @param PeerNodeSession $held Exact recipient whose closed target has a position
      * @param ProtectedModeQuiesceData $freeze Generation and initiator of that window
      * @param VerifierCircleSnapshot $snapshot Accepted photograph
      * @param Closure(): bool $isCurrent Admission guard for the current term and window
      */
-    public function sendDirectCircle(
+    public function sendCircleToSession(
         PeerNodeSession $held, ProtectedModeQuiesceData $freeze, VerifierCircleSnapshot $snapshot, Closure $isCurrent,
     ): void;
 

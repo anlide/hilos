@@ -184,13 +184,33 @@ final class PeerTopicPublisher
     /**
      * @internal Keep an existing freeze window frame behind the publications already queued for its cohort.
      * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
+     * @param ?Closure(): void $complete Notifies the owner after the original cohort has been visited
+     * @param ?Closure(int): void $begin Registers the captured publication version before the first visit
      * @throws Throwable When the sender fails
      */
-    public function afterCurrent(Closure $send): void
+    public function afterCurrent(Closure $send, ?Closure $complete = null, ?Closure $begin = null): void
     {
+        $version = $this->version;
         $candidates = $this->candidates === null ? null : ($this->candidates)();
-        $this->pending->enqueue($this->deliverAfterCurrent($this->version, $candidates, $send));
+        $this->pending->enqueue($this->deliverAfterCurrent($version, $candidates, $send, $complete));
+        ++$this->sending;
+        try {
+            $begin?->__invoke($version);
+        } finally {
+            --$this->sending;
+        }
         $this->drain();
+    }
+
+    /**
+     * @param PeerNodeSession $session Exact session in the captured roster
+     * @param int $version Last preceding publication
+     * @return bool Whether the recipient's snapshot permits this delivery
+     */
+    public function receivesAfterVersion(PeerNodeSession $session, int $version): bool
+    {
+        $floor = $this->recipients[$session] ?? null;
+        return $floor !== null && $floor <= $version;
     }
 
     /**
@@ -281,14 +301,14 @@ final class PeerTopicPublisher
      * @param int $version Last preceding publication
      * @param ?iterable<?PeerNodeSession> $candidates Exact slots present at enqueue
      * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
+     * @param ?Closure(): void $complete Notifies the owner after the original cohort has been visited
      * @return Generator<int, void, mixed, ?Throwable> One visit per step, returning the first or fatal send failure
      */
-    private function deliverAfterCurrent(int $version, ?iterable $candidates, Closure $send): Generator
+    private function deliverAfterCurrent(int $version, ?iterable $candidates, Closure $send, ?Closure $complete): Generator
     {
         $failure = null;
         foreach ($candidates ?? $this->subscribedSessions() as $session) {
-            $floor = $session === null ? null : ($this->recipients[$session] ?? null);
-            if ($floor !== null && $floor <= $version) {
+            if ($session !== null && $this->receivesAfterVersion($session, $version)) {
                 try {
                     $send($session);
                 } catch (Throwable $raised) {
@@ -299,6 +319,7 @@ final class PeerTopicPublisher
             }
             yield;
         }
+        $complete?->__invoke();
         return $failure;
     }
 

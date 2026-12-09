@@ -50,9 +50,18 @@ use Hilos\Files\Upload\UploadMemoryPoolSink;
 use Hilos\Files\Upload\UploadMemoryDeliverySink;
 use Hilos\Files\Upload\UploadWorkerWrite;
 use Hilos\Log\LogWriteLevelApplier;
+use Hilos\Database\Database;
 use Hilos\ProtectedMode\ProtectedModeEntryGate;
+use Hilos\ProtectedMode\ProtectedModeWorkerDispatch;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
@@ -67,8 +76,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
-use Hilos\Socket\Worker\DTO\ProtectedModeReadyDTO;
-use Hilos\Socket\Worker\DTO\ProtectedModeRefusedDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
@@ -274,7 +282,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** Framework-first: only this master and this physical link observe the transport's first byte. */
     private ?WorkerAgentDeliveries $agentDeliveries = null;
 
-    /** Bytes written or logically discarded since the buffer last emptied. */
+    /** Logical offset of the buffered head, adjusted when an unstarted line is removed or replaced. */
     private int $writePosition = 0;
 
     /** @var ?Closure(RtSyncStreamChannel): void Original worker slot's outstanding replica loss preparations */
@@ -1545,46 +1553,115 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->workerServer->getPageAgentRestartDoor()->requestPageAgentRestart($dto->data);
     }
 
-    /**
-     * Handle protected-mode enable request from an initiator worker.
-     *
-     * Hands the carried initiator identity to this node's freeze switch, which freezes the single
-     * node on the spot, or enables locally when this node leads a cluster and forwards the request
-     * to the current leader otherwise. A node without a switch ignores the request.
-     *
-     * It goes through {@see ProtectedModeEntryGate} rather than straight to the switch, so a
-     * freeze asked for while the lift before it is still bringing agents back waits for them
-     * instead of taking the roster down mid-start (HIL-1000). A node that registered no gate is
-     * handed to the switch as before - the gate is the daemon's, and a process without one has no
-     * roster to protect either.
-     *
-     * @param WorkerProtectedModeEnableDTO $dto DTO with the initiator identity and operation
-     * @throws EventLoopException When the held freeze's settle deadline cannot be armed or canceled
-     */
+    /** @param WorkerProtectedModeEnableDTO $dto Request from this exact worker connection */
     private function handleProtectedModeEnableMessage(WorkerProtectedModeEnableDTO $dto): void
     {
-        $gate = Hilos::$cluster?->protectedModeEntryGate();
-        if ($gate === null) {
-            Hilos::$cluster?->protectedMode()?->requestEnable($dto->data);
+        $this->handleProtectedModeRequest($dto);
+    }
 
-            return;
-        }
-
-        $gate->requestEnter($dto->data);
+    /** @param WorkerProtectedModeDisableDTO $dto Request from this exact worker connection */
+    private function handleProtectedModeDisableMessage(WorkerProtectedModeDisableDTO $dto): void
+    {
+        $this->handleProtectedModeRequest($dto);
     }
 
     /**
-     * Handle protected-mode disable request from an initiator worker.
-     *
-     * Hands the carried initiator identity to this node's freeze switch, which authorizes the
-     * release against the recorded initiator on a single node, or lifts locally when this node
-     * leads and forwards to the current leader otherwise. A node without a switch ignores it.
-     *
-     * @param WorkerProtectedModeDisableDTO $dto DTO with the identity of the agent asking for the release
+     * @param WorkerProtectedModeEnableDTO|WorkerProtectedModeDisableDTO $dto Numbered request from this worker
+     * @throws InvalidFormatException When the worker identity cannot form a valid outcome address
      */
-    private function handleProtectedModeDisableMessage(WorkerProtectedModeDisableDTO $dto): void
+    private function handleProtectedModeRequest(WorkerProtectedModeEnableDTO|WorkerProtectedModeDisableDTO $dto): void
     {
-        Hilos::$cluster?->protectedMode()?->requestDisable($dto->data);
+        $index = $dto->data->initiatorAgentIndex;
+        $agentId = $this->agentManager->buildAgentId($dto->data->initiatorAgentType, $index === null ? null : (string)$index);
+        if ($agentId === null) {
+            throw new InvalidFormatException('Missing initiator address on a protected-mode request');
+        }
+        $reply = $this->protectedModeReply($agentId, $dto);
+        $reply->handle(function (PeerRequestReply $reply) use ($dto): void {
+            if ($dto->deadlineAtMs <= TimeHelper::nowMs()) {
+                $reply->expired();
+                return;
+            }
+            $switch = Hilos::$cluster?->protectedMode();
+            if ($switch === null) {
+                $reply->refuse(DeliveryRefusalReason::FreezeUnavailable);
+                return;
+            }
+            $reply->defer();
+            if ($dto instanceof WorkerProtectedModeDisableDTO) {
+                $switch->requestDisable($dto->data, $dto->deadlineAtMs, $reply);
+                return;
+            }
+            $gate = Hilos::$cluster?->protectedModeEntryGate();
+            if ($gate !== null) {
+                $gate->requestEnter($dto->data, reply: $reply);
+            } else {
+                $switch->requestEnable($dto->data, $dto->deadlineAtMs, $reply);
+            }
+        });
+    }
+
+    /**
+     * @param string $agentId Original sender address
+     * @param WorkerProtectedModeEnableDTO|WorkerProtectedModeDisableDTO $request Numbered request received on this connection
+     * @return PeerRequestReply Single reply that follows the action through local or peer processing
+     */
+    private function protectedModeReply(
+        string $agentId,
+        WorkerProtectedModeEnableDTO|WorkerProtectedModeDisableDTO $request,
+    ): PeerRequestReply {
+        $link = WeakReference::create($this);
+        return new PeerRequestReply(
+            static function (PeerRequestOutcome $outcome, ?Closure $mayAdmit) use ($link, $agentId, $request): void {
+                $freezeId = $outcome->reply instanceof PeerProtectedModeReadyDTO ? $outcome->reply->freezeId : null;
+                $refusal = $outcome->reason === null ? null : new DeliveryRefusal($outcome->reason, $outcome->until);
+                $frame = new ProtectedModeRequestOutcomeDTO(
+                    $agentId,
+                    $request->requestId,
+                    new ProtectedModeRequestOutcome($outcome->outcome, $refusal, $freezeId),
+                );
+                $send = static function () use ($link, $frame, $mayAdmit): void {
+                    $link->get()?->sendProtectedModeOutcomeInTurn($frame, $mayAdmit);
+                };
+                if ($outcome->outcome !== DeliveryOutcome::Done || Hilos::$sr === null) {
+                    $send();
+                    return;
+                }
+                // The RT changes were queued first. Take a position behind them before asking
+                // the originating client's stream for its own write turn.
+                Database::afterCommit(static function () use ($request, $send): void {
+                    Hilos::$sr?->queueSignalEnvelope(new ProtectedModeWorkerDispatch($request->data, $send));
+                });
+            },
+            deadlineAtMs: $request->deadlineAtMs,
+        );
+    }
+
+    /**
+     * Takes the outcome's position on the originating link after earlier RT publications.
+     *
+     * @param ProtectedModeRequestOutcomeDTO $frame Prepared answer for the original request
+     * @param ?Closure(): bool $mayAdmit Authority to deliver ready at the RT turn and through its first transport byte
+     */
+    private function sendProtectedModeOutcomeInTurn(ProtectedModeRequestOutcomeDTO $frame, ?Closure $mayAdmit): void
+    {
+        $this->writeInAgentTurn($frame->agentId, static function (self $client) use ($frame, $mayAdmit): void {
+            if ($mayAdmit === null) {
+                $client->send($frame->toJson());
+                return;
+            }
+
+            $client->queueInTurnWrite($frame->toJson(), static function () use ($mayAdmit): bool {
+                try {
+                    return $mayAdmit();
+                } catch (Throwable $failure) {
+                    Logger::warning("Protected-mode IPC reply admission failed: {$failure->getMessage()}");
+                    return false;
+                }
+            }, revokedMessage: new ProtectedModeRequestOutcomeDTO(
+                $frame->agentId, $frame->requestId, new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown),
+            )->toJson());
+        });
     }
 
     /**
@@ -1637,6 +1714,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * arrives is already hashes and a count - no address of anybody named ever reaches this side.
      *
      * @param WorkerProtectedModeCircleDTO $dto DTO with the photographing agent identity and the circle it saw
+     * @throws HilosException When the photograph cannot be committed to local runtime
      */
     private function handleProtectedModeCircleMessage(WorkerProtectedModeCircleDTO $dto): void
     {
@@ -1677,9 +1755,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param string $message Serialized IPC line without its delimiter
      * @param ?Closure(): bool $permitted Admission at the stream turn and before its first transport byte
      * @param bool $batchable Whether adjacent direct signal permissions can share one write
+     * @param ?string $revokedMessage Replacement IPC line without its delimiter, or null to discard
+     * @param ?Closure(): void $onStarted Observation of the first accepted byte of the admitted line
      */
-    private function queueInTurnWrite(string $message, ?Closure $permitted, bool $batchable = false): void
-    {
+    private function queueInTurnWrite(
+        string $message, ?Closure $permitted, bool $batchable = false, ?string $revokedMessage = null, ?Closure $onStarted = null,
+    ): void {
+        if ($this->shouldClose || $this->linkClosed) {
+            return;
+        }
         if ($permitted === null) {
             $this->send($message);
         } elseif ($permitted()) {
@@ -1687,8 +1771,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $this->writePermissions ??= new SplQueue();
             $this->writePermissions->enqueue(new WorkerWritePermission(
                 $this->writePosition + strlen($this->writeBuffer), strlen($bytes), $permitted, $batchable,
+                $revokedMessage === null ? '' : $revokedMessage . "\n", $onStarted,
             ));
             $this->queueWrite($bytes);
+        } elseif ($revokedMessage !== null) {
+            $this->send($revokedMessage);
         }
     }
 
@@ -1718,11 +1805,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return substr($this->writeBuffer, 0, $prefix);
         }
 
-        $this->writeBuffer = substr($this->writeBuffer, $line->length);
-        $this->writePosition = $this->writeBuffer === '' ? 0 : $this->writePosition + $line->length;
+        $this->writeBuffer = $line->replacement . substr($this->writeBuffer, $line->length);
+        // Keep the logical offsets of every subsequent line across a removal or replacement.
+        $this->writePosition = $this->writeBuffer === '' ? 0 : $line->offset + $line->length - strlen($line->replacement);
         $this->forgetWritePermission();
         if ($this->writePermissions !== null) {
-            // Discard at most one whole line per ready portion.
+            // Resolve at most one revoked line per ready portion.
             $this->markReady();
             return '';
         }
@@ -1753,6 +1841,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 }
                 $this->forgetWritePermission();
                 $started?->__invoke();
+                $line->onStarted?->__invoke();
             }
         }
     }
@@ -1960,6 +2049,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * thaw still waiting here: written after the freeze, that thaw would undo it on the worker's copy.
      * Receipt loss and stream holds preserve a preceding confirmation's thaw and follow it. An exact
      * replica departure separately prepares the cut metadata and places its notice.
+     * The protected-mode thaw still needs the same freshness revision at its first transport byte.
      *
      * @param WorkerRtStalenessMessageDTO $staleness Rows that froze, or thawed
      * @param string $message The same frame packed
@@ -1973,6 +2063,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         WorkerRtStalenessMessageDTO $staleness, string $message, bool $replicaDeparture = false, bool $preserveThaws = false,
     ): void {
         $collectionKey = $staleness->collectionKey;
+        $permitted = null;
+        if ($staleness->since === null && $collectionKey === StateProtectedModeRuntime::RT_ITEM) {
+            // This confirmation can be revoked while the IPC still owes the thaw.
+            $revision = RtStaleness::revision($collectionKey);
+            $permitted = static fn (): bool => RtStaleness::revision($collectionKey) === $revision;
+        }
         if (!$replicaDeparture) {
             $this->rtSyncStream?->observeReplicaFreezePreparation();
         }
@@ -1994,25 +2090,33 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 }
                 $this->rtSyncStream->includeStalenessInUnstartedSnapshots($collectionKey, $staleRows);
             }
-            $this->send($message);
+            $this->queueInTurnWrite($message, $permitted);
 
             return;
         }
         $turns = $this->rtSyncStream->workerThawTurns();
         $thaw = $turns->enqueue($collectionKey, $staleness->stateIds, $this->rtSyncStream->outgoingRevision());
         $link = WeakReference::create($this);
-        $this->rtSyncStream->writeInTurn(static function () use ($link, $staleness, $message, $thaw, $turns): void {
+        $this->rtSyncStream->writeInTurn(static function () use ($link, $staleness, $message, $thaw, $turns, $permitted): void {
             $client = $link->get();
             if ($client === null) {
                 return;
             }
             $thawed = $turns->take($staleness->collectionKey, $staleness->stateIds, $thaw);
-            if ($thawed !== []) {
-                $client->send($thawed === $staleness->stateIds
-                    ? $message : new WorkerRtStalenessMessageDTO($staleness->collectionKey, $thawed, null)->toJson());
-                foreach ($thawed as $stateId) {
-                    $turns->noteWritten($staleness->collectionKey, $stateId, $thaw);
-                }
+            if ($thawed === []) {
+                return;
+            }
+            $frame = $thawed === $staleness->stateIds
+                ? $message : new WorkerRtStalenessMessageDTO($staleness->collectionKey, $thawed, null)->toJson();
+            if ($permitted !== null) {
+                $client->queueInTurnWrite($frame, $permitted, onStarted: static function () use ($turns, $thaw): void {
+                    $turns->noteWritten(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::ID, $thaw);
+                });
+                return;
+            }
+            $client->send($frame);
+            foreach ($thawed as $stateId) {
+                $turns->noteWritten($staleness->collectionKey, $stateId, $thaw);
             }
         });
     }
@@ -2228,46 +2332,6 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function awaitsStopReport(string $agentId): bool
     {
         return isset($this->stopsAwaitingReport[$agentId]);
-    }
-
-    /**
-     * Send protected-mode ready relay to worker for a specific initiator agent.
-     *
-     * @param string $agentType Initiator agent type
-     * @param ?string $agentIndex Initiator agent index, or null for a singleton agent
-     */
-    public function sendProtectedModeReady(string $agentType, ?string $agentIndex = null): void
-    {
-        // external-boundary: the neutral element of the agent id — a singleton is the bare type
-        $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
-        Logger::debug("Sending protected_mode_ready signal to worker [agentId={$agentId}] [workerIndex={$this->workerIndex}]");
-
-        $dto = new ProtectedModeReadyDTO(
-            agentId: $agentId,
-        );
-
-        $this->sendNamingAgent($agentId, $dto->toJson());
-    }
-
-    /**
-     * Send protected-mode refused relay to worker for a specific initiator agent.
-     *
-     * @param string $agentType Initiator agent type
-     * @param ?string $agentIndex Initiator agent index, or null for a singleton agent
-     * @param string $reason Human-readable operator-facing refusal message
-     */
-    public function sendProtectedModeRefused(string $agentType, ?string $agentIndex, string $reason): void
-    {
-        // external-boundary: the neutral element of the agent id — a singleton is the bare type
-        $agentId = $agentType . ($agentIndex !== null ? ":{$agentIndex}" : '');
-        Logger::debug("Sending protected_mode_refused signal to worker [agentId={$agentId}] [workerIndex={$this->workerIndex}]");
-
-        $dto = new ProtectedModeRefusedDTO(
-            agentId: $agentId,
-            reason: $reason,
-        );
-
-        $this->sendNamingAgent($agentId, $dto->toJson());
     }
 
     /** @param string $type Database re-read order sent by the master on this connection */

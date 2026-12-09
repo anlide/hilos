@@ -81,6 +81,7 @@ final class ProtectedModeFreezeStore
     public function save(array $row): void
     {
         unset(
+            $row[ProtectedModeRuntime::circlePhotographed],
             $row[ProtectedModeRuntime::diagnosticsNodeId],
             $row[ProtectedModeRuntime::stoppedAgentCount],
             $row[ProtectedModeRuntime::preservedAgentTypes],
@@ -161,6 +162,7 @@ final class ProtectedModeFreezeStore
         }
 
         unset($row[ProtectedModeRuntime::maintenanceNodes]);
+        $row[ProtectedModeRuntime::circlePhotographed] = false;
 
         try {
             return ProtectedModeRuntime::fromRow($row);
