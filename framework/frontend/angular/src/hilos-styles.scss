@@ -7,6 +7,11 @@
 // its angular.json styles, alongside the package's Bootstrap stylesheet —
 // and after Bootstrap, so these win on equal specificity (styling-rules.md).
 
+@import 'bootstrap/scss/functions';
+@import 'bootstrap/scss/variables';
+@import 'bootstrap/scss/maps';
+@import 'bootstrap/scss/mixins/breakpoints';
+
 // WHY: Bootstrap has no text-only wrapping rule for preserved whitespace or
 // long words, and clipping a row would also clip its controls and badges.
 // WHAT: the main text node wraps naturally without imposing a height.
@@ -379,4 +384,181 @@
 .hilos-table-room-wide {
   border-collapse: collapse;
   width: calc(var(--hilos-table-width-px) * 1px);
+}
+
+// WHY: Bootstrap's vh-100 sets height: 100vh with !important, so a following
+// 100dvh cannot win. The shell takes the dynamic viewport where the browser
+// has it, and the classic viewport where it does not.
+// WHAT: the application shell's height. The document does not scroll.
+.hilos-viewport {
+  height: 100vh;
+  height: 100dvh;
+}
+
+// WHY: nothing in Bootstrap scrolls one region below md and only passes that
+// height on from md up, and there is no min-height: 0 utility. A content-sized
+// basis would grow this region with the page. The threshold is Bootstrap's md,
+// the same one navbar-expand-md expands at.
+// WHAT: the region under the nav and the banners. Its height is the space left
+// under the nav. Below md it scrolls main and the footer; from md up it only
+// passes that height down.
+.hilos-shell-scroll {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 0%;
+  min-height: 0;
+  overflow: auto;
+}
+
+// WHY: Bootstrap has no min-height: 100% utility. The column has to be at
+// least as tall as the scroll region, so a short page leaves the footer at
+// the bottom, and it has to grow with the page, so a long page reaches the
+// footer by scrolling this region.
+// WHAT: main and the footer, in that order, inside the scroll region.
+.hilos-shell-page {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 100%;
+}
+
+// WHY: main has to be a column so the page inside it can take a definite
+// height, and below md it has to grow with ordinary text instead of owning
+// the scroll. Bootstrap's flex-grow utility sets neither the basis nor a
+// responsive overflow.
+// WHAT: main below md — it fills the column and grows with the page.
+.hilos-shell-main {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 0%;
+  overflow: visible;
+}
+
+// WHY: the container has to pass a definite height down to the fieldset and
+// still grow when the page is taller than the viewport. h-100 is a fixed
+// percentage, so it cannot do both.
+// WHAT: the container inside main.
+.hilos-shell-fill {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+
+// WHY: the fieldset has to pass that height to the page slot and still grow
+// with ordinary text. h-100 fixes the height, and the footer then covers the
+// end of a long page.
+// WHAT: the page's interaction fieldset.
+.hilos-shell-scope {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+}
+
+// WHY: the page slot used to be h-100, a fixed percentage. Below md the slot
+// has to be at least the fieldset and as tall as ordinary text, so the footer
+// follows the text. A fixed percentage cannot grow with that text.
+// WHAT: the routed page's slot below md.
+.hilos-shell-slot {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 100%;
+}
+
+// WHY: Vue and React render the page slot as the fieldset's child. Angular's
+// view host sits between them and has no class, so it stays inline and the
+// slot cannot take the fieldset's height. Bootstrap has no utility for an
+// unmarked host.
+// WHAT: the view host wrapped around the page slot.
+.hilos-shell-scope > :has(> .hilos-shell-slot) {
+  display: flex;
+  flex-direction: column;
+  flex: 1 0 auto;
+  min-height: 100%;
+}
+
+// WHY: below md a page whose root is h-100 fills main and scrolls inside
+// itself. The column grows with content, and h-100 is a percentage of that
+// column, so the two depend on each other and every message lengthens the
+// shell. Bootstrap has no utility that keeps one child to the scroll region
+// while an ordinary page still grows. The threshold is Bootstrap's md. A
+// component host may sit between the slot and that root; the rule reaches one
+// level through it, so a card deeper in the page is not a fill root. The view
+// host between the fieldset and the slot is in the same chain.
+// WHAT: a fill page below md. The column stays the scroll region, the footer
+// stays at its bottom, and the page root scrolls inside itself.
+@include media-breakpoint-down(md) {
+  .hilos-shell-page:has(
+    > .hilos-shell-main .hilos-shell-slot > .h-100,
+    > .hilos-shell-main .hilos-shell-slot > *:not([tabindex='-1']) > .h-100
+  ) {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+
+    > .hilos-shell-main,
+    .hilos-shell-fill,
+    .hilos-shell-scope,
+    .hilos-shell-scope > :has(> .hilos-shell-slot),
+    .hilos-shell-slot,
+    .hilos-shell-slot > *:not([tabindex='-1']) {
+      flex: 1 1 0%;
+      min-height: 0;
+    }
+
+    > .hilos-shell-main,
+    .hilos-shell-scope > :has(> .hilos-shell-slot),
+    .hilos-shell-slot > *:not([tabindex='-1']) {
+      overflow: hidden;
+    }
+  }
+
+  .hilos-shell-slot > .h-100,
+  .hilos-shell-slot > *:not([tabindex='-1']) > .h-100 {
+    flex: 1 1 0%;
+    min-height: 0;
+    overflow: hidden;
+  }
+
+  .hilos-shell-slot > *:not([tabindex='-1']):has(> .h-100) {
+    display: flex;
+    flex-direction: column;
+  }
+}
+
+// WHY: from md up the scroll belongs to main and the footer stays at the
+// bottom of the shell. Bootstrap's overflow and height utilities are not
+// responsive, so the wide values cannot be a second class on the element.
+// The threshold is Bootstrap's md. Display returns to block so a page keeps
+// the formatting it had when main alone owned the scroll. The view host takes
+// that height too, so the slot's percentage resolves through it.
+// WHAT: the wide shell — main scrolls, the footer is pinned, and the page
+// column keeps a definite height.
+@include media-breakpoint-up(md) {
+  .hilos-shell-scroll {
+    overflow: hidden;
+  }
+
+  .hilos-shell-page {
+    flex: 1 1 auto;
+    min-height: 0;
+    height: 100%;
+    overflow: hidden;
+  }
+
+  .hilos-shell-main {
+    display: block;
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow: auto;
+  }
+
+  .hilos-shell-fill,
+  .hilos-shell-scope,
+  .hilos-shell-scope > :has(> .hilos-shell-slot),
+  .hilos-shell-slot {
+    display: block;
+    min-height: 0;
+    height: 100%;
+  }
 }

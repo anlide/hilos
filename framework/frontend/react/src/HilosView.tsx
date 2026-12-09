@@ -237,7 +237,7 @@ export function HilosView({
   return (
     <>
       <div data-id="hilos-page-state" data-state={pageState} hidden />
-      <div ref={slotRef} className="h-100" data-id="hilos-page-slot">
+      <div ref={slotRef} className="hilos-shell-slot" data-id="hilos-page-slot">
         <HilosPageErrorBoundaryContext.Provider
           value={pageViewState?.retainForResourceDeletion}
         >

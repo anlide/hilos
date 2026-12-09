@@ -23,11 +23,15 @@
 // empty and zero-height while none is up — the content, and a footer with the
 // current page's copyright mark and About this page window, Privacy, the Site
 // map window for mounted public pages, and the build badge.
-// The shell is a fixed-height viewport column (vh-100):
-// the nav, banner, and footer never scroll (flex-shrink-0) and the main region
-// grows and scrolls its own overflow (overflow-auto), so a page
+// The shell is a viewport column (hilos-viewport): its height is the dynamic
+// viewport, with the classic viewport as the fallback, and the document does
+// not scroll. Below the md breakpoint the navbar expands at, the nav and the
+// banners stay in the frame and one region scrolls main with the footer after
+// the content — a short page leaves the footer at the bottom of that region, a
+// long page scrolls until the footer follows the content. From md up, main
+// keeps the scroll and the footer stays at the bottom of the shell. A page
 // either scrolls inside main or — like the chat page — fills it and scrolls an
-// inner region rather than the whole document. The brand, the gear, and the
+// inner region. The brand, the gear, and the
 // footer links are HilosLinks — no-refresh navigation that leaves the socket
 // alive — so the shell alone moves between the project home, the admin section,
 // and the public pages. While the connection reports protected mode the shell
@@ -219,7 +223,10 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
       hidden
     ></div>
     @if (!firstFrameHeld() || publicStatus()) {
-      <div class="d-flex flex-column vh-100 overflow-hidden" data-id="app-root">
+      <div
+        class="d-flex flex-column hilos-viewport overflow-hidden"
+        data-id="app-root"
+      >
         <a
           href="#hilos-main-content"
           class="visually-hidden-focusable position-absolute top-0 start-0 m-2 btn btn-primary btn-sm z-3"
@@ -500,134 +507,142 @@ const CONN_VISUAL: Record<ConnectionState, ConnVisual> = {
           }
           <ng-content select="[banner]" />
         </div>
-        <main
-          #mainContent
-          id="hilos-main-content"
-          #pageRoot
-          tabindex="-1"
-          class="flex-grow-1 overflow-auto"
-        >
-          <div
-            class="container h-100 py-4"
-            [class.d-flex]="underMaintenance()"
-            [class.flex-column]="underMaintenance()"
-          >
-            @if (underMaintenance() && !publicStatus()) {
-              <hilos-maintenance
-                [status]="protectedMode()"
-                [connection]="connection()"
-                [adminSurface]="adminSurface()"
-              />
-            } @else {
-              <fieldset
-                #pageFieldset
-                class="border-0 m-0 p-0 h-100 position-relative"
-                data-id="page-interaction-scope"
+        <div class="hilos-shell-scroll">
+          <div class="hilos-shell-page d-flex flex-column">
+            <main
+              #mainContent
+              id="hilos-main-content"
+              #pageRoot
+              tabindex="-1"
+              class="hilos-shell-main"
+            >
+              <div
+                class="container hilos-shell-fill py-4"
+                [class.d-flex]="underMaintenance()"
+                [class.flex-column]="underMaintenance()"
               >
-                @if (!publicStatus() && accountBlocked(); as notice) {
-                  <hilos-account-blocked [notice]="notice" />
-                } @else if (frozenShown()) {
-                  <div
-                    class="row justify-content-center"
-                    data-id="legal-frozen-screen"
-                  >
-                    <div class="col-12 col-md-10 col-lg-8">
-                      <div class="text-center mb-3">
-                        <span
-                          class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
-                        >
-                          <i class="bi bi-snow" aria-hidden="true"></i>
-                        </span>
-                      </div>
-                      <hilos-legal-reconsent
-                        variant="frozen"
-                        [content]="reconsentContent()"
-                        [view]="reconsentView()"
-                        [loading]="reconsentLoading()"
-                        [error]="reconsentError()"
-                        [busy]="reconsentBusy()"
-                        [person]="reconsentPerson()"
-                        [deletionScheduled]="deletionScheduled()"
-                        [now]="reconsentNow()"
-                        (accept)="onReconsentAccept()"
-                        (retry)="onReconsentRetry()"
-                        (show)="reconsent.show($event)"
-                      />
-                    </div>
-                  </div>
-                } @else {
-                  <ng-container
-                    [ngTemplateOutlet]="pageTemplate()?.template ?? null"
+                @if (underMaintenance() && !publicStatus()) {
+                  <hilos-maintenance
+                    [status]="protectedMode()"
+                    [connection]="connection()"
+                    [adminSurface]="adminSurface()"
                   />
+                } @else {
+                  <fieldset
+                    #pageFieldset
+                    class="border-0 m-0 p-0 hilos-shell-scope position-relative"
+                    data-id="page-interaction-scope"
+                  >
+                    @if (!publicStatus() && accountBlocked(); as notice) {
+                      <hilos-account-blocked [notice]="notice" />
+                    } @else if (frozenShown()) {
+                      <div
+                        class="row justify-content-center"
+                        data-id="legal-frozen-screen"
+                      >
+                        <div class="col-12 col-md-10 col-lg-8">
+                          <div class="text-center mb-3">
+                            <span
+                              class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
+                            >
+                              <i class="bi bi-snow" aria-hidden="true"></i>
+                            </span>
+                          </div>
+                          <hilos-legal-reconsent
+                            variant="frozen"
+                            [content]="reconsentContent()"
+                            [view]="reconsentView()"
+                            [loading]="reconsentLoading()"
+                            [error]="reconsentError()"
+                            [busy]="reconsentBusy()"
+                            [person]="reconsentPerson()"
+                            [deletionScheduled]="deletionScheduled()"
+                            [now]="reconsentNow()"
+                            (accept)="onReconsentAccept()"
+                            (retry)="onReconsentRetry()"
+                            (show)="reconsent.show($event)"
+                          />
+                        </div>
+                      </div>
+                    } @else {
+                      <ng-container
+                        [ngTemplateOutlet]="pageTemplate()?.template ?? null"
+                      />
+                    }
+                  </fieldset>
                 }
-              </fieldset>
+              </div>
+            </main>
+            @if (!underMaintenance()) {
+              <footer
+                #footer
+                class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
+                data-id="app-footer"
+              >
+                <div
+                  class="container d-flex align-items-center gap-3 small text-nowrap"
+                >
+                  @let mark = copyrightMark();
+                  @if (mark !== null) {
+                    <button
+                      #pageAboutTrigger
+                      type="button"
+                      class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                      aria-haspopup="dialog"
+                      data-id="footer-copyright"
+                      [attr.aria-label]="mark"
+                      [disabled]="siteMapBlocked()"
+                      [attr.aria-describedby]="
+                        siteMapBlocked() ? connectionStatusTextId : null
+                      "
+                      (click)="openPageAbout(pageAboutTrigger)"
+                    >
+                      <span class="d-sm-none" aria-hidden="true">©</span>
+                      <span class="d-none d-sm-inline" aria-hidden="true">{{
+                        mark
+                      }}</span>
+                    </button>
+                  }
+                  @for (link of footerPages; track link.page) {
+                    <a
+                      [hilosLink]="pageRoutes[link.page]"
+                      class="link-body-emphasis text-decoration-none"
+                      [attr.data-id]="'footer-link-' + link.page"
+                      >{{ link.label }}</a
+                    >
+                  }
+                  <button
+                    #siteMapTrigger
+                    type="button"
+                    class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                    aria-haspopup="dialog"
+                    [disabled]="siteMapBlocked()"
+                    [attr.aria-describedby]="
+                      siteMapBlocked() ? connectionStatusTextId : null
+                    "
+                    data-id="footer-site-map"
+                    (click)="openSiteMap(siteMapTrigger)"
+                  >
+                    {{ layoutCopy.siteMap }}
+                  </button>
+                  @let badge = buildBadge();
+                  <span
+                    class="badge border text-body-secondary fw-normal ms-auto"
+                    [class.invisible]="badge === null"
+                    [attr.title]="badge?.title"
+                    data-id="footer-build"
+                  >
+                    <span class="visually-hidden">{{
+                      layoutCopy.build + ' '
+                    }}</span
+                    >{{ badge?.text }}
+                  </span>
+                </div>
+              </footer>
             }
           </div>
-        </main>
+        </div>
         @if (!underMaintenance()) {
-          <footer
-            #footer
-            class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
-            data-id="app-footer"
-          >
-            <div
-              class="container d-flex align-items-center gap-3 small text-nowrap"
-            >
-              @let mark = copyrightMark();
-              @if (mark !== null) {
-                <button
-                  #pageAboutTrigger
-                  type="button"
-                  class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
-                  aria-haspopup="dialog"
-                  data-id="footer-copyright"
-                  [attr.aria-label]="mark"
-                  [disabled]="siteMapBlocked()"
-                  [attr.aria-describedby]="
-                    siteMapBlocked() ? connectionStatusTextId : null
-                  "
-                  (click)="openPageAbout(pageAboutTrigger)"
-                >
-                  <span class="d-sm-none" aria-hidden="true">©</span>
-                  <span class="d-none d-sm-inline" aria-hidden="true">{{
-                    mark
-                  }}</span>
-                </button>
-              }
-              @for (link of footerPages; track link.page) {
-                <a
-                  [hilosLink]="pageRoutes[link.page]"
-                  class="link-body-emphasis text-decoration-none"
-                  [attr.data-id]="'footer-link-' + link.page"
-                  >{{ link.label }}</a
-                >
-              }
-              <button
-                #siteMapTrigger
-                type="button"
-                class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
-                aria-haspopup="dialog"
-                [disabled]="siteMapBlocked()"
-                [attr.aria-describedby]="
-                  siteMapBlocked() ? connectionStatusTextId : null
-                "
-                data-id="footer-site-map"
-                (click)="openSiteMap(siteMapTrigger)"
-              >
-                {{ layoutCopy.siteMap }}
-              </button>
-              @let badge = buildBadge();
-              <span
-                class="badge border text-body-secondary fw-normal ms-auto"
-                [class.invisible]="badge === null"
-                [attr.title]="badge?.title"
-                data-id="footer-build"
-              >
-                <span class="visually-hidden">{{ layoutCopy.build + ' ' }}</span
-                >{{ badge?.text }}
-              </span>
-            </div>
-          </footer>
           <!-- Apply the trigger's disabled binding before the modal releases focus. -->
           <hilos-modal
             [open]="siteMapOpen() && !siteMapBlocked()"

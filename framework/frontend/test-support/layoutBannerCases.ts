@@ -56,20 +56,18 @@ export function registerLayoutBannerCases(
       try {
         const root = part(view.root, 'app-root')
         expect(root).not.toBeNull()
-        const children = Array.from(root?.children ?? [])
-        const nav = children.findIndex((child) => child.tagName === 'NAV')
-        const region = children.findIndex(
-          (child) => child.getAttribute('data-id') === 'app-banner',
-        )
-        const main = children.findIndex(
-          (child) =>
-            child.tagName === 'MAIN' && child.id === 'hilos-main-content',
-        )
-        expect(nav).toBeGreaterThanOrEqual(0)
-        expect(region).toBeGreaterThanOrEqual(0)
-        expect(main).toBeGreaterThanOrEqual(0)
-        expect(nav).toBeLessThan(region)
-        expect(region).toBeLessThan(main)
+        const nav = root?.querySelector('nav') ?? null
+        const region = root ? part(root, 'app-banner') : null
+        const main = root?.querySelector('main#hilos-main-content') ?? null
+        expect(nav).not.toBeNull()
+        expect(region).not.toBeNull()
+        expect(main).not.toBeNull()
+        const follows = (first: Node, second: Node) =>
+          (first.compareDocumentPosition(second) &
+            Node.DOCUMENT_POSITION_FOLLOWING) !==
+          0
+        expect(follows(nav!, region!)).toBe(true)
+        expect(follows(region!, main!)).toBe(true)
       } finally {
         await view.unmount()
       }

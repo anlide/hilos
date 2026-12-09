@@ -56,7 +56,7 @@ const SIZE_BINDING =
 const SIZE_VALUE =
   /^\s*['"]?[1-9]\d*(?:\.\d+)?(?:px|rem|em|vh|dvh|ch)?['"]?\s*$/
 const TABLE_RESERVE = /^hilos-table-(?:[\w-]+-)?reserve$/
-const FIXED_HEIGHT = /^(?:h-(?:25|50|75|100)|(?:min-)?vh-100)$/
+const FIXED_HEIGHT = /^(?:h-(?:25|50|75|100)|(?:min-)?vh-100|hilos-viewport)$/
 const CLIPPED = /^visually-hidden(?:-focusable)?$/
 const OUT_OF_FLOW =
   /^(?:position-(?:absolute|fixed)|fixed-(?:top|bottom)|float(?:-\w+)?-(?:start|end))$/

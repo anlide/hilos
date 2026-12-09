@@ -109,7 +109,18 @@ it('compiles the complete table text catalog identically in all Sass deliveries'
   }
 
   const catalogs = SASS_DELIVERIES.map((delivery) =>
-    compiledTextRules(compile(delivery, { style: 'expanded' }).css),
+    compiledTextRules(
+      compile(delivery, {
+        style: 'expanded',
+        loadPaths: [`${FRONTEND_ROOT}/node_modules`],
+        silenceDeprecations: [
+          'import',
+          'global-builtin',
+          'color-functions',
+          'if-function',
+        ],
+      }).css,
+    ),
   )
   const expected = expectedTextRules()
 

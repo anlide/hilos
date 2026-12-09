@@ -28,11 +28,15 @@
 // controls stand disabled and the shell's do not), and a footer with the
 // current page's copyright mark and About this page window, Privacy, the Site
 // map window for mounted public pages, and the build badge. The
-// shell is a fixed-height viewport column (vh-100): the nav, banner, and footer
-// never scroll (flex-shrink-0) and the main region grows and scrolls its own
-// overflow (overflow-auto), so a page either scrolls inside main or —
-// like the chat page — fills it and scrolls an inner region rather than the
-// whole document. The brand, the gear, and the footer links are HilosLinks —
+// shell is a viewport column (hilos-viewport): its height is the dynamic
+// viewport, with the classic viewport as the fallback, and the document does
+// not scroll. Below the md breakpoint the navbar expands at, the nav and the
+// banners stay in the frame and one region scrolls main with the footer after
+// the content — a short page leaves the footer at the bottom of that region, a
+// long page scrolls until the footer follows the content. From md up, main
+// keeps the scroll and the footer stays at the bottom of the shell. A page
+// either scrolls inside main or — like the chat page — fills it and scrolls an
+// inner region. The brand, the gear, and the footer links are HilosLinks —
 // no-refresh navigation that leaves the socket alive — so the shell alone moves
 // between the project home, the admin section, and the public pages. While the
 // connection reports protected mode the shell becomes the maintenance surface
@@ -692,7 +696,7 @@ export function HilosLayout({
       />
       {!shellHeld && (
         <div
-          className="d-flex flex-column vh-100 overflow-hidden"
+          className="d-flex flex-column hilos-viewport overflow-hidden"
           data-id="app-root"
         >
           <a
@@ -976,149 +980,155 @@ export function HilosLayout({
             )}
             {banner}
           </div>
-          <main
-            id="hilos-main-content"
-            ref={pageRoot}
-            tabIndex={-1}
-            className="flex-grow-1 overflow-auto"
-          >
-            <div
-              className={`container h-100 py-4${
-                maintenanceShown ? ' d-flex flex-column' : ''
-              }`}
-            >
-              {maintenanceShown ? (
-                <HilosMaintenance
-                  status={protectedMode}
-                  connection={connection}
-                  adminSurface={currentRoute.admin}
-                />
-              ) : (
-                <fieldset
-                  ref={pageFieldset}
-                  className="border-0 m-0 p-0 h-100 position-relative"
-                  data-id="page-interaction-scope"
+          <div className="hilos-shell-scroll">
+            <div className="hilos-shell-page d-flex flex-column">
+              <main
+                id="hilos-main-content"
+                ref={pageRoot}
+                tabIndex={-1}
+                className="hilos-shell-main"
+              >
+                <div
+                  className={`container hilos-shell-fill py-4${
+                    maintenanceShown ? ' d-flex flex-column' : ''
+                  }`}
                 >
-                  {accountBlocked !== null && !publicStatus ? (
-                    <HilosAccountBlocked notice={accountBlocked} />
-                  ) : frozenShown ? (
-                    <div
-                      className="row justify-content-center"
-                      data-id="legal-frozen-screen"
-                    >
-                      <div className="col-12 col-md-10 col-lg-8">
-                        <div className="text-center mb-3">
-                          <span className="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1">
-                            <i className="bi bi-snow" aria-hidden="true" />
-                          </span>
-                        </div>
-                        <HilosLegalReconsent
-                          variant="frozen"
-                          content={reconsentContent}
-                          view={reconsentView}
-                          loading={reconsentLoading}
-                          error={reconsentError}
-                          busy={reconsentBusy}
-                          person={reconsentPerson}
-                          deletionScheduled={
-                            standing?.deletionEffectiveAt != null
-                          }
-                          now={reconsentNow}
-                          onAccept={() => void hilosLegalReconsent.accept()}
-                          onRetry={() => void hilosLegalReconsent.load()}
-                          onShow={hilosLegalReconsent.show}
-                        />
-                      </div>
-                    </div>
+                  {maintenanceShown ? (
+                    <HilosMaintenance
+                      status={protectedMode}
+                      connection={connection}
+                      adminSurface={currentRoute.admin}
+                    />
                   ) : (
-                    <HilosTakeoverViewOnlyContext.Provider
-                      value={takeoverViewOnly}
+                    <fieldset
+                      ref={pageFieldset}
+                      className="border-0 m-0 p-0 hilos-shell-scope position-relative"
+                      data-id="page-interaction-scope"
                     >
-                      {children}
-                    </HilosTakeoverViewOnlyContext.Provider>
+                      {accountBlocked !== null && !publicStatus ? (
+                        <HilosAccountBlocked notice={accountBlocked} />
+                      ) : frozenShown ? (
+                        <div
+                          className="row justify-content-center"
+                          data-id="legal-frozen-screen"
+                        >
+                          <div className="col-12 col-md-10 col-lg-8">
+                            <div className="text-center mb-3">
+                              <span className="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1">
+                                <i className="bi bi-snow" aria-hidden="true" />
+                              </span>
+                            </div>
+                            <HilosLegalReconsent
+                              variant="frozen"
+                              content={reconsentContent}
+                              view={reconsentView}
+                              loading={reconsentLoading}
+                              error={reconsentError}
+                              busy={reconsentBusy}
+                              person={reconsentPerson}
+                              deletionScheduled={
+                                standing?.deletionEffectiveAt != null
+                              }
+                              now={reconsentNow}
+                              onAccept={() => void hilosLegalReconsent.accept()}
+                              onRetry={() => void hilosLegalReconsent.load()}
+                              onShow={hilosLegalReconsent.show}
+                            />
+                          </div>
+                        </div>
+                      ) : (
+                        <HilosTakeoverViewOnlyContext.Provider
+                          value={takeoverViewOnly}
+                        >
+                          {children}
+                        </HilosTakeoverViewOnlyContext.Provider>
+                      )}
+                    </fieldset>
                   )}
-                </fieldset>
+                </div>
+              </main>
+              {!underMaintenance && (
+                <footer
+                  ref={bindFooter}
+                  className="footer flex-shrink-0 border-top bg-body-tertiary py-2"
+                  data-id="app-footer"
+                >
+                  <div className="container d-flex align-items-center gap-3 small text-nowrap">
+                    {copyrightMark !== null && (
+                      <button
+                        type="button"
+                        className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+                        aria-haspopup="dialog"
+                        data-id="footer-copyright"
+                        aria-label={copyrightMark}
+                        disabled={siteMapBlocked}
+                        aria-describedby={
+                          siteMapBlocked
+                            ? HILOS_CONNECTION_STATUS_TEXT_ID
+                            : undefined
+                        }
+                        onClick={(event) => {
+                          if (
+                            siteMapBlock.get() ||
+                            hilosPageCopyright.get() === null
+                          )
+                            return
+                          event.currentTarget.focus()
+                          setPageAboutOpen(true)
+                        }}
+                      >
+                        <span className="d-sm-none" aria-hidden="true">
+                          ©
+                        </span>
+                        <span className="d-none d-sm-inline" aria-hidden="true">
+                          {copyrightMark}
+                        </span>
+                      </button>
+                    )}
+                    {HILOS_FOOTER_PAGES.map((link) => (
+                      <HilosLink
+                        key={link.page}
+                        className="link-body-emphasis text-decoration-none"
+                        to={HILOS_PAGE_ROUTES[link.page]}
+                        data-id={`footer-link-${link.page}`}
+                      >
+                        {link.label}
+                      </HilosLink>
+                    ))}
+                    <button
+                      type="button"
+                      className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+                      aria-haspopup="dialog"
+                      disabled={siteMapBlocked}
+                      aria-describedby={
+                        siteMapBlocked
+                          ? HILOS_CONNECTION_STATUS_TEXT_ID
+                          : undefined
+                      }
+                      data-id="footer-site-map"
+                      onClick={(event) => {
+                        if (siteMapBlock.get()) return
+                        event.currentTarget.focus()
+                        setSiteMapOpen(true)
+                      }}
+                    >
+                      {HILOS_LAYOUT_COPY.siteMap}
+                    </button>
+                    <span
+                      className={`badge border text-body-secondary fw-normal ms-auto${buildBadge === null ? ' invisible' : ''}`}
+                      data-id="footer-build"
+                      title={buildBadge?.title}
+                    >
+                      <span className="visually-hidden">
+                        {HILOS_LAYOUT_COPY.build}{' '}
+                      </span>
+                      {buildBadge?.text}
+                    </span>
+                  </div>
+                </footer>
               )}
             </div>
-          </main>
-          {!underMaintenance && (
-            <footer
-              ref={bindFooter}
-              className="footer flex-shrink-0 border-top bg-body-tertiary py-2"
-              data-id="app-footer"
-            >
-              <div className="container d-flex align-items-center gap-3 small text-nowrap">
-                {copyrightMark !== null && (
-                  <button
-                    type="button"
-                    className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
-                    aria-haspopup="dialog"
-                    data-id="footer-copyright"
-                    aria-label={copyrightMark}
-                    disabled={siteMapBlocked}
-                    aria-describedby={
-                      siteMapBlocked
-                        ? HILOS_CONNECTION_STATUS_TEXT_ID
-                        : undefined
-                    }
-                    onClick={(event) => {
-                      if (
-                        siteMapBlock.get() ||
-                        hilosPageCopyright.get() === null
-                      )
-                        return
-                      event.currentTarget.focus()
-                      setPageAboutOpen(true)
-                    }}
-                  >
-                    <span className="d-sm-none" aria-hidden="true">
-                      ©
-                    </span>
-                    <span className="d-none d-sm-inline" aria-hidden="true">
-                      {copyrightMark}
-                    </span>
-                  </button>
-                )}
-                {HILOS_FOOTER_PAGES.map((link) => (
-                  <HilosLink
-                    key={link.page}
-                    className="link-body-emphasis text-decoration-none"
-                    to={HILOS_PAGE_ROUTES[link.page]}
-                    data-id={`footer-link-${link.page}`}
-                  >
-                    {link.label}
-                  </HilosLink>
-                ))}
-                <button
-                  type="button"
-                  className="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
-                  aria-haspopup="dialog"
-                  disabled={siteMapBlocked}
-                  aria-describedby={
-                    siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
-                  }
-                  data-id="footer-site-map"
-                  onClick={(event) => {
-                    if (siteMapBlock.get()) return
-                    event.currentTarget.focus()
-                    setSiteMapOpen(true)
-                  }}
-                >
-                  {HILOS_LAYOUT_COPY.siteMap}
-                </button>
-                <span
-                  className={`badge border text-body-secondary fw-normal ms-auto${buildBadge === null ? ' invisible' : ''}`}
-                  data-id="footer-build"
-                  title={buildBadge?.title}
-                >
-                  <span className="visually-hidden">
-                    {HILOS_LAYOUT_COPY.build}{' '}
-                  </span>
-                  {buildBadge?.text}
-                </span>
-              </div>
-            </footer>
-          )}
+          </div>
           <HilosModal
             open={siteMapOpen && !underMaintenance && !siteMapBlocked}
             title={HILOS_LAYOUT_COPY.siteMap}

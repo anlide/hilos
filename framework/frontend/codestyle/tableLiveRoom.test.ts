@@ -1306,6 +1306,25 @@ it('resolves a projected Angular context literal within its declared scope', () 
   expect(checkSource(path, source.replace('let-shown', ''))).toEqual([])
 })
 
+it('treats hilos-viewport as a definite height on the idle branch', () => {
+  const path = 'demo/sample/frontend/src/Example.vue'
+  const source = (klass: string, gate: string) =>
+    [
+      '<template><table><tbody><tr><td>',
+      '<div v-if="error"><div v-if="ready" class="alert">Refused</div></div>',
+      `<div v-else><div v-if="${gate}" class="${klass}" /></div>`,
+      '</td></tr></tbody></table></template>',
+    ].join('\n')
+  expect(checkSource(path, source('hilos-viewport', '!ready'))).toEqual([])
+  expect(checkSource(path, source('h-25', '!ready'))).toEqual([])
+  expect(checkSource(path, source('vh-100', '!ready'))).toEqual([])
+  expect(checkSource(path, source('min-vh-100', '!ready'))).toEqual([])
+  expect(checkSource(path, source('hilos-viewport', 'ready'))).toEqual([
+    report(path, 3, OWNER_REASON),
+  ])
+  expect(checkSource(path, source('mt-3', 'ready'))).toEqual([])
+})
+
 it('pairs the idle branch with an earlier live arm in a Vue chain', () => {
   const path = 'demo/sample/frontend/src/Example.vue'
   const source = [

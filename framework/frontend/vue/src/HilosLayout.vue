@@ -24,11 +24,15 @@ zero-height while none is up — the routed page content in the default slot (in
 HilosTakeoverScope, so in a takeover that only looks the page's controls stand
 disabled and the shell's do not), and a footer with the content page's copyright
 mark and About this page window, the public framework pages, and a Site map
-window (HILOS_SITE_MAP). The shell is a fixed-height viewport column (vh-100): the
-nav, banner, and footer never scroll (flex-shrink-0) and the main region grows and
-scrolls its own overflow (overflow-auto), so a page either scrolls
-inside main or — like the chat page — fills it and scrolls an inner region rather
-than the whole document. The brand, the gear, and the footer links are
+window (HILOS_SITE_MAP). The shell is a viewport column (hilos-viewport): its
+height is the dynamic viewport, with the classic viewport as the fallback, and
+the document does not scroll. Below the md breakpoint the navbar expands at, the
+nav and the banners stay in the frame and one region scrolls main with the
+footer after the content — a short page leaves the footer at the bottom of that
+region, a long page scrolls until the footer follows the content. From md up,
+main keeps the scroll and the footer stays at the bottom of the shell. A page
+either scrolls inside main or — like the chat page — fills it and scrolls an
+inner region. The brand, the gear, and the footer links are
 HilosLinks — no-refresh navigation that leaves the socket alive — so the shell
 alone moves between the project home, the admin section, and the public pages.
 While the connection reports protected mode the shell becomes the maintenance
@@ -717,7 +721,7 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
   <div data-id="hilos-boot-state" :data-state="bootState" hidden />
   <div
     v-if="!shellHeld"
-    class="d-flex flex-column vh-100 overflow-hidden"
+    class="d-flex flex-column hilos-viewport overflow-hidden"
     data-id="app-root"
   >
     <a
@@ -976,125 +980,133 @@ const adminHref = HILOS_PAGE_ROUTES[HilosPages.DASHBOARD]
       </div>
       <slot name="banner" />
     </div>
-    <main
-      id="hilos-main-content"
-      ref="pageRoot"
-      tabindex="-1"
-      class="flex-grow-1 overflow-auto"
-    >
-      <div
-        class="container h-100 py-4"
-        :class="{ 'd-flex flex-column': underMaintenance && !publicStatus }"
-      >
-        <HilosMaintenance
-          v-if="underMaintenance && !publicStatus"
-          :status="protectedMode"
-          :connection="props.connection"
-          :admin-surface="currentRoute?.admin ?? false"
-        />
-        <fieldset
-          v-else
-          ref="pageFieldset"
-          class="border-0 m-0 p-0 h-100 position-relative"
-          data-id="page-interaction-scope"
+    <div class="hilos-shell-scroll">
+      <div class="hilos-shell-page d-flex flex-column">
+        <main
+          id="hilos-main-content"
+          ref="pageRoot"
+          tabindex="-1"
+          class="hilos-shell-main"
         >
-          <HilosAccountBlocked
-            v-if="accountBlocked !== null && !publicStatus"
-            :notice="accountBlocked"
-          />
           <div
-            v-else-if="frozenShown"
-            class="row justify-content-center"
-            data-id="legal-frozen-screen"
+            class="container hilos-shell-fill py-4"
+            :class="{ 'd-flex flex-column': underMaintenance && !publicStatus }"
           >
-            <div class="col-12 col-md-10 col-lg-8">
-              <div class="text-center mb-3">
-                <span
-                  class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
-                >
-                  <i class="bi bi-snow" aria-hidden="true"></i>
-                </span>
-              </div>
-              <HilosLegalReconsent
-                variant="frozen"
-                :content="reconsentContent"
-                :view="reconsentView"
-                :loading="reconsentLoading"
-                :error="reconsentError"
-                :busy="reconsentBusy"
-                :person="reconsentPerson"
-                :deletion-scheduled="standing?.deletionEffectiveAt != null"
-                :now="reconsentNow"
-                @accept="onReconsentAccept"
-                @retry="onReconsentRetry"
-                @show="hilosLegalReconsent.show"
+            <HilosMaintenance
+              v-if="underMaintenance && !publicStatus"
+              :status="protectedMode"
+              :connection="props.connection"
+              :admin-surface="currentRoute?.admin ?? false"
+            />
+            <fieldset
+              v-else
+              ref="pageFieldset"
+              class="border-0 m-0 p-0 hilos-shell-scope position-relative"
+              data-id="page-interaction-scope"
+            >
+              <HilosAccountBlocked
+                v-if="accountBlocked !== null && !publicStatus"
+                :notice="accountBlocked"
               />
-            </div>
+              <div
+                v-else-if="frozenShown"
+                class="row justify-content-center"
+                data-id="legal-frozen-screen"
+              >
+                <div class="col-12 col-md-10 col-lg-8">
+                  <div class="text-center mb-3">
+                    <span
+                      class="bg-info-subtle text-info rounded-circle d-inline-flex align-items-center justify-content-center p-3 fs-4 lh-1"
+                    >
+                      <i class="bi bi-snow" aria-hidden="true"></i>
+                    </span>
+                  </div>
+                  <HilosLegalReconsent
+                    variant="frozen"
+                    :content="reconsentContent"
+                    :view="reconsentView"
+                    :loading="reconsentLoading"
+                    :error="reconsentError"
+                    :busy="reconsentBusy"
+                    :person="reconsentPerson"
+                    :deletion-scheduled="standing?.deletionEffectiveAt != null"
+                    :now="reconsentNow"
+                    @accept="onReconsentAccept"
+                    @retry="onReconsentRetry"
+                    @show="hilosLegalReconsent.show"
+                  />
+                </div>
+              </div>
+              <HilosTakeoverScope v-else>
+                <slot />
+              </HilosTakeoverScope>
+            </fieldset>
           </div>
-          <HilosTakeoverScope v-else>
-            <slot />
-          </HilosTakeoverScope>
-        </fieldset>
+        </main>
+        <footer
+          v-if="!underMaintenance"
+          ref="footer"
+          class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
+          data-id="app-footer"
+        >
+          <div
+            class="container d-flex align-items-center gap-3 small text-nowrap"
+          >
+            <button
+              v-if="copyrightMark !== null"
+              type="button"
+              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
+              aria-haspopup="dialog"
+              data-id="footer-copyright"
+              :aria-label="copyrightMark"
+              :disabled="siteMapBlocked"
+              :aria-describedby="
+                siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+              "
+              @click="openPageAbout"
+            >
+              <span class="d-sm-none" aria-hidden="true">©</span>
+              <span class="d-none d-sm-inline" aria-hidden="true">{{
+                copyrightMark
+              }}</span>
+            </button>
+            <HilosLink
+              v-for="link in HILOS_FOOTER_PAGES"
+              :key="link.page"
+              class="link-body-emphasis text-decoration-none"
+              :to="HILOS_PAGE_ROUTES[link.page]"
+              :data-id="`footer-link-${link.page}`"
+            >
+              {{ link.label }}
+            </HilosLink>
+            <button
+              type="button"
+              class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
+              aria-haspopup="dialog"
+              :disabled="siteMapBlocked"
+              :aria-describedby="
+                siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
+              "
+              data-id="footer-site-map"
+              @click="openSiteMap"
+            >
+              {{ HILOS_LAYOUT_COPY.siteMap }}
+            </button>
+            <span
+              class="badge border text-body-secondary fw-normal ms-auto"
+              :class="{ invisible: buildBadge === null }"
+              data-id="footer-build"
+              :title="buildBadge?.title"
+            >
+              <span class="visually-hidden"
+                >{{ HILOS_LAYOUT_COPY.build }}
+              </span>
+              {{ buildBadge?.text }}
+            </span>
+          </div>
+        </footer>
       </div>
-    </main>
-    <footer
-      v-if="!underMaintenance"
-      ref="footer"
-      class="footer flex-shrink-0 border-top bg-body-tertiary py-2"
-      data-id="app-footer"
-    >
-      <div class="container d-flex align-items-center gap-3 small text-nowrap">
-        <button
-          v-if="copyrightMark !== null"
-          type="button"
-          class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none text-truncate small align-baseline"
-          aria-haspopup="dialog"
-          data-id="footer-copyright"
-          :aria-label="copyrightMark"
-          :disabled="siteMapBlocked"
-          :aria-describedby="
-            siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
-          "
-          @click="openPageAbout"
-        >
-          <span class="d-sm-none" aria-hidden="true">©</span>
-          <span class="d-none d-sm-inline" aria-hidden="true">{{
-            copyrightMark
-          }}</span>
-        </button>
-        <HilosLink
-          v-for="link in HILOS_FOOTER_PAGES"
-          :key="link.page"
-          class="link-body-emphasis text-decoration-none"
-          :to="HILOS_PAGE_ROUTES[link.page]"
-          :data-id="`footer-link-${link.page}`"
-        >
-          {{ link.label }}
-        </HilosLink>
-        <button
-          type="button"
-          class="btn btn-link p-0 border-0 link-body-emphasis text-decoration-none small align-baseline"
-          aria-haspopup="dialog"
-          :disabled="siteMapBlocked"
-          :aria-describedby="
-            siteMapBlocked ? HILOS_CONNECTION_STATUS_TEXT_ID : undefined
-          "
-          data-id="footer-site-map"
-          @click="openSiteMap"
-        >
-          {{ HILOS_LAYOUT_COPY.siteMap }}
-        </button>
-        <span
-          class="badge border text-body-secondary fw-normal ms-auto"
-          :class="{ invisible: buildBadge === null }"
-          data-id="footer-build"
-          :title="buildBadge?.title"
-        >
-          <span class="visually-hidden">{{ HILOS_LAYOUT_COPY.build }} </span>
-          {{ buildBadge?.text }}
-        </span>
-      </div>
-    </footer>
+    </div>
     <!-- Transient notices float over the shell, so every page inside it can report
     an outcome without owning a notification surface of its own. -->
     <HilosToastHost :corner="props.toastCorner" />

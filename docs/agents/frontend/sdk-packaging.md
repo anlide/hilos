@@ -544,8 +544,11 @@ Several tier-1 components are part of the contract, so pages never reinvent them
   project passes (e.g. a trial notice); that delivery is the same in all three
   shells and only its form differs: Vue takes it through the `#banner` slot,
   React through the `banner` prop, Angular through a projected `[banner]` node.
-  The shell is a fixed-height viewport column whose main region owns the scroll,
-  so a page either scrolls inside it or fills it and scrolls an inner region;
+  The shell is a viewport column. Below the md breakpoint the nav and the
+  banners stay in the frame and one region scrolls main with the footer after
+  the content, and from md up main owns the scroll while the footer stays at
+  the bottom of the shell. A page either scrolls
+  inside main or fills it and scrolls an inner region;
   the framework defines the footer and Site map (`HILOS_FOOTER_PAGES` and
   `HILOS_SITE_MAP`): Privacy is a direct footer link, and the Site map dialog
   lists mounted framework pages. On a content page, the © mark comes first and

@@ -227,7 +227,7 @@ function onModalToggle(open: boolean): void {
     v-if="isHilosUserCardPage(route.page)"
     :status="cardLiveStatus"
   />
-  <div ref="pageSlot" class="h-100" data-id="hilos-page-slot">
+  <div ref="pageSlot" class="hilos-shell-slot" data-id="hilos-page-slot">
     <div ref="accessLossSurface" tabindex="-1">
       <div role="status" aria-live="polite">
         <p

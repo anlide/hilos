@@ -99,7 +99,7 @@ const ACCESS_LOST = computedSignal(() => hilosAccessLossReason.get() !== null)
       [attr.data-state]="pageState()"
       hidden
     ></div>
-    <div #pageSlot class="h-100" data-id="hilos-page-slot">
+    <div #pageSlot class="hilos-shell-slot" data-id="hilos-page-slot">
       <div #accessLossSurface tabindex="-1">
         <div role="status" aria-live="polite">
           @if (sessionEnded()) {
