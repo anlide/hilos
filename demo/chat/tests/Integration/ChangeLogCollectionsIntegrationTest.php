@@ -49,6 +49,7 @@ use Hilos\Database\ChangeLog\Section\ChangeLogHistoryRow;
 use Hilos\Database\ChangeLog\Section\ChangeLogReadCollection;
 use Hilos\Database\ChangeLog\Section\ChangeLogReceipt;
 use Hilos\Database\ChangeLog\Section\ChangeLogTableDetail;
+use Hilos\Database\ChangeLog\Section\ChangeLogTriggerOwner;
 use Hilos\Database\ConnectionReadBoundary;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\DatabaseNames;
@@ -509,8 +510,24 @@ final class ChangeLogCollectionsIntegrationTest extends ChangeLogCollectionsMeta
             $this->assertSame('project', Hilos::$db->changeLogTables->sectionTable('bot')->summary->owner->value);
             $untracked = Hilos::$db->changeLogTables->sectionTable('event');
             $this->assertFalse($untracked->summary->journaled);
-            $this->assertSame([], $untracked->triggers);
+            $this->assertCount(1, $untracked->triggers);
+            $this->assertSame('chat_bot_message_count_reset', $untracked->triggers[0]->name);
+            $this->assertSame(ChangeLogTriggerOwner::CUSTOM, $untracked->triggers[0]->owner);
+            $this->assertSame('AFTER', $untracked->triggers[0]->timing);
+            $this->assertSame('INSERT', $untracked->triggers[0]->event);
+            $this->assertSame('event', $untracked->triggers[0]->table);
+            $this->assertSame(['bot' => ['message_count']], $untracked->triggers[0]->writes->writes);
+            $this->assertSame([], $untracked->triggers[0]->writes->inserts);
+            $this->assertSame([], $untracked->triggers[0]->writes->deletes);
+            $this->assertSame(183, $untracked->triggers[0]->validFromMigration);
             foreach ($untracked->columns as $column) {
+                $this->assertNull($column->mode);
+                $this->assertNull($column->storage);
+            }
+            $triggerless = Hilos::$db->changeLogTables->sectionTable('hilos_session');
+            $this->assertFalse($triggerless->summary->journaled);
+            $this->assertSame([], $triggerless->triggers);
+            foreach ($triggerless->columns as $column) {
                 $this->assertNull($column->mode);
                 $this->assertNull($column->storage);
             }

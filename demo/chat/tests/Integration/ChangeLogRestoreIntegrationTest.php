@@ -1092,7 +1092,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $live = self::triggerCatalog();
         $names = array_map(static fn (JournalTriggerFile $file): string => $file->name, $files);
         $this->assertCount(18, $names);
-        $customNames = ['chat_bot_message_count'];
+        $customNames = ['chat_bot_message_count', 'chat_bot_message_count_reset'];
         if ($customTriggerName !== null) {
             $customNames[] = $customTriggerName;
         }

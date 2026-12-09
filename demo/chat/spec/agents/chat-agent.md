@@ -93,6 +93,7 @@ hold the message composer in the session subsystem.
   journal row still links an event to unlink. After all answers confirm, it
   collects attachment file ids, deletes all events, adds the `chat_cleared`
   event and hands the ids to `Hilos::$files->remove()` — the files library
-  removes the rows and their bytes at once. With no linked users, cleanup
-  happens in the same tick. A refusal or missing answer leaves the history
-  for the next cron.
+  removes the rows and their bytes at once. Inserting `chat_cleared` fires
+  `chat_bot_message_count_reset`, which resets every bot's nonzero
+  `message_count` to zero. With no linked users, cleanup happens in the same
+  tick. A refusal or missing answer leaves the history for the next cron.

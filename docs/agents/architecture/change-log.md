@@ -1549,7 +1549,9 @@ in step with the owners of the rows they touch through five safeguards listed in
 [One Writer Per Column](#one-writer-per-column),
 [A Substituted Row Is Read Back](#a-substituted-row-is-read-back) and
 [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
-Chat installs `chat_bot_message_count` to count each bot's messages.
+Chat installs `chat_bot_message_count` on `event_message` to count each bot's
+messages and `chat_bot_message_count_reset` on `event` to reset nonzero
+`bot.message_count` values to zero when a `chat_cleared` event is inserted.
 The ecommerce-shop demo installs `shop_product_stock_units_after_insert`,
 `shop_product_stock_units_after_update` and `shop_product_stock_units_after_delete`
 on `product_warehouse_stock` to maintain each product's total across warehouses
@@ -1968,6 +1970,13 @@ and announcement timing.
   have no messages. This runs before the new trigger files are installed.
   The Bots page shows that initial count. The first new message a bot sends
   adds one and journals the increment under its `bot_message` receipt.
+- Chat history cleanup inserts `chat_cleared` under the `cleanup_history` cron
+  receipt. `chat_bot_message_count_reset` on `event` resets nonzero
+  `bot.message_count` values to zero, the journal records those updates under
+  that receipt, and custom-trigger delivery brings the zeros to the bots owner.
+  Every ORM insert into `event` under a receipt queues its own
+  `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` signal, alongside the `event_message`
+  signal when a message is inserted.
 - Ecommerce-shop migration 139 fills `product.stock_units` with the sum of each
   product's warehouse units, using zero for a product with no stock rows.
   The catalog seed recomputes the totals after inserting its stock rows because

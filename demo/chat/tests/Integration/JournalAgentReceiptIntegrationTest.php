@@ -9,10 +9,13 @@ use Demo\Chat\Agents\BotAgent;
 use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
 use Demo\Chat\Agents\LibraryAgent;
+use Demo\Chat\Constants\ChatCronConstants;
 use Demo\Chat\Constants\ChatEventType;
 use Demo\Chat\Constants\ChatSignalConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Core\Router\DTO\BotMessageSignalData;
+use Demo\Chat\Core\Router\DTO\UserRenameFeedUnlinkSignalData;
+use Demo\Chat\Core\Router\DTO\UserRenameFeedUnlinkedSignalData;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
 use Demo\Chat\Database\Entity\Item\Bot as EntityBot;
@@ -62,6 +65,7 @@ use Hilos\Database\Settings\SettingsCatalogConstants;
 use Hilos\HilosException;
 use Hilos\LLM\Contract\AsyncChatLLMInterface;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
+use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\TriggerCatalog;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -79,6 +83,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     private const string EMPTY_ACTION = 'journal.receipt.agent.empty';
 
     private const string HUMAN_ACTION = 'journal.receipt.web.setting';
+
+    private const string CLEANUP_CRON_EXPRESSION = '*/30 * * * *';
 
     /** @var array<string, int> Journal high water marks before the case */
     private array $baseline = [];
@@ -102,11 +108,15 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
 
     private ?int $botId = null;
 
+    private ?int $secondBotId = null;
+
     private ?ChatAgent $recipient = null;
 
     private ?int $humanAuthorId = null;
 
     private ?int $humanMessageEventId = null;
+
+    private bool $clearEventsOnTearDown = false;
 
     private ?JournalReceiptSyncWorker $triggerWorker = null;
 
@@ -487,6 +497,110 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertReceiptContextCleared();
     }
 
+    /** History cleanup under a cron receipt resets active bot counters and delivers zero to the owner. */
+    public function testHistoryClearUnderCronReceiptResetsCountersAndDeliversZeroToOwner(): void
+    {
+        [$heldProfile, $quietProfile] = $this->prepareBotsForHistoryClear('before-clear');
+
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
+        $cronReceiptId = $this->fireHistoryCleanupCron();
+
+        $this->assertHistoryClearResetDelivered($router, $cronReceiptId, $heldProfile, $quietProfile, 'after-clear');
+
+        $tailRouter = new JournalReceiptSyncRouter();
+        Hilos::$sr = $tailRouter;
+        $afterReceiptId = $this->sendBotMessageUnderReceipt($tailRouter, 'After clear');
+
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame(0, $this->storedBotCount($this->secondBotId));
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(1, $heldProfile->messageCount);
+        $this->assertFirstWindowCount('after-clear-reply', 1);
+        $this->assertCounterIncrement($afterReceiptId);
+        $this->assertReceiptContextCleared();
+    }
+
+    /** History cleanup waiting for personal rename-journal owners resets bot counters under the same cron receipt. */
+    public function testHistoryClearAwaitingRenameUnlinkResetsCountersUnderSameCronReceipt(): void
+    {
+        [$heldProfile, $quietProfile] = $this->prepareBotsForHistoryClear('before-linked-clear');
+
+        $this->humanAuthorId = Hilos::$db->users->actions->createWithName('Renamed person')->id;
+        $this->assertNotNull($this->humanAuthorId);
+        $rename = Hilos::$db->userRenames->actions->add(
+            $this->humanAuthorId,
+            $this->humanAuthorId,
+            'Previous name',
+            'Renamed person',
+        );
+        $this->feedLineFor($rename);
+        $this->assertSame([$this->humanAuthorId], Hilos::$db->userRenames->linkedUserIds());
+
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
+        $cronReceiptId = $this->fireHistoryCleanupCron();
+        $this->assertReceiptContextCleared();
+
+        $unlinkFrame = $this->takeSingleQueuedAgentSignal(ChatSignalConstants::USER_RENAME_FEED_UNLINK);
+        $this->assertInstanceOf(AgentSignalData::class, $unlinkFrame->data);
+        $this->assertInstanceOf(UserRenameFeedUnlinkSignalData::class, $unlinkFrame->data->data);
+        $this->assertSame($this->humanAuthorId, $unlinkFrame->data->data->userId);
+        $this->assertSame($cronReceiptId, $unlinkFrame->data->receiptId);
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame(0, $this->logCount($cronReceiptId));
+        $pendingReceipt = $this->receipt($cronReceiptId);
+        $this->assertNotNull($pendingReceipt);
+        $this->assertSame(1, (int) $pendingReceipt['open_handovers']);
+
+        $owner = $this->personAgent($this->humanAuthorId);
+        $this->underAgent($owner, fn () => JournalReceiptScope::join(
+            $unlinkFrame->data->receiptId,
+            $owner->getId(),
+            function () use ($owner, $unlinkFrame, $cronReceiptId): void {
+                $this->assertSame($cronReceiptId, JournalReceiptScope::currentId());
+                $owner->onSignalAgent(
+                    $unlinkFrame->data,
+                    SignalSource::describe($unlinkFrame->signalSource),
+                    $unlinkFrame->signalName->getName(),
+                );
+            },
+        ));
+        $this->assertReceiptContextCleared();
+
+        $answerFrame = $this->takeSingleQueuedAgentSignal(ChatSignalConstants::USER_RENAME_FEED_UNLINKED);
+        $this->assertInstanceOf(AgentSignalData::class, $answerFrame->data);
+        $this->assertInstanceOf(UserRenameFeedUnlinkedSignalData::class, $answerFrame->data->data);
+        $this->assertSame($this->humanAuthorId, $answerFrame->data->data->userId);
+        $this->assertSame($unlinkFrame->data->data->clearId, $answerFrame->data->data->clearId);
+        $this->assertTrue($answerFrame->data->data->unlinked);
+        $this->assertSame($cronReceiptId, $answerFrame->data->receiptId);
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame(0, $this->logCount($cronReceiptId));
+        $awaitingReceipt = $this->receipt($cronReceiptId);
+        $this->assertNotNull($awaitingReceipt);
+        $this->assertSame(1, (int) $awaitingReceipt['open_handovers']);
+
+        $this->underAgent($this->recipient, fn () => JournalReceiptScope::join(
+            $answerFrame->data->receiptId,
+            $this->recipient->getId(),
+            function () use ($answerFrame, $cronReceiptId): void {
+                $this->assertSame($cronReceiptId, JournalReceiptScope::currentId());
+                Database::sql('SELECT @hilos_receipt AS `id`');
+                $this->assertSame((string) $cronReceiptId, Database::field('id'));
+                $this->recipient->onSignalAgent(
+                    $answerFrame->data,
+                    SignalSource::describe($answerFrame->signalSource),
+                    $answerFrame->signalName->getName(),
+                );
+            },
+        ));
+
+        $this->assertHistoryClearResetDelivered($router, $cronReceiptId, $heldProfile, $quietProfile, 'after-linked-clear');
+        $this->assertNull(Hilos::$db->userRenames[(int) $rename->id]->eventId);
+        $this->assertSame([], Hilos::$db->userRenames->linkedUserIds());
+    }
+
     /**
      * The agent's claim and an isolated settings row live beside the installed service triggers.
      *
@@ -535,22 +649,31 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
                     $this->baseline,
                     function (): void {
                         if ($this->recipient !== null) {
-                            $rows = Database::sql('SELECT `event_id` FROM `event_message` WHERE `author_bot_id` = ?', [$this->botId])->rows();
-                            $eventIds = array_map(static fn (array $row): int => (int)$row['event_id'], $rows);
-                            if ($this->humanMessageEventId !== null) {
-                                $eventIds[] = $this->humanMessageEventId;
+                            if ($this->clearEventsOnTearDown) {
+                                $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteAll());
+                            } else {
+                                $rows = Database::sql('SELECT `event_id` FROM `event_message` WHERE `author_bot_id` = ?', [$this->botId])->rows();
+                                $eventIds = array_map(static fn (array $row): int => (int)$row['event_id'], $rows);
+                                if ($this->humanMessageEventId !== null) {
+                                    $eventIds[] = $this->humanMessageEventId;
+                                }
+                                $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteByIds($eventIds));
                             }
-                            $this->underAgent($this->recipient, static fn () => Hilos::$db->events->actions->deleteByIds($eventIds));
                         }
                     },
                     function (): void {
                         if ($this->humanAuthorId !== null) {
-                            Hilos::$db->users[$this->humanAuthorId]->actions->delete();
+                            Hilos::$db->userRenames->actions->deleteByUser($this->humanAuthorId);
+                            if (isset(Hilos::$db->users[$this->humanAuthorId])) {
+                                Hilos::$db->users[$this->humanAuthorId]->actions->delete();
+                            }
                         }
                     },
                     function (): void {
-                        if ($this->botId !== null && isset(Hilos::$db->bots[$this->botId])) {
-                            Hilos::$db->bots[$this->botId]->actions->delete();
+                        foreach ([$this->botId, $this->secondBotId] as $botId) {
+                            if ($botId !== null && isset(Hilos::$db->bots[$botId])) {
+                                Hilos::$db->bots[$botId]->actions->delete();
+                            }
                         }
                     },
                     function (): void {
@@ -614,10 +737,13 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     /**
      * @param string $acceptKey Connection opening its first bots window
      * @param int $expected Count the bot's entity slot should carry
+     * @param ?int $botId Bot row to check, defaulting to the primary fixture bot
      * @throws HilosException When the subscription cannot build the window
      */
-    private function assertFirstWindowCount(string $acceptKey, int $expected): void
+    private function assertFirstWindowCount(string $acceptKey, int $expected, ?int $botId = null): void
     {
+        $targetBotId = $botId ?? $this->botId;
+        $this->assertNotNull($targetBotId);
         $windows = [ChatTableContext::bots => new TableWindowDescriptorDTO()];
         Hilos::$sr->subscribeToPage(
             AdminBotsPage::PAGE,
@@ -628,8 +754,8 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $this->assertArrayHasKey(ChatTableContext::bots, $payload->windows);
         $rows = $payload->windows[ChatTableContext::bots][TableWindowSignalData::rows];
         $byId = array_column($rows, PagePayload::slots, BrowserPageSignalData::rowKey);
-        $this->assertArrayHasKey($this->botId, $byId);
-        $this->assertSame($expected, $byId[$this->botId][ChatDbContext::bots][BotTableRow::messageCount]);
+        $this->assertArrayHasKey($targetBotId, $byId);
+        $this->assertSame($expected, $byId[$targetBotId][ChatDbContext::bots][BotTableRow::messageCount]);
     }
 
     /** Profile and status deltas preserve the committed count already delivered to the window. */
@@ -660,29 +786,37 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * @param JournalReceiptSyncRouter $router Router that captured the committed message's trigger frame
+     * @param JournalReceiptSyncRouter $router Router that captured the committed message's trigger frames
      * @param int $receiptId Receipt carried to the journal
      * @param ?int $updatedBotKey Bot row sent to the library, absent for a human message
      */
     private function assertTriggerDelivery(JournalReceiptSyncRouter $router, int $receiptId, ?int $updatedBotKey): void
     {
-        $this->triggerWorker = new JournalReceiptSyncWorker();
+        $this->triggerWorker ??= new JournalReceiptSyncWorker();
         $delivered = $router->deliverTo($this->triggerWorker);
 
-        $expected = [HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED];
+        $expected = [
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
+        ];
         if ($updatedBotKey !== null) {
+            $expected[] = HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS;
             $expected[] = HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS;
         }
         $this->assertSame($expected, array_map(static fn (SignalDTO $frame): string => $frame->signalName->getName(), $delivered));
-        $this->assertInstanceOf(AgentSignalData::class, $delivered[0]->data);
-        $this->assertInstanceOf(CustomTriggerFiredSignalData::class, $delivered[0]->data->data);
-        $this->assertSame($receiptId, $delivered[0]->data->data->receiptId);
-        $this->assertSame(ChatDbContext::eventMessages, $delivered[0]->data->data->collectionKey);
+        foreach ([0 => ChatDbContext::events, 1 => ChatDbContext::eventMessages] as $index => $collectionKey) {
+            $this->assertInstanceOf(AgentSignalData::class, $delivered[$index]->data);
+            $this->assertInstanceOf(CustomTriggerFiredSignalData::class, $delivered[$index]->data->data);
+            $this->assertSame($receiptId, $delivered[$index]->data->data->receiptId);
+            $this->assertSame($collectionKey, $delivered[$index]->data->data->collectionKey);
+        }
         if ($updatedBotKey !== null) {
-            $this->assertInstanceOf(AgentSignalData::class, $delivered[1]->data);
-            $this->assertInstanceOf(CustomTriggerRowsSignalData::class, $delivered[1]->data->data);
-            $this->assertSame(ChatDbContext::bots, $delivered[1]->data->data->collectionKey);
-            $this->assertSame([[$updatedBotKey]], $delivered[1]->data->data->updated);
+            foreach ([2, 3] as $index) {
+                $this->assertInstanceOf(AgentSignalData::class, $delivered[$index]->data);
+                $this->assertInstanceOf(CustomTriggerRowsSignalData::class, $delivered[$index]->data->data);
+                $this->assertSame(ChatDbContext::bots, $delivered[$index]->data->data->collectionKey);
+                $this->assertSame([[$updatedBotKey]], $delivered[$index]->data->data->updated);
+            }
         }
     }
 
@@ -709,10 +843,15 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         return Database::row();
     }
 
-    /** @return int Persisted counter of the fixture bot in the current transaction */
-    private function storedBotCount(): int
+    /**
+     * @param ?int $botId Bot row to read, defaulting to the primary fixture bot
+     * @return int Persisted counter of the fixture bot in the current transaction
+     */
+    private function storedBotCount(?int $botId = null): int
     {
-        $value = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` = ?', [$this->botId])->field('message_count');
+        $targetBotId = $botId ?? $this->botId;
+        $this->assertNotNull($targetBotId);
+        $value = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` = ?', [$targetBotId])->field('message_count');
         $this->assertNotNull($value);
         return (int) $value;
     }
@@ -761,16 +900,21 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
             [Database::lastInsertId(), $this->botId, $message]);
     }
 
-    /** @return list<array<string, ?string>> Counter changes of the fixture bot journaled above the case's high water mark */
-    private function counterChangesAboveBaseline(): array
+    /**
+     * @param ?int $botId Bot row to inspect, defaulting to the primary fixture bot
+     * @return list<array<string, ?string>> Counter changes of the fixture bot journaled above the case's high water mark
+     */
+    private function counterChangesAboveBaseline(?int $botId = null): array
     {
+        $targetBotId = $botId ?? $this->botId;
+        $this->assertNotNull($targetBotId);
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         return Database::sql("SELECT l.receipt_id, f.name, c.old_value, c.new_value, c.custom_trigger_name FROM {$database}.hilos_change_log l"
             . " JOIN {$database}.hilos_change_log_table t ON t.id = l.table_id"
             . " JOIN {$database}.hilos_change_log_change c ON c.log_id = l.id"
             . " JOIN {$database}.hilos_change_log_field f ON f.id = c.field_id"
             . " WHERE l.id > ? AND t.name = 'bot' AND l.mutation_type = 'update' AND l.record_key = ?",
-            [$this->baseline['hilos_change_log'], json_encode([$this->botId], JSON_THROW_ON_ERROR)])->rows();
+            [$this->baseline['hilos_change_log'], json_encode([$targetBotId], JSON_THROW_ON_ERROR)])->rows();
     }
 
     /**
@@ -870,6 +1014,207 @@ final class JournalAgentReceiptIntegrationTest extends IntegrationTestCase
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
         Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log` WHERE `receipt_id` = ?", [$receiptId]);
         return (int) Database::field('count');
+    }
+
+    /**
+     * Creates two bots (the first with one delivered message, the second with none) and a chat owner.
+     *
+     * @param string $windowAcceptKey Connection key verifying the first window before history cleanup
+     * @return array{Bot, Bot} Held profiles of the active bot and the untouched bot
+     */
+    private function prepareBotsForHistoryClear(string $windowAcceptKey): array
+    {
+        $this->recipient = new ChatAgent();
+        OwnershipDeclaration::claimAll($this->recipient);
+        $this->clearEventsOnTearDown = true;
+        $this->underAgent($this->recipient, static function (): void {
+            Hilos::$db->events->actions->deleteAll();
+            Hilos::$db->events->actions->addChatCleared();
+            Hilos::$db->events->actions->deleteAll();
+        });
+        $this->drainSignals();
+        $this->assertSame([], Hilos::$db->userRenames->linkedUserIds());
+        $this->botId = (int) Hilos::$db->bots->actions->create('Receipt Bot')->id;
+        $this->secondBotId = (int) Hilos::$db->bots->actions->create('Quiet Receipt Bot')->id;
+        $heldProfile = Hilos::$db->bots[$this->botId];
+        $quietProfile = Hilos::$db->bots[$this->secondBotId];
+
+        $router = new JournalReceiptSyncRouter();
+        Hilos::$sr = $router;
+        $this->sendBotMessageUnderReceipt($router, 'Before clear');
+        $this->assertSame(1, $this->storedBotCount());
+        $this->assertSame(0, $this->storedBotCount($this->secondBotId));
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(1, $heldProfile->messageCount);
+        $this->assertSame(0, $quietProfile->messageCount);
+        $this->assertFirstWindowCount($windowAcceptKey, 1);
+        $this->assertFirstWindowCount($windowAcceptKey . '-quiet', 0, $this->secondBotId);
+
+        return [$heldProfile, $quietProfile];
+    }
+
+    /**
+     * Sends one bot message through ChatAgent under a receipt and delivers its counter update to the bot library.
+     *
+     * @param JournalReceiptSyncRouter $router Router capturing the committed write's trigger frames
+     * @param string $message Message body written for the primary fixture bot
+     * @return int Receipt under which the message and its counter increment were recorded
+     */
+    private function sendBotMessageUnderReceipt(JournalReceiptSyncRouter $router, string $message): int
+    {
+        $this->assertNotNull($this->botId);
+        $this->assertNotNull($this->recipient);
+        $receiptId = $this->underAgent($this->recipient, fn (): ?int => JournalReceiptScope::run(
+            JournalReceiptData::agent(ChatSignalConstants::BOT_MESSAGE, $this->recipient->getId()),
+            function () use ($message): ?int {
+                $this->recipient->onSignalAgent(
+                    new AgentSignalData(new BotMessageSignalData($this->botId, $message)),
+                    '',
+                    ChatSignalConstants::BOT_MESSAGE,
+                );
+                return JournalReceiptScope::currentId();
+            },
+        ));
+        $this->assertNotNull($receiptId);
+        $this->assertTriggerDelivery($router, $receiptId, $this->botId);
+        $this->drainSignals();
+        $this->assertReceiptContextCleared();
+
+        return $receiptId;
+    }
+
+    /**
+     * Runs the history-cleanup cron handler under a cron receipt.
+     *
+     * @return int Cron receipt identifier created for this cleanup attempt
+     */
+    private function fireHistoryCleanupCron(): int
+    {
+        $this->assertNotNull($this->recipient);
+        $cronReceiptId = $this->underAgent($this->recipient, fn (): ?int => JournalReceiptScope::run(
+            JournalReceiptData::cron(ChatCronConstants::CLEANUP_HISTORY, self::CLEANUP_CRON_EXPRESSION, $this->recipient->getId()),
+            function (): ?int {
+                $this->recipient->onSignalCron(
+                    new CronSignalDTO(ChatCronConstants::CLEANUP_HISTORY),
+                    '',
+                    ChatCronConstants::CLEANUP_HISTORY,
+                );
+                return JournalReceiptScope::currentId();
+            },
+        ));
+        $this->assertNotNull($cronReceiptId);
+
+        return $cronReceiptId;
+    }
+
+    /**
+     * Verifies the reset journal row, trigger delivery, owner profile, DB sync and first bots window.
+     *
+     * @param JournalReceiptSyncRouter $router Router that captured the clear's trigger frames
+     * @param int $cronReceiptId Cron receipt under which the clear ran
+     * @param Bot $heldProfile Held profile of the bot whose counter was reset
+     * @param Bot $quietProfile Held profile of the untouched bot
+     * @param string $windowAcceptKey Connection key for checking the first bots window after clear
+     */
+    private function assertHistoryClearResetDelivered(
+        JournalReceiptSyncRouter $router,
+        int $cronReceiptId,
+        Bot $heldProfile,
+        Bot $quietProfile,
+        string $windowAcceptKey,
+    ): void {
+        $this->assertNotNull($this->botId);
+        $this->assertNotNull($this->secondBotId);
+        $this->assertNotNull($this->recipient);
+        $this->assertSame(0, $this->storedBotCount());
+        $this->assertSame(0, $this->storedBotCount($this->secondBotId));
+
+        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $changes = Database::sql("SELECT l.record_key, f.name, c.old_value, c.new_value, c.custom_trigger_name"
+            . " FROM {$database}.hilos_change_log l"
+            . " JOIN {$database}.hilos_change_log_table t ON t.id = l.table_id"
+            . " JOIN {$database}.hilos_change_log_change c ON c.log_id = l.id"
+            . " JOIN {$database}.hilos_change_log_field f ON f.id = c.field_id"
+            . " WHERE l.receipt_id = ? AND t.name = 'bot' AND l.mutation_type = 'update'", [$cronReceiptId])->rows();
+        $this->assertSame([[
+            'record_key' => json_encode([$this->botId], JSON_THROW_ON_ERROR),
+            'name' => 'message_count',
+            'old_value' => '1',
+            'new_value' => '0',
+            'custom_trigger_name' => 'chat_bot_message_count_reset',
+        ]], $changes);
+        $this->assertSame([], $this->counterChangesAboveBaseline($this->secondBotId));
+        $this->assertSame(1, $this->logCount($cronReceiptId));
+
+        $this->triggerWorker ??= new JournalReceiptSyncWorker();
+        $delivered = $router->deliverTo($this->triggerWorker);
+        $this->assertSame([
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+        ], array_map(static fn (SignalDTO $frame): string => $frame->signalName->getName(), $delivered));
+        $this->assertInstanceOf(AgentSignalData::class, $delivered[0]->data);
+        $this->assertInstanceOf(CustomTriggerFiredSignalData::class, $delivered[0]->data->data);
+        $this->assertSame(ChatDbContext::events, $delivered[0]->data->data->collectionKey);
+        $this->assertSame(CustomTriggerFiredSignalData::INSERT, $delivered[0]->data->data->event);
+        $this->assertSame($cronReceiptId, $delivered[0]->data->data->receiptId);
+        $this->assertSame($this->recipient->getId(), $delivered[0]->data->data->writerAgentId);
+        $this->assertInstanceOf(AgentSignalData::class, $delivered[1]->data);
+        $this->assertInstanceOf(CustomTriggerRowsSignalData::class, $delivered[1]->data->data);
+        $this->assertSame(ChatDbContext::bots, $delivered[1]->data->data->collectionKey);
+        $this->assertSame([], $delivered[1]->data->data->created);
+        $this->assertSame([[$this->botId]], $delivered[1]->data->data->updated);
+        $this->assertSame([], $delivered[1]->data->data->deleted);
+
+        $this->assertSame($heldProfile, Hilos::$db->bots[$this->botId]);
+        $this->assertSame(0, $heldProfile->messageCount);
+        $this->assertSame($quietProfile, Hilos::$db->bots[$this->secondBotId]);
+        $this->assertSame(0, $quietProfile->messageCount);
+
+        $botFacts = array_values(array_filter(
+            $this->queuedRowFacts(),
+            static fn (DbSyncSignalDataInterface $fact): bool => $fact->collectionKey === ChatDbContext::bots,
+        ));
+        $this->assertCount(1, $botFacts);
+        $this->assertInstanceOf(DbSyncUpdatedSignalData::class, $botFacts[0]);
+        $this->assertSame((string) $this->botId, $botFacts[0]->idString);
+        $this->assertSame([EntityBot::message_count => 0], $botFacts[0]->row);
+        $this->assertNull($botFacts[0]->receiptId);
+        $this->assertNull($botFacts[0]->writerAgentId);
+
+        $this->assertFirstWindowCount($windowAcceptKey, 0);
+        $this->assertFirstWindowCount($windowAcceptKey . '-quiet', 0, $this->secondBotId);
+
+        $closedReceipt = $this->receipt($cronReceiptId);
+        $this->assertNotNull($closedReceipt);
+        $this->assertNull($closedReceipt['actor_user_id']);
+        $this->assertNull($closedReceipt['subject_user_id']);
+        $this->assertNull($closedReceipt['session_id']);
+        $this->assertSame('cron', $closedReceipt['channel']);
+        $this->assertSame(ChatCronConstants::CLEANUP_HISTORY, $closedReceipt['action']);
+        $this->assertSame(ChatCronConstants::CLEANUP_HISTORY . ' (' . self::CLEANUP_CRON_EXPRESSION . ')', $closedReceipt['source']);
+        $this->assertSame($this->recipient->getId(), $closedReceipt['agent']);
+        $this->assertSame(0, (int) $closedReceipt['open_handovers']);
+        $this->assertReceiptContextCleared();
+    }
+
+    /**
+     * Drains the router queue and returns the single frame matching the expected agent signal name.
+     *
+     * @param string $expectedName Queued agent signal name to capture
+     * @return SignalDTO Captured frame with its original AgentSignalData envelope intact
+     */
+    private function takeSingleQueuedAgentSignal(string $expectedName): SignalDTO
+    {
+        $matched = [];
+        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $this->assertNotSame(HilosSignalConstants::HILOS_FILE_REMOVE, $frame->signalName->getName());
+            if ($frame->signalName->getName() === $expectedName) {
+                $matched[] = $frame;
+            }
+        }
+        $this->assertCount(1, $matched);
+
+        return $matched[0];
     }
 
 

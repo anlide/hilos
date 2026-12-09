@@ -196,6 +196,12 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
                     'writesTo' => [['table' => 'bot', 'statement' => 'UPDATE', 'columns' => ['message_count']]],
                     'validFromMigration' => 183,
                 ],
+                [
+                    'name' => 'chat_bot_message_count_reset', 'owner' => 'custom', 'timing' => 'AFTER', 'event' => 'INSERT',
+                    'table' => 'event',
+                    'writesTo' => [['table' => 'bot', 'statement' => 'UPDATE', 'columns' => ['message_count']]],
+                    'validFromMigration' => 183,
+                ],
             ],
         ], $section);
     }
@@ -341,7 +347,7 @@ final class ChangeLogTablePageIntegrationTest extends IntegrationTestCase
             }
             if ($tableKey === ChatTableContext::hilosChangeLogTableTriggers) {
                 $rows = $response->payload->windows[$tableKey][TableConstants::RESULT_KEY_ROWS];
-                self::assertCount(4, $rows);
+                self::assertCount(5, $rows);
                 self::assertSame('service', $rows[0]['slots']['trigger']['owner']);
                 self::assertSame($expected['triggers'], array_map(
                     static fn (array $row): array => $row['slots']['trigger'],

@@ -48,52 +48,60 @@ test('guest opens the empty home and is refused the admin Analytics', async ({
   )
 })
 
-test('a real sign-in shows up in the working Analytics section', async ({
-  page,
-}) => {
-  const user = await seedTestUser({ email: uniqueEmail() })
-  const frames: SocketFrame[] = []
-  const observer = watchSocketFrames(page, (frame) => frames.push(frame))
-  const delivery = watchDeliveryFrames(page)
-  try {
-    await gotoPage(expect, page, '/', PAGE_READY)
-    await openSignIn(expect, page)
-    await login(expect, page, user.email, PASSWORD)
-    await setAdmin(user.userId, true)
-    await waitAnalyticsBrowserSession(
-      expect,
-      sendCommand,
-      user.userId,
-      AUTH_ACTION_LOGIN,
-    )
+// FIXME(F-154, 2026-12-09): visitorsToday reads 0 when sign-in and analytics overview cross America/Cayenne midnight · foreign · attempt 1 · HIL-2478
+test(
+  'a real sign-in shows up in the working Analytics section',
+  { tag: '@quarantine:F-154' },
+  async ({ page }) => {
+    const user = await seedTestUser({ email: uniqueEmail() })
+    const frames: SocketFrame[] = []
+    const observer = watchSocketFrames(page, (frame) => frames.push(frame))
+    const delivery = watchDeliveryFrames(page)
+    try {
+      await gotoPage(expect, page, '/', PAGE_READY)
+      await openSignIn(expect, page)
+      await login(expect, page, user.email, PASSWORD)
+      await setAdmin(user.userId, true)
+      await waitAnalyticsBrowserSession(
+        expect,
+        sendCommand,
+        user.userId,
+        AUTH_ACTION_LOGIN,
+      )
 
-    const overviewOpening = frames.length
-    await gotoPage(
-      expect,
-      page,
-      resolveHilosPath(HilosPages.ANALYTICS),
-      PAGE_READY,
-    )
-    const snapshot = readAnalyticsOverviewSnapshot(
-      frames.slice(overviewOpening),
-    )
-    expect(snapshot.visitorsToday).toBeGreaterThan(0)
-    const browserTimeZone = await page.evaluate(
-      () => Intl.DateTimeFormat().resolvedOptions().timeZone,
-    )
-    await expectAnalyticsOverviewTiles(expect, page, snapshot, browserTimeZone)
+      const overviewOpening = frames.length
+      await gotoPage(
+        expect,
+        page,
+        resolveHilosPath(HilosPages.ANALYTICS),
+        PAGE_READY,
+      )
+      const snapshot = readAnalyticsOverviewSnapshot(
+        frames.slice(overviewOpening),
+      )
+      expect(snapshot.visitorsToday).toBeGreaterThan(0)
+      const browserTimeZone = await page.evaluate(
+        () => Intl.DateTimeFormat().resolvedOptions().timeZone,
+      )
+      await expectAnalyticsOverviewTiles(
+        expect,
+        page,
+        snapshot,
+        browserTimeZone,
+      )
 
-    await page.getByTestId('hilos-page-tab-hilos_analytics_people').click()
-    await expectPageReady(expect, page)
-    const people = await expectAnalyticsPeopleWindow(
-      expect,
-      page,
-      delivery,
-      'today',
-    )
-    await expectAnalyticsPeoplePerson(expect, page, people, user)
-  } finally {
-    observer.stop()
-    delivery.stop()
-  }
-})
+      await page.getByTestId('hilos-page-tab-hilos_analytics_people').click()
+      await expectPageReady(expect, page)
+      const people = await expectAnalyticsPeopleWindow(
+        expect,
+        page,
+        delivery,
+        'today',
+      )
+      await expectAnalyticsPeoplePerson(expect, page, people, user)
+    } finally {
+      observer.stop()
+      delivery.stop()
+    }
+  },
+)

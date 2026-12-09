@@ -264,11 +264,18 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
         $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
         $update = 'UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`author_bot_id`;';
         $scopedUpdate = self::expectedScopedUpdate($update, 'chat_bot_message_count', 'bot', 'message_count');
+        $resetUpdate = 'UPDATE `bot` SET `message_count` = 0 WHERE `message_count` <> 0;';
+        $scopedResetUpdate = self::expectedScopedUpdate($resetUpdate, 'chat_bot_message_count_reset', 'bot', 'message_count');
         $this->assertCanonical([
             'chat_bot_message_count' => [
                 'table' => 'event_message',
                 'timing' => 'AFTER',
                 'body' => "BEGIN\n    {$scopedUpdate}\nEND",
+            ],
+            'chat_bot_message_count_reset' => [
+                'table' => 'event',
+                'timing' => 'AFTER',
+                'body' => "BEGIN\n    IF NEW.`type` = 'chat_cleared' THEN\n        {$scopedResetUpdate}\n    END IF;\nEND",
             ],
         ]);
     }

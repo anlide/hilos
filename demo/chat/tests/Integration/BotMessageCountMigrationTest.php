@@ -22,8 +22,9 @@ final class BotMessageCountMigrationTest extends ChatMigrationTestCase
         $latest = Migration::getCurrentIndex();
         self::assertSame($latest - self::BEFORE_MIGRATION, Migration::migrateDown(self::BEFORE_MIGRATION));
         self::assertSame(['hilos_cl_bot_after_insert'], array_column(Database::sql(
-            "SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN"
-            . " ('chat_bot_message_count', 'hilos_cl_bot_after_insert', 'hilos_cl_bot_after_update', 'hilos_cl_bot_after_delete')",
+            'SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS WHERE TRIGGER_SCHEMA = DATABASE() AND TRIGGER_NAME IN'
+            . " ('chat_bot_message_count', 'chat_bot_message_count_reset',"
+            . " 'hilos_cl_bot_after_insert', 'hilos_cl_bot_after_update', 'hilos_cl_bot_after_delete')",
         )->rows(), 'TRIGGER_NAME'));
 
         $botIds = [];

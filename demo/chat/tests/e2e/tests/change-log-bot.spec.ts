@@ -20,6 +20,10 @@ import {
   createTestAdmin,
 } from '../../../../../framework/frontend/e2e/index.js'
 import {
+  cancelCronPause,
+  pauseCronRule,
+} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
+import {
   dictateModelAnswer,
   modelKey,
 } from '../../../../../framework/frontend/scripts/standModel.mjs'
@@ -101,6 +105,8 @@ test("a bot's new message raises its message count under the message's receipt, 
   page,
   cleanup,
 }) => {
+  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
+  cleanup.defer(() => cancelCronPause(pauseId))
   const key = modelKey()
   const name = `AAA journal ${key}`
   const answer = `A journaled bot reply ${key}`
@@ -190,14 +196,14 @@ test('opens an untracked table from Tracked tables when a custom trigger hangs o
   await typeInto(search, 'bot')
   const botRow = shownByTestId(page, 'hilos-table-row-bot')
   await expect(
-    botRow.getByRole('cell', { name: 'into 1', exact: true }),
+    botRow.getByRole('cell', { name: 'into 2', exact: true }),
   ).toBeVisible()
 
   await typeInto(search, 'event')
-  const eventRow = shownByTestId(page, 'hilos-table-row-event')
-  await expect(eventRow).toBeVisible()
+  const attachmentRow = shownByTestId(page, 'hilos-table-row-event_attachment')
+  await expect(attachmentRow).toBeVisible()
   await expect(
-    eventRow.getByTestId('hilos-change-log-open-table-event'),
+    attachmentRow.getByTestId('hilos-change-log-open-table-event_attachment'),
   ).toHaveCount(0)
 
   await shownByTestId(page, 'hilos-change-log-open-table-event_message').click()

@@ -48,6 +48,10 @@ import {
 } from '../../../../../framework/frontend/e2e/index.js'
 import { setAdminViewMode } from '../../../../../framework/frontend/scripts/adminViewMode.mjs'
 import {
+  cancelCronPause,
+  pauseCronRule,
+} from '../../../../../framework/frontend/scripts/daemonMoments.mjs'
+import {
   dictateModelAnswer,
   forgetModelKey,
   modelKey,
@@ -2115,6 +2119,8 @@ test("a bot's reply raises its message count on the open bots page", async ({
   page,
   cleanup,
 }) => {
+  const { pauseId } = await pauseCronRule('daemon/cleanup_history')
+  cleanup.defer(() => cancelCronPause(pauseId))
   const tableWindows = countTableWindows(page)
   const delivery = watchDeliveryFrames(page)
   const windows = await watchBotSearch(page)

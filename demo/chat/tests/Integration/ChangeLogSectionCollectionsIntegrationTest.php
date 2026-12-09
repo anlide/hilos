@@ -289,7 +289,7 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         ] as $table => $versions) {
             $project = Hilos::$db->changeLogTables->sectionTable($table);
             $this->assertNotNull($project);
-            $this->assertCount($table === Bot::_table ? 4 : 3, $project->triggers);
+            $this->assertCount($table === Bot::_table ? 5 : 3, $project->triggers);
             $serviceTriggers = array_filter(
                 $project->triggers,
                 static fn (ChangeLogTrigger $trigger): bool => $trigger->owner === ChangeLogTriggerOwner::SERVICE,
@@ -309,6 +309,17 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
                 $this->assertSame([], $incoming->writes->deletes);
                 $this->assertSame(183, $incoming->validFromMigration);
 
+                $reset = $project->triggers[4];
+                $this->assertSame('chat_bot_message_count_reset', $reset->name);
+                $this->assertSame(ChangeLogTriggerOwner::CUSTOM, $reset->owner);
+                $this->assertSame('AFTER', $reset->timing);
+                $this->assertSame('INSERT', $reset->event);
+                $this->assertSame('event', $reset->table);
+                $this->assertSame(['bot' => ['message_count']], $reset->writes->writes);
+                $this->assertSame([], $reset->writes->inserts);
+                $this->assertSame([], $reset->writes->deletes);
+                $this->assertSame(183, $reset->validFromMigration);
+
                 $this->assertArrayHasKey(Bot::message_count, $valueColumns);
                 $this->assertSame(JournalColumnMode::TRIG, $valueColumns[Bot::message_count]->mode);
                 $this->assertSame('inline', $valueColumns[Bot::message_count]->storage);
@@ -320,8 +331,21 @@ final class ChangeLogSectionCollectionsIntegrationTest extends IntegrationTestCa
         }
         $untracked = Hilos::$db->changeLogTables->sectionTable('event');
         $this->assertNotNull($untracked);
-        $this->assertSame([], $untracked->triggers);
+        $this->assertCount(1, $untracked->triggers);
+        $this->assertSame('chat_bot_message_count_reset', $untracked->triggers[0]->name);
+        $this->assertSame(ChangeLogTriggerOwner::CUSTOM, $untracked->triggers[0]->owner);
+        $this->assertSame('AFTER', $untracked->triggers[0]->timing);
+        $this->assertSame('INSERT', $untracked->triggers[0]->event);
+        $this->assertSame('event', $untracked->triggers[0]->table);
+        $this->assertSame(['bot' => ['message_count']], $untracked->triggers[0]->writes->writes);
+        $this->assertSame([], $untracked->triggers[0]->writes->inserts);
+        $this->assertSame([], $untracked->triggers[0]->writes->deletes);
+        $this->assertSame(183, $untracked->triggers[0]->validFromMigration);
         $this->assertNull($untracked->columns[0]->mode);
+        $triggerless = Hilos::$db->changeLogTables->sectionTable('hilos_session');
+        $this->assertNotNull($triggerless);
+        $this->assertSame([], $triggerless->triggers);
+        $this->assertNull($triggerless->columns[0]->mode);
         $this->assertNull(Hilos::$db->changeLogTables->sectionTable('no_such_table'));
         Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
     }

@@ -820,10 +820,12 @@ links, record-filter clearing, the old-address refusal and the Noisy page.
 Only chat carries `change-log-bot.spec.ts` (`spec-owner: demo`). A bot's
 description is the only long text under the journal. The spec also checks that
 a bot's new message raises `message_count` by one in the `bot_message` receipt,
-where the field's badge names `chat_bot_message_count`, the only live custom
-trigger covered by the journal in the Vue demos. It also opens `event_message`
-from Tracked tables and checks the custom trigger attached to that table, which
-has no journal label. binance-btc-tracker and online-testing mount the section
+where the field's badge names `chat_bot_message_count`, one of chat's two live
+custom triggers covered by the journal in the Vue demos (alongside
+`chat_bot_message_count_reset` on `event`). On Tracked tables it checks that
+untracked `event_attachment` carries no custom trigger, and opens
+`event_message` to check the custom trigger attached to that table, which has
+no journal label. binance-btc-tracker and online-testing mount the section
 without the single-node specs (HIL-1464). ecommerce-shop carries its own
 `change-log-stock.spec.ts` (`spec-owner: demo`) for the warehouse custom
 triggers in React.
