@@ -8,8 +8,11 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\Topic\FreezePayload;
+use Hilos\Cluster\Peer\Topic\HostedAgentsCover;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
+use Hilos\Cluster\Peer\Topic\PlacementTopicPayload;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Exception\NonArrayPayloadException;
@@ -89,19 +92,24 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     /**
      * @param array<string, mixed> $data Decoded topic snapshot
      * @param ?string $json Original JSON, when read from the wire
+     * @param ?HostedAgentsCover $hostedCover Local index for a hosted picture that will cover pending Stop proofs
      * @return static Restored snapshot
      * @throws PeerTransportException When the topic, version or picture is invalid
      */
-    public static function fromArray(array $data, ?string $json = null): static
+    public static function fromArray(array $data, ?string $json = null, ?HostedAgentsCover $hostedCover = null): static
     {
         try {
+            $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             if ($json !== null) {
                 $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_PICTURE);
+                PlacementTopicPayload::requireEnvelopeShape($topic, $json, self::FIELD_PICTURE);
             }
-            $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             $version = self::requireInt($data, self::FIELD_VERSION);
             $pictureClass = $topic->pictureClass();
-            return new static($topic, $version, $pictureClass::fromArray(self::requireArray($data, self::FIELD_PICTURE)));
+            $picture = self::requireArray($data, self::FIELD_PICTURE);
+            return new static($topic, $version, $hostedCover !== null && $topic === PeerTopicName::HostedAgents
+                ? HostedAgentsPicture::fromArray($picture, $hostedCover)
+                : $pictureClass::fromArray($picture));
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
         }

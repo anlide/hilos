@@ -4,12 +4,19 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Socket\DeliveryOutcome;
 use Closure;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Placement\PlacementRecovery;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\TimeConstants;
 use Hilos\Cluster\ClusterContext;
@@ -17,10 +24,8 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementAsks;
 use Hilos\Cluster\Placement\PlacementExecutor;
@@ -277,10 +282,11 @@ final class ClusterPlacementRequestTest extends TestCase
             return 1;
         });
         $placement = new ClusterPlacement(self::SELF, $mesh, $executor);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(10.0, 7);
         $placement->requirePlacement('render', 'first');
         $placement->requirePlacement('render', 'second');
-        FakePlacementMesh::reply($placement, 'observer', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'observer', new HostedAgentsPicture([], null));
         $placement->tick(11.0);
         self::assertSame(PlacementState::Failed, $placement->registry()->get('render:first')->state);
         self::assertSame(PlacementState::Started, $placement->registry()->get('render:second')->state);
@@ -318,11 +324,12 @@ final class ClusterPlacementRequestTest extends TestCase
             },
         );
         $placement = new ClusterPlacement(self::SELF, $mesh, $executor);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(10.0, 7);
         $placement->requirePlacement('render', 'first');
         $placement->requirePlacement('render', 'second');
-        $query = new ReflectionProperty($placement, 'rebuildQueryId')->getValue($placement);
-        $placement->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $query));
+
+        FakePlacementMesh::hosted($placement, 'host', new HostedAgentsPicture([], null));
         $original = new EventLoop();
         $placement->attachEventLoop($original);
         $clock = new ReflectionProperty($placement, 'tickNow');
@@ -545,7 +552,7 @@ final class ClusterPlacementRequestTest extends TestCase
                     $placement->onLostLeadership();
                     $leadership->leader = 'next';
                     $leadership->currentTerm = 9;
-                    $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-term', 9));
+                    PlacementTopicsFixture::recognize($placement, 'next', 9);
                     $placement->requirePlacement('render', '9', admittedOrder: new PlacementId('next', 9, 1));
                     throw $failure;
                 }
@@ -736,7 +743,10 @@ final class ClusterPlacementRequestTest extends TestCase
             online: [self::SELF, 'node-b'],
         );
         $placement = $this->settledLeader($mesh);
-        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '1')]));
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', new PlacementId('node-b', 0, 1), PlacementState::Started, workerStarted: true),
+        ], null));
+        $placement->tick(1000.0);
         $mesh->sent = [];
 
         $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
@@ -762,7 +772,10 @@ final class ClusterPlacementRequestTest extends TestCase
             online: [self::SELF, 'node-b', 'node-c'],
         );
         $placement = $this->settledLeader($mesh);
-        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '1')]));
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', new PlacementId('node-b', 0, 1), PlacementState::Started, workerStarted: true),
+        ], null));
+        $placement->tick(1000.0);
         $mesh->sent = [];
 
         $mesh->receivePlacementRequest($placement, 'node-d', new PeerPlacementRequestDTO('render', '9', 0));
@@ -862,7 +875,10 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->mesh();
         $placement = $this->settledLeader($mesh);
-        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '9')]));
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', new PlacementId('node-b', 0, 9), PlacementState::Started, workerStarted: true),
+        ], null));
+        $placement->tick(1000.0);
         $mesh->sent = [];
 
         $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
@@ -964,7 +980,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $placement = $this->follower($mesh, 'node-b');
         $sink = new FakePlacementVerdictSink();
         Hilos::$cluster->registerPlacementVerdictSink($sink);
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('current-term', 3));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 3);
         $orders = [
             new PlacementId('node-b', 0, 1),
             new PlacementId('node-a', 1, 7),
@@ -983,9 +999,9 @@ final class ClusterPlacementRequestTest extends TestCase
         }
         $host = $local ? self::SELF : 'remote';
         $worker = new PlacementRecord('render', '9', $host, PlacementState::Started, placementId: $orders[3], workerStarted: true);
-        $view = static fn (int $revision): PeerPlacementViewDTO => new PeerPlacementViewDTO('node-b',
+        $view = static fn (int $revision): PlacementView => new PlacementView('node-b',
             [$host => [new PeerPlacedAgentEntry('render', '9')]], new PlacementSnapshot('node-b', 3, $revision, [$worker]));
-        $placement->onPlacementView('node-b', $view(1));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(1));
         foreach ($sink->current as $ordinary) {
             self::assertFalse($ordinary());
         }
@@ -993,13 +1009,13 @@ final class ClusterPlacementRequestTest extends TestCase
         $entries = new ReflectionProperty($group, 'orders')->getValue($group);
         $root = new ReflectionProperty($entries, 'root');
         $checked = WeakReference::create($root->getValue($entries));
-        $placement->onPlacementView('node-b', $view(2));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(2));
         self::assertSame($root->getValue($entries), $checked->get(), 'The identical worker order needs no new partition');
 
-        $placement->onPlacementView('node-b', new PeerPlacementViewDTO('node-b', [], new PlacementSnapshot('node-b', 3, 3, [])));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', new PlacementView('node-b', [], new PlacementSnapshot('node-b', 3, 3, [])));
         self::assertSame([false, false, false, $local, $local, true, false, true],
             array_map(static fn ($basis): bool => $basis->isCurrent(), $bases));
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('new-term', 4));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 4);
         foreach ($bases as $basis) {
             self::assertFalse($basis->isCurrent());
         }
@@ -1075,14 +1091,14 @@ final class ClusterPlacementRequestTest extends TestCase
             $nodes[] = WeakReference::create($branch->right);
         }
         unset($branch);
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('same-term', 0));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 0);
         foreach ($bases as $i => $basis) {
             self::assertTrue($basis->isCurrent());
             self::assertTrue(($sink->current[$i])());
         }
 
         match ($transition) {
-            'term' => $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('new-term', 1)),
+            'term' => PlacementTopicsFixture::recognize($placement, 'node-b', 1),
             'release' => $placement->onPlacementRelease('node-b', 10.0),
             'offline' => $placement->noteNodeOffline('node-b', 10.0),
         };
@@ -1177,7 +1193,7 @@ final class ClusterPlacementRequestTest extends TestCase
         self::assertFalse(($sink->current[0])());
         self::assertNull($placement->placementSnapshot());
         self::assertCount(1, $sink->notPlaced);
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('next-term', 1));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 1);
         self::assertNull($address->invoke($placement, 'render:9'));
     }
 
@@ -1188,7 +1204,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $placement->requirePlacement('render', '9');
         $first = $mesh->sent[0][1];
 
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('next-term', 1));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 1);
         $mesh->sent = [];
         $placement->requirePlacement('render', '9');
         self::assertCount(1, $mesh->sent);
@@ -1216,7 +1232,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $placement->requirePlacement('render', '9', admittedOrder: $order);
         $pending = $this->lastSent($mesh)[1];
 
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('new-term', 1));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 1);
         $new = $placement->requirePlacement('render', '9', admittedOrder: $order);
         $request = $this->lastSent($mesh)[1];
         $mesh->sent = [];
@@ -1236,13 +1252,13 @@ final class ClusterPlacementRequestTest extends TestCase
     {
         $mesh = $this->mesh();
         $placement = $this->follower($mesh, 'node-b');
-        $view = static fn (int $term, int $revision, PlacementId $order) => new PeerPlacementViewDTO('node-b',
+        $view = static fn (int $term, int $revision, PlacementId $order) => new PlacementView('node-b',
             [self::SELF => [new PeerPlacedAgentEntry('render', '9')]],
             new PlacementSnapshot('node-b', $term, $revision, [
                 new PlacementRecord('render', '9', self::SELF, PlacementState::Started, placementId: $order, workerStarted: true),
             ]));
         $order = new PlacementId('node-b', 0, 1);
-        $placement->onPlacementView('node-b', $view(0, 1, $order));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(0, 1, $order));
         $waiting = $placement->observeLocalSignalPlacement('render:9');
         self::assertNotNull($waiting);
         $placement->requirePlacement('render', '8');
@@ -1252,19 +1268,19 @@ final class ClusterPlacementRequestTest extends TestCase
         $placed = PeerPlacementVerdictDTO::placed('render', '9', self::SELF);
         $placement->requirePlacement('render', '9');
         $oldTerm = $this->lastSent($mesh)[1];
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('next-term', 1));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 1);
         $adopted = $view(1, 2, $order);
-        $placement->onPlacementView('node-b', $adopted);
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $adopted);
         $mesh->answerRequest($oldTerm, $placed);
         self::assertTrue($waiting($placement));
-        $placement->onPlacementView('node-b', $view(1, 1, new PlacementId('node-b', 1, 2)));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(1, 1, new PlacementId('node-b', 1, 2)));
         self::assertSame($adopted->placementSnapshot, $placement->placementSnapshot());
         self::assertTrue($waiting($placement));
 
         $placement->requirePlacement('render', '9');
         $first = $this->lastSent($mesh)[1];
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('following-term', 2));
-        $placement->onPlacementView('node-b', $view(2, 1, $order));
+        PlacementTopicsFixture::recognize($placement, 'node-b', 2);
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(2, 1, $order));
         $placement->requirePlacement('render', '9');
         $second = $this->lastSent($mesh)[1];
         self::assertSame(2, $second->authorityTerm);
@@ -1273,7 +1289,7 @@ final class ClusterPlacementRequestTest extends TestCase
         $peerWait = $placement->observeLocalSignalPlacement('render:9');
         $mesh->answerRequest($second, $placed);
         $later = $placement->observeLocalSignalPlacement('render:9');
-        $placement->onPlacementView('node-b', $view(2, 2, $order));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $view(2, 2, $order));
         self::assertFalse($waiting($placement));
         self::assertFalse($peerWait($placement));
         self::assertTrue($later($placement));
@@ -1348,19 +1364,24 @@ final class ClusterPlacementRequestTest extends TestCase
         $this->assertSame([], $this->verdictFrames($mesh));
     }
 
-    public function testMissingHostReportAnswersOnlyAfterReconciliationFindsNoHost(): void
+    public function testARejoinedHostAnswersOnlyAfterReconciliationFindsNoHost(): void
     {
         $mesh = $this->mesh();
-        $placement = $this->settledLeader($mesh);
+        $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
+        $topics = new PlacementTopicsFixture(self::SELF, $placement, rejoinStops: true);
+        $placement->onBecameLeader(1000.0);
+        $topics->hosted('node-b', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
         $mesh->receivePlacementRequest($placement, 'node-c', new PeerPlacementRequestDTO('render', '9', 0));
-        $placement->onPeerHandshaked('node-b');
-        $query = $mesh->takeFixtureQuery('node-b');
-        self::assertNotNull($query);
+        $placement->noteNodeOffline('node-b', 1001.0);
+        $placement->noteNodeOnline('node-b', 1002.0);
+        $topics->reconnect('node-b');
         self::assertSame([], $mesh->outcomes);
         $mesh->capabilities = [];
-        $report = new PeerPlacementReportDTO([], queryId: $query->queryId);
-        $placement->onPlacementReport('node-b', $report);
-        $placement->onPlacementReport('node-b', $report);
+        $report = new HostedAgentsPicture([], null);
+        FakePlacementMesh::hosted($placement, 'node-b', $report);
+        FakePlacementMesh::hosted($placement, 'node-b', $report);
+        $placement->tick(1002.0);
         self::assertCount(1, $mesh->outcomes);
         self::assertSame(DeliveryOutcome::Done, $mesh->outcomes[0][1]->outcome);
         self::assertSame(PlacementState::Unplaced, $mesh->outcomes[0][1]->reply->state);
@@ -1396,8 +1417,9 @@ final class ClusterPlacementRequestTest extends TestCase
             }
             return ResourceProfile::none();
         });
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(1000.0);
-        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([], null));
         $placement->tick(1000.0);
         $placement->placeAgentOnNode('render', '9', 'node-b');
         $old = $placement->registry()->get('render:9')->placementId;
@@ -1453,45 +1475,47 @@ final class ClusterPlacementRequestTest extends TestCase
         $this->assertSame([], $mesh->sent);
     }
 
-    /**
-     * The other end of the life: the agent stopped itself, so the node it ran on drops it from
-     * what it hosts and tells the leader with the stopped status a revoke would have sent.
-     */
-    public function testAStoppedAgentLeavesWhatTheNodeHostsAndIsReported(): void
+    public function testTheHostedTopicRemovesAnAgentThatStopsItself(): void
     {
         $mesh = $this->hostingMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
-        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId('node-b', 0, 1);
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', $order));
+        $frames = $topics->subscribe('node-b');
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        $this->assertEquals($order, $frames[0]->picture->agents[0]->placementId);
 
         $placement->noteAgentStopped('render', '9');
 
-        [$nodeId, $frame] = $this->lastSent($mesh);
-        $this->assertSame('node-b', $nodeId, 'The report goes to the leader that placed this work');
-        $this->assertInstanceOf(PeerAgentStatusDTO::class, $frame);
-        $this->assertSame(PlacementState::Stopped, $frame->state);
-
-        $placement->onPlacementQuery('node-b', new PeerPlacementQueryDTO('query', 0));
-        [, $report] = $this->lastSent($mesh);
-        $this->assertInstanceOf(PeerPlacementReportDTO::class, $report);
-        $this->assertSame([], $report->agents, 'A stopped agent is no longer reported as hosted');
+        $change = array_last($topics->frames('node-b'));
+        $this->assertInstanceOf(PeerTopicChangeDTO::class, $change);
+        $this->assertSame(PeerTopicName::HostedAgents, $change->topic);
+        $this->assertEquals(new HostedAgentsChange(new HostedAgentRemoval('render', '9', $order)), $change->change);
+        $this->assertCount(1, $mesh->placeOutcomes);
+        $this->assertSame([], $placement->hostedAgentsPicture()->agents);
     }
 
-    /**
-     * A rebuild query moves later stop reports to the leader that now owns the placement record.
-     */
-    public function testAStoppedAgentIsReportedToTheLeaderThatRebuiltThisNodesPicture(): void
+    public function testAStoppedAgentIsRemovedFromTheCopiesOfBothLeaders(): void
     {
         $mesh = $this->hostingMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
-        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', new PlacementId('node-b', 0, 1)));
-        $placement->onPlacementQuery('node-c', new PeerPlacementQueryDTO('query', 1));
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId('node-b', 0, 1);
+        $mesh->receivePlaceRequest($placement, 'node-b', new PeerPlaceAgentDTO('render', '9', $order));
+        $topics->subscribe('node-b');
+        PlacementTopicsFixture::recognize($placement, 'node-c', 1);
+        $topics->subscribe('node-c');
 
         $placement->noteAgentStopped('render', '9');
 
-        [$nodeId, $frame] = $this->lastSent($mesh);
-        $this->assertSame('node-c', $nodeId);
-        $this->assertInstanceOf(PeerAgentStatusDTO::class, $frame);
-        $this->assertSame(PlacementState::Stopped, $frame->state);
+        foreach (['node-b', 'node-c'] as $node) {
+            $change = array_last($topics->frames($node));
+            $this->assertInstanceOf(PeerTopicChangeDTO::class, $change);
+            $this->assertSame(PeerTopicName::HostedAgents, $change->topic);
+            $this->assertEquals(new HostedAgentsChange(new HostedAgentRemoval('render', '9', $order)), $change->change);
+        }
+        $this->assertCount(1, $mesh->placeOutcomes);
     }
 
     /**
@@ -1585,10 +1609,13 @@ final class ClusterPlacementRequestTest extends TestCase
     private function settledLeader(FakePlacementMesh $mesh): ClusterPlacement
     {
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
+        if ($mesh->online !== []) {
+            PlacementTopicsFixture::forPlacement($placement);
+        }
         $placement->onBecameLeader(1000.0);
         foreach ($mesh->online as $nodeId) {
             if ($nodeId !== self::SELF) {
-                FakePlacementMesh::reply($placement, $nodeId, new PeerPlacementReportDTO([]));
+                FakePlacementMesh::hosted($placement, $nodeId, new HostedAgentsPicture([], null));
             }
         }
         $placement->tick(1000.0);
@@ -1607,13 +1634,12 @@ final class ClusterPlacementRequestTest extends TestCase
     private function follower(FakePlacementMesh $mesh, ?string $leaderId): ClusterPlacement
     {
         $context = new ClusterContext();
-        $context->registerLeadership(new LocateTestLeadership($leaderId, false));
+        $context->registerLeadership(new MembershipLeadership());
         Hilos::$cluster = $context;
 
         $placement = new ClusterPlacement(self::SELF, $mesh, new FakePlacementExecutor(['worker']));
         if ($leaderId !== null) {
-            $placement->onPlacementQuery($leaderId, new PeerPlacementQueryDTO('authority', 0));
-            $mesh->sent = [];
+            PlacementTopicsFixture::recognize($placement, $leaderId, 0);
         }
         return $placement;
     }

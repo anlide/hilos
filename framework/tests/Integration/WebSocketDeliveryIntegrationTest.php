@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
@@ -26,7 +29,6 @@ use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
-use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\NullLeadershipObserver;
@@ -36,8 +38,7 @@ use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerCleanup;
@@ -1675,7 +1676,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             }
             $order = new PlacementId('socket', 1, 2);
             $record = new PlacementRecord('owner', null, 'remote', PlacementState::Started, placementId: $order, workerStarted: true);
-            $placement->onPlacementView('socket', new PeerPlacementViewDTO(
+            PlacementTopicsFixture::receiveView($placement, 'socket', new PlacementView(
                 'socket', ['remote' => [new PeerPlacedAgentEntry('owner', null)]], new PlacementSnapshot('socket', 1, 2, [$record]),
             ));
             $relay->drain();
@@ -2005,10 +2006,12 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $payload = str_pad($firstHop->toJson(), PeerSession::RESEND_LIMIT_BYTES, ' ');
                 $held->session->send($payload);
                 $held->session->send($payload);
-                $link->sendFrame(new PeerPlacementQueryDTO('query', 1));
+                $link->sendFrame(new PeerTopicResyncDTO(PeerTopicName::HostedAgents));
                 self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
             }
-            $placement->onPlacementView('socket', new PeerPlacementViewDTO('socket', $addresses, new PlacementSnapshot('socket', 1, 2, $records)));
+            PlacementTopicsFixture::receiveView(
+                $placement, 'socket', new PlacementView('socket', $addresses, new PlacementSnapshot('socket', 1, 2, $records)),
+            );
             $relay->drain();
             if ($full) {
                 self::assertSame($deliveryId, $refused?->deliveryId, 'The local relay owns its attempt when dispatch handles the refusal');
@@ -2030,7 +2033,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame('relay', $this->pending()[$acceptKey][$deliveryId]->nodeId);
                 self::assertTrue($client->isDeliveryPending('delivery', $deliveryId));
             }
-            $placement->onPlacementView('socket', new PeerPlacementViewDTO('socket', $addresses, new PlacementSnapshot('socket', 1, 3, $records)));
+            PlacementTopicsFixture::receiveView(
+                $placement, 'socket', new PlacementView('socket', $addresses, new PlacementSnapshot('socket', 1, 3, $records)),
+            );
             $relay->drain();
             self::assertFalse($link->hasPendingWrite());
 
@@ -3120,9 +3125,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $app = new ReflectionProperty(Hilos::class, 'appClass');
         $app->setValue(null, DeliveryFlowPlacementHilos::class);
         Hilos::$cluster = new ClusterContext();
-        $leadership = $this->createStub(Leadership::class);
-        $leadership->method('leaderId')->willReturn('leader');
-        Hilos::$cluster->registerLeadership($leadership);
+        Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('leader', 7));
         $mesh = $this->createStub(PlacementMesh::class);
         $ask = null;
         $answer = null;
@@ -3134,7 +3137,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         Hilos::$cluster->registerWorkerPlacement($placement);
         [$peer, $link, $reader] = $this->connectPeer('socket', 'old');
         try {
-            $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('authority', 7));
+            PlacementTopicsFixture::recognize($placement, 'leader', 7);
             $placement->requirePlacement('owner', null);
             self::assertInstanceOf(PeerPlacementRequestDTO::class, $ask);
             $original = $ask;
@@ -3158,7 +3161,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             self::assertTrue($delivery->valid());
             $address = new PlacementRecord('owner', null, 'socket', PlacementState::Started,
                 placementId: new PlacementId('leader', 7, 1), workerStarted: true);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO(
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView(
                 'leader', ['socket' => [new PeerPlacedAgentEntry('owner', null)]], new PlacementSnapshot('leader', 7, 1, [$address]),
             ));
             while ($delivery->valid()) {
@@ -6687,7 +6690,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $token = $handoff->signal->data->deliveryId;
                 $original = $this->pending()[$acceptKey][$token];
                 $this->announceHandoffPlacement($socketPlacement, $type, 'serving', 2);
-                $socketPlacement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-leader', 2));
+                $socketLeadership->leader = null;
+                $socketLeadership->currentTerm = 2;
+                PlacementTopicsFixture::recognize($socketPlacement, 'next', 2);
                 $outbound->onClientSignalReceived($socketLink, $query);
                 $this->master->drain();
                 [$denied] = $this->takePeerFrames($socketLink, $replies, 1);
@@ -6726,6 +6731,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame(PageHandoffIdentity::REFUSED, $unconfirmed->signal->meta[PageHandoffIdentity::META_PROOF]);
                 $socketLeadership->leader = 'next';
                 $socketLeadership->currentTerm = 2;
+                PlacementTopicsFixture::recognize($socketPlacement, 'next', 2);
                 $this->announceHandoffPlacement($socketPlacement, $type, 'serving', 2, 'next', 2);
             }
             $outbound->onClientSignalReceived($socketLink, $query);
@@ -6761,11 +6767,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 }
             }
             if ($authorityEnds === 'grant') {
-                $servingPlacement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-leader', 2));
+                $servingLeadership->leader = 'next';
+                $servingLeadership->currentTerm = 2;
+                PlacementTopicsFixture::recognize($servingPlacement, 'next', 2);
             } elseif ($authorityEnds === 'probe') {
                 $servingLeadership->leader = 'next';
                 $servingLeadership->currentTerm = 2;
-                $servingPlacement->onPlacementQuery('next', new PeerPlacementQueryDTO('adopt', 2));
+                PlacementTopicsFixture::recognize($servingPlacement, 'next', 2);
                 $this->announceHandoffPlacement($servingPlacement, $type, 'serving', 2, 'next', 2);
             }
             $inbound->onSignalReceived($servingLink, $proof);
@@ -7114,7 +7122,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame('', $this->readBytes($pair[1]));
                 $this->expireWorkerGrant($master, $worker, $request);
             } elseif ($ending === 'policy loss') {
-                $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-leader', 2));
+                $leadership->leader = null;
+                $leadership->currentTerm = 2;
+                PlacementTopicsFixture::recognize($placement, 'next', 2);
                 self::assertNull($placement->confirmedLocalWorkerOrder($agentId));
             } elseif ($ending === 'leader loss' || $ending === 'leader current') {
                 self::assertSame($pending, $pendingIndex->get($request->acceptKey, $request->deliveryId));
@@ -7181,6 +7191,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertNull($placement->confirmedLocalWorkerOrder($agentId));
                 $leadership->leader = 'next';
                 $leadership->currentTerm = 2;
+                PlacementTopicsFixture::recognize($placement, 'next', 2);
                 $this->announceHandoffPlacement($placement, $type, 'serving', 2, 'next', 2);
                 self::assertEquals($order, $placement->confirmedLocalWorkerOrder($agentId));
                 self::assertSame(0, $calls);
@@ -7321,7 +7332,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     ): void {
         $order = new PlacementId('socket', 1, $sequence);
         $record = new PlacementRecord($type, '7', $host, PlacementState::Started, placementId: $order, workerStarted: true);
-        $placement->onPlacementView($leader, new PeerPlacementViewDTO(
+        PlacementTopicsFixture::receiveView($placement, $leader, new PlacementView(
             $leader, [$host => [new PeerPlacedAgentEntry($type, '7')]], new PlacementSnapshot($leader, $term, $sequence, [$record]),
         ));
     }
@@ -7336,7 +7347,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
         $placement = new ClusterPlacement($node, $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
-        $placement->onPlacementQuery($order->leaderNodeId, new PeerPlacementQueryDTO('query', $order->term));
+        PlacementTopicsFixture::recognize($placement, $order->leaderNodeId, $order->term);
         PlaceRequestFixture::receive($placement, $order->leaderNodeId, new PeerPlaceAgentDTO($type, $index, $order));
         $placement->noteAgentStarted($type, $index, placementId: $order);
         return $placement;
@@ -7427,9 +7438,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     private function beginRelayRecovery(string $type = 'owner', ?string $index = null): ClusterPlacement
     {
         Hilos::$cluster = new ClusterContext();
-        $leadership = $this->createStub(Leadership::class);
-        $leadership->method('leaderId')->willReturn('socket');
-        Hilos::$cluster->registerLeadership($leadership);
+        Hilos::$cluster->registerLeadership(new SnapshotTestLeadership('socket', 1));
         $executor = $this->createStub(PlacementExecutor::class);
         $executor->method('placementProfile')->willReturn(ResourceProfile::none());
         $executor->method('executePlacement')->willReturn(1);
@@ -7438,7 +7447,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $placement = new ClusterPlacement('relay', $mesh, $executor);
         Hilos::$cluster->registerPlacement($placement);
         $order = new PlacementId('socket', 1, 1);
-        $placement->onPlacementQuery('socket', new PeerPlacementQueryDTO('query', 1));
+        PlacementTopicsFixture::recognize($placement, 'socket', 1);
         PlaceRequestFixture::receive($placement, 'socket', new PeerPlaceAgentDTO($type, $index, $order));
         $agentId = $index === null ? $type : $type . ':' . $index;
         $placement->beginLocalPlacementRecovery($agentId, $order);

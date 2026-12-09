@@ -11,6 +11,7 @@ use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Closure;
+use Generator;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use WeakMap;
 use WeakReference;
@@ -29,15 +30,23 @@ use Hilos\Cluster\WorkerPlacement;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
-use Hilos\Cluster\Peer\PeerPlacementPrefix;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopic;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipTerm;
 use Hilos\Constants\HilosAgentType;
@@ -65,20 +74,10 @@ use Throwable;
  * transport as its {@see PlacementMesh} and the worker server as its
  * {@see PlacementExecutor}). Two sides share it:
  *
- * - Leader side: {@see placeAgentOnNode()} / {@see stopAgentOnNode()} are the permanent
- *   remote-placement primitive, and {@see placeAgentOnBestNode()} the automatic entry that
- *   picks the target itself. A placement routed at `self` runs the local start path; any
- *   other node id sends a {@see PeerPlaceAgentDTO} over the mesh. Every placement passes the
- *   hard gate first — the target must advertise the required capability tags, declare a
- *   capacity, and have free room for the agent's cost — before anything is sent. Outcomes are
- *   tracked in the soft-state {@see PlacementRegistry}, which a fresh leader rebuilds from
- *   node reports and one retained complete snapshot on {@see onBecameLeader()}.
- * - Node side: an inbound place/stop frame runs the local execute/revoke and replies with
- *   a {@see PeerAgentStatusDTO}; a rebuild query is answered from the node's own hosted
- *   set. This is what a data-plane slave does with the placements a leader hands it. A place
- *   frame passes the same hard gate once more before anything starts, against the tags the node
- *   advertises now and what it runs itself (HIL-447), so a leader working from a stale picture
- *   cannot overfill it.
+ * The leader issues exact Place and Stop requests and keeps their assignments in the
+ * {@see PlacementRegistry}. A host checks its own capacity before executing a Place. It
+ * answers the exact request and publishes changes to its worker facts through hosted_agents.
+ * The current leader publishes the complete routing and recovery view through placement_view.
  *
  * On-demand placement (HIL-628) is a third way in, and it spans both sides: an instance agent is
  * started by being ADDRESSED, so a node that finds no address for one asks through
@@ -101,25 +100,11 @@ use Throwable;
  * the ones that declare no cost of their own included. Neither a slot count nor a remembered
  * cost is kept anywhere.
  *
- * Crash-failover (HIL-183) hangs off the same two sides. Driven by node up/down transitions
- * ({@see noteNodeOffline()} / {@see noteNodeOnline()}) and a grace-timer {@see tick()}: the
- * leader re-places a dead node's agents onto another capable node after
- * `CLUSTER_FAILOVER_GRACE_MS`, degrading an agent to {@see PlacementState::Unplaced} (and
- * notifying the {@see PlacementObserver}) when no capable node is online; a node isolated
- * from the leader it answers to — the one that placed its work or took it over with a rebuild
- * query (HIL-440) — and a master that loses its quorum while hosting placed work, whatever it
- * answered to (HIL-1217), and a node whose leader tells it that it stopped leading (HIL-1287),
- * self-fence those agents after `CLUSTER_SLAVE_WORK_GRACE_MS` (held at or below the failover
- * grace, so the old copy stops before the leader starts a new one). A fresh leader places
- * nothing until its rebuild and snapshot inheritance settle — every node has reported or been
- * away for the failover grace — so a copy still running on a node it has not heard from is
- * adopted rather than started twice (HIL-1217). On rejoin a node reports what it still hosts
- * ({@see onPeerHandshaked()}) and the leader reconciles against its view (leader = truth),
- * stopping anything already re-placed elsewhere. A node that hosts an agent the published view
- * gives to another node reports the same snapshot at once, without waiting for a relink
- * ({@see reportAgentsPlacedElsewhere()}, HIL-976). If a remote placement request ends unknown,
- * failover or the correlated report on rejoin settles the assignment. A status arriving from a
- * node the record no longer names cannot move the record ({@see onAgentStatus()}).
+ * An ended session starts the existing failover grace for placements on its node.
+ * A host isolated from its placing authority self-fences before the failover grace expires.
+ * On election the leader imports local facts, exact peer copies and the newest usable history.
+ * An unresolved former host holds the addresses it could still own. Rejoin reconciles a Stop
+ * using its exact outcome or a hosted observation made after the relevant stop and writes.
  *
  * Why work is not running is kept in two shapes (HIL-447), both the leader's soft state. The
  * original clears with the term; full snapshots retain and recover waiting diagnoses. A waiting record carries the gate's refusals per
@@ -133,15 +118,14 @@ use Throwable;
  * schedule and the working placements inspection. A real host must confirm its stop before newer
  * explicit demand is released. Ordinary idle stops still forget the record. Full term/revision
  * snapshots carry waiting intent and tombstones beside the address map. Followers retain confirmed
- * immutable copies, and a departing leader retains its original before clearing it. After the
- * rebuild/self-fence barrier, the freshest available complete copy restores missing intent and
- * the local retry schedule. These are memory replicas, not a quorum-committed or durable log:
+ * immutable copies, and a departing leader retains its original before clearing it. The latest
+ * usable complete copy restores waiting intent and its retry schedule. These are memory replicas, not a quorum-committed or durable log:
  * an undelivered last edit or the loss of every copy can lose intent.
  */
 final class ClusterPlacement implements WorkerPlacement
 {
-    /** Bytes identifying one live placement query across leader restarts. */
-    private const int QUERY_ID_BYTES = 16;
+    /** Bytes identifying one exact Stop across leader restarts. */
+    private const int STOP_ID_BYTES = 16;
 
     /** Accepted peer commands still waiting on the local stop barrier. */
     private const string LOCAL_STOP_RECEIVED = 'received';
@@ -169,10 +153,15 @@ final class ClusterPlacement implements WorkerPlacement
 
     private const string PLACEMENT_CANCELED_REASON = 'placement canceled';
 
+    private const string PLACEMENT_FAILURE_WITHOUT_REASON = 'the node reported a failed placement';
+
     private const string ROLLBACK_AWAITS_REPORT = 'awaitsReport';
 
     /** Maximum addressed entries visited by each scheduling phase. */
     private const int SCHEDULING_PORTION_SIZE = 32;
+
+    /** Maximum exact Stop comparisons inside the hosted snapshot portion. */
+    private const int HOSTED_STOP_CHECKS_PER_PORTION = 16;
 
     /** @var string Id of the node this coordinator runs on */
     private string $selfNodeId;
@@ -204,6 +193,35 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, PlacementRecord> Agents this node currently hosts, keyed by agent id */
     private array $hosted = [];
 
+    /** @var array<string, PlacementRecord> Local facts that may outlive the executor's slot through a stop */
+    private array $hostedFacts = [];
+
+    /** @var array<string, HostedAgentFailure> Exact failed orders still owed to the leader */
+    private array $hostedFailures = [];
+
+    private ?PeerPlacementTopic $hostedAgentsTopic = null;
+
+    /** @var ?Closure(): iterable<?PeerNodeSession> Transport's exact source roster at election */
+    private ?Closure $hostedPlacementSources = null;
+
+    /** @var ?Closure(PeerNodeSession): ?Closure Refusal-dependent Stop route on the observed session */
+    private ?Closure $hostedRefusalRoute = null;
+
+    private ?HostedPlacementBasis $hostedPlacement = null;
+
+    /** @var array<string, PlacementId> Exclusive local admissions made while this process held the preceding authority */
+    private array $previousLocalAdmissions = [];
+
+    private ?int $previousHostedTerm = null;
+
+    private bool $buildingHostedPlacement = false;
+
+    /** @var array<string, array<int, true>> Local executions that still protect the published address */
+    private array $hostedStops = [];
+
+    /** @var array<string, array{PeerNodeSession, Closure(): void}> Snapshot continuations held by local stop writes, by recipient */
+    private array $hostedSnapshotWaits = [];
+
     /** @var array<string, array{PlacementId, PeerRequestReply}> First status still owed by a local placement */
     private array $localPlaceReplies = [];
 
@@ -224,19 +242,6 @@ final class ClusterPlacement implements WorkerPlacement
     private array $publishingFailoverRefusals = [];
 
     /**
-     * The nodes a fresh leader's rebuild still waits for, by node id: null while it waits for the
-     * node's placement report, a monotonic time while it waits out the failover grace of a node that
-     * went away. An empty set permits settlement on tick; rebuildPending still holds new work
-     * until the winning complete snapshot has been imported (HIL-446).
-     *
-     * @var array<string, ?float>
-     */
-    private array $rebuildAwaited = [];
-
-    /** @var bool True while reports, isolation grace or retained intent still await settlement */
-    private bool $rebuildPending = false;
-
-    /**
      * When each node this node sees offline went away, by node id: kept on every node, not only
      * on the leader, because a node that wins a term has to know which of its neighbours left
      * less than a failover grace ago.
@@ -245,40 +250,22 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private array $offlineDepartures = [];
 
-    /**
-     * Addressed agents a leader held while its rebuild was not settled, by agent id: placed, and
-     * the nodes that asked answered, once it settles.
-     *
-     * @var array<string, array{agentType: string, agentIndex: ?string}>
-     */
-    private array $heldOnDemand = [];
-
-    /** @var array<string, PlacementRecord> Explicit named placements held until inheritance settles */
-    private array $heldNamedPlacements = [];
-
     /** @var array<string, PlacementRecord> New explicit demand waiting for stop-ack; null node lets policy choose */
     private array $afterStopTargets = [];
-
-    /** Query echoed by the nodes this rebuild still awaits. */
-    private ?string $rebuildQueryId = null;
-
-    /** @var array<string, array{string, int, int}> Rejoin query id, placement watermark and authority generation, by peer */
-    private array $rejoinQueries = [];
-
-    /** @var array<string, PeerPlacementReportDTO> Correlated report still applying its hosted facts */
-    private array $applyingPlacementReports = [];
 
     /** @var array<string, PlacementStop> Remote stop obligations, keyed by agent */
     private array $peerStops = [];
     private int $peerStopSendSequence = 0;
-    private int $stopIndexGeneration = 0;
 
-    /** @var array<string, PlacementStopIndex> Packed orders updated with their individual placement records */
-    private array $rejoinStopOrders = [];
-    private int $stopOrdinal = 0;
-    private bool $stopIndexRetired = false;
+    private bool $hostedStopRejoin = false;
 
-    /** @var array<string, array<string, PeerStopAgentDTO>> Last cleanup command for each stray address and host */
+    /** @var array<string, array<string, PlacementStop>> Current Stop duties by host and agent address */
+    private array $hostedStopDuties = [];
+
+    /** @var array<string, HostedStopRejoin> Current exact session and its issuance cutoff by peer */
+    private array $hostedStopSessions = [];
+
+    /** @var array<string, array<string, HostedCleanupStop>> Last cleanup command for each stray address and host */
     private array $cleanupStops = [];
 
     /** Last sequence issued locally or discovered on a surviving order. */
@@ -342,8 +329,17 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<string, PlacementRecovery|WeakReference<PlacementRecovery>> Local replays and any remaining holds after proof */
     private array $placementRecoveries = [];
 
-    /** @var ?PeerPlacementViewDTO Latest view awaiting confirmation from local leadership knowledge */
-    private ?PeerPlacementViewDTO $candidateView = null;
+    private ?PeerPlacementTopic $placementViewTopic = null;
+
+    /** @var ?Closure(string): ?PeerNodeSession Resolves only the independently recognized publisher */
+    private ?Closure $placementViewSource = null;
+
+    private ?PeerNodeSession $acceptedViewSource = null;
+    private ?int $acceptedViewVersion = null;
+    private ?PlacementView $confirmedViewHistory = null;
+    private ?PlacementView $publishedOriginal = null;
+    private bool $placementViewRoutesDirty = false;
+    private ?PlacementSnapshot $capturedHostedRecovery = null;
 
     /**
      * Node id of the leader this node answers to: the one that placed its hosted agents or took
@@ -442,7 +438,7 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var array<int, array<string, PlacementTimer>> Native waits, indexed by duty and exact address */
     private array $timers = [];
 
-    /** @var array<int, array<string, PlacementTimer>> Fired waits, retained while rebuild blocks their duty */
+    /** @var array<int, array<string, PlacementTimer>> Fired waits awaiting their placement duty */
     private array $readyTimers = [];
 
     /** @var array<string, array{PlacementTimer, PlacementSelection}> Final registration attempt for the original waiting placement */
@@ -451,6 +447,9 @@ final class ClusterPlacement implements WorkerPlacement
     /** @var WeakMap<PlacementRecord, PlacementTimer> Last exhausted registration until this record requests another Retry */
     private readonly WeakMap $retiredRetries;
 
+    /** @var WeakMap<PlacementRecord, array{int, int}> Release revision and wake boundary already considered by a rejoin diagnosis */
+    private readonly WeakMap $rejoinReleaseRevisions;
+
     /** @var array<string, int> Changed registry keys and original admission order */
     private array $dirtyAgents = [];
 
@@ -458,6 +457,9 @@ final class ClusterPlacement implements WorkerPlacement
     private array $pendingPlacementDiagnoses = [];
 
     private int $dirtySequence = 0;
+
+    /** Last dirty address owed by the pending view after its addressed work ran. */
+    private ?int $viewDirtyThrough = null;
 
     /** @var array<string, true> Previously indexed keys awaiting reset reconciliation */
     private array $resetAgents = [];
@@ -509,14 +511,17 @@ final class ClusterPlacement implements WorkerPlacement
 
     private int $stopSequence = 0;
 
-    /** @var array<string, array{pending: array<int, true>, facts: list<Closure(): void>, received?: array<string, ReceivedPlacementStop>}> */
+    /**
+     * @var array<string, array{
+     *     pending: array<int, true>,
+     *     facts: list<Closure(): void>,
+     *     received?: array<string, ReceivedPlacementStop>
+     * }>
+     */
     private array $localStops = [];
 
     /** @var array<string, ReceivedPlacementStop> Most recent accepted Stop at this address in the current authority */
     private array $receivedStops = [];
-
-    /** @var array<string, Closure(): void> Full replies waiting for the local stops they could otherwise conceal */
-    private array $deferredPlacementReports = [];
 
     private ?WeakReference $observedLeadership = null;
 
@@ -554,6 +559,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->verdictOwner = WeakReference::create($this);
         $this->placementVerdictEffects = new PlacementProofMap();
         $this->retiredRetries = new WeakMap();
+        $this->rejoinReleaseRevisions = new WeakMap();
         $this->signalRecoveryAsks = new PlacementProofMap();
         $this->acceptedSignalOrders = new PlacementVerdictOrders($this->peerCleanup);
         $this->selfNodeId = $selfNodeId;
@@ -622,6 +628,8 @@ final class ClusterPlacement implements WorkerPlacement
     public function detachEventLoop(): void
     {
         ++$this->bindingGeneration;
+        $this->viewDirtyThrough = null;
+        $this->hostedPlacement?->resetViewWait();
         $this->retryRegistrations = [];
         foreach ($this->timers as $timers) {
             foreach ($timers as $timer) {
@@ -637,7 +645,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->eventLoop = null;
     }
 
-    /** @return bool Runnable facts or due work; future waits and rebuild-blocked failures sleep */
+    /** @return bool Runnable facts or due work */
     public function hasReadyWork(): bool
     {
         return $this->eventLoop !== null && ($this->placementReady || $this->hasRunnableTimers());
@@ -669,21 +677,21 @@ final class ClusterPlacement implements WorkerPlacement
             $this->dispatching = false;
             $this->dispatchBinding = null;
             if ($this->dirtyAgents !== [] || $this->resetAgents !== [] || $this->capacityCohort !== []
-                || $this->capacityWakeAt !== null || $this->hasRunnableTimers() || $this->hasRunnablePlacementReport()) {
+                || $this->capacityWakeAt !== null || $this->hasRunnableTimers()) {
                 $this->markPlacementReady();
             }
         }
     }
 
     /**
-     * Reconciles only an early candidate's independent authority, without requiring a browser
+     * Reconciles the view's independent authority, without requiring a browser
      * recovery consumer or claiming its epoch callback. The peer calls this before guarded work
      * and the master must do so before a later native wait.
      * @throws EnvException When the current cluster leadership configuration cannot be read
      */
     public function reconcileAuthority(): void
     {
-        if ($this->candidateView === null) {
+        if ($this->placementViewTopic === null) {
             return;
         }
         $leadership = Hilos::$cluster?->leadership();
@@ -691,10 +699,15 @@ final class ClusterPlacement implements WorkerPlacement
         $leaderId = $leadership?->leaderId();
         if ($this->observedLeadership?->get() !== $leadership || $this->observedTerm !== $term
             || $this->observedLeaderId !== $leaderId) {
+            $changedAuthority = $this->observedTerm !== $term || $this->observedLeaderId !== $leaderId;
             $this->observedLeadership = $leadership !== null ? WeakReference::create($leadership) : null;
             $this->observedTerm = $term;
             $this->observedLeaderId = $leaderId;
             $this->markPlacementReady();
+            if ($this->placementViewTopic !== null && $changedAuthority && !$this->isLeader
+                && ($this->acceptedPlacementSnapshot?->term !== $term || $this->acceptedPlacementSnapshot?->leaderNodeId !== $leaderId)) {
+                $this->captureHostedRecovery();
+            }
         }
     }
 
@@ -888,15 +901,14 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Reads the complete original after rebuild, or the retained copy while following or rebuilding.
-     * Reading neither consumes a mirror nor makes an incomplete rebuild authoritative.
+     * Reads the latest complete original or the retained copy used for recovery.
      *
      * @return ?PlacementSnapshot Complete registry, or null while no complete snapshot can be offered
      * @throws PeerTransportException When the leader's snapshot metadata is invalid
      */
     public function placementSnapshot(): ?PlacementSnapshot
     {
-        if (!$this->isLeader || $this->rebuildPending) {
+        if (!$this->isLeader || $this->hostedPlacement !== null) {
             return $this->retainedSnapshot;
         }
         if ($this->publishingFailoverRefusals !== []) {
@@ -994,7 +1006,7 @@ final class ClusterPlacement implements WorkerPlacement
      * record with no host; a move the target refused leaves its live record as it was (HIL-447). An
      * accepted attempt drops the last refusal and calls off the failover the agent's loss armed;
      * one the mesh could not carry is a failure of its own.
-     * During rebuild the named intent is held until import, and a confirmed hosted copy is reused.
+     * Named intent waits for its address to be reconciled with available hosting facts and history.
      *
      * @param string $agentType Agent type to launch
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -1012,7 +1024,39 @@ final class ClusterPlacement implements WorkerPlacement
     public function placeAgentOnNode(string $agentType, ?string $agentIndex, string $nodeId, ?AgentStartSink $immediateStartSink = null,
         ?Closure $onAttemptFailure = null): void
     {
-        $this->placeOnNamedNode($agentType, $agentIndex, $nodeId, $immediateStartSink, $onAttemptFailure);
+        $selection = null;
+        if ($this->hostedPlacement !== null) {
+            $agentId = $this->agentId($agentType, $agentIndex);
+            $basis = $this->hostedPlacement;
+            $basis->takeDemand($agentId);
+            $previous = $basis->named[$agentId] ?? null;
+            $pending = $this->pendingPeerPlacements[$agentId] ?? null;
+            if ($previous !== null && $pending !== null && $previous->issued === $pending->order && !$pending->admitted) {
+                $this->withdrawUnadmittedHostedPlace($pending, $previous);
+            }
+            $selection = $this->placementSelection($agentId, $this->bindingGeneration);
+            $basis->named[$agentId] = $selection;
+            $selection->hostedDemand = fn (): bool => ($basis->named[$agentId] ?? null) === $selection;
+            $selection->resumeHostedPlacement = function () use ($agentId, $agentType, $agentIndex, $nodeId, $onAttemptFailure, $selection): void {
+                $record = $this->registry->get($agentId);
+                $previous = $selection->record;
+                $resumesMove = $record?->nodeId !== null && $record->nodeId !== $nodeId && $record->nodeId === $previous?->nodeId
+                    && ($record->placementId?->equals($previous->placementId) ?? $previous->placementId === null);
+                if ($record?->state !== PlacementState::Refused
+                    && ($resumesMove || !$record?->state->hostsAgent() || !$this->hasLiveHostedPlacement($record))) {
+                    $this->placeAgentOnNode($agentType, $agentIndex, $nodeId, onAttemptFailure: $onAttemptFailure);
+                } else {
+                    unset($this->hostedPlacement->named[$agentId]);
+                }
+            };
+        }
+        try {
+            $this->placeOnNamedNode($agentType, $agentIndex, $nodeId, $immediateStartSink, $onAttemptFailure, selection: $selection);
+        } finally {
+            if ($selection !== null && !isset($this->pendingPeerPlacements[$agentId])) {
+                $this->retireNamedHostedDemand($selection);
+            }
+        }
     }
 
     /**
@@ -1044,19 +1088,27 @@ final class ClusterPlacement implements WorkerPlacement
         if (!$this->continuesPlacementSelection($selection)) {
             return;
         }
-        if ($this->rebuildPending) {
-            $this->heldNamedPlacements[$agentId] = new PlacementRecord($agentType, $agentIndex, $nodeId, PlacementState::Placing);
-            return;
-        }
         $previous = $selection->record;
         if ($this->isRestartAssignment($previous)) {
             return;
         }
+        $editingMove = false;
+        if ($this->hostedPlacement !== null) {
+            $move = $this->restartsElsewhere[$agentId] ?? null;
+            $editingMove = $move !== null && $move['direct'] && !$move['placing'];
+            $selection->resumeHostedPlacement ??= function () use ($agentType, $agentIndex, $nodeId, $selection, $namedRestartTarget): void {
+                $this->placeOnNamedNode($agentType, $agentIndex, $nodeId, null, null, namedRestartTarget: $namedRestartTarget,
+                    selection: $selection);
+            };
+        }
+        if ($previous?->state === PlacementState::Stopped && $previous->nodeId !== null) {
+            $this->afterStopTargets[$agentId] = new PlacementRecord($agentType, $agentIndex, $nodeId, PlacementState::Placing);
+            return;
+        }
+        if (!$editingMove && $this->hostedPlacementHolds($selection)) {
+            return;
+        }
         if ($previous?->state === PlacementState::Stopped) {
-            if ($previous->nodeId !== null) {
-                $this->afterStopTargets[$agentId] = new PlacementRecord($agentType, $agentIndex, $nodeId, PlacementState::Placing);
-                return;
-            }
             $selection->record = null;
             $this->registry->forget($agentId);
             if (!$this->continuesPlacementSelection($selection)) {
@@ -1067,12 +1119,15 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             $this->requirePlacementFit($agentType, $agentIndex, $nodeId);
         } catch (PlacementCapabilityException $e) {
+            if ($this->hostedPlacementHolds($selection)) {
+                return;
+            }
             if ($this->continuesPlacementSelection($selection)) {
                 $this->recordSelectionRefusal($selection, $this->failedAttempt($agentType, $agentIndex, $e));
             }
             throw $e;
         } catch (Throwable $e) {
-            $consumed = !$this->continuesPlacementSelection($selection);
+            $consumed = !$this->continuesPlacementSelection($selection) || $this->hostedPlacementHolds($selection);
             if (!$consumed) {
                 $failure = $this->failedAttempt($agentType, $agentIndex, $e);
                 if ($previous !== null && $previous->state->hostsAgent()) {
@@ -1089,18 +1144,20 @@ final class ClusterPlacement implements WorkerPlacement
         if (!$this->continuesPlacementSelection($selection)) {
             return;
         }
-        if ($this->isLeader && $previous?->placementId !== null && $previous->state->hostsAgent() && $previous->nodeId !== null) {
-            $move = $this->restartsElsewhere[$agentId] ?? null;
-            if ($move !== null && !$move['placing']) {
-                if ($move['direct']) {
-                    $this->restartsElsewhere[$agentId]['target'] = $nodeId;
-                }
-                return;
+        $managed = $this->isLeader && $previous?->placementId !== null && $previous->state->hostsAgent() && $previous->nodeId !== null;
+        $move = $this->restartsElsewhere[$agentId] ?? null;
+        if ($managed && $move !== null && !$move['placing']) {
+            if ($move['direct'] && ($this->hostedPlacement === null || $this->ownsLocalPlacementAuthority())) {
+                $this->restartsElsewhere[$agentId]['target'] = $nodeId;
             }
-            if ($previous->nodeId !== $nodeId || isset($this->failoverDeadlines[$agentId])) {
-                $this->restartElsewhere($agentType, $agentIndex, $previous->nodeId, $nodeId, direct: true);
-                return;
-            }
+            return;
+        }
+        if ($this->hostedPlacementHolds($selection)) {
+            return;
+        }
+        if ($managed && ($previous->nodeId !== $nodeId || isset($this->failoverDeadlines[$agentId]))) {
+            $this->restartElsewhere($agentType, $agentIndex, $previous->nodeId, $nodeId, direct: true);
+            return;
         }
         $failover = $this->timers[PlacementDuty::Failover->value][$agentId] ?? null;
         if ($nodeId === $this->selfNodeId) {
@@ -1120,11 +1177,13 @@ final class ClusterPlacement implements WorkerPlacement
         $attempt = ++$this->placementAttemptSequence;
         $this->placementAttempts[$agentId] = $attempt;
         $generation = $this->authorityGeneration;
+        $selection->previousHostedRecord = $previous;
+        $selection->previousHostedOrder = $this->hostedPlacement?->orders[$agentId] ?? null;
         $placementId = $this->issuePlacementId();
         $order = new PlacementRecord($agentType, $agentIndex, $nodeId, PlacementState::Placing, placementId: $placementId);
-        $submission = new PendingPeerPlacement($order, $previous?->state->hostsAgent() ? $previous : null, $generation, $attempt);
+        $submission = new PendingPeerPlacement($order, $previous?->state->hostsAgent() ? $previous : null, $generation, $attempt, $selection);
         $this->pendingPeerPlacements[$agentId] = $submission;
-        // A synchronous status or rejoin report must see the order it can settle.
+        // A synchronous reply or hosted fact must see the exact order it can settle.
         $this->trackRestartAssignment($order, $selection);
         if ($selection->continuation !== null) {
             $this->trackPlacementContinuation($selection);
@@ -1136,6 +1195,10 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $currentOrder = $selection->continuation === null
             ? $this->ownsSelectionAttempt($selection) : $this->continuesPlacementSelection($selection);
+        if ($currentOrder && $this->hostedPlacementHolds($selection)) {
+            $this->withdrawUnadmittedHostedPlace($submission, $selection);
+            return;
+        }
         if (!$currentOrder) {
             if (!$this->isPendingPeerOrder($submission)) {
                 return;
@@ -1157,19 +1220,25 @@ final class ClusterPlacement implements WorkerPlacement
             $this->answerSelectionDiagnosis($current, $immediateVerdict);
             return;
         }
-        $selection->restoreFailover = null;
-        $selection->failover = null;
+        $mayAdmit = null;
+        if ($this->hostedPlacement === null) {
+            $selection->restoreFailover = null;
+            $selection->failover = null;
+        } else {
+            $mayAdmit = fn (): bool => $this->admitHostedPlace($submission, $selection);
+        }
         $openingSelection = $selection;
         $handlingOutcome = false;
         try {
             $this->mesh->request($nodeId, new PeerPlaceAgentDTO($agentType, $agentIndex, $placementId),
                 function (PeerRequestOutcome $outcome) use (
-                    $submission, $namedRestartTarget, &$handlingOutcome, &$openingSelection,
+                    $submission, $namedRestartTarget, $selection, &$handlingOutcome, &$openingSelection,
                 ): void {
                     $handlingOutcome = true;
+                    $this->retireNamedHostedDemand($selection);
                     $this->onPlaceOutcome($submission, $outcome, $namedRestartTarget, $openingSelection);
                     $handlingOutcome = false;
-                });
+                }, $mayAdmit);
         } catch (Throwable $e) {
             if ($handlingOutcome) {
                 throw $e;
@@ -1189,7 +1258,7 @@ final class ClusterPlacement implements WorkerPlacement
         } finally {
             $openingSelection = null;
         }
-        if (!$this->ownsSelectionAttempt($selection)) {
+        if (!$this->ownsSelectionAttempt($selection) || ($mayAdmit !== null && !$submission->admitted)) {
             return;
         }
         if ($this->selectedHostedRecord($selection) !== null) {
@@ -1221,16 +1290,6 @@ final class ClusterPlacement implements WorkerPlacement
         unset($this->pendingPeerPlacements[$agentId]);
         $generation = $submission->generation;
 
-        if ($outcome->outcome === DeliveryOutcome::Unknown && $submission->reportCoversOrder && $submission->previous !== null
-            && $this->canConfirmRollbackPlacement($order)) {
-            $previous = $submission->previous;
-            if ($previous->state->hostsAgent()) {
-                $this->revokeReportedWriter($this->holdForReportedStop($order, $previous->placementId), $generation);
-            } else {
-                $this->replaceMissingPlacement($order, $this->forgetPlacementForContinuation($agentId));
-            }
-            return;
-        }
         if ($outcome->outcome === DeliveryOutcome::Done) {
             $status = $outcome->reply;
             if ($status instanceof PeerAgentStatusDTO && $status->agentType === $order->agentType && $status->agentIndex === $order->agentIndex
@@ -1253,6 +1312,11 @@ final class ClusterPlacement implements WorkerPlacement
             DeliveryOutcome::Unknown => null,
         };
         if ($reason === null) {
+            if ($outcome->outcome === DeliveryOutcome::Unknown && $this->hostedPlacement !== null) {
+                // The exact session's new picture may already have arrived before its request outcome ran.
+                $this->hostedPlacement->wake($agentId);
+                $this->markPlacementReady();
+            }
             return;
         }
 
@@ -1381,6 +1445,9 @@ final class ClusterPlacement implements WorkerPlacement
         $selection->record = $replacement;
         $this->rememberRefusal($failure);
         $selection->noteRefusal($failure);
+        if ($restored !== null && isset($this->offlineDepartures[$restored->nodeId])) {
+            $this->hostedPlacement?->inherit($agentId, $restored);
+        }
         $this->registry->restoreUnadmittedOrder($order, $replacement, reservationLost: $restored === null && $submission->hadReservation);
         if (!$this->continuesPlacementSelection($selection)) {
             return;
@@ -1438,7 +1505,7 @@ final class ClusterPlacement implements WorkerPlacement
         if ($selection->continuation !== null && !$this->continuesPlacementSelection($selection)) {
             return;
         }
-        unset($this->hosted[$agentId]);
+        $this->forgetHosted($agentId);
         $foreignFailure = $cause instanceof PlacementRetryRegistrationException && $cause->selection->agentId !== $agentId;
         if ($rebound && $selection->continuation === null) {
             // The executor's order still belongs to this authority. Its result uses the current binding.
@@ -1521,17 +1588,14 @@ final class ClusterPlacement implements WorkerPlacement
      * the work and its diagnosis for the leader's shared retry. A heavy worker thus lands where
      * it is the smaller share of the free capacity, a free one wherever fewest agents run.
      *
-     * A fresh leader whose rebuild is not settled yet places nothing, and
-     * answers null as if no node were a fit (HIL-1217): such an agent may still run on a node that
-     * has not reported, and the policy pass, the fleet supervisor or a project's pool asks again
-     * on its next tick. Explicit demand for a canceled agent waits for its old host's stop-ack;
-     * a confirmed tombstone is removed by this new intent. Automatic callers declare only absent
-     * records, so their periodic passes do not undo cancellation.
+     * The leader holds this address while a possible old host remains unresolved. Explicit demand
+     * for a canceled agent waits for the old host's Stop to settle. Automatic declarations leave
+     * canceled records in place.
      *
      * @param string $agentType Agent type to launch
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only; deferred reports use the registered sink
-     * @return ?string Chosen node id, or null when no node fits, rebuild holds it or stop-ack is pending
+     * @return ?string Chosen node id, or null when no node fits or the address is held
      * @throws PlacementCapabilityException When the chosen node no longer clears the hard gate
      * @throws LogicException When the agent, or one already placed, declares a negative cost or the reserved slot
      * @throws AgentDaemonCreationFailedException When a local placement's daemon cannot be built
@@ -1542,17 +1606,26 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function placeAgentOnBestNode(string $agentType, ?string $agentIndex, ?AgentStartSink $immediateStartSink = null): ?string
     {
-        if ($this->rebuildHolds()) {
-            return null;
-        }
         $agentId = $this->agentId($agentType, $agentIndex);
         $selection = $this->placementSelection($agentId);
         $record = $selection->record;
-        if ($record?->state === PlacementState::Stopped) {
-            if ($record->nodeId !== null) {
-                $this->afterStopTargets[$agentId] = new PlacementRecord($agentType, $agentIndex, null, PlacementState::Placing);
+        if ($record?->state === PlacementState::Stopped && $record->nodeId !== null) {
+            $this->afterStopTargets[$agentId] = new PlacementRecord($agentType, $agentIndex, null, PlacementState::Placing);
+            return null;
+        }
+        if ($this->hostedPlacement !== null) {
+            if ($record?->state->hostsAgent() && $this->hasLiveHostedPlacement($record)) {
+                return $record->nodeId;
+            }
+            if (isset($this->hostedPlacement->named[$agentId])) {
                 return null;
             }
+            $selection->resumeHostedPlacement = fn () => $this->placeAgentOnBestNode($agentType, $agentIndex);
+            if ($this->hostedPlacementHolds($selection)) {
+                return null;
+            }
+        }
+        if ($record?->state === PlacementState::Stopped) {
             $selection->record = null;
             $this->registry->forget($agentId);
             if (!$this->ownsPlacementSelection($selection)) {
@@ -1567,7 +1640,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Places an agent on the best-fit node, past the rebuild a fresh leader may still wait for.
+     * Places an agent on the best-fit node after its hosting evidence is ready.
      *
      * The body of {@see placeAgentOnBestNode()}, also used by reconciliation after settlement:
      * a node no longer hosts a known agent, so its emptied reservation is released before choosing.
@@ -1606,6 +1679,16 @@ final class ClusterPlacement implements WorkerPlacement
         if (!$this->continuesPlacementSelection($selection)) {
             return null;
         }
+        if ($this->hostedPlacement !== null) {
+            $record = $selection->record;
+            if ($record?->state->hostsAgent() && $this->hasLiveHostedPlacement($record)) {
+                return $record->nodeId;
+            }
+            $selection->resumeHostedPlacement ??= fn () => $this->placeOnBestFitNode($agentType, $agentIndex, selection: $selection);
+        }
+        if ($this->hostedPlacementHolds($selection)) {
+            return null;
+        }
         try {
             $required = $this->executor->requiredCapabilities($agentType, $agentIndex);
             $cost = $this->placementCost($agentType, $agentIndex);
@@ -1618,12 +1701,15 @@ final class ClusterPlacement implements WorkerPlacement
             if ($e instanceof EventLoopPollException || ($e instanceof EventLoopException && $onAttemptFailure === null)) {
                 throw $e;
             }
-            $consumed = !$this->continuesPlacementSelection($selection);
+            $consumed = !$this->continuesPlacementSelection($selection) || $this->hostedPlacementHolds($selection);
             if (!$consumed && !($selection->record?->state->hostsAgent() ?? false)) {
                 $this->recordFailure(null, $this->failedAttempt($agentType, $agentIndex, $e), reportRetryFailure: true,
                     attemptFailure: $e, selection: $selection);
             }
             $this->finishPlacementAttemptFailure($e, $consumed, $onAttemptFailure);
+            return null;
+        }
+        if ($this->hostedPlacementHolds($selection)) {
             return null;
         }
         if ($failure !== null) {
@@ -1638,7 +1724,7 @@ final class ClusterPlacement implements WorkerPlacement
         $this->placeOnNamedNode($agentType, $agentIndex, $target, $immediateStartSink, $onAttemptFailure, $sendFailure,
             selection: $selection, immediateVerdict: $immediateVerdict);
 
-        return $target;
+        return $this->hostedAgentsTopic !== null && $selection->issued === null ? null : $target;
     }
 
     /**
@@ -1718,12 +1804,10 @@ final class ClusterPlacement implements WorkerPlacement
         $stop = $this->peerStops[$agentId] ?? null;
         $target = $this->afterStopTargets[$agentId] ?? null;
         $move = $this->restartsElsewhere[$agentId] ?? null;
-        $held = $this->heldNamedPlacements[$agentId] ?? null;
         $duty = $this->failoverDeadlines[$agentId] ?? null;
         $selection->continuation = fn (): bool => ($this->peerStops[$agentId] ?? null) === $stop
             && ($this->afterStopTargets[$agentId] ?? null) === $target
             && ($this->restartsElsewhere[$agentId] ?? null) === $move
-            && ($this->heldNamedPlacements[$agentId] ?? null) === $held
             && ($this->failoverDeadlines[$agentId] ?? null) === $duty;
     }
 
@@ -2063,8 +2147,11 @@ final class ClusterPlacement implements WorkerPlacement
         $this->cancelTimer(PlacementDuty::Retry, $agentId);
         $this->acceptedSignalOrders->forget($agentId);
         $this->forgetOnDemandAsk($agentId);
-        unset($this->heldOnDemand[$agentId], $this->afterStopTargets[$agentId]);
-        unset($this->heldNamedPlacements[$agentId]);
+        unset($this->afterStopTargets[$agentId]);
+        $this->hostedPlacement?->takeDemand($agentId);
+        if ($this->hostedPlacement !== null) {
+            unset($this->hostedPlacement->named[$agentId]);
+        }
         unset($this->failoverDeadlines[$agentId]);
         $this->cancelTimer(PlacementDuty::Failover, $agentId);
         unset($this->restartsElsewhere[$agentId], $this->restartsInPlace[$agentId]);
@@ -2276,12 +2363,10 @@ final class ClusterPlacement implements WorkerPlacement
         if ($order !== null) {
             $this->noteAgentStartFailed($agentType, $agentIndex, $reason, placementId: $order);
         } elseif ($this->localPlacementId($agentId) === null) {
-            unset($this->hosted[$agentId]);
+            $this->forgetHosted($agentId);
             if ($this->isLeader) {
                 $failed = $this->recordFailure($this->selfNodeId, new PlacementRefusalSnapshot($agentType, $agentIndex, $reason, []));
                 $this->answerPlacementDiagnosis($failed);
-            } elseif ($this->placingLeaderId !== null) {
-                $this->mesh->sendToNode($this->placingLeaderId, PeerAgentStatusDTO::failed($agentType, $agentIndex, $reason));
             }
         }
     }
@@ -2447,12 +2532,10 @@ final class ClusterPlacement implements WorkerPlacement
             if (isset($this->restoredPeerPlacements[$agentId])) {
                 $this->restoredPeerPlacements[$agentId][1] = null;
             }
-            $ordinal = $stop?->ordinal ?? ++$this->stopOrdinal;
-            $stop?->withdrawReplay();
-            if ($stop !== null && $stop->nodeId !== $nodeId) {
-                $this->indexStop($stop, null);
+            if ($stop !== null) {
+                $this->unindexStop($agentId, $stop);
             }
-            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id), $ordinal);
+            $stop = new PlacementStop($nodeId, $this->newStop($agentType, $agentIndex, $id));
             $this->peerStops[$agentId] = $stop;
             $this->noteRegistryChanged($agentId);
         }
@@ -2481,55 +2564,61 @@ final class ClusterPlacement implements WorkerPlacement
             // A move or cancellation cannot replace the dependent attempt with an ordinary Stop.
             return;
         }
-        $stop->withdrawReplay();
-        $generation = $this->authorityGeneration;
-        $stop->sendAttempt = $attempt = ++$this->peerStopSendSequence;
-        $stop->sent = false;
-        $stop->awaitingRefusalOutcome = false;
-        $stop->reportedRefusalRoute = null;
-        $current = function () use ($agentId, $stop, $generation, $attempt, $refused): bool {
-            $stop->applyReplay();
-            return $this->isCurrentPass($generation) && $stop->order->authorityTerm === $this->leaderTerm
-                && ($this->peerStops[$agentId] ?? null) === $stop && $stop->sendAttempt === $attempt
-                && $stop->matches($this->registry->get($agentId)) && ($refused === null || $this->registry->get($agentId) === $refused);
-        };
-        $mayAdmit = fn (): bool => $current() && ($sendRefusedStop === null ? !$stop->dependsOnRefusal : $this->isLeader);
-        $outcome = function (PeerRequestOutcome $outcome, ?Closure $retryRoute = null) use ($agentId, $stop, $current, $sendRefusedStop): void {
-            if (!$this->isLeader || !$current()) {
-                return;
-            }
-            $reportedRoute = $stop->reportedRefusalRoute;
-            $stop->reportedRefusalRoute = null;
-            $stop->awaitingRefusalOutcome = false;
+        $sessionRef = $this->hostedStopSessions[$stop->nodeId]->session ?? null;
+        $session = $sessionRef?->get();
+        if ($this->hostedStopRejoin && ($session === null || !$this->ownsHostedStop($agentId, $stop, $session))) {
+            return;
+        }
 
-            if ($outcome->outcome === DeliveryOutcome::NotDelivered) {
-                // A positioned Stop may have been skipped by a rejoin before this callback ran.
-                $missedRejoin = $stop->sent && $retryRoute !== null;
-                $stop->sent = false;
-                if ($missedRejoin) {
-                    $this->requestStop($agentId, $stop, $retryRoute);
-                }
-                return;
-            }
-            if ($outcome->outcome === DeliveryOutcome::Expired) {
-                $stop->sent = false;
-                if ($sendRefusedStop === null || $retryRoute !== null) {
-                    $this->requestStop($agentId, $stop, $retryRoute);
-                }
-                return;
-            }
-            match ($outcome->outcome) {
-                DeliveryOutcome::Done => $this->applyStopReply($stop, $outcome),
-                DeliveryOutcome::Unknown => $reportedRoute === null ? null : $this->requestStop($agentId, $stop, $reportedRoute),
-                DeliveryOutcome::Refused => $outcome->reason === DeliveryRefusalReason::HandlerFailed
-                    ? Logger::warning("Stop of '{$agentId}' failed on '{$stop->nodeId}'") : null,
-                DeliveryOutcome::Expired, DeliveryOutcome::NotDelivered => null,
-            };
+        $generation = $this->authorityGeneration;
+        $placementAttempt = $this->placementAttempts[$agentId] ?? null;
+        $leaves = $session?->announcedLeaves;
+        $stop->sendAttempt = $attempt = ++$this->peerStopSendSequence;
+        $stop->sent = $positioned = false;
+        $settled = false;
+        $ownsDuty = function () use ($agentId, $stop, $generation, $refused, $session, $placementAttempt): bool {
+            $record = $this->registry->get($agentId);
+            return $this->isCurrentPass($generation) && $this->ownsLocalPlacementAuthority()
+                && $stop->order->authorityTerm === $this->leaderTerm && ($this->peerStops[$agentId] ?? null) === $stop
+                && $stop->matches($record) && ($refused === null || $record === $refused)
+                && ($session === null || ($this->placementAttempts[$agentId] ?? null) === $placementAttempt);
         };
-        $admitted = static function () use ($stop, $mayAdmit, $sendRefusedStop): void {
+        $mayAdmit = fn (): bool => $ownsDuty() && $stop->sendAttempt === $attempt
+            && ($session === null || ($session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)))
+            && ($sendRefusedStop !== null || !$stop->dependsOnRefusal);
+        $outcome = function (PeerRequestOutcome $outcome, ?Closure $retryRoute = null) use (
+            $agentId, $stop, $attempt, $ownsDuty, $mayAdmit, $sendRefusedStop, $session, &$positioned, &$settled,
+        ): void {
+            if ($settled) {
+                return;
+            }
+            $settled = true;
+            if (!$ownsDuty() || ($session !== null && $sendRefusedStop === null && $stop->dependsOnRefusal)) {
+                return;
+            }
+            if ($outcome->outcome === DeliveryOutcome::Done && ($session === null || $positioned)) {
+                $this->applyStopReply($stop, $outcome, $session);
+                return;
+            }
+            if ($stop->sendAttempt !== $attempt) {
+                return;
+            }
+            if ($outcome->outcome === DeliveryOutcome::NotDelivered || $outcome->outcome === DeliveryOutcome::Expired) {
+                $stop->sent = false;
+                if ($outcome->outcome === DeliveryOutcome::Expired && $mayAdmit() && ($sendRefusedStop === null || $retryRoute !== null)) {
+                    $this->requestStop($agentId, $stop, $session === null ? $retryRoute : $sendRefusedStop);
+                }
+            } elseif ($outcome->reason === DeliveryRefusalReason::HandlerFailed) {
+                Logger::warning("Stop of '{$agentId}' failed on '{$stop->nodeId}'");
+            }
+        };
+        $admitted = static function () use ($stop, $mayAdmit, $sessionRef, &$positioned): void {
             if ($mayAdmit()) {
-                $stop->sent = true;
-                $stop->awaitingRefusalOutcome = $sendRefusedStop !== null;
+                $stop->sent = $positioned = true;
+                if ($sessionRef !== null && $stop->positionedSession !== $sessionRef) {
+                    $stop->previousPositionedSession = $stop->positionedSession;
+                    $stop->positionedSession = $sessionRef;
+                }
             }
         };
         if ($sendRefusedStop === null) {
@@ -2543,12 +2632,13 @@ final class ClusterPlacement implements WorkerPlacement
     /**
      * @param PlacementStop $stop Order this request sent
      * @param PeerRequestOutcome $outcome Transport result carrying the recipient's stopped status
+     * @param ?PeerNodeSession $session Exact request recipient on the hosted-topic path
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RtCollectionNotReadableException When the runtime collection is unreadable
      */
-    private function applyStopReply(PlacementStop $stop, PeerRequestOutcome $outcome): void
+    private function applyStopReply(PlacementStop $stop, PeerRequestOutcome $outcome, ?PeerNodeSession $session): void
     {
         $status = $outcome->reply;
         $order = $stop->order;
@@ -2556,7 +2646,11 @@ final class ClusterPlacement implements WorkerPlacement
             && $status->agentType === $order->agentType && $status->agentIndex === $order->agentIndex
             && $status->authorityTerm === $order->authorityTerm && $status->stopId === $order->stopId
             && $status->answersOrder($order->placementId)) {
-            $this->onAgentStatus($stop->nodeId, $status);
+            if ($session !== null) {
+                $this->settleHostedStop($this->agentId($order->agentType, $order->agentIndex), $stop);
+            } else {
+                $this->onAgentStatus($stop->nodeId, $status);
+            }
         }
     }
 
@@ -2565,18 +2659,118 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $agentType Agent type
      * @param ?string $agentIndex Agent index
      * @param ?PlacementId $id Identity reported by that host
+     * @param ?PeerNodeSession $source Exact session that still reports the stray copy
      */
-    private function sendStop(string $nodeId, string $agentType, ?string $agentIndex, ?PlacementId $id): void
+    private function sendStop(
+        string $nodeId, string $agentType, ?string $agentIndex, ?PlacementId $id, ?PeerNodeSession $source = null,
+    ): void
     {
         $agentId = $this->agentId($agentType, $agentIndex);
         $stop = $this->cleanupStops[$agentId][$nodeId] ?? null;
-        if ($stop === null || ($id === null ? $stop->placementId !== null : !$id->equals($stop->placementId))) {
-            $stop = $this->newStop($agentType, $agentIndex, $id);
+        if ($stop === null || !$stop->matches($id)) {
+            $stop = new HostedCleanupStop($this->newStop($agentType, $agentIndex, $id));
             $this->cleanupStops[$agentId][$nodeId] = $stop;
         }
 
-        $this->mesh->request($nodeId, $stop, static function (PeerRequestOutcome $outcome): void {
-        });
+        if ($source === null) {
+            $this->mesh->request($nodeId, $stop->order, static function (PeerRequestOutcome $outcome): void {});
+            return;
+        }
+        $basis = $this->hostedPlacement;
+        $current = $this->registry->get($agentId);
+        $topic = $source->placementTopic(PeerTopicName::HostedAgents);
+        if ($basis === null || $current === null || $topic === null) {
+            return;
+        }
+        $version = $topic->copyVersion();
+        $leaves = $source->announcedLeaves;
+        if ($stop->offeredOn?->get() === $source && ($stop->pending || $stop->positioned
+            || ($stop->offeredVersion === $version && $stop->offeredLeaves === $leaves))) {
+            return;
+        }
+
+        $attempt = ++$stop->offer;
+        $stop->offeredOn = WeakReference::create($source);
+        $stop->offeredVersion = $version;
+        $stop->offeredLeaves = $leaves;
+        $stop->pending = true;
+        $stop->positioned = false;
+        $ownsDestination = function () use ($basis, $source, $agentId, $nodeId, $stop): bool {
+            $session = $this->hostedStopSessions[$nodeId] ?? null;
+            return $this->hostedPlacement === $basis && $this->ownsLocalPlacementAuthority()
+                && !$source->announcedLeave && $source->session->endReason() === null && !isset($this->offlineDepartures[$nodeId])
+                && ($session === null ? $basis->accepted($source) !== null : $session->session->get() === $source)
+                && ($this->cleanupStops[$agentId][$nodeId] ?? null) === $stop
+                && $stop->order->authorityTerm === $this->leaderTerm;
+        };
+        $sameAssignment = function () use ($agentId, $current): bool {
+            $record = $this->registry->get($agentId);
+            return $record !== null && $record->nodeId === $current->nodeId
+                && ($current->placementId?->equals($record->placementId) ?? $record->placementId === null)
+                && ($record->state === $current->state || ($record->state->hostsAgent() && $current->state->hostsAgent()));
+        };
+        $mayAdmit = static function () use (
+            $attempt, $source, $leaves, $topic, $basis, $agentId, $nodeId, $stop, $ownsDestination, $sameAssignment,
+        ): bool {
+            $entry = $basis->entry($agentId, $nodeId);
+            return $stop->offer === $attempt && $stop->pending && $source->announcedLeaves === $leaves
+                && $ownsDestination() && $basis->source($nodeId, $agentId) === $source && $sameAssignment()
+                && $topic->freshPicture() === $basis->picture($nodeId, $agentId)
+                && $entry !== null && $stop->matches($entry->placementId);
+        };
+        $positionAssigned = static function () use ($stop, $attempt): void {
+            if ($stop->offer === $attempt) {
+                $stop->pending = false;
+                $stop->positioned = true;
+            }
+        };
+        $outcome = function (PeerRequestOutcome $outcome) use (
+            $attempt, $source, $leaves, $topic, $version, $basis, $agentId, $nodeId, $stop, $ownsDestination, $sameAssignment,
+        ): void {
+            if ($stop->offer !== $attempt) {
+                return;
+            }
+            if (!$stop->positioned) {
+                $stop->pending = false;
+                // A fresh fact may have arrived while the attempt still owned its unnumbered turn.
+                if (($topic->copyVersion() !== $version || $source->announcedLeaves !== $leaves)
+                    && $ownsDestination() && $basis->source($nodeId, $agentId) === $source) {
+                    $basis->queueReadyAddress($agentId);
+                    $this->markPlacementReady();
+                }
+                return;
+            }
+            $status = $outcome->reply;
+            $order = $stop->order;
+            if ($outcome->outcome !== DeliveryOutcome::Done || !$status instanceof PeerAgentStatusDTO
+                || $status->state !== PlacementState::Stopped || $status->agentType !== $order->agentType
+                || $status->agentIndex !== $order->agentIndex || $status->authorityTerm !== $order->authorityTerm
+                || $status->stopId !== $order->stopId || !$status->answersOrder($order->placementId)
+                || $source->announcedLeaves !== $leaves || !$ownsDestination() || !$sameAssignment()) {
+                return;
+            }
+            $this->forgetCleanupStop($agentId, $nodeId);
+            $record = $this->registry->get($agentId);
+            if ($record?->nodeId === $nodeId && $record->state->hostsAgent() && $stop->matches($record->placementId)) {
+                return;
+            }
+            $basis->settleStop($agentId, $nodeId,
+                new HostedAgentRemoval($order->agentType, $order->agentIndex, $order->placementId), confirmedReply: true);
+            $this->markPlacementReady();
+        };
+        $this->mesh->request($nodeId, $stop->order, $outcome, $mayAdmit, $positionAssigned);
+    }
+
+    /**
+     * @param string $agentId Address whose stray copy no longer needs that Stop
+     * @param string $nodeId Host of the stray copy
+     */
+    private function forgetCleanupStop(string $agentId, string $nodeId): void
+    {
+        unset($this->cleanupStops[$agentId][$nodeId]);
+        if (($this->cleanupStops[$agentId] ?? []) === []) {
+            unset($this->cleanupStops[$agentId]);
+        }
     }
 
     /**
@@ -2587,7 +2781,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function newStop(string $agentType, ?string $agentIndex, ?PlacementId $id): PeerStopAgentDTO
     {
-        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::QUERY_ID_BYTES), $id);
+        return new PeerStopAgentDTO($agentType, $agentIndex, $this->leaderTerm, RandomHelper::hex(self::STOP_ID_BYTES), $id);
     }
 
     /**
@@ -2631,12 +2825,12 @@ final class ClusterPlacement implements WorkerPlacement
                     $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
                 }
             } elseif ($cancellation === null && $this->localPlacementId($agentId) === null) {
-                unset($this->hosted[$agentId]);
+                $this->forgetHosted($agentId);
             }
         } catch (Throwable $raised) {
             if ($cancellation === null) {
                 if ($admitted !== null) {
-                    $settle();
+                    $settle(false);
                 }
                 throw $raised;
             }
@@ -2655,17 +2849,16 @@ final class ClusterPlacement implements WorkerPlacement
         try {
             if ($cancellation !== null && !$this->ownsImportedLocalStop($cancellation, $hosted)) {
                 // This hold never reached a worker and carries no Stop completion fact.
-                $settle();
+                $settle(false);
             } else {
                 if ($cancellation !== null) {
-                    unset($this->hosted[$agentId]);
+                    $this->forgetHosted($agentId);
                     if ($stopped !== null) {
                         $this->localStops[$agentId]['facts'][] = $stopped;
                     }
                 }
-                $finished = $this->afterStopAnswered($settle);
                 $admitted?->__invoke();
-                $this->executor->revokePlacement($agentType, $agentIndex, $finished, $immediateStartSink);
+                $this->executor->revokePlacement($agentType, $agentIndex, $settle, $immediateStartSink);
             }
         } catch (Throwable $raised) {
             $failure ??= $raised;
@@ -2695,55 +2888,92 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Takes the local execution debt before dropping hosted or calling a synchronous sink.
-     * The worker port binds its completion to the connection that actually owes the stop.
+     * Takes the execution debt before dropping hosted or calling a synchronous sink.
+     * The executor completes it for the exact worker after its streamed writes have been handed on.
+     * Exact Stop replies retain their separate wait for peer RT answers.
      *
      * @param string $agentId Agent whose worker or writes are still outstanding
      * @param ?Closure(): void $fact Exact stop outcome, when the caller owes one
-     * @return Closure(): void One-shot settlement behind both barriers
+     * @param ?Closure(): void $afterSettled Continuation of the original stop cohort
+     * @return Closure(bool=): void One-shot completion, with false for a stop that never reached the executor
      */
-    private function trackLocalStop(string $agentId, ?Closure $fact = null): Closure
+    private function trackLocalStop(string $agentId, ?Closure $fact = null, ?Closure $afterSettled = null): Closure
     {
         $stop = ++$this->stopSequence;
         $this->localStops[$agentId] = ($this->localStops[$agentId] ?? []) + ['pending' => [], 'facts' => []];
+        $completeHostedStop = $this->holdHostedRemoval($agentId, $stop);
         $this->localStops[$agentId]['pending'][$stop] = true;
         if ($fact !== null) {
             $this->localStops[$agentId]['facts'][] = $fact;
         }
 
-        return function () use ($agentId, $stop): void {
-            if (!isset($this->localStops[$agentId]['pending'][$stop])) {
+        return function (bool $completed = true) use ($agentId, $stop, $afterSettled, &$completeHostedStop): void {
+            if ($completeHostedStop === null) {
                 return;
             }
-            unset($this->localStops[$agentId]['pending'][$stop]);
-            if ($this->localStops[$agentId]['pending'] !== []) {
-                return;
-            }
-            $facts = $this->localStops[$agentId]['facts'];
-            $this->localStops[$agentId]['facts'] = [];
-            $failure = null;
+            $finish = $completeHostedStop;
+            $completeHostedStop = null;
+            $settle = function () use ($agentId, $stop, $afterSettled): void {
+                try {
+                    $this->settleLocalStop($agentId, $stop);
+                } finally {
+                    $afterSettled?->__invoke();
+                }
+            };
             try {
-                // Keep the bucket until each direct outcome has had its turn in the peer queue.
-                foreach ($facts as $fact) {
-                    try {
-                        $fact();
-                    } catch (Throwable $raised) {
-                        $failure ??= $raised;
-                    }
-                }
+                $finish($completed);
             } finally {
-                if (($this->localStops[$agentId]['pending'] ?? null) === []) {
-                    unset($this->localStops[$agentId]);
-                    $this->holdWake?->__invoke($agentId);
+                if ($completed) {
+                    $this->mesh->afterRtWritesAnswered($settle);
+                } else {
+                    $settle();
                 }
-                if ($this->localStops === []) {
-                    $this->markPlacementReady();
-                }
-            }
-            if ($failure !== null) {
-                throw $failure;
             }
         };
+    }
+
+    /**
+     * @param string $agentId Stopped address
+     * @param int $stop Exact local execution whose older control outcomes can now settle
+     */
+    private function settleLocalStop(string $agentId, int $stop): void
+    {
+        if (!isset($this->localStops[$agentId]['pending'][$stop])) {
+            return;
+        }
+        unset($this->localStops[$agentId]['pending'][$stop]);
+        if ($this->localStops[$agentId]['pending'] !== []) {
+            return;
+        }
+        $facts = $this->localStops[$agentId]['facts'];
+        if ($this->isLeader) {
+            // Registry continuations may now admit another local order. A follower still owes its direct peer outcomes.
+            unset($this->localStops[$agentId]);
+        } else {
+            $this->localStops[$agentId]['facts'] = [];
+        }
+        $failure = null;
+        try {
+            foreach ($facts as $fact) {
+                try {
+                    $fact();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
+            }
+        } finally {
+            if (($this->localStops[$agentId]['pending'] ?? []) === []) {
+                unset($this->localStops[$agentId]);
+                $this->wakeHostedPlacement($agentId);
+                $this->holdWake?->__invoke($agentId);
+            }
+            if ($this->localStops === []) {
+                $this->markPlacementReady();
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
     }
 
     /**
@@ -2780,54 +3010,15 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $agentId = $this->agentId($agentType, $agentIndex);
-        $finished = $this->afterStopAnswered($this->trackLocalStop($agentId));
+        $finished = $this->trackLocalStop($agentId);
         $this->discardLocalStart($agentId, $placementId);
         $stopOnLink($finished);
     }
 
     /**
-     * Wraps a stop's fact so it leaves only behind the stopped instance and the peers' RT answers
-     * (HIL-2108): the closure handed to the executor as `$stopped` waits, once called, for every
-     * live node session to answer what this node handed it before. With nothing to wait for
-     * the fact leaves on the same stack.
-     *
-     * @param Closure(): void $fact Sends or records the stop's fact, checking what may have changed meanwhile
-     * @return Closure(): void The executor's `$stopped` for that stop
-     */
-    private function afterStopAnswered(Closure $fact): Closure
-    {
-        return function () use ($fact): void {
-            $this->mesh->afterRtWritesAnswered($fact);
-        };
-    }
-
-    /**
-     * Node side: takes note that an agent this node hosts has stopped on its own (HIL-628).
-     *
-     * The mirror of a leader-driven stop, arriving from the other end: {@see stopAgentOnNode()}
-     * is the leader asking, this is the agent having already gone — an instance agent stopping
-     * itself after its declared silence. The node drops it from what it hosts and tells the
-     * leader with the same stopped status a revoke would send, which the leader folds into its
-     * view through {@see onAgentStatus()}.
-     *
-     * Nothing is revoked here, because there is nothing left to revoke: the worker ran the whole
-     * stop path before this fact travelled. An agent this node does not host is not news to
-     * anybody, which is what filters out the node stops that reach here for a replica, a
-     * leader-hosted singleton, or anything else placement never put here.
-     *
-     * The report is addressed to the leader this node answers to — the one that placed this
-     * node's work or took it over with a rebuild query ({@see onPlacementQuery()}) — exactly as
-     * {@see onStopAgent()} answers the leader that asked, and not to whoever leads at this
-     * instant, which would make this class read a global to say something about its own state.
-     * A term change moves the addressee with it: a fresh leader queries every node on winning,
-     * so the report reaches the leader that holds the record (HIL-440). What is left is a query
-     * from a deposed leader overtaking the new one's on another link; the next query of the new
-     * leader corrects it.
-     *
-     * The hosted set lets go at once; the fact itself - the report, or the leader forgetting its
-     * own record - waits until every live node session answered the RT operations this node
-     * handed it before (HIL-2108), so a start elsewhere cannot overtake the agent's last writes.
-     * The order and authority are captured before the worker's writes are handed on.
+     * Publishes the removal of an idle hosted agent behind its local worker writes.
+     * An exact Place still awaiting its first reply and local registry settlement also
+     * wait for the applicable peer RT answers.
      *
      * @param string $agentType Agent type that stopped
      * @param ?string $agentIndex Agent index, or null for a singleton agent
@@ -2846,9 +3037,7 @@ final class ClusterPlacement implements WorkerPlacement
         $record = $this->registry->get($agentId);
         $leader = $this->placingLeaderId;
         $term = $this->placingAuthorityTerm;
-        $settled = $this->afterStopAnswered($this->trackLocalStop($agentId, function () use (
-            $agentId, $order, $generation, $attempt, $record, $leader, $term,
-        ): void {
+        $settled = $this->trackLocalStop($agentId, function () use ($agentId, $order, $generation, $attempt, $record, $leader, $term): void {
             if (!$this->isCurrentPass($generation) || ($this->placementAttempts[$agentId] ?? null) !== $attempt
                 || isset($this->hosted[$agentId])) {
                 $this->takeLocalPlaceReply($agentId, $order->placementId)?->refuse(DeliveryRefusalReason::NotLeader);
@@ -2870,19 +3059,19 @@ final class ClusterPlacement implements WorkerPlacement
                 unset($this->lastPlacementRefusals[$agentId]);
                 unset($this->retryAt[$agentId], $this->retryTriggers[$agentId]);
             } elseif ($leader !== null && $term !== null && $this->retainsPlacingAuthority($leader, $term, stopReport: true)) {
-                $this->sendLocalPlacementStatus($leader, PeerAgentStatusDTO::stopped(
+                $this->finishLocalPlaceReply(PeerAgentStatusDTO::stopped(
                     $order->agentType, $order->agentIndex, $order->placementId, $order->placementId === null ? null : $term,
                 ));
             } else {
                 $this->takeLocalPlaceReply($agentId, $order->placementId)?->refuse(DeliveryRefusalReason::NotLeader);
             }
-        }));
-        unset($this->hosted[$agentId]);
+        });
+        $this->forgetHosted($agentId);
         $this->cancelPlacementRecovery($agentId);
         if ($afterWrites === null) {
             $settled();
         } else {
-            $afterWrites($settled);
+            $afterWrites(static fn () => $settled());
         }
     }
 
@@ -3110,19 +3299,26 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param string $agentId Addressed agent
-     * @return ?PlacementRecord Record from the current leader's complete registry
+     * @return ?PlacementRecord Current authority's record, with live evidence for any inherited placement
      */
     private function confirmedPlacementRecord(string $agentId): ?PlacementRecord
     {
         if ($this->isLeader) {
-            return $this->rebuildPending || !$this->ownsLocalPlacementAuthority() ? null : $this->registry->get($agentId);
+            $record = $this->registry->get($agentId);
+            return $record === null || $this->buildingHostedPlacement || !$this->ownsLocalPlacementAuthority()
+                || !$this->hasLiveHostedPlacement($record) ? null : $record;
         }
         $snapshot = $this->acceptedPlacementSnapshot;
         if ($snapshot === null) {
             return null;
         }
         try {
-            return $this->isConfirmedPlacementView($snapshot) ? ($this->acceptedPlacementRecords[$agentId] ?? null) : null;
+            $record = $this->acceptedPlacementRecords[$agentId] ?? null;
+            if ($this->placementViewTopic !== null && $record?->state->hostsAgent()
+                && ($this->placementView[$agentId] ?? null) !== $record->nodeId) {
+                return null;
+            }
+            return $this->isConfirmedPlacementView($snapshot) ? $record : null;
         } catch (EnvException $failure) {
             Logger::warning('Cannot confirm placement recovery authority: ' . $failure->getMessage());
             return null;
@@ -3166,9 +3362,16 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function isLocalPlacementCurrent(string $agentId, PlacementId $placementId): bool
     {
-        if (!$placementId->equals($this->localPlacementId($agentId))) {
-            return false;
-        }
+        return $placementId->equals($this->localPlacementId($agentId)) && $this->ownsLocalPlacementOrder($agentId, $placementId);
+    }
+
+    /**
+     * @param string $agentId Address whose worker result is being settled
+     * @param PlacementId $placementId Exact order held before the worker report
+     * @return bool Whether authority and the registry still permit the result
+     */
+    private function ownsLocalPlacementOrder(string $agentId, PlacementId $placementId): bool
+    {
         if ($this->isLeader) {
             $record = $this->registry->get($agentId);
             return $record?->nodeId === $this->selfNodeId && $record->state->hostsAgent() && $placementId->equals($record->placementId);
@@ -3195,12 +3398,13 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * @param string $agentId Agent whose wait ended
      * @param PlacementId $placementId Order captured by that wait
+     * @param ?Closure(Closure): void $afterWrites Schedules the hosting fact after local worker cleanup
      */
-    public function discardLocalStart(string $agentId, PlacementId $placementId): void
+    public function discardLocalStart(string $agentId, PlacementId $placementId, ?Closure $afterWrites = null): void
     {
         if ($placementId->equals($this->localPlacementId($agentId))) {
             $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
-            unset($this->hosted[$agentId]);
+            $this->forgetHosted($agentId, $afterWrites);
             $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
         }
     }
@@ -3220,20 +3424,15 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $this->hosted[$agentId] = $record->withState(PlacementState::Placing);
+        if ($publishAddress) {
+            $this->publishHostedRecord($this->hosted[$agentId]);
+        }
         if ($this->isLeader && $this->isLocalPlacementCurrent($agentId, $placementId)) {
             // The address still belongs to this node; only the worker fact has changed.
             $current = $this->registry->get($agentId);
             $this->registry->put(new PlacementRecord(
                 $record->agentType, $record->agentIndex, $this->selfNodeId, $current->state, placementId: $placementId,
             ));
-        } elseif ($publishAddress && $record->workerStarted && $this->placingLeaderId !== null
-            && $this->isLocalPlacementCurrent($agentId, $placementId)) {
-            $workerId = $this->executor->placedWorkerId($record->agentType, $record->agentIndex);
-            if ($workerId !== null) {
-                $this->mesh->sendToNode($this->placingLeaderId, PeerAgentStatusDTO::started(
-                    $record->agentType, $record->agentIndex, $workerId, $placementId, $this->placingAuthorityTerm,
-                ));
-            }
         }
     }
 
@@ -3244,6 +3443,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param ?string $agentIndex Agent index, or null for a singleton agent
      * @param ?AgentStartSink $immediateStartSink Synchronous reports for this call only
      * @param ?PlacementId $placementId Order attached to the exact worker request
+     * @param ?Closure(Closure): void $afterWrites Worker writes that must reach the peer streams before the fact
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -3254,6 +3454,7 @@ final class ClusterPlacement implements WorkerPlacement
         ?string $agentIndex,
         ?AgentStartSink $immediateStartSink = null,
         ?PlacementId $placementId = null,
+        ?Closure $afterWrites = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         if ($placementId === null) {
@@ -3262,14 +3463,17 @@ final class ClusterPlacement implements WorkerPlacement
             }
             return;
         }
-        if (!$this->isLocalPlacementCurrent($agentId, $placementId) || $this->hosted[$agentId]->workerStarted) {
+        $local = $this->hosted[$agentId] ?? null;
+        if (!$placementId->equals($local?->placementId) || $local->workerStarted) {
             return;
         }
         $workerId = $this->executor->placedWorkerId($agentType, $agentIndex);
-        if ($workerId !== null && $this->isLocalPlacementCurrent($agentId, $placementId)) {
-            $this->publishLocalStart($this->hosted[$agentId], $workerId, workerStarted: true);
-            $this->updatePlacementRecovery($agentId, $this->hosted[$agentId] ?? null);
-            $this->holdWake?->__invoke($agentId);
+        if ($workerId !== null && ($this->hosted[$agentId] ?? null) === $local) {
+            $this->publishLocalStart($local, $workerId, workerStarted: true, afterWrites: $afterWrites);
+            if ($this->isLocalPlacementCurrent($agentId, $placementId)) {
+                $this->updatePlacementRecovery($agentId, $this->hosted[$agentId]);
+                $this->holdWake?->__invoke($agentId);
+            }
         }
     }
 
@@ -3281,6 +3485,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param string $reason Why the start did not finish
      * @param ?PlacementVerdictSink $immediateVerdict Negative answer for this call only
      * @param ?PlacementId $placementId Order whose start failed
+     * @param ?Closure(Closure): void $afterWrites Schedules the terminal fact and outcome after local worker cleanup and writes
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -3292,6 +3497,7 @@ final class ClusterPlacement implements WorkerPlacement
         string $reason,
         ?PlacementVerdictSink $immediateVerdict = null,
         ?PlacementId $placementId = null,
+        ?Closure $afterWrites = null,
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         if ($placementId === null || !$placementId->equals($this->localPlacementId($agentId))) {
@@ -3299,20 +3505,35 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $mayReport = $this->isLocalPlacementCurrent($agentId, $placementId);
+        $term = $this->isLeader ? $this->leaderTerm : $this->placingAuthorityTerm;
+        $failure = $term === null ? null : new HostedAgentFailure(
+            new HostedAgentFailureKey($agentType, $agentIndex, $placementId), $reason, $term, $this->hosted[$agentId]->workerStarted,
+        );
         $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
-        unset($this->hosted[$agentId]);
         if (!$mayReport) {
+            $this->forgetHosted($agentId, $afterWrites, $failure);
             $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
-        Logger::warning("Placement of '{$agentId}' failed: {$reason}");
-        $this->publishLocalStatus(PeerAgentStatusDTO::failed(
-            $agentType,
-            $agentIndex,
-            $reason,
-            placementId: $placementId,
-            authorityTerm: $this->isLeader ? $this->leaderTerm : $this->placingAuthorityTerm,
-        ), $immediateVerdict);
+        $generation = $this->authorityGeneration;
+        $binding = $this->bindingGeneration;
+        $attempt = $this->placementAttempts[$agentId] ?? null;
+        $status = PeerAgentStatusDTO::failed($agentType, $agentIndex, $reason, placementId: $placementId, authorityTerm: $term);
+        $finish = function (?PlacementVerdictSink $verdict = null) use ($agentId, $placementId, $generation, $binding, $attempt, $status): void {
+            if (!$this->isCurrentPass($generation, $binding) || ($this->placementAttempts[$agentId] ?? null) !== $attempt
+                || isset($this->hosted[$agentId]) || !$this->ownsLocalPlacementOrder($agentId, $placementId)) {
+                $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
+                return;
+            }
+            Logger::warning("Placement of '{$agentId}' failed: {$status->error}");
+            $this->publishLocalStatus($status, $verdict);
+        };
+        if ($afterWrites !== null) {
+            $this->forgetHosted($agentId, $afterWrites, $failure, $finish);
+        } else {
+            $this->forgetHosted($agentId, failure: $failure);
+            $finish($immediateVerdict);
+        }
     }
 
     /**
@@ -3330,7 +3551,8 @@ final class ClusterPlacement implements WorkerPlacement
     public function onPlaceAgent(string $fromNodeId, PeerPlaceAgentDTO $frame, PeerRequestReply $reply): void
     {
         $placementId = $frame->placementId;
-        if ($placementId->leaderNodeId !== $fromNodeId || !$this->acceptsAuthority($fromNodeId, $placementId->term)) {
+        if ($placementId->leaderNodeId !== $fromNodeId || !$this->acceptsAuthority($fromNodeId, $placementId->term)
+            || ($this->hostedStopRejoin && !$this->acceptsLeaderCommand($fromNodeId, $placementId->term))) {
             $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
@@ -3348,7 +3570,8 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $previousAttempt = $this->placementAttempts[$agentId] ?? null;
         $this->answerTo($fromNodeId, $placementId->term);
-        if (!$this->isPlacingAuthority($fromNodeId, $placementId->term) || ($this->placementAttempts[$agentId] ?? null) !== $previousAttempt) {
+        if (!$this->isPlacingAuthority($fromNodeId, $placementId->term) || ($this->placementAttempts[$agentId] ?? null) !== $previousAttempt
+            || ($this->hostedStopRejoin && !$this->acceptsLeaderCommand($fromNodeId, $placementId->term))) {
             $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
@@ -3417,6 +3640,7 @@ final class ClusterPlacement implements WorkerPlacement
                 return;
             }
             $this->hosted[$agentId] = $order;
+            $this->publishHostedRecord($order);
             $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
             $workerId = $this->executor->executePlacement($agentType, $agentIndex);
         } catch (Throwable $e) {
@@ -3424,37 +3648,61 @@ final class ClusterPlacement implements WorkerPlacement
                 $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
                 return;
             }
-            Logger::warning("Placement of '{$agentId}' failed: {$e->getMessage()}");
+            $reason = $e->getMessage();
+            Logger::warning("Placement of '{$agentId}' failed: {$reason}");
             $failure = PeerAgentStatusDTO::failed(
-                $agentType, $agentIndex, $e->getMessage(), $e instanceof PlacementCapabilityException ? [$e->refusal] : [],
+                $agentType, $agentIndex, $reason, $e instanceof PlacementCapabilityException ? [$e->refusal] : [],
                 $placementId, $placementId->term,
             );
             if ($oldOrder !== null && ($this->hosted[$agentId] ?? null) === $oldOrder) {
-                // The new order superseded a running copy. Keep its reservation through the old writer's stop.
-                $finished = $this->afterStopAnswered($this->trackLocalStop($agentId,
+                // Reserve the failed order for the reply, retaining the old writer's hosting fact until it stops.
+                $finished = $this->trackLocalStop($agentId,
                     function () use ($agentId, $order, $fromNodeId, $placementId, $failure, $generation, $attempt): void {
                         if (($this->hosted[$agentId] ?? null) !== $order) {
                             $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
                             return;
                         }
-                        unset($this->hosted[$agentId]);
+                        $this->forgetHosted($agentId);
                         if ($generation !== $this->authorityGeneration || ($this->placementAttempts[$agentId] ?? null) !== $attempt) {
                             $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
                         }
                         if ($this->placingLeaderId === $fromNodeId && $this->placingAuthorityTerm === $failure->authorityTerm) {
-                            $this->sendLocalPlacementStatus($fromNodeId, $failure);
+                            $this->finishLocalPlaceReply($failure);
                         }
                     },
-                ));
+                );
                 $this->hosted[$agentId] = $order;
                 $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
                 $this->executor->revokePlacement($agentType, $agentIndex, $finished);
                 return;
             }
             if (($this->hosted[$agentId] ?? null) === $order) {
-                unset($this->hosted[$agentId]);
+                $fact = new HostedAgentFailure(
+                    new HostedAgentFailureKey($agentType, $agentIndex, $placementId), $reason, $placementId->term, false,
+                );
+                $binding = $this->bindingGeneration;
+                $finish = function () use ($agentId, $order, $placementId, $failure, $fact, $generation, $binding, $attempt): void {
+                    if (($this->hosted[$agentId] ?? null) === $order) {
+                        $this->forgetHosted($agentId, failure: $fact);
+                    } else {
+                        $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
+                        return;
+                    }
+                    if (!$this->isCurrentPass($generation, $binding) || ($this->placementAttempts[$agentId] ?? null) !== $attempt) {
+                        $this->takeLocalPlaceReply($agentId, $placementId)?->refuse(DeliveryRefusalReason::NotLeader);
+                        return;
+                    }
+                    $this->finishLocalPlaceReply($failure);
+                };
+                if (($this->localStops[$agentId]['pending'] ?? []) !== []) {
+                    // The preceding worker still owns its stop. Keep the published order until its writes settle.
+                    $this->localStops[$agentId]['facts'][] = $finish;
+                } else {
+                    $finish();
+                }
+                return;
             }
-            $this->sendLocalPlacementStatus($fromNodeId, $failure);
+            $this->finishLocalPlaceReply($failure);
             return;
         }
 
@@ -3499,18 +3747,25 @@ final class ClusterPlacement implements WorkerPlacement
      * @param int $workerId Worker that accepted it
      * @param bool $workerStarted Whether this is the actual worker confirmation
      * @param ?PlacementSelection $issuing Issuing attempt for the synchronous executor result
+     * @param ?Closure(Closure): void $afterWrites Schedules the worker proof behind writes already received from the worker
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws EventLoopException When a live restart caller deadline cannot be canceled
      * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
      */
-    private function publishLocalStart(PlacementRecord $order, int $workerId, bool $workerStarted, ?PlacementSelection $issuing = null): void
-    {
+    private function publishLocalStart(
+        PlacementRecord $order,
+        int $workerId,
+        bool $workerStarted,
+        ?PlacementSelection $issuing = null,
+        ?Closure $afterWrites = null,
+    ): void {
         $agentId = $order->agentId();
         $this->hosted[$agentId] = new PlacementRecord(
             $order->agentType, $order->agentIndex, $this->selfNodeId, PlacementState::Started,
             placementId: $order->placementId, workerStarted: $workerStarted,
         );
+        $this->publishHostedRecord($this->hosted[$agentId], $afterWrites);
         if ($order->placementId !== null && $this->isLocalPlacementCurrent($agentId, $order->placementId)) {
             $this->publishLocalStatus(PeerAgentStatusDTO::started(
                 $order->agentType, $order->agentIndex, $workerId, $order->placementId,
@@ -3537,23 +3792,17 @@ final class ClusterPlacement implements WorkerPlacement
         if ($this->isLeader) {
             $this->applyAgentStatus($this->selfNodeId, $frame, $immediateVerdict, $issuing);
         } elseif ($this->placingLeaderId !== null) {
-            $this->sendLocalPlacementStatus($this->placingLeaderId, $frame);
+            $this->finishLocalPlaceReply($frame);
         }
     }
 
     /**
-     * @param string $leaderNodeId Authority to which this status may be reported
      * @param PeerAgentStatusDTO $frame Status for the exact local order
      * @throws PeerTransportException When the placement status cannot be carried as a control reply
      */
-    private function sendLocalPlacementStatus(string $leaderNodeId, PeerAgentStatusDTO $frame): void
+    private function finishLocalPlaceReply(PeerAgentStatusDTO $frame): void
     {
-        $reply = $this->takeLocalPlaceReply($this->agentId($frame->agentType, $frame->agentIndex), $frame->placementId);
-        if ($reply !== null) {
-            $reply->done($frame);
-        } else {
-            $this->mesh->sendToNode($leaderNodeId, $frame);
-        }
+        $this->takeLocalPlaceReply($this->agentId($frame->agentType, $frame->agentIndex), $frame->placementId)?->done($frame);
     }
 
     /**
@@ -3565,20 +3814,26 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * @param string $fromNodeId Id of the leader node that requested the stop
      * @param PeerStopAgentDTO $frame Received stop-agent frame
-     * @param ?PeerRequestReply $reply Answer on the requesting session, absent in a query prefix
+     * @param PeerRequestReply $reply Answer on the requesting session
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws PeerTransportException When the stopped status cannot be carried as a control reply
      */
-    public function onStopAgent(string $fromNodeId, PeerStopAgentDTO $frame, ?PeerRequestReply $reply): void
+    public function onStopAgent(string $fromNodeId, PeerStopAgentDTO $frame, PeerRequestReply $reply): void
     {
         if (!$this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)) {
-            $reply?->refuse(DeliveryRefusalReason::NotLeader);
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
-        // A Stop in a new leader's rebuild prefix can arrive before its Query takes over.
-        $placingGeneration = $this->isPlacingAuthority($fromNodeId, $frame->authorityTerm) && $this->usesMembershipLeadership()
-            ? $this->authorityGeneration : null;
+        if ($this->hostedStopRejoin) {
+            $this->answerTo($fromNodeId, $frame->authorityTerm);
+            if (!$this->isPlacingAuthority($fromNodeId, $frame->authorityTerm) || !$this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)) {
+                $reply->refuse(DeliveryRefusalReason::NotLeader);
+                return;
+            }
+        }
+        $placingGeneration = $this->isPlacingAuthority($fromNodeId, $frame->authorityTerm)
+            && ($this->hostedStopRejoin || $this->usesMembershipLeadership()) ? $this->authorityGeneration : null;
         $agentId = $this->agentId($frame->agentType, $frame->agentIndex);
         $pending = $this->localStops[$agentId][self::LOCAL_STOP_RECEIVED][$frame->stopId] ?? null;
         if ($pending?->matches($fromNodeId, $frame)) {
@@ -3586,7 +3841,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         if (($this->receivedStops[$agentId] ?? null)?->matches($fromNodeId, $frame)) {
-            $reply?->done($frame->stoppedStatus());
+            $reply->done($frame->stoppedStatus());
             return;
         }
         $localOrder = $this->localPlacementId($agentId);
@@ -3594,7 +3849,20 @@ final class ClusterPlacement implements WorkerPlacement
         if (($localOrder !== null && !$localOrder->equals($frame->placementId))
             || ($frame->placementId === null && AgentRegistry::placement($entry) === AgentPlacement::POLICY)
             || ($frame->placementId !== null && AgentRegistry::scope($entry) === AgentScope::NODE)) {
-            $reply?->done($frame->stoppedStatus());
+            if ($this->hostedStopRejoin && $frame->placementId !== null
+                && ($this->localStops[$agentId]['pending'] ?? []) !== []) {
+                $generation = $this->authorityGeneration;
+                $reply->defer();
+                $this->localStops[$agentId]['facts'][] = function () use ($fromNodeId, $frame, $reply, $generation): void {
+                    if ($this->isCurrentPass($generation) && $this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)) {
+                        $reply->done($frame->stoppedStatus());
+                    } else {
+                        $reply->refuse(DeliveryRefusalReason::NotLeader);
+                    }
+                };
+            } else {
+                $reply->done($frame->stoppedStatus());
+            }
             return;
         }
         $stop = new ReceivedPlacementStop($fromNodeId, $frame);
@@ -3604,21 +3872,15 @@ final class ClusterPlacement implements WorkerPlacement
         if ($localOrder !== null || $frame->placementId === null) {
             $this->placementAttempts[$agentId] = ++$this->placementAttemptSequence;
         }
-        $attempt = $this->placementAttempts[$agentId] ?? null;
         $canAnswer = fn (?int $generation): bool => $generation === null
             ? $this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm)
-            : $this->isCurrentPass($generation) && $this->retainsPlacingAuthority($fromNodeId, $frame->authorityTerm, stopReport: true);
-        $answer = function () use ($stop, $fromNodeId, $frame, $agentId, $attempt, $canAnswer): void {
+            : $this->isCurrentPass($generation) && $this->retainsPlacingAuthority($fromNodeId, $frame->authorityTerm, stopReport: true)
+                && (!$this->hostedStopRejoin || $this->acceptsLeaderCommand($fromNodeId, $frame->authorityTerm));
+        $answer = function () use ($stop, $frame, $agentId, $canAnswer): void {
             if (($this->localStops[$agentId][self::LOCAL_STOP_RECEIVED][$frame->stopId] ?? null) === $stop) {
                 unset($this->localStops[$agentId][self::LOCAL_STOP_RECEIVED][$frame->stopId]);
             }
-            try {
-                if ($stop->report && $canAnswer($stop->reportGeneration) && ($this->placementAttempts[$agentId] ?? null) === $attempt) {
-                    $this->mesh->sendToNode($fromNodeId, $frame->stoppedStatus());
-                }
-            } finally {
-                $stop->answer($canAnswer);
-            }
+            $stop->answer($canAnswer);
         };
 
         $recovery = $this->trackedPlacementRecovery($agentId);
@@ -3642,7 +3904,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Leader side: folds a node's placement status into the placement view.
+     * Folds an exact placement result or local settlement into the placement view.
      *
      * A stopped status from an online host forgets the placement. An explicit cancellation keeps
      * its Stopped tombstone and clears only the acknowledged host; newer demand is released then.
@@ -3660,7 +3922,7 @@ final class ClusterPlacement implements WorkerPlacement
      * A status from a node the record no longer names moves nothing: the record was re-placed
      * while this frame was in flight, so writing it by sender would point the agent back at the
      * node it left while the new copy runs unnamed. A late `started` earns the same stop
-     * {@see onPlacementReport()} sends a second copy; a late `stopped` or `failed` is dropped in
+     * hosted_agents records another copy; a late `stopped` or `failed` is dropped in
      * silence. A stop sent back at a stopped status would loop legacy peers. A failed status
      * already says that its start left no running instance.
      *
@@ -3694,6 +3956,9 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
+        if ($this->hostedStopRejoin && $frame->state === PlacementState::Stopped && $frame->stopId !== null) {
+            return;
+        }
         $agentId = $this->agentId($frame->agentType, $frame->agentIndex);
         $existing = $this->registry->get($agentId);
         if (!$this->acceptsPlacementStatus($fromNodeId, $frame, $existing)) {
@@ -3732,6 +3997,11 @@ final class ClusterPlacement implements WorkerPlacement
             }
         }
         if ($frame->state === PlacementState::Stopped) {
+            if ($frame->stopId !== null) {
+                $this->hostedPlacement?->settleStop(
+                    $agentId, $fromNodeId, new HostedAgentRemoval($frame->agentType, $frame->agentIndex, $frame->placementId),
+                );
+            }
             $this->forgetPeerStop($agentId);
             if ($frame->stopId === null && $this->isRestartAssignment($existing)) {
                 $this->loseRestartAssignment($existing);
@@ -3768,7 +4038,7 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
-        // As in onPlacementReport(), only a current host can make another node's status stale.
+        // Only a current host can make another node's status stale.
         if ($existing !== null && $existing->nodeId !== null
             && $existing->state->hostsAgent() && $existing->nodeId !== $fromNodeId) {
             if ($frame->state === PlacementState::Started) {
@@ -3833,7 +4103,7 @@ final class ClusterPlacement implements WorkerPlacement
 
         try {
             $current = $this->registry->get($agentId);
-            if (!$this->rebuildPending && $frame->state === PlacementState::Started && $current?->nodeId === $fromNodeId
+            if ($frame->state === PlacementState::Started && $current?->nodeId === $fromNodeId
                 && $current->state === PlacementState::Started && $frame->answersOrder($current->placementId)
                 && !(($restart['direct'] ?? false) && !$restart['placing'])) {
                 $this->answerPlacementAskers(
@@ -3876,10 +4146,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function placementStatusFailure(PeerAgentStatusDTO $frame): PlacementRefusalSnapshot
     {
-        $reason = $frame->error;
-        if ($reason === null || $reason === '') {
-            $reason = 'the node reported a failed placement';
-        }
+        $reason = $frame->error ?? self::PLACEMENT_FAILURE_WITHOUT_REASON;
         return new PlacementRefusalSnapshot($frame->agentType, $frame->agentIndex, $reason, $frame->refusals);
     }
 
@@ -4091,6 +4358,9 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         $selection->restartFallback = true;
+        if ($this->hostedPlacement !== null) {
+            $selection->resumeHostedPlacement = fn () => $this->placeRestartFallback($agentType, $agentIndex, $selection);
+        }
         if ($this->continuesPlacementSelection($selection)) {
             try {
                 $this->placeOnBestFitNode($agentType, $agentIndex, selection: $selection);
@@ -4098,7 +4368,7 @@ final class ClusterPlacement implements WorkerPlacement
                 // The ordinary placement path retains the diagnosis.
             }
         }
-        if ($this->restartStillNeedsAssignment($selection)
+        if ($this->restartStillNeedsAssignment($selection) && !$this->hostedPlacement?->isWaiting($agentId)
             && $selection->authority === $this->authorityGeneration && $this->ownsLocalPlacementAuthority()) {
             $reason = $this->continuesPlacementSelection($selection)
                 ? 'no capable node is available' : 'another placement superseded the restart';
@@ -4200,6 +4470,9 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function replyToRestartFailure(string $agentType, ?string $agentIndex, string $failure, ?Closure $reply): void
     {
+        if (trim($failure) === '') {
+            $failure = self::PLACEMENT_FAILURE_WITHOUT_REASON;
+        }
         if ($reply !== null) {
             $reply(null, $failure);
         } else {
@@ -4278,19 +4551,6 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PlacementRecord $record Current replacement on the responding peer
-     * @param ?int $rejoinSequence Issuance watermark for a matched handshake query
-     * @return bool Whether the query covers this assignment
-     */
-    private function reportJudgesRestartAssignment(PlacementRecord $record, ?int $rejoinSequence): bool
-    {
-        return $rejoinSequence !== null
-            && $record->placementId->term === $this->leaderTerm
-            && $record->placementId->leaderNodeId === $this->selfNodeId
-            && $record->placementId->sequence <= $rejoinSequence;
-    }
-
-    /**
      * @param string $nodeId Node reporting a start or refusal
      * @param PeerAgentStatusDTO $frame Reported event
      * @param ?PlacementRecord $current Current record for the agent
@@ -4337,73 +4597,6 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         return $current->nodeId === $nodeId && $current->state->hostsAgent() && $frame->placementId->equals($current->placementId);
-    }
-
-    /**
-     * Node side: answers a leader's rebuild or rejoin query with this node's hosted-agent set.
-     *
-     * A node that does not lead takes the query as authority from the leader rebuilding or
-     * reconciling its registry. A leader answers from its own view and retains authority over it.
-     *
-     * @param string $fromNodeId Id of the leader node that asked
-     * @param PeerPlacementQueryDTO $frame Term and correlation id of the query
-     * @throws PeerTransportException When the leader's snapshot metadata is invalid
-     */
-    public function onPlacementQuery(string $fromNodeId, PeerPlacementQueryDTO $frame): void
-    {
-        if (!$this->isLeader) {
-            if (!$this->acceptsAuthority($fromNodeId, $frame->authorityTerm)) {
-                return;
-            }
-            $this->answerTo($fromNodeId, $frame->authorityTerm);
-        }
-
-        $generation = $this->authorityGeneration;
-        $acceptedWithMembership = !$this->isLeader && $this->usesMembershipLeadership();
-        $answer = function () use ($fromNodeId, $frame, $generation, $acceptedWithMembership): void {
-            if (!$this->isCurrentPass($generation)) {
-                return;
-            }
-            if (!$this->isLeader) {
-                $canAnswer = $acceptedWithMembership
-                    ? $this->canReportToPlacingLeader($fromNodeId, $frame->authorityTerm)
-                    : $this->isPlacingAuthority($fromNodeId, $frame->authorityTerm)
-                        && $this->acceptsAuthority($fromNodeId, $frame->authorityTerm);
-                if (!$canAnswer) {
-                    return;
-                }
-            }
-            $this->mesh->sendToNode(
-                $fromNodeId, new PeerPlacementReportDTO($this->hostedEntries(), $this->placementSnapshot(), $frame->queryId),
-            );
-        };
-        if ($this->localStops !== [] || $this->deferredPlacementReports !== []) {
-            $this->deferredPlacementReports[$frame->queryId] = $answer;
-        } else {
-            $answer();
-        }
-    }
-
-    /** @return bool A deferred full reply can advance once every local stop has settled */
-    private function hasRunnablePlacementReport(): bool
-    {
-        return $this->localStops === [] && $this->deferredPlacementReports !== [];
-    }
-
-    /** Packs at most one full report per ready turn. An unsuccessful reply consumes only its own query. */
-    private function sendDeferredPlacementReport(): void
-    {
-        if (!$this->hasRunnablePlacementReport()) {
-            return;
-        }
-        $queryId = array_key_first($this->deferredPlacementReports);
-        $reply = $this->deferredPlacementReports[$queryId];
-        unset($this->deferredPlacementReports[$queryId]);
-        try {
-            $reply();
-        } catch (Throwable $failure) {
-            Logger::warning("Placement report for query '{$queryId}' failed: {$failure->getMessage()}");
-        }
     }
 
     /**
@@ -4511,7 +4704,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param string $nodeId Leader claiming authority
-     * @param int $term Authority term on the incoming order or query
+     * @param int $term Authority term on the incoming order
      * @return bool Whether it may take over placement on this node
      */
     private function acceptsAuthority(string $nodeId, int $term): bool
@@ -4562,7 +4755,6 @@ final class ClusterPlacement implements WorkerPlacement
         ++$this->authorityGeneration;
         $this->refuseLocalPlaceReplies();
         $this->retirePlacementProofs();
-        $this->deferredPlacementReports = [];
         if ($this->hostsPlacedWork() && $this->selfFenceDeadline === null) {
             $this->selfFenceDeadline = $now + $this->slaveWorkGraceSec;
             $this->armTimer(PlacementDuty::SelfFence, $this->selfNodeId, $this->selfFenceDeadline);
@@ -4603,316 +4795,6 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Leader side: folds a node's hosted-agent report into the placement view, reconciling
-     * against the leader-owned truth.
-     *
-     * Three sources land here: the answers to a fresh leader's rebuild broadcast
-     * ({@see onBecameLeader()}), a node's rejoin report ({@see onPeerHandshaked()}), and a node's
-     * report on a view that gives one of its agents elsewhere ({@see reportAgentsPlacedElsewhere()},
-     * HIL-976). The frame is a COMPLETE snapshot of
-     * what the reporting node hosts, so it is read in both directions. For each agent it NAMES
-     * the leader is the arbiter — if it already tracks that agent on a different node (it was
-     * re-placed there while this node was gone, or another node hosts it), the reporting node is
-     * told to stop its stale copy so a moved agent is never resurrected; otherwise the report is
-     * accepted, which both rebuilds the view and lets a returning node re-adopt an agent that
-     * failover had left {@see PlacementState::Unplaced}. What the frame does NOT name is then
-     * settled by {@see reconcileMissingAgents()}, in that order: an accepted report can move an
-     * agent ONTO this node, and the pass that follows must not take away what the pass before it
-     * just granted. Ignored on a non-leader, whose placement view is inert.
-     *
-     * An echoed query accounts for a node in the current rebuild or rejoin.
-     * A standalone report can donate a complete snapshot or identify a copy on the wrong node.
-     * The donor competes by term and revision independently of its hosted set.
-     *
-     * @param string $fromNodeId Id of the node that reported
-     * @param PeerPlacementReportDTO $frame Received placement report
-     * @param ?Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void $sendRefusedStop
-     *     Route for a repeated dependent Stop on the reporting session
-     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
-     */
-    public function onPlacementReport(string $fromNodeId, PeerPlacementReportDTO $frame, ?Closure $sendRefusedStop = null): void
-    {
-        if (!$this->isLeader) {
-            return;
-        }
-
-        $queryId = $frame->queryId;
-        $rebuild = $queryId !== null && $queryId === $this->rebuildQueryId && array_key_exists($fromNodeId, $this->rebuildAwaited);
-        $rejoinWait = $this->rejoinQueries[$fromNodeId] ?? null;
-        $rejoin = $queryId !== null && $queryId === ($rejoinWait[0] ?? null) && $rejoinWait[2] === $this->authorityGeneration;
-        $rejoinSequence = $rejoin ? $rejoinWait[1] : null;
-        $correlated = $rebuild || $rejoin;
-        if ($queryId !== null && !$correlated) {
-            return;
-        }
-        $generation = $this->authorityGeneration;
-        if ($correlated && !isset($this->offlineDepartures[$fromNodeId])) {
-            // The handshake restores reachability; its correlated report restores the hosted facts.
-            unset($this->rollbackRejoinWatermarks[$fromNodeId]);
-        }
-        if ($correlated) {
-            unset($this->rebuildAwaited[$fromNodeId]);
-            if ($rejoin) {
-                unset($this->rejoinQueries[$fromNodeId]);
-            }
-            $this->applyingPlacementReports[$fromNodeId] = $frame;
-            $this->cancelTimer(PlacementDuty::Rebuild, $fromNodeId);
-            $this->markPlacementReady();
-        }
-
-        if ($this->rebuildPending && $frame->placementSnapshot !== null) {
-            $snapshot = $frame->placementSnapshot;
-            if ($snapshot->term > $this->leaderTerm) {
-                Logger::warning("Ignoring placement donor from future term {$snapshot->term} while leading term {$this->leaderTerm}");
-            } elseif ($this->snapshotAdvances($snapshot, $this->retainedSnapshot)) {
-                $this->retainedSnapshot = $snapshot;
-            }
-        }
-
-        if ($this->rebuildPending && !$correlated) {
-            return;
-        }
-        $currentReport = fn (): bool => $this->isLeader && $generation === $this->authorityGeneration
-            && (!$correlated || ($this->applyingPlacementReports[$fromNodeId] ?? null) === $frame);
-        $replyFailure = null;
-        try {
-            $reported = [];
-            foreach ($frame->agents as $entry) {
-                if (!$currentReport()) {
-                    break;
-                }
-                $agentId = $this->agentId($entry->agentType, $entry->agentIndex);
-                $reported[$agentId][] = $entry;
-                $existing = $this->registry->get($agentId);
-                if ($entry->placementId !== null && $entry->placementId->term > $this->leaderTerm) {
-                    continue;
-                }
-                if ($queryId !== null) {
-                    $this->observePlacementId($entry->placementId);
-                }
-                if ($existing?->state === PlacementState::Refused && $existing->nodeId === $fromNodeId && $existing->placementId === null
-                    && AgentRegistry::placement(Hilos::appClass()::AGENTS[$entry->agentType] ?? null) === AgentPlacement::POLICY) {
-                    if ($entry->placementId === null) {
-                        continue;
-                    }
-                    // This is the first exact address of the refused instance on its expected host.
-                    if ($queryId === null) {
-                        $this->observePlacementId($entry->placementId);
-                    }
-                    $existing = new PlacementRecord($entry->agentType, $entry->agentIndex, $fromNodeId, PlacementState::Refused,
-                        placementId: $entry->placementId);
-                    $this->registry->put($existing);
-                    if (!$currentReport() || $this->registry->get($agentId) !== $existing) {
-                        continue;
-                    }
-                }
-                $stop = $this->peerStops[$agentId] ?? null;
-                if ($existing?->nodeId === $fromNodeId
-                    && ($existing->placementId === null ? $entry->placementId === null : $existing->placementId->equals($entry->placementId))
-                    && ($existing->state === PlacementState::Refused || $stop?->matches($existing))) {
-                    if ($existing->state === PlacementState::Refused && $stop?->matches($existing) && $stop->awaitingRefusalOutcome) {
-                        // The callback may already owe a known reply. The report can still reconcile an unknown outcome.
-                        $stop->reportedRefusalRoute = $sendRefusedStop ?? $stop->reportedRefusalRoute;
-                        continue;
-                    }
-                    $dependsOnRefusal = $existing->state === PlacementState::Refused
-                        && (!$stop?->matches($existing) || $stop->dependsOnRefusal);
-                    $this->revokePeerPlacement(
-                        $entry->agentType, $entry->agentIndex, $fromNodeId,
-                        sendRefusedStop: $dependsOnRefusal ? $sendRefusedStop : null, dependsOnRefusal: $dependsOnRefusal,
-                    );
-                    continue;
-                }
-                if ($existing?->state === PlacementState::Stopped) {
-                    $this->sendStop($fromNodeId, $entry->agentType, $entry->agentIndex, $entry->placementId);
-                    continue;
-                }
-                if ($existing?->state === PlacementState::Refused) {
-                    // Still running where its RT claim was refused (HIL-696), so the stop is repeated
-                    // rather than the refusal forgotten: accepting the report would re-adopt the agent
-                    // the leader took down, and the split would be back with it.
-                    $this->sendStop($fromNodeId, $entry->agentType, $entry->agentIndex, $entry->placementId);
-                    Logger::info("Reconcile: telling node '{$fromNodeId}' to stop '{$agentId}', refused an RT claim");
-                    continue;
-                }
-                if ($existing !== null && $existing->nodeId !== null
-                    && $existing->state->hostsAgent() && $existing->nodeId !== $fromNodeId) {
-                    $this->sendStop($fromNodeId, $entry->agentType, $entry->agentIndex, $entry->placementId);
-                    Logger::info("Reconcile: telling node '{$fromNodeId}' to stop '{$agentId}' already placed on '{$existing->nodeId}'");
-                    continue;
-                }
-
-                // A diagnosed waiting record retains a consumed id for issuance, just as Failed
-                // does. An undiagnosed Unplaced donor may still reconcile its live order.
-                if ($existing?->placementId !== null
-                    && ($existing->state === PlacementState::Failed
-                        || ($existing->state === PlacementState::Unplaced && $existing->reason !== null)
-                        || !$existing->placementId->equals($entry->placementId))) {
-                    continue;
-                }
-                if (($existing?->placementId !== null || $entry->placementId !== null) && $queryId === null) {
-                    continue;
-                }
-                if ($entry->placementId !== null && $existing === null && !$correlated) {
-                    continue;
-                }
-                $restartAssignment = $this->isRestartAssignment($existing);
-                $restartRejoin = $restartAssignment ? $this->restartsElsewhere[$agentId]['rejoin'] : null;
-                if ($restartAssignment && (!$this->reportJudgesRestartAssignment($existing, $rejoinSequence)
-                    || ($restartRejoin !== null && isset($this->offlineDepartures[$fromNodeId])))) {
-                    continue;
-                }
-                if ($rejoin && !$restartAssignment && ($existing?->state->hostsAgent() ?? false)
-                    && !$this->isJudgedByReport($existing, $queryId, $rejoinSequence)) {
-                    continue;
-                }
-                $restored = $this->restoredPeerPlacements[$agentId] ?? null;
-                // A report may outlive reachability if applying an earlier entry drove a new departure.
-                if ($restored !== null && (!$this->canConfirmRollbackPlacement($existing)
-                    || (isset($restored[self::ROLLBACK_AWAITS_REPORT]) && (!$correlated || isset($this->rollbackRejoinWatermarks[$fromNodeId]))))) {
-                    continue;
-                }
-                $workerStarted = $entry->workerStarted || ($restartRejoin?->workerStarted ?? false);
-                $state = $workerStarted ? PlacementState::Started
-                    : ($entry->state ?? ($entry->placementId === null ? PlacementState::Started : PlacementState::Placing));
-                $record = new PlacementRecord(
-                    $entry->agentType, $entry->agentIndex, $fromNodeId, $state, placementId: $entry->placementId,
-                    workerStarted: $workerStarted,
-                );
-                if ($existing?->sameAs($record)) {
-                    $record = $existing;
-                }
-                $accepted = $this->placementSelection($agentId);
-                $accepted->record = $record;
-                $accepted->checksRetry = true;
-                $accepted->retry = $this->timers[PlacementDuty::Retry->value][$agentId] ?? null;
-                $accepted->retiredRetry = $this->retiredRetries[$record] ?? null;
-                if ($restored !== null && ($rejoin || isset($restored[self::ROLLBACK_AWAITS_REPORT]))) {
-                    $this->restoredPeerPlacements[$agentId][1] = null;
-                    unset($this->restoredPeerPlacements[$agentId][self::ROLLBACK_AWAITS_REPORT]);
-                }
-                if ($restartRejoin !== null) {
-                    // The returning host has established admission, even if it still reports Placing.
-                    unset($this->pendingPeerPlacements[$agentId]);
-                }
-                $this->registry->put($record);
-                if (!$this->ownsPlacementDiagnosis($accepted)) {
-                    continue;
-                }
-                if ($state === PlacementState::Started) {
-                    $this->placementStarted($agentId, $fromNodeId);
-                    if ($restored === null) {
-                        unset($this->lastPlacementRefusals[$agentId]);
-                    }
-                }
-                if ($restartAssignment && $this->isCurrentPass($generation) && $this->registry->get($agentId) === $record
-                    && $this->isRestartAssignment($record) && $this->restartsElsewhere[$agentId]['rejoin'] === $restartRejoin) {
-                    $this->restartsElsewhere[$agentId]['rejoin'] = null;
-                    if ($record->workerStarted) {
-                        try {
-                            $this->finishRestartAssignment($record);
-                        } catch (EventLoopPollException $raised) {
-                            throw $raised;
-                        } catch (Throwable $raised) {
-                            $replyFailure ??= $raised;
-                        }
-                    }
-                }
-                if ($state === PlacementState::Started) {
-                    if (!$this->rebuildPending && $this->isCurrentPass($generation) && $this->registry->get($agentId) === $record
-                        && (!isset($this->restartsElsewhere[$agentId]) || $this->restartsElsewhere[$agentId]['placing'])) {
-                        $this->answerPlacementAskers(
-                            $agentId, PeerPlacementVerdictDTO::placed($entry->agentType, $entry->agentIndex, $fromNodeId),
-                            livePlacement: $record, admission: $accepted,
-                        );
-                    }
-                }
-            }
-
-            if ($currentReport()) {
-                $this->reconcileMissingAgents($fromNodeId, $reported, $queryId, $rejoinSequence, $currentReport, $replyFailure);
-            }
-            if ($rejoin && $currentReport()) {
-                foreach ($this->peerStops as $stop) {
-                    $stop->applyReplay();
-                    if ($stop->nodeId === $fromNodeId && $stop->queryId === $queryId) {
-                        $stop->queryId = null;
-                    }
-                }
-            }
-        } catch (EventLoopPollException $raised) {
-            throw $raised;
-        } catch (Throwable $raised) {
-            $replyFailure ??= $raised;
-        } finally {
-            if ($correlated && ($this->applyingPlacementReports[$fromNodeId] ?? null) === $frame) {
-                unset($this->applyingPlacementReports[$fromNodeId]);
-            }
-        }
-        if ($replyFailure !== null) {
-            throw $replyFailure;
-        }
-    }
-
-    /**
-     * Node side: takes the leader's picture of where every agent runs (HIL-668).
-     *
-     * Replaces the held copy whole rather than merging: the frame is the leader's complete
-     * answer, so a merge would keep an agent this leader no longer places. Ignored on the
-     * leader, whose own view is the original this one is a copy of — the same rule
-     * {@see onPlacementReport()} applies in the other direction.
-     *
-     * The sender, outer leader and snapshot leader must agree. Masters confirm leader and term
-     * against consensus and slaves confirm them against membership. An early frame stays
-     * a candidate until placement rechecks its authority. Confirmed copies
-     * advance monotonically by term and, within one leader/term, revision. Conflicting leaders
-     * at one term are logged and cannot overwrite the accepted copy.
-     *
-     * A taken view is then checked against what this node hosts (HIL-976): a view that gives one
-     * of its agents to ANOTHER node makes it report its complete hosted set to the leader
-     * ({@see reportAgentsPlacedElsewhere()}). It reports rather than stops, because the view may
-     * be older than the registry, and the one who holds the fresh registry is the one to judge.
-     * An agent the address map does not name at all is no cause: waiting and canceled work
-     * belongs only to the full snapshot, not the address map.
-     *
-     * @param string $fromNodeId Id of the node the view arrived from
-     * @param PeerPlacementViewDTO $frame Received placement-view frame
-     * @throws EnvException When cluster mode cannot be read while confirming the source
-     * @throws PeerTransportException When a retained report's snapshot metadata is invalid
-     */
-    public function onPlacementView(string $fromNodeId, PeerPlacementViewDTO $frame): void
-    {
-        if ($this->isLeader) {
-            return;
-        }
-
-        if ($frame->leaderNodeId !== $fromNodeId || $frame->placementSnapshot->leaderNodeId !== $fromNodeId) {
-            Logger::warning(
-                "Dropping placement view of leader '{$frame->leaderNodeId}' relayed by node '{$fromNodeId}'",
-            );
-            return;
-        }
-
-        if (!$this->snapshotAdvances($frame->placementSnapshot, $this->retainedSnapshot)) {
-            return;
-        }
-
-        if ($this->isConfirmedPlacementView($frame->placementSnapshot)) {
-            $this->acceptPlacementView($frame);
-            return;
-        }
-        if (!$this->snapshotAdvances($frame->placementSnapshot, $this->candidateView?->placementSnapshot)) {
-            return;
-        }
-        $this->candidateView = $frame;
-        $this->markPlacementReady();
-        $this->confirmCandidateView();
-    }
-
-    /**
      * @param PlacementSnapshot $snapshot Incoming complete version
      * @param ?PlacementSnapshot $previous Version that must not be rolled back
      * @return bool Whether the incoming version advances the previous version without a same-term leader conflict
@@ -4932,39 +4814,6 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         return $snapshot->revision > $previous->revision;
-    }
-
-    /**
-     * An early frame is kept whole until its leader/term is known. No follower writes the original.
-     *
-     * @throws EnvException When cluster mode cannot be read
-     * @throws PeerTransportException When a retained report's snapshot metadata is invalid
-     */
-    private function confirmCandidateView(): void
-    {
-        $frame = $this->candidateView;
-        if ($frame === null || $this->isLeader) {
-            return;
-        }
-
-        $leadership = Hilos::$cluster?->leadership();
-        if ($leadership instanceof LeadershipTerm) {
-            if ($frame->placementSnapshot->term < $leadership->term()
-                || ($frame->placementSnapshot->term === $leadership->term()
-                    && $leadership->leaderId() !== null && $leadership->leaderId() !== $frame->leaderNodeId)) {
-                $this->candidateView = null;
-                return;
-            }
-        }
-        if (!$this->isConfirmedPlacementView($frame->placementSnapshot)) {
-            return;
-        }
-
-        if ($this->snapshotAdvances($frame->placementSnapshot, $this->retainedSnapshot)) {
-            $this->acceptPlacementView($frame);
-        } else {
-            $this->candidateView = null;
-        }
     }
 
     /**
@@ -4990,25 +4839,27 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PeerPlacementViewDTO $frame Source-confirmed version newer than the retained copy
+     * @param PlacementView $frame Source-confirmed complete version
+     * @param bool $restored Whether an already applied version just regained usability
      * @throws PeerTransportException When a retained report's snapshot metadata is invalid
      */
-    private function acceptPlacementView(PeerPlacementViewDTO $frame): void
+    private function acceptPlacementView(PlacementView $frame, bool $restored = false): void
     {
-        $newLeader = $this->retainedSnapshot?->leaderNodeId !== $frame->placementSnapshot->leaderNodeId
-            || $this->retainedSnapshot?->term !== $frame->placementSnapshot->term;
-        $candidate = $this->candidateView?->placementSnapshot;
-        if ($candidate !== null && ($candidate->term < $frame->placementSnapshot->term
-            || ($candidate->term === $frame->placementSnapshot->term
-                && ($candidate->leaderNodeId !== $frame->leaderNodeId || $candidate->revision <= $frame->placementSnapshot->revision)))) {
-            $this->candidateView = null;
+        $previousAuthority = $this->acceptedPlacementSnapshot;
+        $newLeader = $previousAuthority?->leaderNodeId !== $frame->placementSnapshot->leaderNodeId
+            || $previousAuthority?->term !== $frame->placementSnapshot->term;
+        if ($this->snapshotAdvances($frame->placementSnapshot, $this->retainedSnapshot)) {
+            $this->retainedSnapshot = $frame->placementSnapshot;
         }
-        $this->retainedSnapshot = $frame->placementSnapshot;
         $previousRecords = $this->acceptedPlacementRecords;
         $this->acceptedPlacementSnapshot = $frame->placementSnapshot;
         $this->acceptedPlacementRecords = [];
         foreach ($frame->placementSnapshot->records as $record) {
             $this->acceptedPlacementRecords[$record->agentId()] = $record;
+        }
+        $this->clearAcknowledgedHostedFailures($frame);
+        if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+            return;
         }
         $view = [];
         foreach ($frame->agents as $nodeId => $entries) {
@@ -5028,6 +4879,10 @@ final class ClusterPlacement implements WorkerPlacement
         }
         $this->placementHints = [];
         $this->placementView = $view;
+        if ($restored) {
+            $this->holdWake?->__invoke(null);
+            return;
+        }
         $this->placementAsks?->acceptView($view, $this->acceptedPlacementRecords);
         foreach ($view as $agentKey => $nodeId) {
             $agentId = (string)$agentKey;
@@ -5050,6 +4905,9 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if (($previous[$agentId] ?? null) !== $nodeId) {
                 $this->holdWake?->__invoke($agentId);
+                if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+                    return;
+                }
             }
         }
         foreach ($previous as $agentId => $nodeId) {
@@ -5061,7 +4919,13 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if ($changedHost) {
                 $this->holdWake?->__invoke($agentId);
+                if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+                    return;
+                }
                 $this->holdWake?->__invoke(null);
+                if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+                    return;
+                }
             }
         }
         foreach ($this->acceptedPlacementRecords as $agentKey => $record) {
@@ -5075,7 +4939,13 @@ final class ClusterPlacement implements WorkerPlacement
             if ($changedOrder || ($newLeader && isset($this->placementRecoveries[$agentId]))
                 || $old?->state !== $record->state || $old->workerStarted !== $record->workerStarted || $old->nodeId !== $record->nodeId) {
                 $this->updatePlacementRecovery($agentId, $record);
+                if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+                    return;
+                }
                 $this->holdWake?->__invoke($agentId);
+                if ($this->acceptedPlacementSnapshot !== $frame->placementSnapshot) {
+                    return;
+                }
             }
         }
         foreach ($previousRecords as $agentId => $record) {
@@ -5086,7 +4956,111 @@ final class ClusterPlacement implements WorkerPlacement
         if ($newLeader) {
             $this->holdWake?->__invoke(null);
         }
-        $this->reportAgentsPlacedElsewhere($frame->leaderNodeId);
+    }
+
+    /**
+     * @internal
+     * @param PeerPlacementTopic $topic Publisher initialized with no original
+     * @param Closure(string): ?PeerNodeSession $source Current exact session of a named leader
+     */
+    public function bindPlacementViewTopic(PeerPlacementTopic $topic, Closure $source): void
+    {
+        $this->placementViewTopic = $topic;
+        $this->placementViewSource = $source;
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $held Exact publisher of the observation or withdrawal
+     * @param ?PlacementViewPicture $picture Fresh body, or null when the exact copy lost freshness
+     * @param int $version Last accepted version on that session
+     * @throws EnvException When a fresh empty picture's authority cannot be read
+     */
+    public function observePlacementView(PeerNodeSession $held, ?PlacementViewPicture $picture, int $version): void
+    {
+        if ($held === $this->acceptedViewSource && $version >= $this->acceptedViewVersion && $picture?->view === null
+            && ($picture === null || ($version > $this->acceptedViewVersion
+                && $this->isConfirmedPlacementView($this->acceptedPlacementSnapshot)))) {
+            $this->withdrawPlacementMirror();
+        }
+        $this->markPlacementReady();
+    }
+
+    /**
+     * Reads only the current leader's exact copy. The session itself retains early pictures, so
+     * a second candidate cannot replace the copy that later gains authority.
+     * @throws EnvException When the current leader and term cannot be read
+     * @throws PeerTransportException When applying the current view fails
+     */
+    private function confirmPlacementTopicView(): void
+    {
+        if ($this->isLeader || $this->placementViewSource === null) {
+            return;
+        }
+        $leadership = Hilos::$cluster?->leadership();
+        $leader = $leadership?->leaderId();
+        $source = $leader === null ? null : ($this->placementViewSource)($leader);
+        $topic = $source?->placementTopic(PeerTopicName::PlacementView);
+        $picture = $topic?->freshPicture();
+        if ($this->acceptedViewSource !== null && ($this->acceptedViewSource !== $source
+            || !$this->isConfirmedPlacementView($this->acceptedPlacementSnapshot))) {
+            $this->withdrawPlacementMirror();
+            if ($this->isLeader || $this->acceptedViewSource !== null || Hilos::$cluster?->leadership() !== $leadership
+                || $leadership?->leaderId() !== $leader || $topic?->freshPicture() !== $picture) {
+                return;
+            }
+        }
+        if (!$leadership instanceof LeadershipTerm || !$picture instanceof PlacementViewPicture) {
+            return;
+        }
+        $view = $picture->view;
+        $version = $topic->copyVersion();
+        if ($view === null) {
+            if ($source === $this->acceptedViewSource && $version > $this->acceptedViewVersion) {
+                $this->withdrawPlacementMirror();
+            }
+            return;
+        }
+        $snapshot = $view->placementSnapshot;
+        if (($source === $this->acceptedViewSource && $version <= $this->acceptedViewVersion)
+            || $view->leaderNodeId !== $source->nodeId || !$this->isConfirmedPlacementView($snapshot)) {
+            return;
+        }
+        $previous = $this->confirmedViewHistory;
+        if (!$this->snapshotAdvances($snapshot, $previous?->placementSnapshot) && $view != $previous) {
+            return;
+        }
+        if ($snapshot != $this->retainedSnapshot && !$this->snapshotAdvances($snapshot, $this->retainedSnapshot)) {
+            return;
+        }
+        if ($previous?->placementSnapshot->term !== $snapshot->term || $previous->leaderNodeId !== $view->leaderNodeId) {
+            $this->captureHostedRecovery();
+            if ($this->isLeader || ($this->placementViewSource)($leader) !== $source
+                || $topic->freshPicture() !== $picture || !$this->isConfirmedPlacementView($snapshot)
+                || $this->confirmedViewHistory !== $previous) {
+                return;
+            }
+        }
+        $sameView = $view == $previous;
+        $alreadyUsable = $this->acceptedViewSource !== null && $sameView;
+        $this->acceptedViewSource = $source;
+        $this->acceptedViewVersion = $version;
+        $this->confirmedViewHistory = $view;
+        if (!$alreadyUsable) {
+            $this->acceptPlacementView($view, restored: $sameView);
+        }
+    }
+
+    /** Withdraws both live projections while keeping the confirmed history and its revision. */
+    private function withdrawPlacementMirror(): void
+    {
+        $this->acceptedViewSource = null;
+        $this->acceptedViewVersion = null;
+        $this->acceptedPlacementSnapshot = null;
+        $this->acceptedPlacementRecords = [];
+        $this->placementView = [];
+        $this->placementHints = [];
+        $this->holdWake?->__invoke(null);
     }
 
     /**
@@ -5300,77 +5274,34 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Node side: reports what this node hosts when the leader's view gives one of its agents to
-     * another node (HIL-976).
-     *
-     * The leader's registry moved an agent this node still runs, and nobody told this node to
-     * stop it: two live copies write the same collection, and since HIL-913 the RT owner guard
-     * reads the shared agent id as a move rather than a conflict. The node does not judge — the
-     * view may be older than the registry it was drawn from — it hands the leader the same
-     * report it sends on a new link, and {@see onPlacementReport()} stops whichever copy the
-     * registry does not name.
-     *
-     * The snapshot is COMPLETE, never just the disputed agents: the leader reads a report in
-     * both directions, and {@see reconcileMissingAgents()} would re-place every started agent
-     * of this node the frame left out. Repeats are not remembered: the view is published only on
-     * change and the stop removes the agent from the hosted set, so the disagreement lives for
-     * one exchange; the one repeat — a relinking node, whose handshake report and view both
-     * speak — costs the leader a second stop, which is a no-op on a stopped agent.
-     *
-     * @param string $leaderNodeId Id of the leader whose view was just taken
-     * @throws PeerTransportException When the leader's snapshot metadata is invalid
-     */
-    private function reportAgentsPlacedElsewhere(string $leaderNodeId): void
-    {
-        $placedElsewhere = false;
-        foreach (array_keys($this->hosted) as $agentId) {
-            $viewNodeId = $this->placementView[$agentId] ?? null;
-            if ($viewNodeId === null || $viewNodeId === $this->selfNodeId) {
-                continue;
-            }
-
-            Logger::info(
-                "Placement view of leader '{$leaderNodeId}' puts '{$agentId}' on node '{$viewNodeId}' while this node hosts it;"
-                . ' reporting what this node hosts',
-            );
-            $placedElsewhere = true;
-        }
-
-        if ($placedElsewhere) {
-            $this->mesh->sendToNode($leaderNodeId, new PeerPlacementReportDTO($this->hostedEntries(), $this->placementSnapshot()));
-        }
-    }
-
-    /**
-     * Leader side: rebuilds the placement view on winning a term.
-     *
-     * A fresh leader seeds a new original with its own hosted agents and queries the mesh.
-     * Its retained copy competes with report snapshots; only the freshest complete donor is
-     * imported after all live reports and the existing offline/self-fence grace.
-     *
-     * A winning node answers to nobody. Any self-fence armed against its former leader, or by a
-     * quorum it has since regained, is canceled before this method records the hosted agents as
-     * started in the new registry.
-     *
-     * Until the rebuild is settled the leader places nothing (HIL-1217, HIL-446): it
-     * waits for the report of every node online to it, and out the failover grace of every node
-     * that went away less than that grace ago - a leader cut off from the majority stops its work
-     * only that long after it lost its quorum, so a copy placed sooner would run beside the one it
-     * still runs. A known record and the final report cannot bypass snapshot import.
-     *
-     * Waiting diagnoses and the local retry schedule are rebuilt from the winning copy.
+     * Takes ownership of placement for the new term. The retained complete view, exact
+     * hosted copies and local worker facts form the basis of addressed admission.
+     * A winning node also clears its own self-fence from the preceding authority.
      *
      * @param float $now Local monotonic observation in seconds
      * @param int $term Consensus term, defaulting to zero for older isolated fixtures
      * @throws EventLoopException When a native placement deadline cannot be armed
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
      */
     public function onBecameLeader(float $now, int $term = 0): void
     {
+        $this->rememberHostedAuthority();
+        $this->viewDirtyThrough = null;
+        $this->hostedPlacement?->clearStopRemovals();
+        $this->hostedPlacement = $this->hostedAgentsTopic === null ? null : new HostedPlacementBasis();
+        $this->buildingHostedPlacement = $this->hostedPlacement !== null;
+        if ($this->hostedPlacement !== null && $this->previousHostedTerm === $term - 1) {
+            $this->hostedPlacement->localAdmissions = $this->previousLocalAdmissions;
+        }
+        $this->previousLocalAdmissions = [];
+        $this->previousHostedTerm = null;
         if ($this->isLeader && $this->leaderTerm !== $term) {
             $this->refusePlacementAskers();
         }
         ++$this->authorityGeneration;
-        $this->deferredPlacementReports = [];
         $this->clearLeaderTimers();
         $this->failoverDeadlines = [];
         $this->peerStops = [];
@@ -5386,7 +5317,12 @@ final class ClusterPlacement implements WorkerPlacement
         $this->placingAuthorityTerm = $term;
         $this->placingAuthorityNodeId = $this->selfNodeId;
         $this->snapshotRevisionOffset = 0;
-        $this->candidateView = null;
+        if ($this->placementViewTopic !== null) {
+            $this->acceptedViewSource = null;
+            $this->acceptedViewVersion = null;
+            $this->acceptedPlacementSnapshot = null;
+            $this->acceptedPlacementRecords = [];
+        }
         if ($this->selfFenceDeadline !== null) {
             Logger::info('Self-fence called off: this node leads now');
             $this->selfFenceDeadline = null;
@@ -5399,7 +5335,6 @@ final class ClusterPlacement implements WorkerPlacement
         $this->retryAt = [];
         $this->retryTriggers = [];
         $this->afterStopTargets = [];
-        $this->heldNamedPlacements = [];
         $this->capacityReleaseRevision = $this->registry->capacityReleaseRevision();
         // Only the winning complete copy restores waiting diagnoses at settlement.
         $this->lastPlacementRefusals = [];
@@ -5411,50 +5346,25 @@ final class ClusterPlacement implements WorkerPlacement
         $this->retirePlacementProofs();
         $this->signalStartHints = [];
         $this->publishedViewRevision = null;
+
+        if ($this->hostedPlacement !== null) {
+            $generation = $this->authorityGeneration;
+            $binding = $this->bindingGeneration;
+            $this->beginHostedPlacement($this->hostedPlacement, $now);
+            if ($this->isCurrentPass($generation, $binding)) {
+                $this->captureHostedRecovery();
+            }
+            if ($this->isCurrentPass($generation, $binding) && $this->publishedOriginal?->placementSnapshot->term !== $term) {
+                $this->withdrawPlacementOriginal();
+            }
+            $this->holdWake?->__invoke(null);
+            return;
+        }
         foreach ($this->hosted as $record) {
             $this->registry->put($record);
         }
 
-        $this->awaitRebuild($now);
-        $this->rejoinQueries = [];
-        $this->applyingPlacementReports = [];
-        $query = $this->newPlacementQuery();
-        $this->rebuildQueryId = $query->queryId;
-        $this->mesh->broadcastToNodes($query);
         $this->holdWake?->__invoke(null);
-    }
-
-    /**
-     * Lists what a fresh leader's rebuild waits for: the report of every node online to it, and
-     * the failover grace of every node that went away less than that grace ago.
-     *
-     * @param float $now Local monotonic observation in seconds
-     */
-    private function awaitRebuild(float $now): void
-    {
-        $this->rebuildAwaited = [];
-        foreach ($this->mesh->onlineNodeIds() as $nodeId) {
-            if ($nodeId !== $this->selfNodeId) {
-                $this->rebuildAwaited[$nodeId] = null;
-            }
-        }
-
-        foreach ($this->offlineDepartures as $nodeId => $departure) {
-            if ($nodeId !== $this->selfNodeId
-                && !array_key_exists($nodeId, $this->rebuildAwaited)
-                && $now < $departure->since + $this->failoverGraceSec) {
-                $this->rebuildAwaited[$nodeId] = $departure->since + $this->failoverGraceSec;
-            }
-        }
-
-        foreach ($this->rebuildAwaited as $nodeId => $deadline) {
-            $this->armTimer(PlacementDuty::Rebuild, (string)$nodeId, $deadline);
-        }
-        $this->rebuildPending = $this->rebuildAwaited !== [] || $this->retainedSnapshot !== null;
-        if ($this->rebuildAwaited !== []) {
-            Logger::info('Placement rebuild: ' . count($this->rebuildAwaited) . ' node(s) to account for their agents'
-                . ' before new work is placed: ' . implode(', ', array_keys($this->rebuildAwaited)));
-        }
     }
 
     /**
@@ -5481,7 +5391,12 @@ final class ClusterPlacement implements WorkerPlacement
             ++$this->authorityGeneration;
             $this->retirePlacementProofs();
         }
+        $this->rememberHostedAuthority();
         $this->isLeader = false;
+        $this->viewDirtyThrough = null;
+        $this->hostedPlacement?->clearStopRemovals();
+        $this->hostedPlacement = null;
+        $this->buildingHostedPlacement = false;
         $this->placementAttempts = [];
         $this->pendingPeerPlacements = [];
         $this->restoredPeerPlacements = [];
@@ -5497,17 +5412,15 @@ final class ClusterPlacement implements WorkerPlacement
         $this->lastPlacementRefusals = [];
         $this->retryAt = [];
         $this->retryTriggers = [];
-        // The rebuild was this term's; the next leader lists its own.
-        $this->rebuildAwaited = [];
-        $this->rebuildQueryId = null;
-        $this->rejoinQueries = [];
-        $this->applyingPlacementReports = [];
-        $this->rebuildPending = false;
-        $this->heldOnDemand = [];
+        // Pending targets belong to the ending authority.
         $this->afterStopTargets = [];
-        $this->heldNamedPlacements = [];
         // Publishing stops; the complete copy stays available to inspect and hosted reports.
         $this->publishedViewRevision = null;
+        $generation = $this->authorityGeneration;
+        $this->captureHostedRecovery();
+        if ($this->isCurrentPass($generation) && !$this->isLeader) {
+            $this->withdrawPlacementOriginal();
+        }
     }
 
     /**
@@ -5530,16 +5443,18 @@ final class ClusterPlacement implements WorkerPlacement
      */
     public function noteNodeOffline(string $nodeId, float $now): void
     {
-        unset($this->rejoinQueries[$nodeId], $this->applyingPlacementReports[$nodeId]);
         $this->rollbackRejoinWatermarks[$nodeId] = $this->placementSequence;
         $newDeparture = !isset($this->offlineDepartures[$nodeId]);
         $departure = $this->offlineDepartures[$nodeId] ??= new PlacementDeparture($now);
+        if ($newDeparture && $this->hostedPlacement !== null) {
+            $this->hostedPlacement->loseNode($nodeId);
+            $this->markPlacementReady();
+        }
         if ($newDeparture && $nodeId === $this->placingLeaderId) {
             // A replacement preserving the peer turn does not call this hook. A true
             // departure leaves the old stop debt local and the next link asks anew.
             ++$this->authorityGeneration;
             $this->retirePlacementProofs();
-            $this->deferredPlacementReports = [];
             $this->placementHints = [];
             $this->signalStartHints = [];
             $this->refuseLocalPlaceReplies();
@@ -5574,22 +5489,24 @@ final class ClusterPlacement implements WorkerPlacement
         if (($this->offlineDepartures[$nodeId] ?? null) !== $departure) {
             return;
         }
-        if ($this->isLeader && array_key_exists($nodeId, $this->rebuildAwaited) && $this->rebuildAwaited[$nodeId] === null) {
-            $this->rebuildAwaited[$nodeId] = $departure->since + $this->failoverGraceSec;
-            $this->armTimer(PlacementDuty::Rebuild, $nodeId, $this->rebuildAwaited[$nodeId]);
-        }
-
         if ($this->isLeader) {
             foreach ($this->registry->all() as $record) {
                 if (($this->offlineDepartures[$nodeId] ?? null) !== $departure) {
                     return;
                 }
                 if ($record->nodeId === $nodeId) {
+                    if ($newDeparture && $record->state->hostsAgent()) {
+                        $this->hostedPlacement?->inherit($record->agentId(), $record);
+                    }
                     $this->armFailover($record->agentId(), $nodeId);
                 }
             }
         }
 
+        if ($newDeparture && isset($this->hostedPlacement?->possibleHosts[$nodeId])
+            && ($this->offlineDepartures[$nodeId] ?? null) === $departure) {
+            $this->armTimer(PlacementDuty::HostedDeparture, $nodeId, $departure->since + $this->failoverGraceSec);
+        }
         if (!$this->isLeader
             && $nodeId === $this->placingLeaderId
             && $this->hostsPlacedWork()
@@ -5675,8 +5592,7 @@ final class ClusterPlacement implements WorkerPlacement
      * agents, so its pending failover is canceled; and since a capable node may now be
      * available, Unplaced records become eligible for the bounded retry in tick. This callback
      * places nothing, and Failed records keep their five-second interval.
-     * A node a fresh leader's rebuild waited out the grace of is waited for by its report again,
-     * which it sends on the link that brought it back (HIL-1217).
+     * A returning node can supply its current hosted picture on its exact session.
      *
      * @param string $nodeId Node id the transport just marked online
      * @param float $now Local monotonic observation in seconds
@@ -5686,11 +5602,18 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $departure = $this->offlineDepartures[$nodeId] ?? null;
         unset($this->offlineDepartures[$nodeId]);
-        if (array_key_exists($nodeId, $this->rebuildAwaited)) {
-            $this->rebuildAwaited[$nodeId] = null;
-            $this->cancelTimer(PlacementDuty::Rebuild, $nodeId);
+        $basis = $this->hostedPlacement;
+        if ($basis !== null && $nodeId !== $this->selfNodeId) {
+            $basis->possibleHosts[$nodeId] = true;
+            if ($departure !== null) {
+                $this->cancelTimer(PlacementDuty::HostedDeparture, $nodeId);
+            }
+            if (!$basis->rosterKnown) {
+                $basis->acceptRoster($this->selfNodeId, $this->mesh->onlineNodeIds());
+            }
+            $basis->wakeNode($nodeId);
+            $this->markPlacementReady();
         }
-
         $this->callOffLossOf($nodeId, $departure);
         $this->holdWake?->__invoke(null);
         if ($this->isLeader && !isset($this->offlineDepartures[$nodeId])) {
@@ -5807,7 +5730,6 @@ final class ClusterPlacement implements WorkerPlacement
 
         ++$this->authorityGeneration;
         $this->retirePlacementProofs();
-        $this->deferredPlacementReports = [];
         $this->signalStartHints = [];
         $this->placingLeaderId = $leaderNodeId;
         $this->placingAuthorityTerm = $term;
@@ -5822,7 +5744,7 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Advances failover and self-fence timers, settles the rebuild, and retries
+     * Applies hosted evidence, advances failover and self-fence timers, and retries
      * at most one waiting record on the leader. Every deadline inside the pass uses the supplied
      * time, including failures raised by synchronous callbacks.
      *
@@ -5865,14 +5787,17 @@ final class ClusterPlacement implements WorkerPlacement
             && (!$this->dispatching || ($this->eventLoop !== null && $this->dispatchBinding === $this->bindingGeneration));
     }
 
-    /** @return bool Due duties that the current rebuild barrier permits */
+    /** @return bool Whether placement duties or addressed observations are ready */
     private function hasRunnableTimers(): bool
     {
-        return (!$this->rebuildPending && $this->retryRegistrations !== [])
-            || ($this->readyTimers[PlacementDuty::Rebuild->value] ?? []) !== []
+        return $this->retryRegistrations !== []
             || ($this->readyTimers[PlacementDuty::SelfFence->value] ?? []) !== []
-            || (!$this->rebuildPending && (($this->readyTimers[PlacementDuty::Failover->value] ?? []) !== []
-                || ($this->readyTimers[PlacementDuty::Retry->value] ?? []) !== []));
+            || ($this->readyTimers[PlacementDuty::HostedDeparture->value] ?? []) !== []
+            || (!$this->buildingHostedPlacement && (($this->hostedPlacement?->ready ?? []) !== []
+                || $this->hostedPlacement?->recoveryWork !== null || $this->hostedPlacement?->hasPictureWork()))
+            || ($this->hostedStops === [] && $this->hostedSnapshotWaits !== [])
+            || ($this->readyTimers[PlacementDuty::Failover->value] ?? []) !== []
+            || ($this->readyTimers[PlacementDuty::Retry->value] ?? []) !== [];
     }
 
     /**
@@ -5962,7 +5887,7 @@ final class ClusterPlacement implements WorkerPlacement
     private function restoreRetryTimer(PlacementSelection $selection, PlacementTimer $timer): bool
     {
         $key = $selection->agentId;
-        if (!$this->rebuildPending && $timer->at <= $this->placementTime()) {
+        if ($timer->at <= $this->placementTime()) {
             $this->readyTimers[PlacementDuty::Retry->value][$key] = $timer;
             $this->markPlacementReady();
             return true;
@@ -5987,7 +5912,7 @@ final class ClusterPlacement implements WorkerPlacement
     {
         // Consume the original registry notification before retiring its last source.
         $key = array_key_first($this->retryRegistrations);
-        if ($key === null || $this->rebuildPending || isset($this->dirtyAgents[$key])) {
+        if ($key === null || isset($this->dirtyAgents[$key])) {
             return;
         }
         [$timer, $selection] = $this->retryRegistrations[$key];
@@ -6105,7 +6030,7 @@ final class ClusterPlacement implements WorkerPlacement
 
     private function clearLeaderTimers(): void
     {
-        foreach ([PlacementDuty::Rebuild, PlacementDuty::Failover, PlacementDuty::Retry] as $duty) {
+        foreach ([PlacementDuty::Failover, PlacementDuty::Retry, PlacementDuty::HostedDeparture] as $duty) {
             $this->clearTimers($duty);
         }
         $this->capacityWakeAt = null;
@@ -6152,6 +6077,22 @@ final class ClusterPlacement implements WorkerPlacement
     {
         if ($agentId !== null) {
             $record = $this->registry->get($agentId);
+            $basis = $this->hostedPlacement;
+            if ($basis !== null && $record?->placementId !== null) {
+                $order = $basis->orders[$agentId] ?? null;
+                if ($order === null || $order->precedes($record->placementId)) {
+                    $basis->orders[$agentId] = $record->placementId;
+                }
+            }
+            if (isset($basis?->inherited[$agentId]) && $basis->inherited[$agentId] !== $record) {
+                $basis->inherit($agentId, null);
+            }
+            $pending = $this->pendingPeerPlacements[$agentId] ?? null;
+            if (isset($basis?->historicalRecords[$agentId]) && $basis->historicalRecords[$agentId] !== $record
+                && !($pending !== null && !$pending->admitted && $pending->order === $record)) {
+                unset($basis->historicalRecords[$agentId]);
+            }
+            $basis?->wake($agentId);
             if (isset($this->pendingPeerPlacements[$agentId]) && $this->pendingPeerPlacements[$agentId]->order !== $record) {
                 unset($this->pendingPeerPlacements[$agentId]);
             }
@@ -6163,7 +6104,15 @@ final class ClusterPlacement implements WorkerPlacement
             $this->dirtyAgents[$agentId] ??= ++$this->dirtySequence;
             $stop = $this->peerStops[$agentId] ?? null;
             if ($stop !== null) {
-                $this->indexStop($stop, $this->isRejoinStop($stop, $record) ? $stop->packedOrder : null);
+                if ($this->hostedStopRejoin) {
+                    if (!$stop->matches($record) || $this->isWaiting($record)) {
+                        $this->forgetPeerStop($agentId);
+                    } elseif (($this->hostedStopDuties[$stop->nodeId][$agentId] ?? null) !== $stop) {
+                        $stop->indexedSequence = ++$this->peerStopSendSequence;
+                        $this->hostedStopDuties[$stop->nodeId][$agentId] = $stop;
+                    }
+
+                }
             }
         } elseif ($this->registry->count() === 0) {
             $this->pendingPeerPlacements = [];
@@ -6253,7 +6202,7 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function currentPlacementDiagnosis(string $agentId): ?PlacementRecord
     {
-        if (!$this->ownsLocalPlacementAuthority() || $this->rebuildHolds() || !isset($this->placementVerdictWaiters[$agentId])
+        if (!$this->ownsLocalPlacementAuthority() || !isset($this->placementVerdictWaiters[$agentId])
             || isset($this->retryRegistrations[$agentId])) {
             return null;
         }
@@ -6375,12 +6324,15 @@ final class ClusterPlacement implements WorkerPlacement
         while ($remaining-- > 0 && $this->isCurrentPass($generation) && ($key = array_key_first($this->capacityCohort)) !== null) {
             unset($this->capacityCohort[$key]);
             $record = $this->registry->get((string)$key);
-            if (!$this->isLeader || $record?->state !== PlacementState::Unplaced || $this->isPublishingFailoverRefusal($record)) {
+            if (!$this->isLeader || $record?->state !== PlacementState::Unplaced || $this->isPublishingFailoverRefusal($record)
+                || $this->isRejoinReleaseAlreadyUsed($record, $this->capacityCohortTrigger, $this->capacityPrepareThrough)) {
                 continue;
             }
             $this->retryAt[$key] = min($this->retryAt[$key] ?? $now + self::PLACEMENT_RETRY_INTERVAL_SEC, $this->capacityCohortAt);
             $this->retryTriggers[$key] = $this->capacityCohortTrigger;
-            $this->armTimer(PlacementDuty::Retry, (string)$key, $this->retryAt[$key]);
+            if (!$this->hostedPlacement?->isWaiting((string)$key)) {
+                $this->armTimer(PlacementDuty::Retry, (string)$key, $this->retryAt[$key]);
+            }
         }
         if ($this->isCurrentPass($generation) && $this->capacityCohort === []
             && $this->capacityWakeAt === null && $this->capacityFollowupAt !== null) {
@@ -6399,50 +6351,56 @@ final class ClusterPlacement implements WorkerPlacement
      * @throws EventLoopException When the replacement cannot arm a deadline
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
+     * @throws InvalidFormatException When an addressed stop cannot report completion
      */
     private function advancePlacement(float $now, bool $native = false): void
     {
         $generation = $this->authorityGeneration;
         $binding = $this->bindingGeneration;
-        if ($native && !$this->rebuildPending) {
+        if ($native) {
             $this->finishRetryRegistration();
         }
         if (!$this->isCurrentPass($generation, $binding)) {
             return;
         }
-        $this->confirmCandidateView();
+        $this->confirmPlacementTopicView();
+        if (!$this->isCurrentPass($generation, $binding)) {
+            return;
+        }
+        $this->advanceHostedSnapshotWaits();
         if (!$this->isCurrentPass($generation, $binding)) {
             return;
         }
         // Import first: no failover, request or automatic retry can outrun inherited cancellation.
-        $this->settleRebuild($now, $native);
+        $this->advanceHostedPlacement($now, $native);
         if (!$this->isCurrentPass($generation, $binding)) {
             return;
         }
-        if (!$this->rebuildPending) {
-            $due = $native
-                ? array_slice($this->readyTimers[PlacementDuty::Failover->value] ?? [], 0, self::SCHEDULING_PORTION_SIZE, true)
-                : $this->failoverDeadlines;
-            foreach ($due as $key => $expected) {
-                if (!$this->isCurrentPass($generation, $binding) || !$this->isLeader || $this->rebuildPending) {
-                    break;
-                }
-                $agentId = (string)$key;
-                $armed = $this->failoverDeadlines[$agentId] ?? null;
-                if (($native && (($this->readyTimers[PlacementDuty::Failover->value][$agentId] ?? null) !== $expected
-                        || ($this->timers[PlacementDuty::Failover->value][$agentId] ?? null) !== $expected))
-                    || (!$native && $armed !== $expected)) {
-                    continue;
-                }
-                if ($armed !== null && $now >= $armed->deadline) {
-                    unset($this->failoverDeadlines[$agentId]);
-                    $this->cancelTimer(PlacementDuty::Failover, $agentId);
-                    if ($this->matchesFailover($agentId, $armed, $this->registry->get($agentId))) {
-                        if ($armed->cancellation !== null) {
-                            $this->confirmCanceledStop($agentId, $armed->nodeId, $armed);
-                        } else {
-                            $this->failOver($agentId, $armed);
-                        }
+        $due = $native
+            ? array_slice($this->readyTimers[PlacementDuty::Failover->value] ?? [], 0, self::SCHEDULING_PORTION_SIZE, true)
+            : $this->failoverDeadlines;
+        foreach ($due as $key => $expected) {
+            if (!$this->isCurrentPass($generation, $binding) || !$this->isLeader) {
+                break;
+            }
+            $agentId = (string)$key;
+            $armed = $this->failoverDeadlines[$agentId] ?? null;
+            if ($this->hostedPlacement !== null && $this->hostedRecoveryHolds($this->hostedPlacement, $agentId)) {
+                continue;
+            }
+            if (($native && (($this->readyTimers[PlacementDuty::Failover->value][$agentId] ?? null) !== $expected
+                    || ($this->timers[PlacementDuty::Failover->value][$agentId] ?? null) !== $expected))
+                || (!$native && $armed !== $expected)) {
+                continue;
+            }
+            if ($armed !== null && $now >= $armed->deadline) {
+                unset($this->failoverDeadlines[$agentId]);
+                $this->cancelTimer(PlacementDuty::Failover, $agentId);
+                if ($this->matchesFailover($agentId, $armed, $this->registry->get($agentId))) {
+                    if ($armed->cancellation !== null) {
+                        $this->confirmCanceledStop($agentId, $armed->nodeId, $armed);
+                    } else {
+                        $this->failOver($agentId, $armed);
                     }
                 }
             }
@@ -6477,165 +6435,26 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
-        $this->sendDeferredPlacementReport();
-        if ($this->isCurrentPass($generation, $binding) && (!$native || ($this->dirtyAgents === [] && $this->resetAgents === []))) {
-            $this->publishPlacementView();
-        }
+        $this->publishPlacementView();
     }
 
     /**
-     * Strikes the failover graces a fresh leader's rebuild has waited out, and once nothing is
-     * left to wait for, says so and places the addressed agents it held meanwhile (HIL-1217).
-     *
-     * The held agents go through {@see placeOnDemand()}, so the nodes that asked for them are
-     * answered from there, exactly as they would have been had the rebuild not held them.
-     *
-     * @param float $now Local monotonic observation in seconds
-     * @param bool $native Whether only addressed due work may advance
+     * @param PlacementRecord $record Confirmed waiting decision inherited by the current leader
+     * @param float $now Time the new authority took this decision over
+     * @throws EventLoopException When Retry cannot register its deadline
      */
-    private function settleRebuild(float $now, bool $native = false): void
+    private function recoverWaitingPlacement(PlacementRecord $record, float $now): void
     {
-        $keys = $native ? $this->consumeReadyTimers(PlacementDuty::Rebuild) : array_keys($this->rebuildAwaited);
-        foreach ($keys as $key) {
-            $nodeId = (string)$key;
-            $deadline = $this->rebuildAwaited[$nodeId] ?? null;
-            if ($deadline !== null && $now >= $deadline) {
-                unset($this->rebuildAwaited[$nodeId]);
-                $this->cancelTimer(PlacementDuty::Rebuild, $nodeId);
-            }
-        }
-
-        if (!$this->rebuildPending || $this->rebuildAwaited !== [] || $this->localStops !== []) {
-            return;
-        }
-
-        $generation = $this->authorityGeneration;
-        $binding = $this->bindingGeneration;
-        $this->inheritPlacementSnapshot($now);
-        if (!$this->isLeader || !$this->isCurrentPass($generation, $binding)) {
-            return;
-        }
-        $this->rebuildPending = false;
-        $this->rebuildQueryId = null;
-        $this->holdWake?->__invoke(null);
-        if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-            return;
-        }
-        Logger::info('Placement rebuild settled: every node accounted for its agents');
-        $named = $this->heldNamedPlacements;
-        $held = $this->heldOnDemand;
-        $this->heldNamedPlacements = [];
-        $this->heldOnDemand = [];
-        foreach ($named as $record) {
-            if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-                return;
-            }
-            $existing = $this->registry->get($record->agentId());
-            if ($existing?->state->hostsAgent() || $existing?->state === PlacementState::Refused) {
-                continue;
-            }
-            try {
-                $this->placeAgentOnNode($record->agentType, $record->agentIndex, $record->nodeId,
-                    onAttemptFailure: static fn (Throwable $e) => Logger::warning(
-                        "Held placement for {$record->agentId()} failed: {$e->getMessage()}",
-                    ));
-            } catch (PlacementRetryRegistrationException $failure) {
-                $this->answerRetryRegistrationFailure($record->agentId(), $failure);
-            } catch (EventLoopException $e) {
-                throw $e;
-            } catch (Throwable $e) {
-                Logger::warning("Held placement of '{$record->agentId()}' failed: {$e->getMessage()}");
-            }
-        }
-        foreach ($held as ['agentType' => $agentType, 'agentIndex' => $agentIndex]) {
-            if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-                return;
-            }
-            $this->placeOnDemand($agentType, $agentIndex);
-        }
-    }
-
-    /**
-     * Imports intent from one complete donor only after real hosts and their isolation grace
-     * have been accounted for. Snapshot addresses never prove that an instance is alive.
-     *
-     * @param float $now Settlement time, shared by the rebuilt retry schedule
-     */
-    private function inheritPlacementSnapshot(float $now): void
-    {
-        $generation = $this->authorityGeneration;
-        $binding = $this->bindingGeneration;
-        $snapshot = $this->retainedSnapshot;
-        if ($snapshot !== null) {
-            foreach ($snapshot->records as $record) {
-                $this->observePlacementId($record->placementId);
-                if (!$this->isLeader || !$this->isCurrentPass($generation, $binding)) {
-                    return;
-                }
-                $agentId = $record->agentId();
-                $live = $this->registry->get($agentId);
-                // A cancellation or truth-source verdict made in this rebuild remains final.
-                if ($live?->state === PlacementState::Stopped || $live?->state === PlacementState::Refused) {
-                    continue;
-                }
-                if (($record->state === PlacementState::Stopped || $record->state === PlacementState::Refused)
-                    && $live?->placementId !== null && !$live->placementId->equals($record->placementId)) {
-                    continue;
-                }
-                if ($record->state === PlacementState::Stopped) {
-                    $this->inheritCancellation($record, $live);
-                    if (!$this->isLeader || !$this->isCurrentPass($generation, $binding)) {
-                        return;
-                    }
-                    continue;
-                }
-                if ($record->state === PlacementState::Refused) {
-                    // A same-term restart retains the verdict; only a new term re-evaluates it.
-                    if ($snapshot->term === $this->leaderTerm) {
-                        $this->registry->put($record);
-                        unset($this->lastPlacementRefusals[$agentId]);
-                        if ($live !== null && $live->state->hostsAgent() && $live->nodeId !== null) {
-                            // The donor supplies a verdict without a new RT claim refusal to publish.
-                            $this->revokeOnNode($record->agentType, $record->agentIndex, $live->nodeId);
-                        }
-                    }
-                    continue;
-                }
-                if ($live !== null) {
-                    continue;
-                }
-                $this->registry->put($record->state->hostsAgent() ? $record->withState(PlacementState::Unplaced) : $record);
-            }
-        }
-
-        if (!$this->isLeader || !$this->isCurrentPass($generation, $binding)) {
-            return;
-        }
-        $waiting = 0;
-        $this->clearTimers(PlacementDuty::Retry);
-        $this->retryAt = [];
-        $this->retryTriggers = [];
-        foreach ($this->registry->all() as $record) {
-            if (!$this->isWaiting($record)) {
-                continue;
-            }
-            $agentId = $record->agentId();
-            $this->lastPlacementRefusals[$agentId] = new PlacementRefusalSnapshot(
-                $record->agentType,
-                $record->agentIndex,
-                $record->reason ?? 'the last placement attempt did not succeed',
-                $record->refusals,
-            );
-            $this->retryAt[$agentId] = $record->state === PlacementState::Failed ? $now + self::PLACEMENT_RETRY_INTERVAL_SEC : $now;
-            $this->retryTriggers[$agentId] = self::RETRY_NEW_LEADER;
-            $this->armTimer(PlacementDuty::Retry, $agentId, $this->retryAt[$agentId]);
-            $waiting++;
-        }
-        $this->capacityReleaseRevision = $this->registry->capacityReleaseRevision();
-        if ($snapshot !== null && $snapshot->leaderNodeId === $this->selfNodeId && $snapshot->term === $this->leaderTerm) {
-            $this->snapshotRevisionOffset = max(0, $snapshot->revision + 1 - $this->registry->revision());
-        }
-        Logger::info("Placement queue recovered: {$waiting} waiting agent(s)");
+        $agentId = $record->agentId();
+        $this->lastPlacementRefusals[$agentId] = new PlacementRefusalSnapshot(
+            $record->agentType,
+            $record->agentIndex,
+            $record->reason ?? 'the last placement attempt did not succeed',
+            $record->refusals,
+        );
+        $this->retryAt[$agentId] = $record->state === PlacementState::Failed ? $now + self::PLACEMENT_RETRY_INTERVAL_SEC : $now;
+        $this->retryTriggers[$agentId] = self::RETRY_NEW_LEADER;
+        $this->armTimer(PlacementDuty::Retry, $agentId, $this->retryAt[$agentId]);
     }
 
     /**
@@ -6684,158 +6503,209 @@ final class ClusterPlacement implements WorkerPlacement
         }
     }
 
-    /**
-     * Tells whether a fresh leader's unsettled rebuild holds back the placement of an agent.
-     *
-     * Even a known record or the final report must wait for the complete snapshot import.
-     *
-     * @return bool True when the agent has to wait for the rebuild to settle
-     */
-    private function rebuildHolds(): bool
+    /** @internal Activates the hosted-topic handshake before the first peer opens a session. */
+    public function enableHostedStopRejoin(): void
     {
-        return $this->rebuildPending;
+        $this->hostedStopRejoin = true;
     }
 
     /**
-     * Trades pictures with a freshly-linked peer: what this node hosts, and — if it leads —
-     * where everything runs.
+     * Records takeover once cluster leadership independently recognizes the issuer.
      *
-     * Node side is the reconcile-on-rejoin safety net: after a partition a node may still host
-     * agents the leader re-placed elsewhere, so on every new link it sends what it hosts and
-     * lets the leader ({@see onPlacementReport()}) stop the stale copies. What it sends is a
-     * COMPLETE snapshot of its hosted set, which is why the frame goes out even when that set is
-     * EMPTY (HIL-719): a node whose container was recreated inside the failover grace hosts
-     * nothing, and the silence it used to answer with is exactly what left the leader calling a
-     * dead fleet started. Handing over the whole of what one side holds on this hook is what the
-     * connection index, the RT claims and the RT snapshots already do. A non-leader peer that
-     * receives the report simply ignores it.
-     *
-     * Leader side hands the newcomer the whole placement view (HIL-668), because that is the one
-     * thing the per-tick publish cannot do for it: the publish speaks only on CHANGE, so a node
-     * that linked into a quiet cluster would learn nothing until something moved.
-     *
-     * The leader also asks for the hosted set, taking over the node through the ordinary query
-     * handler even when it hosts nothing. Membership supplies the leader id independently.
-     *
-     * What the peer's departure armed here - the self-fence, the failover - is called off by
-     * {@see noteNodeOnline()}, not here. A cut link is no departure, so the handshake that resumes
-     * the session of a node still online is no return: the registry does not change and nothing was
-     * armed to call off. A node the registry holds offline - its session ended, or it announced its
-     * leave - returns through the registry, because nothing but this node's own handshake puts a node
-     * back online (HIL-1059).
-     *
-     * @param string $nodeId Node id of the peer that just handshaked
-     * @param ?Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void $sendRefusedStop
-     *     Route for a repeated dependent Stop on the returning session
-     * @throws PeerTransportException When the leader's snapshot metadata is invalid
+     * @internal
+     * @param string $nodeId Recognized leader
+     * @param int $term Recognized leadership term
      */
-    public function onPeerHandshaked(string $nodeId, ?Closure $sendRefusedStop = null): void
+    public function recognizeHostedPlacementLeader(string $nodeId, int $term): void
     {
-        $generation = $this->authorityGeneration;
-        if ($this->isLeader) {
-            $query = $this->newPlacementQuery();
-            unset($this->applyingPlacementReports[$nodeId]);
-            $this->rejoinQueries[$nodeId] = [$query->queryId, $this->placementSequence, $generation];
-            // A rejoin reconciles hosted work. When it can also settle a Stop, the
-            // query travels in the same outbound turn as its own repeated Stop.
-            $stops = [];
-            foreach ($this->peerStops as $agentId => $stop) {
-                if ($stop->nodeId === $nodeId && $this->isRejoinStop($stop, $this->registry->get((string)$agentId))) {
-                    $stops[] = $stop;
-                }
+        if ($this->acceptsLeaderCommand($nodeId, $term)) {
+            $this->answerTo($nodeId, $term);
+        }
+    }
+
+    /**
+     * Captures the old issuance boundary before membership or any join callback can submit work.
+     *
+     * @internal
+     * @param PeerNodeSession $held Newly selected peer generation
+     */
+    public function openHostedStopSession(PeerNodeSession $held): void
+    {
+        $previous = $this->hostedStopSessions[$held->nodeId] ?? null;
+        if ($previous?->session->get() === $held || $held->session->endReason() !== null) {
+            return;
+        }
+        $this->hostedStopSessions[$held->nodeId] = new HostedStopRejoin(
+            $held, $previous?->session, $this->selfNodeId, $this->leaderTerm,
+            $this->authorityGeneration, $this->placementSequence, $this->peerStopSendSequence,
+        );
+    }
+
+    /**
+     * Offers each still-current old duty once on the new session, after membership and the refusal publication.
+     *
+     * @internal
+     * @param PeerNodeSession $held Session whose full handshake finished
+     * @param ?Closure(PeerStopAgentDTO, Closure(PeerRequestOutcome, ?Closure=): void, Closure(): void, Closure(): bool): void $sendRefusedStop
+     *     Exact request route behind its refusal publication
+     */
+    public function replayHostedStops(PeerNodeSession $held, ?Closure $sendRefusedStop = null): void
+    {
+        $cutoff = $this->hostedStopSessions[$held->nodeId] ?? null;
+        if ($cutoff?->session->get() !== $held || $cutoff->replayed
+            || !$this->isCurrentPass($cutoff->generation) || !$this->ownsLocalPlacementAuthority()) {
+            return;
+        }
+        $cutoff->replayed = true;
+        $this->visitHostedStops($held, function (string $agentId, PlacementStop $stop) use ($held, $cutoff, $sendRefusedStop): void {
+            if ($this->isCurrentPass($cutoff->generation) && $stop->indexedSequence <= $cutoff->stopSequence
+                && $stop->positionedSession !== $cutoff->session && $this->ownsHostedStop($agentId, $stop, $held)) {
+                $this->requestStop($agentId, $stop, $stop->dependsOnRefusal ? $sendRefusedStop : null);
             }
-            if ($stops === []) {
-                $this->mesh->sendToNode($nodeId, $query);
-            } else {
-                $this->sendStopQuery($nodeId, $stops, $query, $generation);
+        });
+    }
+
+    /**
+     * Retains the node's addressed walk across native turns. Each visitor still checks the live duty.
+     *
+     * @param PeerNodeSession $held Exact recipient whose Stop duties are selected
+     * @param Closure(string, PlacementStop): void $visit One Stop to check
+     */
+    private function visitHostedStops(PeerNodeSession $held, Closure $visit): void
+    {
+        $stops = $this->hostedStopDuties[$held->nodeId] ?? [];
+        if ($this->eventLoop === null) {
+            foreach ($stops as $agentId => $stop) {
+                $visit((string)$agentId, $stop);
             }
-            foreach ($this->peerStops as $agentId => $stop) {
-                if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-                    return;
-                }
-                $stop->applyReplay();
-                $record = $this->registry->get((string)$agentId);
-                if ($stop->nodeId === $nodeId && !$stop->sent && $record?->state === PlacementState::Refused && $stop->matches($record)) {
-                    $this->requestStop((string)$agentId, $stop, $stop->dependsOnRefusal ? $sendRefusedStop : null);
-                }
-            }
-            foreach ($this->restartsElsewhere as $agentId => $move) {
-                if (!$this->isLeader || !$this->isCurrentPass($generation)) {
-                    return;
-                }
-                $stop = $this->peerStops[$agentId] ?? null;
-                $stop?->applyReplay();
-                if (!$move['direct'] || $move['host'] !== $nodeId || $stop?->sent
-                    || ($stop?->replay?->queryId === $query->queryId && $stop->replay->isPending())) {
-                    continue;
-                }
-                $record = $this->registry->get($agentId);
-                if ($record?->nodeId === $nodeId && $record->state !== PlacementState::Refused && $move['order']?->equals($record->placementId)) {
-                    $this->revokePeerPlacement($record->agentType, $record->agentIndex, $nodeId);
-                }
-            }
-            if ($this->isLeader && $generation === $this->authorityGeneration && !$this->rebuildPending) {
-                $snapshot = $this->placementSnapshot();
-                if ($snapshot !== null) {
-                    $this->mesh->sendToNode($nodeId, new PeerPlacementViewDTO($this->selfNodeId, $this->placementViewAgents(), $snapshot));
-                }
-            }
+            return;
         }
 
-        $this->mesh->sendToNode($nodeId, new PeerPlacementReportDTO($this->hostedEntries(), $this->placementSnapshot()));
-        $this->holdWake?->__invoke(null);
+        $walk = (static function () use ($stops): Generator {
+            yield from $stops;
+        })();
+        $this->peerCleanup->schedule(static function () use ($walk, $held, $visit): bool {
+            if ($held->session->endReason() !== null || !$walk->valid()) {
+                return false;
+            }
+            $agentId = (string)$walk->key();
+            $stop = $walk->current();
+            $walk->next();
+            $visit($agentId, $stop);
+            return $walk->valid();
+        });
+    }
+
+    /**
+     * @param string $agentId Address whose exact duty may continue
+     * @param PlacementStop $stop Indexed duty
+     * @param PeerNodeSession $held Exact owning session
+     * @return bool Whether this leader still owns the duty and the live destination
+     */
+    private function ownsHostedStop(string $agentId, PlacementStop $stop, PeerNodeSession $held): bool
+    {
+        return $held->nodeId === $stop->nodeId && !$held->announcedLeave && $held->session->endReason() === null
+            && !isset($this->offlineDepartures[$held->nodeId])
+            && ($this->hostedStopSessions[$held->nodeId] ?? null)?->session->get() === $held
+            && $this->ownsLocalPlacementAuthority() && $stop->order->authorityTerm === $this->leaderTerm
+            && ($this->hostedStopDuties[$held->nodeId][$agentId] ?? null) === $stop
+            && ($this->peerStops[$agentId] ?? null) === $stop && $stop->matches($this->registry->get($agentId));
+    }
+
+    /**
+     * @param PeerNodeSession $held Session authoring the hosted fact
+     * @param string $agentId Address named by the fact
+     * @param ?PlacementId $order Instance named by the fact
+     * @return ?PlacementStop Exact duty that the fact may prove or contradict
+     */
+    private function hostedStopForOrder(PeerNodeSession $held, string $agentId, ?PlacementId $order): ?PlacementStop
+    {
+        $stop = $this->hostedStopDuties[$held->nodeId][$agentId] ?? null;
+        return $stop !== null && $order?->equals($stop->order->placementId) && $this->ownsHostedStop($agentId, $stop, $held) ? $stop : null;
+    }
+
+    /**
+     * @param HostedSnapshotApplication $work Exact source and full picture behind the host's older local stops
+     * @param HostedAgentsPicture $picture Latest continuous picture still covering this address
+     * @param string $agentId Address whose exact Stop may have completed
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     * @throws EventLoopException When a placement or restart deadline cannot be armed
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     */
+    private function observeHostedSnapshotStop(HostedSnapshotApplication $work, HostedAgentsPicture $picture, string $agentId): void
+    {
+        $held = $work->source;
+        $cutoff = $this->hostedStopSessions[$held->nodeId] ?? null;
+        $stop = $this->hostedStopDuties[$held->nodeId][$agentId] ?? null;
+        if ($cutoff?->session->get() !== $held || $cutoff->previousSession === null || $held->announcedLeaves !== 0
+            || $stop === null || ($work->returnedStops[$agentId] ?? null) === $stop || !$this->isCurrentPass($cutoff->generation)
+            || $cutoff->term !== $this->leaderTerm || !$cutoff->covers($stop)) {
+            return;
+        }
+
+        // The author's snapshot barrier covers the old worker even if its address now shows a replacement.
+        $id = $stop->order->placementId;
+        if (!$id->equals($work->picture->entriesByOrderKey()[$agentId]->placementId ?? null)
+            && !$id->equals($picture->entriesByOrderKey()[$agentId]->placementId ?? null)) {
+            $this->completeHostedStop($agentId, $stop, $held);
+        }
+    }
+
+    /**
+     * Takes the exact debt before any continuation can reenter placement.
+     *
+     * @param string $agentId Address whose Stop was confirmed
+     * @param PlacementStop $stop Exact duty named by the result or causal fact
+     * @param PeerNodeSession $held Current session that supplied the confirmation
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     * @throws EventLoopException When a placement or restart deadline cannot be armed
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     */
+    private function completeHostedStop(string $agentId, PlacementStop $stop, PeerNodeSession $held): void
+    {
+        if ($this->ownsHostedStop($agentId, $stop, $held)) {
+            $this->settleHostedStop($agentId, $stop);
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose exact placement debt was confirmed
+     * @param PlacementStop $stop Current duty validated against the outcome or the source picture
+     * @throws EventLoopException When the next placement cannot arm a deadline
+     */
+    private function settleHostedStop(string $agentId, PlacementStop $stop): void
+    {
+        $record = $this->registry->get($agentId);
+        $order = $stop->order;
+        $this->hostedPlacement?->settleStop($agentId, $stop->nodeId,
+            new HostedAgentRemoval($order->agentType, $order->agentIndex, $order->placementId));
+        $this->forgetPeerStop($agentId);
+        $this->completeStoppedPlacement($stop->nodeId, $order->agentType, $order->agentIndex, $record);
     }
 
     /** @param bool $terminal Whether this master gives up its Stop indexes permanently */
     public function retireStopOrders(bool $terminal = false): void
     {
-        $this->stopIndexRetired = $this->stopIndexRetired || $terminal;
-        ++$this->stopIndexGeneration;
-        if ($this->rejoinStopOrders === []) {
-            return;
+        $this->hostedStopDuties = [];
+        $this->hostedPlacement?->clearStopRemovals();
+        if ($terminal) {
+            $this->hostedStopSessions = [];
+            $this->hostedSnapshotWaits = [];
         }
-        $indexes = $this->rejoinStopOrders;
-        $this->rejoinStopOrders = [];
-        $this->peerCleanup->discard(static function () use (&$indexes): bool {
-            array_pop($indexes);
-            return $indexes !== [];
-        });
     }
 
     /**
-     * @param PlacementStop $stop Original obligation and position
-     * @param ?string $order Packed order if eligible for the next rejoin
+     * @param string $agentId Address held by this obligation
+     * @param PlacementStop $stop Previously indexed duty
      */
-    private function indexStop(PlacementStop $stop, ?string $order): void
+    private function unindexStop(string $agentId, PlacementStop $stop): void
     {
-        if ($order === null) {
-            $stop->withdrawReplay();
-        }
-        if ($this->stopIndexRetired) {
-            return;
-        }
-        $node = $stop->nodeId;
-        $index = $this->rejoinStopOrders[$node] ?? null;
-        if ($index === null) {
-            if ($order === null) {
-                return;
-            }
-            $this->rejoinStopOrders[$stop->nodeId] = $index = new PlacementStopIndex($this->peerCleanup);
-        }
-        if ($index->update($stop->ordinal, $order)) {
-            $this->peerCleanup->schedule(function () use ($node, $index): bool {
-                if (($this->rejoinStopOrders[$node] ?? null) !== $index) {
-                    return false;
-                }
-                $index->advance();
-                if (!$index->isCurrent()) {
-                    return true;
-                }
-                if ($index->isEmpty()) {
-                    unset($this->rejoinStopOrders[$node]);
-                }
-                return false;
-            });
+        unset($this->hostedStopDuties[$stop->nodeId][$agentId]);
+        $this->hostedPlacement?->forgetStopRemoval($agentId, $stop);
+        if (($this->hostedStopDuties[$stop->nodeId] ?? null) === []) {
+            unset($this->hostedStopDuties[$stop->nodeId]);
         }
     }
 
@@ -6844,99 +6714,107 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $stop = $this->peerStops[$agentId] ?? null;
         if ($stop !== null) {
-            $this->indexStop($stop, null);
             unset($this->peerStops[$agentId]);
+            $this->unindexStop($agentId, $stop);
+            $this->wakeHostedPlacement($agentId);
         }
     }
 
     /**
-     * @param PlacementStop $stop Leader's current obligation
-     * @param ?PlacementRecord $record Latest registry fact at this address
-     * @return bool Whether the Stop belongs in an ordinary rejoin prefix
-     */
-    private function isRejoinStop(PlacementStop $stop, ?PlacementRecord $record): bool
-    {
-        return !$stop->dependsOnRefusal && $stop->order->authorityTerm === $this->leaderTerm
-            && $stop->matches($record) && $record->state !== PlacementState::Refused;
-    }
-
-    /**
-     * @param string $nodeId Host that owes the stops
-     * @param list<PlacementStop> $stops Exact obligations the following report may settle
-     * @param PeerPlacementQueryDTO $rejoin Query registered for this handshake
-     * @param int $generation Authority that captured the group
-     */
-    private function sendStopQuery(string $nodeId, array $stops, PeerPlacementQueryDTO $rejoin, int $generation): void
-    {
-        $index = $this->rejoinStopOrders[$nodeId] ?? null;
-        $orders = $index?->isCurrent() === true ? clone $index : PlacementStopIndex::fromStops($this->peerCleanup, $stops);
-        $replay = new PlacementStopReplay($rejoin->queryId, ++$this->peerStopSendSequence, $orders);
-        foreach ($stops as $stop) {
-            // The new query id already withdrew any earlier unnumbered turn for this host.
-            $stop->applyReplay();
-            $stop->replay = $replay;
-        }
-        $announcement = $this->newPlacementQuery();
-        $authority = new PeerPlacementPrefix($this->peerCleanup);
-        $authority->append($announcement->toJson(), $announcement->getType());
-        $indexGeneration = $this->stopIndexGeneration;
-        // The waiting turn holds the snapshot through preparation and numbering.
-        // Dropping that turn returns the snapshot's blocks to PeerCleanup.
-        $prepare = function () use ($nodeId, $rejoin, $generation, $indexGeneration, $authority, $orders, $replay): ?PeerPlacementPrefix {
-            if ($this->stopIndexRetired || !$this->isLeader || !$this->isCurrentPass($generation) || $rejoin->authorityTerm !== $this->leaderTerm) {
-                $replay->discard();
-                return null;
-            }
-            if ($indexGeneration !== $this->stopIndexGeneration || ($this->rejoinQueries[$nodeId][0] ?? null) !== $rejoin->queryId) {
-                // Stops can move to a newer rejoin. This Query still orders the turns already queued behind it.
-                $replay->discard();
-            }
-            $prefix = clone $authority;
-            if ($replay->isPending()) {
-                $orders->appendTo($prefix);
-            }
-            return $prefix;
-        };
-        $prefix = new PeerPlacementPrefix($this->peerCleanup, $prepare, $replay->markPositioned(...));
-        $prefix->appendSpan($authority->packed(), $authority->valid);
-        $orders->appendTo($prefix);
-        if (!$this->mesh->sendToNode($nodeId, new PeerPlacementQueryDTO($rejoin->queryId, $rejoin->authorityTerm, $prefix))) {
-            $replay->discard();
-        }
-    }
-
-    /**
-     * Correlation needs a collision-resistant id across process restarts. The link already names the trusted peer.
-     *
-     * @return PeerPlacementQueryDTO Fresh query within the current authority term
-     */
-    private function newPlacementQuery(): PeerPlacementQueryDTO
-    {
-        return new PeerPlacementQueryDTO(RandomHelper::hex(self::QUERY_ID_BYTES), $this->leaderTerm);
-    }
-
-    /**
-     * Leader side: broadcasts the placement view whenever it has changed (HIL-668).
+     * Publishes the current leader's complete placement view.
      *
      * Registry writes cue its owner through the internal changed-key callback. Publication
      * follows the current finite mutation cohort, coalescing its changes into a complete view.
      *
      * Registry revision includes diagnoses, waiting work, tombstones and deletions even when
-     * addresses stay identical. Silent on an unchanged revision, a follower, or an unfinished
-     * rebuild, so a new empty original cannot overwrite retained complete copies prematurely.
+     * addresses stay identical. Publication waits for the captured addressed work and its registry index updates.
      *
      * @throws PeerTransportException When the leader's snapshot metadata is invalid
      */
     private function publishPlacementView(): void
     {
-        if (!$this->isLeader || $this->rebuildPending || $this->publishingFailoverRefusals !== []
-            || $this->registry->revision() === $this->publishedViewRevision) {
+        if (!$this->isLeader || $this->publishingFailoverRefusals !== []
+            || ($this->registry->revision() === $this->publishedViewRevision && !$this->placementViewRoutesDirty)) {
             return;
         }
 
-        $this->retainedSnapshot = $this->placementSnapshot();
-        $this->publishedViewRevision = $this->registry->revision();
-        $this->mesh->broadcastToNodes(new PeerPlacementViewDTO($this->selfNodeId, $this->placementViewAgents(), $this->retainedSnapshot));
+        if ($this->placementViewTopic !== null) {
+            if ($this->buildingHostedPlacement || $this->hostedPlacement?->recoveryWork !== null
+                || !$this->ownsLocalPlacementAuthority()) {
+                return;
+            }
+            if ($this->publishedOriginal === null && $this->registry->count() === 0 && $this->hostedPlacement !== null
+                && !$this->canPublishEmptyPlacement($this->hostedPlacement)) {
+                // A later first view must capture its own snapshot and queue boundaries.
+                $this->viewDirtyThrough = null;
+                $this->hostedPlacement->resetViewWait();
+                return;
+            }
+            if ($this->hostedPlacement?->viewAwaitsSnapshots()) {
+                return;
+            }
+            // Addressed decisions can write the registry. Capture their dirty prefix once they have run.
+            $this->viewDirtyThrough ??= $this->dirtySequence;
+            $firstDirty = array_key_first($this->dirtyAgents);
+            if ($this->resetAgents !== [] || ($firstDirty !== null && $this->dirtyAgents[$firstDirty] <= $this->viewDirtyThrough)) {
+                return;
+            }
+            $agents = $this->placementViewAgents();
+            $this->viewDirtyThrough = null;
+            $this->hostedPlacement?->resetViewWait();
+            $this->placementViewRoutesDirty = false;
+            if ($this->registry->revision() === $this->publishedViewRevision) {
+                if ($this->publishedOriginal?->agents == $agents) {
+                    return;
+                }
+                ++$this->snapshotRevisionOffset;
+            }
+            $snapshot = new PlacementSnapshot(
+                $this->selfNodeId, $this->leaderTerm, $this->registry->revision() + $this->snapshotRevisionOffset, $this->registry->all(),
+            );
+            $this->retainedSnapshot = $snapshot;
+            $this->publishedOriginal = new PlacementView($this->selfNodeId, $agents, $snapshot);
+            $this->publishedViewRevision = $this->registry->revision();
+            $original = $this->publishedOriginal;
+            $this->publishPlacementPicture(new PlacementViewPicture($original));
+            $this->clearAcknowledgedHostedFailures($original);
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Election's roster and current exact copies
+     * @return bool Whether every possible former host has supplied a fact or passed its departure grace
+     */
+    private function canPublishEmptyPlacement(HostedPlacementBasis $basis): bool
+    {
+        if (!$basis->rosterKnown) {
+            return false;
+        }
+        foreach ($basis->possibleHosts as $nodeId => $possible) {
+            if ($basis->picture((string)$nodeId) === null
+                && (!isset($this->offlineDepartures[$nodeId]) || isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId]))) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private function withdrawPlacementOriginal(): void
+    {
+        if ($this->publishedOriginal !== null) {
+            $this->publishedOriginal = null;
+            $this->publishPlacementPicture(new PlacementViewPicture(null));
+        }
+    }
+
+    /** @param PlacementViewPicture $picture New complete author picture */
+    private function publishPlacementPicture(PlacementViewPicture $picture): void
+    {
+        try {
+            $this->placementViewTopic?->publish(new PlacementViewChange($picture));
+        } catch (Throwable $failure) {
+            Logger::error("Local placement-view publication failed: {$failure->getMessage()}");
+        }
     }
 
     /**
@@ -6953,7 +6831,7 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $agents = [];
         foreach ($this->registry->all() as $record) {
-            if (!$record->state->hostsAgent() || $record->nodeId === null) {
+            if (!$record->state->hostsAgent() || $record->nodeId === null || !$this->hasLiveHostedPlacement($record)) {
                 continue;
             }
 
@@ -6985,7 +6863,8 @@ final class ClusterPlacement implements WorkerPlacement
     {
         $record = $this->registry->get($agentId);
         if ($record !== null) {
-            return $record->state->hostsAgent() ? $record->nodeId : null;
+            return $record->state->hostsAgent() && !$this->buildingHostedPlacement && $this->hasLiveHostedPlacement($record)
+                ? $record->nodeId : null;
         }
 
         $hint = $this->placementHints[$agentId] ?? null;
@@ -7064,6 +6943,14 @@ final class ClusterPlacement implements WorkerPlacement
 
         $move = $this->restartsElsewhere[$agentId] ?? null;
         $stop = $this->peerStops[$agentId] ?? null;
+        if ($move === null && $stop === null && ($this->hostedPlacement?->historicalRecords[$agentId] ?? null) === $record) {
+            // Retiring an absent historical reservation does not make its pending intent a new order.
+            $waiting = $record->withState(PlacementState::Unplaced);
+            $this->hostedPlacement->historicalRecords[$agentId] = $waiting;
+            $this->retryAt[$agentId] = $this->placementTime();
+            $this->registry->put($waiting);
+            return;
+        }
         if (($move['direct'] ?? false) && $move['host'] === $lostNodeId && $move['order']->equals($record->placementId)) {
             unset($this->restartsElsewhere[$agentId]);
             $this->forgetPeerStop($agentId);
@@ -7123,11 +7010,17 @@ final class ClusterPlacement implements WorkerPlacement
         PlacementRecord $record, PlacementSelection $selection, ?PlacementStop $stop, PlacementFailover $grace,
     ): void {
         $agentId = $selection->agentId;
+        if ($this->hostedPlacement !== null) {
+            $selection->resumeHostedPlacement = fn () => $this->replaceAfterFailover($record, $selection, $stop, $grace);
+            if ($this->hostedPlacementHolds($selection)) {
+                return;
+            }
+        }
         try {
             $required = $this->executor->requiredCapabilities($record->agentType, $record->agentIndex);
             $cost = $this->placementCost($record->agentType, $record->agentIndex);
             $target = $this->pickBestNode($record->agentType, $record->agentIndex, $required, $cost, $record->nodeId);
-            if (!$this->continuesPlacementSelection($selection)) {
+            if (!$this->continuesPlacementSelection($selection) || $this->hostedPlacementHolds($selection)) {
                 return;
             }
             if ($target !== null) {
@@ -7154,126 +7047,9 @@ final class ClusterPlacement implements WorkerPlacement
             $failure = $this->failedAttempt($record->agentType, $record->agentIndex, $e);
         }
 
-        if ($this->continuesPlacementSelection($selection)) {
+        if ($this->continuesPlacementSelection($selection) && !$this->hostedPlacementHolds($selection)) {
             $this->trackFailoverRelease($selection, $record, $stop);
             $this->degrade($record, $failure, $selection);
-        }
-    }
-
-    /**
-     * Re-places agents whose host no longer reports the recorded assignment (HIL-719).
-     *
-     * The other half of {@see failOver()}: both answer "the agent is not where it is written
-     * down", one because the node went silent, this one because the node itself said so. A
-     * placement report is a complete snapshot, so an agent this leader calls
-     * {@see PlacementState::Started} on the reporting node and the snapshot leaves out is not
-     * running anywhere — the container came back as a fresh process, faster than the grace that
-     * would have noticed it gone. This is the case that used to end in a fleet running nowhere
-     * while the leader answered started for the rest of the term.
-     *
-     * The correlated rejoin report can judge Started and Placing assignments covered by the
-     * query's issuance watermark. A newer order may still be in flight. When an unconfirmed
-     * order is absent but another order is still hosted, stop that writer before re-placement.
-     * Refused records retain their verdict (HIL-696), and Failed and Unplaced belong to the
-     * bounded retry in {@see retryWaiting()}. An omitted canceled agent settles its stop only
-     * when the query followed that exact stop. New demand can then place it again.
-     *
-     * The record is forgotten BEFORE the re-placement, because {@see pickBestNode()} counts
-     * occupancy from the registry: a record left standing would credit the emptied node with a
-     * load it does not carry and push its own agent onto a neighbour. Each agent is guarded on
-     * its own, since the frame is dispatched on the master loop, where an escaping exception
-     * ends run(). An agent nothing takes is degraded with why, exactly as {@see failOver()}
-     * degrades one (HIL-447).
-     *
-     * @param string $fromNodeId Id of the node that reported
-     * @param array<string, list<PeerPlacedAgentEntry>> $reported Hosted entries by agent id
-     * @param ?string $queryId Correlation of this report, absent for a spontaneous update
-     * @param ?int $rejoinSequence Last issued placement sequence at the handshake query, when answered
-     * @param Closure(): bool $currentReport The authority and correlation still applying this report
-     * @param ?Throwable $replyFailure First report reply failure, delivered after the report's effects
-     * @throws EventLoopException When placement of the replacement cannot arm a deadline
-     */
-    private function reconcileMissingAgents(
-        string $fromNodeId, array $reported, ?string $queryId, ?int $rejoinSequence, Closure $currentReport, ?Throwable &$replyFailure,
-    ): void {
-        $generation = $this->authorityGeneration;
-        foreach ($this->registry->all() as $record) {
-            $agentId = $record->agentId();
-            if (!$currentReport() || !$this->isCurrentPass($generation)) {
-                return;
-            }
-            $current = $this->registry->get($agentId);
-            $restart = $this->isRestartAssignment($record);
-            if ($current !== $record) {
-                continue;
-            }
-            if ($record->nodeId !== $fromNodeId) {
-                continue;
-            }
-            $entries = $reported[$agentId] ?? [];
-            $judgesOrder = $this->isJudgedByReport($record, $queryId, $rejoinSequence);
-            $submission = $this->pendingPeerPlacements[$agentId] ?? null;
-            $previous = $submission?->previous;
-            if ($previous !== null && !$previous->state->hostsAgent()) {
-                $entries = array_values(array_filter($entries,
-                    static fn (PeerPlacedAgentEntry $entry): bool => !$previous->placementId->equals($entry->placementId)));
-            }
-            if ($submission !== null && $rejoinSequence !== null && (!$judgesOrder || (!$restart && count($entries) === 1))) {
-                $this->observeRollbackReport($submission, $entries, $queryId, $rejoinSequence, $judgesOrder);
-                if ($submission->reportCoversOrder) {
-                    continue;
-                }
-            }
-            if (!$judgesOrder || (isset($this->restoredPeerPlacements[$agentId][self::ROLLBACK_AWAITS_REPORT])
-                && isset($this->rollbackRejoinWatermarks[$fromNodeId]))) {
-                continue;
-            }
-            if ($restart && $this->restartsElsewhere[$agentId]['rejoin'] !== null && isset($this->offlineDepartures[$fromNodeId])) {
-                continue;
-            }
-            $stop = $this->peerStops[$agentId] ?? null;
-            if (!$restart && $entries !== [] && ($record->state !== PlacementState::Placing
-                    || $record->placementId === null || $stop?->matches($record))) {
-                continue;
-            }
-            foreach ($entries as $entry) {
-                if ($record->placementId->equals($entry->placementId) || $entry->placementId?->term > $this->leaderTerm) {
-                    continue 2;
-                }
-            }
-
-            if ($stop?->matches($record)) {
-                $this->forgetPeerStop($agentId);
-                $this->completeStoppedPlacement($fromNodeId, $record->agentType, $record->agentIndex, $record);
-                continue;
-            }
-            if ($this->rebuildPending) {
-                $this->registry->put($record->withState(PlacementState::Unplaced));
-                continue;
-            }
-
-            Logger::warning("Reconcile: node '{$fromNodeId}' no longer hosts the recorded placement of '{$agentId}'; re-placing");
-            $remaining = $entries[0] ?? null;
-            if ($restart || $remaining !== null) {
-                $retired = $restart
-                    ? $this->loseRestartAssignment($record, $remaining, reconciling: true, replyFailure: $replyFailure)
-                    : $this->holdForReportedStop($record, $remaining->placementId);
-                if ($retired->state === PlacementState::Stopped) {
-                    $this->revokeReportedWriter($retired, $generation);
-                    continue;
-                }
-                if (!$this->isCurrentPass($generation) || $this->registry->get($agentId) !== $retired) {
-                    continue;
-                }
-                $selection = $this->placementSelection($agentId);
-            } else {
-                $selection = $this->forgetPlacementForContinuation($agentId);
-            }
-            $binding = $selection->binding;
-            $selection->continuation = fn (): bool => $currentReport() && $this->bindingGeneration === $binding;
-            if ($currentReport()) {
-                $this->replaceMissingPlacement($record, $selection);
-            }
         }
     }
 
@@ -7325,7 +7101,7 @@ final class ClusterPlacement implements WorkerPlacement
                 if (!$this->ownsLocalOrder($provisional, $selection)) {
                     return;
                 }
-                unset($this->hosted[$agentId]);
+                $this->forgetHosted($agentId);
             }
             $selection->transferredFailover = true;
             $deadline = $departure->since + $this->failoverGraceSec;
@@ -7367,151 +7143,12 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * @param PlacementRecord $record Assignment the report accounted for and the leader has retired
-     * @param PlacementSelection $selection Expected basis left by the retirement
-     * @throws EventLoopException When placement of the replacement cannot arm a deadline
-     */
-    private function replaceMissingPlacement(PlacementRecord $record, PlacementSelection $selection): void
-    {
-        if (!$this->isLeader || !$this->ownsPlacementSelection($selection)) {
-            return;
-        }
-        $failure = null;
-        try {
-            $this->placeOnBestFitNode($record->agentType, $record->agentIndex, selection: $selection);
-        } catch (PlacementRetryRegistrationException $registration) {
-            if ($registration->selection->agentId !== $selection->agentId) {
-                throw $registration;
-            }
-            if (!$this->ownsPlacementSelection($selection)
-                || !$this->ownsRetryRegistration($registration->selection, $registration->timer)) {
-                return;
-            }
-            if ($registration->attemptFailure instanceof EventLoopException) {
-                throw $registration->attemptFailure;
-            }
-        } catch (EventLoopException $e) {
-            throw $e;
-        } catch (Throwable $e) {
-            Logger::warning("Reconcile of '{$selection->agentId}' could not re-place: {$e->getMessage()}");
-            $failure = $this->failedAttempt($record->agentType, $record->agentIndex, $e);
-        }
-
-        if (!$this->ownsPlacementSelection($selection)) {
-            return;
-        }
-        $result = $selection->record;
-        if ($selection->issued !== null) {
-            if ($result !== null && $this->isWaiting($result)) {
-                $this->answerPlacementDiagnosis($result);
-            }
-            return;
-        }
-
-        $failure = $selection->diagnosis ?? $failure;
-        if ($failure !== null && ($result === null || $this->isWaiting($result))) {
-            $this->degrade($record, $failure, $selection);
-        }
-    }
-
-    /**
-     * A rejoin question can account for the previous reservation. Even a question covering
-     * both orders can span a change of write turn or session. Leave admission to its outcome
-     * when the host still names precisely the rollback basis.
-     *
-     * @param PendingPeerPlacement $submission Open order and its rollback basis
-     * @param list<PeerPlacedAgentEntry> $entries Reported hosted orders at this address
-     * @param string $queryId Echoed handshake query
-     * @param int $rejoinSequence Issuance watermark for that question
-     * @param bool $judgesOrder Whether the report covers the open order and names a single writer
-     */
-    private function observeRollbackReport(
-        PendingPeerPlacement $submission,
-        array $entries,
-        string $queryId,
-        int $rejoinSequence,
-        bool $judgesOrder,
-    ): void {
-        $submission->reportCoversOrder = false;
-        $basis = $submission->previous;
-        if ($basis?->placementId === null || $basis->nodeId !== $submission->order->nodeId || !$this->ownsPendingPeerPlacement($submission)
-            || !$this->canConfirmRollbackPlacement($basis) || !$this->isJudgedByReport($basis, $queryId, $rejoinSequence)) {
-            return;
-        }
-        foreach ($entries as $entry) {
-            if ($basis->placementId->equals($entry->placementId)) {
-                $submission->previous = new PlacementRecord(
-                    $basis->agentType, $basis->agentIndex, $basis->nodeId,
-                    $entry->workerStarted ? PlacementState::Started : ($entry->state ?? PlacementState::Placing),
-                    placementId: $basis->placementId, workerStarted: $entry->workerStarted,
-                );
-                $submission->previousConfirmedIndependently = true;
-                $submission->reportCoversOrder = $judgesOrder;
-                return;
-            }
-        }
-        if (!$judgesOrder) {
-            $submission->previous = null;
-        }
-    }
-
-    /**
-     * @param PlacementRecord $retired Exact stop-pending record of the reported writer
-     * @param int $generation Authority that reconciled the report
-     * @throws EventLoopException When the isolation deadline cannot be armed
-     */
-    private function revokeReportedWriter(PlacementRecord $retired, int $generation): void
-    {
-        $agentId = $retired->agentId();
-        if (!$this->isCurrentPass($generation) || $this->registry->get($agentId) !== $retired) {
-            return;
-        }
-        $this->revokeOnNode($retired->agentType, $retired->agentIndex, $retired->nodeId);
-        if ($this->isCurrentPass($generation) && $this->registry->get($agentId) === $retired) {
-            $this->armFailover($agentId, $retired->nodeId);
-        }
-    }
-
-    /**
-     * A report can judge an explicit stop only through a query attached to that command.
-     * A handshake query can also judge placement work issued before it entered the turn.
-     *
-     * @param PlacementRecord $record Record owned by the reporting host
-     * @param ?string $queryId Correlation of the judging report
-     * @param ?int $rejoinSequence Last issued placement sequence at the handshake query, when answered
-     * @return bool Whether the report can settle this record
-     */
-    private function isJudgedByReport(PlacementRecord $record, ?string $queryId, ?int $rejoinSequence): bool
-    {
-        $agentId = $record->agentId();
-        $stop = $this->peerStops[$agentId] ?? null;
-        if ($stop?->matches($record) && $record->state !== PlacementState::Refused) {
-            $stop->applyReplay();
-            return $queryId !== null && $queryId === $stop->queryId;
-        }
-        if (isset($this->restartsElsewhere[$agentId]) && !$this->restartsElsewhere[$agentId]['placing']) {
-            return false;
-        }
-        if ($this->isRestartAssignment($record)) {
-            return $this->reportJudgesRestartAssignment($record, $rejoinSequence);
-        }
-        if (!$record->state->hostsAgent()) {
-            return false;
-        }
-
-        $id = $record->placementId;
-        return ($record->state === PlacementState::Started && $id === null)
-            || ($rejoinSequence !== null && ($id === null || $id->leaderNodeId !== $this->selfNodeId
-                || $id->term !== $this->leaderTerm || $id->sequence <= $rejoinSequence));
-    }
-
-    /**
      * @param float $now Supplied guarded time; at most one actual attempt is made
      * @param bool $native Whether only addressed due work may advance
      */
     private function retryWaiting(float $now, bool $native = false): void
     {
-        if (!$this->isLeader || $this->rebuildPending) {
+        if (!$this->isLeader) {
             return;
         }
 
@@ -7564,6 +7201,20 @@ final class ClusterPlacement implements WorkerPlacement
             }
 
             $selection = $this->placementSelection($agentId);
+            if ($this->hostedPlacement !== null) {
+                if ($this->hostedPlacement->isWaiting($agentId)) {
+                    continue;
+                }
+                $selection->resumeHostedPlacement = function () use ($agentId, $record): void {
+                    if ($this->registry->get($agentId) === $record && isset($this->retryAt[$agentId])) {
+                        $this->armTimer(PlacementDuty::Retry, $agentId, $this->retryAt[$agentId]);
+                    }
+                };
+                if ($this->hostedPlacementHolds($selection)) {
+                    $this->cancelTimer(PlacementDuty::Retry, $agentId);
+                    continue;
+                }
+            }
             try {
                 $timer = $this->beginRetry($record, $now, $this->retryTriggers[$agentId] ?? self::RETRY_PERIODIC);
             } catch (PlacementRetryRegistrationException $failure) {
@@ -7610,15 +7261,34 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
         foreach ($this->registry->all() as $record) {
-            if ($record->state !== PlacementState::Unplaced || $this->isPublishingFailoverRefusal($record)) {
+            if ($record->state !== PlacementState::Unplaced || $this->isPublishingFailoverRefusal($record)
+                || $this->isRejoinReleaseAlreadyUsed($record, $trigger)) {
                 continue;
             }
             $agentId = $record->agentId();
-            $this->scheduleWaiting($record, $now);
-            $this->retryAt[$agentId] = min($this->retryAt[$agentId], $now);
+            if (!$this->hostedPlacement?->isWaiting($agentId)) {
+                $this->scheduleWaiting($record, $now);
+            }
+            $this->retryAt[$agentId] = min($this->retryAt[$agentId] ?? $now, $now);
             $this->retryTriggers[$agentId] = $trigger;
-            $this->armTimer(PlacementDuty::Retry, $agentId, $this->retryAt[$agentId]);
+            if (!$this->hostedPlacement?->isWaiting($agentId)) {
+                $this->armTimer(PlacementDuty::Retry, $agentId, $this->retryAt[$agentId]);
+            }
         }
+    }
+
+    /**
+     * @param PlacementRecord $record Waiting record offered a capacity retry
+     * @param string $trigger Reason this capacity walk is running
+     * @param ?int $through Registry wake boundary captured before a native capacity walk
+     * @return bool Whether this retry would merely repeat reconciliation of the record's former host
+     */
+    private function isRejoinReleaseAlreadyUsed(PlacementRecord $record, string $trigger, ?int $through = null): bool
+    {
+        $used = $this->rejoinReleaseRevisions[$record] ?? null;
+        return $used !== null && ($trigger === self::RETRY_CAPACITY_RELEASED
+            ? $used[0] === $this->registry->capacityReleaseRevision()
+            : $trigger === self::RETRY_NODE_ONLINE && $through !== null && $through <= $used[1]);
     }
 
     /**
@@ -7668,6 +7338,9 @@ final class ClusterPlacement implements WorkerPlacement
      */
     private function reconcileWaitingRetry(PlacementRecord $record, float $now): void
     {
+        if ($this->hostedPlacement?->isWaiting($record->agentId())) {
+            return;
+        }
         try {
             $this->scheduleWaiting($record, $now);
         } catch (PlacementRetryRegistrationException $failure) {
@@ -8185,18 +7858,10 @@ final class ClusterPlacement implements WorkerPlacement
      * majority's leader could (HIL-1217). Reconnect is left to the existing peer dial retry; on
      * rejoin the node re-adopts nothing on its own.
      *
-     * The emptied set is then reported to every node still linked, the same complete snapshot a
-     * new link carries. Nobody hears it from a node still cut off; it matters to a node whose
-     * links came back while the grace ran - a quorum fence is no longer called off by the return
-     * of the leader it answered to, and that leader may have adopted the work from this node's
-     * report on the new link. Without the snapshot it would keep calling the stopped agents
-     * started; with it, it places them again ({@see reconcileMissingAgents()}).
-     * The empty hosted set still carries this node's retained complete registry separately.
-     * It leaves once every revoked instance and its peer RT writes are settled (HIL-2108), and
-     * only if no newer authority decision or placed work came meanwhile.
+     * Each revoked instance withdraws its hosted fact when its local writes settle.
+     * A full snapshot waits for those local writes as well.
      *
      * @param ?string $cause Consumed fence reason, independent of reentrant authority
-     * @throws PeerTransportException When the leader's snapshot metadata is invalid
      */
     private function selfFence(?string $cause): void
     {
@@ -8208,62 +7873,1668 @@ final class ClusterPlacement implements WorkerPlacement
         $hosted = $this->hosted;
         $this->hosted = [];
         $this->placingLeaderId = null;
-        $generation = ++$this->authorityGeneration;
-        $this->refuseLocalPlaceReplies();
-        $this->retirePlacementProofs();
+        ++$this->authorityGeneration;
         // Pre-register the whole cohort before any synchronous completion or callback.
-        $pending = count($hosted) + 1;
-        $settled = function () use (&$pending, $generation): void {
-            if (--$pending === 0 && $this->isCurrentPass($generation) && !$this->hostsPlacedWork() && $this->localStops === []) {
-                $this->mesh->broadcastToNodes(new PeerPlacementReportDTO([], $this->placementSnapshot()));
-            }
-        };
         $stops = [];
-        foreach ($hosted as $agentId => $record) {
-            $finished = $this->trackLocalStop((string)$agentId);
-            $stops[$agentId] = static function () use ($finished, $settled): void {
-                try {
-                    $finished();
-                } finally {
-                    $settled();
-                }
-            };
+        foreach (array_keys($hosted) as $agentId) {
+            $stops[$agentId] = $this->trackLocalStop((string)$agentId);
         }
 
-        try {
-            foreach ($hosted as $agentId => $record) {
-                try {
-                    if (isset($this->hosted[$agentId])) {
-                        $stops[$agentId]();
-                    } else {
-                        // The executor owns completion even if a sink raises while issuing the stop.
-                        $this->executor->revokePlacement($record->agentType, $record->agentIndex, $this->afterStopAnswered($stops[$agentId]));
-                    }
-                } catch (InvalidFormatException | EventLoopException $failure) {
-                    Logger::warning("Self-fence revoke for '{$agentId}' raised: {$failure->getMessage()}");
+        $this->refuseLocalPlaceReplies();
+        $this->retirePlacementProofs();
+        foreach ($hosted as $agentId => $record) {
+            try {
+                if (isset($this->hosted[$agentId])) {
+                    $stops[$agentId](false);
+                } else {
+                    // The executor owns completion even if a sink raises while issuing the stop.
+                    $this->executor->revokePlacement($record->agentType, $record->agentIndex, $stops[$agentId]);
                 }
+            } catch (InvalidFormatException | EventLoopException $failure) {
+                Logger::warning("Self-fence revoke for '{$agentId}' raised: {$failure->getMessage()}");
             }
-        } finally {
-            $settled();
         }
     }
 
     /**
-     * Builds the wire entries for the agents this node currently hosts.
-     *
-     * @return list<PeerPlacedAgentEntry> Hosted-agent entries
+     * @internal Initial immutable author picture for registration after placement has been created.
+     * @return HostedAgentsPicture Local facts, including any worker still settling a stop
      */
-    private function hostedEntries(): array
+    public function hostedAgentsPicture(): HostedAgentsPicture
     {
-        return array_map(
-            static fn(PlacementRecord $record): PeerPlacedAgentEntry => new PeerPlacedAgentEntry(
-                $record->agentType,
-                $record->agentIndex,
-                $record->placementId,
-                $record->workerStarted ? PlacementState::Started : PlacementState::Placing,
-                $record->workerStarted,
-            ),
-            array_values($this->hosted),
+        return new HostedAgentsPicture(
+            array_values(array_map(self::hostedEntry(...), $this->hostedFacts)),
+            $this->capturedHostedRecovery,
+            array_values($this->hostedFailures),
+        );
+    }
+
+    /** @internal Freezes recovery in an addressless hosted change before a new snapshot or authority. */
+    public function captureHostedRecovery(): void
+    {
+        $snapshot = $this->retainedSnapshot;
+        if ($this->hostedAgentsTopic === null || $snapshot === null || !$this->snapshotAdvances($snapshot, $this->capturedHostedRecovery)) {
+            return;
+        }
+        // The publisher reserves the picture and version before any recipient can reenter.
+        $this->capturedHostedRecovery = $snapshot;
+        try {
+            $this->hostedAgentsTopic->publish(new HostedAgentsChange($snapshot));
+        } catch (Throwable $failure) {
+            Logger::error("Hosted recovery publication failed: {$failure->getMessage()}");
+        }
+    }
+
+    /**
+     * @internal
+     * @param PeerPlacementTopic $topic Registered publisher seeded with the current author picture
+     * @param Closure(): iterable<?PeerNodeSession> $sources Exact peer session roster
+     * @param ?Closure(PeerNodeSession): ?Closure $refusalRoute Dependent Stop route after refusal publication
+     */
+    public function bindHostedAgentsTopic(PeerPlacementTopic $topic, Closure $sources, ?Closure $refusalRoute = null): void
+    {
+        $this->hostedAgentsTopic = $topic;
+        $this->hostedPlacementSources = $sources;
+        $this->hostedRefusalRoute = $refusalRoute;
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact source of the incoming hosted snapshot
+     * @return bool Whether this authority has a removal that the snapshot must be able to contradict
+     */
+    public function needsHostedStopCover(PeerNodeSession $held): bool
+    {
+        return $this->hostedPlacement?->coveringStopRemovals($held)?->isEmpty() === false;
+    }
+
+    /**
+     * @internal Peer transport calls after accepting a version under the exact sending session.
+     * @param PeerNodeSession $held Current source, or the exact source whose picture was withdrawn
+     * @param ?HostedAgentsPicture $picture Fresh copy, including an explicit empty list
+     * @param ?HostedAgentsChange $change Accepted delta, absent for snapshots and withdrawals
+     * @param ?HostedAgentsPicture $previous Continuous picture before an accepted delta
+     * @param bool $restored Whether this exact session returned with an already accepted copy
+     * @throws EnvException When the known term cannot be read to retain a donor
+     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
+     * @throws EventLoopException When a placement or restart deadline cannot be armed
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     */
+    public function observeHostedAgents(
+        PeerNodeSession $held, ?HostedAgentsPicture $picture, ?HostedAgentsChange $change, ?HostedAgentsPicture $previous = null,
+        bool $restored = false,
+    ): void {
+        $basis = $this->hostedPlacement;
+        $value = $change?->value;
+        $donor = $held->announcedLeave ? null : $picture?->recoverySnapshot;
+        if ($donor !== null && ($change === null || $value instanceof PlacementSnapshot)) {
+            $leadership = $this->isLeader ? null : Hilos::$cluster?->leadership();
+            $term = $this->isLeader ? $this->leaderTerm : ($leadership instanceof LeadershipTerm ? $leadership->term() : null);
+            $leader = $this->isLeader ? $this->selfNodeId : $leadership?->leaderId();
+            if ($term !== null && ($donor->term < $term || ($donor->term === $term && $donor->leaderNodeId === $leader))) {
+                $this->retainHostedDonor($donor);
+                if ($basis !== null) {
+                    $this->offerHostedRecovery($basis, $donor);
+                }
+            }
+        }
+        if ($basis === null) {
+            return;
+        }
+        $topic = $held->placementTopic(PeerTopicName::HostedAgents);
+        $seen = $basis->accepted($held);
+        if ($picture === null) {
+            // Closing a session unbinds its topic before reporting the withdrawal.
+            $repairing = $topic !== null && !$held->announcedLeave && $held->session->endReason() === null
+                && !isset($this->offlineDepartures[$held->nodeId]);
+            $basis->withdraw($held, $repairing);
+            if ($seen !== null && $this->placementViewTopic !== null) {
+                $this->placementViewRoutesDirty = true;
+            }
+            $this->markPlacementReady();
+            return;
+        }
+
+        $version = $topic?->copyVersion();
+        $generation = $this->authorityGeneration;
+        $binding = $this->bindingGeneration;
+        $leaveCount = $held->announcedLeaves;
+        if ($change === null) {
+            if ($restored && $seen === $picture && !($basis->snapshotWork[$held->nodeId]->duringLeave ?? false)) {
+                return;
+            }
+            $this->stageHostedSnapshot($basis, $held, $picture, $previous, $restored);
+            if (!$basis->rosterKnown && !$held->announcedLeave) {
+                $basis->acceptRoster($this->selfNodeId, $this->mesh->onlineNodeIds());
+            }
+            $this->markPlacementReady();
+            if ($this->eventLoop === null) {
+                $this->advanceHostedSnapshots($basis, $generation, $binding, applyRestarts: true);
+            }
+            return;
+        }
+
+        $address = $change->agentKey();
+        $upsert = $value instanceof PeerPlacedAgentEntry;
+        $previousEntry = $address === null ? null : ($previous?->entriesByOrderKey()[$address] ?? null);
+        $entry = $address === null ? null : ($picture->entriesByOrderKey()[$address] ?? null);
+        // A delta that only changes a failure does not replace the address's hosting evidence.
+        $hostedAddress = $upsert || $entry !== $previousEntry ? $address : null;
+        $removal = $value instanceof HostedAgentRemoval && $previousEntry !== null && $value->matches($previousEntry)
+            && $entry === null ? $value : null;
+        $liveSource = !$held->announcedLeave && !isset($this->offlineDepartures[$held->nodeId]);
+        $work = $basis->snapshotWork[$held->nodeId] ?? null;
+        $deferRemoval = $liveSource && $removal !== null && $work?->source === $held && !isset($work->checked[$address]);
+        $removedStop = $this->hostedStopRejoin && $removal !== null && $previous === $seen
+            ? $this->hostedStopForOrder($held, $address, $removal->placementId) : null;
+        if ($this->ownsLocalPlacementAuthority()) {
+            // Terminal facts on the departing numbered prefix can still settle an exact order.
+            if ($value instanceof HostedAgentFailure) {
+                if ($liveSource && $previousEntry?->workerStarted && $value->key->placementId->equals($previousEntry->placementId)) {
+                    $this->observeHostedRollbackWorker($address, $held->nodeId, $value->key->placementId, true);
+                }
+                $this->applyHostedFailure($held->nodeId, $value, $liveSource);
+            } elseif ($value instanceof PeerPlacedAgentEntry && $liveSource && $value->placementId !== null) {
+                $this->observeHostedRollbackWorker($address, $held->nodeId, $value->placementId, $value->workerStarted);
+            }
+            if ($removal !== null && !$deferRemoval) {
+                $this->observeIdleHostedRemoval($held->nodeId, $removal);
+            }
+        }
+        if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)
+            || $held->announcedLeaves !== $leaveCount || $held->placementTopic(PeerTopicName::HostedAgents) !== $topic
+            || $topic?->copyVersion() !== $version || $topic?->freshPicture() !== $picture) {
+            return;
+        }
+        if ($held->announcedLeave) {
+            if ($seen !== null && ($basis->snapshotWork[$held->nodeId]->duringLeave ?? false)) {
+                $basis->observeChange($held, $picture, $hostedAddress, false);
+            }
+            return;
+        }
+        if ($seen === null) {
+            $this->stageHostedSnapshot($basis, $held, $picture, null, true);
+            $this->markPlacementReady();
+            return;
+        }
+        if ($deferRemoval) {
+            $work->removals[$address] = $removal;
+            if ($removedStop !== null) {
+                $work->stopRemovals->record($address, $removedStop);
+            }
+        } elseif ($work !== null && $entry !== null) {
+            unset($work->removals[$address]);
+            if ($upsert && !isset($work->checked[$address])
+                && ($returnedStop = $this->hostedStopForOrder($held, $address, $entry->placementId)) !== null) {
+                $work->stopRemovals->forget($address, $returnedStop);
+                $work->returnedStops[$address] = $returnedStop;
+            }
+        }
+        $basis->observeChange($held, $picture, $hostedAddress, $upsert && isset($this->cleanupStops[$address][$held->nodeId]));
+        if ($basis->ready !== [] || $basis->hasPictureWork()) {
+            $this->markPlacementReady();
+        }
+        if ($removedStop !== null && !$deferRemoval) {
+            $this->completeHostedStop($address, $removedStop, $held);
+        }
+        if ($upsert && $this->isCurrentPass($generation, $binding)
+            && $basis->picture($held->nodeId, $address) === $picture) {
+            $this->applyHostedRestart($basis, $held, $address);
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Authority observing this picture
+     * @param PeerNodeSession $held Exact source supplying the picture
+     * @param HostedAgentsPicture $picture Accepted replacement
+     * @param ?HostedAgentsPicture $previous Preceding picture supplying possible exact removals
+     * @param bool $restored Whether the copy was already accepted or came from a delta
+     */
+    private function stageHostedSnapshot(
+        HostedPlacementBasis $basis, PeerNodeSession $held, HostedAgentsPicture $picture, ?HostedAgentsPicture $previous, bool $restored,
+    ): void {
+        $nodeId = $held->nodeId;
+        $indexed = $basis->indexedAddresses($nodeId);
+        $inherited = $basis->inheritedAddresses($nodeId);
+        $stops = $this->hostedStopDuties[$nodeId] ?? [];
+        $entries = $picture->entriesByOrderKey();
+        $failures = $picture->failuresByAddress();
+        $addresses = (static function () use ($previous, $entries, $failures, $indexed, $inherited, $stops, $restored): Generator {
+            $positive = (static function () use ($entries): Generator {
+                yield from $entries;
+            })();
+            $failed = (static function () use ($failures): Generator {
+                yield from $failures;
+            })();
+            while ($positive->valid() || $failed->valid()) {
+                if ($positive->valid()) {
+                    yield (string)$positive->key() => true;
+                    $positive->next();
+                }
+                if ($failed->valid()) {
+                    yield (string)$failed->key() => false;
+                    $failed->next();
+                }
+            }
+            $removed = $previous?->entriesByOrderKey() ?? [];
+            foreach ([$failures, $removed, $indexed, $inherited, $restored ? [] : $stops] as $set) {
+                foreach ($set as $key => $record) {
+                    yield (string)$key => true;
+                }
+            }
+        })();
+        $work = new HostedSnapshotApplication($held, $picture, $previous, $restored, $addresses);
+        $pending = $basis->snapshotWork[$nodeId] ?? null;
+        if ($previous !== null && $pending?->source === $held && !$pending->duringLeave && $pending->leaveCount === $work->leaveCount) {
+            $work->removals = $pending->removals;
+            $work->carryAddresses($pending);
+        }
+        $basis->stageSnapshot($work);
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Term that selected these pictures
+     * @param int $generation Authority of this pass
+     * @param int $binding Native loop generation of this pass
+     * @param bool $applyRestarts Whether standalone delivery must settle an already proven restart now
+     * @throws EventLoopException When a stop or placement deadline cannot be armed
+     * @throws InvalidFormatException When an awaited restart cannot report its result
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function advanceHostedSnapshots(HostedPlacementBasis $basis, int $generation, int $binding, bool $applyRestarts = false): void
+    {
+        if ($basis->applyingSnapshots) {
+            return;
+        }
+        $basis->applyingSnapshots = true;
+        try {
+            $repairChecks = $basis->advanceRepairChecks(intdiv(self::HOSTED_STOP_CHECKS_PER_PORTION, 2));
+            $remaining = self::SCHEDULING_PORTION_SIZE - $repairChecks;
+            $checks = self::HOSTED_STOP_CHECKS_PER_PORTION - $repairChecks;
+            while ($remaining-- > 0 && ($nodeId = array_key_first($basis->snapshotWork)) !== null) {
+                $work = $basis->snapshotWork[$nodeId];
+                $held = $work->source;
+                $topic = $held->placementTopic(PeerTopicName::HostedAgents);
+                $picture = $topic?->freshPicture();
+                if (!$picture instanceof HostedAgentsPicture || $basis->accepted($held) !== $picture || $held->session->endReason() !== null) {
+                    $basis->withdraw($held);
+                    continue;
+                }
+                if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)) {
+                    return;
+                }
+                if (!$this->ownsLocalPlacementAuthority()) {
+                    $basis->withdraw($held);
+                    continue;
+                }
+                $pendingChecks = $work->stopRemovals->hasPendingChecks();
+                if ($pendingChecks && $checks > 0) {
+                    --$checks;
+                    $contradicted = $work->stopRemovals->checkNext();
+                    if ($contradicted !== null) {
+                        $work->resumeHeldAddress($contradicted);
+                    }
+                    continue;
+                }
+
+                $walk = $work->nextWalk();
+                $agentId = $walk?->key() ?? array_key_first($work->changed);
+                if ($agentId === null && !$pendingChecks) {
+                    $agentId = array_key_first($work->heldAddresses) ?? array_key_first($work->removals) ?? $work->stopRemovals->nextAddress();
+                }
+                if ($agentId === null) {
+                    if ($pendingChecks) {
+                        break;
+                    }
+                    if ($work->duringLeave) {
+                        $basis->withdraw($held);
+                        continue;
+                    }
+                    unset($basis->snapshotWork[$nodeId]);
+                    $basis->wakeNode($held->nodeId);
+                    $this->placementViewRoutesDirty = $this->placementViewTopic !== null;
+                    continue;
+                }
+
+                $agentId = (string)$agentId;
+                $version = $topic->copyVersion();
+                $leaveCount = $held->announcedLeaves;
+                $current = fn (): bool => $this->hostedPlacement === $basis && $this->isCurrentPass($generation, $binding)
+                    && $this->ownsLocalPlacementAuthority() && ($basis->snapshotWork[$nodeId] ?? null) === $work
+                    && $held->session->endReason() === null && $held->announcedLeaves === $leaveCount
+                    && $held->placementTopic(PeerTopicName::HostedAgents) === $topic
+                    && $topic->copyVersion() === $version && $topic->freshPicture() === $picture;
+                $liveSource = !$work->duringLeave && !$held->announcedLeave && $work->leaveCount === $leaveCount
+                    && !isset($this->offlineDepartures[$nodeId]);
+                $entry = $picture->entriesByOrderKey()[$agentId] ?? null;
+                if (!isset($work->checked[$agentId]) && $work->failures === null) {
+                    if ($liveSource && $entry?->placementId !== null) {
+                        $this->observeHostedRollbackWorker($agentId, $held->nodeId, $entry->placementId, $entry->workerStarted);
+                    }
+                    $failures = $picture->failuresByAddress()[$agentId] ?? [];
+                    $work->failures = (static function () use ($failures): Generator {
+                        yield from $failures;
+                    })();
+                }
+                if ($work->failures?->valid()) {
+                    $failure = $work->failures->current();
+                    if (($picture->failuresByAddress()[$agentId][$failure->key->orderKey()] ?? null) === $failure) {
+                        $this->applyHostedFailure($held->nodeId, $failure, $liveSource && !$work->restored);
+                    }
+                    if (!$current()) {
+                        return;
+                    }
+                    $work->failures->next();
+                    continue;
+                }
+                $work->failures = null;
+                if ($walk !== null && !$walk->current()) {
+                    $work->advanceWalk($walk);
+                    continue;
+                }
+                if ($work->stopRemovals->awaitsCover($agentId)) {
+                    // A covered Stop holds this address's absence, but other addresses can be reconciled now.
+                    $work->heldAddresses[$agentId] = ($work->changed[$agentId] ?? false) || ($work->heldAddresses[$agentId] ?? false);
+                    unset($work->changed[$agentId]);
+                    if ($walk !== null) {
+                        $work->advanceWalk($walk);
+                    }
+                    continue;
+                }
+                if (!isset($work->checked[$agentId]) && !$work->duringLeave && !$held->announcedLeave) {
+                    $changed = ($work->changed[$agentId] ?? false) || ($work->heldAddresses[$agentId] ?? false);
+                    $hasSnapshotEvidence = $liveSource && !$work->restored && !$changed;
+                    $removal = $liveSource && $entry === null ? ($work->removals[$agentId] ?? null) : null;
+                    if ($removal !== null) {
+                        $this->observeIdleHostedRemoval($held->nodeId, $removal);
+                    } elseif ($hasSnapshotEvidence) {
+                        $this->observeHostedSnapshotAbsence($basis, $work, $picture, $agentId);
+                    }
+                    if (!$current()) {
+                        return;
+                    }
+                    $basis->finishAddress($work, $agentId, $entry);
+                    unset($work->removals[$agentId]);
+                    $removedStop = $work->stopRemovals->take($agentId, $entry);
+                    if ($liveSource) {
+                        if ($removedStop !== null && $this->ownsHostedStop($agentId, $removedStop, $held)) {
+                            $this->settleHostedStop($agentId, $removedStop);
+                        } elseif (!$work->restored) {
+                            $this->observeHostedSnapshotStop($work, $picture, $agentId);
+                        }
+                    }
+                    unset($work->returnedStops[$agentId]);
+                    if ($applyRestarts && !$this->buildingHostedPlacement && $current()) {
+                        $this->applyHostedRestart($basis, $held, $agentId);
+                    }
+                }
+                if (!$current()) {
+                    return;
+                }
+                unset($work->changed[$agentId], $work->removals[$agentId], $work->heldAddresses[$agentId]);
+                if ($walk !== null) {
+                    $work->advanceWalk($walk);
+                }
+            }
+            if ($basis->snapshotWork !== []) {
+                $nodeId = array_key_first($basis->snapshotWork);
+                $work = $basis->snapshotWork[$nodeId];
+                unset($basis->snapshotWork[$nodeId]);
+                $basis->snapshotWork[$nodeId] = $work;
+            }
+        } finally {
+            $basis->applyingSnapshots = false;
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current placement term
+     * @param PeerNodeSession $held Exact source supplying the proven restart
+     * @param string $agentId Address whose operator deadline may be released
+     * @throws EventLoopException When a stop or placement deadline cannot be armed
+     * @throws InvalidFormatException When an awaited restart cannot report its result
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function applyHostedRestart(HostedPlacementBasis $basis, PeerNodeSession $held, string $agentId): void
+    {
+        $record = $this->registry->get($agentId);
+        if ($record?->nodeId === $held->nodeId && $this->isRestartAssignment($record) && !$this->hostedRecoveryHolds($basis, $agentId)) {
+            $this->applyHostedAddress($basis, $agentId);
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Previously applied addressed evidence
+     * @param HostedSnapshotApplication $work Exact source and preceding full picture
+     * @param HostedAgentsPicture $picture Latest continuous picture still covering this address
+     * @param string $agentId Address whose old hosted instance may have disappeared
+     * @throws EventLoopException When a stop or placement deadline cannot be armed
+     * @throws InvalidFormatException When an awaited restart cannot report its result
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     */
+    private function observeHostedSnapshotAbsence(
+        HostedPlacementBasis $basis, HostedSnapshotApplication $work, HostedAgentsPicture $picture, string $agentId,
+    ): void {
+        if (isset($work->picture->entriesByOrderKey()[$agentId]) || isset($picture->entriesByOrderKey()[$agentId])) {
+            return;
+        }
+        $indexed = $basis->indexedEntry($work->source, $agentId);
+        $entry = $work->previous?->entriesByOrderKey()[$agentId] ?? $indexed;
+        if ($indexed !== null && $indexed !== $entry) {
+            $record = $this->registry->get($agentId);
+            if ($record?->nodeId === $work->source->nodeId
+                && ($indexed->placementId?->equals($record->placementId) ?? $record->placementId === null)) {
+                $entry = $indexed;
+            }
+        }
+        if ($entry === null) {
+            return;
+        }
+        if ($entry->placementId !== null) {
+            $key = new HostedAgentFailureKey($entry->agentType, $entry->agentIndex, $entry->placementId);
+            if (isset($work->picture->failuresByAddress()[$agentId][$key->orderKey()])
+                || isset($picture->failuresByAddress()[$agentId][$key->orderKey()])) {
+                return;
+            }
+        }
+        $this->observeIdleHostedRemoval($work->source->nodeId, new HostedAgentRemoval($entry->agentType, $entry->agentIndex, $entry->placementId));
+    }
+
+    /**
+     * @param string $nodeId Host of the exact failed order
+     * @param HostedAgentFailure $failure Terminal fact from its numbered hosted copy
+     * @param bool $liveSource Whether that copy can still supply independent positive worker proof
+     * @throws EventLoopException When the diagnosis cannot arm or cancel placement work
+     * @throws InvalidFormatException When a tracked delivery cannot be addressed
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
+     */
+    private function applyHostedFailure(string $nodeId, HostedAgentFailure $failure, bool $liveSource): void
+    {
+        $key = $failure->key;
+        if ($failure->authorityTerm !== $this->leaderTerm || !$this->ownsLocalPlacementAuthority()) {
+            return;
+        }
+        if ($failure->workerStarted && $liveSource) {
+            $this->observeHostedRollbackWorker($key->agentKey(), $nodeId, $key->placementId, true);
+        }
+        $this->applyAgentStatus($nodeId, PeerAgentStatusDTO::failed(
+            $key->agentType, $key->agentIndex, $failure->reason, placementId: $key->placementId, authorityTerm: $failure->authorityTerm,
+        ));
+    }
+
+    /**
+     * Folds an exact worker observation into the older reservation an outstanding Place may restore.
+     *
+     * @param string $agentId Address whose newer attempt can still roll back
+     * @param string $nodeId Host supplying proof for the previous reservation
+     * @param PlacementId $order Exact previously admitted order
+     * @param bool $workerStarted Latest proof of the worker for that order
+     */
+    private function observeHostedRollbackWorker(string $agentId, string $nodeId, PlacementId $order, bool $workerStarted): void
+    {
+        $submission = $this->pendingPeerPlacements[$agentId] ?? null;
+        $previous = $submission?->previous;
+        if ($previous?->nodeId === $nodeId && $previous->state->hostsAgent() && $order->equals($previous->placementId)
+            && $this->ownsPendingPeerPlacement($submission)) {
+            if ($workerStarted || $previous->workerStarted) {
+                $submission->previousConfirmedIndependently = true;
+                if ($previous->state === PlacementState::Placing || $previous->workerStarted !== $workerStarted) {
+                    $submission->previous = new PlacementRecord($previous->agentType, $previous->agentIndex, $nodeId, PlacementState::Started,
+                        placementId: $order, workerStarted: $workerStarted);
+                }
+            }
+            return;
+        }
+        $restored = $this->restoredPeerPlacements[$agentId] ?? null;
+        $record = $this->registry->get($agentId);
+        if ($restored !== null && !isset($restored[self::ROLLBACK_AWAITS_REPORT]) && $record?->nodeId === $nodeId
+            && $record->state->hostsAgent() && $order->equals($record->placementId) && ($workerStarted || $record->workerStarted)) {
+            $this->restoredPeerPlacements[$agentId][1] = null;
+        }
+    }
+
+    /**
+     * @param string $nodeId Host withdrawing its local execution
+     * @param HostedAgentRemoval $removal Versioned removal of that specific execution
+     * @throws EventLoopException When a stop or placement deadline cannot be armed
+     * @throws InvalidFormatException When an awaited restart cannot report its result
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     */
+    private function observeIdleHostedRemoval(string $nodeId, HostedAgentRemoval $removal): void
+    {
+        $agentId = $this->agentId($removal->agentType, $removal->agentIndex);
+        $record = $this->registry->get($agentId);
+        if (isset($this->peerStops[$agentId]) || ($record?->placementId === null && $removal->placementId !== null)) {
+            return;
+        }
+        $this->applyAgentStatus($nodeId, PeerAgentStatusDTO::stopped(
+            $removal->agentType, $removal->agentIndex, $removal->placementId,
+            $removal->placementId === null ? null : $this->leaderTerm,
+        ));
+    }
+
+    /** Retains only the addresses whose former peer hosts this authority already excluded. */
+    private function rememberHostedAuthority(): void
+    {
+        if ($this->hostedPlacement !== null && !$this->buildingHostedPlacement) {
+            $this->previousLocalAdmissions = $this->hostedPlacement->localAdmissions;
+            $this->previousHostedTerm = $this->leaderTerm;
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis New term's exclusive admission basis
+     * @param float $now Election time used for existing departure and Retry deadlines
+     * @throws EventLoopException When a placement deadline cannot be registered
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function beginHostedPlacement(HostedPlacementBasis $basis, float $now): void
+    {
+        $snapshot = $this->retainedSnapshot;
+        if ($snapshot !== null && ($snapshot->term > $this->leaderTerm
+            || ($snapshot->term === $this->leaderTerm && $snapshot->leaderNodeId !== $this->selfNodeId))) {
+            $snapshot = null;
+        }
+        $basis->acceptRoster($this->selfNodeId, $this->mesh->onlineNodeIds());
+        foreach (($this->hostedPlacementSources)() as $held) {
+            if ($held === null || $held->announcedLeave || $held->session->endReason() !== null) {
+                continue;
+            }
+            $basis->possibleHosts[$held->nodeId] = true;
+            $picture = $held->placementTopic(PeerTopicName::HostedAgents)?->freshPicture();
+            if ($picture instanceof HostedAgentsPicture) {
+                $this->stageHostedSnapshot($basis, $held, $picture, null, true);
+                $donor = $picture->recoverySnapshot;
+                if ($donor !== null && ($donor->term < $this->leaderTerm
+                    || ($donor->term === $this->leaderTerm && $donor->leaderNodeId === $this->selfNodeId))
+                    && $this->snapshotAdvances($donor, $snapshot)) {
+                    $snapshot = $donor;
+                }
+            }
+        }
+        foreach ($this->offlineDepartures as $nodeId => $departure) {
+            $deadline = $departure->since + $this->failoverGraceSec;
+            if ($nodeId !== $this->selfNodeId && $deadline > $now) {
+                $basis->possibleHosts[$nodeId] = true;
+                $this->armTimer(PlacementDuty::HostedDeparture, (string)$nodeId, $deadline);
+            }
+        }
+
+        if ($snapshot !== null) {
+            $this->retainHostedDonor($snapshot);
+            $this->offerHostedRecovery($basis, $snapshot);
+        }
+        $basis->orders += $basis->localAdmissions;
+        $generation = $this->authorityGeneration;
+        $binding = $this->bindingGeneration;
+        $this->advanceHostedRecovery($basis, $now);
+        $this->advanceHostedSnapshots($basis, $generation, $binding);
+        foreach ($this->hostedFacts as $agentId => $record) {
+            $basis->queueReadyAddress((string)$agentId);
+        }
+        foreach (array_slice($basis->ready, 0, self::SCHEDULING_PORTION_SIZE, true) as $agentId => $ready) {
+            if ($this->hostedPlacement !== $basis) {
+                return;
+            }
+            // Install the election's positive facts before any new Place can use this basis.
+            if (!$this->hostedRecoveryHolds($basis, (string)$agentId)) {
+                $this->applyHostedAddress($basis, (string)$agentId);
+            }
+        }
+        if ($this->hostedPlacement !== $basis) {
+            return;
+        }
+        $this->buildingHostedPlacement = false;
+        $this->markPlacementReady();
+    }
+
+    /** @param PlacementSnapshot $snapshot Complete foundation confirmed and retained by a peer */
+    private function retainHostedDonor(PlacementSnapshot $snapshot): void
+    {
+        if ($this->snapshotAdvances($snapshot, $this->retainedSnapshot)) {
+            $this->retainedSnapshot = $snapshot;
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term's historical import
+     * @param PlacementSnapshot $snapshot Latest complete version offered by a usable source
+     */
+    private function offerHostedRecovery(HostedPlacementBasis $basis, PlacementSnapshot $snapshot): void
+    {
+        $original = $this->publishedOriginal?->placementSnapshot;
+        if (!$this->snapshotAdvances($snapshot, $basis->recovery)
+            || ($original !== null && $snapshot->term === $original->term && !$this->snapshotAdvances($snapshot, $original))
+            || ($snapshot->term === $this->leaderTerm && $snapshot->leaderNodeId !== $this->selfNodeId)) {
+            return;
+        }
+        $basis->recovery = $snapshot;
+        $basis->recoveryChecked = [];
+        $basis->recoveryWork = (static function () use ($basis, $snapshot): Generator {
+            foreach ($snapshot->records as $record) {
+                yield $record->agentId();
+            }
+            foreach ($basis->historicalRecords as $agentId => $record) {
+                if ($snapshot->record($agentId) === null) {
+                    yield $agentId;
+                }
+            }
+        })();
+        if ($snapshot->term === $this->leaderTerm) {
+            $this->observePlacementId($snapshot->lastIssuedOrder());
+            $this->snapshotRevisionOffset = max($this->snapshotRevisionOffset, $snapshot->revision + 1 - $this->registry->revision());
+            $this->publishedViewRevision = null;
+        }
+        $this->markPlacementReady();
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Exact term receiving this recovery
+     * @param float $now Guarded placement time
+     * @throws EventLoopException When an inherited Retry or Stop cannot be scheduled
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     */
+    private function advanceHostedRecovery(HostedPlacementBasis $basis, float $now): void
+    {
+        $work = $basis->recoveryWork;
+        if ($work === null) {
+            return;
+        }
+        $snapshot = $basis->recovery;
+        $generation = $this->authorityGeneration;
+        $binding = $this->bindingGeneration;
+        for ($remaining = self::SCHEDULING_PORTION_SIZE; $remaining > 0 && $work->valid(); --$remaining) {
+            $agentId = $work->current();
+            $pending = $this->pendingPeerPlacements[$agentId] ?? null;
+            if ($pending !== null && !$pending->admitted && $this->hostedPlacementHolds($pending->selection)) {
+                $this->withdrawUnadmittedHostedPlace($pending, $pending->selection);
+            }
+            if ($this->hostedPlacement !== $basis || $basis->recovery !== $snapshot || !$this->isCurrentPass($generation, $binding)) {
+                return;
+            }
+            $this->inheritHostedPlacementRecord($basis, $agentId, $snapshot->record($agentId), $snapshot->term, $now);
+            if ($this->hostedPlacement !== $basis || $basis->recovery !== $snapshot || !$this->isCurrentPass($generation, $binding)) {
+                return;
+            }
+            $basis->recoveryChecked[$agentId] = true;
+            $basis->queueReadyAddress($agentId);
+            $work->next();
+        }
+        if (!$work->valid()) {
+            $basis->recoveryWork = null;
+            $basis->recoveryChecked = [];
+        }
+    }
+
+    /**
+     * Seeds one address from confirmed history. The held assignment supplies isolation duties
+     * until a live author supplies proof, and a terminal or later decision retains precedence.
+     *
+     * @param HostedPlacementBasis $basis Exact term whose historical entries can still be changed
+     * @param string $agentId Address affected by the new complete foundation
+     * @param ?PlacementRecord $record Historical decision, absent when the donor's full copy removes it
+     * @param int $term Authority term of the confirmed historical decision
+     * @param float $now Time used for a newly inherited Retry
+     * @throws EventLoopException When a placement deadline cannot be registered
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     */
+    private function inheritHostedPlacementRecord(HostedPlacementBasis $basis, string $agentId, ?PlacementRecord $record, int $term, float $now): void
+    {
+        $existing = $this->registry->get($agentId);
+        $historical = $basis->historicalRecords[$agentId] ?? null;
+        $order = $record?->placementId;
+        $this->observePlacementId($order);
+        if (isset($this->placementAttempts[$agentId]) || isset($this->pendingPeerPlacements[$agentId])
+            || isset($this->peerStops[$agentId]) || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId])) {
+            return;
+        }
+        if ($record?->state === PlacementState::Stopped && $order !== null && $existing?->state->hostsAgent()
+            && ($record->nodeId === null || $record->nodeId === $existing->nodeId)
+            && ($basis->inherited[$agentId] ?? null) === $existing && $order->equals($existing->placementId)
+            && $this->hasExactHostedFact($basis, $existing)) {
+            $this->inheritCancellation($record, $existing);
+            return;
+        }
+        if ($historical?->state->hostsAgent() && $this->hasExactHostedFact($basis, $historical)) {
+            unset($basis->historicalRecords[$agentId]);
+            return;
+        }
+        $known = $basis->orders[$agentId] ?? null;
+        if ($existing !== $historical || ($known !== null && !$known->equals($historical?->placementId))
+            || $this->hasNewerHostedOrder($basis, $agentId, $order, $term)) {
+            return;
+        }
+
+        if ($record === null || ($record->state === PlacementState::Refused && $term < $this->leaderTerm)) {
+            if ($historical !== null) {
+                $this->clearHistoricalPlacement($agentId);
+                $this->registry->forget($agentId);
+            }
+            return;
+        }
+        if ($record->state->hostsAgent() && $historical?->state === PlacementState::Unplaced
+            && $order !== null && $order->equals($historical->placementId)) {
+            return;
+        }
+        if ($record->state->hostsAgent()) {
+            $record = $record->withState(PlacementState::Placing);
+        }
+        if ($historical?->sameAs($record)) {
+            return;
+        }
+        if ($historical !== null) {
+            $this->clearHistoricalPlacement($agentId);
+        }
+        if ($record->state->hostsAgent()) {
+            $basis->inherit($agentId, $record);
+        }
+        $basis->historicalRecords[$agentId] = $record;
+        $this->registry->put($record);
+        if ($record->state->hostsAgent()) {
+            $this->armFailover($agentId, $record->nodeId);
+        } elseif ($this->isWaiting($record)) {
+            $this->recoverWaitingPlacement($record, $now);
+        } elseif ($record->state === PlacementState::Stopped && $record->nodeId === $this->selfNodeId
+            && $order !== null && $order->equals($this->hostedFacts[$agentId]->placementId ?? null)) {
+            $this->revokeOnNode(
+                $record->agentType, $record->agentIndex, $record->nodeId, $this->localCancellationCompleted($agentId),
+            );
+        } elseif ($record->state === PlacementState::Stopped && $record->nodeId !== null
+            && $order !== null && $order->equals($basis->entry($agentId, $record->nodeId)?->placementId)) {
+            $this->revokePeerPlacement($record->agentType, $record->agentIndex, $record->nodeId);
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose historical row is being replaced or removed
+     */
+    private function clearHistoricalPlacement(string $agentId): void
+    {
+        unset($this->retryAt[$agentId], $this->retryTriggers[$agentId], $this->lastPlacementRefusals[$agentId], $this->failoverDeadlines[$agentId]);
+        $this->cancelTimer(PlacementDuty::Retry, $agentId);
+        $this->cancelTimer(PlacementDuty::Failover, $agentId);
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Exact hosted copies in this term
+     * @param PlacementRecord $record Reservation whose order might still be held
+     * @return bool Whether a usable local or peer fact names that exact reservation, including before worker proof
+     */
+    private function hasExactHostedFact(HostedPlacementBasis $basis, PlacementRecord $record): bool
+    {
+        $host = $record->nodeId;
+        if ($host === null || isset($this->offlineDepartures[$host])) {
+            return false;
+        }
+        $agentId = $record->agentId();
+        $fact = $host === $this->selfNodeId ? ($this->hostedFacts[$agentId] ?? null) : $basis->entry($agentId, $host);
+        return $fact !== null && ($fact->placementId?->equals($record->placementId) ?? $record->placementId === null);
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Exact copies available for this authority
+     * @param string $agentId Address under historical import
+     * @param ?PlacementId $order Order retained in the historical record
+     * @param int $term Term of the confirmed history carrying that record
+     * @return bool Whether a usable live fact already supersedes that decision
+     */
+    private function hasNewerHostedOrder(HostedPlacementBasis $basis, string $agentId, ?PlacementId $order, int $term): bool
+    {
+        $own = isset($this->hostedStops[$agentId]) ? null : ($this->hostedFacts[$agentId]->placementId ?? null);
+        if ($own !== null && $own->term <= $this->leaderTerm && ($order?->precedes($own) ?? $term <= $own->term)) {
+            return true;
+        }
+        foreach ($basis->sources($agentId) as $nodeId => $reported) {
+            $live = isset($this->offlineDepartures[$nodeId]) ? null : $basis->entry($agentId, (string)$nodeId)?->placementId;
+            if ($live !== null && $live->term <= $this->leaderTerm && ($order?->precedes($live) ?? $term <= $live->term)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term
+     * @param string $agentId Address whose usable evidence or history changed
+     * @throws EventLoopException When an addressed stop or replacement deadline cannot be registered
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function applyHostedAddress(HostedPlacementBasis $basis, string $agentId): void
+    {
+        if ($this->hostedPlacement !== $basis || !$this->ownsLocalPlacementAuthority()) {
+            return;
+        }
+        foreach ($this->cleanupStops[$agentId] ?? [] as $nodeId => $stop) {
+            if ($basis->picture((string)$nodeId, $agentId) !== null) {
+                $entry = $basis->entry($agentId, (string)$nodeId);
+                if ($entry === null || !$stop->matches($entry->placementId)) {
+                    $this->forgetCleanupStop($agentId, (string)$nodeId);
+                }
+            }
+        }
+        $own = $this->hostedFacts[$agentId] ?? null;
+        if ($own !== null && !$this->hasPendingLocalStop($agentId) && !isset($this->hostedStops[$agentId])) {
+            $this->applyHostedEntry($basis, $agentId, $this->selfNodeId, self::hostedEntry($own));
+        }
+        foreach ($basis->sources($agentId) as $nodeId => $reported) {
+            if ($this->hostedPlacement !== $basis) {
+                return;
+            }
+            if (!isset($this->offlineDepartures[$nodeId]) && ($entry = $basis->entry($agentId, (string)$nodeId)) !== null) {
+                $this->applyHostedEntry($basis, $agentId, (string)$nodeId, $entry);
+            }
+        }
+        $record = $this->registry->get($agentId);
+        if ($this->hostedPlacement !== $basis || $record?->nodeId === null || isset($this->peerStops[$agentId])) {
+            return;
+        }
+        $active = $record->state->hostsAgent() && ($basis->inherited[$agentId] ?? null) === $record;
+        $historical = ($basis->historicalRecords[$agentId] ?? null) === $record;
+        $canceled = $record->state === PlacementState::Stopped && $record->placementId === null && $historical;
+        if (!$active && !$canceled) {
+            return;
+        }
+        $host = $record->nodeId;
+        $source = $basis->source($host, $agentId);
+        if ($active && $historical && $source !== null && !isset($this->offlineDepartures[$host]) && $record->placementId !== null) {
+            // The failure may have arrived before the donor supplied its exact reservation.
+            $key = new HostedAgentFailureKey($record->agentType, $record->agentIndex, $record->placementId);
+            $fact = $basis->picture($host, $agentId)?->failuresByAddress()[$agentId][$key->orderKey()] ?? null;
+            if ($fact !== null) {
+                $this->applyHostedFailure($host, $fact, true);
+                if ($this->hostedPlacement !== $basis || $basis->source($host, $agentId) !== $source
+                    || $this->registry->get($agentId) !== $record || isset($this->peerStops[$agentId])) {
+                    return;
+                }
+            }
+        }
+        $remaining = $basis->entry($agentId, $host);
+        $missingAfterRejoin = $source !== null && $this->isCoveredByHostedRejoin($source, $record)
+            && ($remaining === null || ($record->placementId !== null && ($remaining->placementId === null
+                || $remaining->placementId->precedes($record->placementId))));
+        $absent = $host === $this->selfNodeId
+            ? !isset($this->hostedFacts[$agentId]) && !isset($this->hostedStops[$agentId]) && !$this->hasPendingLocalStop($agentId)
+            : !isset($this->offlineDepartures[$host]) && ($missingAfterRejoin || $historical
+                && (($source !== null && $remaining === null) || ($basis->rosterKnown && !isset($basis->possibleHosts[$host]))));
+        if ($absent && $active && !$historical && $source !== null) {
+            $pending = $this->pendingPeerPlacements[$agentId] ?? null;
+            if ($remaining !== null && $pending?->previous?->placementId?->equals($remaining->placementId)) {
+                return;
+            }
+            $failure = null;
+            $retired = null;
+            $release = $this->registry->capacityReleaseRevision() + 1;
+            $through = $this->dirtySequence;
+            if ($this->isRestartAssignment($record)) {
+                $retired = $this->loseRestartAssignment($record, $remaining, reconciling: true, replyFailure: $failure);
+            } elseif ($remaining !== null) {
+                $retired = $this->holdForReportedStop($record, $remaining->placementId);
+            }
+            if ($retired !== null) {
+                $selection = $this->placementSelection($agentId);
+                if ($selection->record !== $retired || $basis->source($host, $agentId) !== $source || $this->hostedPlacement !== $basis) {
+                    if ($failure !== null) {
+                        throw $failure;
+                    }
+                    return;
+                }
+                if ($retired->state === PlacementState::Stopped) {
+                    $this->revokePeerPlacement($retired->agentType, $retired->agentIndex, $host);
+                    if ($failure !== null) {
+                        throw $failure;
+                    }
+                    return;
+                }
+            } else {
+                $selection = $this->forgetPlacementForContinuation($agentId);
+                if (isset($basis->named[$agentId])) {
+                    return;
+                }
+            }
+            $binding = $selection->binding;
+            $selection->continuation = fn (): bool => $this->hostedPlacement === $basis && $basis->source($host, $agentId) === $source
+                && $this->bindingGeneration === $binding;
+            try {
+                $this->replaceMissingPlacement($record, $selection);
+            } catch (EventLoopPollException $raised) {
+                throw $raised;
+            } catch (Throwable $raised) {
+                $failure ??= $raised;
+            } finally {
+                $waiting = $this->registry->get($agentId);
+                if ($this->hostedPlacement === $basis && $waiting?->state === PlacementState::Unplaced) {
+                    $this->rejoinReleaseRevisions[$waiting] = [$release, $through];
+                }
+            }
+            if ($failure !== null) {
+                throw $failure;
+            }
+        } elseif ($absent && !isset($this->restartsElsewhere[$agentId])) {
+            $retired = $canceled
+                ? new PlacementRecord($record->agentType, $record->agentIndex, null, PlacementState::Stopped, placementId: $record->placementId)
+                : $record->withState(PlacementState::Unplaced);
+            if (($basis->historicalRecords[$agentId] ?? null) === $record) {
+                $basis->historicalRecords[$agentId] = $retired;
+            }
+            $this->registry->put($retired);
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term of the observing leader
+     * @param string $agentId Address in the source picture
+     * @param string $nodeId Author of the live fact
+     * @param PeerPlacedAgentEntry $entry Exact local reservation and worker proof
+     * @throws EventLoopException When adoption completes a restart or schedules a stop
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function applyHostedEntry(HostedPlacementBasis $basis, string $agentId, string $nodeId, PeerPlacedAgentEntry $entry): void
+    {
+        $order = $entry->placementId;
+        if (($order !== null && $order->term > $this->leaderTerm) || !$this->ownsLocalPlacementAuthority()) {
+            return;
+        }
+        $this->observePlacementId($order);
+        $current = $this->registry->get($agentId);
+        $known = $basis->orders[$agentId] ?? null;
+        $localAdmission = $basis->localAdmissions[$agentId] ?? null;
+        $matches = $current?->nodeId === $nodeId && ($order?->equals($current->placementId) ?? $current->placementId === null);
+        if ($matches && $current->state->hostsAgent()) {
+            $this->forgetCleanupStop($agentId, $nodeId);
+        }
+        $inherited = $current !== null && ($basis->inherited[$agentId] ?? null) === $current;
+        $mayAdvance = $nodeId === $this->selfNodeId && $localAdmission?->equals($order)
+            || ($inherited && ($order !== null ? $known?->precedes($order)
+                : $current->placementId === null && !$this->hasExactHostedFact($basis, $current)));
+        if ($current?->state === PlacementState::Refused && $current->nodeId === $nodeId && $nodeId !== $this->selfNodeId
+            && ($matches || ($current->placementId === null && $order !== null
+                && AgentRegistry::placement(Hilos::appClass()::AGENTS[$entry->agentType] ?? null) === AgentPlacement::POLICY))) {
+            if (!$matches) {
+                $current = new PlacementRecord($entry->agentType, $entry->agentIndex, $nodeId, PlacementState::Refused, placementId: $order);
+                $this->registry->put($current);
+            }
+            $source = $basis->source($nodeId, $agentId);
+            if ($source !== null && $this->hostedPlacement === $basis && $this->ownsLocalPlacementAuthority()
+                && $this->registry->get($agentId) === $current && !isset($this->peerStops[$agentId])) {
+                $this->revokePeerPlacement($entry->agentType, $entry->agentIndex, $nodeId,
+                    sendRefusedStop: $this->hostedRefusalRoute?->__invoke($source), dependsOnRefusal: true);
+            }
+            return;
+        }
+        if ($current?->state === PlacementState::Stopped && $matches && ($basis->historicalRecords[$agentId] ?? null) === $current) {
+            if (!isset($this->peerStops[$agentId]) && !$this->hasPendingLocalStop($agentId)) {
+                $complete = $nodeId === $this->selfNodeId ? $this->localCancellationCompleted($agentId) : null;
+                $this->revokeOnNode($current->agentType, $current->agentIndex, $nodeId, $complete);
+            }
+            return;
+        }
+        if ($current?->state === PlacementState::Stopped || $current?->state === PlacementState::Refused
+            || ($current?->placementId !== null && ($current->state === PlacementState::Failed
+                || ($current->state === PlacementState::Unplaced && $current->reason !== null)))) {
+            $unmanagedRefusal = $current->state === PlacementState::Refused && $current->placementId === null && $order === null;
+            if (($basis->historicalRecords[$agentId] ?? null) === $current && !$matches && !$unmanagedRefusal
+                && !($current->nodeId === null && $current->state === PlacementState::Stopped && $current->placementId?->equals($order))) {
+                return;
+            }
+            if (!$matches || !isset($this->peerStops[$agentId])) {
+                if ($nodeId !== $this->selfNodeId) {
+                    $this->stopStrayHostedEntry($nodeId, $entry);
+                } elseif ($this->hosted[$agentId] ?? null) {
+                    $this->revokeLocalPlacement($entry->agentType, $entry->agentIndex, $order);
+                }
+            }
+            return;
+        }
+        if (isset($this->peerStops[$agentId])) {
+            return;
+        }
+        if (!$matches && !$mayAdvance && ($known !== null || $current?->state->hostsAgent())) {
+            if ($nodeId !== $this->selfNodeId && $current?->state->hostsAgent() && $current->nodeId !== $nodeId) {
+                $this->stopStrayHostedEntry($nodeId, $entry);
+            }
+            return;
+        }
+        if (!$matches && $current !== null && !$inherited && $current->placementId !== null) {
+            return;
+        }
+
+        $source = $basis->source($nodeId, $agentId);
+        $rejoined = $matches && $source !== null && $this->isCoveredByHostedRejoin($source, $current);
+        $restartRejoin = $rejoined && $this->isRestartAssignment($current) ? $this->restartsElsewhere[$agentId]['rejoin'] : null;
+        $workerStarted = $entry->workerStarted || $restartRejoin?->workerStarted === true;
+        $state = $workerStarted ? PlacementState::Started : ($entry->state ?? PlacementState::Placing);
+        $record = new PlacementRecord(
+            $entry->agentType, $entry->agentIndex, $nodeId, $state, placementId: $order, workerStarted: $workerStarted,
+        );
+        if ($rejoined) {
+            unset($this->restoredPeerPlacements[$agentId][self::ROLLBACK_AWAITS_REPORT]);
+            if ($restartRejoin !== null) {
+                unset($this->pendingPeerPlacements[$agentId]);
+                $this->restartsElsewhere[$agentId]['rejoin'] = null;
+            }
+        }
+        if ($current?->sameAs($record)) {
+            unset($basis->historicalRecords[$agentId]);
+            if ($restartRejoin !== null && $workerStarted) {
+                $this->finishRestartAssignment($current);
+            }
+            if (($rejoined || ($basis->inherited[$agentId] ?? null) === $current) && $state === PlacementState::Started
+                && $this->registry->get($agentId) === $current && $this->hostedPlacement === $basis && $basis->source($nodeId, $agentId) === $source
+                && $this->hasLiveHostedPlacement($current)) {
+                $this->answerPlacementAskers(
+                    $agentId, PeerPlacementVerdictDTO::placed($entry->agentType, $entry->agentIndex, $nodeId), livePlacement: $current,
+                );
+            }
+            return;
+        }
+        if ($nodeId !== $this->selfNodeId) {
+            unset($basis->localAdmissions[$agentId]);
+        }
+        if ($inherited || !$matches || !isset($this->placementAttempts[$agentId]) || $nodeId !== $this->selfNodeId) {
+            $basis->inherit($agentId, $record);
+        }
+        $this->registry->put($record);
+        if ($state === PlacementState::Started && $this->hostedPlacement === $basis && $this->registry->get($agentId) === $record
+            && ($nodeId === $this->selfNodeId || $basis->source($nodeId, $agentId) === $source && $this->hasExactHostedFact($basis, $record))) {
+            $this->placementStarted($agentId, $nodeId);
+            unset($this->lastPlacementRefusals[$agentId]);
+            if ($record->workerStarted && $this->isRestartAssignment($record)) {
+                $this->finishRestartAssignment($record);
+            }
+            if ($this->hostedPlacement === $basis && $this->registry->get($agentId) === $record && $this->hasLiveHostedPlacement($record)) {
+                $this->answerPlacementAskers(
+                    $agentId, PeerPlacementVerdictDTO::placed($record->agentType, $record->agentIndex, $nodeId), livePlacement: $record,
+                );
+            }
+        }
+    }
+
+    /**
+     * @param string $nodeId Different host whose copy is still present
+     * @param PeerPlacedAgentEntry $entry Stray reservation to stop
+     */
+    private function stopStrayHostedEntry(string $nodeId, PeerPlacedAgentEntry $entry): void
+    {
+        $source = $this->hostedPlacement?->source($nodeId, $this->agentId($entry->agentType, $entry->agentIndex));
+        if ($source !== null) {
+            $this->sendStop($nodeId, $entry->agentType, $entry->agentIndex, $entry->placementId, $source);
+        }
+    }
+
+    /**
+     * @param PlacementRecord $record Assignment the report accounted for and the leader has retired
+     * @param PlacementSelection $selection Expected basis left by the retirement
+     * @throws EventLoopException When placement of the replacement cannot arm a deadline
+     */
+    private function replaceMissingPlacement(PlacementRecord $record, PlacementSelection $selection): void
+    {
+        if (!$this->isLeader || !$this->ownsPlacementSelection($selection)) {
+            return;
+        }
+        $failure = null;
+        try {
+            $this->placeOnBestFitNode($record->agentType, $record->agentIndex, selection: $selection);
+        } catch (PlacementRetryRegistrationException $registration) {
+            if ($registration->selection->agentId !== $selection->agentId) {
+                throw $registration;
+            }
+            if (!$this->ownsPlacementSelection($selection)
+                || !$this->ownsRetryRegistration($registration->selection, $registration->timer)) {
+                return;
+            }
+            if ($registration->attemptFailure instanceof EventLoopException) {
+                throw $registration->attemptFailure;
+            }
+        } catch (EventLoopException $e) {
+            throw $e;
+        } catch (Throwable $e) {
+            Logger::warning("Hosted reconciliation of '{$selection->agentId}' could not re-place: {$e->getMessage()}");
+            $failure = $this->failedAttempt($record->agentType, $record->agentIndex, $e);
+        }
+
+        if (!$this->ownsPlacementSelection($selection)) {
+            return;
+        }
+        $result = $selection->record;
+        if ($selection->issued !== null) {
+            if ($result !== null && $this->isWaiting($result)) {
+                $this->answerPlacementDiagnosis($result);
+            }
+            return;
+        }
+
+        $failure = $selection->diagnosis ?? $failure;
+        if ($failure !== null && ($result === null || $this->isWaiting($result))) {
+            $this->degrade($record, $failure, $selection);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $source Source of a fresh complete hosted picture
+     * @param PlacementRecord $record Reservation the picture may reconcile
+     * @return bool Whether the order already existed on the departed session when this generation opened
+     */
+    private function isCoveredByHostedRejoin(PeerNodeSession $source, PlacementRecord $record): bool
+    {
+        $cutoff = $this->hostedStopSessions[$source->nodeId] ?? null;
+        $order = $record->placementId;
+        return $cutoff !== null && $cutoff->session->get() === $source && $cutoff->previousSession !== null
+            && $source->announcedLeaves === 0 && $this->isCurrentPass($cutoff->generation) && $this->leaderTerm === $cutoff->term
+            && ($order === null || $order->leaderNodeId !== $this->selfNodeId || $order->term !== $cutoff->term
+                || $order->sequence <= $cutoff->placementSequence);
+    }
+
+    /**
+     * @param PlacementRecord $record Reservation whose provenance matters to routing
+     * @return bool Whether a registry reader can use it as an address or worker proof
+     */
+    private function hasLiveHostedPlacement(PlacementRecord $record): bool
+    {
+        $agentId = $record->agentId();
+        $basis = $this->hostedPlacement;
+        $host = $record->nodeId;
+        if ($basis !== null && $host === $this->selfNodeId
+            && ($this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]))) {
+            return false;
+        }
+        if ($basis === null || ($basis->inherited[$agentId] ?? null) !== $record) {
+            return true;
+        }
+        if ($host === $this->selfNodeId) {
+            $own = $this->hostedFacts[$agentId] ?? null;
+            return $own !== null && ($own->placementId?->equals($record->placementId) ?? $record->placementId === null)
+                && $own->state === $record->state && $own->workerStarted === $record->workerStarted;
+        }
+        $entry = isset($this->offlineDepartures[$host]) ? null : $basis->entry($agentId, $host);
+        return $entry !== null && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
+            && ($entry->workerStarted ? PlacementState::Started : ($entry->state ?? PlacementState::Placing)) === $record->state
+            && $entry->workerStarted === $record->workerStarted;
+    }
+
+    /**
+     * @param PlacementSelection $selection Demand, authority and exact registry basis
+     * @return bool Whether an address is held, or this selection lost its right to issue
+     * @throws EventLoopException When rechecking the operation restores a departure deadline
+     */
+    private function hostedPlacementHolds(PlacementSelection $selection): bool
+    {
+        if ($this->hostedAgentsTopic === null) {
+            return false;
+        }
+        $basis = $this->hostedPlacement;
+        if ($basis === null || !$this->ownsLocalPlacementAuthority() || !$this->continuesPlacementSelection($selection)
+            || ($selection->hostedDemand !== null && !($selection->hostedDemand)())) {
+            return true;
+        }
+
+        $agentId = $selection->agentId;
+        $nodes = [];
+        $held = $this->buildingHostedPlacement || $this->hostedRecoveryHolds($basis, $agentId)
+            || (!$basis->rosterKnown && !isset($basis->localAdmissions[$agentId]))
+            || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]);
+        $own = $this->hostedFacts[$agentId] ?? null;
+        if ($own !== null && $selection->issued !== $own && $selection->record !== $own
+            && !($selection->record?->nodeId === $this->selfNodeId && $this->hasLiveHostedPlacement($selection->record))) {
+            $held = true;
+        }
+        $possibleHosts = isset($basis->localAdmissions[$agentId])
+            ? $basis->sources($agentId) + $basis->pendingSources($agentId)
+            : $basis->possibleHosts + $basis->sources($agentId);
+        $old = $basis->inherited[$agentId] ?? null;
+        if ($old?->nodeId !== null && $old->nodeId !== $this->selfNodeId) {
+            $possibleHosts[$old->nodeId] = true;
+        }
+        // A newly received absence first retires the imported reservation in the addressed pass.
+        // Expired isolation owns its continuation separately in Failover.
+        if ($old !== null && $selection->record === $old && !$this->hasLiveHostedPlacement($old)
+            && !isset($this->offlineDepartures[$old->nodeId]) && isset($basis->ready[$agentId])) {
+            $held = true;
+        }
+        foreach ($possibleHosts as $nodeId => $possible) {
+            $picture = $basis->picture((string)$nodeId, $agentId);
+            $entry = $basis->entry($agentId, (string)$nodeId);
+            $record = $selection->record;
+            $previous = $selection->previousHostedRecord;
+            if ($record === $selection->issued && $previous?->nodeId === $record?->nodeId) {
+                $record = $previous;
+            }
+            if (isset($this->offlineDepartures[$nodeId])) {
+                if ($selection->failover?->nodeId === (string)$nodeId
+                    && $selection->failover->departure === $this->offlineDepartures[$nodeId]) {
+                    continue;
+                }
+                if (isset($this->timers[PlacementDuty::HostedDeparture->value][$nodeId])
+                    || ($old?->nodeId === (string)$nodeId && isset($this->failoverDeadlines[$agentId])
+                        && $selection->failover === null)) {
+                    $nodes[$nodeId] = true;
+                }
+            } elseif ($picture === null || ($entry !== null && !($record?->nodeId === (string)$nodeId
+                && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
+                && $this->hasLiveHostedPlacement($record)))) {
+                $nodes[$nodeId] = true;
+            }
+        }
+        if (isset($this->peerStops[$agentId]) && $this->peerStops[$agentId]->matches($selection->record)) {
+            $held = true;
+        }
+        if (!$held && $nodes === []) {
+            return false;
+        }
+        if ($selection->resumeHostedPlacement !== null) {
+            $basis->wait($agentId, $nodes, $selection->resumeHostedPlacement);
+            if ($this->buildingHostedPlacement) {
+                $basis->queueReadyAddress($agentId);
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @param float $now Guarded placement time
+     * @param bool $native Whether only addresses with due native timers may advance
+     * @throws EventLoopException When a resumed placement cannot register its deadline
+     * @throws InvalidFormatException When an inherited cancellation cannot address completion
+     * @throws RtActionsStateCollectionNullException When a restart reply cannot read the cluster registry
+     * @throws RtCollectionNotReadableException When a restart reply cannot read the runtime roster
+     * @throws PeerTransportException When a placement verdict cannot enter the peer session
+     */
+    private function advanceHostedPlacement(float $now, bool $native): void
+    {
+        $basis = $this->hostedPlacement;
+        if ($basis === null || $this->buildingHostedPlacement) {
+            return;
+        }
+        $generation = $this->authorityGeneration;
+        $binding = $this->bindingGeneration;
+        $this->advanceHostedRecovery($basis, $now);
+        if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)) {
+            return;
+        }
+        $this->advanceHostedSnapshots($basis, $generation, $binding);
+        if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)) {
+            return;
+        }
+        $nodes = $native ? $this->consumeReadyTimers(PlacementDuty::HostedDeparture)
+            : array_keys($this->timers[PlacementDuty::HostedDeparture->value] ?? []);
+        foreach ($nodes as $nodeId) {
+            if ($this->hostedPlacement !== $basis) {
+                return;
+            }
+            $timer = $this->timers[PlacementDuty::HostedDeparture->value][$nodeId] ?? null;
+            if ($timer !== null && $now >= $timer->at) {
+                $this->cancelTimer(PlacementDuty::HostedDeparture, (string)$nodeId);
+                $basis->wakeNode((string)$nodeId);
+            }
+        }
+        $basis->advanceWakes(self::SCHEDULING_PORTION_SIZE);
+        foreach (array_slice($basis->ready, 0, self::SCHEDULING_PORTION_SIZE, true) as $agentId => $ready) {
+            if ($this->hostedPlacement !== $basis || !$this->isCurrentPass($generation, $binding)) {
+                return;
+            }
+            $agentId = (string)$agentId;
+            unset($basis->ready[$agentId]);
+            if ($this->hostedRecoveryHolds($basis, $agentId)) {
+                continue;
+            }
+            $this->placementViewRoutesDirty = $this->placementViewTopic !== null;
+            $this->applyHostedAddress($basis, $agentId);
+            if ($this->hostedPlacement === $basis && $this->isCurrentPass($generation, $binding)
+                && !$this->hostedRecoveryHolds($basis, $agentId)) {
+                try {
+                    $basis->takeDemand($agentId)?->__invoke();
+                } catch (PlacementRetryRegistrationException $failure) {
+                    $this->answerRetryRegistrationFailure($agentId, $failure);
+                } catch (EventLoopException $failure) {
+                    throw $failure;
+                } catch (Throwable $failure) {
+                    Logger::warning("Held placement of '{$agentId}' failed: {$failure->getMessage()}");
+                }
+            }
+        }
+    }
+
+    /**
+     * @param HostedPlacementBasis $basis Current term
+     * @param string $agentId Address whose admission must follow its available historical decision
+     * @return bool Whether that decision still has to be applied
+     */
+    private function hostedRecoveryHolds(HostedPlacementBasis $basis, string $agentId): bool
+    {
+        return $basis->recoveryWork !== null && !isset($basis->recoveryChecked[$agentId])
+            && ($basis->recovery?->record($agentId) !== null || isset($basis->historicalRecords[$agentId]));
+    }
+
+    /**
+     * @param PendingPeerPlacement $submission Order waiting to enter its numbered peer session
+     * @param PlacementSelection $selection Original demand and exact placement basis
+     * @return bool Whether that order can still take its place in the session
+     * @throws EventLoopException When this turn must restore a renewed failover deadline
+     */
+    private function admitHostedPlace(PendingPeerPlacement $submission, PlacementSelection $selection): bool
+    {
+        if (!$this->isPendingPeerOrder($submission)) {
+            return false;
+        }
+        if ($this->hostedPlacementHolds($selection)) {
+            $this->withdrawUnadmittedHostedPlace($submission, $selection);
+            return false;
+        }
+        $submission->admitted = true;
+        $selection->restoreFailover = null;
+        $selection->failover = null;
+        unset($this->hostedPlacement->localAdmissions[$selection->agentId], $this->hostedPlacement->historicalRecords[$selection->agentId]);
+        $this->retireNamedHostedDemand($selection);
+        return true;
+    }
+
+    /**
+     * @param PendingPeerPlacement $submission Provisional reservation that never entered the session
+     * @param PlacementSelection $selection Selection to rebind to the previous reservation
+     */
+    private function withdrawUnadmittedHostedPlace(PendingPeerPlacement $submission, PlacementSelection $selection): void
+    {
+        if ($this->isPendingPeerOrder($submission)) {
+            $basis = $this->hostedPlacement;
+            $recovering = $basis !== null && $this->hostedRecoveryHolds($basis, $selection->agentId);
+            unset($this->pendingPeerPlacements[$selection->agentId]);
+            if ($recovering && ($this->placementAttempts[$selection->agentId] ?? null) === $submission->attempt) {
+                unset($this->placementAttempts[$selection->agentId]);
+                $selection->attempt = null;
+            }
+            $this->restoreHostedAdmission($selection, $submission->order, $selection->previousHostedRecord);
+            $record = $selection->previousHostedRecord;
+            if ($record?->state->hostsAgent() && ($basis?->historicalRecords[$selection->agentId] ?? null) === $record) {
+                $basis->inherit($selection->agentId, $record);
+            }
+        }
+    }
+
+    /** @param PlacementSelection $selection Named intent whose turn is finished, unless it is waiting for new evidence */
+    private function retireNamedHostedDemand(PlacementSelection $selection): void
+    {
+        $agentId = $selection->agentId;
+        $basis = $this->hostedPlacement;
+        if (($basis?->named[$agentId] ?? null) === $selection && !$basis->isWaiting($agentId)) {
+            unset($basis->named[$agentId]);
+        }
+    }
+
+    /**
+     * @param PlacementSelection $selection Selection that installed an order but could not submit it
+     * @param PlacementRecord $order Exact unissued order
+     * @param ?PlacementRecord $previous Reservation before attempting to issue
+     */
+    private function restoreHostedAdmission(PlacementSelection $selection, PlacementRecord $order, ?PlacementRecord $previous): void
+    {
+        $agentId = $selection->agentId;
+        $basis = $this->hostedPlacement;
+        if (($basis?->orders[$agentId] ?? null) === $order->placementId) {
+            unset($basis->orders[$agentId]);
+            if ($selection->previousHostedOrder !== null) {
+                $basis->orders[$agentId] = $selection->previousHostedOrder;
+            }
+        }
+        $selection->record = $previous;
+        $selection->issued = null;
+        $this->registry->restoreUnadmittedOrder($order, $previous);
+    }
+
+    /**
+     * @param PlacementRecord $record Local reservation or worker proof
+     * @param ?Closure(Closure): void $afterWrites Schedules a worker's proof after its writes have been handed on
+     */
+    private function publishHostedRecord(PlacementRecord $record, ?Closure $afterWrites = null): void
+    {
+        if ($afterWrites !== null) {
+            $afterWrites(function () use ($record): void {
+                if (($this->hosted[$record->agentId()] ?? null) === $record) {
+                    $this->publishHostedRecord($record);
+                }
+            });
+            return;
+        }
+        $this->hostedFacts[$record->agentId()] = $record;
+        $this->wakeHostedPlacement($record->agentId());
+        $this->publishHostedChange(self::hostedEntry($record));
+    }
+
+    /**
+     * @param string $agentId Slot the executor no longer uses
+     * @param ?Closure(Closure): void $afterWrites Schedules settlement of an interrupted worker's last writes
+     * @param ?HostedAgentFailure $failure Diagnosis to publish atomically with removing the failed order
+     * @param ?Closure(): void $afterSettled Exact outcome to deliver after a deferred hosting fact
+     */
+    private function forgetHosted(
+        string $agentId, ?Closure $afterWrites = null, ?HostedAgentFailure $failure = null, ?Closure $afterSettled = null,
+    ): void {
+        unset($this->hosted[$agentId]);
+        if ($afterWrites !== null) {
+            $finished = $this->holdHostedRemoval($agentId, ++$this->stopSequence, $failure, $afterSettled);
+            $afterWrites(static fn () => $finished());
+            return;
+        }
+        if ($failure !== null) {
+            $this->publishHostedFailure($failure);
+        } else {
+            $this->withdrawHostedFact($agentId);
+        }
+    }
+
+    /**
+     * @param string $agentId Address whose removal waits for a local execution
+     * @param int $stop Exact local execution
+     * @param ?HostedAgentFailure $failure Diagnosis from that execution, when it failed
+     * @param ?Closure(): void $afterSettled Exact outcome that follows the terminal fact
+     * @return Closure(bool=): void Releases the published address only after completed local work
+     */
+    private function holdHostedRemoval(
+        string $agentId, int $stop, ?HostedAgentFailure $failure = null, ?Closure $afterSettled = null,
+    ): Closure {
+        $this->hostedStops[$agentId][$stop] = true;
+        return function (bool $completed = true) use ($agentId, $stop, $failure, $afterSettled): void {
+            if (!isset($this->hostedStops[$agentId][$stop])) {
+                return;
+            }
+            if ($completed && $failure !== null) {
+                $this->publishHostedFailure($failure);
+            }
+            unset($this->hostedStops[$agentId][$stop]);
+            if ($this->hostedStops[$agentId] === []) {
+                unset($this->hostedStops[$agentId]);
+                try {
+                    if ($completed) {
+                        $this->withdrawHostedFact($agentId);
+                    }
+                } finally {
+                    $this->releaseHostedSnapshotWaits();
+                }
+            }
+            if ($completed) {
+                $afterSettled?->__invoke();
+            }
+        };
+    }
+
+    /**
+     * Parks the author's full picture until old worker and local streamed writes have finished.
+     *
+     * @internal
+     * @param PeerNodeSession $held Exact recipient, replacing any still held callback for the same node
+     * @param Closure(): void $send Sends the snapshot without waiting for peer RT answers
+     */
+    public function afterHostedStopWrites(PeerNodeSession $held, Closure $send): void
+    {
+        if ($this->hostedStops === []) {
+            $send();
+            return;
+        }
+        $this->hostedSnapshotWaits[$held->nodeId] = [$held, $send];
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $held Ended recipient whose snapshot will never be sent
+     */
+    public function closeHostedSnapshotWait(PeerNodeSession $held): void
+    {
+        if (($this->hostedSnapshotWaits[$held->nodeId][0] ?? null) === $held) {
+            unset($this->hostedSnapshotWaits[$held->nodeId]);
+        }
+    }
+
+    /** Wakes the publisher only when the last local stop has cleared its barrier. */
+    private function releaseHostedSnapshotWaits(): void
+    {
+        if ($this->hostedStops !== [] || $this->hostedSnapshotWaits === []) {
+            return;
+        }
+        if ($this->eventLoop === null) {
+            $this->advanceHostedSnapshotWaits();
+        }
+        if ($this->hostedStops === [] && $this->hostedSnapshotWaits !== []) {
+            $this->markPlacementReady();
+        }
+    }
+
+    /** Releases one eligible recipient; its topic owns the complete publication and RT/address ordering. */
+    private function advanceHostedSnapshotWaits(): void
+    {
+        $nodeId = array_key_first($this->hostedSnapshotWaits);
+        if ($this->hostedStops !== [] || $nodeId === null) {
+            return;
+        }
+        [$held, $send] = $this->hostedSnapshotWaits[$nodeId];
+        unset($this->hostedSnapshotWaits[$nodeId]);
+        if ($held->session->endReason() !== null) {
+            return;
+        }
+        try {
+            $send();
+        } catch (Throwable $failure) {
+            Logger::warning("Could not start hosted snapshot for '{$nodeId}': {$failure->getMessage()}");
+        }
+    }
+
+    /** @param string $agentId Address whose actual local stop may have just settled */
+    private function withdrawHostedFact(string $agentId): void
+    {
+        $fact = $this->hostedFacts[$agentId] ?? null;
+        if ($fact === null || isset($this->hostedStops[$agentId])) {
+            return;
+        }
+        $working = $this->hosted[$agentId] ?? null;
+        if ($working !== null && ($fact->placementId?->equals($working->placementId) ?? $working->placementId === null)) {
+            return;
+        }
+        unset($this->hostedFacts[$agentId]);
+        $this->wakeHostedPlacement($agentId);
+        $this->publishHostedChange(new HostedAgentRemoval($fact->agentType, $fact->agentIndex, $fact->placementId));
+    }
+
+    /** @param string $agentId Address changed by a local transition */
+    private function wakeHostedPlacement(string $agentId): void
+    {
+        $this->hostedPlacement?->wake($agentId);
+        if (isset($this->hostedPlacement?->ready[$agentId])) {
+            $this->markPlacementReady();
+        }
+    }
+
+    /** @param HostedAgentFailure $failure Local terminal fact after the worker's final writes */
+    private function publishHostedFailure(HostedAgentFailure $failure): void
+    {
+        $key = $failure->key;
+        $agentId = $key->agentKey();
+        if ($key->placementId->equals($this->hostedFacts[$agentId]->placementId ?? null)) {
+            unset($this->hostedFacts[$agentId]);
+        }
+        $this->hostedFailures[$key->orderKey()] = $failure;
+        $this->wakeHostedPlacement($agentId);
+        $this->publishHostedChange($failure);
+        $view = $this->isLeader ? $this->publishedOriginal : $this->confirmedViewHistory;
+        if ($view !== null) {
+            $this->clearAcknowledgedHostedFailures($view);
+        }
+    }
+
+    /** @param PlacementView $view Published original or freshly accepted current leader's mirror */
+    private function clearAcknowledgedHostedFailures(PlacementView $view): void
+    {
+        if ($this->hostedFailures === []) {
+            return;
+        }
+        try {
+            if ($this->isLeader) {
+                $picture = $this->placementViewTopic?->snapshot()->picture;
+                if (!$picture instanceof PlacementViewPicture || $picture->view !== $view) {
+                    return;
+                }
+            } elseif (!$this->isConfirmedPlacementView($view->placementSnapshot)) {
+                return;
+            }
+        } catch (PeerTransportException | EnvException $failure) {
+            Logger::warning("Could not verify hosted failure acknowledgment: {$failure->getMessage()}");
+            return;
+        }
+        foreach ($this->hostedFailures as $orderKey => $failure) {
+            if ($this->isLeader ? $this->publishedOriginal !== $view || !$this->ownsLocalPlacementAuthority()
+                : $this->confirmedViewHistory !== $view || $this->acceptedPlacementSnapshot !== $view->placementSnapshot) {
+                return;
+            }
+            $record = $view->placementSnapshot->record($failure->key->agentKey());
+            if ($record?->placementId === null) {
+                continue;
+            }
+            $diagnosed = $record->state === PlacementState::Failed && $record->nodeId === $this->selfNodeId
+                && $record->placementId->equals($failure->key->placementId) && $record->reason === $failure->reason;
+            $replaced = $record->state === PlacementState::Started && $record->workerStarted
+                && $failure->key->placementId->precedes($record->placementId);
+            if ($diagnosed || $replaced) {
+                unset($this->hostedFailures[$orderKey]);
+                $this->publishHostedChange($failure->key);
+            }
+        }
+    }
+
+    /** @param PeerPlacedAgentEntry|HostedAgentRemoval|HostedAgentFailure|HostedAgentFailureKey $entry Current local hosting fact */
+    private function publishHostedChange(PeerPlacedAgentEntry|HostedAgentRemoval|HostedAgentFailure|HostedAgentFailureKey $entry): void
+    {
+        try {
+            $change = new HostedAgentsChange($entry);
+            $this->hostedAgentsTopic?->publish($change, [$change->agentKey()]);
+        } catch (Throwable $failure) {
+            Logger::error("Local hosted-agent publication failed: {$failure->getMessage()}");
+        }
+    }
+
+    /**
+     * @param PlacementRecord $record Reservation or worker proof
+     * @return PeerPlacedAgentEntry Wire entry for the reservation
+     */
+    private static function hostedEntry(PlacementRecord $record): PeerPlacedAgentEntry
+    {
+        return new PeerPlacedAgentEntry(
+            $record->agentType,
+            $record->agentIndex,
+            $record->placementId,
+            $record->state,
+            $record->workerStarted,
         );
     }
 
@@ -8367,7 +9638,7 @@ final class ClusterPlacement implements WorkerPlacement
      * the synchronous send of its order. A transport exception reaches that request's
      * handler unless a reentrant placement report already prepared its verdict.
      * Deferred demand follows the registry when a placing record settles or a fresh
-     * leader completes its rebuild ({@see settleRebuild()}).
+     * addressed hosted evidence allows the selected request to proceed.
      *
      * A not-placed verdict carries the refusals behind it (HIL-447): the gate's own when the node
      * tried refused, every online node's — the last refusal the attempt kept — when none fit, none
@@ -8407,14 +9678,28 @@ final class ClusterPlacement implements WorkerPlacement
         if (!$this->isLeader || !isset($this->placementVerdictWaiters[$agentId])) {
             return;
         }
-        if ($this->rebuildHolds()) {
-            $this->heldOnDemand[$agentId] = ['agentType' => $agentType, 'agentIndex' => $agentIndex];
-            return;
-        }
         $selection ??= $this->placementSelection($agentId);
         $record = $selection->record;
         if ($this->isPublishingFailoverRefusal($record)) {
             return;
+        }
+        if ($this->hostedPlacement !== null) {
+            $waiters = $this->placementVerdictWaiters[$agentId];
+            $selection->hostedDemand = function () use ($agentId, $waiters): bool {
+                foreach ($waiters as $key => $waiter) {
+                    if (($this->placementVerdictWaiters[$agentId][$key] ?? null) === $waiter) {
+                        return true;
+                    }
+                }
+                return false;
+            };
+            $selection->resumeHostedPlacement = fn () => $this->placeOnDemand($agentType, $agentIndex,
+                selection: $selection->continuation === null ? null : $selection);
+            if ((!$record?->state->hostsAgent() || !$this->hasLiveHostedPlacement($record))
+                && $record?->state !== PlacementState::Refused
+                && (isset($this->hostedPlacement->named[$agentId]) || $this->hostedPlacementHolds($selection))) {
+                return;
+            }
         }
         if ($record?->state === PlacementState::Stopped) {
             if ($record->nodeId !== null) {
@@ -8435,6 +9720,7 @@ final class ClusterPlacement implements WorkerPlacement
                 $agentId,
                 PeerPlacementVerdictDTO::placed($agentType, $agentIndex, $record->nodeId),
                 $immediateVerdict,
+                livePlacement: $this->hostedPlacement === null ? null : $record,
                 binding: $selection->binding,
             );
 
@@ -8455,7 +9741,7 @@ final class ClusterPlacement implements WorkerPlacement
                 if (!$this->continuesPlacementSelection($selection)) {
                     return;
                 }
-                $due = $now >= $this->retryAt[$agentId] && $this->rebuildAwaited === [];
+                $due = $now >= $this->retryAt[$agentId];
                 if ($due) {
                     $timer = $this->beginRetry($record, $now, self::RETRY_REQUEST);
                     if (!$this->ownsRetryRegistration($selection, $timer)) {
@@ -8578,8 +9864,8 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $record = $this->registry->get($agentId);
-        if ($this->rebuildHolds()) {
-            return isset($this->heldOnDemand[$agentId]);
+        if ($this->hostedPlacement?->isWaiting($agentId)) {
+            return true;
         }
         if ($record?->state === PlacementState::Refused) {
             return isset($this->pendingPlacementDiagnoses[$agentId]);
@@ -8635,6 +9921,9 @@ final class ClusterPlacement implements WorkerPlacement
         $reason = $record->state === PlacementState::Refused
             ? 'the agent was refused an RT claim another node already holds'
             : ($record->reason ?? 'the last placement attempt did not succeed');
+        if (trim($reason) === '') {
+            $reason = self::PLACEMENT_FAILURE_WITHOUT_REASON;
+        }
         try {
             $this->answerPlacementAskers($agentId, PeerPlacementVerdictDTO::notPlaced(
                 $record->agentType, $record->agentIndex, $record->state, $reason, $record->refusals,
@@ -8689,13 +9978,6 @@ final class ClusterPlacement implements WorkerPlacement
         }
         unset($this->afterStopTargets[$agentId]);
         $this->trackPlacementContinuation($selection);
-        if ($this->rebuildHolds()) {
-            if ($target !== null) {
-                $this->placeOnNamedNode($record->agentType, $record->agentIndex, $target, null, null, selection: $selection);
-            }
-            $this->placeOnDemand($record->agentType, $record->agentIndex, selection: $selection);
-            return;
-        }
         $selection->record = null;
         $this->registry->forget($agentId);
         if (!$this->continuesPlacementSelection($selection)) {
@@ -8834,7 +10116,7 @@ final class ClusterPlacement implements WorkerPlacement
             unset($this->rollbackPlacementWaiters[$agentId]);
         }
         if (($this->placementVerdictWaiters[$agentId] ?? []) === []) {
-            unset($this->placementVerdictWaiters[$agentId], $this->heldOnDemand[$agentId], $this->pendingPlacementDiagnoses[$agentId]);
+            unset($this->placementVerdictWaiters[$agentId], $this->pendingPlacementDiagnoses[$agentId]);
         }
     }
 
@@ -8892,10 +10174,17 @@ final class ClusterPlacement implements WorkerPlacement
                     return;
                 }
             }
+            if ($placed && $this->hostedPlacement !== null
+                && ($livePlacement === null || $this->registry->get($agentId) !== $livePlacement || !$this->hasLiveHostedPlacement($livePlacement)
+                    || !$this->ownsLocalPlacementAuthority() || ($this->peerStops[$agentId] ?? null)?->matches($livePlacement))) {
+                return;
+            }
             if ($placed && isset($this->rollbackPlacementWaiters[$agentId][$key])
                 && ($livePlacement === null || !$current || !$this->ownsLocalPlacementAuthority()
-                    || $this->rebuildPending || $this->registry->get($agentId) !== $livePlacement
-                    || !$this->canConfirmRollbackPlacement($livePlacement) || ($this->peerStops[$agentId] ?? null)?->matches($livePlacement)
+                    || $this->registry->get($agentId) !== $livePlacement
+                    || (!$this->canConfirmRollbackPlacement($livePlacement)
+                        && ($this->hostedPlacement?->inherited[$agentId] ?? null) !== $livePlacement)
+                    || ($this->peerStops[$agentId] ?? null)?->matches($livePlacement)
                     || (($this->restartsElsewhere[$agentId]['direct'] ?? false) && !$this->restartsElsewhere[$agentId]['placing']))) {
                 continue;
             }
@@ -8988,6 +10277,7 @@ final class ClusterPlacement implements WorkerPlacement
     ): void {
         $agentId = $this->agentId($agentType, $agentIndex);
         $previous = $this->registry->get($agentId);
+        $selection->previousHostedOrder = $this->hostedPlacement?->orders[$agentId] ?? null;
         $placementId = $this->issuePlacementId();
         $record = new PlacementRecord($agentType, $agentIndex, $this->selfNodeId, PlacementState::Placing, placementId: $placementId);
         $generation = $this->authorityGeneration;
@@ -8997,7 +10287,7 @@ final class ClusterPlacement implements WorkerPlacement
         if (isset($this->hosted[$agentId])) {
             $this->revokeLocalPlacement($agentType, $agentIndex, $this->localPlacementId($agentId), immediateStartSink: $immediateStartSink);
         }
-        if (!$this->continuesPlacementSelection($selection)) {
+        if (!$this->continuesPlacementSelection($selection) || $this->hostedPlacementHolds($selection)) {
             return;
         }
         $this->trackRestartAssignment($record, $selection);
@@ -9005,9 +10295,26 @@ final class ClusterPlacement implements WorkerPlacement
             $this->trackPlacementContinuation($selection);
         }
         $this->hosted[$agentId] = $record;
+        $usingHostedTopics = $this->hostedPlacement !== null;
+        if (!$usingHostedTopics) {
+            $this->publishHostedRecord($record);
+        }
         $selection->noteOrder($record, $attempt);
         $this->registry->put($record);
         if (!$this->ownsLocalOrder($record, $selection)) {
+            return;
+        }
+        if ($usingHostedTopics) {
+            $this->publishHostedRecord($record);
+            if (!$this->ownsLocalOrder($record, $selection)) {
+                return;
+            }
+        }
+        if ($this->hostedPlacementHolds($selection)) {
+            if ($this->ownsLocalOrder($record, $selection)) {
+                $this->forgetHosted($agentId);
+                $this->restoreHostedAdmission($selection, $record, $previous);
+            }
             return;
         }
         $previous = $previous?->nodeId === $this->selfNodeId ? null : $previous;
@@ -9016,7 +10323,7 @@ final class ClusterPlacement implements WorkerPlacement
         if (!$currentOrder) {
             if ($this->ownsLocalOrder($record, $selection)) {
                 if ($selection->continuation !== null) {
-                    unset($this->hosted[$agentId]);
+                    $this->forgetHosted($agentId);
                     $this->registry->restoreUnadmittedOrder($record, $previous);
                 } else {
                     $this->recordUndeliveredOrder($record, $previous, $this->unsubmittedOrderFailure($record), $selection,
@@ -9028,6 +10335,9 @@ final class ClusterPlacement implements WorkerPlacement
         $selection->restoreFailover = null;
         $selection->failover = null;
         $this->trackedPlacementRecovery($agentId)?->noteLocalOrder($placementId);
+        if ($this->hostedPlacement !== null) {
+            $this->hostedPlacement->localAdmissions[$agentId] = $placementId;
+        }
         try {
             $workerId = $this->executor->executePlacement($agentType, $agentIndex, immediateStartSink: $immediateStartSink);
         } catch (Throwable $e) {

@@ -50,7 +50,6 @@ use Hilos\Cluster\LocalNodeAnnouncer;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
-use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockProbeDTO;
@@ -74,7 +73,9 @@ use Hilos\Cluster\Peer\Session\PeerSessionOutcomes;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
@@ -85,15 +86,22 @@ use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTopic;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopic;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PeerTopicCopy;
+use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPublisher;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
@@ -109,9 +117,7 @@ use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
@@ -124,7 +130,6 @@ use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefusedDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
@@ -512,6 +517,12 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private SourceReaderMap $nodeReaderMap;
 
+    /** @var array<string, PeerPlacementTopic> Explicitly installed placement topic bindings */
+    private array $placementTopics = [];
+
+    /** Placement owner holding the exact-session cutoff and local snapshot barrier. */
+    private ?ClusterPlacement $hostedStopPlacement = null;
+
     /** Local complete source interest, initially empty at version one. */
     private readonly PeerTopicPublisher $sourceInterestTopic;
     /** @var WeakMap<PeerNodeSession, true> Initial source-interest subscriptions queued for the FIFO */
@@ -654,18 +665,6 @@ final class PeerServer extends AbstractTlsServer implements
         return new PeerFrameReply($frame->getType(), $refuse, actionOrigin: $origin === null ? null : WeakReference::create($origin));
     }
 
-    /** @return PeerPlacementPrefix Packed ordered turn owned by this master */
-    public function newPlacementPrefix(): PeerPlacementPrefix
-    {
-        return new PeerPlacementPrefix($this->peerCleanup);
-    }
-
-    /** @return PeerMixedTurn Single-use packed DTO list for one ordered query */
-    public function newMixedTurn(): PeerMixedTurn
-    {
-        return new PeerMixedTurn($this->peerCleanup);
-    }
-
     /** @param Closure(): bool $step One physical close or discard sharing this master's current allowance */
     public function startPeerCleanup(Closure $step): void
     {
@@ -758,6 +757,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @throws ClusterConfigurationException When the master consensus config is missing or invalid
      * @throws EnvException When a consensus or failover env value cannot be read
      * @throws EventLoopException When a native placement deadline cannot be armed
+     * @throws PeerTransportException When a placement topic cannot be registered
      */
     protected function onStart(): void
     {
@@ -801,6 +801,8 @@ final class PeerServer extends AbstractTlsServer implements
                 restartSink: Hilos::$cluster->placementRestartSink(),
                 peerCleanup: $this->peerCleanup,
             );
+            $this->registerHostedAgentsTopic($this->placement, rejoinStops: true);
+            $this->registerPlacementViewTopic($this->placement);
             Hilos::$cluster->registerPlacement($this->placement);
             $this->reconcilePlacementEventLoop();
             // The placement coordinator doubles as the router's read-only placement lookup, so
@@ -1259,6 +1261,11 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->retireConnectionsTopic($session);
                 $this->retireRtClaimsTopic($session);
                 $this->retireRtClaimRefusalsTopic($session);
+                try {
+                    $session->retirePlacementTopics();
+                } catch (Throwable $raised) {
+                    $failure ??= $raised;
+                }
                 $discard = $session->takeUnsentTurns();
                 $session->takeUnsentTurnReplies(null);
                 if ($discard !== null) {
@@ -1352,6 +1359,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->signalDeadlines->bind($loop);
         $this->rtSnapshotDeadlines->bind($loop);
         foreach ($this->sessions as $held) {
+            $held->bindPlacementTopics($loop);
             $this->armDisconnectTimer($held);
         }
         $this->bindConsensusEventLoop();
@@ -1378,6 +1386,9 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $this->probeSignalGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
+        foreach ($this->sessions as $held) {
+            $held->bindPlacementTopics(null);
+        }
         $this->sessionOutcomes->bind(null);
         $this->requests->bind(null);
         $this->signalDeadlines->bind(null);
@@ -1973,9 +1984,13 @@ final class PeerServer extends AbstractTlsServer implements
         if ($held !== null && !$this->isCurrentPeerSession($held, $link)) {
             return;
         }
+        $leaveCount = $held?->announcedLeaves;
         if ($restoringLeave && $held !== null) {
             $held->announcedLeave = false;
             $this->queueSourceInterest($held, null);
+            if (!$this->isCurrentPeerSession($held) || $held->announcedLeaves !== $leaveCount) {
+                return;
+            }
         }
         $registry = $this->registry();
         if ($registry === null) {
@@ -1989,15 +2004,19 @@ final class PeerServer extends AbstractTlsServer implements
 
         $now = microtime(true);
         $changed = $registry->merge($remote, true, $now);
+        // Once accepted, membership and numbered placement belong to the live session across a writer cut.
+        $online = $held === null ? null : $this->onlineNodeById($registry, $remote->nodeId);
+        $canCompleteJoin = fn (): bool => $held === null || ($this->isCurrentMembershipObservation($held, $registry, $online)
+            && (!$restoringLeave || (!$held->announcedLeave && $held->announcedLeaves === $leaveCount)));
         if ($restoringLeave && $held !== null) {
             $copy = $this->connectionsCopies[$held] ?? null;
             if ($copy?->fresh && $copy->picture instanceof ConnectionsPicture) {
                 Hilos::$cluster?->clientConnections()?->applySnapshot($held->nodeId, $copy->picture->acceptKeys);
+                if (!$canCompleteJoin()) {
+                    return;
+                }
             }
         }
-        // Once accepted, membership and numbered placement belong to the live session across a writer cut.
-        $online = $held === null ? null : $this->onlineNodeById($registry, $remote->nodeId);
-        $canCompleteJoin = fn (): bool => $held === null || $this->isCurrentMembershipObservation($held, $registry, $online);
         if ($changed) {
             $this->coordinator?->noteMembershipChanged();
             if (!$canCompleteJoin()) {
@@ -2009,7 +2028,7 @@ final class PeerServer extends AbstractTlsServer implements
             }
         }
 
-        // Take a higher term first so a leader below it steps down before it queries the peer (HIL-2368).
+        // A leader below the welcome term steps down before replaying stop duties (HIL-2368).
         if ($adoptKnownTerm) {
             $this->coordinator?->noteTermSeen($link->remoteKnownTerm(), $remote->nodeId);
         }
@@ -2027,16 +2046,16 @@ final class PeerServer extends AbstractTlsServer implements
                 }
             }
             $this->restoreRtClaimRefusalOrders($held);
+            if (!$canCompleteJoin()) {
+                return;
+            }
         }
 
-        // Put the authority query in the peer turn before a join callback can send placement commands.
-        $this->placement?->onPeerHandshaked($remote->nodeId, $this->rtClaimRefusalStopRoute($remote->nodeId));
-
-        if (!$canCompleteJoin()) {
-            return;
-        }
-        if ($held !== null && $this->placement !== null) {
-            $held->placementHandshakeComplete = true;
+        if ($held !== null) {
+            $this->startPlacementSubscriptions($held);
+            if (!$canCompleteJoin()) {
+                return;
+            }
         }
 
         if ($changed) {
@@ -2044,7 +2063,16 @@ final class PeerServer extends AbstractTlsServer implements
             $this->notifyJoined($remote, $now);
         }
 
-        $this->handOverPeerState($link, $remote, $held, full: true);
+        if ($held !== null && $this->hostedStopPlacement !== null && $canCompleteJoin()) {
+            if (!$restoringLeave) {
+                $this->hostedStopPlacement->replayHostedStops($held, $this->hostedRefusalStopRoute($held));
+            } elseif (($picture = $this->freshPlacementTopicPicture($held, PeerTopicName::HostedAgents)) instanceof HostedAgentsPicture) {
+                $this->runPlacementDuty(fn () => $this->hostedStopPlacement->observeHostedAgents($held, $picture, null, restored: true));
+            }
+        }
+        if ($canCompleteJoin()) {
+            $this->handOverPeerState($link, $remote, $held, full: true);
+        }
     }
 
     /**
@@ -2432,6 +2460,9 @@ final class PeerServer extends AbstractTlsServer implements
                 return;
             }
             $this->mergeEntry($held, $entry, $link);
+            if ($registry !== null && $this->isCurrentPeerSession($held)) {
+                $this->startPlacementSubscriptions($held);
+            }
             $this->handOverPeerState($link, $remote, $held, full: false);
         } finally {
             if ($failure !== null) {
@@ -2534,6 +2565,7 @@ final class PeerServer extends AbstractTlsServer implements
         ($this->sessionIndex ??= new SignalHoldIndex())->add($slot);
         $this->sessions[$nodeId] = $session;
         $this->readerSessions[$nodeId] = $session;
+        $this->hostedStopPlacement?->openHostedStopSession($session);
         if (Hilos::$cluster?->clientConnections() !== null) {
             $this->connectionsTopicStarts[$session] = true;
         }
@@ -2767,6 +2799,14 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->retireRtClaimRefusalsTopic($ended);
         $this->retireRtClaimsTopic($ended);
+        $this->hostedStopPlacement?->closeHostedSnapshotWait($ended);
+        try {
+            $ended->retirePlacementTopics();
+        } catch (RandomException $raised) {
+            $failure ??= $raised;
+        } catch (Throwable $raised) {
+            $this->reportSessionEndFailure($ended, $raised);
+        }
         try {
             $this->refreshMembershipLeadership();
             $this->protectedMode?->onFreezeTopicChanged();
@@ -3041,6 +3081,195 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Binds the node's hosted facts after placement exists.
+     *
+     * @param ClusterPlacement $placement Owner of the local hosted picture
+     * @param ?Closure(PeerNodeSession, ?HostedAgentsPicture, int): void $observe Optional observation sink
+     * @param bool $rejoinStops Enable Stop replay and the hosted snapshot barrier
+     * @return PeerPlacementTopic Publication port for local facts and retained recovery
+     * @throws PeerTransportException When the hosted topic already has a binding
+     */
+    public function registerHostedAgentsTopic(ClusterPlacement $placement, ?Closure $observe = null, bool $rejoinStops = false): PeerPlacementTopic
+    {
+        $topic = $this->registerPlacementTopic(
+            PeerTopicName::HostedAgents,
+            $placement->hostedAgentsPicture(),
+            function (
+                PeerNodeSession $held, ?PeerTopicPicture $picture, int $version, ?PeerTopicChange $change = null,
+                ?PeerTopicPicture $previous = null,
+            ) use ($placement, $observe): void {
+                $fresh = $held->placementTopic(PeerTopicName::HostedAgents)?->freshPicture();
+                if ($picture !== $fresh || ($picture !== null && !$this->isCurrentPeerSession($held))) {
+                    return;
+                }
+                $hosted = $picture instanceof HostedAgentsPicture ? $picture : null;
+                $this->runPlacementDuty(fn () => $placement->observeHostedAgents(
+                    $held, $hosted, $change instanceof HostedAgentsChange ? $change : null,
+                    $previous instanceof HostedAgentsPicture ? $previous : null,
+                ));
+                $observe?->__invoke($held, $hosted, $version);
+            },
+            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO $frame): array =>
+                $frame->picture instanceof HostedAgentsPicture ? $frame->picture->entriesByOrderKey() : [],
+            $placement->captureHostedRecovery(...),
+            $rejoinStops ? $placement->afterHostedStopWrites(...) : null,
+            $placement->needsHostedStopCover(...),
+        );
+        $placement->bindHostedAgentsTopic($topic, $this->peerTopicSessionCandidates(...), $this->hostedRefusalStopRoute(...));
+        if ($rejoinStops) {
+            $this->hostedStopPlacement = $placement;
+            $placement->enableHostedStopRejoin();
+        }
+        return $topic;
+    }
+
+    /**
+     * @param ClusterPlacement $placement Owner of the original and the authority check for mirrors
+     * @return PeerPlacementTopic Publication port for the current leader's complete view
+     * @throws PeerTransportException When the view topic already has a binding
+     */
+    public function registerPlacementViewTopic(ClusterPlacement $placement): PeerPlacementTopic
+    {
+        $topic = $this->registerPlacementTopic(
+            PeerTopicName::PlacementView,
+            new PlacementViewPicture(null),
+            function (PeerNodeSession $held, ?PeerTopicPicture $picture, int $version) use ($placement): void {
+                if ($picture === $this->freshPlacementTopicPicture($held, PeerTopicName::PlacementView)) {
+                    $placement->observePlacementView($held, $picture instanceof PlacementViewPicture ? $picture : null, $version);
+                }
+            },
+        );
+        $placement->bindPlacementViewTopic($topic, function (string $nodeId): ?PeerNodeSession {
+            $held = $this->sessions[$nodeId] ?? null;
+            return $held !== null && !$held->announcedLeave && $this->isCurrentPeerSession($held) ? $held : null;
+        });
+        return $topic;
+    }
+
+    /**
+     * Installs the transport binding. The placement owner chooses when and to whom the local picture is served.
+     *
+     * @param PeerTopicName $topic Placement topic to opt into
+     * @param PeerTopicPicture|Closure(): PeerTopicPicture $picture Local picture or a coherent read from its author
+     * @param Closure(PeerNodeSession, ?PeerTopicPicture, int, ?PeerTopicChange=, ?PeerTopicPicture=): void $observe
+     *     Applies or withdraws the exact peer's copy
+     * @param ?Closure(PeerNodeSession, PeerTopicSnapshotDTO): array<string, PeerPlacedAgentEntry> $snapshotKeys Entries indexed by agent order key
+     * @param ?Closure(): void $beforeFirstSnapshot Freezes the author's recovery basis before selecting the snapshot version
+     * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind local writes
+     * @param ?Closure(PeerNodeSession): bool $needsStopCover Whether acceptance needs to keep the picture's exact orders
+     * @return PeerPlacementTopic The owner's publication port
+     * @throws PeerTransportException When the topic is unsupported or already bound
+     */
+    public function registerPlacementTopic(
+        PeerTopicName $topic,
+        PeerTopicPicture|Closure $picture,
+        Closure $observe,
+        ?Closure $snapshotKeys = null,
+        ?Closure $beforeFirstSnapshot = null,
+        ?Closure $snapshotBarrier = null,
+        ?Closure $needsStopCover = null,
+    ): PeerPlacementTopic {
+        if (isset($this->placementTopics[$topic->value])) {
+            throw new PeerTransportException("Peer topic {$topic->value} already has a placement binding");
+        }
+        return $this->placementTopics[$topic->value] = new PeerPlacementTopic(
+            $topic, $picture, $observe, $snapshotKeys, $this->peerTopicSessionCandidates(...), $this->continuePlacementTopicDelivery(...),
+            $beforeFirstSnapshot, $snapshotBarrier, $needsStopCover,
+        );
+    }
+
+    /**
+     * @param Generator<int, void> $delivery Walk with the author's address barriers already installed
+     * @throws Throwable When a direct broadcast's delivery fails
+     */
+    private function continuePlacementTopicDelivery(Generator $delivery): void
+    {
+        if ($this->capturedBroadcasts !== null || $this->sourceInterestDelivery === null) {
+            $this->continueBroadcastDelivery($delivery);
+        } else {
+            $this->queueSourceInterestWork(static fn (): Generator => $delivery, defer: true);
+        }
+    }
+
+    /**
+     * A cut writer does not undo the session's membership or prevent its first snapshot from taking a position.
+     * @param PeerNodeSession $held Session whose membership and welcome term have been accepted
+     * @throws PeerTransportException When starting an exact subscription fails
+     * @throws RandomException When session cleanup cannot obtain entropy
+     */
+    private function startPlacementSubscriptions(PeerNodeSession $held): void
+    {
+        foreach ([PeerTopicName::HostedAgents, PeerTopicName::PlacementView] as $topic) {
+            if (!$this->isCurrentPeerSession($held)) {
+                return;
+            }
+            try {
+                $this->startPlacementTopic($held, $topic);
+            } catch (RandomException $fatal) {
+                throw $fatal;
+            } catch (Throwable $raised) {
+                throw new PeerTransportException("Could not start {$topic->value} for {$held->nodeId}", previous: $raised);
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact recipient that should receive the local picture
+     * @param PeerTopicName $topic Installed placement topic
+     * @throws PeerTransportException When the author's picture belongs to another topic
+     * @throws Throwable When the sender fails
+     */
+    public function startPlacementTopic(PeerNodeSession $held, PeerTopicName $topic): void
+    {
+        $this->placementTopicSession($held, $topic)?->subscribe();
+    }
+
+    /**
+     * @param PeerLink $link Link that delivered the numbered request
+     * @param PeerTopicResyncDTO $request Request to repeat this exact recipient's snapshot
+     */
+    public function onPlacementTopicResyncReceived(PeerLink $link, PeerTopicResyncDTO $request): void
+    {
+        $held = $link->nodeSession();
+        if ($held !== null && $this->isCurrentPeerSession($held) && $link->remoteIdentity()?->nodeId === $held->nodeId) {
+            $held->placementTopic($request->topic)?->requestSnapshot();
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact source used for this read
+     * @param PeerTopicName $topic Installed placement topic
+     * @return ?PeerTopicPicture Complete usable copy, or null until this session has one
+     */
+    public function freshPlacementTopicPicture(PeerNodeSession $held, PeerTopicName $topic): ?PeerTopicPicture
+    {
+        if ($held->announcedLeave || !$this->isCurrentPeerSession($held)) {
+            return null;
+        }
+        return $held->placementTopic($topic)?->freshPicture();
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact source or recipient
+     * @param PeerTopicName $topic Installed placement topic
+     * @return ?PeerPlacementTopicSession Transport state for this live exact session
+     */
+    private function placementTopicSession(PeerNodeSession $held, PeerTopicName $topic): ?PeerPlacementTopicSession
+    {
+        $binding = $this->placementTopics[$topic->value] ?? null;
+        if ($binding === null || !$this->isCurrentPeerSession($held)) {
+            return null;
+        }
+        $delivery = $held->placementTopic($topic);
+        if ($delivery === null) {
+            $delivery = new PeerPlacementTopicSession($binding, $held, $this->admitPlacementTopicFrame(...), $this->discardPeerData(...));
+            $held->storePlacementTopic($topic, $delivery);
+            $delivery->bind($this->dialLoop);
+        }
+        return $delivery;
+    }
+
+    /**
      * @param PeerLink $link Link carrying the owner's numbered snapshot
      * @param PeerTopicSnapshotDTO $frame Complete picture at the start of this session
      * @throws HilosException When applying a peer fact or publishing membership fails
@@ -3050,6 +3279,10 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $held = $link->nodeSession();
         if ($held === null || $link->remoteIdentity()?->nodeId !== $held->nodeId) {
+            return;
+        }
+        if ($frame->topic->supportsResync()) {
+            $this->placementTopicSession($held, $frame->topic)?->receive($frame);
             return;
         }
         if ($frame->topic === PeerTopicName::SourceInterest) {
@@ -3109,6 +3342,10 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $held = $link->nodeSession();
         if ($held === null || $link->remoteIdentity()?->nodeId !== $held->nodeId) {
+            return;
+        }
+        if ($frame->topic->supportsResync()) {
+            $this->placementTopicSession($held, $frame->topic)?->receive($frame);
             return;
         }
         if ($frame->topic === PeerTopicName::SourceInterest) {
@@ -3172,7 +3409,12 @@ final class PeerServer extends AbstractTlsServer implements
     private function refreshMembershipLeadership(): void
     {
         if ($this->membershipLeadership?->refresh($this->membershipTopic->freshMasterClaims($this->sessions)) && !$this->peerOwnersRetired) {
-            $this->discardEarlierRtClaimRefusalOrders($this->membershipLeadership->term(), $this->membershipLeadership->leaderId());
+            $term = $this->membershipLeadership->term();
+            $leader = $this->membershipLeadership->leaderId();
+            $this->discardEarlierRtClaimRefusalOrders($term, $leader);
+            if ($leader !== null) {
+                $this->hostedStopPlacement?->recognizeHostedPlacementLeader($leader, $term);
+            }
             $this->placement?->onMembershipLeadershipChanged();
             $this->protectedMode?->onFreezeTopicChanged();
         }
@@ -3343,6 +3585,7 @@ final class PeerServer extends AbstractTlsServer implements
         $previousTerm = $this->coordinator?->term();
         $this->coordinator?->onHeartbeat($frame);
         if ($source?->nodeId === $frame->leaderId && $this->isCurrentPeerSession($source)) {
+            $this->hostedStopPlacement?->recognizeHostedPlacementLeader($source->nodeId, $frame->term);
             if (($previousLeader !== $source->nodeId || $previousTerm !== $frame->term)
                 && $this->placement?->acceptsLeaderCommand($source->nodeId, $frame->term) === true) {
                 $this->discardEarlierRtClaimRefusalOrders($frame->term, $source->nodeId);
@@ -3433,56 +3676,23 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerLink $link Link the request arrived on
      * @param PeerStopAgentDTO $frame Received stop-agent frame
-     * @param ?PeerRequestReply $reply Answer on the requesting session, absent in a query prefix
+     * @param PeerRequestReply $reply Answer on the requesting session
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws PeerTransportException When the stopped status cannot be carried as a control reply
      */
-    public function onStopAgentReceived(PeerLink $link, PeerStopAgentDTO $frame, ?PeerRequestReply $reply): void
+    public function onStopAgentReceived(PeerLink $link, PeerStopAgentDTO $frame, PeerRequestReply $reply): void
     {
         $from = $link->remoteIdentity()?->nodeId;
-        if (($reply !== null && $this->preparingShutdown) || $this->placement === null || $from === null) {
-            $reply?->refuse(DeliveryRefusalReason::NotLeader);
+        if ($this->preparingShutdown || $this->placement === null || $from === null) {
+            $reply->refuse(DeliveryRefusalReason::NotLeader);
             return;
         }
         $held = $link->nodeSession();
-        if ($reply !== null && $held !== null && $held->nodeId === $from && $this->holdRtClaimRefusalOrder($held, $frame, $reply)) {
+        if ($held !== null && $held->nodeId === $from && $this->holdRtClaimRefusalOrder($held, $frame, $reply)) {
             return;
         }
         $this->placement->onStopAgent($from, $frame, $reply);
-    }
-
-    /**
-     * Routes a received agent-status reply to the placement coordinator to track.
-     *
-     * @param PeerLink $link Link the reply arrived on
-     * @param PeerAgentStatusDTO $frame Received agent-status frame
-     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
-     */
-    public function onAgentStatusReceived(PeerLink $link, PeerAgentStatusDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->runPlacementDuty(fn () => $this->placement?->onAgentStatus($from, $frame));
-        }
-    }
-
-    /**
-     * Routes a received placement query to the placement coordinator to answer.
-     *
-     * @param PeerLink $link Link the query arrived on
-     * @param PeerPlacementQueryDTO $frame Received query
-     * @throws PeerTransportException When the placement snapshot metadata is invalid
-     */
-    public function onPlacementQueryReceived(PeerLink $link, PeerPlacementQueryDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->placement?->onPlacementQuery($from, $frame);
-        }
     }
 
     /**
@@ -3582,41 +3792,6 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->agentRestartDoor->requestPeerAgentRestart($frame, $route);
         $reply->done();
-    }
-
-    /**
-     * Routes a received placement report to the placement coordinator to rebuild its view.
-     *
-     * @param PeerLink $link Link the report arrived on
-     * @param PeerPlacementReportDTO $frame Received placement-report frame
-     * @throws InvalidFormatException When a tracked delivery has an invalid completion address
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
-     */
-    public function onPlacementReportReceived(PeerLink $link, PeerPlacementReportDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $sendRefusedStop = $this->rtClaimRefusalStopRoute($from);
-            $this->runPlacementDuty(fn () => $this->placement?->onPlacementReport($from, $frame, $sendRefusedStop));
-        }
-    }
-
-    /**
-     * Routes a received placement view to the placement coordinator to answer lookups from.
-     *
-     * @param PeerLink $link Link the view arrived on
-     * @param PeerPlacementViewDTO $frame Received placement-view frame
-     * @throws EnvException When placement source confirmation cannot read cluster mode
-     * @throws PeerTransportException When the placement snapshot metadata is invalid
-     */
-    public function onPlacementViewReceived(PeerLink $link, PeerPlacementViewDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->placement?->onPlacementView($from, $frame);
-        }
     }
 
     /**
@@ -5036,9 +5211,7 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function sendToNode(string $nodeId, PeerDTO $frame, ?Closure $mayAdmit = null): bool
     {
-        $assigned = $frame instanceof PeerPlacementQueryDTO && $frame->orderedPrefix instanceof PeerPlacementPrefix
-            ? $frame->orderedPrefix->positionAssigned : null;
-        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit, positionAssigned: $assigned) !== PeerSendAdmission::Refused;
+        return $this->sendNodeFrame($nodeId, $frame, null, $mayAdmit) !== PeerSendAdmission::Refused;
     }
 
     /**
@@ -5098,16 +5271,47 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Takes a position for an opted-in frame at its actual turn. Capacity refusal leaves both queues intact.
+     *
+     * @param PeerNodeSession $held Exact recipient
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO $frame Opted-in control frame
+     * @param string $json Original encoding
+     * @param Closure(PeerSession, int): void $positionAssigned Receives the actual session position
+     * @return PeerSendAdmission Disposition of the numbered frame
+     */
+    private function admitPlacementTopicFrame(
+        PeerNodeSession $held,
+        PeerTopicSnapshotDTO|PeerTopicChangeDTO|PeerTopicResyncDTO $frame,
+        string $json,
+        Closure $positionAssigned,
+    ): PeerSendAdmission {
+        if (!$this->isCurrentPeerSession($held)) {
+            return PeerSendAdmission::Refused;
+        }
+        $turn = PeerPackedTurn::pack($this, $frame, $json);
+        if ($turn === null) {
+            return PeerSendAdmission::Refused;
+        }
+        return $this->admitToSession($held, $turn, $positionAssigned, null, recoverable: true);
+    }
+
+    /**
      * @internal Numbers one packed turn into the exact session. Its writer carries it now or on the next connection.
      *
      * @param PeerNodeSession $held Exact generation receiving the turn
-     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param PeerPackedTurn $turn Packed frame
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of the frame
      * @param ?Closure(): bool $mayAdmit Local permission checked before numbering
+     * @param bool $recoverable Whether this single placement topic payload must leave the session live at capacity
      * @return PeerSendAdmission Disposition of the main frame in the resend buffer
      */
-    public function admitToSession(PeerNodeSession $held, PeerPackedTurn $turn, ?Closure $positionAssigned, ?Closure $mayAdmit): PeerSendAdmission
-    {
+    public function admitToSession(
+        PeerNodeSession $held,
+        PeerPackedTurn $turn,
+        ?Closure $positionAssigned,
+        ?Closure $mayAdmit,
+        bool $recoverable = false,
+    ): PeerSendAdmission {
         if ($mayAdmit !== null && !$mayAdmit()) {
             return $turn->request === null ? PeerSendAdmission::Accepted : PeerSendAdmission::Refused;
         }
@@ -5115,12 +5319,12 @@ final class PeerServer extends AbstractTlsServer implements
             if ($this->peerOwnersRetired || $this->sessionForAdmission($held->nodeId) !== $held) {
                 return PeerSendAdmission::Refused;
             }
-            $ready = $turn->forAdmission();
-            if ($ready === null) {
-                return PeerSendAdmission::Accepted;
+            if ($recoverable && ($held->writer()?->hasPlacementTopicWriteSpace() === false
+                || !$held->session->canRetainPayload(strlen($turn->json)))) {
+                return PeerSendAdmission::Refused;
             }
             $position = $held->session->nextPosition();
-            $admission = $ready->sendTo($held->session);
+            $admission = $turn->sendTo($held->session);
             if ($positionAssigned !== null && $admission === PeerSendAdmission::Accepted) {
                 $positionAssigned($held->session, $position);
             }
@@ -6796,13 +7000,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $session,
                 $stop,
                 function (PeerRequestOutcome $result) use ($outcome, $session): void {
-                    $retryRoute = $session === null ? null : match ($result->outcome) {
-                        DeliveryOutcome::Expired => $this->isCurrentPeerSession($session)
-                            ? $this->rtClaimRefusalStopRoute($session->nodeId)
-                            : $this->rtClaimRefusalStopRejoinRoute($session),
-                        DeliveryOutcome::NotDelivered => $this->rtClaimRefusalStopRejoinRoute($session),
-                        default => null,
-                    };
+                    $retryRoute = $result->outcome === DeliveryOutcome::Expired && $session !== null && $this->isCurrentPeerSession($session)
+                        ? $this->hostedRefusalStopRoute($session) : null;
                     $outcome($result, $retryRoute);
                 },
                 fn (string $line, PeerPendingRequest $request): bool => $this->sendPackedToSession(
@@ -6813,19 +7012,32 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param PeerNodeSession $previous Ended session whose unexecuted Stop may be retried
-     * @return ?Closure Route when the same remote start already rejoined behind its refusal picture and query
+     * @param PeerNodeSession $held Exact session whose refusal publication precedes a repeated dependent Stop
+     * @return ?Closure The existing refusal request route once that publication has entered the session's RT turn
      */
-    private function rtClaimRefusalStopRejoinRoute(PeerNodeSession $previous): ?Closure
+    private function hostedRefusalStopRoute(PeerNodeSession $held): ?Closure
     {
-        $held = $this->sessions[$previous->nodeId] ?? null;
-        $topic = $this->rtClaimRefusalsTopics[$previous->nodeId] ?? null;
-        if ($previous->session->endReason() === null || $held === null || $held->remoteStart !== $previous->remoteStart
-            || !$held->placementHandshakeComplete || !$this->isCurrentPeerSession($held)
-            || $topic === null || !$topic[self::REFUSAL_PUBLISHER]->serves($held)) {
+        $topic = $this->rtClaimRefusalsTopics[$held->nodeId] ?? null;
+        if (!$this->isCurrentPeerSession($held) || $topic === null || $topic[self::REFUSAL_START] !== $held->remoteStart
+            || !$topic[self::REFUSAL_PUBLISHER]->serves($held)) {
             return null;
         }
-        return $this->rtClaimRefusalStopRoute($held->nodeId);
+        $publisher = $topic[self::REFUSAL_PUBLISHER];
+        $route = $this->rtClaimRefusalStopRoute($held->nodeId);
+        return static function (PeerStopAgentDTO $stop, Closure $outcome, Closure $admitted, Closure $current) use ($held, $publisher, $route): void {
+            $mayAdmit = static function () use ($held, $publisher, $stop, $current): bool {
+                if (!$current() || !$publisher->serves($held)) {
+                    return false;
+                }
+                $picture = $publisher->snapshot()->picture;
+                return $picture instanceof RtClaimRefusalsPicture && array_any(
+                    $picture->refusals,
+                    static fn (RtClaimRefusal $refusal): bool => $refusal->authorityTerm === $stop->authorityTerm
+                        && $refusal->agentType === $stop->agentType && $refusal->agentIndex === $stop->agentIndex,
+                );
+            };
+            $route($stop, $outcome, $admitted, $mayAdmit);
+        };
     }
 
     /**

@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster;
 
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\ClusterNode;
@@ -22,8 +24,6 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\PeerSessionInspector;
@@ -713,7 +713,10 @@ final class ClusterContextTest extends TestCase
         $this->enableClusterNode();
         [$context, $placement] = $this->contextWithALeader();
         $refusal = PlacementRefusal::insufficientCapacity('node-b', ['slots' => ['cost' => 1.0, 'free' => 0.0]]);
-        FakePlacementMesh::reply($placement, 'node-c', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '1')]));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', state: PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
         $placement->placeAgentOnNode('render', '9', 'node-b');
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::failed('render', '9', 'node-b is full', [$refusal]));
 
@@ -772,7 +775,10 @@ final class ClusterContextTest extends TestCase
     {
         $this->enableClusterNode();
         [$context, $placement] = $this->contextWithALeader(nodeB: ['worker']);
-        FakePlacementMesh::reply($placement, 'node-c', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '1')]));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', state: PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
 
         $this->assertNull($placement->placeAgentOnBestNode('render', '9'));
         $inspection = $context->inspect();
@@ -811,7 +817,10 @@ final class ClusterContextTest extends TestCase
     {
         $this->enableClusterNode();
         [$context, $placement] = $this->contextWithALeader(nodeB: ['worker']);
-        FakePlacementMesh::reply($placement, 'node-c', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '9')]));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', state: PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
 
         try {
             $placement->placeAgentOnNode('render', '9', 'node-b');
@@ -840,7 +849,10 @@ final class ClusterContextTest extends TestCase
     {
         $this->enableClusterNode();
         [$context, $placement] = $this->contextWithALeader(nodeB: ['worker']);
-        FakePlacementMesh::reply($placement, 'node-c', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', '1')]));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '1', state: PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
         $this->assertNull($placement->placeAgentOnBestNode('render', '9'));
         $this->assertCount(1, $context->inspect()[ClusterCommandConstants::FIELD_PLACEMENT_REFUSALS_SNAPSHOT]);
 
@@ -855,6 +867,7 @@ final class ClusterContextTest extends TestCase
         [$context, $placement] = $this->contextWithALeader();
         $placement->registry()->put(new PlacementRecord('render', 'waiting', null, PlacementState::Failed, 'no room'));
         $placement->registry()->put(new PlacementRecord('render', 'canceled', null, PlacementState::Stopped));
+        $placement->tick(1000.0);
         $inspection = $context->inspect();
         $snapshot = $inspection[ClusterCommandConstants::FIELD_PLACEMENT_SNAPSHOT];
         self::assertSame($placement->placementSnapshot()?->toArray(), $snapshot);
@@ -876,12 +889,12 @@ final class ClusterContextTest extends TestCase
             $placement = new ClusterPlacement('node-a', new FakePlacementMesh([]), new FakePlacementExecutor());
             $context->registerPlacement($placement);
             $this->observeMaster('leader', 7);
-            $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 7));
+            PlacementTopicsFixture::recognize($placement, 'leader', 7);
             $snapshot = new PlacementSnapshot('leader', 7, 19, [
                 new PlacementRecord('render', 'waiting', null, PlacementState::Unplaced, 'no room'),
                 new PlacementRecord('render', 'canceled', null, PlacementState::Stopped),
             ]);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], $snapshot));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], $snapshot));
             $before = $context->inspect();
             self::assertSame('leader', $before[ClusterCommandConstants::FIELD_LEADER_ID]);
             self::assertNull($before[ClusterCommandConstants::FIELD_TERM]);
@@ -925,9 +938,10 @@ final class ClusterContextTest extends TestCase
             online: ['node-a', 'node-b', 'node-c'],
         );
         $placement = new ClusterPlacement('node-a', $mesh, new FakePlacementExecutor(['worker']));
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(1000.0);
-        FakePlacementMesh::reply($placement, 'node-b', new PeerPlacementReportDTO([]));
-        FakePlacementMesh::reply($placement, 'node-c', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'node-b', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'node-c', new HostedAgentsPicture([], null));
         $placement->tick(1000.0);
         $context = new ClusterContext();
         $context->registerPlacement($placement);

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
-use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Closure;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
@@ -13,8 +12,12 @@ use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\MembershipChange;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
+use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -26,10 +29,12 @@ use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\ResourceProfile;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Hilos;
 use Hilos\Tests\Unit\Cluster\Placement\NativePlacementExecutor;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 /** Observe the term floor between the slave's handshake and the next election tick. */
@@ -51,6 +56,7 @@ final class PeerServerTermFloorTest extends TestCase
         $oldOrder = new PlacementId('old', 5, 1);
         $slavePlacement = $this->installPlacement('s');
         $this->network->within('s', static function () use ($slavePlacement, $oldOrder): void {
+            self::recognizeFormerLeader($slavePlacement, $oldOrder);
             PlaceRequestFixture::receive($slavePlacement, 'old', new PeerPlaceAgentDTO('render', '9', $oldOrder));
         });
         self::assertSame($oldOrder->toArray(), $slavePlacement->localPlacementId('render:9')?->toArray());
@@ -79,7 +85,6 @@ final class PeerServerTermFloorTest extends TestCase
             'leader after handshake' => $coordinator->amLeader(),
             'terms lost at handshake' => $lostTerms,
         ];
-        $handshakeJournalSize = count($this->network->journal());
 
         $this->tickElection($coordinator, $now);
         $this->network->run();
@@ -87,40 +92,39 @@ final class PeerServerTermFloorTest extends TestCase
         $this->network->run();
 
         $journal = $this->network->journal();
-        $queryTerms = [];
+        $claims = [];
+        $publications = [];
         foreach ($pipe->deliveredFrames('a') as $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                $queryTerms[] = $frame->authorityTerm;
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange
+                && $frame->change->value instanceof MembershipLeadershipClaim && $frame->change->value->leads) {
+                $claims[] = $frame->change->value->term;
+            }
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof PlacementViewChange
+                && $frame->change->picture->view !== null) {
+                $publications[] = $frame->change->picture->view->placementSnapshot->term;
             }
         }
-        self::assertSame([6], $queryTerms);
-        $rebuildFrames = [
-            'p1 a>s ' . PeerPlacementQueryDTO::MESSAGE_TYPE,
-            'p1 s>a ' . PeerPlacementReportDTO::MESSAGE_TYPE,
-        ];
+        self::assertSame([6], array_slice($claims, -1));
+        self::assertSame([6], $publications);
+        $hosted = array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('s')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture);
+        self::assertCount(1, $hosted);
+        self::assertEquals($oldOrder, reset($hosted)->picture->agents[0]->placementId);
         $adopted = $masterPlacement->registry()->get('render:9');
         self::assertSame([
             'term after handshake' => 5,
             'leader after handshake' => false,
             'terms lost at handshake' => $electBeforeJoin ? [1] : [],
-            'query to the slave before the election' => false,
             'elected term' => 6,
             'leader after election' => true,
-            'rebuild frames after election' => $rebuildFrames,
             'adopted host' => 's',
             'adopted order' => $oldOrder->toArray(),
             'sent a place order' => false,
         ], [
             ...$afterHandshake,
-            'query to the slave before the election' => in_array(
-                'p1 a>s ' . PeerPlacementQueryDTO::MESSAGE_TYPE,
-                array_slice($journal, 0, $handshakeJournalSize),
-                true,
-            ),
             'elected term' => $coordinator->term(),
             'leader after election' => $coordinator->amLeader(),
-            'rebuild frames after election' => array_values(array_intersect(array_slice($journal, $handshakeJournalSize), $rebuildFrames)),
             'adopted host' => $adopted?->nodeId,
             'adopted order' => $adopted?->placementId?->toArray(),
             'sent a place order' => in_array('p1 a>s ' . PeerPlaceAgentDTO::MESSAGE_TYPE, $journal, true),
@@ -140,16 +144,36 @@ final class PeerServerTermFloorTest extends TestCase
 
         $slave = $this->installPlacement('s');
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
-        $this->network->within('s', static fn () => PlaceRequestFixture::receive($slave, 'old', $order));
+        $this->network->within('s', static function () use ($slave, $order): void {
+            self::recognizeFormerLeader($slave, $order->placementId);
+            PlaceRequestFixture::receive($slave, 'old', $order);
+        });
         $now = 1000.0;
         $lostTerms = [];
         $coordinator = $this->installCoordinator($this->installPlacement('a'), $now, $lostTerms);
         $this->tickElection($coordinator, $now);
         self::assertTrue($coordinator->amLeader());
-        // The election adds its addressed refusal snapshot before the rebuild query behind the full replay.
-        self::assertSame($last + 4, $sender->session->counters()->sent);
-        $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
-        $this->network->run();
+        // The election adds membership changes and its addressed refusal snapshot behind the full replay.
+        self::assertSame($last + 3, $sender->session->counters()->sent);
+        $loop = new EventLoop();
+        $server = $this->network->server('a');
+        $delivery = new ReflectionMethod(PeerServer::class, 'placementTopicSession');
+        $topics = [];
+        try {
+            foreach ([PeerTopicName::HostedAgents, PeerTopicName::PlacementView] as $topic) {
+                $topics[] = $held = $delivery->invoke($server, $sender, $topic);
+                $held->bind($loop);
+            }
+            $second = $this->network->link('a', 's', self::WINDOW_PART_BYTES);
+            $this->network->run();
+            $this->network->within('a', $loop->tick(...));
+            $this->network->run();
+        } finally {
+            foreach ($topics as $held) {
+                $held->bind(null);
+            }
+            $loop->close();
+        }
 
         self::assertSame([1], $lostTerms);
         self::assertSame(5, $coordinator->term());
@@ -158,11 +182,11 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertFalse($second->isCut());
         $this->assertWindowAndBootstrap($second, $prefix, count($ids), [
             PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
-            PeerPlacementQueryDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE, PeerPlacementReportDTO::MESSAGE_TYPE,
+            PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
         ]);
         self::assertContains((new PeerSessionAckDTO($last + 6))->toJson(), $second->deliveredFrames('s'));
         $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::RtClaimRefusals));
         self::assertEquals([new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([]))], $snapshots);
     }
 
@@ -182,6 +206,7 @@ final class PeerServerTermFloorTest extends TestCase
         $slavePlacement = $this->installPlacement('s');
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('old', 5, 1));
         $this->network->within('s', function () use ($slavePlacement, $order): void {
+            self::recognizeFormerLeader($slavePlacement, $order->placementId);
             PlaceRequestFixture::receive($slavePlacement, 'old', $order);
             $this->network->server('s')->prepareShutdown();
         });
@@ -198,7 +223,7 @@ final class PeerServerTermFloorTest extends TestCase
         self::assertTrue($registry->isOnline('s'));
         self::assertSame(5, $held->writer()?->remoteKnownTerm());
         self::assertSame(0, $coordinator->term());
-        self::assertContains('p2 a>s ' . PeerPlacementReportDTO::MESSAGE_TYPE, $this->network->journal());
+        self::assertContains('p2 s>a ' . PeerTopicSnapshotDTO::MESSAGE_TYPE, $this->network->journal());
     }
 
     /** Give the slave enough advertised capacity for the order from its former leader. */
@@ -228,9 +253,20 @@ final class PeerServerTermFloorTest extends TestCase
                 $server->placement = $placement;
             }, null, PeerServer::class)();
             Hilos::$cluster->registerPlacement($placement);
+            $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+            $server->registerPlacementViewTopic($placement);
 
             return $placement;
         });
+    }
+
+    /** @param PlacementId $order Order inherited from the former established leader */
+    private static function recognizeFormerLeader(ClusterPlacement $host, PlacementId $order): void
+    {
+        $leadership = new MembershipLeadership();
+        Hilos::$cluster->registerLeadership($leadership);
+        $leadership->refresh([$order->leaderNodeId => new MembershipLeadershipClaim($order->term, true)]);
+        $host->recognizeHostedPlacementLeader($order->leaderNodeId, $order->term);
     }
 
     /**

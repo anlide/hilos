@@ -50,7 +50,7 @@ final class PeerPlacementVerdictDTO extends PeerDTO
     /** @var string Payload key: placement-gate refusals behind a not-placed verdict, always a list */
     public const string FIELD_REFUSALS = 'refusals';
 
-    public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
+    public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
 
     /**
      * @param string $agentType Agent type

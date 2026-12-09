@@ -4,13 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
-use Hilos\Tests\Unit\Cluster\Placement\PlacementQueryFixture;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementRequestFixture;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
@@ -24,11 +29,9 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerLink;
-use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
@@ -53,6 +56,7 @@ use Hilos\Core\Daemon\PeerCommandRefusalSource;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Socket\Server\AbstractServer;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\CommandReplyOrigins;
@@ -679,9 +683,10 @@ final class AgentRestartsTest extends TestCase
     public function testLeaderMovesPolicyOnlyAfterOldHostReportsStopped(): void
     {
         [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10']]);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(1000.0);
-        FakePlacementMesh::reply($placement, 'remote', new PeerPlacementReportDTO([]));
-        FakePlacementMesh::reply($placement, 'target', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'remote', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'target', new HostedAgentsPicture([], null));
         $placement->tick(1000.0);
         $order = new PlacementId('self', 0, 1);
         $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $order));
@@ -725,9 +730,10 @@ final class AgentRestartsTest extends TestCase
         };
         [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10']], $manager);
         $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        $topics = new PlacementTopicsFixture('self', $placement, rejoinStops: true);
         $placement->onBecameLeader($now, 7);
-        FakePlacementMesh::reply($placement, 'remote', new PeerPlacementReportDTO([]));
-        FakePlacementMesh::reply($placement, 'target', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'remote', new HostedAgentsPicture([], null));
+        FakePlacementMesh::hosted($placement, 'target', new HostedAgentsPicture([], null));
         $placement->tick($now);
         $order = new PlacementId('self', 7, 1);
         $placement->registry()->put(new PlacementRecord('policy', null, 'remote', PlacementState::Started, placementId: $order));
@@ -746,12 +752,16 @@ final class AgentRestartsTest extends TestCase
 
         Hilos::$cluster->registry()->recordPeer($identity, $now + 0.1);
         $placement->noteNodeOnline('remote', $now + 0.1);
-        $placement->onPeerHandshaked('remote');
-        $query = $mesh->takeFixtureQuery('remote');
-        self::assertNotNull($query);
-        self::assertInstanceOf(PeerPlacementPrefix::class, $query->orderedPrefix);
-        self::assertEquals($stop, PeerDTO::fromWire($query->orderedPrefix->span()->payload(1)));
-        $placement->onPlacementReport('remote', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        $previousHost = $topics->session('remote');
+        $joinedHost = $topics->reconnect('remote');
+        self::assertNotSame($previousHost, $joinedHost);
+        $stops = array_values(array_filter(array_column($mesh->sent, 1),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO));
+        self::assertEquals([$stop, $stop], $stops);
+        $mesh->completeRequest($stops[1], new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()), attempt: 1);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $topics->hosted('remote', new HostedAgentsPicture([], null));
+        $placement->tick($now + 0.1);
         $replacement = $placement->registry()->get('policy');
         self::assertSame('target', $replacement?->nodeId);
         self::assertTrue($order->precedes($replacement->placementId));
@@ -958,9 +968,10 @@ final class AgentRestartsTest extends TestCase
     public function testAcceptedMoveRepliesToBothCallersBeforeRecoveringTheOtherDeadline(bool $failsAgain): void
     {
         [$placement, $mesh] = $this->installCluster(true, ['self' => [], 'remote' => [], 'target' => ['slots=10'], 'origin' => []]);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(1000.0, 7);
         foreach (['remote', 'target', 'origin'] as $peer) {
-            FakePlacementMesh::reply($placement, $peer, new PeerPlacementReportDTO([]));
+            FakePlacementMesh::hosted($placement, $peer, new HostedAgentsPicture([], null));
         }
         $placement->tick(1000.0);
         $old = new PlacementId('self', 7, 1);
@@ -1085,14 +1096,14 @@ final class AgentRestartsTest extends TestCase
 
     #[TestWith(['grace', 1])]
     #[TestWith(['grace', 2])]
-    #[TestWith(['status', 1])]
+    #[TestWith(['change', 1])]
     #[TestWith(['report', 1])]
     #[TestWith(['report-missing', 1])]
     #[TestWith(['grace', 1, 'observer'])]
     #[TestWith(['grace', 0, 'observer'])]
     #[TestWith(['grace', 1, 'direct'])]
     #[TestWith(['grace', 1, 'poll'])]
-    #[TestWith(['report', 1, 'registry'])]
+    #[TestWith(['change', 1, 'registry'])]
     #[TestWith(['report', 1, 'pair'])]
     #[TestWith(['report', 2, 'pair'])]
     #[TestWith(['report', 1, 'changed'])]
@@ -1100,11 +1111,11 @@ final class AgentRestartsTest extends TestCase
     #[TestWith(['report', 1, 'rebind'])]
     #[TestWith(['report', 1, 'empty'])]
     #[TestWith(['grace', 1, 'pair'])]
-    #[TestWith(['report', 1, 'empty', 'open'])]
-    #[TestWith(['report', 2, 'empty', 'refuse-open'])]
-    #[TestWith(['report', 2, 'empty', 'refuse-join'])]
-    #[TestWith(['report', 2, 'pair', 'refuse-earlier'])]
-    #[TestWith(['report', 1, 'pair', 'later'])]
+    #[TestWith(['change', 1, 'empty', 'open'])]
+    #[TestWith(['change', 2, 'empty', 'refuse-open'])]
+    #[TestWith(['change', 2, 'empty', 'refuse-join'])]
+    #[TestWith(['change', 2, 'pair', 'refuse-earlier'])]
+    #[TestWith(['change', 1, 'pair', 'later'])]
     public function testNativePlacementOutcomeRecoversTheNextCommandDeadline(
         string $entry,
         int $armFailures,
@@ -1161,9 +1172,10 @@ final class AgentRestartsTest extends TestCase
                 new ReflectionMethod(DaemonManager::class, 'attachCommandRequestEventLoop')->invoke($master);
                 new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($master);
                 $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+                $topics = new PlacementTopicsFixture('self', $placement, rejoinStops: $entry === 'report-missing', server: $peer);
                 $placement->onBecameLeader($now, 7);
                 foreach (['remote', 'target', 'origin'] as $node) {
-                    FakePlacementMesh::reply($placement, $node, new PeerPlacementReportDTO([]));
+                    FakePlacementMesh::hosted($placement, $node, new HostedAgentsPicture([], null));
                 }
                 $placement->tick($now);
 
@@ -1253,6 +1265,16 @@ final class AgentRestartsTest extends TestCase
                 $joinRun = $readRuns->getValue($this->restarts)['replica'] ?? null;
                 $handoffs = $this->worker->restarted;
 
+                if ($entry === 'report-missing') {
+                    $attacher = new ReflectionProperty(AbstractServer::class, 'clientSocketAttacher');
+                    $attacher->setValue($peer, null);
+                    $placement->noteNodeOffline('target', $now);
+                    $network->restart('target');
+                    $target = $network->link('self', 'target');
+                    $network->run();
+                    $placement->noteNodeOnline('target', $now);
+                    $peer->setClientSocketAttacher(static function (): void {});
+                }
                 $peer->attachEventLoop($loop);
                 $targetLink = array_find($peer->getClients(), static fn (PeerLink $link): bool => $link->remoteIdentity()?->nodeId === 'target');
                 self::assertNotNull($targetLink);
@@ -1260,16 +1282,22 @@ final class AgentRestartsTest extends TestCase
                     $placement->noteNodeOffline('target', 0.0);
                     $mesh->capabilities = [];
                 } else {
+                    $version = ($topics->session('target')->placementTopic(PeerTopicName::HostedAgents)?->copyVersion() ?? 0) + 1;
                     if ($entry === 'report' || $entry === 'report-missing') {
-                        $placement->onPeerHandshaked('target');
-                        $query = $mesh->takeFixtureQuery('target');
-                        $frame = new PeerPlacementReportDTO($entry === 'report-missing' ? [] : $entries, queryId: $query->queryId);
+                        $frames = [new PeerTopicSnapshotDTO(
+                            PeerTopicName::HostedAgents, $version, new HostedAgentsPicture($entry === 'report-missing' ? [] : $entries, null),
+                        )];
                     } else {
-                        $frame = PeerAgentStatusDTO::started('policy', null, 1, $order, 7, workerStarted: true);
+                        $frames = [];
+                        foreach ($entries as $hosted) {
+                            $frames[] = new PeerTopicChangeDTO(PeerTopicName::HostedAgents, $version++, new HostedAgentsChange($hosted));
+                        }
                     }
-                    $network->within('target', static function () use ($network, $frame): void {
+                    $network->within('target', static function () use ($network, $frames): void {
                         $sender = $network->server('target');
-                        self::assertTrue($sender->sendToNode('self', $frame));
+                        foreach ($frames as $frame) {
+                            self::assertTrue($sender->sendToNode('self', $frame));
+                        }
                         foreach ($sender->getClients() as $client) {
                             $client->write();
                         }
@@ -1277,16 +1305,49 @@ final class AgentRestartsTest extends TestCase
                     if ($admission !== null) {
                         $sendRestart('numbered');
                     }
-                    $read = $loop->createReadyWork(function () use ($master, $peer, $targetLink, $scenario, $registration, &$reportRead): void {
+                    $read = $loop->createReadyWork(function () use (
+                        $master, $peer, $targetLink, $entry, $scenario, $admission, $readRuns, $registration, &$arms, &$reportRead,
+                    ): void {
+                        if ($admission !== null) {
+                            self::assertSame([], $arms);
+                            $runs = $readRuns->getValue($this->restarts);
+                            self::assertSame(['first', 'joined'], array_keys($runs['policy']->waiters));
+                            self::assertSame(['second'], array_keys($runs['indexed-policy:batch']->waiters));
+                        }
                         $master->readPeer($peer, $targetLink);
-                        if ($scenario === 'rebind') {
-                            $due = new ReflectionProperty(DaemonManager::class, 'agentRestartDeadlineDue');
-                            $due->setValue($master, false);
-                            $this->restarts->attachEventLoop($registration, static function () use ($master, $due): void {
-                                $due->setValue($master, true);
-                            });
+                        if ($entry === 'report' || $entry === 'report-missing') {
+                            self::assertSame([], $arms, 'Reading the snapshot leaves deadline registration to placement duty');
+                            self::assertSame(['first', 'joined'], array_keys($readRuns->getValue($this->restarts)['policy']->waiters));
+                        }
+                        if ($admission !== null) {
+                            $runs = $readRuns->getValue($this->restarts);
+                            self::assertArrayNotHasKey('policy', $runs);
+                            self::assertArrayNotHasKey('indexed-policy:batch', $runs);
+                            self::assertSame($admission === 'later' ? [false] : [false, false], $arms);
+                            self::assertTrue(new ReflectionProperty(DaemonManager::class, 'agentRestartDeadlineDue')->getValue($master));
+                            if ($admission !== 'open') {
+                                self::assertNull($this->timer()->getDeadline());
+                            }
                         }
                         $reportRead = true;
+                        if ($scenario === 'rebind') {
+                            $peer->setPlacementDuty(function (Closure $operation) use ($master, $peer, $registration, $readRuns, &$arms): void {
+                                $this->restarts->runPeerPlacementDuty($operation);
+                                $peer->setPlacementDuty($this->restarts->runPeerPlacementDuty(...));
+                                self::assertSame([true], $arms);
+                                $runs = $readRuns->getValue($this->restarts);
+                                self::assertArrayNotHasKey('policy', $runs);
+                                self::assertArrayNotHasKey('indexed-policy:batch', $runs);
+                                $due = new ReflectionProperty(DaemonManager::class, 'agentRestartDeadlineDue');
+                                self::assertTrue($due->getValue($master));
+                                self::assertNull($this->timer()->getDeadline());
+                                $due->setValue($master, false);
+                                $this->restarts->attachEventLoop($registration, static function () use ($master, $due): void {
+                                    $due->setValue($master, true);
+                                });
+                                self::assertTrue($due->getValue($master), 'Rebinding restores the pending deadline cue');
+                            });
+                        }
                     });
                     $read->markReady();
                 }
@@ -1342,7 +1403,7 @@ final class AgentRestartsTest extends TestCase
                             self::assertSame([false], $arms);
                         } else {
                             self::assertSame($registrationFailure, $master->failures[0]->failure->getPrevious());
-                            self::assertSame([false, $entry === 'report'], $arms);
+                            self::assertSame($entry === 'report' ? [true, true] : [false, false], $arms);
                             self::assertNull(new ReflectionProperty(AgentRestarts::class, 'deadlineTimer')->getValue($this->restarts));
                         }
                     }
@@ -1386,7 +1447,11 @@ final class AgentRestartsTest extends TestCase
                 }
                 self::assertSame($deadline, $this->timer()->getDeadline());
                 if ($admission === null) {
-                    self::assertSame($scenario === 'empty' ? [false] : [false, $entry !== 'grace'], $arms);
+                    self::assertSame(match ($entry) {
+                        'grace' => [false, false],
+                        'change' => [false, true],
+                        default => $scenario === 'empty' ? [true] : [true, true],
+                    }, $arms);
                 }
                 if ($entry === 'report-missing') {
                     $replacement = $placement->registry()->get('policy');
@@ -1470,7 +1535,9 @@ final class AgentRestartsTest extends TestCase
                     );
                 }
                 $this->restarts->onAgentStarted('replica');
-                self::assertSame($correlation, $this->nextReply()->correlationId);
+                $reply = $this->nextReply();
+                self::assertSame($correlation, $reply->correlationId);
+                self::assertSame(CommandConstants::STATUS_OK, $reply->status);
                 self::assertNull(Hilos::$sr->getNextQueuedSignal());
             });
         } finally {
@@ -2026,7 +2093,6 @@ final class AgentRestartsTestLeadership implements Leadership
 /** Placement peer facts kept separate from restart forwarding. */
 final class AgentRestartsTestMesh implements PlacementMesh
 {
-    use PlacementQueryFixture;
     use PlacementRequestFixture;
 
     /** @var list<array{string, PeerDTO}> */
@@ -2040,13 +2106,11 @@ final class AgentRestartsTestMesh implements PlacementMesh
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $this->sent[] = [$nodeId, $frame];
-        $this->captureFixtureQuery($frame, $nodeId);
         return true;
     }
 
     public function broadcastToNodes(PeerDTO $frame): void
     {
-        $this->captureFixtureQuery($frame);
     }
 
     public function nodeCapabilities(string $nodeId): ?array

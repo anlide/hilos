@@ -53,7 +53,7 @@ final class PeerAgentStatusDTO extends PeerDTO
 
     public const string FIELD_PLACEMENT_ID = PlacementRecord::FIELD_PLACEMENT_ID;
 
-    public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
+    public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
 
     public const string FIELD_STOP_ID = PeerStopAgentDTO::FIELD_STOP_ID;
 

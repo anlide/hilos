@@ -4,6 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
@@ -17,13 +21,9 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
-use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\ClusterContext;
@@ -114,27 +114,26 @@ final class ClusterPlacementEventLoopTest extends TestCase
         self::assertFalse($this->loop->hasReadyWork());
     }
 
-    public function testASynchronousRejoinReportJudgesOnlyTheOriginalOrder(): void
+    public function testAHostedSnapshotReceivedDuringPlaceCannotJudgeTheNewOrder(): void
     {
-        [$placement, $mesh] = $this->leader();
-        $mesh->online = ['host'];
-        $placement->placeAgentOnNode('render', '1', 'host');
-        $old = $placement->registry()->get('render:1')->placementId;
-        $mesh->sent = [];
-        $mesh->send = static function (string $node, PeerDTO $frame) use ($placement): void {
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                $report = new PeerPlacementReportDTO([], queryId: $frame->queryId);
-                $placement->onPlacementReport($node, $report);
-                $placement->onPlacementReport($node, $report);
+        [$placement, $mesh, , $topics] = $this->leader(withTopics: true);
+        $mesh->online = ['leader', 'host'];
+        $first = $topics->session('host');
+        $this->assertNotSame($first, $topics->reconnect('host'));
+        $topics->hosted('host', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
+        $mesh->send = static function (string $node, PeerDTO $frame) use ($topics): void {
+            if ($frame instanceof PeerPlaceAgentDTO) {
+                $topics->hosted($node, new HostedAgentsPicture([], null));
             }
         };
-        $placement->onPeerHandshaked('host');
-
+        $mesh->sent = [];
+        $placement->placeAgentOnNode('render', '1', 'host');
         $current = $placement->registry()->get('render:1');
         self::assertSame('host', $current?->nodeId);
         self::assertSame(PlacementState::Placing, $current->state);
-        self::assertTrue($old->precedes($current->placementId));
-        self::assertCount(1, array_filter($mesh->sent, static fn(array $sent): bool => $sent[1] instanceof PeerPlaceAgentDTO));
+        self::assertCount(1, array_filter($mesh->sent, static fn (array $sent): bool => $sent[1] instanceof PeerPlaceAgentDTO));
+        self::assertEquals($mesh->sent[0][1]->placementId, $current->placementId);
     }
 
     /** @param bool $native Whether to reconcile in the native loop or the explicit-time tick */
@@ -142,7 +141,9 @@ final class ClusterPlacementEventLoopTest extends TestCase
     #[TestWith([true])]
     public function testRegistryReconciliationRetiresOnlyStopsThatLostTheirAssignment(bool $native): void
     {
-        [$placement, $mesh] = $this->leader();
+        [$placement, $mesh, , $topics] = $this->leader(withTopics: true, rejoinStops: true);
+        $mesh->online = ['leader', 'host'];
+        $topics->hosted('host', new HostedAgentsPicture([], null));
         if ($native) {
             $placement->attachEventLoop($this->loop);
         }
@@ -171,14 +172,14 @@ final class ClusterPlacementEventLoopTest extends TestCase
         } else {
             $placement->tick(1001.0);
         }
-        $indexes = new ReflectionProperty($placement, 'rejoinStopOrders')->getValue($placement);
-        self::assertTrue($indexes['host']->isCurrent());
-        $placement->onPeerHandshaked('host');
-        $query = $mesh->takeFixtureQuery('host');
-        self::assertInstanceOf(PeerPlacementPrefix::class, $query?->orderedPrefix);
-        $prefix = $query->orderedPrefix->span();
-        self::assertSame(2, $prefix->frames);
-        self::assertSame($old['render:exact']->packedOrder, $prefix->payload(1));
+        $mesh->sent = [];
+        $topics->reconnect('host');
+        if ($native) {
+            $this->loop->tick();
+        }
+        $replay = array_values(array_filter(array_column($mesh->sent, 1),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO));
+        self::assertEquals([$old['render:exact']->order], $replay);
     }
 
     public function testUnrelatedRegistryEditsDoNotRenewAFutureWaitOrCreateRunnableWork(): void
@@ -212,6 +213,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $executor = new NativePlacementExecutor();
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
         $past = hrtime(true) / 1e9 - 100.0;
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader($past, 2);
         $placement->registry()->put(new PlacementRecord('render', '1', 'lost', PlacementState::Started));
         $placement->noteNodeOffline('lost', $past);
@@ -222,31 +224,32 @@ final class ClusterPlacementEventLoopTest extends TestCase
         }
         $this->assertSame([], $executor->executed);
         $this->assertFalse($placement->hasReadyWork(), 'A past failover behind a null report wait is dormant');
-        FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'reporter', new HostedAgentsPicture([], null));
         $this->assertSame([], $executor->executed, 'The last report has not imported the complete original');
         $placement->dispatchReady();
         $this->assertSame([['render', '1']], $executor->executed);
         $this->assertSame(PlacementState::Started, $placement->registry()->get('render:1')?->state);
     }
 
-    public function testRebuildGraceKeepsTheOriginalOfflineObservationAcrossRepeatedLoss(): void
+    public function testHostedDepartureGraceKeepsTheOriginalOfflineObservationAcrossRepeatedLoss(): void
     {
         $mesh = new NativePlacementMesh();
         $mesh->online = ['leader', 'reporter'];
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, new NativePlacementExecutor()));
+        $topics = PlacementTopicsFixture::forPlacement($placement);
         $past = hrtime(true) / 1e9 - 100.0;
         $placement->onBecameLeader($past, 1);
         $placement->noteNodeOffline('reporter', $past);
-        $original = $this->timer($placement, PlacementDuty::Rebuild, 'reporter');
+        $original = $this->timer($placement, PlacementDuty::HostedDeparture, 'reporter');
         $placement->noteNodeOffline('reporter', $past + 3.0);
-        $this->assertSame($original, $this->timer($placement, PlacementDuty::Rebuild, 'reporter'));
+        $this->assertSame($original, $this->timer($placement, PlacementDuty::HostedDeparture, 'reporter'));
         $this->assertSame($past + 8.0, $original?->at);
         $placement->attachEventLoop($this->loop);
         $placement->dispatchReady();
-        $this->assertTrue(new ReflectionProperty($placement, 'rebuildPending')->getValue($placement));
+        $this->assertNull($topics->original->snapshot()->picture->view);
         $this->loop->tick();
         $placement->dispatchReady();
-        $this->assertFalse(new ReflectionProperty($placement, 'rebuildPending')->getValue($placement));
+        $this->assertSame([], $topics->original->snapshot()->picture->view?->placementSnapshot->records);
     }
 
     public function testManyDueRetriesMakeOnlyOneAttemptPerGuardedPassAndKeepTheirSuffix(): void
@@ -393,6 +396,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
         $clock = new ReflectionProperty($placement, 'tickNow');
         $clock->setValue($placement, 10.0);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(10.0, 2);
         if ($named) {
             $placement->placeAgentOnNode('render', 'first', 'missing');
@@ -405,7 +409,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $attempts = 0;
         $loop = $this->registrationLoop(2, $attempts);
         $placement->attachEventLoop($loop);
-        FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([], $donor));
+        FakePlacementMesh::hosted($placement, 'reporter', new HostedAgentsPicture([], $donor));
         $placement->dispatchReady();
         self::assertCount(2, $mesh->outcomes);
         self::assertSame(['first', 'second'], array_column($mesh->outcomes, 0));
@@ -474,6 +478,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         });
         $executor = new NativePlacementExecutor();
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor, $observer));
+        new PlacementTopicsFixture('leader', $placement, rejoinStops: true);
         $placement->onBecameLeader(10.0, 1);
         $clock = new ReflectionProperty($placement, 'tickNow');
         $clock->setValue($placement, 10.0);
@@ -483,7 +488,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         }
         $placement->dispatchReady();
         if ($report) {
-            $placement->onPeerHandshaked('lost');
+            $this->openReturningHost($placement, 'lost', 10.0);
         } else {
             $placement->noteNodeOffline('lost', 2.0);
             $this->loop->tick();
@@ -492,10 +497,9 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $loop = $this->registrationLoop(1, $attempts);
         new ReflectionProperty($placement, 'eventLoop')->setValue($placement, $loop);
         if ($report) {
-            FakePlacementMesh::reply($placement, 'lost', new PeerPlacementReportDTO([]));
-        } else {
-            $placement->dispatchReady();
+            FakePlacementMesh::hosted($placement, 'lost', new HostedAgentsPicture([], null));
         }
+        $placement->dispatchReady();
         self::assertSame(['first', 'second'], $losses);
         self::assertSame(2, $attempts);
         $mesh->capabilities['leader'] = ['slots=10'];
@@ -528,6 +532,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
             $losses[] = [$type, $index];
         });
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor, $observer));
+        new PlacementTopicsFixture('leader', $placement, rejoinStops: true);
         $placement->onBecameLeader(10.0, 2);
         $clock = new ReflectionProperty($placement, 'tickNow');
         $clock->setValue($placement, 10.0);
@@ -543,9 +548,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
             $placement->registry()->put($placing->withState(PlacementState::Started));
         }
         $placement->dispatchReady();
-        $placement->onPeerHandshaked('lost');
-        $query = $mesh->takeFixtureQuery('lost');
-        self::assertInstanceOf(PeerPlacementQueryDTO::class, $query);
+        $this->openReturningHost($placement, 'lost', 10.0);
         $cause = $profileRead === 0 ? new NoSuitableWorkerException('regular', false) : new AgentDaemonCreationFailedException('render', 'first');
         $reads = 0;
         $executor->readingProfile = static function (string $index) use ($profileRead, &$reads, $cause): void {
@@ -566,7 +569,8 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $attempts = 0;
         $loop = $this->registrationLoop($failures, $attempts);
         new ReflectionProperty($placement, 'eventLoop')->setValue($placement, $loop);
-        $placement->onPlacementReport('lost', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, 'lost', new HostedAgentsPicture([], null));
+        $placement->dispatchReady();
 
         self::assertSame($failures + 1, $attempts);
         $executions = $profileRead === 0 ? [['render', 'first'], ['render', 'second']] : [['render', 'second']];
@@ -620,14 +624,13 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $mesh = new FakePlacementMesh(['leader' => ['slots=10'], 'nested' => ['slots=10']], online: ['leader'], linked: ['nested']);
         $executor = $this->createStub(PlacementExecutor::class);
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
+        new PlacementTopicsFixture('leader', $placement, rejoinStops: true);
         $placement->onBecameLeader(10.0, 2);
         new ReflectionProperty($placement, 'tickNow')->setValue($placement, 10.0);
         $placement->attachEventLoop($this->loop);
         $old = new PlacementRecord('render', '9', 'lost', PlacementState::Started, placementId: new PlacementId('former', 1, 21));
         $placement->registry()->put($old);
-        $placement->onPeerHandshaked('lost');
-        $query = $mesh->takeFixtureQuery('lost');
-        self::assertNotNull($query);
+        $this->openReturningHost($placement, 'lost', 10.0);
         $reads = 0;
         $nested = $refusals = $retry = null;
         $executor->method('placementProfile')->willReturnCallback(static function () use (
@@ -660,7 +663,8 @@ final class ClusterPlacementEventLoopTest extends TestCase
             return ResourceProfile::costs(['cpu' => 1.0]);
         });
 
-        $placement->onPlacementReport('lost', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, 'lost', new HostedAgentsPicture([], null));
+        $placement->dispatchReady();
 
         if ($succeeds === null) {
             $refused = $placement->registry()->get('render:9');
@@ -758,6 +762,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $mesh->capabilities['host'] = ['slots=100'];
         $executor = new NativePlacementExecutor();
         $placement = $this->owner(new ClusterPlacement('host', $mesh, $executor));
+        $topics = PlacementTopicsFixture::forPlacement($placement);
         if ($master) {
             $mesh->online = ['host'];
             $placement->onBecameLeader(hrtime(true) / 1e9, 1);
@@ -778,19 +783,16 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $placement->noteNodeOnline('leader', $past + 3.0);
         $this->assertSame($past + 6.0, $original?->at);
         $this->assertSame($original, $this->timer($placement, PlacementDuty::SelfFence, 'host'));
-        $mesh->broadcast = [];
-        $mesh->broadcasting = function (PeerDTO $frame) use ($executor): void {
-            if ($frame instanceof PeerPlacementReportDTO) {
-                $this->assertCount(2, $executor->revoked, 'Every logical revoke precedes the complete empty report');
-                $this->assertSame([], $frame->agents);
-            }
-        };
+        $topics->subscribe('present');
         $placement->attachEventLoop($this->loop);
         $this->loop->tick();
         $this->assertSame([], $executor->revoked, 'Native timer work never calls the executor');
         $placement->dispatchReady();
         $this->assertSame([['render', '1'], ['render', '2']], $executor->revoked);
-        $this->assertCount(1, $mesh->broadcast);
+        $frames = $topics->subscribe('returning');
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        $this->assertSame(PeerTopicName::HostedAgents, $frames[0]->topic);
+        $this->assertSame([], $frames[0]->picture->agents);
     }
 
     public function testSynchronousRevokeCannotEraseNewAuthorityOrPublishAFalseEmptySet(): void
@@ -818,17 +820,17 @@ final class ClusterPlacementEventLoopTest extends TestCase
 
     public function testFiniteDirtyPrefixContinuesUnderNewFactsAndPublishesOnlyTheCompleteCohort(): void
     {
-        [$placement, $mesh] = $this->leader();
+        [$placement, , , $topics] = $this->leader(withTopics: true);
         (new ReflectionProperty($placement, 'tickNow'))->setValue($placement, 10.0);
         $placement->attachEventLoop($this->loop);
         $placement->dispatchReady();
-        $mesh->broadcast = [];
+        $before = $topics->original->currentVersion();
         for ($index = 0; $index < 70; ++$index) {
             $placement->registry()->put(new PlacementRecord('render', (string)$index, null, PlacementState::Failed));
         }
         $placement->dispatchReady();
         $this->assertTrue($placement->hasReadyWork());
-        $this->assertSame([], $mesh->broadcast, 'A partial discovery cohort is not a complete publication');
+        $this->assertSame($before, $topics->original->currentVersion(), 'A partial discovery cohort is not a complete publication');
         $first = $this->timer($placement, PlacementDuty::Retry, 'render:0');
         $placement->registry()->put(new PlacementRecord('render', '0', null, PlacementState::Failed, 'new diagnostic'));
         $placement->dispatchReady();
@@ -837,15 +839,14 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $placement->dispatchReady();
         $this->assertSame($first, $this->timer($placement, PlacementDuty::Retry, 'render:0'));
         $this->assertNotNull($this->timer($placement, PlacementDuty::Retry, 'render:69'));
-        $this->assertCount(1, $mesh->broadcast);
-        $this->assertInstanceOf(PeerPlacementViewDTO::class, $mesh->broadcast[0]);
-        $this->assertCount(70, $mesh->broadcast[0]->placementSnapshot->records);
+        $this->assertSame($before + 1, $topics->original->currentVersion());
+        $this->assertCount(70, $topics->original->snapshot()->picture->view->placementSnapshot->records);
         $placement->registry()->clear();
         for ($pass = 0; $pass < 3; ++$pass) {
             $placement->dispatchReady();
         }
-        $this->assertCount(2, $mesh->broadcast);
-        $this->assertSame([], $mesh->broadcast[1]->placementSnapshot->records);
+        $this->assertSame($before + 2, $topics->original->currentVersion());
+        $this->assertSame([], $topics->original->snapshot()->picture->view->placementSnapshot->records);
         $this->assertNull($this->timer($placement, PlacementDuty::Retry, 'render:69'));
     }
 
@@ -882,23 +883,31 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $this->assertNull($weak->get(), 'Only process-local weak generation callbacks may reach a detached owner');
     }
 
-    public function testAnEarlierReportCannotBorrowReentrantRejoinCorrelation(): void
+    public function testAnEarlierHostedPictureCannotBorrowAReentrantSessionsCutoff(): void
     {
-        [$placement, $mesh] = $this->leader();
+        [$placement, $mesh, , $topics] = $this->leader(withTopics: true, rejoinStops: true);
+        $topics->hosted('host', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
         $placement->placeAgentOnNode('render', 'missing', 'host');
         $original = $placement->registry()->get('render:missing');
         $placement->registry()->put(new PlacementRecord('render', 'wrong', 'elsewhere', PlacementState::Started));
-        $mesh->send = static function (string $node, PeerDTO $frame) use ($placement): void {
+        $mesh->send = static function (string $node, PeerDTO $frame) use ($placement, $mesh, $topics): void {
             if ($frame instanceof PeerStopAgentDTO) {
-                $placement->onPeerHandshaked($node);
+                $mesh->send = null;
+                $placement->noteNodeOffline($node, 1000.0);
+                $placement->noteNodeOnline($node, 1000.0);
+                $topics->reconnect($node);
             }
         };
 
-        $placement->onPlacementReport('host', new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', 'wrong')]));
+        $topics->hosted('host', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', 'wrong', new PlacementId('leader', 1, 1), PlacementState::Started),
+        ], null));
+        $placement->tick(1000.0);
         self::assertSame($original, $placement->registry()->get('render:missing'));
-        $query = $mesh->takeFixtureQuery('host');
-        self::assertNotNull($query);
-        $placement->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $query->queryId));
+        $mesh->capabilities['host'] = [];
+        $topics->hosted('host', new HostedAgentsPicture([], null));
+        $placement->tick(1000.0);
         self::assertSame('leader', $placement->registry()->get('render:missing')?->nodeId);
     }
 
@@ -1594,7 +1603,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
     #[TestWith(['rebind', true])]
     public function testAWaitingNotificationKeepsItsOwnBasis(string $change, bool $named = false): void
     {
-        [$placement, $mesh, $executor] = $this->leader();
+        [$placement, $mesh, $executor] = $this->leader(withTopics: true, rejoinStops: true);
         $placement->attachEventLoop($this->loop);
         $clock = new ReflectionProperty($placement, 'tickNow');
         $clock->setValue($placement, 10.0);
@@ -1603,9 +1612,9 @@ final class ClusterPlacementEventLoopTest extends TestCase
         if (!$named) {
             $placement->registry()->put($lost);
         }
-        $placement->onPeerHandshaked('host');
-        $query = $mesh->takeFixtureQuery('host');
-        self::assertNotNull($query);
+        if (!$named) {
+            $this->openReturningHost($placement, 'host', 10.0);
+        }
         $waiting = $nested = $diagnosis = $retry = null;
         $newLoop = new EventLoop();
         $this->registrationLoops[] = $newLoop;
@@ -1639,7 +1648,8 @@ final class ClusterPlacementEventLoopTest extends TestCase
                 self::assertSame('leader', $refusal->refusal->nodeId);
             }
         } else {
-            $placement->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $query->queryId));
+            FakePlacementMesh::hosted($placement, 'host', new HostedAgentsPicture([], null));
+            $placement->dispatchReady();
         }
 
         self::assertNotNull($waiting);
@@ -1666,16 +1676,14 @@ final class ClusterPlacementEventLoopTest extends TestCase
         string $ownership, int $registrationFailures = 0, bool $nativeError = false,
     ): void
     {
-        [$placement, $mesh, $executor] = $this->leader();
+        [$placement, $mesh, $executor] = $this->leader(withTopics: true, rejoinStops: true);
         $placement->attachEventLoop($this->loop);
         new ReflectionProperty($placement, 'tickNow')->setValue($placement, 10.0);
         $lost = new PlacementRecord('render', '9', 'host', PlacementState::Placing, placementId: new PlacementId('former', 1, 21));
         $placement->registry()->put($lost);
         $mesh->receivePlacementRequest($placement, 'caller', new PeerPlacementRequestDTO('render', '9', 1));
         $placement->registry()->put($lost->withState(PlacementState::Started));
-        $placement->onPeerHandshaked('host');
-        $query = $mesh->takeFixtureQuery('host');
-        self::assertNotNull($query);
+        $this->openReturningHost($placement, 'host', 10.0);
         $cause = $nativeError ? new EventLoopException('Local start could not be scheduled') : new NoSuitableWorkerException('regular', false);
         $attempts = 0;
         $newLoop = $this->registrationLoop($registrationFailures, $attempts);
@@ -1693,7 +1701,8 @@ final class ClusterPlacementEventLoopTest extends TestCase
             throw $cause;
         };
         try {
-            $placement->onPlacementReport('host', new PeerPlacementReportDTO([], queryId: $query->queryId));
+            FakePlacementMesh::hosted($placement, 'host', new HostedAgentsPicture([], null));
+            $placement->dispatchReady();
             self::assertFalse($nativeError, 'The report should receive its original event loop error');
         } catch (EventLoopException $error) {
             self::assertSame($cause, $error);
@@ -1726,16 +1735,24 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $executor = new NativePlacementExecutor();
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
         $past = hrtime(true) / 1e9 - 100.0;
+        PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId('old', 1, 1);
+        $historical = new PlacementSnapshot('old', 1, 3, [
+            new PlacementRecord('render', '1', 'lost', PlacementState::Started, placementId: $order),
+        ]);
+        new ReflectionProperty(ClusterPlacement::class, 'retainedSnapshot')->setValue($placement, $historical);
         $placement->onBecameLeader($past, 2);
-        $placement->registry()->put(new PlacementRecord('render', '1', 'lost', PlacementState::Started));
         $placement->noteNodeOffline('lost', $past);
         $placement->placeAgentOnNode('render', '1', 'leader');
         $placement->attachEventLoop($this->loop);
         $this->loop->tick();
         $placement->dispatchReady();
-        $donor = new PlacementSnapshot('old', 1, 4, [new PlacementRecord('render', '1', null, PlacementState::Stopped)]);
-        FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([], $donor));
-        $this->assertSame($donor, $placement->placementSnapshot(), 'The final report still exposes the retained complete donor');
+        $donor = new PlacementSnapshot('old', 1, 4, [
+            new PlacementRecord('render', '1', 'lost', PlacementState::Stopped, placementId: $order),
+        ]);
+        FakePlacementMesh::hosted($placement, 'reporter', new HostedAgentsPicture([], $donor));
+        $basis = new ReflectionProperty(ClusterPlacement::class, 'hostedPlacement')->getValue($placement);
+        $this->assertSame($donor, $basis->recovery, 'The returning copy supplies the newer confirmed history');
         $this->assertSame([], $executor->executed);
         $placement->dispatchReady();
         // Explicit held demand waits for the inherited real host's stop, rather than bypassing it.
@@ -1775,7 +1792,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
             $placement = $this->owner(new ClusterPlacement('follower', new NativePlacementMesh(), new NativePlacementExecutor()));
             $snapshot = new PlacementSnapshot('leader', 2, 3, []);
             $placement->attachEventLoop($this->loop);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], $snapshot));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], $snapshot));
             $placement->reconcileAuthority();
             $placement->dispatchReady();
             $this->loop->tick();
@@ -1836,7 +1853,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         if ($fact === 'online') {
             $placement->noteNodeOnline('leader', hrtime(true) / 1e9);
         } elseif ($fact === 'query') {
-            $placement->onPlacementQuery('new', new PeerPlacementQueryDTO('query', 1));
+            PlacementTopicsFixture::recognize($placement, 'new', 1);
         } else {
             $mesh->online = ['host'];
             $placement->onBecameLeader(hrtime(true) / 1e9, 2);
@@ -1865,20 +1882,19 @@ final class ClusterPlacementEventLoopTest extends TestCase
         $this->assertSame($before, $placement->registry()->capacityReleaseRevision());
     }
 
-    public function testHandshakeQueryReentryKeepsItsInitialViewAndSnapshotCoherent(): void
+    public function testInitialPlacementViewKeepsTheSameRoutesAndRegistryAfterJoin(): void
     {
-        [$placement, $mesh] = $this->leader();
-        $mesh->send = static function (string $node, PeerDTO $frame) use ($placement): void {
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                $placement->registry()->put(new PlacementRecord('render', 'late', 'host', PlacementState::Started));
-            }
-        };
-        $placement->onPeerHandshaked('newcomer');
-        $view = $mesh->sent[1][1];
-        $this->assertInstanceOf(PeerPlacementViewDTO::class, $view);
-        $this->assertCount(1, $view->agents['host']);
-        $this->assertCount(1, $view->placementSnapshot->records);
-        $this->assertSame('render:late', $view->placementSnapshot->records[0]->agentId());
+        [$placement, $mesh, , $topics] = $this->leader(withTopics: true);
+        $mesh->online = ['leader', 'host'];
+        $topics->hosted('host', new HostedAgentsPicture([new PeerPlacedAgentEntry('render', 'late')], null));
+        $placement->tick(1000.0);
+        $placement->tick(1000.0);
+        $frames = $topics->subscribe('newcomer');
+        self::assertCount(2, $frames);
+        $view = $frames[1]->picture->view;
+        self::assertCount(1, $view->agents['host']);
+        self::assertCount(1, $view->placementSnapshot->records);
+        self::assertSame('render:late', $view->placementSnapshot->records[0]->agentId());
     }
 
     public function testOldPlacementCompletionCannotCancelTheReplacementLossAtAnEqualDue(): void
@@ -1922,7 +1938,7 @@ final class ClusterPlacementEventLoopTest extends TestCase
         [$placement] = $this->leader();
         $placement->placeAgentOnNode('render', '1', 'leader');
         $reply = new PeerRequestReply(static function () use ($placement): void {
-            $placement->onPlacementQuery('new', new PeerPlacementQueryDTO('query', 2));
+            PlacementTopicsFixture::recognize($placement, 'new', 2);
         });
         $reply->defer();
         $reply->returned();
@@ -2085,15 +2101,26 @@ final class ClusterPlacementEventLoopTest extends TestCase
         parent::tearDown();
     }
 
-    /** @return array{ClusterPlacement, NativePlacementMesh, NativePlacementExecutor} Unblocked original with real native lifetime */
-    private function leader(): array
+    /** @return array{ClusterPlacement, NativePlacementMesh, NativePlacementExecutor, ?PlacementTopicsFixture} Leader and isolated ports */
+    private function leader(bool $withTopics = false, bool $rejoinStops = false): array
     {
         $mesh = new NativePlacementMesh();
         $executor = new NativePlacementExecutor();
         $placement = $this->owner(new ClusterPlacement('leader', $mesh, $executor));
+        $topics = $withTopics ? new PlacementTopicsFixture('leader', $placement, $rejoinStops) : null;
         $placement->onBecameLeader(hrtime(true) / 1e9, 1);
 
-        return [$placement, $mesh, $executor];
+        return [$placement, $mesh, $executor, $topics];
+    }
+
+    /** Opens the next session after the old host's complete copy belonged to the departing generation. */
+    private function openReturningHost(ClusterPlacement $placement, string $node, float $now): void
+    {
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $topics->session($node);
+        $placement->noteNodeOffline($node, $now);
+        $placement->noteNodeOnline($node, $now);
+        $topics->reconnect($node);
     }
 
     /**
@@ -2122,7 +2149,6 @@ final class ClusterPlacementEventLoopTest extends TestCase
 /** Records port effects and optionally returns synchronous mesh facts on the same stack. */
 final class NativePlacementMesh implements PlacementMesh
 {
-    use PlacementQueryFixture;
     use PlacementRequestFixture;
 
     /** @var array<string, list<string>> Advertised node capabilities */
@@ -2146,7 +2172,6 @@ final class NativePlacementMesh implements PlacementMesh
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
         $this->sent[] = [$nodeId, $frame];
-        $this->captureFixtureQuery($frame, $nodeId, $this->delivered);
         $this->send?->__invoke($nodeId, $frame);
 
         return $this->delivered;
@@ -2154,7 +2179,6 @@ final class NativePlacementMesh implements PlacementMesh
 
     public function broadcastToNodes(PeerDTO $frame): void
     {
-        $this->captureFixtureQuery($frame);
         $this->broadcast[] = $frame;
         $this->broadcasting?->__invoke($frame);
     }

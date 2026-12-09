@@ -11,15 +11,21 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Placement\PlacementSnapshot;
@@ -27,8 +33,11 @@ use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementRefusalCode;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Socket\DeliveryOutcome;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use stdClass;
 
 /**
  * Unit tests for the agent-placement peer frames (HIL-179).
@@ -103,7 +112,7 @@ final class PeerPlacementDTOTest extends TestCase
 
     public function testStartedStatusRoundTripsWithWorkerId(): void
     {
-        $parsed = PeerDTO::fromWire(PeerAgentStatusDTO::started('chat', '7', -3)->toJson());
+        $parsed = $this->roundTripStatus(PeerAgentStatusDTO::started('chat', '7', -3));
 
         $this->assertInstanceOf(PeerAgentStatusDTO::class, $parsed);
         $this->assertSame(PlacementState::Started, $parsed->state);
@@ -111,9 +120,33 @@ final class PeerPlacementDTOTest extends TestCase
         $this->assertNull($parsed->error);
     }
 
+    public function testDoneOutcomeStillCarriesATypedPlacementStatus(): void
+    {
+        $id = new PlacementId('leader', 7, 2);
+        $status = PeerAgentStatusDTO::started('chat', '7', 3, $id, 7, workerStarted: true);
+        $stop = new PeerStopAgentDTO('chat', '7', 7, 'stop-id', $id);
+        foreach ([$status, $stop->stoppedStatus()] as $reply) {
+            $frame = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $reply);
+            $parsed = PeerDTO::fromWire($frame->toJson());
+
+            self::assertInstanceOf(PeerRequestOutcomeDTO::class, $parsed);
+            self::assertEquals($reply, $parsed->reply);
+            self::assertEquals($frame->frameDelivery(), $parsed->frameDelivery());
+            self::assertTrue($parsed->frameDelivery()->afterWrites);
+            self::assertSame([PeerOrderGroup::Agent], $parsed->frameDelivery()->orderGroups);
+        }
+    }
+
+    public function testAnUnwrappedPlacementStatusIsNotAPeerFrame(): void
+    {
+        $copy = PeerAgentStatusDTO::started('chat', '7', 3, new PlacementId('leader', 7, 2), 7);
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire($copy->toJson());
+    }
+
     public function testFailedStatusRoundTripsWithReason(): void
     {
-        $parsed = PeerDTO::fromWire(PeerAgentStatusDTO::failed('chat', null, 'no worker')->toJson());
+        $parsed = $this->roundTripStatus(PeerAgentStatusDTO::failed('chat', null, 'no worker'));
 
         $this->assertInstanceOf(PeerAgentStatusDTO::class, $parsed);
         $this->assertSame(PlacementState::Failed, $parsed->state);
@@ -219,7 +252,7 @@ final class PeerPlacementDTOTest extends TestCase
     public function testAFailedStatusCarriesEachRefusalAcrossTheWire(PlacementRefusal $refusal): void
     {
         $frame = PeerAgentStatusDTO::failed('worker', '7', 'refused', [$refusal]);
-        $parsed = PeerDTO::fromWire($frame->toJson());
+        $parsed = $this->roundTripStatus($frame);
 
         $this->assertInstanceOf(PeerAgentStatusDTO::class, $parsed);
         $this->assertSame('refused', $parsed->error, 'The text stays the one a person reads');
@@ -281,7 +314,8 @@ final class PeerPlacementDTOTest extends TestCase
             $wire = json_decode($frame->toJson(), true);
             $this->assertArrayHasKey('refusals', $wire, 'The key is always written');
             $this->assertSame([], $wire['refusals']);
-            $this->assertSame([], PeerDTO::fromWire($frame->toJson())->refusals);
+            $parsed = $frame instanceof PeerAgentStatusDTO ? $this->roundTripStatus($frame) : PeerDTO::fromWire($frame->toJson());
+            $this->assertSame([], $parsed->refusals);
         }
     }
 
@@ -402,7 +436,12 @@ final class PeerPlacementDTOTest extends TestCase
 
         $this->expectException(PeerTransportException::class);
         $this->expectExceptionMessage($message);
-        PeerDTO::fromWire(json_encode($wire));
+        PeerDTO::fromWire(json_encode([
+            PeerDTO::TYPE => PeerRequestOutcomeDTO::MESSAGE_TYPE,
+            PeerRequestOutcomeDTO::FIELD_REQUEST_ID => 1,
+            PeerRequestOutcomeDTO::FIELD_OUTCOME => DeliveryOutcome::Done->value,
+            PeerRequestOutcomeDTO::FIELD_REPLY => $wire,
+        ], JSON_THROW_ON_ERROR));
     }
 
     #[DataProvider('malformedRefusals')]
@@ -417,16 +456,19 @@ final class PeerPlacementDTOTest extends TestCase
         PeerDTO::fromWire(json_encode($wire));
     }
 
-    public function testExplicitAndSpontaneousStopsRoundTripTheirOwnCoordinates(): void
+    public function testExplicitStopsRoundTripTheirOwnCoordinates(): void
     {
         $id = new PlacementId('old-leader', 7, 1);
         $stop = new PeerStopAgentDTO('render', '9', 8, 'stop', $id);
         $ordinary = new PeerStopAgentDTO('per_node', null, 8, 'ordinary-stop');
         $refusal = new RtClaimRefusal('render', [], 'render', '9', 'render:9', 'host', 'holder', 8);
         $picture = new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([$refusal]));
-        foreach ([$stop, $ordinary, $stop->stoppedStatus(), $ordinary->stoppedStatus(),
-            PeerAgentStatusDTO::stopped('render', '9', $id, 8), PeerAgentStatusDTO::stopped('per_node', null), $picture] as $frame) {
+        foreach ([$stop, $ordinary, $picture] as $frame) {
             self::assertSame($frame->toArray(), PeerDTO::fromWire($frame->toJson())->toArray());
+        }
+        foreach ([$stop, $ordinary] as $order) {
+            $reply = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $order->stoppedStatus());
+            self::assertEquals($reply, PeerDTO::fromWire($reply->toJson()));
         }
         self::assertArrayNotHasKey(PeerStopAgentDTO::FIELD_PLACEMENT_ID, $ordinary->toArray());
         self::assertArrayNotHasKey(PeerAgentStatusDTO::FIELD_PLACEMENT_ID, $ordinary->stoppedStatus()->toArray());
@@ -472,106 +514,42 @@ final class PeerPlacementDTOTest extends TestCase
         PeerTopicSnapshotDTO::fromArray($wire);
     }
 
-    public function testPlacementReportRoundTripsEveryHostedAgent(): void
+    public function testHostedSnapshotRoundTripsEveryHostedAgent(): void
     {
-        $frame = new PeerPlacementReportDTO([
+        $picture = new HostedAgentsPicture([
             new PeerPlacedAgentEntry('chat', '1'),
             new PeerPlacedAgentEntry('moderator', null),
-        ]);
-        $parsed = PeerDTO::fromWire($frame->toJson());
+        ], null);
+        $parsed = PeerDTO::fromWire(new PeerTopicSnapshotDTO(PeerTopicName::HostedAgents, 1, $picture)->toJson());
 
-        $this->assertInstanceOf(PeerPlacementReportDTO::class, $parsed);
-        $this->assertCount(2, $parsed->agents);
-        $this->assertSame('chat', $parsed->agents[0]->agentType);
-        $this->assertSame('1', $parsed->agents[0]->agentIndex);
-        $this->assertNull($parsed->agents[1]->agentIndex);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $parsed);
+        self::assertEquals($picture, $parsed->picture);
     }
 
-    public function testPlacementQueryRoundTrips(): void
-    {
-        $parsed = PeerDTO::fromWire(new PeerPlacementQueryDTO('query', 8)->toJson());
-
-        $this->assertInstanceOf(PeerPlacementQueryDTO::class, $parsed);
-        self::assertSame('query', $parsed->queryId);
-        self::assertSame(8, $parsed->authorityTerm);
-    }
-
-    /**
-     * The view is the report turned around — leader to node instead of node to leader — so what
-     * has to survive the wire is the one thing a report leaves implicit: which node each agent
-     * is on (HIL-668). Grouping by node is what keeps the entries themselves unchanged.
-     */
     public function testPlacementViewRoundTripsEveryNodesAgents(): void
     {
-        $frame = new PeerPlacementViewDTO('leader', [
+        $view = new PlacementView('leader', [
             'node-b' => [new PeerPlacedAgentEntry('chat', '1')],
             'node-c' => [new PeerPlacedAgentEntry('moderator', null), new PeerPlacedAgentEntry('render', '9')],
         ], new PlacementSnapshot('leader', 7, 9, []));
-        $parsed = PeerDTO::fromWire($frame->toJson());
-
-        $this->assertInstanceOf(PeerPlacementViewDTO::class, $parsed);
-        $this->assertSame('leader', $parsed->leaderNodeId);
-        $this->assertSame(['node-b', 'node-c'], array_keys($parsed->agents));
-        $this->assertSame('chat', $parsed->agents['node-b'][0]->agentType);
-        $this->assertNull($parsed->agents['node-c'][0]->agentIndex);
-        $this->assertSame('9', $parsed->agents['node-c'][1]->agentIndex);
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::PlacementView, 1, new PlacementViewPicture($view));
+        self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
     }
 
-    /**
-     * A cluster running nothing is a real state, and its view is an empty map rather than a
-     * missing one: the receiver has to end up holding nothing, not holding what it had.
-     */
-    public function testAPlacementViewOfNothingRoundTrips(): void
-    {
-        $parsed = PeerDTO::fromWire(new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 10, []))->toJson());
-
-        $this->assertInstanceOf(PeerPlacementViewDTO::class, $parsed);
-        $this->assertSame([], $parsed->agents);
-    }
-
-    /**
-     * Refused whole rather than thinned, because this frame REPLACES the receiver's picture of
-     * the cluster: an entry read as blank would index its agents under a node nothing can
-     * reach, and the picture that was true is gone.
-     */
     public function testAPlacementViewRejectsABlankNodeId(): void
     {
+        $view = new PlacementView('leader', ['' => [new PeerPlacedAgentEntry('chat', '1')]], new PlacementSnapshot('leader', 7, 1, []));
         $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage('Peer placement view carries a malformed node entry');
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerPlacementViewDTO::MESSAGE_TYPE,
-            PeerPlacementViewDTO::FIELD_LEADER_NODE_ID => 'leader',
-            PeerPlacementViewDTO::FIELD_AGENTS => ['' => [['agentType' => 'chat', 'agentIndex' => '1']]],
-        ]));
-    }
-
-    /**
-     * A cluster whose nodes are named "1", "2", "3" is an ordinary cluster — CLUSTER_NODE_ID is
-     * any non-blank string — and its view groups under int keys, because PHP has no string
-     * array key that reads as a decimal integer. Refusing those would reject every view such a
-     * cluster ever sends, silently, leaving its followers exactly as blind as this frame exists
-     * to stop them being.
-     */
-    public function testAPlacementViewCarriesNodeIdsThatReadAsNumbers(): void
-    {
-        $frame = new PeerPlacementViewDTO('1', ['2' => [new PeerPlacedAgentEntry('chat', '7')]], new PlacementSnapshot('1', 7, 11, []));
-        $parsed = PeerDTO::fromWire($frame->toJson());
-
-        $this->assertInstanceOf(PeerPlacementViewDTO::class, $parsed);
-        $this->assertSame('1', $parsed->leaderNodeId);
-        $this->assertSame('chat', $parsed->agents['2'][0]->agentType);
+        PeerDTO::fromWire(new PeerTopicSnapshotDTO(PeerTopicName::PlacementView, 1, new PlacementViewPicture($view))->toJson());
     }
 
     public function testAPlacementViewRejectsAMissingLeaderId(): void
     {
+        $view = new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, []));
+        $data = new PeerTopicSnapshotDTO(PeerTopicName::PlacementView, 1, new PlacementViewPicture($view))->toArray();
+        unset($data[PeerTopicSnapshotDTO::FIELD_PICTURE][PlacementViewPicture::FIELD_VIEW][PlacementView::FIELD_LEADER_NODE_ID]);
         $this->expectException(PeerTransportException::class);
-        $this->expectExceptionMessage('Peer placement view is missing the leader node id');
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerPlacementViewDTO::MESSAGE_TYPE,
-            PeerPlacementViewDTO::FIELD_AGENTS => [],
-        ]));
+        PeerDTO::fromWire(json_encode($data, JSON_THROW_ON_ERROR));
     }
 
     public function testCompleteSnapshotsRoundTripInBothPeerFramesBesideTheLiveProjection(): void
@@ -586,51 +564,41 @@ final class PeerPlacementDTOTest extends TestCase
             new PlacementRecord('render', 'canceled', null, PlacementState::Stopped),
             new PlacementRecord('render', 'refused', 'node-b', PlacementState::Refused),
         ]);
-        $view = new PeerPlacementViewDTO('leader', ['node-b' => [new PeerPlacedAgentEntry('render', 'placing')]], $snapshot);
-        $report = new PeerPlacementReportDTO([new PeerPlacedAgentEntry('render', 'actual')], $snapshot);
-        foreach ([$view, $report] as $frame) {
-            $parsed = PeerDTO::fromWire($frame->toJson());
-            self::assertInstanceOf($frame::class, $parsed);
-            self::assertEquals($frame->agents, $parsed->agents);
-            self::assertEquals($snapshot, $parsed->placementSnapshot);
-            self::assertSame(json_encode($snapshot->toArray()), json_encode($parsed->toArray()[$frame::FIELD_PLACEMENT_SNAPSHOT]));
+        $view = new PlacementView('leader', ['node-b' => [new PeerPlacedAgentEntry('render', 'placing')]], $snapshot);
+        $state = new PlacementViewPicture($view);
+        $hosted = new HostedAgentsPicture([new PeerPlacedAgentEntry('render', 'actual')], $snapshot);
+        foreach ([new PeerTopicSnapshotDTO(PeerTopicName::PlacementView, 1, $state),
+            new PeerTopicSnapshotDTO(PeerTopicName::HostedAgents, 1, $hosted)] as $frame) {
+            self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
         }
     }
 
-    public function testAReportAlwaysCarriesItsSnapshotKeyAndDistinguishesNullFromEmpty(): void
+    public function testTheHostedPictureDistinguishesNullRecoveryFromAnEmptyCopy(): void
     {
-        $noCopy = new PeerPlacementReportDTO([]);
-        self::assertArrayHasKey(PeerPlacementReportDTO::FIELD_PLACEMENT_SNAPSHOT, $noCopy->toArray());
-        self::assertNull(PeerDTO::fromWire($noCopy->toJson())->placementSnapshot);
+        $noCopy = new HostedAgentsPicture([], null);
+        self::assertArrayHasKey(HostedAgentsPicture::FIELD_RECOVERY_SNAPSHOT, $noCopy->toArray());
+        self::assertNull(HostedAgentsPicture::fromArray($noCopy->toArray())->recoverySnapshot);
         $empty = new PlacementSnapshot('leader', 7, 20, []);
-        $parsed = PeerDTO::fromWire(new PeerPlacementReportDTO([], $empty)->toJson());
-        self::assertEquals($empty, $parsed->placementSnapshot);
-        self::assertSame([], $parsed->placementSnapshot->records);
+        $parsed = HostedAgentsPicture::fromArray(new HostedAgentsPicture([], $empty)->toArray());
+        self::assertEquals($empty, $parsed->recoverySnapshot);
+        self::assertSame([], $parsed->recoverySnapshot->records);
     }
 
-    public function testManagedStatusAndReportRetainOrderAndSeparateStartProofFromTheAddress(): void
+    public function testHostedFactsRetainTheOrderAndSeparateWorkerProofFromTheAddress(): void
     {
         $id = new PlacementId('original', 4, 2);
         $snapshot = new PlacementSnapshot('leader', 5, 1, [
             new PlacementRecord('render', '4', 'host', PlacementState::Started, placementId: $id, workerStarted: true),
         ]);
-        $report = new PeerPlacementReportDTO([
+        $picture = new HostedAgentsPicture([
             new PeerPlacedAgentEntry('render', '4', $id, PlacementState::Started, true),
             new PeerPlacedAgentEntry('render', '5', new PlacementId('leader', 5, 4), PlacementState::Placing),
-        ], $snapshot, 'query');
-        $parsed = PeerDTO::fromWire($report->toJson());
-        self::assertEquals($report, $parsed);
+        ], $snapshot);
+        $parsed = PeerDTO::fromWire(new PeerTopicSnapshotDTO(PeerTopicName::HostedAgents, 1, $picture)->toJson())->picture;
+        self::assertEquals($picture, $parsed);
         self::assertTrue($parsed->agents[0]->workerStarted);
         self::assertFalse($parsed->agents[1]->workerStarted);
-        self::assertTrue($parsed->placementSnapshot->records[0]->workerStarted);
-        self::assertArrayNotHasKey(PeerPlacementReportDTO::FIELD_QUERY_ID, new PeerPlacementReportDTO([])->toArray());
-
-        $early = PeerAgentStatusDTO::started('render', '4', 8, $id, 5);
-        $started = PeerAgentStatusDTO::started('render', '4', 8, $id, 5, true);
-        $failed = PeerAgentStatusDTO::failed('render', '4', 'could not resume', placementId: $id, authorityTerm: 5);
-        foreach ([$early, $started, $failed] as $status) {
-            self::assertEquals($status, PeerDTO::fromWire($status->toJson()));
-        }
+        self::assertTrue($parsed->recoverySnapshot->records[0]->workerStarted);
     }
 
     #[DataProvider('malformedPlacementAuthority')]
@@ -651,16 +619,12 @@ final class PeerPlacementDTOTest extends TestCase
             $wire[PeerPlaceAgentDTO::FIELD_PLACEMENT_ID][$key] = $bad;
             yield $key => [PeerPlaceAgentDTO::class, $wire];
         }
-        yield 'empty query' => [PeerPlacementQueryDTO::class, new PeerPlacementQueryDTO('', 4)->toArray()];
-        yield 'negative query term' => [PeerPlacementQueryDTO::class, new PeerPlacementQueryDTO('query', -1)->toArray()];
         $started = PeerAgentStatusDTO::started('render', '4', 8, $id, 4)->toArray();
         unset($started[PeerAgentStatusDTO::FIELD_AUTHORITY_TERM]);
         yield 'unpaired status identity' => [PeerAgentStatusDTO::class, $started];
         yield 'worker flag on failure' => [PeerAgentStatusDTO::class,
             PeerAgentStatusDTO::failed('render', '4', 'refused', placementId: $id, authorityTerm: 4)->toArray()
                 + [PeerAgentStatusDTO::FIELD_WORKER_STARTED => false]];
-        yield 'explicit null echo' => [PeerPlacementReportDTO::class,
-            new PeerPlacementReportDTO([])->toArray() + [PeerPlacementReportDTO::FIELD_QUERY_ID => null]];
         yield 'invalid hosted state' => [
             PeerPlacedAgentEntry::class, new PeerPlacedAgentEntry('render', '4', $id, PlacementState::Failed)->toArray(),
         ];
@@ -672,35 +636,18 @@ final class PeerPlacementDTOTest extends TestCase
                 + [PlacementRecord::FIELD_WORKER_STARTED => 'true']];
     }
 
-    #[DataProvider('placementFrameKinds')]
-    public function testBothPeerFramesRequireTheSnapshotKey(bool $report): void
-    {
-        $wire = $report ? new PeerPlacementReportDTO([])->toArray()
-            : new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, []))->toArray();
-        unset($wire[PeerPlacementViewDTO::FIELD_PLACEMENT_SNAPSHOT]);
-        $this->expectException(PeerTransportException::class);
-        PeerDTO::fromWire(json_encode($wire));
-    }
-
-    /** @return iterable<string, array{bool}> Existing frame directions */
-    public static function placementFrameKinds(): iterable
-    {
-        yield 'view' => [false];
-        yield 'report' => [true];
-    }
-
     #[DataProvider('malformedSnapshotPayloads')]
-    public function testMalformedSnapshotsRejectTheEntireViewAndReport(mixed $rawSnapshot): void
+    public function testMalformedSnapshotsRejectTheEntireViewAndHostedPicture(mixed $rawSnapshot): void
     {
-        foreach ([
-            new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [])),
-            new PeerPlacementReportDTO([]),
-        ] as $frame) {
-            $wire = $frame->toArray();
-            $wire[PeerPlacementViewDTO::FIELD_PLACEMENT_SNAPSHOT] = $rawSnapshot;
+        $snapshot = new PlacementSnapshot('leader', 7, 1, []);
+        $view = new PlacementView('leader', [], $snapshot)->toArray();
+        $view[PlacementView::FIELD_PLACEMENT_SNAPSHOT] = $rawSnapshot;
+        $hosted = new HostedAgentsPicture([], $snapshot)->toArray();
+        $hosted[HostedAgentsPicture::FIELD_RECOVERY_SNAPSHOT] = $rawSnapshot;
+        foreach ([static fn () => PlacementView::fromArray($view), static fn () => HostedAgentsPicture::fromArray($hosted)] as $read) {
             try {
-                PeerDTO::fromWire(json_encode($wire));
-                self::fail('A malformed full snapshot must reject the entire frame');
+                $read();
+                self::fail('A malformed full snapshot must reject the entire picture');
             } catch (PeerTransportException) {
                 self::addToAssertionCount(1);
             }
@@ -728,18 +675,125 @@ final class PeerPlacementDTOTest extends TestCase
 
     public function testAViewRejectsANullSnapshot(): void
     {
-        $wire = new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, []))->toArray();
-        $wire[PeerPlacementViewDTO::FIELD_PLACEMENT_SNAPSHOT] = null;
+        $wire = new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, []))->toArray();
+        $wire[PlacementView::FIELD_PLACEMENT_SNAPSHOT] = null;
         $this->expectException(PeerTransportException::class);
-        PeerDTO::fromWire(json_encode($wire));
+        PlacementView::fromArray($wire);
     }
 
     public function testAViewRejectsANestedLeaderMismatch(): void
     {
-        $wire = new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, []))->toArray();
-        $wire[PeerPlacementViewDTO::FIELD_PLACEMENT_SNAPSHOT][PlacementSnapshot::FIELD_LEADER_NODE_ID] = 'other';
+        $wire = new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, []))->toArray();
+        $wire[PlacementView::FIELD_PLACEMENT_SNAPSHOT][PlacementSnapshot::FIELD_LEADER_NODE_ID] = 'other';
         $this->expectException(PeerTransportException::class);
-        PeerDTO::fromWire(json_encode($wire));
+        PlacementView::fromArray($wire);
+    }
+
+    public function testHostedChangesApplyToTheCurrentInstance(): void
+    {
+        $old = new PeerPlacedAgentEntry('render', 'a', new PlacementId('leader', 7, 1), PlacementState::Placing);
+        $current = new PeerPlacedAgentEntry('render', 'a', new PlacementId('leader', 7, 2), PlacementState::Started, workerStarted: true);
+        $singleton = new PeerPlacedAgentEntry('clock', null);
+        $recovery = new PlacementSnapshot('leader', 7, 3, []);
+        $picture = new HostedAgentsPicture([$singleton], null);
+
+        $picture = $picture->withChange(new HostedAgentsChange($old));
+        self::assertSame([$singleton, $old], $picture->agents);
+        $picture = $picture->withChange(new HostedAgentsChange($recovery))->withChange(new HostedAgentsChange($current));
+        self::assertSame([$singleton, $current], $picture->agents);
+        self::assertSame($recovery, $picture->recoverySnapshot);
+
+        foreach ([
+            new HostedAgentRemoval('render', 'a', $old->placementId),
+            new HostedAgentRemoval('render', 'b', $current->placementId),
+            new HostedAgentRemoval('render', 'a', null),
+            new HostedAgentRemoval('clock', null, $current->placementId),
+        ] as $wrong) {
+            self::assertSame($picture, $picture->withChange(new HostedAgentsChange($wrong)));
+        }
+
+        $match = new HostedAgentRemoval('render', 'a', new PlacementId('leader', 7, 2));
+        $picture = $picture->withChange(new HostedAgentsChange($match));
+        self::assertSame([$singleton], $picture->agents);
+        $picture = $picture->withChange(new HostedAgentsChange(new HostedAgentRemoval('clock', null, null)));
+        self::assertSame([], $picture->agents);
+        self::assertSame($recovery, $picture->recoverySnapshot);
+    }
+
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testPlacementTopicViewUsesAnObjectForNumericAndEmptyNodeMaps(bool $snapshot): void
+    {
+        $registry = new PlacementSnapshot('0', 7, 3, [new PlacementRecord('render', 'a', null, PlacementState::Unplaced)]);
+        $agents = ['0' => [new PeerPlacedAgentEntry('clock', null)], '1' => []];
+        foreach ([$agents, []] as $nodeMap) {
+            $picture = new PlacementViewPicture(new PlacementView('0', $nodeMap, $registry));
+            $topic = PeerTopicName::PlacementView;
+            $frame = $snapshot
+                ? new PeerTopicSnapshotDTO($topic, 1, $picture)
+                : new PeerTopicChangeDTO($topic, 2, new PlacementViewChange($picture));
+            $field = $snapshot ? PeerTopicSnapshotDTO::FIELD_PICTURE : PeerTopicChangeDTO::FIELD_CHANGE;
+            $wire = json_decode($frame->toJson(), flags: JSON_THROW_ON_ERROR);
+            $wireAgents = $wire->{$field}->{PlacementViewPicture::FIELD_VIEW}->{PlacementView::FIELD_AGENTS};
+            self::assertInstanceOf(stdClass::class, $wireAgents);
+            self::assertSame(array_keys($nodeMap), array_keys((array) $wireAgents));
+            self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+            self::assertEquals($frame, $frame::fromArray($frame->toArray()));
+        }
+    }
+
+    public function testPlacementTopicViewReplacesTheWholePictureAndCanClearIt(): void
+    {
+        $registry = new PlacementSnapshot('leader', 7, 3, []);
+        $initial = new PlacementViewPicture(new PlacementView('leader', ['host' => [new PeerPlacedAgentEntry('clock', null)]], $registry));
+        $empty = new PlacementViewPicture(new PlacementView('leader', [], $registry));
+        $cleared = new PlacementViewPicture(null);
+        self::assertSame($empty, $initial->withChange(new PlacementViewChange($empty)));
+        self::assertSame($cleared, $empty->withChange(new PlacementViewChange($cleared)));
+    }
+
+    /** @param array<string, mixed> $body Incomplete picture or change */
+    #[DataProvider('malformedPlacementTopicBodies')]
+    public function testPlacementTopicRefusesAnIncompleteOrWronglyShapedBody(PeerTopicName $topic, bool $snapshot, array $body): void
+    {
+        $wire = [
+            PeerDTO::TYPE => $snapshot ? PeerTopicSnapshotDTO::MESSAGE_TYPE : PeerTopicChangeDTO::MESSAGE_TYPE,
+            PeerTopicSnapshotDTO::FIELD_TOPIC => $topic->value,
+            PeerTopicSnapshotDTO::FIELD_VERSION => $snapshot ? 1 : 2,
+            ($snapshot ? PeerTopicSnapshotDTO::FIELD_PICTURE : PeerTopicChangeDTO::FIELD_CHANGE) => $body,
+        ];
+        $this->expectException(PeerTransportException::class);
+        PeerDTO::fromWire(json_encode($wire, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return iterable<string, array{PeerTopicName, bool, array<string, mixed>}> Incomplete or wrongly shaped bodies */
+    public static function malformedPlacementTopicBodies(): iterable
+    {
+        $hosted = PeerTopicName::HostedAgents;
+        yield 'missing recovery key' => [$hosted, true, ['agents' => []]];
+        yield 'hosted agents written as a numbered object' => [
+            $hosted, true, ['agents' => (object) [new PeerPlacedAgentEntry('clock', null)->toArray()], 'recoverySnapshot' => null],
+        ];
+        yield 'hosted list with incomplete entry' => [$hosted, true, ['agents' => [['agentIndex' => 'a']], 'recoverySnapshot' => null]];
+        yield 'no hosted operation' => [$hosted, false, []];
+        yield 'two hosted operations' => [$hosted, false, [
+            'upsert' => new PeerPlacedAgentEntry('clock', null)->toArray(),
+            'remove' => new HostedAgentRemoval('clock', null, null)->toArray(),
+        ]];
+        yield 'null recovery change' => [$hosted, false, ['recoverySnapshot' => null]];
+        yield 'removal missing the order key' => [$hosted, false, ['remove' => ['agentType' => 'clock', 'agentIndex' => null]]];
+
+        $placement = PeerTopicName::PlacementView;
+        yield 'snapshot omits the view' => [$placement, true, ['leaderNodeId' => 'leader']];
+        yield 'change omits the view' => [$placement, false, ['leaderNodeId' => 'leader']];
+        $view = new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 3, []))->toArray();
+        $view[PlacementView::FIELD_AGENTS] = [];
+        yield 'empty placement map written as a list' => [$placement, true, ['view' => $view]];
+        $view[PlacementView::FIELD_AGENTS] = (object) ['host' => (object) []];
+        yield 'node entries written as an object' => [$placement, false, ['view' => $view]];
+        $view[PlacementView::FIELD_AGENTS] = (object) [];
+        $view[PlacementView::FIELD_LEADER_NODE_ID] = 'other';
+        yield 'view names another leader than the registry' => [$placement, true, ['view' => $view]];
     }
 
     /**
@@ -752,4 +806,14 @@ final class PeerPlacementDTOTest extends TestCase
     {
         return json_decode(json_encode($refusal->toArray(), JSON_THROW_ON_ERROR), true);
     }
+
+    private function roundTripStatus(PeerAgentStatusDTO $status): PeerAgentStatusDTO
+    {
+        $frame = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status);
+        $decoded = PeerDTO::fromWire($frame->toJson());
+        self::assertInstanceOf(PeerRequestOutcomeDTO::class, $decoded);
+        self::assertInstanceOf(PeerAgentStatusDTO::class, $decoded->reply);
+        return $decoded->reply;
+    }
+
 }

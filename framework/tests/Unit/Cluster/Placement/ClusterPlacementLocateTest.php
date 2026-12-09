@@ -7,12 +7,14 @@ namespace Hilos\Tests\Unit\Cluster\Placement;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Leadership;
+use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -120,30 +122,29 @@ final class ClusterPlacementLocateTest extends TestCase
      */
     public function testARejoiningIdleSlaveLearnsTheLeaderWithoutBeingPlacedWork(): void
     {
-        $leaderMesh = new FakePlacementMesh([], linked: [self::SELF]);
+        $leaderMesh = new FakePlacementMesh([], linked: [self::SELF], online: ['node-b', self::SELF]);
         $leader = new ClusterPlacement('node-b', $leaderMesh, new FakePlacementExecutor());
-        $leader->onBecameLeader(1000.0);
+        $original = new PlacementTopicsFixture('node-b', $leader);
+        $leader->onBecameLeader(1000.0, 1);
+        $original->hosted(self::SELF, new HostedAgentsPicture([], null));
         $leader->tick(1000.0);
-        $leaderMesh->sent = [];
-        $leaderMesh->broadcast = [];
 
         $slave = $this->follower(leaderId: null);
+        $mirror = new PlacementTopicsFixture(self::SELF, $slave);
         $this->assertSame(AgentLocationKind::Unknown, $slave->locate('chat', null)->kind);
 
-        $leader->onPeerHandshaked(self::SELF);
-        foreach ($leaderMesh->sent as [$nodeId, $frame]) {
-            $this->assertSame(self::SELF, $nodeId);
-            match (true) {
-                $frame instanceof PeerPlacementQueryDTO => $slave->onPlacementQuery('node-b', $frame),
-                $frame instanceof PeerPlacementViewDTO => $slave->onPlacementView('node-b', $frame),
-                $frame instanceof PeerPlacementReportDTO => FakePlacementMesh::reply($slave, 'node-b', $frame),
-                default => $this->fail('An idle handshake must not place work'),
-            };
-        }
-
-        $this->assertSame([], $leaderMesh->broadcast, 'No new term or placement change announces the leader');
+        $frames = $original->subscribe(self::SELF);
+        $this->assertCount(2, $frames);
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        $this->assertSame(PeerTopicName::HostedAgents, $frames[0]->topic);
+        $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[1]);
+        $this->assertSame(PeerTopicName::PlacementView, $frames[1]->topic);
+        $mirror->view('node-b', $frames[1]->picture->view);
+        $slave->tick(1000.0);
+        $this->assertSame([], $leaderMesh->sent, 'An idle handshake must not place work');
         $this->assertNull($slave->knownLeaderId());
         $this->observeMaster('node-b', 1);
+        $slave->tick(1000.1);
         $this->assertSame('node-b', $slave->knownLeaderId());
         $this->assertSame(AgentLocationKind::Node, $slave->locate('chat', null)->kind);
         $this->assertSame('node-b', $slave->locate('chat', null)->nodeId);
@@ -197,7 +198,7 @@ final class ClusterPlacementLocateTest extends TestCase
     public function testAPolicyPlacedSingletonComesFromThePlacementView(): void
     {
         $placement = $this->follower(leaderId: 'node-b');
-        $placement->onPlacementView('node-b', $this->view(['node-c' => [['library', null]]]));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $this->view(['node-c' => [['library', null]]]));
 
         $location = $placement->locate('library', null);
 
@@ -208,7 +209,7 @@ final class ClusterPlacementLocateTest extends TestCase
     public function testAPolicyPlacedSingletonThisNodeHostsIsHere(): void
     {
         $placement = $this->follower(leaderId: 'node-b');
-        $placement->onPlacementView('node-b', $this->view([self::SELF => [['library', null]]]));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $this->view([self::SELF => [['library', null]]]));
 
         $this->assertSame(AgentLocationKind::Here, $placement->locate('library', null)->kind);
     }
@@ -231,7 +232,7 @@ final class ClusterPlacementLocateTest extends TestCase
     public function testARecordWithoutAHostCannotFallBackToAnOlderAddress(): void
     {
         $placement = $this->follower(leaderId: 'node-b');
-        $placement->onPlacementView('node-b', $this->view(['node-c' => [['library', null]]]));
+        PlacementTopicsFixture::receiveView($placement, 'node-b', $this->view(['node-c' => [['library', null]]]));
         foreach ([PlacementState::Failed, PlacementState::Unplaced, PlacementState::Stopped] as $state) {
             foreach ([null, 'node-c'] as $nodeId) {
                 $placement->registry()->put(new PlacementRecord('library', null, $nodeId, $state));
@@ -293,9 +294,9 @@ final class ClusterPlacementLocateTest extends TestCase
      * Builds a placement view frame stamped by the leader that publishes it.
      *
      * @param array<string, list<array{0: string, 1: ?string}>> $agents Hosted agents per node id
-     * @return PeerPlacementViewDTO View frame
+     * @return PlacementView View frame
      */
-    private function view(array $agents): PeerPlacementViewDTO
+    private function view(array $agents): PlacementView
     {
         $entries = [];
         foreach ($agents as $nodeId => $hosted) {
@@ -305,7 +306,7 @@ final class ClusterPlacementLocateTest extends TestCase
             );
         }
 
-        return new PeerPlacementViewDTO('node-b', $entries, new PlacementSnapshot('node-b', 1, 1, []));
+        return new PlacementView('node-b', $entries, new PlacementSnapshot('node-b', 1, 1, []));
     }
 
     /**
@@ -321,7 +322,7 @@ final class ClusterPlacementLocateTest extends TestCase
  * Leadership seam answering a fixed leader id, so a case can put the leader anywhere — including
  * nowhere, which is what a cluster between terms looks like.
  */
-final class LocateTestLeadership implements Leadership
+final class LocateTestLeadership implements Leadership, LeadershipTerm
 {
     /**
      * @param ?string $leaderId Node id to report as the leader, or null when none is known
@@ -331,6 +332,11 @@ final class LocateTestLeadership implements Leadership
         private readonly ?string $leaderId,
         private readonly bool $amLeader,
     ) {
+    }
+
+    public function term(): int
+    {
+        return 1;
     }
 
     public function amLeader(): bool

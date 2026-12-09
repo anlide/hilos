@@ -4,12 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
@@ -45,7 +44,7 @@ final class ClusterPlacementVerdictTest extends TestCase
         $this->mesh = new PlacementViewTestMesh();
         $this->placement = new ClusterPlacement('follower', $this->mesh, new PlacementViewTestExecutor());
         $this->observeMaster('leader', 1);
-        $this->placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 1));
+        PlacementTopicsFixture::recognize($this->placement, 'leader', 1);
     }
 
     protected function tearDown(): void
@@ -149,6 +148,6 @@ final class ClusterPlacementVerdictTest extends TestCase
             }
         }
         $snapshot = new PlacementSnapshot('leader', 1, $revision, $records);
-        $this->placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $nodes, $snapshot));
+        PlacementTopicsFixture::receiveView($this->placement, 'leader', new PlacementView('leader', $nodes, $snapshot));
     }
 }

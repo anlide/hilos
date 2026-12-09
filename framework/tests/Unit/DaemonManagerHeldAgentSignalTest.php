@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
@@ -22,12 +24,10 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
@@ -4032,7 +4032,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
         Hilos::$cluster->registerAgentSignalSink($manager);
         $agent = HeldAgentSignalTestRouter::ORDERED_AGENT;
         $order = new PlacementId(self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 1);
-        $placement->onPlacementQuery(self::FIRST_PLACING_LEADER, new PeerPlacementQueryDTO('query', self::REPLAY_TERM));
+        PlacementTopicsFixture::recognize($placement, self::FIRST_PLACING_LEADER, self::REPLAY_TERM);
         PlaceRequestFixture::receive($placement, self::FIRST_PLACING_LEADER, new PeerPlaceAgentDTO($agent, null, $order));
         $placement->beginLocalPlacementRecovery($agent, $order);
         $this->acceptRecoveryView($placement, self::FIRST_PLACING_LEADER, self::REPLAY_TERM, 1,
@@ -4049,7 +4049,7 @@ final class DaemonManagerHeldAgentSignalTest extends TestCase
     private function acceptRecoveryView(ClusterPlacement $placement, string $leader, int $term, int $revision,
         array $addresses, array $records): void
     {
-        $placement->onPlacementView($leader, new PeerPlacementViewDTO($leader, $addresses,
+        PlacementTopicsFixture::receiveView($placement, $leader, new PlacementView($leader, $addresses,
             new PlacementSnapshot($leader, $term, $revision, $records)));
     }
 

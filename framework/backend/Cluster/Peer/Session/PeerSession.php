@@ -61,12 +61,14 @@ final class PeerSession
      * @param Closure(PeerSessionEndReason, PeerSessionRemainder): void $ended Reports the cause and outstanding payloads in sequence order
      * @param int $resendLimitBytes Maximum admitted payload bytes, also the upper bound on waiting payload bytes
      * @param PeerCleanup $cleanup Owner of retired payload blocks
+     * @param ?Closure(): void $onReceipt Cues exact-session work when the acknowledged prefix advances
      */
     public function __construct(
         private readonly Closure $deliver,
         private readonly Closure $ended,
         private readonly int $resendLimitBytes = self::RESEND_LIMIT_BYTES,
         private readonly PeerCleanup $cleanup = new PeerCleanup(),
+        private readonly ?Closure $onReceipt = null,
     ) {
     }
 
@@ -141,6 +143,19 @@ final class PeerSession
     {
         $this->write = null;
         $this->offer = null;
+    }
+
+    /**
+     * @param int $bytes Size of one optional control payload
+     * @return bool Whether it fits before the overflow position
+     */
+    public function canRetainPayload(int $bytes): bool
+    {
+        if ($this->retired || $this->endReason !== null || $this->overflowing) {
+            return false;
+        }
+        return $bytes <= min(self::WAITING_LIMIT_BYTES, $this->resendLimitBytes) - $this->waitingBytes
+            || ($this->admittedThrough === $this->lastSequence && $bytes <= $this->resendLimitBytes - $this->resendBytes);
     }
 
     /**
@@ -237,6 +252,7 @@ final class PeerSession
             throw new PeerTransportException("Peer sequence {$envelope->sequence} skips a position after {$this->receivedThrough}");
         }
         $first = $this->admittedThrough + 1;
+        $previousReceipt = $this->acknowledgedThrough;
         $admittedBytes = $this->acknowledge($envelope->acknowledged);
         $accept = $envelope->sequence === $this->receivedThrough + 1;
         if ($accept) {
@@ -245,6 +261,9 @@ final class PeerSession
             ++$this->duplicatesDropped;
         }
         $this->offerThrough($first, $admittedBytes, true);
+        if ($this->acknowledgedThrough > $previousReceipt) {
+            ($this->onReceipt)?->__invoke();
+        }
         if ($accept) {
             ($this->deliver)($envelope->payload);
         }

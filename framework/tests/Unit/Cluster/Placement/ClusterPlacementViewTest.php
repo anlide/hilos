@@ -4,17 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Placement\AgentLocationKind;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -60,6 +61,9 @@ final class ClusterPlacementViewTest extends TestCase
 
     private int $viewRevision = 0;
 
+    /** @var array<int, PlacementTopicsFixture> Topic publishers and copies used by this case */
+    private array $topics = [];
+
     protected function setUp(): void
     {
         // Both types are declared policy-placed, because the published view is what the lookup
@@ -102,7 +106,7 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $placement = $this->follower();
 
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
 
         $this->assertSame('node-b', $placement->locate('render', '9')->nodeId);
     }
@@ -116,7 +120,7 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $placement = $this->follower();
 
-        $placement->onPlacementView('leader', $this->view([self::SELF => [['chat', null]]]));
+        $this->observeView($placement, 'leader', $this->view([self::SELF => [['chat', null]]]));
 
         $this->assertSame(AgentLocationKind::Here, $placement->locate('chat', null)->kind);
     }
@@ -131,7 +135,7 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $placement = $this->follower();
 
-        $placement->onPlacementView('leader', $this->view([2 => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view([2 => [['render', '9']]]));
 
         $this->assertSame('2', $placement->locate('render', '9')->nodeId);
     }
@@ -154,9 +158,9 @@ final class ClusterPlacementViewTest extends TestCase
     public function testAFreshViewReplacesTheOneBefore(): void
     {
         $placement = $this->follower();
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
 
-        $placement->onPlacementView('leader', $this->view(['node-c' => [['chat', null]]]));
+        $this->observeView($placement, 'leader', $this->view(['node-c' => [['chat', null]]]));
 
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('render', '9')->kind);
         $this->assertSame('node-c', $placement->locate('chat', null)->nodeId);
@@ -171,7 +175,7 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $placement = $this->follower();
 
-        $placement->onPlacementView('node-d', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'node-d', $this->view(['node-b' => [['render', '9']]]));
 
         $this->assertSame(AgentLocationKind::Unknown, $placement->locate('render', '9')->kind);
     }
@@ -184,10 +188,11 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
 
-        $placement->onPlacementView('other', $this->view(['node-c' => [['render', '9']]], 'other'));
+        $this->observeView($placement, 'other', $this->view(['node-c' => [['render', '9']]], 'other'));
 
         $this->assertSame('node-b', $placement->locate('render', '9')->nodeId);
     }
@@ -196,12 +201,13 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
 
         $placement->tick(1.0);
 
-        $view = $this->lastView($mesh);
+        $view = $this->lastView($placement);
         $this->assertSame(self::SELF, $view->leaderNodeId);
         $this->assertSame(['node-b'], array_keys($view->agents));
         $this->assertSame('render', $view->agents['node-b'][0]->agentType);
@@ -213,6 +219,7 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', 'running', 1));
         foreach ([PlacementState::Failed, PlacementState::Unplaced, PlacementState::Stopped] as $state) {
@@ -221,17 +228,16 @@ final class ClusterPlacementViewTest extends TestCase
         }
 
         $placement->tick(1000.0);
-        $placement->onPeerHandshaked('node-c');
 
-        $view = $this->lastView($mesh);
+        $view = $this->lastView($placement);
         $this->assertSame(['node-b'], array_keys($view->agents), 'No null or empty node key may enter the live map');
         $this->assertCount(1, $view->agents['node-b']);
         $this->assertCount(7, $view->placementSnapshot->records, 'Every hosted, waiting and canceled record survives the full projection');
         $this->assertSame('running', $view->agents['node-b'][0]->agentIndex);
         $follower = new ClusterPlacement('observer', new PlacementViewTestMesh(), new PlacementViewTestExecutor());
+        $this->bindTopics($follower, 'observer');
         $this->observeMaster(self::SELF, 0);
-        $follower->onPlacementQuery(self::SELF, new PeerPlacementQueryDTO('query', 0));
-        $follower->onPlacementView(self::SELF, $view);
+        $this->observeView($follower, self::SELF, $view);
         $this->assertSame('node-b', $follower->locate('render', 'running')->nodeId);
         foreach ([PlacementState::Failed, PlacementState::Unplaced, PlacementState::Stopped] as $state) {
             foreach ([$state->value, $state->value . '-old'] as $index) {
@@ -239,11 +245,10 @@ final class ClusterPlacementViewTest extends TestCase
                 $this->assertSame(AgentLocationKind::Unknown, $follower->locate('render', $index)->kind);
             }
         }
-        $handed = array_values(array_filter($mesh->sent, static fn(array $sent): bool => $sent[1] instanceof PeerPlacementViewDTO));
-        $this->assertCount(1, $handed);
-        $this->assertSame('node-c', $handed[0][0]);
-        $this->assertEquals($view->agents, $handed[0][1]->agents);
-        $this->assertEquals($view->placementSnapshot, $handed[0][1]->placementSnapshot);
+        $handed = $this->topics[spl_object_id($placement)]->subscribe('node-c');
+        $this->assertCount(2, $handed);
+        $this->assertSame(PeerTopicName::PlacementView, $handed[1]->topic);
+        $this->assertEquals($view, $handed[1]->picture->view);
     }
 
     /**
@@ -254,15 +259,16 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
         $placement->tick(1.0);
-        $published = count($this->views($mesh));
+        $published = $this->topics[spl_object_id($placement)]->original->snapshot()->version;
 
         $placement->tick(2.0);
         $placement->tick(3.0);
 
-        $this->assertCount($published, $this->views($mesh));
+        $this->assertSame($published, $this->topics[spl_object_id($placement)]->original->snapshot()->version);
     }
 
     /**
@@ -271,16 +277,23 @@ final class ClusterPlacementViewTest extends TestCase
      */
     public function testThePublishedViewFollowsAgentsAway(): void
     {
-        $mesh = new PlacementViewTestMesh();
+        $mesh = new PlacementViewTestMesh([self::SELF, 'node-b']);
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
-        FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
-        $placement->tick(1.0);
+        $order = new PlacementId('node-b', 0, 1);
+        $topics = $this->topics[spl_object_id($placement)];
+        $topics->hosted('node-b', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry('render', '9', $order, PlacementState::Started, workerStarted: true),
+        ], null));
+        $placement->tick(1000.0);
+        $this->assertSame('node-b', $placement->locate('render', '9')->nodeId);
 
-        FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::stopped('render', '9'));
-        $placement->tick(2.0);
+        $topics->removed('node-b', new HostedAgentRemoval('render', '9', $order));
+        $placement->tick(1001.0);
 
-        $this->assertSame([], $this->lastView($mesh)->agents);
+        $this->assertNull($placement->registry()->get('render:9'));
+        $this->assertSame([], $this->lastView($placement)->agents);
     }
 
     /**
@@ -292,18 +305,16 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $placement->onBecameLeader(1000.0);
         FakePlacementMesh::status($placement, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
 
-        $placement->onPeerHandshaked('node-c');
 
-        $handed = array_values(array_filter(
-            $mesh->sent,
-            static fn(array $sent): bool => $sent[1] instanceof PeerPlacementViewDTO,
-        ));
-        $this->assertCount(1, $handed);
-        $this->assertSame('node-c', $handed[0][0]);
-        $this->assertSame(['node-b'], array_keys($handed[0][1]->agents));
+        $placement->tick(1000.0);
+        $handed = $this->topics[spl_object_id($placement)]->subscribe('node-c');
+        $this->assertCount(2, $handed);
+        $this->assertSame(PeerTopicName::PlacementView, $handed[1]->topic);
+        $this->assertSame(['node-b'], array_keys($handed[1]->picture->view->agents));
     }
 
     /**
@@ -316,50 +327,50 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $mesh = new PlacementViewTestMesh();
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->bindTopics($placement, self::SELF);
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
 
-        $placement->onPeerHandshaked('node-c');
 
-        $handed = array_map(static fn(array $sent): PeerDTO => $sent[1], $mesh->sent);
-        $this->assertCount(1, $handed);
-        $this->assertInstanceOf(PeerPlacementReportDTO::class, $handed[0], 'A node speaks for what it hosts');
-        $this->assertSame([], $handed[0]->agents, 'This one hosts nothing, and the copied view is not its own');
+        $handed = $this->topics[spl_object_id($placement)]->subscribe('node-c');
+        $this->assertCount(2, $handed);
+        $this->assertSame(PeerTopicName::HostedAgents, $handed[0]->topic);
+        $this->assertSame([], $handed[0]->picture->agents);
+        $this->assertSame(PeerTopicName::PlacementView, $handed[1]->topic);
+        $this->assertNull($handed[1]->picture->view);
     }
 
     /**
      * A node hosting an agent the leader's view gives to another node says so at once (HIL-976):
      * one report to the leader as soon as the view changes.
      */
-    public function testANodeReportsAnAgentTheViewPlacesElsewhere(): void
+    public function testTheHostedPictureKeepsAnInstanceTheViewPlacesElsewhere(): void
     {
         $mesh = new PlacementViewTestMesh();
         $placement = $this->hosting($mesh, ['render', '9']);
 
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
 
-        $reports = $this->reports($mesh);
-        $this->assertCount(1, $reports, 'One report per view');
-        $this->assertSame('leader', $reports[0][0], 'The report goes to the leader whose view it was');
-        $this->assertSame(['render:9'], $this->reportedAgentIds($reports[0][1]));
+        $handed = $this->topics[spl_object_id($placement)]->subscribe('leader');
+        $this->assertSame(PeerTopicName::HostedAgents, $handed[0]->topic);
+        $this->assertSame(['render:9'], array_keys($handed[0]->picture->entriesByOrderKey()));
     }
 
     /**
      * The report is the node's COMPLETE hosted set, not just the disputed agent: the leader reads
      * a report in both directions and would re-place every agent of this node the frame left out.
      */
-    public function testTheReportNamesEveryHostedAgentNotJustTheDisputedOne(): void
+    public function testTheHostedPictureNamesEveryHostedAgent(): void
     {
         $mesh = new PlacementViewTestMesh();
         $placement = $this->hosting($mesh, ['render', '9'], ['chat', null]);
 
-        $placement->onPlacementView('leader', $this->view([
+        $this->observeView($placement, 'leader', $this->view([
             'node-b' => [['render', '9']],
             self::SELF => [['chat', null]],
         ]));
 
-        $reports = $this->reports($mesh);
-        $this->assertCount(1, $reports);
-        $this->assertSame(['render:9', 'chat'], $this->reportedAgentIds($reports[0][1]));
+        $handed = $this->topics[spl_object_id($placement)]->subscribe('leader');
+        $this->assertSame(['render:9', 'chat'], array_keys($handed[0]->picture->entriesByOrderKey()));
     }
 
     /**
@@ -367,16 +378,16 @@ final class ClusterPlacementViewTest extends TestCase
      * leader publishes before the reports are in), and one relayed by a node that is not its
      * leader, which is dropped before it is taken.
      */
-    public function testAViewThatGivesNoAgentElsewhereStartsNoReport(): void
+    public function testChangingOrUnconfirmedViewsDoNotWithdrawLocalHostedFacts(): void
     {
         $mesh = new PlacementViewTestMesh();
         $placement = $this->hosting($mesh, ['render', '9']);
 
-        $placement->onPlacementView('leader', $this->view([self::SELF => [['render', '9']]]));
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['chat', null]]]));
-        $placement->onPlacementView('node-c', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view([self::SELF => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['chat', null]]]));
+        $this->observeView($placement, 'node-c', $this->view(['node-b' => [['render', '9']]]));
 
-        $this->assertSame([], $this->reports($mesh));
+        $this->assertSame(['render:9'], array_keys($placement->hostedAgentsPicture()->entriesByOrderKey()));
     }
 
     /**
@@ -387,13 +398,15 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $leaderMesh = new PlacementViewTestMesh();
         $leader = new ClusterPlacement('leader', $leaderMesh, new PlacementViewTestExecutor());
+        $this->bindTopics($leader, 'leader');
         $leader->onBecameLeader(1000.0, 1);
         FakePlacementMesh::status($leader, 'node-b', PeerAgentStatusDTO::started('render', '9', 1));
         $mesh = new PlacementViewTestMesh();
         $placement = $this->hosting($mesh, ['render', '9']);
 
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
-        FakePlacementMesh::reply($leader, self::SELF, $this->reports($mesh)[0][1]);
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->topics[spl_object_id($leader)]->hosted(self::SELF, $placement->hostedAgentsPicture());
+        $leader->tick(1000.0);
 
         $this->assertCount(1, $leaderMesh->sent);
         [$nodeId, $stop] = $leaderMesh->sent[0];
@@ -405,9 +418,9 @@ final class ClusterPlacementViewTest extends TestCase
         $leaderMesh->completeRequest($stop, $mesh->outcomes[0][1]);
         $this->assertSame('node-b', $leader->registry()->get('render:9')?->nodeId);
         $mesh->sent = [];
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
 
-        $this->assertSame([], $this->reports($mesh), 'A stopped copy is no longer reported');
+        $this->assertSame([], $placement->hostedAgentsPicture()->agents, 'The stopped copy is withdrawn');
     }
 
     /**
@@ -418,13 +431,16 @@ final class ClusterPlacementViewTest extends TestCase
     {
         $leaderMesh = new PlacementViewTestMesh();
         $leader = new ClusterPlacement('leader', $leaderMesh, new PlacementViewTestExecutor());
+        $this->bindTopics($leader, 'leader');
         $leader->onBecameLeader(1000.0, 1);
-        FakePlacementMesh::status($leader, self::SELF, PeerAgentStatusDTO::started('render', '9', 1));
         $mesh = new PlacementViewTestMesh();
         $placement = $this->hosting($mesh, ['render', '9']);
+        FakePlacementMesh::status($leader, self::SELF,
+            PeerAgentStatusDTO::started('render', '9', 1, $placement->localPlacementId('render:9'), 1));
 
-        $placement->onPlacementView('leader', $this->view(['node-b' => [['render', '9']]]));
-        FakePlacementMesh::reply($leader, self::SELF, $this->reports($mesh)[0][1]);
+        $this->observeView($placement, 'leader', $this->view(['node-b' => [['render', '9']]]));
+        $this->topics[spl_object_id($leader)]->hosted(self::SELF, $placement->hostedAgentsPicture());
+        $leader->tick(1000.0);
 
         $stops = array_filter($leaderMesh->sent, static fn(array $sent): bool => $sent[1] instanceof PeerStopAgentDTO);
         $this->assertSame([], $stops, 'No stop for the copy the registry names');
@@ -439,8 +455,8 @@ final class ClusterPlacementViewTest extends TestCase
     private function follower(): ClusterPlacement
     {
         $placement = new ClusterPlacement(self::SELF, new PlacementViewTestMesh(), new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $this->observeMaster('leader', 1);
-        $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 1));
 
         return $placement;
     }
@@ -456,6 +472,7 @@ final class ClusterPlacementViewTest extends TestCase
     private function hosting(PlacementViewTestMesh $mesh, array ...$agents): ClusterPlacement
     {
         $placement = new ClusterPlacement(self::SELF, $mesh, new PlacementViewTestExecutor());
+        $this->bindTopics($placement, self::SELF);
         $this->observeMaster('leader', 1);
         foreach ($agents as [$agentType, $agentIndex]) {
             $id = new PlacementId('leader', 1, count($mesh->sent) + 1);
@@ -466,30 +483,15 @@ final class ClusterPlacementViewTest extends TestCase
         return $placement;
     }
 
-    /**
-     * @param PlacementViewTestMesh $mesh Mesh the coordinator sent through
-     * @return list<array{0: string, 1: PeerPlacementReportDTO}> Every report sent so far, as [nodeId, frame]
-     */
-    private function reports(PlacementViewTestMesh $mesh): array
+    private function bindTopics(ClusterPlacement $placement, string $node): void
     {
-        return array_values(array_filter(
-            $mesh->sent,
-            static fn(array $sent): bool => $sent[1] instanceof PeerPlacementReportDTO,
-        ));
+        $this->topics[spl_object_id($placement)] = new PlacementTopicsFixture($node, $placement);
     }
 
-    /**
-     * @param PeerPlacementReportDTO $report Report frame
-     * @return list<string> Agent ids the report names, in order
-     */
-    private function reportedAgentIds(PeerPlacementReportDTO $report): array
+    private function observeView(ClusterPlacement $placement, string $node, PlacementView $view): void
     {
-        return array_map(
-            static fn(PeerPlacedAgentEntry $entry): string => $entry->agentIndex === null
-                ? $entry->agentType
-                : "{$entry->agentType}:{$entry->agentIndex}",
-            $report->agents,
-        );
+        $this->topics[spl_object_id($placement)]->view($node, $view);
+        $placement->tick(0.0);
     }
 
     /**
@@ -497,9 +499,9 @@ final class ClusterPlacementViewTest extends TestCase
      *
      * @param array<string|int, list<array{0: string, 1: ?string}>> $agents Agent type and index per node
      * @param string $leaderNodeId Node that stamped the frame as its own picture
-     * @return PeerPlacementViewDTO View frame a leader would publish
+     * @return PlacementView View frame a leader would publish
      */
-    private function view(array $agents, string $leaderNodeId = 'leader'): PeerPlacementViewDTO
+    private function view(array $agents, string $leaderNodeId = 'leader'): PlacementView
     {
         $entries = [];
         foreach ($agents as $nodeId => $placed) {
@@ -516,31 +518,14 @@ final class ClusterPlacementViewTest extends TestCase
             }
         }
 
-        return new PeerPlacementViewDTO($leaderNodeId, $entries, new PlacementSnapshot($leaderNodeId, 1, ++$this->viewRevision, $records));
+        return new PlacementView($leaderNodeId, $entries, new PlacementSnapshot($leaderNodeId, 1, ++$this->viewRevision, $records));
     }
 
-    /**
-     * @param PlacementViewTestMesh $mesh Mesh the coordinator broadcast through
-     * @return list<PeerPlacementViewDTO> Every view frame broadcast so far, in order
-     */
-    private function views(PlacementViewTestMesh $mesh): array
+    private function lastView(ClusterPlacement $placement): PlacementView
     {
-        return array_values(array_filter(
-            $mesh->broadcast,
-            static fn(PeerDTO $frame): bool => $frame instanceof PeerPlacementViewDTO,
-        ));
-    }
-
-    /**
-     * @param PlacementViewTestMesh $mesh Mesh the coordinator broadcast through
-     * @return PeerPlacementViewDTO Most recently broadcast view frame
-     */
-    private function lastView(PlacementViewTestMesh $mesh): PeerPlacementViewDTO
-    {
-        $views = $this->views($mesh);
-        $this->assertNotEmpty($views, 'The leader published no view at all');
-
-        return $views[count($views) - 1];
+        $view = $this->topics[spl_object_id($placement)]->original->snapshot()->picture->view;
+        $this->assertInstanceOf(PlacementView::class, $view);
+        return $view;
     }
 }
 
@@ -559,6 +544,11 @@ final class PlacementViewTestMesh implements PlacementMesh
 
     /** @var list<PeerDTO> Broadcast frames, in order */
     public array $broadcast = [];
+
+    /** @param list<string> $online Current online roster when the test supplies one */
+    public function __construct(private readonly array $online = [])
+    {
+    }
 
     /**
      * @param string $nodeId Node the frame is addressed to
@@ -594,7 +584,7 @@ final class PlacementViewTestMesh implements PlacementMesh
      */
     public function onlineNodeIds(): array
     {
-        return [];
+        return $this->online;
     }
 
     public function afterRtWritesAnswered(Closure $then): void

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Generator;
@@ -11,9 +13,9 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusMesh;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
@@ -84,6 +86,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
     {
         [$placement, $executor] = $this->cluster(['leader', 'peer']);
         $this->attach();
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND);
         $revision = $placement->registry()->revision();
         $this->guard();
@@ -91,7 +94,7 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
         self::assertFalse($this->runnable());
         self::assertNull($this->retry($this->policy()));
         self::assertNull($this->retry($this->fleet()));
-        $this->native(fn() => FakePlacementMesh::reply($placement, 'peer', new PeerPlacementReportDTO([])));
+        $this->native(fn() => FakePlacementMesh::hosted($placement, 'peer', new HostedAgentsPicture([], null)));
         self::assertSame($revision, $placement->registry()->revision());
         self::assertFalse($this->runnable(), 'receipt alone does not settle the complete import');
         self::assertSame([], $executor->executed, 'native callbacks never declare');
@@ -108,10 +111,12 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
     {
         [$placement, $executor, $mesh] = $this->cluster(['leader', 'peer'], true);
         $this->attach();
+        $topics = PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND);
         $this->guard();
-        $this->native(fn() => FakePlacementMesh::reply($placement, 'peer', PeerPlacementReportDTO::fromArray(
-            new PeerPlacementReportDTO([])->toArray(),
+        $topics->subscribe('peer');
+        $this->native(fn() => FakePlacementMesh::hosted($placement, 'peer', HostedAgentsPicture::fromArray(
+            new HostedAgentsPicture([], null)->toArray(),
         )));
         $this->guard();
         $this->guard();
@@ -123,14 +128,14 @@ final class DaemonManagerDeclarationNativeTest extends TestCase
             self::assertSame($expected[$index][0], $frame->agentType);
             self::assertSame($expected[$index][1], $frame->agentIndex);
         }
-        self::assertCount(3, $mesh->broadcast);
-        self::assertInstanceOf(PeerPlacementQueryDTO::class, $mesh->broadcast[0]);
-        self::assertInstanceOf(PeerPlacementViewDTO::class, $mesh->broadcast[1]);
-        self::assertSame([], $mesh->broadcast[1]->agents);
-        self::assertInstanceOf(PeerPlacementViewDTO::class, $mesh->broadcast[2]);
-        self::assertSame('leader', $mesh->broadcast[2]->leaderNodeId);
-        self::assertSame($expected, array_map(static fn($entry): array => [$entry->agentType, $entry->agentIndex],
-            $mesh->broadcast[2]->agents['peer']));
+        $views = array_values(array_filter($topics->frames('peer'),
+            static fn ($frame): bool => ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
+                && $frame->topic === PeerTopicName::PlacementView));
+        self::assertCount(2, $views);
+        self::assertNull($views[0]->picture->view);
+        self::assertSame('leader', $views[1]->change->picture->view->leaderNodeId);
+        self::assertSame($expected, array_map(static fn ($entry): array => [$entry->agentType, $entry->agentIndex],
+            $views[1]->change->picture->view->agents['peer']));
         self::assertSame([], $executor->executed);
         self::assertFalse($this->runnable());
         self::assertNull($this->retry($this->policy()));

@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Constants\TimeConstants;
 use Closure;
@@ -11,7 +13,6 @@ use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
@@ -108,10 +109,11 @@ final class DaemonManagerClusterReactionTest extends TestCase
         try {
             new ReflectionProperty($placement, 'tickNow')->setValue($placement, 10.0);
             $placement->attachEventLoop($first);
+            PlacementTopicsFixture::forPlacement($placement);
             $placement->onBecameLeader(10.0, 7);
             $placement->requirePlacement('render', '9');
             $mesh->receivePlacementRequest($placement, 'observer', new PeerPlacementRequestDTO('render', '9', 7));
-            FakePlacementMesh::reply($placement, 'observer', new PeerPlacementReportDTO([]));
+            FakePlacementMesh::hosted($placement, 'observer', new HostedAgentsPicture([], null));
             $placement->dispatchReady();
 
             self::assertNotNull($guard);

@@ -9,6 +9,9 @@ use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
@@ -16,6 +19,9 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\RtSyncSink;
@@ -28,6 +34,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\ClientReadFailureLog;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -64,6 +71,8 @@ final class PeerServerRestartTest extends TestCase
             Closure::bind(static function () use ($server, $placement): void {
                 $server->placement = $placement;
             }, null, PeerServer::class)();
+            $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+            $server->registerPlacementViewTopic($placement);
             $placement->onBecameLeader(1000.0, term: 8);
 
             $sink = $this->createStub(RtSyncSink::class);
@@ -117,7 +126,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertIsString($log);
         Logger::setLogFile($log);
         try {
-            $this->network->link('b', 'a');
+            $pipe = $this->network->link('b', 'a');
             $this->network->run();
             $messages = file_get_contents($log);
         } finally {
@@ -131,7 +140,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['b'], $this->network->server('a')->linkedNodeIds());
         self::assertContains('a closed p1', $this->network->journal());
         self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
-        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($pipe);
         self::assertSame([
             ['noteNodeUnreachable', 'b'], ['noteNodeReachable', 'b'], ['askRtSnapshotsFromNode', 'b'],
             ['answerSourceInterest', 'b', ['orders'], 2],
@@ -146,7 +155,7 @@ final class PeerServerRestartTest extends TestCase
     {
         $first = $this->network->link('a', 'b');
         $this->network->run();
-        self::assertContains('p1 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($first);
         $this->calls = [];
 
         $loser = $this->network->link('b', 'a');
@@ -165,7 +174,6 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame([], $this->calls);
         foreach (['p2', 'p3'] as $pipe) {
             self::assertNotContains("{$pipe} a>b peer_topic_snapshot", $this->network->journal());
-            self::assertNotContains("{$pipe} a>b peer_placement_query", $this->network->journal());
         }
     }
 
@@ -236,7 +244,7 @@ final class PeerServerRestartTest extends TestCase
             $old->write();
             self::assertTrue($old->hasPendingWrite());
             $old->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'old-order', []), 'a');
-            $old->sendFrame(PeerAgentStatusDTO::stopped('old-agent', null));
+            $old->sendFrame(new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::stopped('old-agent', null)));
             $old->nodeSession()->afterRtWritesAnswered(static function () use (&$ended, &$closeRaises, $closeFailure): void {
                 ++$ended;
                 if ($closeRaises) {
@@ -280,9 +288,9 @@ final class PeerServerRestartTest extends TestCase
             // A wait this case did not get to is told as the network closes, and must not raise there.
             $closeRaises = false;
         }
-        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($pipe);
         self::assertNotContains('p2 a>b peer_rt_sync_stream', $this->network->journal());
-        self::assertNotContains('p2 a>b peer_agent_status', $this->network->journal());
+        self::assertNotContains('p2 a>b ' . PeerRequestOutcomeDTO::MESSAGE_TYPE, $this->network->journal());
     }
 
     /**
@@ -333,7 +341,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame(['b', 'b'], $membership->joined);
         self::assertContains("p2 {$acceptor}>{$dialer} peer_welcome", $this->network->journal());
         self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
-        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($pipe);
         self::assertSame(
             $departRaises ? [$departureFailure, $closeFailure] : [$closeFailure],
             array_column($this->reports, 'failure'),
@@ -412,7 +420,7 @@ final class PeerServerRestartTest extends TestCase
             self::assertSame(['b', 'b'], $membership->joined);
             self::assertContains("p2 {$acceptor}>{$dialer} peer_welcome", $this->network->journal());
             self::assertContains('p2 a>b peer_topic_snapshot', $this->network->journal());
-            self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+            $this->assertPlacementSnapshots($pipe);
         }
     }
 
@@ -442,7 +450,7 @@ final class PeerServerRestartTest extends TestCase
         });
         $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($sink));
         $this->network->restart('b', silently: true);
-        $this->network->link('b', 'a');
+        $pipe = $this->network->link('b', 'a');
         $this->network->run();
 
         self::assertSame([false, ['b'], ['b']], $atClose);
@@ -450,7 +458,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame([$failure], array_column($this->reports, 'failure'));
         self::assertSame(['b'], $membership->left);
         self::assertSame(['b', 'b'], $membership->joined);
-        self::assertContains('p2 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($pipe);
         $this->network->within('a', $pingReaders);
         $this->network->run();
         self::assertNotContains('p2 a>b peer_ping', $this->network->journal());
@@ -534,7 +542,7 @@ final class PeerServerRestartTest extends TestCase
         self::assertSame('Node b', $names['b']);
         self::assertSame(['b'], $this->network->membership('a')->left);
         self::assertSame(['b', 'b', 'b'], $this->network->membership('a')->joined);
-        self::assertContains('p3 a>b peer_placement_query', $this->network->journal());
+        $this->assertPlacementSnapshots($third);
     }
 
     #[TestWith([false])]
@@ -690,6 +698,25 @@ final class PeerServerRestartTest extends TestCase
         self::assertNotSame($id, $server->sessionClaimFor('b')->id);
         self::assertSame($this->endpoint($fresh, 'a'), $server->uploadSessionToNode('b')?->writer());
         self::assertSame(['b', 'b'], $this->network->membership('a')->joined);
+    }
+
+    /** @param ScriptedPeerPipe $pipe Link selected for a newly opened session */
+    private function assertPlacementSnapshots(ScriptedPeerPipe $pipe): void
+    {
+        $pictures = [];
+        foreach ($pipe->deliveredFrames('a') as $line) {
+            if (ScriptedPeerTransport::frameType($line) !== PeerTopicSnapshotDTO::MESSAGE_TYPE) {
+                continue;
+            }
+            $frame = PeerDTO::fromWire($line);
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frame);
+            if (in_array($frame->topic, [PeerTopicName::HostedAgents, PeerTopicName::PlacementView], true)) {
+                self::assertArrayNotHasKey($frame->topic->value, $pictures);
+                $pictures[$frame->topic->value] = $frame->picture;
+            }
+        }
+        self::assertInstanceOf(HostedAgentsPicture::class, $pictures[PeerTopicName::HostedAgents->value] ?? null);
+        self::assertInstanceOf(PlacementViewPicture::class, $pictures[PeerTopicName::PlacementView->value] ?? null);
     }
 
     /**

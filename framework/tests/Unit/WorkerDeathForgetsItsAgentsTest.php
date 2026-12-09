@@ -9,13 +9,17 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\PendingLeadership;
-use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
-use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
@@ -42,6 +46,7 @@ use ReflectionProperty;
 use RuntimeException;
 use Throwable;
 use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 
 /**
  * An agent that went down with its worker leaves the master's roster too.
@@ -108,6 +113,8 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
         $previousCluster = Hilos::$cluster;
         $mesh = new WorkerDeathTestPlacementMesh();
         $placement = new ClusterPlacement(self::THIS_NODE, $mesh, new WorkerDeathTestPlacementExecutor());
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $order = new PlacementId(self::LEADER_NODE, 0, 1);
         $manager = new WorkerDeathTestAgentManagerDaemon();
         $manager->addAgent($this->agentId('1'), new WorkerDeathTestAgentDaemon('1'), self::HOST_WORKER, false);
 
@@ -115,11 +122,15 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
             Hilos::$cluster = new ClusterContext();
             Hilos::$cluster->registerLeadership(new PendingLeadership());
             Hilos::$cluster->registerPlacement($placement);
-            PlaceRequestFixture::receive($placement,
-                self::LEADER_NODE,
-                new PeerPlaceAgentDTO(self::AGENT_TYPE, '1', new PlacementId(self::LEADER_NODE, 0, 1)),
-            );
-            $mesh->told = [];
+            PlaceRequestFixture::receive($placement, self::LEADER_NODE, new PeerPlaceAgentDTO(self::AGENT_TYPE, '1', $order));
+            $initialFrames = $topics->subscribe(self::LEADER_NODE);
+            $removal = new HostedAgentRemoval(self::AGENT_TYPE, '1', $order);
+            $this->assertCount(2, $initialFrames);
+            $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $initialFrames[0]);
+            $this->assertSame(PeerTopicName::HostedAgents, $initialFrames[0]->topic);
+            $this->assertInstanceOf(HostedAgentsPicture::class, $initialFrames[0]->picture);
+            $this->assertCount(1, $initialFrames[0]->picture->agents);
+            $this->assertTrue($removal->matches($initialFrames[0]->picture->agents[0]));
             Hilos::$sr = new SignalRouter();
             $manager->handleWorkerRtSyncStream(
                 RtSyncStreamOperation::fromSignalData(new RtSyncCreatedSignalData('workerDeathRows', '1', ['name' => 'Ada']), 1),
@@ -133,7 +144,9 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
 
             $this->assertSame([$this->agentId('1')], $lost);
             $this->assertFalse($manager->hasAgent($this->agentId('1')), 'The roster lets the agent go at once');
-            $this->assertSame([], $mesh->told, 'The leader hears nothing while the write read from the worker is unanswered');
+            $this->assertSame($initialFrames, $topics->frames(self::LEADER_NODE),
+                'The leader hears nothing while the write read from the worker is unanswered');
+            $this->assertSame([], $mesh->sent, 'No direct placement frame was sent before the write was answered');
 
             RtSyncStreamSettle::settle($write, true);
         } finally {
@@ -141,8 +154,12 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
             Hilos::$cluster = $previousCluster;
         }
 
-        $this->assertSame([[self::LEADER_NODE, PlacementState::Stopped]], $mesh->told,
-            'The leader is told of the stop once the write is answered');
+        $changes = array_slice($topics->frames(self::LEADER_NODE), count($initialFrames));
+        $this->assertCount(1, $changes, 'The leader is told of the stop exactly once after the write is answered');
+        $this->assertInstanceOf(PeerTopicChangeDTO::class, $changes[0]);
+        $this->assertSame(PeerTopicName::HostedAgents, $changes[0]->topic);
+        $this->assertEquals(new HostedAgentsChange($removal), $changes[0]->change);
+        $this->assertSame([], $mesh->sent, 'The worker loss sends no direct placement frames');
     }
 
     public function testAnAgentOnAnotherWorkerIsUntouched(): void
@@ -486,13 +503,11 @@ final class WorkerDeathTestLossSink implements AgentLossSink
     }
 }
 
-/**
- * Placement mesh that writes down what the node tells the nodes it reaches; every link has answered every write.
- */
+/** Placement mesh whose peers have answered every announced RT write. */
 final class WorkerDeathTestPlacementMesh implements PlacementMesh
 {
-    /** @var list<array{string, ?PlacementState}> Node told, and the agent state it was told, in order */
-    public array $told = [];
+    /** @var list<array{string, PeerDTO}> Direct frames in send order */
+    public array $sent = [];
 
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
@@ -504,8 +519,7 @@ final class WorkerDeathTestPlacementMesh implements PlacementMesh
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
-        $this->told[] = [$nodeId, $frame instanceof PeerAgentStatusDTO ? $frame->state : null];
-
+        $this->sent[] = [$nodeId, $frame];
         return true;
     }
 

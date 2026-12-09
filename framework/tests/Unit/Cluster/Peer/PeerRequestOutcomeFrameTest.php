@@ -8,7 +8,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
@@ -211,18 +211,16 @@ final class PeerRequestOutcomeFrameTest extends TestCase
             PeerPlacementRequestDTO::FIELD_AUTHORITY_TERM => 8,
         ], $fields);
         $this->assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
-        $this->assertNull(PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerStopAgentDTO::MESSAGE_TYPE]));
         $this->assertNull(PeerRequestWire::envelopeOf(new PeerRequestOutcomeDTO(17, DeliveryOutcome::Expired)->toArray()));
     }
 
-    public function testStopCoordinatesRoundTripAlongsideThePrefixForm(): void
+    public function testStopCoordinatesRoundTrip(): void
     {
         $stop = new PeerStopAgentDTO('chat', '7', 8, 'stop');
         $coordinates = new PeerRequestWire(17, 1_764_600_030_000);
         $fields = json_decode($coordinates->line($stop), true, flags: JSON_THROW_ON_ERROR);
         self::assertEquals($stop, PeerDTO::fromWire($coordinates->line($stop)));
         self::assertEquals($coordinates, PeerRequestWire::envelopeOf($fields));
-        self::assertNull(PeerRequestWire::envelopeOf($stop->toArray()));
     }
 
     #[TestWith([PeerRequestWire::FIELD_REQUEST_ID])]
@@ -282,10 +280,10 @@ final class PeerRequestOutcomeFrameTest extends TestCase
         PeerRequestWire::envelopeOf($frame->toArray() + $coordinates);
     }
 
-    public function testAPlacementQueryCannotCarryRequestCoordinates(): void
+    public function testAPlacementTopicResyncCannotCarryRequestCoordinates(): void
     {
         $this->expectException(PeerTransportException::class);
-        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerPlacementQueryDTO::MESSAGE_TYPE, 'requestId' => 17, 'deadlineAtMs' => 123]);
+        PeerRequestWire::envelopeOf([PeerDTO::TYPE => PeerTopicResyncDTO::MESSAGE_TYPE, 'requestId' => 17, 'deadlineAtMs' => 123]);
     }
 
     /** @param array<string, mixed> $fields Partial request coordinates */

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
@@ -14,12 +15,12 @@ use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
-use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Socket\DeliveryOutcome;
 use PHPUnit\Framework\TestCase;
 
 /** Drive real peer writer portions separately from the receiver's reads and acknowledgements. */
@@ -142,7 +143,7 @@ final class PeerLinkLaneTest extends TestCase
         $stream = $this->sender->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('orders', 'large', ['body' => str_repeat('r', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
         $seq = $this->sender->session->nextPosition();
-        $status = new PeerAgentStatusDTO('reader', '1', PlacementState::Started, 1, null);
+        $status = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('reader', '1', 1));
         $this->writer->sendFrame($status);
         $stream->send(new RtSyncCreatedSignalData('orders', 'next', []), 'a');
         self::assertSame($seq, $this->sender->session->nextPosition());
@@ -166,7 +167,7 @@ final class PeerLinkLaneTest extends TestCase
         $first = $this->fact('before');
         $this->writer->sendFrame($first);
         $this->sender->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'between', []), 'a');
-        $last = new PeerAgentStatusDTO('reader', '1', PlacementState::Started, 1, null);
+        $last = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('reader', '1', 1));
         $this->writer->sendFrame($last);
         $old = [...$this->writePortion(), ...$this->writePortion(), ...$this->writePortion()];
         self::assertSame([$first->getType(), PeerRtSyncStreamDTO::MESSAGE_TYPE, $last->getType()],

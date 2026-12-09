@@ -34,11 +34,8 @@ use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
@@ -68,6 +65,7 @@ use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
@@ -82,6 +80,8 @@ use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerUploadFileOrder;
 use Hilos\Cluster\Peer\Session\PeerUploadStream;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
@@ -257,6 +257,7 @@ final class PeerLink extends AbstractClient
     /** @var SplQueue<string> Read portions parked behind a reader or parser budget */
     private SplQueue $inputChunks;
     private int $queuedInputBytes = 0;
+    private ?string $deferredHostedSnapshot = null;
 
     /** Shared by eager handoffs, staged lines and skips until the next writer portion. */
     private int $writeSteps = self::SESSION_FRAMES_PER_WRITE;
@@ -309,7 +310,7 @@ final class PeerLink extends AbstractClient
      * those writes. The answer to a source interest follows the snapshots owed for that announcement.
      *
      * Membership snapshots and changes take numbered control positions immediately in publisher order.
-     * A placement query follows any waiting place, stop or query on this session. A placement verdict
+     * Placement orders follow waiting Place and Stop requests on this session. A placement verdict
      * follows a waiting frame naming its agent. Stops and restarts follow either kind of wait.
      * Freeze controls also follow a waiting freeze turn ({@see self::goesInTurn()}).
      *
@@ -329,7 +330,7 @@ final class PeerLink extends AbstractClient
             return $topic === PeerTopicName::Freeze || $frame->frameDelivery()->afterWrites;
         }
 
-        return $frame instanceof PeerAgentStatusDTO || $frame instanceof PeerPlacementReportDTO
+        return $frame instanceof PeerAgentStatusDTO
             || $frame instanceof PeerCommandReplyDTO || $frame instanceof PeerPageAccessReassessDTO
             || $frame instanceof PeerPlaceAgentDTO
             || $frame instanceof PeerSourceInterestAnsweredDTO || $frame instanceof PeerRtReplicaOfferDTO;
@@ -379,7 +380,7 @@ final class PeerLink extends AbstractClient
      * @param ?string $agentIndex Index of an instance, absent for a singleton
      * @return string Key shared by frames concerning this agent
      */
-    private static function orderAgentId(string $agentType, ?string $agentIndex): string
+    public static function orderAgentId(string $agentType, ?string $agentIndex): string
     {
         return $agentIndex === null ? $agentType : $agentType . AgentConstants::ID_SEPARATOR . $agentIndex;
     }
@@ -601,10 +602,8 @@ final class PeerLink extends AbstractClient
      * streamed to the linked node before it is out whole first, so the linked node takes the signal behind
      * the write's final part. There the part's arrival queues the master's read of it, and the signal is
      * queued for the agent behind that read, in the same order ({@see DaemonManager::deliverSignalToAgent()}).
-     * The status of an agent of this node ({@see PeerAgentStatusDTO}) goes the same way: told the
-     * agent stopped here or failed to start, the leader places it anew, so the status must not reach
-     * the leader ahead of a write of this node still waiting for its part's credit; so do the report of
-     * what this node hosts, the claims of its agents, a command's reply and an order to place an agent
+     * Hosted agent facts and exact placement outcomes carrying a {@see PeerAgentStatusDTO} reply
+     * follow the same write order. So do the agents' RT claims, command replies and placement orders
      * ({@see self::readsBehindRtWrites()}). Placement and agent frames also observe earlier waiting
      * commands on this session ({@see self::goesInTurn()}). A frame packed once by its fan-out chooses the same way
      * ({@see self::sendPackedFrame()}). Every other frame - keepalive, consensus, the budgeted portions
@@ -702,37 +701,25 @@ final class PeerLink extends AbstractClient
         if ($this->sessionEnded()) {
             return PeerSendAdmission::Refused;
         }
-        $ready = $turn->forAdmission();
-        if ($ready === null) {
-            return PeerSendAdmission::Accepted;
-        }
         $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
         try {
-            if ($ready->batch instanceof PeerMixedTurn) {
-                return $this->queueMixedTurn($ready->batch, $session);
-            }
-            if ($session !== null && $ready->slot !== null) {
+            if ($session !== null && $turn->slot !== null) {
                 if ($positionAssigned === null) {
-                    return $ready->sendTo($session);
+                    return $turn->sendTo($session);
                 }
                 $position = $session->nextPosition();
-                $admission = $ready->sendTo($session);
+                $admission = $turn->sendTo($session);
                 if ($admission === PeerSendAdmission::Accepted) {
                     $positionAssigned($session, $position);
                 }
                 return $admission;
             }
-            if ($ready->batch instanceof PeerPlacementPrefix) {
-                $span = $ready->batch->span();
-                $this->queueSegment(new PeerOutboundSegment('', $span->bytes + $span->frames, PeerWriteLane::Control, false, prefix: $span));
-            } else {
-                $this->queueOutbound($ready->json, $ready->lane, false, $ordered ? $this->control : null);
-            }
+            $this->queueOutbound($turn->json, $turn->lane, false, $ordered ? $this->control : null);
             if ($this->shouldClose || $this->sessionEnded()) {
                 return PeerSendAdmission::Refused;
             }
-            if ($ready->slot instanceof PeerFrameReply) {
-                $ready->slot->reportOffered();
+            if ($turn->slot instanceof PeerFrameReply) {
+                $turn->slot->reportOffered();
             }
             return PeerSendAdmission::Accepted;
         } catch (InvalidArgumentException | SessionLogicException $failure) {
@@ -740,46 +727,6 @@ final class PeerLink extends AbstractClient
             $this->dropForEndedSession();
             return PeerSendAdmission::Refused;
         }
-    }
-
-    /**
-     * @param PeerMixedTurn $turn Packed ordered turn released by its RT stream
-     * @param ?PeerSession $session Current writer's session, absent on an unnumbered transport
-     * @return PeerSendAdmission Disposition of the mixed turn's main frame
-     * @throws InvalidArgumentException If an admitted position cannot form an envelope
-     * @throws SessionLogicException If admission has already closed
-     */
-    private function queueMixedTurn(PeerMixedTurn $turn, ?PeerSession $session): PeerSendAdmission
-    {
-        $span = $turn->numbered->packed();
-        $ack = $session?->receivedThrough() ?? 0;
-        $reserve = function (int $first, int $count, int $bytes, ?int $refused) use ($turn, $span, $ack, $session): void {
-            if ($this->socket === null || $this->shouldClose || $this->sessionEnded()
-                || ($session !== null && $this->nodeSession?->link() !== $this)) {
-                return;
-            }
-            $remaining = $turn->reserve($span, $first, $count, $bytes, $ack, $refused, self::MAX_WRITE_BUFFER_BYTES);
-            if ($turn->reservedFrames() <= self::SESSION_FRAMES_PER_WRITE) {
-                while ($turn->hasMore() && $this->canHandOff(1)) {
-                    $segment = $turn->nextSegment($span);
-                    $remaining -= $segment->remainingBytes;
-                    if ($segment->range === null) {
-                        $this->queueSegment($segment, $this->control, chargeNow: true);
-                    } else {
-                        $seq = $segment->range->through;
-                        $this->stageRange($session, $seq, $seq, $ack, $segment->range->remainingBytes, $segment->budgeted);
-                    }
-                }
-            }
-            if ($turn->hasMore()) {
-                $this->queueSegment(new PeerOutboundSegment('', $remaining, null, false, turn: $turn));
-            }
-        };
-        if ($session === null) {
-            $reserve(0, $span->frames, $span->bytes, null);
-            return $this->shouldClose || $this->sessionEnded() ? PeerSendAdmission::Refused : PeerSendAdmission::Accepted;
-        }
-        return $turn->numbered->sendTo($session, $reserve);
     }
 
     /**
@@ -794,7 +741,7 @@ final class PeerLink extends AbstractClient
      * still waits in order, and can write only on this physical connection.
      *
      * @param PeerDTO $frame Main frame that determines the turn
-     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param PeerPackedTurn $turn Packed frame
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the position after the RT turn runs
      * @param ?Closure(): bool $mayAdmit Local permission carried with the turn across a writer change
      * @return PeerSendAdmission Synchronous admission or acceptance into the RT stream
@@ -821,7 +768,7 @@ final class PeerLink extends AbstractClient
      * @param PeerServer $server Server that numbers a turn into a session without a writer
      * @param PeerNodeSession $held Session the turn is for
      * @param PeerDTO $frame Main frame that determines the turn
-     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param PeerPackedTurn $turn Packed frame
      * @param ?Closure(PeerSession, int): void $positionAssigned Receives the assigned session position
      * @param ?Closure(): bool $mayAdmit Local permission checked before the turn takes a position
      * @return PeerSendAdmission Disposition of the main frame, with a waiting turn counted as accepted
@@ -847,11 +794,19 @@ final class PeerLink extends AbstractClient
      */
     private static function goesInTurn(PeerNodeSession $held, PeerDTO $frame): bool
     {
-        return ($frame instanceof PeerPlacementQueryDTO && $frame->orderedPrefix instanceof PeerPlacementPrefix)
-            || self::readsBehindRtWrites($frame) || array_any(self::agentIdsOf($frame), $held->waitsInTurn(...))
-            || ($held->waitsForPlacementTurn() && ($frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerAgentRestartDTO
-                || $frame instanceof PeerStopAgentDTO || $frame instanceof PeerProtectedModePassDTO
-                || $frame instanceof PeerProtectedModeAdmitDTO || $frame instanceof PeerProtectedModeCircleDTO));
+        return self::readsBehindRtWrites($frame) || array_any(self::agentIdsOf($frame), $held->waitsInTurn(...))
+            || ($held->waitsForPlacementTurn() && self::followsPlacementTurn($frame));
+    }
+
+    /**
+     * @param PeerDTO $frame Following control frame
+     * @return bool Whether the existing placement order owes it the preceding placement turns
+     */
+    private static function followsPlacementTurn(PeerDTO $frame): bool
+    {
+        return $frame instanceof PeerAgentRestartDTO || $frame instanceof PeerStopAgentDTO
+            || $frame instanceof PeerProtectedModePassDTO || $frame instanceof PeerProtectedModeAdmitDTO
+            || $frame instanceof PeerProtectedModeCircleDTO;
     }
 
     /**
@@ -863,7 +818,7 @@ final class PeerLink extends AbstractClient
      * @param PeerServer $server Server that numbers a turn into a session without a writer
      * @param PeerNodeSession $held Session whose stream orders the turn
      * @param PeerDTO $frame Main frame that determines the turn
-     * @param PeerPackedTurn $turn Packed prefix and main frame
+     * @param PeerPackedTurn $turn Packed frame
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the position after the RT turn runs
      * @param ?Closure(): bool $mayAdmit Local permission checked when the turn comes
      * @param ?WeakReference<PeerLink> $original Physical connection of a link-local turn
@@ -934,8 +889,9 @@ final class PeerLink extends AbstractClient
             $write,
             self::agentIdsOf($frame),
             $topic === PeerTopicName::Freeze || $frame instanceof PeerPlaceAgentDTO
-                || $frame instanceof PeerStopAgentDTO || $frame instanceof PeerPlacementQueryDTO,
+                || $frame instanceof PeerStopAgentDTO,
             $reply,
+            followsPlacementTurn: self::followsPlacementTurn($frame),
         );
         $returned = true;
         return $admission;
@@ -984,6 +940,7 @@ final class PeerLink extends AbstractClient
      */
     private function writePortion(): void
     {
+        $topicSpaceBefore = $this->hasPlacementTopicWriteSpace();
         $this->fillOutboundBuffer();
         $beforeBytes = strlen($this->writeBuffer);
         $closeWhenDrained = $this->closeWhenOutputDrained;
@@ -992,7 +949,12 @@ final class PeerLink extends AbstractClient
             parent::write();
         } finally {
             if (!$this->shouldClose) {
-                $this->recordOutboundRemoval($beforeBytes - strlen($this->writeBuffer));
+                $written = $beforeBytes - strlen($this->writeBuffer);
+                $this->recordOutboundRemoval($written);
+                if (($written > 0 || !$topicSpaceBefore)
+                    && $this->nodeSession?->writer() === $this && $this->hasPlacementTopicWriteSpace()) {
+                    $this->nodeSession->placementTopicProgress();
+                }
             } else {
                 $this->discardOutbound();
             }
@@ -1108,6 +1070,7 @@ final class PeerLink extends AbstractClient
             return;
         }
         $this->replaced = true;
+        $this->discardHostedSnapshot();
         $this->stopReading();
         $this->discardOutbound();
         if ($close) {
@@ -1238,7 +1201,22 @@ final class PeerLink extends AbstractClient
         if (!$this->activationHeld && $this->waitingActivation !== null) {
             $this->completeWaitingActivation();
         }
-        parent::read();
+        if (!$this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->holdsSnapshotReader($this)) {
+            parent::read();
+        }
+    }
+
+    /** Wakes a released parser at its parked position before the next socket read. */
+    public function resumeHostedSnapshot(): void
+    {
+        $this->continueReadBuffer();
+    }
+
+    /** Drops input belonging to a reader that will no longer take positions on this session. */
+    private function discardHostedSnapshot(): void
+    {
+        $this->deferredHostedSnapshot = null;
+        $this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->forgetSnapshotReader($this);
     }
 
     /** @param string $bytes Next application read, retained whole until this reader gets its turn */
@@ -1251,7 +1229,8 @@ final class PeerLink extends AbstractClient
     /** @return bool Whether the cursor or a later parked portion still holds input */
     protected function hasBufferedInput(): bool
     {
-        return $this->queuedInputBytes !== 0 || $this->inputCursor->consumed < strlen($this->readBuffer);
+        return $this->deferredHostedSnapshot !== null
+            || $this->queuedInputBytes !== 0 || $this->inputCursor->consumed < strlen($this->readBuffer);
     }
 
     /**
@@ -1280,7 +1259,8 @@ final class PeerLink extends AbstractClient
                 break;
             }
 
-            if (!$this->hasCompleteJsonMessage($this->readBuffer, $this->inputCursor, $this->queuedInputBytes)) {
+            if ($this->deferredHostedSnapshot === null
+                && !$this->hasCompleteJsonMessage($this->readBuffer, $this->inputCursor, $this->queuedInputBytes)) {
                 if ($this->inputChunks->isEmpty()) {
                     break;
                 }
@@ -1301,15 +1281,23 @@ final class PeerLink extends AbstractClient
                 $this->continueReadBuffer();
                 break;
             }
-            $message = $this->inputCursor->take($this->readBuffer);
+            $message = $this->deferredHostedSnapshot ?? $this->inputCursor->take($this->readBuffer);
+            $this->deferredHostedSnapshot = null;
             ++$processed;
 
+            $cover = null;
+            $frame = null;
             try {
                 $data = json_decode($message, true);
                 if (!is_array($data)) {
                     throw new PeerTransportException('Peer frame is not a JSON object');
                 }
-                $frame = PeerDTO::fromWireData($data, $message);
+                $hosted = $this->hostedCoverReader($data);
+                $bytes = $hosted === null ? 0 : strlen($message);
+                if ($hosted !== null && $hosted->hasStopCoverCapacity($bytes)) {
+                    $cover = $hosted->prepareStopCover($bytes);
+                }
+                $frame = $cover === null ? PeerDTO::fromWireData($data, $message) : PeerTopicSnapshotDTO::fromArray($data, $message, $cover);
                 $request = PeerRequestWire::envelopeOf($data);
                 $envelope = $this->incomingEnvelope($frame, $data, $message);
                 if (($request !== null || $frame instanceof PeerRequestOutcomeDTO) && $envelope === null) {
@@ -1328,6 +1316,11 @@ final class PeerLink extends AbstractClient
                 } elseif ($envelope->isAcknowledgementOnly()) {
                     $this->nodeSession->session->receive($envelope);
                 } else {
+                    if ($hosted !== null && $cover === null) {
+                        $this->deferredHostedSnapshot = $message;
+                        $hosted->holdSnapshotReader($this, $bytes);
+                        break;
+                    }
                     $this->nodeSession->receive($envelope, fn () => $this->handleFrame($frame, $request));
                 }
             } catch (PeerTransportException $e) {
@@ -1335,12 +1328,38 @@ final class PeerLink extends AbstractClient
                 $this->droppedHere = true;
                 $this->markShouldClose();
                 return;
+            } finally {
+                if ($cover !== null) {
+                    if ($frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture) {
+                        $frame->picture->discardPreparedStopCover();
+                    } else {
+                        $cover->discard();
+                    }
+                }
             }
         }
-        if ($this->inputCursor->consumed === strlen($this->readBuffer)) {
+        if ($this->deferredHostedSnapshot !== null || $this->inputCursor->consumed === strlen($this->readBuffer)) {
             $this->inputCursor->compact($this->readBuffer);
         }
         $this->nodeSession?->session->flushAcknowledgement();
+    }
+
+    /**
+     * @param array<string, mixed> $data Decoded input before the hosted picture is constructed
+     * @return ?PeerPlacementTopicSession Observer that would retain this next snapshot as exact coverage
+     */
+    private function hostedCoverReader(array $data): ?PeerPlacementTopicSession
+    {
+        $held = $this->nodeSession;
+        $version = $data[PeerTopicSnapshotDTO::FIELD_VERSION] ?? null;
+        if (($data[PeerDTO::TYPE] ?? null) !== PeerTopicSnapshotDTO::MESSAGE_TYPE
+            || ($data[PeerTopicSnapshotDTO::FIELD_TOPIC] ?? null) !== PeerTopicName::HostedAgents->value
+            || !is_int($version) || $held === null || $held->writer() !== $this
+            || ($data[PeerSessionWire::FIELD_SEQUENCE] ?? null) !== $held->session->receivedThrough() + 1) {
+            return null;
+        }
+        $topic = $held->placementTopic(PeerTopicName::HostedAgents);
+        return $topic?->needsStopCover($version) ? $topic : null;
     }
 
     /**
@@ -1452,6 +1471,7 @@ final class PeerLink extends AbstractClient
             $this->server->onLinkMarkedClosing($this);
         }
         $this->waitingActivation = null;
+        $this->discardHostedSnapshot();
         $this->readBuffer = '';
         if (!$this->inputChunks->isEmpty()) {
             $chunks = $this->inputChunks;
@@ -1605,6 +1625,13 @@ final class PeerLink extends AbstractClient
         return $segment->endPosition;
     }
 
+    /** @return bool Whether this writer has physical queue room for another optional control payload */
+    public function hasPlacementTopicWriteSpace(): bool
+    {
+        return $this->ordinaryOutboundBytes < self::MAX_WRITE_BUFFER_BYTES
+            && count($this->outstanding) < self::SESSION_FRAMES_PER_WRITE && $this->deferredRanges === 0;
+    }
+
     /** @return bool Whether a live RT part or answer can take the physical tape now */
     public function hasRtWriteSlot(): bool
     {
@@ -1648,7 +1675,7 @@ final class PeerLink extends AbstractClient
             --$this->writeSteps;
             $this->chargedSegments[$segment->endPosition] = true;
         }
-        if ($segment->turn !== null || $segment->range !== null) {
+        if ($segment->range !== null) {
             ++$this->deferredRanges;
         }
         $queue->enqueue($segment);
@@ -1665,7 +1692,7 @@ final class PeerLink extends AbstractClient
         $segment->endPosition = $this->uploadQueuedPosition;
         $this->outstanding[$segment->endPosition] = $segment->remainingBytes;
         if (!$segment->budgeted) {
-            $this->ordinaryOutboundBytes += $segment->turn?->ordinaryBytes ?? $segment->remainingBytes;
+            $this->ordinaryOutboundBytes += $segment->remainingBytes;
         }
     }
 
@@ -1702,20 +1729,6 @@ final class PeerLink extends AbstractClient
             $charged = $segment !== null && isset($this->chargedSegments[$segment->endPosition]);
             if (!$charged && $this->writeSteps === 0) {
                 break;
-            }
-            if ($segment?->turn !== null) {
-                $child = $segment->turn->nextSegment();
-                $child->endPosition = $segment->endPosition;
-                $segment->remainingBytes -= $child->remainingBytes;
-                if (!$segment->turn->hasMore()) {
-                    $queue->dequeue();
-                    --$this->deferredRanges;
-                }
-                if ($child->range !== null) {
-                    ++$this->deferredRanges;
-                }
-                $queue->unshift($child);
-                continue;
             }
             if ($segment !== null && $this->writeBuffer !== '' && ($segment->lane === PeerWriteLane::Data
                 || ($segment->range !== null && $segment->remainingBytes > self::MAX_WRITE_BUFFER_BYTES
@@ -1823,9 +1836,6 @@ final class PeerLink extends AbstractClient
                     continue;
                 }
                 $segment = $queue->bottom();
-                if ($segment instanceof PeerOutboundSegment && $segment->turn?->discardBlock()) {
-                    return true;
-                }
                 $queue->dequeue();
                 $end = $segment->endPosition;
                 $released = $segment->remainingBytes + ($segment instanceof PeerWriteSpan ? $segment->skipped : 0);
@@ -1853,15 +1863,12 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerWelcomeDTO => $this->onWelcome($frame),
             $frame instanceof PeerTopicSnapshotDTO => $this->onTopicSnapshot($frame),
             $frame instanceof PeerTopicChangeDTO => $this->onTopicChange($frame),
+            $frame instanceof PeerTopicResyncDTO => $this->onTopicResync($frame),
             $frame instanceof PeerRequestVoteDTO => $this->onRequestVote($frame),
             $frame instanceof PeerVoteReplyDTO => $this->onVoteReply($frame),
             $frame instanceof PeerHeartbeatDTO => $this->onHeartbeat($frame),
             $frame instanceof PeerPlaceAgentDTO => $this->onPlaceAgent($frame, $request),
             $frame instanceof PeerStopAgentDTO => $this->onStopAgent($frame, $request),
-            $frame instanceof PeerAgentStatusDTO => $this->onAgentStatus($frame),
-            $frame instanceof PeerPlacementQueryDTO => $this->onPlacementQuery($frame),
-            $frame instanceof PeerPlacementReportDTO => $this->onPlacementReport($frame),
-            $frame instanceof PeerPlacementViewDTO => $this->onPlacementView($frame),
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequest($frame, $request),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestart($frame, $request),
             $frame instanceof PeerRequestOutcomeDTO => $this->onRequestOutcome($frame),
@@ -2055,6 +2062,16 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * @param PeerTopicResyncDTO $frame Recipient's request for a fresh placement snapshot
+     * @throws PeerTransportException When the frame arrives before the handshake
+     */
+    private function onTopicResync(PeerTopicResyncDTO $frame): void
+    {
+        $this->requireHandshaked(PeerTopicResyncDTO::MESSAGE_TYPE);
+        $this->server->onPlacementTopicResyncReceived($this, $frame);
+    }
+
+    /**
      * Hands a received request-vote to the server for the coordinator to answer.
      *
      * @param PeerRequestVoteDTO $frame Incoming request-vote frame
@@ -2118,48 +2135,16 @@ final class PeerLink extends AbstractClient
      * Hands a received stop-agent request to the server so this node stops it.
      *
      * @param PeerStopAgentDTO $frame Incoming stop-agent frame
-     * @param ?PeerRequestWire $request Validated sender coordinates, absent in a query prefix
+     * @param PeerRequestWire $request Validated sender coordinates
      * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws InvalidFormatException When a prefixed stop has an invalid completion address
-     * @throws EventLoopException When the executor cannot arm a prefixed stop's deadline
      */
-    private function onStopAgent(PeerStopAgentDTO $frame, ?PeerRequestWire $request): void
+    private function onStopAgent(PeerStopAgentDTO $frame, PeerRequestWire $request): void
     {
         $this->requireHandshaked('stop agent');
-        if ($request === null) {
-            $this->server->onStopAgentReceived($this, $frame, null);
-            return;
-        }
         $this->server->receiveRequest(
             $this->nodeSession, $request,
             fn (PeerRequestReply $reply) => $this->server->onStopAgentReceived($this, $frame, $reply),
         );
-    }
-
-    /**
-     * Hands a received agent-status reply to the server for the leader to track.
-     *
-     * @param PeerAgentStatusDTO $frame Incoming agent-status frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     */
-    private function onAgentStatus(PeerAgentStatusDTO $frame): void
-    {
-        $this->requireHandshaked('agent status');
-        $this->server->onAgentStatusReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received placement query to the server so this node reports what it hosts.
-     *
-     * @param PeerPlacementQueryDTO $frame Incoming placement-query frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onPlacementQuery(PeerPlacementQueryDTO $frame): void
-    {
-        $this->requireHandshaked('placement query');
-        $this->server->onPlacementQueryReceived($this, $frame);
     }
 
     /**
@@ -2190,20 +2175,6 @@ final class PeerLink extends AbstractClient
             $this->nodeSession, $request,
             fn (PeerRequestReply $reply) => $this->server->onAgentRestartReceived($this, $frame, $reply),
         );
-    }
-
-    /**
-     * Hands a received placement report to the server for the leader to rebuild its view.
-     *
-     * @param PeerPlacementReportDTO $frame Incoming placement-report frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
-     * @throws RtCollectionNotReadableException When the restart reply cannot read the runtime roster
-     */
-    private function onPlacementReport(PeerPlacementReportDTO $frame): void
-    {
-        $this->requireHandshaked('placement report');
-        $this->server->onPlacementReportReceived($this, $frame);
     }
 
     /**
@@ -2322,19 +2293,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('source interest answer');
         $this->server->onSourceInterestAnsweredReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received placement view to the server for this node to answer lookups from.
-     *
-     * @param PeerPlacementViewDTO $frame Incoming placement-view frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EnvException When placement source confirmation cannot read cluster mode
-     */
-    private function onPlacementView(PeerPlacementViewDTO $frame): void
-    {
-        $this->requireHandshaked('placement view');
-        $this->server->onPlacementViewReceived($this, $frame);
     }
 
     /**

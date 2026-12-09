@@ -13,6 +13,7 @@ use Generator;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
@@ -22,9 +23,12 @@ use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopic;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
@@ -51,13 +55,17 @@ use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\MembershipLeadership;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementExecutor;
+use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\WorkerConstants;
@@ -132,6 +140,7 @@ use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
@@ -2438,27 +2447,156 @@ final class RtSyncStreamTransportTest extends TestCase
             'The first part, then the keepalive and the heartbeat; the signal waits for the last part');
     }
 
-    /**
-     * The status of an agent of a node - here its stop, which the leader places the agent anew on -
-     * written while a write of that node waits for its next part's credit: it goes only behind the
-     * write's last part, so the node the leader picks next never gets the agent ahead of the old
-     * instance's last write.
-     */
-    public function testAnAgentStatusLeavesANodeOnlyBehindTheLastPartOfItsWrite(): void
+    public function testAHostedRemovalFollowsTheLastPartOfItsWrite(): void
+    {
+        [, $there, $socket, $remote] = $this->peerLinks();
+        $order = new PlacementId('node-a', 1, 1);
+        $hosted = $this->hostedTopic($remote, $order);
+        $remote->startPlacementTopic($there->nodeSession(), PeerTopicName::HostedAgents);
+        [$before] = $this->writtenBy($there, $socket);
+        $this->assertEquals($order, $before->picture->agents[0]->placementId);
+
+        $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
+        $removal = new HostedAgentRemoval(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, $order);
+        $hosted->publish(new HostedAgentsChange($removal), [RtSyncStreamTransportTestAgent::AGENT_TYPE]);
+
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)));
+        $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
+
+        $after = $this->writtenBy($there, $socket);
+        $this->assertSame([PeerRtSyncStreamDTO::class, PeerTopicChangeDTO::class], $this->frameTypes($after));
+        $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$after[0]], $there->rtSyncStream()));
+        $this->assertEquals($removal, $after[1]->change->value);
+    }
+
+    public function testAnExactStopOutcomeFollowsTheLastPartOfItsWrite(): void
     {
         [, $there, $socket] = $this->peerLinks();
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-        $there->sendFrame(PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null));
+        $stop = new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 1, 'stop-1', new PlacementId('node-a', 1, 1));
+        $outcome = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $stop->stoppedStatus());
+        $there->sendFrame($outcome);
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
-            'The status waits for the write\'s last part');
-
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)));
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerAgentStatusDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
-            'The status goes behind the write\'s last part');
+        $after = $this->writtenBy($there, $socket);
+        $this->assertSame([PeerRtSyncStreamDTO::class, PeerRequestOutcomeDTO::class], $this->frameTypes($after));
+        $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$after[0]], $there->rtSyncStream()));
+        $this->assertEquals($outcome, $after[1]);
+    }
+
+    #[TestWith([false], 'remote leader awaits the exact reply')]
+    #[TestWith([true], 'local leader still holds the reservation')]
+    public function testTheFailedStartFollowsTheWriteItsWorkerStreamedBeforeTheReport(bool $localLeader): void
+    {
+        $loop = new EventLoop();
+        try {
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            [$here, $there, , , $peer] = $this->peerLinks();
+            $socket = $there->getSocket();
+            $mesh = $this->createStub(PlacementMesh::class);
+            $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+            $mesh->method('onlineNodeIds')->willReturn(['node-a']);
+            $executor = $this->createStub(PlacementExecutor::class);
+            $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+            $executor->method('executePlacement')->willReturn(null);
+            $placement = new ClusterPlacement('node-a', $mesh, $executor);
+            Hilos::$cluster->registerPlacement($placement);
+            $peer->registerHostedAgentsTopic($placement);
+            $topic = $here->nodeSession();
+            $peer->startPlacementTopic($topic, PeerTopicName::HostedAgents);
+            $agentId = self::WRITER;
+            $request = new PeerRequestWire(1, PHP_INT_MAX);
+            if ($localLeader) {
+                $peer->onTopicSnapshotReceived($here, new PeerTopicSnapshotDTO(
+                    PeerTopicName::HostedAgents, 1, new HostedAgentsPicture([], null),
+                ));
+                $placement->onBecameLeader(1000.0, 7);
+                $placement->tick(1000.0);
+                $placement->placeAgentOnNode($agentId, null, 'node-a');
+                $order = $placement->localPlacementId($agentId);
+            } else {
+                $this->recognizePlacementLeader($placement, 'node-b', 7);
+                $order = new PlacementId('node-b', 7, 1);
+                $peer->receiveRequest($topic, $request, fn (PeerRequestReply $reply) =>
+                    $placement->onPlaceAgent('node-b', new PeerPlaceAgentDTO($agentId, null, $order), $reply));
+            }
+            $this->assertInstanceOf(PlacementId::class, $order);
+            $this->assertEquals($order, $placement->hostedAgentsPicture()->entriesByOrderKey()[$agentId]->placementId);
+            $this->assertSame([PeerTopicSnapshotDTO::class, PeerTopicChangeDTO::class], $this->frameTypes($this->writtenBy($here, $socket)));
+
+            new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($peer, $here);
+            new ReflectionProperty(PeerServer::class, 'activeLinks')->setValue($peer, ['node-b' => $here]);
+            new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($peer)
+                ->note('node-b', SourceChange::KIND_RT, [self::COLLECTION]);
+            [$source, $sourceLink] = $this->link(1);
+            $agents = $this->master->getAgentManagerDaemon();
+            $agent = new RtSyncStreamTransportTestAgent();
+            $agent->setWorkerClient($sourceLink);
+            $agents->addAgent($agentId, $agent, 1, false);
+            $sourceLink->sendAgentStart($agentId, placementId: $order);
+            $agents->handleRtSourceRegistered(new WorkerRtSourceRegisteredDTO($agentId, [self::COLLECTION]));
+            $this->writtenBy($here, $socket);
+
+            $this->streamTwoPartWrite($source, $sourceLink);
+            $sourceLink->read();
+            $this->drain($sourceLink->rtSyncStream());
+            $writesHandedOn = false;
+            $agents->afterStreamedWrites(static function () use (&$writesHandedOn): void {
+                $writesHandedOn = true;
+            });
+            $this->assertFalse($writesHandedOn);
+            $report = new WorkerAgentStartFailedDTO($agentId, $agentId, reason: '');
+            $source->send($report);
+            $sourceLink->read();
+            $this->assertFalse($agents->hasAgent($agentId));
+            $this->assertTrue($this->routerHolds(SignalTypeConstants::RT_SYNC_CREATED));
+            $this->assertFalse($writesHandedOn);
+            $this->assertSame([], $placement->hostedAgentsPicture()->failures());
+            $this->assertSame([], $this->writtenBy($here, $socket));
+            if ($localLeader) {
+                $this->assertSame(PlacementState::Placing, $placement->registry()->get($agentId)?->state);
+            }
+
+            $this->reader->received = [];
+            $this->dispatchToReader(2);
+            $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class], $this->reader->received);
+            $this->assertTrue($writesHandedOn);
+            $stream = $here->rtSyncStream();
+            $first = $this->writtenBy($here, $socket);
+            $this->assertSame([[1, 0, false]], $this->rtPartsAndReceipts($first, $stream));
+            $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+            $dispatch->invoke($this->master);
+            $frames = $this->writtenBy($here, $socket);
+            $expected = [PeerRtSyncStreamDTO::class, PeerTopicChangeDTO::class];
+            if (!$localLeader) {
+                $expected[] = PeerRequestOutcomeDTO::class;
+            }
+            $this->assertSame($expected, $this->frameTypes($frames));
+            $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$frames[0]], $stream));
+            $this->assertInstanceOf(HostedAgentFailure::class, $frames[1]->change->value);
+            $this->assertSame($report->reason, $frames[1]->change->value->reason);
+            $this->assertEquals($order, $frames[1]->change->value->key->placementId);
+            if ($localLeader) {
+                $record = $placement->registry()->get($agentId);
+                $this->assertSame(PlacementState::Failed, $record?->state);
+                $this->assertSame($report->reason, $record->reason);
+            } else {
+                $status = PeerAgentStatusDTO::failed($agentId, null, $report->reason, placementId: $order, authorityTerm: 7);
+                $this->assertEquals(new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Done, reply: $status), $frames[2]);
+            }
+            $dispatch->invoke($this->master);
+            $this->assertSame([], $this->writtenBy($here, $socket));
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
     }
 
     /**
@@ -2492,27 +2630,35 @@ final class RtSyncStreamTransportTest extends TestCase
             'The release goes behind the write\'s last part');
     }
 
-    /**
-     * The report of what a node hosts and a command's reply the node forwards, written while a write of
-     * that node waits for its next part's credit: the leader places anew an agent the report leaves out,
-     * and the command's caller acts on the outcome, so both go only behind the write's last part.
-     */
-    public function testAPlacementReportAndACommandReplyLeaveANodeOnlyBehindTheLastPartOfItsWrite(): void
+    public function testAHostedSnapshotAndACommandReplyFollowTheLastPartOfTheWrite(): void
     {
-        [, $there, $socket] = $this->peerLinks();
+        [, $there, $socket, $remote] = $this->peerLinks();
+        $order = new PlacementId('node-a', 1, 1);
+        $hosted = $this->hostedTopic($remote, $order);
+        $agent = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+        $this->assertSame($order, $hosted->snapshot()->picture->entriesByOrderKey()[$agent]->placementId);
 
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-        $there->sendFrame(new PeerPlacementReportDTO([]));
+        $hosted->publish(new HostedAgentsChange(new HostedAgentRemoval($agent, null, $order)), [$agent]);
+        $remote->startPlacementTopic($there->nodeSession(), PeerTopicName::HostedAgents);
         $there->sendFrame($this->commandReplyToNodeA());
 
-        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
-            'The report and the reply wait for the write\'s last part');
-
+        $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)));
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
 
-        $this->assertSame([PeerRtSyncStreamDTO::class, PeerPlacementReportDTO::class, PeerCommandReplyDTO::class],
-            $this->frameTypes($this->writtenBy($there, $socket)), 'The report and the reply go behind the write\'s last part, in order');
+        $after = $this->writtenBy($there, $socket);
+        $this->assertSame([PeerRtSyncStreamDTO::class, PeerTopicSnapshotDTO::class, PeerCommandReplyDTO::class], $this->frameTypes($after));
+        $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$after[0]], $there->rtSyncStream()));
+        $this->assertSame(PeerTopicName::HostedAgents, $after[1]->topic);
+        $this->assertArrayNotHasKey($agent, $after[1]->picture->entriesByOrderKey());
+    }
+
+    /** @param PlacementId $order Order present on the node before its final write */
+    private function hostedTopic(PeerServer $remote, PlacementId $order): PeerPlacementTopic
+    {
+        $agent = new PeerPlacedAgentEntry(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, $order, PlacementState::Started, workerStarted: true);
+        return $remote->registerPlacementTopic(PeerTopicName::HostedAgents, new HostedAgentsPicture([$agent], null), static function (): void {});
     }
 
     /**
@@ -2561,24 +2707,35 @@ final class RtSyncStreamTransportTest extends TestCase
     {
         [, $there, $socket, $remote] = $this->peerLinks();
 
+        $prior = new PlacementId('node-a', 0, 1);
+        $hosted = $this->hostedTopic($remote, $prior);
+        $remote->startPlacementTopic($there->nodeSession(), PeerTopicName::HostedAgents);
+        $this->assertCount(1, $this->writtenBy($there, $socket));
+
         $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
+        $agent = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+        $removal = new HostedAgentRemoval($agent, null, $prior);
+        $hosted->publish(new HostedAgentsChange($removal), [$agent]);
         $order = new PlacementId('node-b', 0, 1);
         $remote->request('node-a', new PeerPlaceAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, $order), static function (): void {});
         $remote->request('node-a', new PeerStopAgentDTO(RtSyncStreamTransportTestAgent::AGENT_TYPE, null, 0, 'stop-3', $order),
             static function (): void {});
-        $there->sendFrame(new PeerPlacementQueryDTO('acknowledgement', 0));
 
         $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($there, $socket)),
             'The placement frames wait for the last part');
 
         $there->rtSyncStream()->receive(RtSyncStreamFrame::ack($there->rtSyncStream()->streamId, 1, 0, RtSyncStreamStatus::Next));
 
+        $after = $this->writtenBy($there, $socket);
         $this->assertSame(
-            [PeerRtSyncStreamDTO::class, PeerPlaceAgentDTO::class, PeerStopAgentDTO::class, PeerPlacementQueryDTO::class],
-            $this->frameTypes($this->writtenBy($there, $socket)),
-            'The absence query follows the order and stop it is meant to judge',
+            [PeerRtSyncStreamDTO::class, PeerTopicChangeDTO::class, PeerPlaceAgentDTO::class, PeerStopAgentDTO::class],
+            $this->frameTypes($after),
+            'The removal, dependent place and following stop wait for the final part',
         );
+        $this->assertSame([[1, 1, true]], $this->rtPartsAndReceipts([$after[0]], $there->rtSyncStream()));
+        $this->assertEquals($removal, $after[1]->change->value);
+        $this->assertEquals($order, $after[2]->placementId);
     }
 
     /**
@@ -3230,7 +3387,7 @@ final class RtSyncStreamTransportTest extends TestCase
      * The aggregate wait and the real placement stopped consumer wait through a replacement for the answer to a
      * write taken before it, which comes on the new link - and not for W2, taken after them.
      */
-    public function testReplacementKeepsTheAggregateAndStoppedReportBehindTheAnswerOnTheNewLink(): void
+    public function testReplacementKeepsTheAggregateAndStopOutcomeBehindTheAnswerOnTheNewLink(): void
     {
         $b = $this->replacementServer('node-b');
         [$links] = $this->linksWithAWrite($b, ['node-c' => 'Node C', 'node-d' => 'Node D']);
@@ -3240,9 +3397,15 @@ final class RtSyncStreamTransportTest extends TestCase
         $b->setRtSyncStreamWake(static function (): void {
         });
         $old = $this->replacementPair($a, $b, false);
-        $placement = new ClusterPlacement('node-b', $b, $this->master->worker);
-        $placement->onPlacementQuery('node-a', new PeerPlacementQueryDTO('takeover', 7));
-        $this->relayReplacement($old[1], $old[0]);
+        $executor = $this->createStub(PlacementExecutor::class);
+        $completion = null;
+        $executor->method('revokePlacement')->willReturnCallback(static function (
+            string $agentType, ?string $index, Closure $stopped,
+        ) use (&$completion): void {
+            $completion = $stopped;
+        });
+        $placement = new ClusterPlacement('node-b', $b, $executor);
+        $this->recognizePlacementLeader($placement, 'node-a', 7);
         $session = $old[1][0]->nodeSession();
         $stream = $session->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['owner' => null]), 'node-b');
@@ -3251,10 +3414,15 @@ final class RtSyncStreamTransportTest extends TestCase
             ++$answered;
         });
         $agentType = RtSyncStreamTransportTestAgent::AGENT_TYPE;
+        $order = new PlacementId('node-a', 7, 1);
         new ReflectionProperty(ClusterPlacement::class, 'hosted')->setValue($placement, [
-            $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started),
+            $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $order),
         ]);
-        $placement->noteAgentStopped($agentType, null);
+        $stop = new PeerStopAgentDTO($agentType, null, 7, 'stop-1', $order);
+        $request = new PeerRequestWire(1, PHP_INT_MAX);
+        $b->receiveRequest($session, $request, fn (PeerRequestReply $reply) => $placement->onStopAgent('node-a', $stop, $reply));
+        $this->assertInstanceOf(Closure::class, $completion);
+        $completion();
         $this->answerRtWrite($links['node-c']);
         $this->answerRtWrite($links['node-d']);
         $new = $this->replacementPair($a, $b, true, [], []);
@@ -3279,8 +3447,8 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->assertSame(strlen(self::wire($answers[0])), socket_write($new[1][1], self::wire($answers[0])));
         $new[1][0]->read();
         $this->assertSame([1, 1], [$answered, $late], 'The later unacknowledged write does not extend the earlier waits');
-        $stopped = PeerAgentStatusDTO::stopped(RtSyncStreamTransportTestAgent::AGENT_TYPE, null);
-        $this->relayReplacement($new[1], $new[0], [PeerSessionEnvelope::numbered(6, 4, $stopped->toJson())]);
+        $stopped = new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Done, reply: $stop->stoppedStatus());
+        $this->assertEquals([$stopped], $this->writtenBy(...$new[1]));
     }
 
     /**
@@ -3316,10 +3484,9 @@ final class RtSyncStreamTransportTest extends TestCase
             $old = $this->replacementPair($a, $b, false);
             $this->reader->received = [];
             $placement = new ClusterPlacement('node-b', $b, $this->master->worker);
-            $placement->onPlacementQuery('node-c', new PeerPlacementQueryDTO('takeover', 7));
-            $this->assertContains(PeerPlacementReportDTO::class,
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $this->writtenBy($links['node-c'], $farEnds['node-c'])),
-                'The node answers to the leader that asked');
+            $this->recognizePlacementLeader($placement, 'node-c', 7);
+            $this->assertTrue($placement->acceptsLeaderCommand('node-c', 7));
+            $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($links['node-c'], $farEnds['node-c'])));
 
             $agentType = RtSyncStreamTransportTestAgent::AGENT_TYPE;
             $order = new PlacementId('node-c', 7, 1);
@@ -3435,20 +3602,19 @@ final class RtSyncStreamTransportTest extends TestCase
             $neighbor->setWorkerClient($sourceLink);
             $agents->addAgent('stream_neighbour', $neighbor, 1, false);
             $old = new PlacementId('node-c', 7, 1);
-            new ReflectionProperty(ClusterPlacement::class, 'hosted')->setValue($placement, [
-                $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $old, workerStarted: true),
-            ]);
+            $record = new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $old, workerStarted: true);
+            foreach (['hosted', 'hostedFacts'] as $property) {
+                new ReflectionProperty(ClusterPlacement::class, $property)->setValue($placement, [$agentType => $record]);
+            }
+            $peer->registerHostedAgentsTopic($placement, rejoinStops: true);
             $placement->onBecameLeader(1000.0, 8);
-            $query = new ReflectionProperty(ClusterPlacement::class, 'rebuildQueryId')->getValue($placement);
             $snapshot = new PlacementSnapshot('node-c', 7, 10, [
                 new PlacementRecord($agentType, null, 'node-b', PlacementState::Stopped, placementId: $old),
             ]);
-            $placement->onPlacementReport('node-c', new PeerPlacementReportDTO([], $snapshot, queryId: $query));
-            $setupFrames = $this->writtenBy($leaderLink, $leaderSocket);
-            $this->assertSame([PeerRtSyncStreamDTO::class, PeerPlacementQueryDTO::class], $this->frameTypes($setupFrames));
-            $this->assertInstanceOf(PeerPlacementQueryDTO::class, $setupFrames[1]);
-            $this->assertSame($query, $setupFrames[1]->queryId);
-            $this->assertSame(8, $setupFrames[1]->authorityTerm);
+            $peer->onTopicSnapshotReceived($leaderLink, new PeerTopicSnapshotDTO(
+                PeerTopicName::HostedAgents, 1, new HostedAgentsPicture([], $snapshot),
+            ));
+            $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($this->writtenBy($leaderLink, $leaderSocket)));
 
             $next = new PlacementId('node-c', 9, 1);
             $request = new PeerRequestWire(1, PHP_INT_MAX);
@@ -3470,6 +3636,7 @@ final class RtSyncStreamTransportTest extends TestCase
                     $this->assertSame($sourceLink, $agent->getWorkerClient());
                     $this->assertFalse($sourceLink->awaitsStopReport($agentType));
                     $placement->onLostLeadership();
+                    $this->recognizePlacementLeader($placement, 'node-c', $next->term);
                     $peer->receiveRequest($leaderLink->nodeSession(), $request, fn (PeerRequestReply $reply) =>
                         $placement->onPlaceAgent('node-c', new PeerPlaceAgentDTO($agentType, null, $next), $reply));
                 });
@@ -3483,8 +3650,7 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertTrue($sourceLink->awaitsStopReport($agentType));
             $this->assertTrue($this->master->worker->isAgentAwaitingStopReport($agentType));
             $this->assertTrue($placement->isLocalPlacementCurrent($agentType, $next));
-            $reportQuery = new PeerPlacementQueryDTO('after-stop', 9);
-            $placement->onPlacementQuery('node-c', $reportQuery);
+            $peer->startPlacementTopic($leaderLink->nodeSession(), PeerTopicName::HostedAgents);
             $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket), 'The old worker cannot answer the new Place');
 
             $this->streamTwoPartWrite($source, $sourceLink);
@@ -3514,7 +3680,11 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertSame($this->readerLink, $agents->getAgent($agentType)->getWorkerClient());
             $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, AgentStartDTO::class], $this->reader->received);
             $this->assertTrue($placement->hasPendingLocalStop($agentType), 'The peer still owes an RT answer for the Stop');
-            $this->assertSame([], $this->writtenBy($leaderLink, $leaderSocket));
+            [$firstPicture] = $this->writtenBy($leaderLink, $leaderSocket);
+            $this->assertInstanceOf(PeerTopicSnapshotDTO::class, $firstPicture);
+            $this->assertSame(PeerTopicName::HostedAgents, $firstPicture->topic);
+            $this->assertEquals($next, $firstPicture->picture->agents[0]->placementId);
+            $this->assertFalse($firstPicture->picture->agents[0]->workerStarted);
 
             $this->reader->send(new WorkerAgentStartedDTO($agentType, $agentType));
             $this->readerLink->read();
@@ -3530,10 +3700,11 @@ final class RtSyncStreamTransportTest extends TestCase
             $this->assertEquals(new PeerRequestOutcomeDTO(
                 $request->requestId, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started($agentType, null, 2, $next, 9, workerStarted: true),
             ), $outcomes[0]);
-            $report = array_find($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementReportDTO);
-            $this->assertSame($reportQuery->queryId, $report?->queryId);
-            $this->assertEquals($next, $report->agents[0]->placementId);
-            $this->assertTrue($report->agents[0]->workerStarted);
+            $hosted = array_find(array_reverse($frames), static fn (PeerDTO $frame): bool =>
+                $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
+                && $frame->change->value instanceof PeerPlacedAgentEntry && $frame->change->value->workerStarted);
+            $this->assertInstanceOf(PeerTopicChangeDTO::class, $hosted);
+            $this->assertEquals($next, $hosted->change->value->placementId);
             $sourceLink->write();
             $source->read();
             $this->assertSame([$agentType], $source->stopped);
@@ -3547,15 +3718,8 @@ final class RtSyncStreamTransportTest extends TestCase
         }
     }
 
-    /**
-     * A follower that answers to the old term and has no consensus of its own learns the new term only from its
-     * leader's placement query. The leader packs that query into the working link, and the link is replaced and
-     * closed before the query leaves it; the replacing link lives on. The node session sends the query again on
-     * the new link, so the follower answers it there, takes the leader's refusal of its claim in the new term and
-     * lets the leader's stop take the conflicting instance down - while a late refusal of the old term is still
-     * turned away.
-     */
-    public function testAQueryOfANewTermLostWithAReplacedLinkIsSentAgainSoTheFollowerTakesTheLeadersRefusal(): void
+    /** A membership claim survives writer replacement and orders the refusal and the dependent Stop. */
+    public function testLeadershipChangeReplaysOnItsSuccessorBeforeTheRefusalAndStop(): void
     {
         $loop = new EventLoop();
         try {
@@ -3568,7 +3732,13 @@ final class RtSyncStreamTransportTest extends TestCase
             $old = $this->replacementPair($leader, $follower, false);
             $placement = new ClusterPlacement('node-b', $follower, $this->master->worker);
             new ReflectionProperty(PeerServer::class, 'placement')->setValue($follower, $placement);
-            $this->assertTrue($leader->sendToNode('node-b', new PeerPlacementQueryDTO('term-7', 7)));
+            $follower->registerHostedAgentsTopic($placement, rejoinStops: true);
+            $follower->startPlacementTopic($old[1][0]->nodeSession(), PeerTopicName::HostedAgents);
+            $this->relayReplacement($old[1], $old[0]);
+            $leadership = new MembershipLeadership();
+            Hilos::$cluster->registerLeadership($leadership);
+            new ReflectionProperty(PeerServer::class, 'membershipLeadership')->setValue($follower, $leadership);
+            $leader->publishLeadership(7, true);
             $this->relayReplacement($old[0], $old[1]);
             $this->relayReplacement($old[1], $old[0]);
             $this->assertTrue($placement->acceptsLeaderCommand('node-a', 7), 'The follower answers to the old term');
@@ -3583,19 +3753,25 @@ final class RtSyncStreamTransportTest extends TestCase
                 $agentType => new PlacementRecord($agentType, null, 'node-b', PlacementState::Started, placementId: $order),
             ]);
 
-            $query = new PeerPlacementQueryDTO('term-8', 8);
-            $this->assertTrue($leader->sendToNode('node-b', $query), 'The query is packed into the working link');
-            $this->assertFalse($placement->acceptsLeaderCommand('node-a', 8), 'The follower does not know the new term yet');
-            $new = $this->replacementPair($leader, $follower, true, [], [PeerSessionEnvelope::numbered(6, 5, $query->toJson())]);
+            $leaderSession = $old[0][0]->nodeSession()->session;
+            $earlier = $leaderSession->counters()->sent;
+            $leader->publishLeadership(8, true);
+            $membership = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($leader);
+            $claim = new PeerTopicChangeDTO(PeerTopicName::Membership, $membership->publisher->snapshot()->version,
+                new MembershipChange(new MembershipLeadershipClaim(8, true)));
+            $this->assertSame($earlier + 1, $leaderSession->counters()->sent);
+            $this->assertFalse($placement->acceptsLeaderCommand('node-a', 8));
+            $position = $leaderSession->counters()->sent;
+            $new = $this->replacementPair($leader, $follower, true, [], [
+                PeerSessionEnvelope::numbered($position, $leaderSession->receivedThrough(), $claim->toJson()),
+            ]);
             $this->assertTrue($old[0][0]->isReplaced());
-            $this->assertSame([], $this->writtenBy($old[0][0], $old[0][1]), 'The replaced link closes with the query unsent');
+            $this->assertSame([], $this->writtenBy($old[0][0], $old[0][1]), 'The replaced link closes with the claim unsent');
             $old[0][0]->close();
             $old[1][0]->close();
-            $reply = $this->relayReplacement($new[1], $new[0]);
-            $this->assertSame([PeerPlacementReportDTO::class],
-                array_map(static fn (PeerDTO $frame): string => $frame::class, $reply), 'The follower answers the query the session sent again');
-            $this->assertSame('term-8', $reply[0]->queryId);
-            $this->assertSame(6, $new[0][0]->nodeSession()->session->counters()->acknowledged);
+            $this->relayReplacement($new[1], $new[0]);
+            $this->assertTrue($placement->acceptsLeaderCommand('node-a', 8));
+            $this->assertSame($position, $new[0][0]->nodeSession()->session->counters()->acknowledged);
 
             Hilos::$cluster->registerRtClaimSink($this->master);
             $refusal = static fn (int $term): RtClaimRefusal => new RtClaimRefusal(
@@ -3641,6 +3817,19 @@ final class RtSyncStreamTransportTest extends TestCase
             $reported[] = $report->failure;
         });
         $server->setContainedFailureSink($sink);
+    }
+
+    /** @param string $leader Node whose membership claim reached this test's host */
+    private function recognizePlacementLeader(ClusterPlacement $host, string $leader, int $term): void
+    {
+        $leadership = Hilos::$cluster->leadership();
+        if (!$leadership instanceof MembershipLeadership) {
+            $leadership = new MembershipLeadership();
+            Hilos::$cluster->registerLeadership($leadership);
+        }
+        $leadership->refresh([$leader => new MembershipLeadershipClaim($term, true)]);
+        $host->enableHostedStopRejoin();
+        $host->recognizeHostedPlacementLeader($leader, $term);
     }
 
     /** @return array{PeerServer, PeerServer, array{array{PeerLink, Socket}, array{PeerLink, Socket}}} Real initial handshake */

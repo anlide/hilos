@@ -32,8 +32,9 @@ use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
@@ -66,6 +67,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
+use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
@@ -115,7 +117,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         parent::tearDown();
     }
 
-    public function testPlacementQueryFollowsQueuedPlaceAndStopOnThePeerLink(): void
+    public function testRestartFollowsQueuedPlaceAndStopOnThePeerLink(): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -127,21 +129,21 @@ final class ProtectedModePeerFrameTest extends TestCase
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 1, 1));
         $stop = new PeerStopAgentDTO('render', '9', 1, 'stop', $order->placementId);
         $refused = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 1);
-        $rejoin = new PeerPlacementQueryDTO('rejoin', 1);
+        $restart = new PeerAgentRestartDTO('after-stop', 'node-a', 'render', '9', null, false);
         $server->request('follower', $order, static function (): void {});
         $server->publishRtClaimRefusals('follower', [$refused]);
         $server->request('follower', $stop, static function (): void {});
-        self::assertTrue($server->sendToNode('follower', $rejoin));
+        $server->request('follower', $restart, static function (): void {});
 
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
         $change = new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([$refused]));
-        self::assertEquals([$order, $change, $stop, $rejoin], $frames);
+        self::assertEquals([$order, $change, $stop, $restart], $frames);
     }
 
-    /** @param bool $replaceLink Whether the queued authority announcement transfers to a successor */
+    /** @param bool $replaceLink Whether the queued restart transfers to a successor */
     #[DataProvider('authorityLinks')]
-    public function testAStopForAnUnrelatedAgentFollowsTheQueuedAuthorityQuery(bool $replaceLink): void
+    public function testAStopForAnUnrelatedAgentFollowsAQueuedRestart(bool $replaceLink): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -151,8 +153,8 @@ final class ProtectedModePeerFrameTest extends TestCase
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
         $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
         self::assertTrue($server->sendToNode('follower', $place));
-        $query = new PeerPlacementQueryDTO('authority', 8);
-        self::assertTrue($server->sendToNode('follower', $query));
+        $restart = new PeerAgentRestartDTO('restart', 'node-a', 'render', '9', null, false);
+        $server->request('follower', $restart, static function (): void {});
         self::assertSame([PeerRtSyncStreamDTO::class], array_map(
             static fn(PeerDTO $frame): string => $frame::class,
             $this->protectedModePeerFrames($peer),
@@ -169,7 +171,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$place, $query, $stop], $frames);
+        self::assertEquals([$place, $restart, $stop], $frames);
     }
 
     /** Shutdown drains the numbered leaving change while the RT stream still awaits credit. */
@@ -204,7 +206,7 @@ final class ProtectedModePeerFrameTest extends TestCase
     #[TestWith([false, true])]
     #[TestWith([true, false])]
     #[TestWith([true, true])]
-    public function testTopicFramesPassStopsAndQueriesWaitingForPlacement(bool $snapshot, bool $stopFirst): void
+    public function testTopicFramesPassStopsAndRestartsWaitingForPlacement(bool $snapshot, bool $stopFirst): void
     {
         $server = $this->protectedModePeerServer();
         $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
@@ -214,13 +216,13 @@ final class ProtectedModePeerFrameTest extends TestCase
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
         $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
         self::assertTrue($server->sendToNode('follower', $place));
-        $query = new PeerPlacementQueryDTO('authority', 8);
+        $restart = new PeerAgentRestartDTO('pending-restart', 'node-a', 'render', '9', null, false);
         $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
         $claim = new MembershipLeadershipClaim(8, false);
         $release = $snapshot ? PeerTestMembership::snapshot(leadership: $claim) : PeerTestMembership::change(2, $claim);
-        $ordered = $stopFirst ? [$query, $stop, $release] : [$release, $stop, $query];
+        $ordered = $stopFirst ? [$restart, $stop, $release] : [$release, $stop, $restart];
         foreach ($ordered as $frame) {
-            if ($frame instanceof PeerStopAgentDTO) {
+            if ($frame instanceof PeerStopAgentDTO || $frame instanceof PeerAgentRestartDTO) {
                 $server->request('follower', $frame, static function (): void {});
             } else {
                 $server->sendToNode('follower', $frame);
@@ -233,7 +235,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals($stopFirst ? [$place, $query, $stop] : [$place, $stop, $query], $frames);
+        self::assertEquals($stopFirst ? [$place, $restart, $stop] : [$place, $stop, $restart], $frames);
     }
 
     /** @param bool $replaceLink Whether another writer takes over before the pending topic is numbered */
@@ -330,110 +332,89 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertInstanceOf(PeerProtectedModeReadyDTO::class, $frames[1]);
     }
 
-    public function testRejoinRepeatsTheStopOnTheSuccessorAfterDonorEof(): void
+    public function testTheSuccessorCarriesTheSameNumberedStopAfterTheDonorEof(): void
     {
         $server = $this->protectedModePeerServer();
-        $placement = new ClusterPlacement('node-a', $server, $this->createMock(PlacementExecutor::class));
+        $placement = new ClusterPlacement('node-a', $server, $this->createStub(PlacementExecutor::class));
+        $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+        $server->registerPlacementViewTopic($placement);
+        $placement->onBecameLeader(1000.0, 8);
         $old = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
         $this->protectedModePeerFrames($old);
-        $placement->onBecameLeader(1000.0, 8);
-        foreach ($this->protectedModePeerFrames($old) as $frame) {
-            if ($frame instanceof PeerPlacementQueryDTO) {
-                $placement->onPlacementReport('follower', new PeerPlacementReportDTO([], queryId: $frame->queryId));
-            }
-        }
+        $held = $old[0]->nodeSession();
+        $empty = new PeerTopicSnapshotDTO(PeerTopicName::HostedAgents, 1, new HostedAgentsPicture([], null));
+        socket_write($old[1], $this->peerSession->lines($old[0], $empty));
+        $old[0]->read();
         $placement->tick(1000.0);
+        $this->protectedModePeerFrames($old);
+
         $id = new PlacementId('node-a', 8, 1);
         $placement->registry()->put(new PlacementRecord('per_node', null, 'follower', PlacementState::Started, placementId: $id));
+        $position = $held->session->nextPosition();
         $placement->stopAgentOnNode('per_node', null, 'follower');
-        $placement->tick(1001.0);
+        self::assertSame($position + 1, $held->session->nextPosition());
+        self::assertLessThan($position, $held->session->counters()->acknowledged);
 
         $successor = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-        $this->protectedModePeerFrames($successor);
-        // The old socket never writes its Stop.
+        self::assertSame($held, $successor[0]->nodeSession());
         self::assertTrue(socket_shutdown($old[1], STREAM_SHUT_WR));
         $old[0]->read();
         $this->dropProtectedModePeer($server, $old[0]);
-        $placement->onPeerHandshaked('follower');
-        $frames = array_values(array_filter(
-            $this->protectedModePeerFrames($successor),
-            static fn(PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO || $frame instanceof PeerPlacementQueryDTO,
-        ));
-        self::assertCount(3, $frames);
-        [$authority, $stop, $query] = $frames;
-        self::assertInstanceOf(PeerPlacementQueryDTO::class, $authority);
-        self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
-        self::assertEquals($id, $stop->placementId);
-        self::assertInstanceOf(PeerPlacementQueryDTO::class, $query);
-        $hostMesh = new FakePlacementMesh(['follower' => ['slots=10']], linked: ['node-a']);
-        $executor = new FakePlacementExecutor(workerId: 5);
-        $host = new ClusterPlacement('follower', $hostMesh, $executor);
-        PlaceRequestFixture::receive($host, 'node-a', new PeerPlaceAgentDTO('per_node', null, $id));
-        $host->discardLocalStart('per_node', $id);
-        $hostMesh->sent = [];
-        $host->onPlacementQuery('node-a', $authority);
-        $placement->onPlacementReport('follower', $hostMesh->sent[0][1]);
-        self::assertSame('follower', $placement->registry()->get('per_node')?->nodeId);
 
-        $executor->holdStopped = $hostMesh->holdRtWritesAnswered = true;
-        $host->onStopAgent('node-a', $stop, null);
-        $host->onPlacementQuery('node-a', $query);
-        $executor->releaseStopped();
-        self::assertCount(1, $hostMesh->sent);
-        $hostMesh->releaseRtWritesAnswered();
-        self::assertEquals($stop->stoppedStatus(), $hostMesh->sent[1][1]);
-        $host->tick(1017.0);
-        self::assertEquals(new PeerPlacementReportDTO([], queryId: $query->queryId), $hostMesh->sent[2][1]);
-        $placement->onPlacementReport('follower', $hostMesh->sent[2][1]);
-        self::assertNull($placement->registry()->get('per_node')?->nodeId);
+        $frames = array_values(array_filter($this->protectedModePeerFrames($successor),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO));
+        self::assertCount(1, $frames);
+        self::assertEquals($id, $frames[0]->placementId);
+        self::assertSame($position + 1, $held->session->nextPosition());
+        self::assertSame('follower', $placement->registry()->get('per_node')?->nodeId);
     }
 
-    public function testDeferredPlacementQueriesKeepTheirIdsAcrossPeerLinkReplacement(): void
+    public function testADeferredHostedSnapshotSurvivesAWriterReplacement(): void
     {
         $server = $this->protectedModePeerServer(NodeRole::Slave);
-        $executor = $this->createMock(PlacementExecutor::class);
-        $finish = null;
-        $executor->expects(self::once())->method('revokePlacement')->willReturnCallback(
-            static function (string $type, ?string $index, Closure $stopped) use (&$finish): void {
-                $finish = $stopped;
+        $waiting = false;
+        $publish = null;
+        $server->registerPlacementTopic(
+            PeerTopicName::HostedAgents,
+            new HostedAgentsPicture([], null),
+            static function (): void {},
+            snapshotBarrier: static function (PeerNodeSession $held, Closure $send) use (&$waiting, &$publish): void {
+                if ($waiting) {
+                    $publish = $send;
+                } else {
+                    $send();
+                }
             },
         );
-        $placement = new ClusterPlacement('node-a', $server, $executor);
-        new ReflectionProperty($server, 'placement')->setValue($server, $placement);
         $loop = new EventLoop();
-        $placement->attachEventLoop($loop);
+        $server->attachEventLoop($loop);
         try {
             $old = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-            $this->protectedModePeerFrames($old);
-            $warm = new PeerPlacementQueryDTO('warm', 8);
-            socket_write($old[1], $this->peerSession->lines($old[0], $warm));
+            $initial = array_values(array_filter($this->protectedModePeerFrames($old),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents));
+            self::assertCount(1, $initial);
+            $held = $old[0]->nodeSession();
+            $waiting = true;
+            $request = new PeerTopicResyncDTO(PeerTopicName::HostedAgents);
+            socket_write($old[1], $this->peerSession->lines($old[0], $request, $request));
             $old[0]->read();
-            self::assertEquals([new PeerPlacementReportDTO([], queryId: $warm->queryId)], $this->protectedModePeerFrames($old));
-
-            $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
-            $first = new PeerPlacementQueryDTO('first', 8);
-            $second = new PeerPlacementQueryDTO('second', 8);
-            socket_write($old[1], $this->peerSession->lines($old[0], $stop, $first, $second));
-            $old[0]->read();
-            self::assertNotNull($finish);
-            self::assertEquals([new PeerSessionAckDTO(4)], $this->protectedModePeerFrames($old));
-
-            $finish();
-            self::assertEquals([$stop->stoppedStatus()], $this->protectedModePeerFrames($old));
             $loop->tick();
-            $placement->dispatchReady();
-            self::assertEquals([new PeerPlacementReportDTO([], queryId: $first->queryId)], $this->protectedModePeerFrames($old));
+            self::assertNotNull($publish);
 
             $successor = $this->protectedModePeerLink($server, 'leader', NodeRole::Master);
-            $this->protectedModePeerFrames($successor);
+            self::assertSame($held, $successor[0]->nodeSession());
+            self::assertFalse(array_any($this->protectedModePeerFrames($successor),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents));
+            $waiting = false;
+            $publish();
             $loop->tick();
-            $placement->dispatchReady();
-            self::assertEquals([new PeerPlacementReportDTO([], queryId: $second->queryId)], $this->protectedModePeerFrames($successor));
+            self::assertEquals($initial, $this->protectedModePeerFrames($successor));
         } finally {
-            $placement->detachEventLoop();
+            $server->detachEventLoop();
             $loop->close();
         }
     }
+
 
     public function testClaimsWaitingForAnEffectLoseTheirSourceWhenTheNodeRejoins(): void
     {
@@ -603,9 +584,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertNull($address->invoke($placement, 'lookup'));
         $term = 8;
 
-        $stop = new PeerStopAgentDTO('render', '10', 8, 'after-query', $other);
-        socket_write($peer[1], $this->peerSession->lines($peer[0], new PeerPlacementQueryDTO('takeover', 8), $current)
-            . $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(5, PHP_INT_MAX)));
+        $stop = new PeerStopAgentDTO('render', '10', 8, 'next-stop', $other);
+        socket_write($peer[1], $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(5, PHP_INT_MAX)));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:10'));
     }

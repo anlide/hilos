@@ -53,14 +53,21 @@ final class PeerTopicPublisher
         $this->pending = new SplQueue();
     }
 
+    /** @return int Ready version of the local author picture */
+    public function currentVersion(): int
+    {
+        return $this->version;
+    }
+
     /**
      * @return PeerTopicSnapshotDTO Complete picture at the current version
      * @throws PeerTransportException When the initial picture belongs to another topic
      */
     public function snapshot(): PeerTopicSnapshotDTO
     {
+        $version = $this->topic->supportsResync() ? $this->version : null;
         $picture = $this->picture instanceof Closure ? ($this->picture)() : $this->picture;
-        return new PeerTopicSnapshotDTO($this->topic, $this->version, $picture);
+        return new PeerTopicSnapshotDTO($this->topic, $version ?? $this->version, $picture);
     }
 
     /**
@@ -85,14 +92,17 @@ final class PeerTopicPublisher
         if (isset($this->recipients[$session]) || isset($this->subscribing[$session])) {
             return;
         }
-        $snapshot = $this->snapshot();
+        $snapshot = $this->topic->supportsResync() ? null : $this->snapshot();
         $snapshotFailure = null;
         $this->subscribing[$session] = true;
         ++$this->sending;
         try {
-            $accepted = yield from $this->sendDelivery($session, $snapshot, $snapshot->toJson());
-            if ($accepted && isset($this->subscribing[$session])) {
-                $this->recipients[$session] = $snapshot->version;
+            $snapshot ??= $this->snapshot();
+            if (isset($this->subscribing[$session])) {
+                $accepted = yield from $this->sendDelivery($session, $snapshot, $snapshot->toJson());
+                if ($accepted && isset($this->subscribing[$session])) {
+                    $this->recipients[$session] = $snapshot->version;
+                }
             }
         } catch (Throwable $raised) {
             $snapshotFailure = $raised;

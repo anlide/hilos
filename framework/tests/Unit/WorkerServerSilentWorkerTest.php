@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Closure;
 use Hilos\API\Router\HttpRouter;
 use Hilos\Socket\Client\CommandClient;
@@ -21,9 +23,7 @@ use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
@@ -2794,7 +2794,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             int $revision, ?string $node, PlacementId $order, PlacementState $state = PlacementState::Started, bool $started = false,
         ) use ($placement): void {
             $record = new PlacementRecord('policy', null, $node ?? 'other', $state, placementId: $order, workerStarted: $started);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader',
                 $node === null ? [] : [$node => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, $revision, [$record])));
         };
@@ -2976,7 +2976,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 : ($ending === 'moved' ? new PlacementId('leader', 7, 3) : $order);
             $state = in_array($ending, ['loss during remote placing', 'verdict during remote placing'], true)
                 ? PlacementState::Placing : PlacementState::Started;
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [$node => [new PeerPlacedAgentEntry('policy', null)]],
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', [$node => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, 1, [new PlacementRecord('policy', null, $node, $state,
                     placementId: $publishedOrder, workerStarted: $state === PlacementState::Started)])));
             if ($lossBehindView) {
@@ -3114,17 +3115,17 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $entries = [new PeerPlacedAgentEntry('policy', null)];
             $room = new PlacementRecord('policy', 'room', 'other', PlacementState::Started,
                 placementId: new PlacementId('leader', 7, 3), workerStarted: true);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader',
                 ['other' => [...$entries, new PeerPlacedAgentEntry('policy', 'room')]],
                 new PlacementSnapshot('leader', 7, 2, [$older, $room])));
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader',
                 ['other' => $entries], new PlacementSnapshot('leader', 7, 3, [$older])));
             $master->dispatch();
             self::assertCount(2, $asks(), 'A change to another agent preserves the pending request');
             $mesh->answerRequest($asks()[1], $refusal);
             self::assertSame([], $this->server->outcomes);
             $master->noteSignalPlacementFact('policy');
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader',
                 ['other' => $entries], new PlacementSnapshot('leader', 7, 4, [$older])));
             $master->dispatch();
             self::assertSame([[1, 'A', 'policy', 'not_delivered', null]], $this->server->outcomes);
@@ -3135,7 +3136,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
         }
         if ($ending === 'verdict during remote placing') {
             $mesh->answerRequest($asks()[1], $refusal);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, 2, [new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 6, 1), workerStarted: true)])));
             $master->dispatch();
@@ -3148,10 +3150,11 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($ending === 'new worker after verdict') {
                 $mesh->answerRequest($asks()[1], $refusal);
             }
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, 2, [new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 7, 3), workerStarted: true)])));
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 3, [])));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 3, [])));
             if ($ending === 'new worker before verdict') {
                 $mesh->answerRequest($asks()[1], $refusal);
             }
@@ -3167,10 +3170,10 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $mesh->answerRequest($asks()[1], $refusal);
             } else {
                 $this->observeMaster('leader', 8);
-                $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 8));
+                PlacementTopicsFixture::recognize($placement, 'leader', 8);
                 $older = new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 6, 1), workerStarted: true);
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+                PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader',
                     ['other' => [new PeerPlacedAgentEntry('policy', null)]], new PlacementSnapshot('leader', 8, 1, [$older])));
             }
             $placement->requirePlacement('policy', null);
@@ -3218,7 +3221,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $mesh->answerRequest($asks()[1], $refusal);
             $mesh->linked[] = 'next';
             $this->observeMaster('next', 8);
-            $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('next-term', 8));
+            PlacementTopicsFixture::recognize($placement, 'next', 8);
             $master->dispatch();
             self::assertSame([], $this->server->outcomes);
             self::assertSame(1, $master->agentSignalHolds()->getParkedCount());
@@ -3245,7 +3248,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             };
             $record = new PlacementRecord('policy', null, 'other', PlacementState::Started, placementId: $old,
                 workerStarted: in_array($ending, ['equal remote', 'incomparable remote'], true));
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 2, [$record])));
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 2, [$record])));
             $master->dispatch();
             self::assertSame([], $this->server->outcomes);
             if ($ending === 'hold after head expires') {
@@ -3298,7 +3302,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertCount($expectedAsks, $asks());
             self::assertSame(2, $master->agentSignalHolds()->getParkedCount());
             self::assertSame([['other', 'policy-page']], $forwarded);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 3, [$record])));
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 3, [$record])));
             $master->dispatch();
             self::assertCount($expectedAsks, $asks());
             if ($ending === 'announced request replaced') {
@@ -3342,7 +3347,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 return;
             }
             if ($ending === 'announced host disappears') {
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 4, [])));
+                PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 4, [])));
                 $master->dispatch();
                 self::assertCount(3, $asks());
                 return;
@@ -3350,19 +3355,21 @@ final class WorkerServerSilentWorkerTest extends TestCase
             if ($ending === 'announced authority changes') {
                 $mesh->linked[] = 'next';
                 $this->observeMaster('next', 8);
-                $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('rebuild', 8));
+                PlacementTopicsFixture::recognize($placement, 'next', 8);
                 $master->dispatch();
                 self::assertSame(8, $asks()[2]->authorityTerm);
                 return;
             }
             $started = new PlacementRecord('policy', null, 'other', PlacementState::Started, placementId: $remote, workerStarted: true);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 4, [$started])));
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 4, [$started])));
             $master->dispatch();
             self::assertSame([[1, 'A', 'policy', 'not_delivered', null]], $this->server->outcomes);
             self::assertSame(0, $master->agentSignalHolds()->getParkedCount());
             self::assertCount($expectedAsks, $asks());
             self::assertSame([['other', 'policy-page'], ['other', 'B']], $forwarded);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 5, [$record])));
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 5, [$record])));
             Hilos::$sr->queueSignal(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                 new SignalName('routed-policy'), new AgentSignalData(new SystemSignalDTO('fresh')));
             $master->dispatch();
@@ -3378,7 +3385,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $forwarded[] = [$node, $signal->signalName->getName()];
                 return true;
             });
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', ['other' => [new PeerPlacedAgentEntry('policy', null)]],
                 new PlacementSnapshot('leader', 7, 2, [new PlacementRecord('policy', null, 'other', PlacementState::Started,
                     placementId: new PlacementId('leader', 7, 3), workerStarted: true)])));
             if ($ending === 'moved before local Started') {
@@ -3509,7 +3517,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $this->arrive(new WorkerAgentStartedDTO('policy:room', 'policy', 'room'));
         if ($firstVisit !== null) {
             $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Started, placementId: $order, workerStarted: true);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
+            PlacementTopicsFixture::receiveView($placement, 'leader',
+                new PlacementView('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
                 new PlacementSnapshot('leader', 7, 1, [$record])));
         }
         $mesh->holdRtWritesAnswered = true;
@@ -3614,7 +3623,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
         PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', $order));
         $this->arrive(new WorkerAgentStartedDTO('policy:room', 'policy', 'room'));
         $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Started, placementId: $order, workerStarted: true);
-        $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
+        PlacementTopicsFixture::receiveView($placement, 'leader',
+            new PlacementView('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
             new PlacementSnapshot('leader', 7, 1, [$record])));
         if ($afterSelection === 'node online') {
             $placement->requirePlacement('policy', 'room');
@@ -3739,7 +3749,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $state->agentProbe->next();
                 $newOrder = new PlacementId('leader', 7, 3);
                 $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Placing, placementId: $newOrder);
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
+                PlacementTopicsFixture::receiveView($placement, 'leader',
+                    new PlacementView('leader', ['follower' => [new PeerPlacedAgentEntry('policy', 'room')]],
                     new PlacementSnapshot('leader', 7, 2, [$record])));
                 $master->dispatch();
                 self::assertCount(1, $asks());
@@ -3768,7 +3779,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $other = new PlacementRecord('policy', 'other', 'leader', PlacementState::Started,
                     placementId: new PlacementId('leader', 7, 3), workerStarted: true);
                 $snapshot = new PlacementSnapshot('leader', 7, 2, [$record, $other]);
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [
+                PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [
                     'follower' => [new PeerPlacedAgentEntry('policy', 'room')], 'leader' => [new PeerPlacedAgentEntry('policy', 'other')],
                 ], $snapshot));
                 self::assertSame($snapshot, $placement->placementSnapshot());
@@ -3969,7 +3980,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $order = $placement->confirmedLocalWorkerOrder('policy');
         $record = new PlacementRecord('policy', null, 'follower', PlacementState::Started, placementId: $order, workerStarted: true);
         $entries = ['follower' => [new PeerPlacedAgentEntry('policy', null)]];
-        $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 1, [$record])));
+        PlacementTopicsFixture::receiveView($placement, 'leader',
+            new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 1, [$record])));
         $this->client->write();
         socket_read($this->peer, 8192);
         if (str_starts_with($turn, 'RT')) {
@@ -4000,7 +4012,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         }
         $mesh->linked[] = 'next';
         $this->observeMaster('next', 8);
-        $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('adopt', 8));
+        PlacementTopicsFixture::recognize($placement, 'next', 8);
         self::assertNull($placement->confirmedLocalWorkerOrder('policy'));
         if (str_ends_with($turn, 'in gap')) {
             $this->client->rtSyncStream()->releaseWaiting();
@@ -4023,7 +4035,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         }
         self::assertSame([], $this->server->outcomes);
         ++$this->server->signalTimeMs;
-        $placement->onPlacementView('next', new PeerPlacementViewDTO('next', $entries, new PlacementSnapshot('next', 8, 1, [$record])));
+        PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', $entries, new PlacementSnapshot('next', 8, 1, [$record])));
         self::assertTrue($order->equals($placement->confirmedLocalWorkerOrder('policy')));
         $master->dispatch();
         for ($i = 0; $i < 12; ++$i) {
@@ -4062,7 +4074,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $order = new PlacementId('leader', 7, 2);
         foreach ([PlacementState::Placing, PlacementState::Started] as $revision => $state) {
             $record = new PlacementRecord('policy', null, 'other', $state, placementId: $order, workerStarted: false);
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries,
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', $entries,
                 new PlacementSnapshot('leader', 7, $revision + 1, [$record])));
             $master->dispatch();
             $this->client->write();
@@ -4070,7 +4082,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame([], $this->server->outcomes);
         }
         $record = new PlacementRecord('policy', null, 'other', PlacementState::Started, placementId: $order, workerStarted: true);
-        $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', $entries, new PlacementSnapshot('leader', 7, 3, [$record])));
+        PlacementTopicsFixture::receiveView($placement, 'leader',
+            new PlacementView('leader', $entries, new PlacementSnapshot('leader', 7, 3, [$record])));
         $master->dispatch();
         self::assertSame([[$headHasChannel ? 1 : 2, $headHasChannel ? 'A' : 'B', 'policy', 'not_delivered', null]], $this->server->outcomes);
     }
@@ -4099,7 +4112,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $placement->onLostLeadership();
             $mesh->linked[] = 'next';
             $this->observeMaster('next', 9);
-            $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-leader', 9));
+            PlacementTopicsFixture::recognize($placement, 'next', 9);
             $asks = static fn (): array => array_values(array_filter($mesh->sent,
                 static fn ($sent) => $sent[1] instanceof PeerPlacementRequestDTO && $sent[1]->agentIndex === 'room'));
             self::assertSame([], $asks());
@@ -4303,7 +4316,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 self::assertTrue($probe->valid());
             }
             self::assertCount($requests, $asks());
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', [], new PlacementSnapshot('next', 9, 1, [])));
             if ($release) {
                 $dispatcher->runSignalPortion($cursor, 64);
             } else {
@@ -4354,7 +4367,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $localOrder = new PlacementId('leader', 7, 2);
             $older = new PlacementRecord('policy', 'room', 'other', PlacementState::Started,
                 placementId: new PlacementId('leader', 7, 1), workerStarted: true);
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
+            PlacementTopicsFixture::receiveView($placement, 'next',
+                new PlacementView('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
                 new PlacementSnapshot('next', 9, 1, [$older])));
             $master->dispatch();
             self::assertCount(1, $asks());
@@ -4426,7 +4440,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $placed = PeerPlacementVerdictDTO::placed('policy', 'room', 'other');
             $placement->requirePlacement('policy', 'room');
             $mesh->answerRequest($asks()[$ordinaryRefusals][1], $placed);
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', [], new PlacementSnapshot('next', 9, 1, [])));
             $this->drainDeliveryCleanup($work);
             self::assertCount($ordinaryRefusals + 2, $asks());
 
@@ -4444,7 +4458,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $mesh->answerRequest($asks()[$ordinaryRefusals + 1][1], $refused);
             $placement->requirePlacement('policy', 'room');
             $mesh->answerRequest($asks()[$ordinaryRefusals + 2][1], $placed);
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 2, [])));
+            PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', [], new PlacementSnapshot('next', 9, 2, [])));
 
             $probe = $state->agentDiscoveries['placement:agent:policy:room']();
             unset($state->agentDiscoveries['placement:agent:policy:room']);
@@ -4504,7 +4518,8 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $older = new PlacementRecord('policy', 'room', 'other', PlacementState::Started,
                 placementId: new PlacementId('leader', 6, 1), workerStarted: true);
             foreach ([1, 2] as $revision) {
-                $placement->onPlacementView('next', new PeerPlacementViewDTO('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
+                PlacementTopicsFixture::receiveView($placement, 'next',
+                    new PlacementView('next', ['other' => [new PeerPlacedAgentEntry('policy', 'room')]],
                     new PlacementSnapshot('next', 9, $revision, [$older])));
             }
             $master->dispatch();
@@ -4585,7 +4600,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
         try {
             $first = $asks()[0][1];
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', [], new PlacementSnapshot('next', 9, 1, [])));
             if ($wake !== 'fact before current outcome' && $wake !== 'facts around current outcome') {
                 $master->dispatch();
             }
@@ -4596,7 +4611,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             $unknown = new PeerRequestOutcome(DeliveryOutcome::Unknown);
             if ($wake === 'old outcome before visit' || $wake === 'old outcome after visit') {
                 $this->observeMaster('leader', 10);
-                $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
+                PlacementTopicsFixture::recognize($placement, 'leader', 10);
                 if ($wake === 'old outcome after visit') {
                     $master->dispatch();
                     self::assertCount(2, $asks());
@@ -4607,7 +4622,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 $mesh->completeRequest($first, $unknown);
                 self::assertSame($now + 5.0, $placement->onDemandRetryAt('policy:room'));
                 $this->observeMaster('leader', 10);
-                $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
+                PlacementTopicsFixture::recognize($placement, 'leader', 10);
             } else {
                 $mesh->completeRequest($first, $unknown);
                 $master->dispatch();
@@ -4621,14 +4636,15 @@ final class WorkerServerSilentWorkerTest extends TestCase
                 if ($wake === 'address fact') {
                     $record = new PlacementRecord('policy', 'room', 'follower', PlacementState::Stopped,
                         placementId: new PlacementId('leader', 7, 2));
-                    $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 2, [$record])));
+                    PlacementTopicsFixture::receiveView($placement, 'next',
+                        new PlacementView('next', [], new PlacementSnapshot('next', 9, 2, [$record])));
                 } elseif ($wake === 'retry timer' || $wake === 'fact before current outcome') {
                     $clock->setValue($placement, $now + 5.0);
                     $timer->armAt(0.0);
                     $this->loop->tick();
                 } else {
                     $this->observeMaster('leader', 10);
-                    $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
+                    PlacementTopicsFixture::recognize($placement, 'leader', 10);
                 }
             }
             $master->dispatch();
@@ -4669,7 +4685,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         [$master, $placement, $mesh, $replacement, $peer, $asks] = $this->openRoomPlacementForIpc();
         try {
             $first = $asks()[0][1];
-            $placement->onPlacementView('next', new PeerPlacementViewDTO('next', [], new PlacementSnapshot('next', 9, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'next', new PlacementView('next', [], new PlacementSnapshot('next', 9, 1, [])));
             if ($turn === 'shared startup hold') {
                 $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
                     new SignalName('B'), new AgentSignalData(new SystemSignalDTO('B')));
@@ -4709,7 +4725,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
             self::assertSame($now + 5.0, $placement->onDemandRetryAt('policy:room'));
             if ($turn === 'new term after outcome') {
                 $this->observeMaster('leader', 10);
-                $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('next-term', 10));
+                PlacementTopicsFixture::recognize($placement, 'leader', 10);
             } elseif (!$pause) {
                 $fact($secondAddressed);
             }
@@ -4906,7 +4922,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         try {
             $mesh->holdRtWritesAnswered = true;
             $mesh->answerRequest($asks()[0], PeerPlacementVerdictDTO::placed('policy', 'room', 'follower'));
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, [])));
             PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', 'room', new PlacementId('leader', 7, 2)));
             self::assertNotNull($this->roster->getAgent('policy:room'));
             self::assertFalse($this->roster->isAgentStarted('policy:room'));
@@ -5072,6 +5088,7 @@ final class WorkerServerSilentWorkerTest extends TestCase
         $node = $follower ? 'follower' : 'leader';
         $mesh = new FakePlacementMesh([$node => ['slots=10']], linked: $follower ? ['leader'] : [], online: [$node]);
         $placement = new ClusterPlacement($node, $mesh, $this->server);
+        PlacementTopicsFixture::forPlacement($placement);
         Hilos::$cluster = new ClusterContext();
         if ($follower) {
             $this->observeMaster('leader', 7);

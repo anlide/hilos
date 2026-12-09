@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Constants\TimeConstants;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
@@ -300,12 +300,13 @@ final class ClusterPlacementRetryTest extends TestCase
         $mesh = new FakePlacementMesh(['leader' => ['slots=10']], online: ['leader', 'unreported']);
         $policy = new RetryTestPolicy();
         $placement = new ClusterPlacement('leader', $mesh, new FakePlacementExecutor(), policy: $policy);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(1000.0);
         $placement->registry()->put(new PlacementRecord('render', '1', null, PlacementState::Unplaced, 'no nodes'));
         $placement->noteNodeOnline('leader', 1000.0);
         $placement->tick(1010.0);
         $this->assertSame(0, $policy->attempts, 'Rebuild must settle before queued placement');
-        FakePlacementMesh::reply($placement, 'unreported', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'unreported', new HostedAgentsPicture([], null));
         $placement->tick(1010.0);
         $this->assertSame(1, $policy->attempts);
 
@@ -421,11 +422,12 @@ final class ClusterPlacementRetryTest extends TestCase
         $policy = new RetryTestPolicy();
         $policy->throwNext = $fail;
         $placement = new ClusterPlacement('leader', $mesh, $executor, policy: $policy);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader($now);
         foreach ($indexes as $index) {
             $mesh->receivePlacementRequest($placement, 'asker', new PeerPlacementRequestDTO('render', $index, 0));
         }
-        FakePlacementMesh::reply($placement, 'reporter', new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, 'reporter', new HostedAgentsPicture([], null));
         $placement->tick($now);
 
         return [$placement, $mesh, $executor, $policy];

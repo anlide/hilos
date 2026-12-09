@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\Topic\FreezePayload;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementTopicPayload;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\InvalidJsonException;
 use Hilos\Core\Exception\NonArrayPayloadException;
@@ -94,10 +95,11 @@ final class PeerTopicChangeDTO extends PeerDTO
     public static function fromArray(array $data, ?string $json = null): static
     {
         try {
+            $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             if ($json !== null) {
                 $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_CHANGE);
+                PlacementTopicPayload::requireEnvelopeShape($topic, $json, self::FIELD_CHANGE);
             }
-            $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             $version = self::requireInt($data, self::FIELD_VERSION);
             $changeClass = $topic->changeClass();
             return new static($topic, $version, $changeClass::fromArray(self::requireArray($data, self::FIELD_CHANGE)));

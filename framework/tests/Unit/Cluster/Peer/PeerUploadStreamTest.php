@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Closure;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\DbSyncSink;
@@ -12,8 +13,11 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
@@ -350,9 +354,10 @@ final class PeerUploadStreamTest extends TestCase
         $this->network->within('b', static fn () => Hilos::$cluster->registerRtSyncSink($rt));
 
         $this->pipe->hold('a');
-        self::assertTrue($server->sendToNode('b', new PeerPlacementQueryDTO('before-portions', 1)));
+        self::assertTrue($server->sendToNode('b', new PeerTopicResyncDTO(PeerTopicName::PlacementView)));
         $this->network->within('a', fn () => $session->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'between', ['value' => 1]), 'a'));
-        self::assertTrue($server->sendToNode('b', PeerAgentStatusDTO::started('reader', '1', 1)));
+        $status = PeerAgentStatusDTO::started('reader', '1', 1, new PlacementId('b', 1, 1), 1);
+        self::assertTrue($server->sendToNode('b', new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status)));
         $this->network->run();
         $this->sendBytes('abcde');
         $this->network->run();
@@ -368,8 +373,8 @@ final class PeerUploadStreamTest extends TestCase
         $windows = [];
         foreach ($replacement->deliveredFrames('a') as $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerPlacementQueryDTO || $frame instanceof PeerRtSyncStreamDTO
-                || $frame instanceof PeerAgentStatusDTO || $frame instanceof PeerSignalDTO) {
+            if ($frame instanceof PeerTopicResyncDTO || $frame instanceof PeerRtSyncStreamDTO
+                || $frame instanceof PeerRequestOutcomeDTO || $frame instanceof PeerSignalDTO) {
                 $order[] = $frame->getType();
             }
             if ($frame instanceof PeerSignalDTO) {
@@ -377,7 +382,7 @@ final class PeerUploadStreamTest extends TestCase
             }
         }
         self::assertSame([
-            PeerPlacementQueryDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE,
+            PeerTopicResyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE,
             PeerSignalDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE,
         ], $order);
         self::assertSame($grants, $windows);
@@ -397,7 +402,7 @@ final class PeerUploadStreamTest extends TestCase
     {
         $agent = HilosAgentType::HILOS_UPLOADS;
         $order = new PlacementId('leader', 1, 1);
-        [$workers, $status] = $this->network->within('b', function () use ($agent, $order): array {
+        [$workers, $entry] = $this->network->within('b', function () use ($agent, $order): array {
             $mesh = $this->installUploadPlacement('b');
             $placement = Hilos::$cluster->placement();
             $manager = new UploadMemoryActivationManager();
@@ -408,29 +413,29 @@ final class PeerUploadStreamTest extends TestCase
             $placement->noteAgentStarted($agent, null, placementId: $order);
             self::assertEquals($order, $placement->confirmedLocalWorkerOrder($agent));
             self::assertNull($placement->confirmedWorkerOrder($agent, 'b'));
-            [$leader, $status] = $mesh->sent[array_key_last($mesh->sent)];
-            self::assertSame('leader', $leader);
-            self::assertTrue($status->workerStarted);
+            $entry = $placement->hostedAgentsPicture()->agents[0];
+            self::assertEquals($order, $entry->placementId);
+            self::assertTrue($entry->workerStarted);
 
-            return [$manager->workers, $status];
+            return [$manager->workers, $entry];
         });
         $this->network->addNode('leader');
-        $view = $this->network->within('leader', function () use ($agent, $order, $status): PeerPlacementViewDTO {
+        $view = $this->network->within('leader', function () use ($agent, $order, $entry): PlacementView {
             $this->observeMaster('leader', 1);
-            $mesh = new PlacementViewTestMesh();
+            $mesh = new PlacementViewTestMesh(['leader', 'b']);
             $leader = new ClusterPlacement('leader', $mesh, new PlacementViewTestExecutor());
+            $topics = new PlacementTopicsFixture('leader', $leader);
             $leader->onBecameLeader(1.0, 1);
-            $leader->tick(1.0);
-            $leader->registry()->put(new PlacementRecord($agent, null, 'b', PlacementState::Placing, placementId: $order));
-            $leader->onAgentStatus('b', $status);
-            self::assertEquals($order, $leader->confirmedWorkerOrder($agent, 'b'));
+            $topics->hosted('b', new HostedAgentsPicture([$entry], null));
             $leader->tick(2.0);
+            $leader->tick(2.0);
+            self::assertEquals($order, $leader->confirmedWorkerOrder($agent, 'b'));
 
-            return array_find(array_reverse($mesh->broadcast), static fn ($frame): bool => $frame instanceof PeerPlacementViewDTO);
+            return $topics->original->snapshot()->picture->view;
         });
         $this->network->within('a', function () use ($view): void {
             $this->installUploadPlacement('a');
-            Hilos::$cluster->placement()->onPlacementView('leader', $view);
+            PlacementTopicsFixture::receiveView(Hilos::$cluster->placement(), 'leader', $view);
         });
         $this->openUpload(2, 2);
         if ($replaceWriter) {
@@ -455,7 +460,7 @@ final class PeerUploadStreamTest extends TestCase
                 $workers->worker->receive(new WorkerUploadConsumedDTO([$message->uploadReceiptId]));
             });
             if ($bytes === 'x') {
-                $this->network->within('b', static fn () => Hilos::$cluster->placement()->onPlacementView('leader', $view));
+                $this->network->within('b', static fn () => PlacementTopicsFixture::receiveView(Hilos::$cluster->placement(), 'leader', $view));
             }
         }
         $this->network->within('a', $this->source->afterDispatch(...));
@@ -3774,7 +3779,7 @@ final class PeerUploadStreamTest extends TestCase
             }
             self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
         } else {
-            $query = new PeerPlacementQueryDTO('reserved', 1);
+            $query = new PeerTopicResyncDTO(PeerTopicName::HostedAgents);
             $line = str_pad($query->toJson(), PeerSession::RESEND_LIMIT_BYTES);
             self::assertSame(PeerSendAdmission::Accepted, $held->session->send($line, $query->getType()));
             self::assertSame(PeerSendAdmission::Accepted, $held->session->send($line, $query->getType()));

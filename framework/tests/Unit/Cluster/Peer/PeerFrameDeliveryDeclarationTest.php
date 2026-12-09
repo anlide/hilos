@@ -46,7 +46,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(53, $count, 'Concrete peer frame count changed');
+        self::assertSame(51, $count, 'Concrete peer frame count changed');
     }
 
     /**

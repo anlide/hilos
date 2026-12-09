@@ -18,6 +18,14 @@ enum PeerTopicName: string
     case RtClaims = 'rt_claims';
     case RtClaimRefusals = 'rt_claim_refusals';
     case SourceInterest = 'source_interest';
+    case HostedAgents = 'hosted_agents';
+    case PlacementView = 'placement_view';
+
+    /** @return bool Whether a gap can be recovered on the current session */
+    public function supportsResync(): bool
+    {
+        return $this === self::HostedAgents || $this === self::PlacementView;
+    }
 
     /** @return class-string<PeerTopicPicture> The picture type on this topic */
     public function pictureClass(): string
@@ -29,6 +37,8 @@ enum PeerTopicName: string
             self::RtClaims => RtClaimsPicture::class,
             self::RtClaimRefusals => RtClaimRefusalsPicture::class,
             self::SourceInterest => SourceInterestPicture::class,
+            self::HostedAgents => HostedAgentsPicture::class,
+            self::PlacementView => PlacementViewPicture::class,
         };
     }
 
@@ -42,6 +52,8 @@ enum PeerTopicName: string
             self::RtClaims => RtClaimsChange::class,
             self::RtClaimRefusals => RtClaimRefusalsChange::class,
             self::SourceInterest => SourceInterestChange::class,
+            self::HostedAgents => HostedAgentsChange::class,
+            self::PlacementView => PlacementViewChange::class,
         };
     }
 
@@ -51,7 +63,10 @@ enum PeerTopicName: string
         return new PeerFrameDelivery(
             DeliveryClass::State,
             PeerLane::Control,
-            afterWrites: $this === self::RtClaims || $this === self::RtClaimRefusals,
+            afterWrites: match ($this) {
+                self::RtClaims, self::RtClaimRefusals, self::HostedAgents => true,
+                self::Membership, self::Freeze, self::BrowserConnections, self::SourceInterest, self::PlacementView => false,
+            },
             orderGroups: $this->orderGroups(),
         );
     }
@@ -62,8 +77,8 @@ enum PeerTopicName: string
         return match ($this) {
             self::Membership => [PeerOrderGroup::Placement],
             self::Freeze => [PeerOrderGroup::ProtectedMode],
-            self::RtClaimRefusals => [PeerOrderGroup::Agent],
-            self::BrowserConnections, self::RtClaims, self::SourceInterest => [],
+            self::RtClaimRefusals, self::HostedAgents => [PeerOrderGroup::Agent],
+            self::BrowserConnections, self::RtClaims, self::SourceInterest, self::PlacementView => [],
         };
     }
 }

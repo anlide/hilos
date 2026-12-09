@@ -20,9 +20,10 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
@@ -535,7 +536,7 @@ final class PeerMembershipTopicTest extends TestCase
         try {
             $this->network->within('s', static fn () => $placement->attachEventLoop($loop));
             $snapshot = new PlacementSnapshot('a', 2, 1, []);
-            $view = new PeerPlacementViewDTO('a', [], $snapshot);
+            $view = new PeerTopicSnapshotDTO(PeerTopicName::PlacementView, 1, new PlacementViewPicture(new PlacementView('a', [], $snapshot)));
             $this->network->within('a', static fn () => $master->sendToNode('s', $view));
             $this->network->run();
             self::assertNull($placement->placementSnapshot());
@@ -547,7 +548,9 @@ final class PeerMembershipTopicTest extends TestCase
             $this->network->within('s', $placement->dispatchReady(...));
             self::assertEquals($snapshot, $placement->placementSnapshot());
             $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a'));
-            self::assertCount(1, array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementViewDTO));
+            self::assertCount(1, array_filter(
+                $frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::PlacementView,
+            ));
         } finally {
             $placement->detachEventLoop();
             $loop->close();
@@ -566,7 +569,11 @@ final class PeerMembershipTopicTest extends TestCase
         $executor = new NativePlacementExecutor();
         $placement = $this->startHostingSlave($executor);
         $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('a', 1, 1));
-        $this->network->within('s', static fn () => PlaceRequestFixture::receive($placement, 'a', $order));
+        $this->network->within('s', static function () use ($placement, $order): void {
+            Hilos::$cluster->leadership()->refresh(['a' => new MembershipLeadershipClaim(1, true)]);
+            $placement->recognizeHostedPlacementLeader('a', 1);
+            PlaceRequestFixture::receive($placement, 'a', $order);
+        });
         self::assertSame([['render', '9']], $executor->executed);
         $this->network->link('a', 's');
         $this->network->run();
@@ -584,7 +591,7 @@ final class PeerMembershipTopicTest extends TestCase
     /** @param bool $stopped Whether a stop awaits RT answers or an accepted start awaits its worker */
     #[TestWith([false], 'worker start')]
     #[TestWith([true], 'stopped after RT answers')]
-    public function testAHigherTermPreservesTheAcceptedPlacementReport(bool $stopped): void
+    public function testAHigherTermPreservesTheAcceptedPlaceReplyAndHostedFacts(bool $stopped): void
     {
         $executor = new NativePlacementExecutor();
         $executor->waitsForWorker = !$stopped;
@@ -613,14 +620,16 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertNull($this->network->within('s', $placement->knownLeaderId(...)));
         self::assertFalse($this->network->within('s', static fn () => $placement->acceptsLeaderCommand('a', 1)));
-        $expected = $stopped ? PeerAgentStatusDTO::stopped('render', '9', $order, 1)
-            : PeerAgentStatusDTO::started('render', '9', 1, $order, 1, workerStarted: true);
         $reports = static fn (): array => array_values(array_filter(
             array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('s')),
-            static fn (PeerDTO $frame): bool => $stopped ? $frame instanceof PeerAgentStatusDTO
+            static fn (PeerDTO $frame): bool => $stopped
+                ? $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
+                    && $frame->change->value instanceof HostedAgentRemoval
                 : $frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerAgentStatusDTO,
         ));
-        self::assertSame([], $reports());
+        if (!$stopped) {
+            self::assertSame([], $reports());
+        }
         if ($stopped) {
             $pipe->release('a');
         } else {
@@ -628,13 +637,19 @@ final class PeerMembershipTopicTest extends TestCase
             $this->network->within('s', static fn () => $placement->noteAgentStarted('render', '9', placementId: $order));
         }
         $this->network->run();
-        self::assertEquals([$stopped ? $expected : new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $expected)], $reports());
+        if ($stopped) {
+            self::assertCount(1, $reports());
+            self::assertEquals(new HostedAgentRemoval('render', '9', $order), $reports()[0]->change->value);
+        } else {
+            $expected = PeerAgentStatusDTO::started('render', '9', 1, $order, 1, workerStarted: true);
+            self::assertEquals([new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $expected)], $reports());
+        }
     }
 
     /** @param bool $release Whether the placing master releases the work before the worker finishes */
     #[TestWith([false], 'another master advances the term')]
     #[TestWith([true], 'the placing master also releases the work')]
-    public function testAcceptedStopAndRebuildAnswerTheirPlacingMasterAfterSettlement(bool $release): void
+    public function testAcceptedStopRechecksItsAuthorityAfterSettlement(bool $release): void
     {
         $executor = new FakePlacementExecutor();
         $executor->holdStopped = true;
@@ -647,14 +662,12 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         $order = new PlacementId('a', 1, 1);
         $stop = new PeerStopAgentDTO('render', '9', 1, 'stop-nine', $order);
-        $query = new PeerPlacementQueryDTO('rebuild', 1);
         $outcomes = [];
-        $this->network->within('a', static function () use ($a, $order, $stop, $query, &$outcomes): void {
+        $this->network->within('a', static function () use ($a, $order, $stop, &$outcomes): void {
             $a->request('s', new PeerPlaceAgentDTO('render', '9', $order), static function (): void {});
             $a->request('s', $stop, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
                 $outcomes[] = $outcome;
             });
-            $a->sendToNode('s', $query);
         });
         $this->network->run();
         self::assertSame([['render', '9']], $executor->executed);
@@ -699,22 +712,15 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertFalse($placement->hasPendingLocalStop('render:9'));
         $this->network->within('s', static fn () => $placement->tick(1000.0));
         $this->network->run();
-        $this->network->within('a', static fn () => $a->sendToNode('s', new PeerPlacementQueryDTO('later-rebuild', 1)));
-        $this->network->run();
-        $expectedOutcome = $release ? new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)
-            : new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus());
-        self::assertEquals([$expectedOutcome], $outcomes);
-        self::assertEquals($release ? [] : [
-            new PeerRequestOutcomeDTO(2, DeliveryOutcome::Done, reply: $stop->stoppedStatus()),
-            new PeerPlacementReportDTO([], queryId: $query->queryId),
-        ], $this->placementReplies($asking));
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader)], $outcomes);
+        self::assertSame([], $this->placementReplies($asking));
         self::assertSame([], $this->placementReplies($replica));
     }
 
-    /** @param bool $wait Whether the old order's worker stops after the new leader's query takes over */
+    /** @param bool $wait Whether the old worker's stop completes asynchronously */
     #[TestWith([false], 'worker stops before takeover')]
     #[TestWith([true], 'worker stops after takeover')]
-    public function testStopBeforeTakeoverQueryAnswersTheNewLeaderFirst(bool $wait): void
+    public function testRecognizedNewLeaderCanStopThePreviousLeadersOrder(bool $wait): void
     {
         $executor = new FakePlacementExecutor();
         $executor->holdStopped = $wait;
@@ -729,12 +735,9 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->within('a', static fn () => $a->request('s', new PeerPlaceAgentDTO('render', '9', $order), static function (): void {}));
         $this->network->run();
         $stop = new PeerStopAgentDTO('render', '9', 2, 'adopted-stop', $order);
-        $prefix = $b->newPlacementPrefix();
-        $prefix->append($stop->toJson(), $stop->getType());
-        $query = new PeerPlacementQueryDTO('takeover', 2, $prefix);
-        $this->network->within('b', static function () use ($b, $query): void {
+        $this->network->within('b', static function () use ($b, $stop): void {
             $b->publishLeadership(2, true);
-            $b->sendToNode('s', $query);
+            $b->request('s', $stop, static function (): void {});
         });
         $this->network->run();
         self::assertSame([['render', '9']], $executor->revoked);
@@ -744,7 +747,7 @@ final class PeerMembershipTopicTest extends TestCase
             $this->network->within('s', static fn () => $placement->tick(1000.0));
             $this->network->run();
         }
-        self::assertEquals([$stop->stoppedStatus(), new PeerPlacementReportDTO([], queryId: $query->queryId)], $this->placementReplies($asking));
+        self::assertEquals([new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $stop->stoppedStatus())], $this->placementReplies($asking));
     }
 
     /**
@@ -755,7 +758,7 @@ final class PeerMembershipTopicTest extends TestCase
      */
     #[TestWith([1, false, true], 'returned as follower')]
     #[TestWith([1, true, true], 'same placing authority')]
-    #[TestWith([2, true, true], 'new term without a takeover')]
+    #[TestWith([2, true, true], 'the recognized leader takes over in its new term')]
     #[TestWith([1, true, false], 'snapshot still queued at the deadline')]
     #[TestWith([1, true, true, 1000.5], 'snapshot read when the timer is due')]
     public function testRejoiningPlacingMasterAnswersBeforeTheOriginalFence(
@@ -806,11 +809,11 @@ final class PeerMembershipTopicTest extends TestCase
             $this->network->run();
             self::assertEquals(new MembershipLeadershipClaim($term, $leads), $this->copy('s', 'a')->picture->leadership);
         }
-        $sameAuthority = $snapshotReady && $leads && $term === 1 && $snapshotTime < 1000.5;
-        self::assertSame($sameAuthority ? null : "isolated from placing leader 'a'",
+        $recognizedInTime = $snapshotReady && $leads && $snapshotTime < 1000.5;
+        self::assertSame($recognizedInTime ? null : "isolated from placing leader 'a'",
             new ReflectionProperty($placement, 'selfFenceCause')->getValue($placement));
         $this->network->within('s', static fn () => $placement->tick(1000.5));
-        self::assertSame($sameAuthority ? [] : [['render', '9']], $executor->revoked);
+        self::assertSame($recognizedInTime ? [] : [['render', '9']], $executor->revoked);
     }
 
     /** A drained socket can still owe the numbered departure behind an unacknowledged window. */
@@ -946,6 +949,8 @@ final class PeerMembershipTopicTest extends TestCase
             $placement = new ClusterPlacement('s', $server, $executor, slaveWorkGraceMs: 500);
             new ReflectionProperty($server, 'placement')->setValue($server, $placement);
             Hilos::$cluster->registerPlacement($placement);
+            $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+            $server->registerPlacementViewTopic($placement);
             return $placement;
         });
     }
@@ -982,14 +987,13 @@ final class PeerMembershipTopicTest extends TestCase
 
     /**
      * @param ScriptedPeerPipe $pipe Master's link to the slave
-     * @return list<PeerAgentStatusDTO|PeerPlacementReportDTO|PeerRequestOutcomeDTO> Stop receipts and rebuild replies in delivery order
+     * @return list<PeerRequestOutcomeDTO> Exact Stop receipts in delivery order
      */
     private function placementReplies(ScriptedPeerPipe $pipe): array
     {
         return array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('s')),
-            static fn (PeerDTO $frame): bool => ($frame instanceof PeerAgentStatusDTO && $frame->stopId !== null)
-                || ($frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerAgentStatusDTO && $frame->reply->stopId !== null)
-                || ($frame instanceof PeerPlacementReportDTO && $frame->queryId !== null)));
+            static fn (PeerDTO $frame): bool =>
+                $frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerAgentStatusDTO && $frame->reply->stopId !== null));
     }
 
     /**

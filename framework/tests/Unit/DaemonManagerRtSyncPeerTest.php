@@ -35,13 +35,16 @@ use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Leadership;
-use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
-use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerRtSnapshotDeadlines;
@@ -120,6 +123,7 @@ use ReflectionMethod;
 use ReflectionProperty;
 use WeakReference;
 use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 
 /**
  * How an RT write travels between the nodes of a cluster (HIL-586).
@@ -216,10 +220,26 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
     {
         $daemon = new DaemonManagerRtSyncPeerTestManager();
         $daemon->noteOwnAgent('rooms_agent', [DaemonManagerRtSyncPeerTestRtContext::ROWS]);
-        $placementMesh = new DaemonManagerRtSyncPeerTestPlacementMesh($daemon->mesh);
+        $placementMesh = new DaemonManagerRtSyncPeerTestPlacementMesh();
         $placement = new ClusterPlacement(self::LOCAL_NODE, $placementMesh, new DaemonManagerRtSyncPeerTestPlacementExecutor());
+        $topics = PlacementTopicsFixture::forPlacement($placement);
         $order = new PlacementId(self::REMOTE_NODE, 0, 1);
         PlaceRequestFixture::receive($placement, self::REMOTE_NODE, new PeerPlaceAgentDTO('rooms_agent', '9', $order));
+        $initialFrames = $topics->subscribe(self::REMOTE_NODE);
+        $this->assertCount(2, $initialFrames);
+        $recipient = $topics->session(self::REMOTE_NODE);
+        $positioned = [];
+        // Acknowledge the first snapshots and observe subsequent positions on the same subscription.
+        $this->assertTrue($recipient->session->attach(
+            static function (): void {},
+            count($initialFrames),
+            static function (PeerSession $session, int $first, int $last) use ($daemon, $recipient, &$positioned): void {
+                while (($envelope = $session->takeNext($last, 0)) !== null) {
+                    $frame = PeerDTO::fromWire($envelope->payload);
+                    $positioned[] = [$recipient->nodeId, $frame, count($daemon->mesh->announcements)];
+                }
+            },
+        ));
         $cluster = new ClusterContext();
         $cluster->registerPlacement($placement);
         $previousCluster = Hilos::$cluster;
@@ -227,7 +247,6 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
         $agents = $daemon->getAgentManagerDaemon();
         $agentId = (string)$agents->buildAgentId('rooms_agent', '9');
         $agents->addAgent($agentId, new DaemonNodeAgentDaemon(), 1, false);
-        $placementMesh->told = [];
         $write = $daemon->rtSyncCreated('Ada')->data;
         $this->assertInstanceOf(RtSyncCreatedSignalData::class, $write);
 
@@ -238,16 +257,24 @@ final class DaemonManagerRtSyncPeerTest extends TestCase
                 },
             );
             $agents->handleAgentStopped(new WorkerAgentStoppedDTO($agentId));
-            $this->assertSame([], $placementMesh->told, 'The leader hears nothing while the write waits for its dispatch');
+            $this->assertFalse($agents->hasAgent($agentId), 'The roster lets the agent go at the report');
+            $this->assertSame([], $positioned, 'The leader hears nothing while the write waits for its dispatch');
+            $this->assertSame([], $placementMesh->sent, 'No direct placement frame was sent before dispatch');
 
             $daemon->dispatch();
         } finally {
             Hilos::$cluster = $previousCluster;
         }
 
-        $this->assertFalse($agents->hasAgent($agentId), 'The roster lets the agent go at the report, as before');
-        $this->assertSame([[self::REMOTE_NODE, PlacementState::Stopped, 1]], $placementMesh->told,
-            'The leader is told of the stop behind the announcement of the write read before it');
+        $this->assertFalse($agents->hasAgent($agentId), 'The agent stays out of the roster after dispatch');
+        $this->assertCount(1, $positioned, 'The leader is told of the stop exactly once');
+        [$nodeId, $frame, $announcements] = $positioned[0];
+        $this->assertSame(self::REMOTE_NODE, $nodeId);
+        $this->assertInstanceOf(PeerTopicChangeDTO::class, $frame);
+        $this->assertSame(PeerTopicName::HostedAgents, $frame->topic);
+        $this->assertEquals(new HostedAgentsChange(new HostedAgentRemoval('rooms_agent', '9', $order)), $frame->change);
+        $this->assertSame(1, $announcements, 'The stop follows the announcement of the write read before it');
+        $this->assertSame([], $placementMesh->sent, 'The entire stop sends no direct placement frames');
     }
 
     /**
@@ -6931,21 +6958,11 @@ final readonly class DaemonManagerRtSyncPeerTestRowCodec implements RtRowCodec
     }
 }
 
-/**
- * Placement mesh stand-in: what the placement tells a node, with how many RT announcements the
- * node's own mesh had made by then.
- */
+/** Placement mesh whose peers have answered every announced RT write. */
 final class DaemonManagerRtSyncPeerTestPlacementMesh implements PlacementMesh
 {
-    /** @var list<array{string, ?PlacementState, int}> Node told, the agent state told, announcements made by then */
-    public array $told = [];
-
-    /**
-     * @param DaemonManagerRtSyncPeerTestMesh $rtMesh The node's RT mesh, whose announcements are counted
-     */
-    public function __construct(private readonly DaemonManagerRtSyncPeerTestMesh $rtMesh)
-    {
-    }
+    /** @var list<array{string, PeerDTO}> Direct frames in send order */
+    public array $sent = [];
 
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
@@ -6957,8 +6974,7 @@ final class DaemonManagerRtSyncPeerTestPlacementMesh implements PlacementMesh
 
     public function sendToNode(string $nodeId, PeerDTO $frame): bool
     {
-        $this->told[] = [$nodeId, $frame instanceof PeerAgentStatusDTO ? $frame->state : null, count($this->rtMesh->announcements)];
-
+        $this->sent[] = [$nodeId, $frame];
         return true;
     }
 

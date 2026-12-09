@@ -24,6 +24,12 @@ final readonly class PlacementSnapshot
     /** @var string Wire key: complete ordered list of registry records */
     public const string FIELD_RECORDS = 'records';
 
+    /** Highest order in this authority, available before individual records are imported. */
+    private ?PlacementId $lastIssuedOrder;
+
+    /** @var array<string, PlacementRecord> Exact records indexed during validation */
+    private array $byAgentId;
+
     /**
      * @param string $leaderNodeId Non-blank leader node id
      * @param int $term Nonnegative leader term
@@ -45,6 +51,7 @@ final readonly class PlacementSnapshot
         }
 
         $agentIds = [];
+        $lastOrder = null;
         foreach ($records as $record) {
             if (!$record instanceof PlacementRecord) {
                 throw new PeerTransportException('Placement snapshot carries a record that is not a PlacementRecord');
@@ -53,8 +60,29 @@ final readonly class PlacementSnapshot
             if (isset($agentIds[$agentId])) {
                 throw new PeerTransportException("Placement snapshot repeats agent '{$agentId}'");
             }
-            $agentIds[$agentId] = true;
+            $agentIds[$agentId] = $record;
+            $order = $record->placementId;
+            if ($order?->leaderNodeId === $leaderNodeId && $order->term === $term && ($lastOrder === null || $lastOrder->precedes($order))) {
+                $lastOrder = $order;
+            }
         }
+        $this->byAgentId = $agentIds;
+        $this->lastIssuedOrder = $lastOrder;
+    }
+
+    /**
+     * @param string $agentId Address whose historical placement is being reconciled
+     * @return ?PlacementRecord Exact decision in this complete version
+     */
+    public function record(string $agentId): ?PlacementRecord
+    {
+        return $this->byAgentId[$agentId] ?? null;
+    }
+
+    /** @return ?PlacementId Highest surviving order issued by this snapshot's authority */
+    public function lastIssuedOrder(): ?PlacementId
+    {
+        return $this->lastIssuedOrder;
     }
 
     /**

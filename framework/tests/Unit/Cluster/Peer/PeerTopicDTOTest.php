@@ -11,14 +11,17 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
@@ -28,6 +31,11 @@ use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTarget;
 use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -35,12 +43,17 @@ use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Topic\SourceInterestChange;
+use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Placement\PlacementSnapshot;
+use Hilos\Cluster\Placement\PlacementState;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -261,6 +274,112 @@ final class PeerTopicDTOTest extends TestCase
         yield 'RT claim refusals change' => [
             PeerTopicName::RtClaimRefusals, new RtClaimRefusalsChange([$refusal]), 'rt_claim_refusals', $refusals, true, [PeerOrderGroup::Agent],
         ];
+
+        $id = new PlacementId('leader', 7, 2);
+        $entry = new PeerPlacedAgentEntry('render', 'a', $id, PlacementState::Started, workerStarted: true);
+        $entryWire = [
+            PeerPlacedAgentEntry::FIELD_AGENT_TYPE => 'render',
+            PeerPlacedAgentEntry::FIELD_AGENT_INDEX => 'a',
+            PeerPlacedAgentEntry::FIELD_PLACEMENT_ID => $id->toArray(),
+            PeerPlacedAgentEntry::FIELD_STATE => PlacementState::Started->value,
+            PeerPlacedAgentEntry::FIELD_WORKER_STARTED => true,
+        ];
+        $recovery = new PlacementSnapshot('leader', 7, 4, []);
+        $agentOrder = [PeerOrderGroup::Agent];
+        yield 'empty hosted agents snapshot' => [
+            PeerTopicName::HostedAgents, new HostedAgentsPicture([], null), 'hosted_agents',
+            ['agents' => [], 'failures' => [], 'recoverySnapshot' => null], true, $agentOrder,
+        ];
+        yield 'hosted agents snapshot with recovery' => [
+            PeerTopicName::HostedAgents, new HostedAgentsPicture([$entry], $recovery), 'hosted_agents',
+            ['agents' => [$entryWire], 'failures' => [], 'recoverySnapshot' => $recovery->toArray()], true, $agentOrder,
+        ];
+        yield 'hosted agent upsert' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange($entry), 'hosted_agents',
+            ['upsert' => $entryWire], true, $agentOrder,
+        ];
+        yield 'hosted agent removal' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange(new HostedAgentRemoval('render', null, null)), 'hosted_agents',
+            ['remove' => [
+                PeerPlacedAgentEntry::FIELD_AGENT_TYPE => 'render',
+                PeerPlacedAgentEntry::FIELD_AGENT_INDEX => null,
+                PeerPlacedAgentEntry::FIELD_PLACEMENT_ID => null,
+            ]], true, $agentOrder,
+        ];
+        yield 'hosted agent removal with order identity' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange(new HostedAgentRemoval('render', 'a', $id)), 'hosted_agents',
+            ['remove' => [
+                PeerPlacedAgentEntry::FIELD_AGENT_TYPE => 'render',
+                PeerPlacedAgentEntry::FIELD_AGENT_INDEX => 'a',
+                PeerPlacedAgentEntry::FIELD_PLACEMENT_ID => $id->toArray(),
+            ]], true, $agentOrder,
+        ];
+        $failureKey = new HostedAgentFailureKey('render', 'a', new PlacementId('leader', 7, 1));
+        $failureKeyWire = ['agentType' => 'render', 'agentIndex' => 'a', 'placementId' => ['leaderNodeId' => 'leader', 'term' => 7, 'sequence' => 1]];
+        $failure = new HostedAgentFailure($failureKey, 'worker unavailable', 8, true);
+        $failureWire = $failureKeyWire + ['reason' => 'worker unavailable', 'authorityTerm' => 8, 'workerStarted' => true];
+        yield 'replacement alongside failure of the previous order' => [
+            PeerTopicName::HostedAgents, new HostedAgentsPicture([$entry], $recovery, [$failure]), 'hosted_agents',
+            ['agents' => [$entryWire], 'failures' => [$failureWire], 'recoverySnapshot' => $recovery->toArray()], true, $agentOrder,
+        ];
+        yield 'hosted agent failure' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange($failure), 'hosted_agents', ['failed' => $failureWire], true, $agentOrder,
+        ];
+        yield 'clear hosted agent failure' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange($failureKey), 'hosted_agents', ['clearFailure' => $failureKeyWire], true, $agentOrder,
+        ];
+        yield 'hosted agents recovery replacement' => [
+            PeerTopicName::HostedAgents, new HostedAgentsChange($recovery), 'hosted_agents',
+            ['recoverySnapshot' => $recovery->toArray()], true, $agentOrder,
+        ];
+        $noView = new PlacementViewPicture(null);
+        yield 'no placement view snapshot' => [PeerTopicName::PlacementView, $noView, 'placement_view', ['view' => null], false, []];
+        yield 'placement view cleared' => [
+            PeerTopicName::PlacementView, new PlacementViewChange($noView), 'placement_view', ['view' => null], false, [],
+        ];
+    }
+
+    public function testHostedFailureAndItsClearOnlyChangeTheirExactOrder(): void
+    {
+        $agent = new PeerPlacedAgentEntry('render', 'a', new PlacementId('leader', 7, 2), PlacementState::Started, workerStarted: true);
+        $old = new HostedAgentFailure(new HostedAgentFailureKey('render', 'a', new PlacementId('leader', 7, 1)), 'old worker failed', 7, true);
+        $current = new HostedAgentFailure(new HostedAgentFailureKey('render', 'a', $agent->placementId), 'current worker failed', 7, true);
+        $picture = new HostedAgentsPicture([$agent], null);
+
+        $picture = $picture->withChange(new HostedAgentsChange($old));
+        self::assertSame([$agent], $picture->agents);
+        self::assertSame([$old], $picture->failures());
+        $picture = $picture->withChange(new HostedAgentsChange($current));
+        self::assertSame([], $picture->agents);
+        self::assertSame([$old, $current], $picture->failures());
+        $picture = $picture->withChange(new HostedAgentsChange($old->key));
+        self::assertSame([$current], $picture->failures());
+        self::assertEquals($picture, $picture->withChange(new HostedAgentsChange($old->key)));
+    }
+
+    #[TestWith(['{"agents":[],"recoverySnapshot":null}'])]
+    #[TestWith(['{"agents":[],"failures":{},"recoverySnapshot":null}'])]
+    #[TestWith(['{"agents":[],"failures":[[]],"recoverySnapshot":null}'])]
+    public function testHostedSnapshotRequiresAnExplicitListOfFailures(string $body): void
+    {
+        $this->expectException(PeerTransportException::class);
+        HostedAgentsPicture::fromJson($body);
+    }
+
+    #[TestWith(['failed', 'placementId'])]
+    #[TestWith(['failed', 'reason'])]
+    #[TestWith(['failed', 'authorityTerm'])]
+    #[TestWith(['failed', 'workerStarted'])]
+    #[TestWith(['clearFailure', 'placementId'])]
+    public function testHostedFailureChangesRequireTheExactOrderAndDiagnosticFields(string $kind, string $missing): void
+    {
+        $failure = new HostedAgentFailure(
+            new HostedAgentFailureKey('render', null, new PlacementId('leader', 7, 1)), 'worker unavailable', 7, false,
+        );
+        $wire = ($kind === 'failed' ? $failure : $failure->key)->toArray();
+        unset($wire[$missing]);
+        $this->expectException(PeerTransportException::class);
+        HostedAgentsChange::fromArray([$kind => $wire]);
     }
 
     public function testSourceInterestNormalizesEachCollectionListInReportOrder(): void
@@ -279,6 +398,26 @@ final class PeerTopicDTOTest extends TestCase
     {
         $this->expectException(PeerTransportException::class);
         SourceInterestPicture::fromArray($picture);
+    }
+
+    #[TestWith([PeerTopicName::HostedAgents, 'hosted_agents'])]
+    #[TestWith([PeerTopicName::PlacementView, 'placement_view'])]
+    public function testPlacementTopicResyncUsesNumberedReliableControl(PeerTopicName $topic, string $wireTopic): void
+    {
+        $frame = new PeerTopicResyncDTO($topic);
+        self::assertSame(['type' => 'peer_topic_resync', 'topic' => $wireTopic], $frame->toArray());
+        self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
+        self::assertEquals(new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, false, []), $frame->frameDelivery());
+        self::assertTrue($frame->frameDelivery()->isNumbered());
+        self::assertFalse(PeerRequestWire::isApplicationRequest($frame->getType()));
+    }
+
+    #[TestWith([[]])]
+    #[TestWith([[PeerTopicResyncDTO::FIELD_TOPIC => PeerTopicName::Membership->value]])]
+    public function testResyncRequiresAnEligibleTopic(array $data): void
+    {
+        $this->expectException(PeerTransportException::class);
+        PeerTopicResyncDTO::fromArray($data);
     }
 
     /**

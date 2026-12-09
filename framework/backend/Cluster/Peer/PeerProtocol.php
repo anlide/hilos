@@ -65,11 +65,13 @@ namespace Hilos\Cluster\Peer;
  *      in the exchange (HIL-2377).
  * 45 — peer_signal and peer_client_signal can carry the original addressed page admission (HIL-2377).
  * 46 — the upload family carries uploadSeq and uploadAck and outlives a change of link (HIL-2382).
+ * 47 — hosted agents and the leader's placement view use versioned topics with exact-session resync.
+ *      Place and Stop statuses travel as nested request replies (HIL-2375).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 46;
+    public const int VERSION = 47;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

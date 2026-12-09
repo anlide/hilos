@@ -4,13 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Cluster\StandaloneLeadership;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -126,12 +128,16 @@ final class WorkerServerDeliveryChannelOwnerBootstrapTest extends TestCase
     {
         [$server, $manager, $worker] = $this->buildServer();
         [$placement, $mesh] = $this->buildLeaderPlacement($server);
-        FakePlacementMesh::reply($placement, 'node-a', new PeerPlacementReportDTO([
-            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '1'),
-            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '2'),
-            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '3'),
-            new PeerPlacedAgentEntry(DeliveryBootstrapSingletonAgent::AGENT_TYPE, null),
-        ]));
+        FakePlacementMesh::hosted($placement, 'node-a', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '1', new PlacementId('node-a', 0, 1),
+                PlacementState::Started, workerStarted: true),
+            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '2', new PlacementId('node-a', 0, 2),
+                PlacementState::Started, workerStarted: true),
+            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '3', new PlacementId('node-a', 0, 3),
+                PlacementState::Started, workerStarted: true),
+            new PeerPlacedAgentEntry(DeliveryBootstrapSingletonAgent::AGENT_TYPE, null, new PlacementId('node-a', 0, 4),
+                PlacementState::Started, workerStarted: true),
+        ], null));
         $placement->tick(1000.0);
         $records = $placement->registry()->all();
         $revision = $placement->registry()->revision();
@@ -154,7 +160,7 @@ final class WorkerServerDeliveryChannelOwnerBootstrapTest extends TestCase
 
     /** @param string $hook Leader lifecycle request made before the former leader reports its live owners */
     #[DataProvider('deliveryBootstrapHooks')]
-    public function testDeliveryDemandWaitsForRebuildThenStartsOnlyMissingOwnersWithoutAnotherHook(string $hook): void
+    public function testDeliveryDemandWaitsForHostedFactsThenStartsOnlyMissingOwnersWithoutAnotherHook(string $hook): void
     {
         [$server, $manager, $worker] = $this->buildServer();
         [$placement] = $this->buildLeaderPlacement($server);
@@ -162,13 +168,14 @@ final class WorkerServerDeliveryChannelOwnerBootstrapTest extends TestCase
         $server->$hook();
         $server->$hook();
 
-        $this->assertSame([], $worker->frames(), 'Bootstrap must wait until every old host has reported.');
+        $this->assertSame([], $worker->frames(), 'The old host has yet to supply its hosted picture.');
         $this->assertSame([], $manager->getAgents());
         $this->assertSame([], $placement->registry()->all());
-        FakePlacementMesh::reply($placement, 'node-a', new PeerPlacementReportDTO([
-            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '1'),
-        ]));
-        $this->assertSame([], $worker->frames(), 'The report alone does not settle snapshot inheritance.');
+        FakePlacementMesh::hosted($placement, 'node-a', new HostedAgentsPicture([
+            new PeerPlacedAgentEntry(DeliveryBootstrapPoolAgent::AGENT_TYPE, '1', new PlacementId('node-a', 0, 1),
+                PlacementState::Started, workerStarted: true),
+        ], null));
+        $this->assertSame([], $worker->frames(), 'The hosted copy awaits the placement pass.');
 
         $placement->tick(1000.1);
 
@@ -379,7 +386,8 @@ final class WorkerServerDeliveryChannelOwnerBootstrapTest extends TestCase
         );
         $placement = new ClusterPlacement('node-b', $mesh, $server);
         Hilos::$cluster->registerPlacement($placement);
-        $placement->onBecameLeader(1000.0);
+        PlacementTopicsFixture::forPlacement($placement);
+        $placement->onBecameLeader(1000.0, 1);
 
         return [$placement, $mesh];
     }

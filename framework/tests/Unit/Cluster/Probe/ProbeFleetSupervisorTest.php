@@ -4,9 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Probe;
 
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Constants\TimeConstants;
 use Hilos\Cluster\ClusterContext;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementExecutor;
@@ -91,13 +92,14 @@ final class ProbeFleetSupervisorTest extends TestCase
         $executor = $this->installPlacement([self::SELF, self::PEER]);
         $placement = Hilos::$cluster?->placement();
         $this->assertNotNull($placement);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader((hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND));
         $supervisor = new ProbeFleetSupervisor();
 
         $supervisor->tick();
         $this->assertSame([], $executor->executed, 'A fresh leader first adopts what the mesh already runs');
 
-        FakePlacementMesh::reply($placement, self::PEER, new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, self::PEER, new HostedAgentsPicture([], null));
         $supervisor->tick();
         $this->assertSame([], $executor->executed, 'The final report still waits for snapshot inheritance on tick');
         $placement->setHoldWake($supervisor->noteChanged(...));

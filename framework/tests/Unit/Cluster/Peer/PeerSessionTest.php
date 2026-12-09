@@ -7,9 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerCleanup;
-use Hilos\Cluster\Peer\PeerPlacementPrefix;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
-use Hilos\Cluster\Placement\PlacementStopIndex;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionCounters;
@@ -432,7 +430,7 @@ final class PeerSessionTest extends TestCase
         }
     }
 
-    public function testSharingTheReadyStopIndexDoesNotSpendAnotherSessionsReleaseAllowance(): void
+    public function testSharingAnImmutableSpanDoesNotSpendAnotherSessionsReleaseAllowance(): void
     {
         $cleanup = new PeerCleanup();
         $size = intdiv(PeerSession::RESEND_LIMIT_BYTES, 2 * PeerCleanup::STEPS_PER_TURN);
@@ -457,33 +455,24 @@ final class PeerSessionTest extends TestCase
             $sessions[] = $session;
         }
         unset($leaf);
-        $index = new PlacementStopIndex($cleanup);
-        $empty = new PeerStopAgentDTO('reader', '2', 1, '');
-        $order = (new PeerStopAgentDTO('reader', '2', 1, str_repeat('y', $size - strlen($empty->toJson()))))->toJson();
-        for ($i = 0; $i < intdiv(PeerSession::RESEND_LIMIT_BYTES, $size); ++$i) {
-            $index->update($i, $order);
-            $index->advance();
-        }
+        $packed = PeerPayloadSpan::block(array_fill(0, $rows, $stop), $size);
         $loop = new EventLoop();
-        $prefix = new PeerPlacementPrefix($cleanup);
         try {
             $cleanup->bind($loop);
-            $loop->createReadyWork(static function () use ($sessions, $index, $prefix, $stop): void {
+            $loop->createReadyWork(static function () use ($sessions, $packed, $rows): void {
                 foreach ($sessions as $session) {
                     $session->receive(PeerSessionEnvelope::acknowledgement($session->writtenThrough()));
                     self::assertSame($session->counters()->sent, $session->counters()->acknowledged);
                 }
-                $index->appendTo($prefix);
-                for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN; ++$i) {
-                    $prefix->append($stop, PeerStopAgentDTO::MESSAGE_TYPE);
-                }
+                $later = PeerPayloadSpan::join($packed, PeerPayloadSpan::single('next'));
+                self::assertSame($rows + 1, $later->frames);
             })->markReady();
             $live = null;
             $loop->createReadyWork(static function () use ($leaves, &$live): void {
                 $live = count(array_filter($leaves, static fn (WeakReference $leaf) => $leaf->get() !== null));
             })->markReady();
             $loop->tick();
-            self::assertSame(count($leaves), $live, 'Sharing the index allocated no new window of payload');
+            self::assertSame(count($leaves), $live, 'Sharing the packed span allocated no new window of payload');
         } finally {
             $cleanup->bind(null);
             $loop->close();

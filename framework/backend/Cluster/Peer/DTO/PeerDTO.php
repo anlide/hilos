@@ -22,12 +22,11 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * the topic frames ({@see PeerTopicSnapshotDTO}, {@see PeerTopicChangeDTO})
  * carry membership entries, leadership, planned departure and the browser connection index; the consensus frames ({@see PeerRequestVoteDTO},
  * {@see PeerVoteReplyDTO}, {@see PeerHeartbeatDTO}) carry election terms; the
- * placement frames ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO},
- * {@see PeerAgentStatusDTO}, {@see PeerPlacementQueryDTO}, {@see PeerPlacementReportDTO},
- * {@see PeerPlacementViewDTO}) launch, stop, and track agents placed on a named node, the last
- * of them handing the leader's whole picture back down so any node can tell where an agent
- * runs, and the request frame ({@see PeerPlacementRequestDTO}) travels the other way, a node
- * asking the leader to place an agent somebody just addressed, and the verdict frame
+ * placement requests ({@see PeerPlaceAgentDTO}, {@see PeerStopAgentDTO}) launch and stop exact
+ * orders. Their outcomes can carry {@see PeerAgentStatusDTO} as a nested reply. The hosted-agents
+ * and placement-view topics publish each node's facts and the leader's routing picture.
+ * {@see PeerPlacementRequestDTO} asks the leader to place an agent somebody just addressed, and the verdict
+ * frame
  * ({@see PeerPlacementVerdictDTO}) is the leader's answer to that ask; the signal-forward frame
  * ({@see PeerSignalDTO}) carries one resolved signal to an agent on another node; the
  * RT replication frame ({@see PeerRtSyncStreamDTO}) carries one RT sync fact, and the snapshot of
@@ -64,6 +63,9 @@ abstract class PeerDTO extends BaseDTO
 {
     /** @var string Envelope key naming the message type */
     public const string TYPE = 'type';
+
+    /** @var string Shared key naming the authority term of a placement operation */
+    public const string FIELD_AUTHORITY_TERM = 'authorityTerm';
 
     /**
      * Returns the wire message type of this frame.
@@ -122,15 +124,12 @@ abstract class PeerDTO extends BaseDTO
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
             PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json),
             PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data, $json),
+            PeerTopicResyncDTO::MESSAGE_TYPE => PeerTopicResyncDTO::fromArray($data),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),
             PeerVoteReplyDTO::MESSAGE_TYPE => PeerVoteReplyDTO::fromArray($data),
             PeerHeartbeatDTO::MESSAGE_TYPE => PeerHeartbeatDTO::fromArray($data),
             PeerPlaceAgentDTO::MESSAGE_TYPE => PeerPlaceAgentDTO::fromArray($data),
             PeerStopAgentDTO::MESSAGE_TYPE => PeerStopAgentDTO::fromArray($data),
-            PeerAgentStatusDTO::MESSAGE_TYPE => PeerAgentStatusDTO::fromArray($data),
-            PeerPlacementQueryDTO::MESSAGE_TYPE => PeerPlacementQueryDTO::fromArray($data),
-            PeerPlacementReportDTO::MESSAGE_TYPE => PeerPlacementReportDTO::fromArray($data),
-            PeerPlacementViewDTO::MESSAGE_TYPE => PeerPlacementViewDTO::fromArray($data),
             PeerPlacementRequestDTO::MESSAGE_TYPE => PeerPlacementRequestDTO::fromArray($data),
             PeerAgentRestartDTO::MESSAGE_TYPE => PeerAgentRestartDTO::fromArray($data),
             PeerPlacementVerdictDTO::MESSAGE_TYPE => PeerPlacementVerdictDTO::fromArray($data),
@@ -184,7 +183,7 @@ abstract class PeerDTO extends BaseDTO
      */
     public static function readAuthorityTerm(array $data): int
     {
-        $term = $data[PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM] ?? null;
+        $term = $data[self::FIELD_AUTHORITY_TERM] ?? null;
         if (!is_int($term) || $term < 0) {
             throw new PeerTransportException('Peer frame has an invalid authority term');
         }

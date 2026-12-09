@@ -8,10 +8,10 @@ use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\DbSyncSink;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -24,7 +24,6 @@ use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
-use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -228,7 +227,7 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r1', ['step' => 1]);
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r2', ['step' => 2]);
         $this->send($this->fact('independent'));
-        $this->send(new PeerAgentStatusDTO(self::AGENT_TYPE, self::AGENT_INDEX, PlacementState::Started, 3, null));
+        $this->send(new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started(self::AGENT_TYPE, self::AGENT_INDEX, 3)));
         $this->network->run();
         $first->cut();
         $this->network->run();
@@ -239,9 +238,9 @@ final class PeerSessionRtStreamTest extends TestCase
 
         self::assertSame(['rt r1', 'db independent', 'rt r2'], $this->applied);
         $ordered = [
-            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE,
+            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE,
         ];
-        $control = static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO || $frame instanceof PeerAgentStatusDTO;
+        $control = static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO || $frame instanceof PeerRequestOutcomeDTO;
         self::assertSame($lost === 'a' ? [] : $ordered, $this->order($first, $control));
         self::assertSame(
             $lost === 'a' ? $ordered : [PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE],
@@ -265,7 +264,7 @@ final class PeerSessionRtStreamTest extends TestCase
         $first->hold('b');
         $this->write($stream, self::COLLECTION, 'large', $this->largeRow());
         $numbered = $sender->session->counters()->sent;
-        $this->send(new PeerAgentStatusDTO(self::AGENT_TYPE, self::AGENT_INDEX, PlacementState::Started, 3, null));
+        $this->send(new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started(self::AGENT_TYPE, self::AGENT_INDEX, 3)));
         self::assertTrue($sender->waitsInTurn($agentId), 'The status waits for its turn behind the write');
         self::assertSame($numbered, $sender->session->counters()->sent, 'A frame waiting for its turn has no session position yet');
         $this->network->run();
@@ -277,10 +276,10 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->network->run();
 
         self::assertFalse($sender->waitsInTurn($agentId));
-        $isStatus = static fn (PeerDTO $frame): bool => $frame instanceof PeerAgentStatusDTO;
+        $isStatus = static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO;
         self::assertSame([PeerRtSyncStreamDTO::MESSAGE_TYPE], $this->order($first, $isStatus), 'Only the first part went on the first connection');
         self::assertSame(
-            [...array_fill(0, 4, PeerRtSyncStreamDTO::MESSAGE_TYPE), PeerAgentStatusDTO::MESSAGE_TYPE],
+            [...array_fill(0, 4, PeerRtSyncStreamDTO::MESSAGE_TYPE), PeerRequestOutcomeDTO::MESSAGE_TYPE],
             $this->order($second, $isStatus),
             'The status goes once, right behind the final part of the write it was sent behind',
         );
@@ -361,7 +360,7 @@ final class PeerSessionRtStreamTest extends TestCase
         $numbered = $sender->session->counters()->sent;
         $this->send($this->fact('ahead'));
         $this->write($stream, self::COLLECTION, 'between', ['step' => 1]);
-        $behind = new PeerAgentStatusDTO(self::AGENT_TYPE, self::AGENT_INDEX, PlacementState::Started, 3, null);
+        $behind = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started(self::AGENT_TYPE, self::AGENT_INDEX, 3));
         $this->send($behind);
         $this->network->run();
         self::assertSame($numbered + 2, $sender->session->counters()->sent,
@@ -374,9 +373,9 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->network->run();
 
         self::assertSame(
-            [PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE],
+            [PeerDbSyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE],
             $this->order($second, static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO
-                || ($frame instanceof PeerAgentStatusDTO && $frame->toJson() === $behind->toJson())),
+                || ($frame instanceof PeerRequestOutcomeDTO && $frame->toJson() === $behind->toJson())),
             'The write goes back behind the frame numbered before it and ahead of the one numbered after it',
         );
         self::assertSame(['db ahead', 'rt between'], $this->applied);

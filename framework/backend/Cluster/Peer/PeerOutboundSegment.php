@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
-use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Core\Exception\InvalidArgumentException;
 
@@ -13,7 +12,6 @@ final class PeerOutboundSegment
 {
     /** Bytes already copied from an ordinary staged line. */
     private int $offset = 0;
-    private int $frameIndex = 0;
 
     /** End of this reservation in admission order, shared by its ordered children. */
     public int $endPosition = 0;
@@ -21,11 +19,9 @@ final class PeerOutboundSegment
     /**
      * @param string $bytes Serialized bytes not yet appended to the native buffer
      * @param int $remainingBytes Wire bytes still to materialize from this reservation
-     * @param ?PeerWriteLane $lane Writer destination, or null for a mixed turn that carries a destination per line
+     * @param ?PeerWriteLane $lane Writer destination
      * @param bool $budgeted Whether pacing or existing upload grants cover this span outside the ordinary cap
      * @param ?PeerSessionRange $range Numbered positions to acquire as the socket makes room
-     * @param ?PeerPayloadSnapshot $prefix Prepared lines on a transport without session numbering
-     * @param ?PeerMixedTurn $turn Interleaved segments to materialize when this reservation reaches the head
      */
     public function __construct(
         public string $bytes,
@@ -33,8 +29,6 @@ final class PeerOutboundSegment
         public readonly ?PeerWriteLane $lane,
         public readonly bool $budgeted,
         public readonly ?PeerSessionRange $range = null,
-        public readonly ?PeerPayloadSnapshot $prefix = null,
-        public readonly ?PeerMixedTurn $turn = null,
     ) {
     }
 
@@ -48,9 +42,6 @@ final class PeerOutboundSegment
     {
         if ($this->range !== null) {
             return $this->range->takeBytes($session, $room);
-        }
-        if ($this->prefix !== null && $this->bytes === '') {
-            $this->bytes = $this->prefix->payload($this->frameIndex++) . "\n";
         }
         $bytes = substr($this->bytes, $this->offset, $room);
         $this->offset += strlen($bytes);

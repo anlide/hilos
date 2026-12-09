@@ -7,7 +7,17 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
@@ -17,7 +27,6 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
@@ -28,11 +37,13 @@ use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
+use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\PlacementVerdictSink;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Hilos;
@@ -47,6 +58,8 @@ use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Runtime\State\Item\HilosSessionRotation;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Tests\Fixtures\TimerRegistrationFixture;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
 use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
@@ -266,11 +279,12 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertCount(0, $this->session('b', 'a')->deferredReplies);
     }
 
-    public function testPlaceReplyWithdrawalKeepsTheOrderAndItsLaterStandaloneStatus(): void
+    public function testPlaceReplyWithdrawalKeepsTheOrderAndItsLaterHostedWorkerProof(): void
     {
         $executor = new FakePlacementExecutor();
         $executor->waitsForWorker = true;
         $host = $this->placeHost($executor);
+        $this->startHostedFacts('b', 'a', $host);
         $order = new PlacementId('a', 7, 1);
         $this->sendRequest(new PeerPlaceAgentDTO('render', '9', $order));
         $this->network->run();
@@ -293,10 +307,11 @@ final class PeerRequestOutcomeTest extends TestCase
         });
         $this->network->run();
         $frames = $fresh->deliveredFrames('b');
-        $statuses = array_values(array_map(PeerDTO::fromWire(...), array_filter(
-            $frames, static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerAgentStatusDTO::MESSAGE_TYPE,
-        )));
-        self::assertEquals([PeerAgentStatusDTO::started('render', '9', 1, $order, 7, workerStarted: true)], $statuses);
+        $facts = array_values(array_filter(array_map(PeerDTO::fromWire(...), $frames),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange));
+        self::assertCount(1, $facts);
+        self::assertEquals(new PeerPlacedAgentEntry('render', '9', $order, PlacementState::Started, workerStarted: true),
+            $facts[0]->change->value);
         self::assertNotContains(PeerRequestOutcomeDTO::MESSAGE_TYPE, array_map(ScriptedPeerTransport::frameType(...), $frames));
         self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
     }
@@ -306,6 +321,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $sender = $this->network->server('a');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('afterRtWritesAnswered')->willReturnCallback(static fn (Closure $then) => $then());
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $executor = new FakePlacementExecutor();
@@ -313,6 +329,8 @@ final class PeerRequestOutcomeTest extends TestCase
         $leader = new ClusterPlacement('a', $mesh, $executor, restartSink: $sink);
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($sender, $leader);
         $host = $this->placeHost(new FakePlacementExecutor());
+        $this->startHostedFacts('a', 'b', $leader);
+        $this->startHostedFacts('b', 'a', $host);
         $this->pipe->hold('b');
         $this->network->within('a', static function () use ($leader): void {
             $leader->onBecameLeader(1000.0, 7);
@@ -320,6 +338,8 @@ final class PeerRequestOutcomeTest extends TestCase
             $leader->placeAgentOnNode('render', '9', 'a');
             $leader->restartElsewhere('render', '9', 'a', 'b');
         });
+        $this->network->run();
+        $this->network->within('a', static fn () => $leader->tick(1000.0));
         $this->network->run();
         $record = $leader->registry()->get('render:9');
         self::assertSame(PlacementState::Placing, $record?->state);
@@ -332,6 +352,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $link = $this->session('a', 'b')->link();
         self::assertNotNull($link);
         $this->network->within('a', $link->read(...));
+        $this->network->within('a', static fn () => $leader->tick(1000.0));
         self::assertTrue($leader->registry()->get('render:9')?->workerStarted);
         self::assertSame([['render', '9', 'b']], $sink->placed);
 
@@ -339,9 +360,24 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertTrue($leader->registry()->get('render:9')?->workerStarted);
         self::assertSame([['render', '9', 'b']], $sink->placed);
         self::assertSame([], $sink->notPlaced);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $this->pipe->deliveredFrames('b'));
-        $facts = [PeerRequestOutcomeDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE];
-        self::assertSame($facts, array_values(array_intersect($types, $facts)));
+        $facts = array_values(array_filter(array_map(PeerDTO::fromWire(...), $this->pipe->deliveredFrames('b')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO
+                || ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
+                    && $frame->change->value instanceof PeerPlacedAgentEntry && $frame->change->value->workerStarted)));
+        self::assertSame([PeerRequestOutcomeDTO::class, PeerTopicChangeDTO::class], array_map(
+            static fn (PeerDTO $frame): string => $frame::class, $facts,
+        ));
+    }
+
+    /** @param ClusterPlacement $placement Owner of the author picture in the linked fixture */
+    private function startHostedFacts(string $node, string $peer, ClusterPlacement $placement): void
+    {
+        $server = $this->network->server($node);
+        $this->network->within($node, function () use ($node, $peer, $placement, $server): void {
+            $server->registerHostedAgentsTopic($placement);
+            $server->startPlacementTopic($this->session($node, $peer), PeerTopicName::HostedAgents);
+        });
+        $this->network->run();
     }
 
     #[TestWith([PlacementState::Stopped, true])]
@@ -361,6 +397,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $receiver = $this->network->server('b');
         $mesh = $this->createStub(PlacementMesh::class);
         $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
         $mesh->method('request')->willReturnCallback($sender->request(...));
         $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($sender, $leader);
@@ -369,6 +406,9 @@ final class PeerRequestOutcomeTest extends TestCase
         $host = $this->placeHost(new FakePlacementExecutor(), static function (Closure $then) use (&$rtSettled): void {
             $rtSettled = $then;
         });
+        $this->startHostedFacts('a', 'b', $leader);
+        $this->startHostedFacts('b', 'a', $host);
+        $sender->registerPlacementViewTopic($leader);
         $this->network->within('a', static function () use ($leader): void {
             $leader->onBecameLeader(1000.0, 7);
             $leader->tick(1000.0);
@@ -381,9 +421,11 @@ final class PeerRequestOutcomeTest extends TestCase
         $this->receiverMs += PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS + 1;
         $this->network->within('a', static fn () => $leader->placeAgentOnNode('render', '9', 'b'));
         $pending = $leader->registry()->get('render:9');
+        self::assertNotEquals($previous->placementId, $pending->placementId);
         $capacity = $leader->registry()->capacityReleaseRevision();
         if ($independent) {
             $this->network->within('b', static fn () => $host->noteAgentStarted('render', '9', placementId: $previous->placementId));
+            $this->network->within('b', $receiver->onTick(...));
         }
         $this->network->within('a', $this->session('a', 'b')->link()->write(...));
         $this->network->within('b', $receiver->onTick(...));
@@ -411,19 +453,21 @@ final class PeerRequestOutcomeTest extends TestCase
             });
             self::assertNull($rtSettled);
             self::assertNotNull($workerSettled);
-            $this->network->within('b', $workerSettled);
-            self::assertNotNull($rtSettled);
             $this->network->within('b', $write);
             $this->network->within('a', $read);
             self::assertSame($capacity, $leader->registry()->capacityReleaseRevision());
+            $this->network->within('b', $workerSettled);
+            self::assertNotNull($rtSettled);
             $this->network->within('b', $rtSettled);
         } else {
             $this->network->within('b', static fn () =>
                 $host->noteAgentStartFailed('render', '9', 'worker unavailable', placementId: $previous->placementId));
         }
+        $this->network->within('b', $receiver->onTick(...));
         $this->network->within('b', $write);
         $this->network->within('a', $read);
         $this->network->within('a', $sender->onTick(...));
+        $this->network->within('a', static fn () => $leader->tick(1000.0));
         $result = $leader->registry()->get('render:9');
         self::assertNotNull($result);
         if ($independent && $terminal === PlacementState::Stopped) {
@@ -441,6 +485,239 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertSame($capacity + 1, $leader->registry()->capacityReleaseRevision());
         self::assertSame($result, $leader->placementSnapshot()?->records[0]);
         self::assertSame(['render:9' => 1005.0], new ReflectionProperty($leader, 'retryAt')->getValue($leader));
+    }
+
+    #[TestWith([false], 'executor refuses after publication')]
+    #[TestWith([true], 'worker reports an empty reason')]
+    public function testTheHostedFailureSettlesTheOpenPlaceAndItsRequesterOnce(bool $workerReport): void
+    {
+        $sender = $this->network->server('a');
+        $receiver = $this->network->server('b');
+        $mesh = $this->createStub(PlacementMesh::class);
+        $mesh->method('nodeCapabilities')->willReturnMap([['a', []], ['b', ['slots=10']]]);
+        $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
+        $mesh->method('request')->willReturnCallback($sender->request(...));
+        $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
+        new ReflectionProperty($leader, 'tickNow')->setValue($leader, 1000.0);
+        new ReflectionProperty(PeerServer::class, 'placement')->setValue($sender, $leader);
+        $executor = new FakePlacementExecutor();
+        $executor->waitsForWorker = $workerReport;
+        $executor->failWith = $workerReport ? null : new NoSuitableWorkerException('regular', false);
+        $host = $this->placeHost($executor);
+        $this->startHostedFacts('a', 'b', $leader);
+        $this->startHostedFacts('b', 'a', $host);
+        $sender->registerPlacementViewTopic($leader);
+        $receiver->registerPlacementViewTopic($host);
+        $this->network->within('a', function () use ($sender, $leader): void {
+            $sender->startPlacementTopic($this->session('a', 'b'), PeerTopicName::PlacementView);
+            $leader->onBecameLeader(1000.0, 7);
+            $leader->tick(1000.0);
+        });
+        $this->network->run();
+        $this->sendRequest(new PeerPlacementRequestDTO('render', '9', 7), 'a', 'b');
+        $this->network->run();
+        if ($workerReport) {
+            self::assertSame([], $this->outcomes);
+            $order = $leader->registry()->get('render:9');
+            self::assertSame(PlacementState::Placing, $order?->state);
+            $report = WorkerAgentStartFailedDTO::fromArray(new WorkerAgentStartFailedDTO('render:9', 'render', '9')->toArray());
+            $this->network->within('b', static fn () =>
+                $host->noteAgentStartFailed('render', '9', $report->reason, placementId: $order->placementId));
+            $this->network->run();
+        }
+
+        $reason = $workerReport ? $report->reason : $executor->failWith->getMessage();
+        $failed = $leader->registry()->get('render:9');
+        self::assertSame(PlacementState::Failed, $failed?->state);
+        self::assertSame($reason, $failed->reason);
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done, reply: PeerPlacementVerdictDTO::notPlaced(
+            'render', '9', PlacementState::Failed, $workerReport ? 'the node reported a failed placement' : $reason, [],
+        )->withAuthorityTerm(7))], $this->outcomes);
+        $retry = new ReflectionProperty($leader, 'retryAt');
+        self::assertSame(['render:9' => 1005.0], $retry->getValue($leader));
+
+        $this->network->within('a', static fn () => $leader->tick(1000.0));
+        $this->network->run();
+        $this->network->within('b', static fn () => $host->tick(1000.0));
+        $this->network->run();
+        self::assertSame([], $host->hostedAgentsPicture()->failures());
+        self::assertSame($failed, $leader->registry()->get('render:9'));
+        self::assertSame(['render:9' => 1005.0], $retry->getValue($leader));
+        $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $this->pipe->deliveredFrames('b')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
+                && $frame->change->agentKey() === 'render:9' || $frame instanceof PeerRequestOutcomeDTO));
+        self::assertCount(4, $frames);
+        self::assertInstanceOf(PeerPlacedAgentEntry::class, $frames[0]->change->value);
+        self::assertInstanceOf(HostedAgentFailure::class, $frames[1]->change->value);
+        self::assertEquals(PeerAgentStatusDTO::failed('render', '9', $reason, placementId: $failed->placementId, authorityTerm: 7),
+            $frames[2]->reply);
+        self::assertEquals($frames[1]->change->value->key, $frames[3]->change->value);
+    }
+
+    #[TestWith([true], 'the executor refuses to prepare the replacement')]
+    #[TestWith([false], 'the replacement is published and the executor refuses its start')]
+    public function testTheFailedReplacementRespectsThePreviousWorkersStop(bool $early): void
+    {
+        $executor = new FakePlacementExecutor();
+        $host = $this->placeHost($executor, static fn (Closure $settled) => $settled());
+        $this->startHostedFacts('b', 'a', $host);
+        $previous = new PlacementId('a', 7, 1);
+        $this->sendRequest(new PeerPlaceAgentDTO('render', '9', $previous));
+        $this->network->run();
+        self::assertCount(1, $this->outcomes);
+
+        $executor->holdStopped = true;
+        $failure = $early ? new InvalidFormatException('the worker could not accept its stop') : new NoSuitableWorkerException('regular', false);
+        if ($early) {
+            $executor->raiseAfterRevoke = $failure;
+        } else {
+            $executor->failWith = $failure;
+        }
+        $replacement = new PlacementId('a', 7, 2);
+        $this->sendRequest(new PeerPlaceAgentDTO('render', '9', $replacement));
+        $this->network->run();
+        self::assertCount(1, $executor->heldStopped);
+        self::assertSame([], $host->hostedAgentsPicture()->failures());
+        self::assertEquals($early ? $previous : $replacement,
+            $host->hostedAgentsPicture()->entriesByOrderKey()['render:9']->placementId);
+        self::assertCount($early ? 2 : 1, $this->outcomes);
+
+        $this->network->within('b', $executor->releaseStopped(...));
+        $this->network->run();
+        self::assertSame([], $host->hostedAgentsPicture()->agents);
+        $fact = new HostedAgentFailure(new HostedAgentFailureKey('render', '9', $replacement), $failure->getMessage(), 7, false);
+        self::assertEquals($early ? [] : [$fact], $host->hostedAgentsPicture()->failures());
+        self::assertCount(2, $this->outcomes);
+        self::assertEquals(PeerAgentStatusDTO::failed(
+            'render', '9', $failure->getMessage(), placementId: $replacement, authorityTerm: 7,
+        ), $this->outcomes[1]->reply);
+    }
+
+    public function testARepeatedHostedSnapshotRestoresTheLostWorkerFailureOnce(): void
+    {
+        $sender = $this->network->server('a');
+        $receiver = $this->network->server('b');
+        $mesh = $this->createStub(PlacementMesh::class);
+        $mesh->method('nodeCapabilities')->willReturn(['slots=10']);
+        $mesh->method('onlineNodeIds')->willReturn(['a', 'b']);
+        $mesh->method('request')->willReturnCallback($sender->request(...));
+        $leader = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
+        new ReflectionProperty(PeerServer::class, 'placement')->setValue($sender, $leader);
+        $host = $this->placeHost(new FakePlacementExecutor());
+        $this->startHostedFacts('a', 'b', $leader);
+        $this->startHostedFacts('b', 'a', $host);
+        $sender->registerPlacementViewTopic($leader);
+        $this->network->within('a', static function () use ($leader): void {
+            $leader->onBecameLeader(1000.0, 7);
+            $leader->tick(1000.0);
+            $leader->placeAgentOnNode('render', '9', 'b');
+        });
+        $this->network->run();
+        $order = $leader->registry()->get('render:9');
+        self::assertSame(PlacementState::Started, $order->state);
+        self::assertFalse($order->workerStarted);
+
+        $this->receiverMs += PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS + 1;
+        $this->network->within('a', static fn () => $leader->placeAgentOnNode('render', '9', 'b'));
+        self::assertNotEquals($order->placementId, $leader->registry()->get('render:9')->placementId);
+        $this->network->run();
+        self::assertEquals($order->placementId, $leader->registry()->get('render:9')->placementId);
+
+        $missed = $this->network->within('b', static fn () => $receiver->captureBroadcastDelivery(
+            static function () use ($host, $order): void {
+                $host->noteAgentStarted('render', '9', placementId: $order->placementId);
+                $host->noteAgentStartFailed('render', '9', 'worker unavailable', placementId: $order->placementId);
+            },
+        ));
+        self::assertFalse($leader->registry()->get('render:9')->workerStarted);
+        self::assertTrue($host->hostedAgentsPicture()->failures()[0]->workerStarted);
+
+        $held = $this->session('a', 'b');
+        $retry = new ReflectionProperty($leader, 'retryAt');
+        $delivery = $this->session('b', 'a')->placementTopic(PeerTopicName::HostedAgents);
+        $loop = new EventLoop();
+        $delivery->bind($loop);
+        $repair = function () use ($sender, $loop): void {
+            $this->network->within('a', static fn () => $sender->sendToNode('b', new PeerTopicResyncDTO(PeerTopicName::HostedAgents)));
+            $this->network->run();
+            $this->network->within('b', $loop->tick(...));
+            $this->network->run();
+        };
+        $repair();
+        $failed = $leader->registry()->get('render:9');
+        self::assertSame(PlacementState::Failed, $failed->state);
+        self::assertEquals($order->placementId, $failed->placementId);
+        self::assertSame('worker unavailable', $failed->reason);
+        $retryAt = $retry->getValue($leader);
+        self::assertSame(['render:9'], array_keys($retryAt));
+        $capacity = $leader->registry()->capacityReleaseRevision();
+
+        $repair();
+        $delivery->bind(null);
+        $loop->close();
+        $this->network->within('b', static function () use ($missed): void {
+            foreach ($missed as $visit) {
+                // Both delayed changes arrive after the covering snapshot.
+            }
+        });
+        $this->network->run();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertSame($failed, $leader->registry()->get('render:9'));
+        self::assertSame($retryAt, $retry->getValue($leader));
+        self::assertSame($capacity, $leader->registry()->capacityReleaseRevision());
+        $replies = array_filter(array_map(PeerDTO::fromWire(...), $this->pipe->deliveredFrames('b')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO && $frame->reply instanceof PeerAgentStatusDTO);
+        self::assertCount(1, $replies);
+        self::assertEquals($order->placementId, reset($replies)->reply->placementId);
+    }
+
+    #[TestWith([false], 'same diagnosis')]
+    #[TestWith([true], 'replacement confirms its worker')]
+    public function testTheHostedFailureWaitsForTheAuthoritativeView(bool $replaced): void
+    {
+        $sender = $this->network->server('a');
+        $receiver = $this->network->server('b');
+        $executor = new FakePlacementExecutor();
+        $executor->waitsForWorker = true;
+        $host = $this->placeHost($executor);
+        $this->startHostedFacts('b', 'a', $host);
+        $receiver->registerPlacementViewTopic($host);
+        $original = $sender->registerPlacementTopic(PeerTopicName::PlacementView, new PlacementViewPicture(null), static function (): void {});
+        $this->network->within('a', fn () => $sender->startPlacementTopic($this->session('a', 'b'), PeerTopicName::PlacementView));
+        $this->network->run();
+
+        $order = new PlacementId('a', 7, 1);
+        $this->sendRequest(new PeerPlaceAgentDTO('render', '9', $order));
+        $this->network->run();
+        self::assertSame([], $this->outcomes);
+        $this->network->within('b', static fn () => $host->noteAgentStartFailed('render', '9', 'worker unavailable', placementId: $order));
+        $this->network->run();
+        $expected = PeerAgentStatusDTO::failed('render', '9', 'worker unavailable', placementId: $order, authorityTerm: 7);
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done, reply: $expected)], $this->outcomes);
+        $failure = $host->hostedAgentsPicture()->failures()[0];
+        self::assertInstanceOf(HostedAgentFailure::class, $failure);
+        self::assertEquals($order, $failure->key->placementId);
+        $replacement = new PlacementId('a', 7, 2);
+        $waiting = new PlacementRecord('render', '9', 'a', PlacementState::Placing, placementId: $replacement);
+        $result = $replaced
+            ? new PlacementRecord('render', '9', 'a', PlacementState::Started, placementId: $replacement, workerStarted: true)
+            : new PlacementRecord('render', '9', 'b', PlacementState::Failed, 'worker unavailable', placementId: $order);
+
+        foreach ([$waiting, $result, $result] as $i => $record) {
+            $view = new PlacementView('a', [], new PlacementSnapshot('a', 7, $i + 1, [$record]));
+            $this->network->within('a', static fn () => $original->publish(new PlacementViewChange(new PlacementViewPicture($view))));
+            $this->network->run();
+            $this->network->within('b', static fn () => $host->tick(1000.0));
+            self::assertSame($i === 0 ? [$failure] : [], $host->hostedAgentsPicture()->failures());
+        }
+
+        $this->network->run();
+        $clears = array_filter(array_map(PeerDTO::fromWire(...), $this->pipe->deliveredFrames('b')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange
+                && $frame->change->value instanceof HostedAgentFailureKey);
+        self::assertCount(1, $clears);
+        self::assertEquals($failure->key, reset($clears)->change->value);
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done, reply: $expected)], $this->outcomes);
     }
 
     public function testCancelDuringPublicationQueuesOnlyTheExactStop(): void
@@ -1083,7 +1360,8 @@ final class PeerRequestOutcomeTest extends TestCase
         try {
             $this->network->within('a', function () use ($placement, $server, $loop, $held, &$proofs): void {
                 $this->observeMaster('b', 7);
-                $placement->onPlacementQuery('b', new PeerPlacementQueryDTO('rebuild', 7));
+                $placement->enableHostedStopRejoin();
+                $placement->recognizeHostedPlacementLeader('b', 7);
                 $server->attachEventLoop($loop);
                 $order = new PlacementId('b', 7, 1);
                 for ($i = 0; $i <= 2 * PeerPayloadSpan::BLOCK_FRAMES; ++$i) {
@@ -1231,7 +1509,9 @@ final class PeerRequestOutcomeTest extends TestCase
         self::assertFalse($stream->isWriting());
         self::assertSame([], $received);
         $stream->send(new RtSyncDeletedSignalData(HilosSessionRotation::RT_COLLECTION, 'second'), 'b');
-        $this->network->within('b', static fn () => $server->sendToNode('a', PeerAgentStatusDTO::started('render', '9', 1)));
+        $order = new PlacementId('a', 7, 1);
+        $status = new PeerRequestOutcomeDTO(7, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('render', '9', 1, $order, 7));
+        $this->network->within('b', static fn () => $server->sendToNode('a', $status));
         $this->network->within('a', function () use (&$received): void {
             $this->network->server('a')->request('b', new PeerPlacementRequestDTO('render', '9', 7),
                 function (PeerRequestOutcome $outcome) use (&$received): void {
@@ -1288,7 +1568,7 @@ final class PeerRequestOutcomeTest extends TestCase
         $this->network->run();
         self::assertSame(['first', 'second', DeliveryOutcome::Done], $received);
         $ordered = [
-            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerAgentStatusDTO::MESSAGE_TYPE,
+            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE,
             PeerRequestOutcomeDTO::MESSAGE_TYPE, PeerPlacementRequestDTO::MESSAGE_TYPE,
         ];
         $types = array_map(ScriptedPeerTransport::frameType(...), $this->pipe->deliveredFrames('b'));
@@ -1307,7 +1587,9 @@ final class PeerRequestOutcomeTest extends TestCase
         $server->setRtSyncStreamWake(static function (): void {});
         $stream = $held->link()->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
-        $this->network->within('a', static fn () => $server->sendToNode('b', PeerAgentStatusDTO::started('render', '9', 1)));
+        $order = new PlacementId('b', 7, 1);
+        $status = new PeerRequestOutcomeDTO(7, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('render', '9', 1, $order, 7));
+        $this->network->within('a', static fn () => $server->sendToNode('b', $status));
         $placement = $this->placement(node: 'a');
         $placement->registry()->put(new PlacementRecord('render', '9', 'host', PlacementState::Started));
         $before = $held->session->counters()->sent;

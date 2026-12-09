@@ -4,9 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
@@ -30,7 +30,7 @@ trait UploadPlacementFixture
         Hilos::$cluster->registerPlacement($placement);
         Hilos::$cluster->registerWorkerPlacement($placement);
         $this->observeMaster('leader', 1);
-        $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 1));
+        PlacementTopicsFixture::recognize($placement, 'leader', 1);
 
         return $mesh;
     }
@@ -41,7 +41,7 @@ trait UploadPlacementFixture
         $record = new PlacementRecord($agent, null, $node, PlacementState::Started,
             placementId: new PlacementId('leader', 1, $sequence), workerStarted: true);
         $snapshot = new PlacementSnapshot('leader', $term, $revision, [$record]);
-        Hilos::$cluster->placement()->onPlacementView('leader', new PeerPlacementViewDTO('leader',
+        PlacementTopicsFixture::receiveView(Hilos::$cluster->placement(), 'leader', new PlacementView('leader',
             [$node => [new PeerPlacedAgentEntry($agent, null)]], $snapshot));
     }
 }

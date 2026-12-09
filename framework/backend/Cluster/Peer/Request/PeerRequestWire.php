@@ -84,7 +84,7 @@ final readonly class PeerRequestWire
         $type = $data[PeerDTO::TYPE] ?? null;
         $hasId = array_key_exists(self::FIELD_REQUEST_ID, $data);
         $hasDeadline = array_key_exists(self::FIELD_DEADLINE_AT_MS, $data);
-        if (!$hasId && !$hasDeadline && ($type === PeerSignalDTO::MESSAGE_TYPE || $type === PeerStopAgentDTO::MESSAGE_TYPE)) {
+        if (!$hasId && !$hasDeadline && $type === PeerSignalDTO::MESSAGE_TYPE) {
             return null;
         }
         if (!self::isApplicationRequest($type) && $type !== PeerSignalDTO::MESSAGE_TYPE) {

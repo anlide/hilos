@@ -22,6 +22,17 @@ trait PlacementRequestFixture
     /** @var ?WeakMap<PeerDTO, list<Closure(PeerRequestOutcome): void>> Sender callbacks in submission order for each frame */
     private ?WeakMap $requestHandlers = null;
 
+    public bool $holdPlaceAdmission = false;
+
+    /** @var ?Closure(string, PeerDTO): void Reenters after the frame took a session position */
+    public ?Closure $whenPositioned = null;
+
+    /** @var ?Closure(Closure(): void): void Captures a Stop turn before its admission check */
+    public ?Closure $deferStopAdmission = null;
+
+    /** @var list<Closure(): void> Place request turns waiting before their admission check */
+    private array $heldPlaceAdmissions = [];
+
     /** @var list<array{string, PeerRequestOutcome}> Remote requests answered by the coordinator */
     public array $outcomes = [];
 
@@ -31,6 +42,14 @@ trait PlacementRequestFixture
     public function request(
         string $nodeId, PeerDTO $frame, Closure $onOutcome, ?Closure $mayAdmit = null, ?Closure $positionAssigned = null,
     ): void {
+        if ($this->holdPlaceAdmission && $frame instanceof PeerPlaceAgentDTO) {
+            $this->heldPlaceAdmissions[] = fn () => $this->request($nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned);
+            return;
+        }
+        if ($this->deferStopAdmission !== null && $frame instanceof PeerStopAgentDTO) {
+            ($this->deferStopAdmission)(fn () => $this->request($nodeId, $frame, $onOutcome, $mayAdmit, $positionAssigned));
+            return;
+        }
         if ($mayAdmit !== null && !$mayAdmit()) {
             $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
             return;
@@ -41,8 +60,20 @@ trait PlacementRequestFixture
         $this->requestHandlers[$frame] = $handlers;
         if ($this->sendToNode($nodeId, $frame)) {
             $positionAssigned?->__invoke();
+            $this->whenPositioned?->__invoke($nodeId, $frame);
         } elseif ($frame instanceof PeerPlaceAgentDTO) {
             $onOutcome(new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
+        }
+    }
+
+    /** Lets the fake transport take the turns it held before admission. */
+    public function releasePlaceAdmissions(): void
+    {
+        $this->holdPlaceAdmission = false;
+        $held = $this->heldPlaceAdmissions;
+        $this->heldPlaceAdmissions = [];
+        foreach ($held as $admit) {
+            $admit();
         }
     }
 
@@ -56,6 +87,13 @@ trait PlacementRequestFixture
     public function completeRequest(PeerDTO $request, PeerRequestOutcome $outcome, int $attempt = 0): void
     {
         ($this->requestHandlers[$request][$attempt])($outcome);
+    }
+
+    /** Completes the latest request for this exact Stop on the fixture's current route. */
+    public function answerStopRequest(PeerStopAgentDTO $stop): void
+    {
+        $callbacks = $this->requestHandlers[$stop] ?? [];
+        array_last($callbacks)?->__invoke(new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
     }
 
     /** Records the reply and preserves the fixture's single ordered log of status facts. */

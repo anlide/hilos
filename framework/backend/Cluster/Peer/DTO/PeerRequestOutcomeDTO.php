@@ -116,12 +116,16 @@ final class PeerRequestOutcomeDTO extends PeerDTO
             $reply = null;
             if (array_key_exists(self::FIELD_REPLY, $data)) {
                 $fields = self::requireArray($data, self::FIELD_REPLY);
-                $replyPayload = $json === null ? $fields : (json_decode($json)->{self::FIELD_REPLY} ?? $fields);
-                $replyJson = json_encode($replyPayload, JSON_PRESERVE_ZERO_FRACTION);
-                if ($replyJson === false) {
-                    throw new PeerTransportException('Cannot encode nested peer reply');
+                if (($fields[self::TYPE] ?? null) === PeerAgentStatusDTO::MESSAGE_TYPE) {
+                    $reply = PeerAgentStatusDTO::fromArray($fields);
+                } else {
+                    $replyPayload = $json === null ? $fields : (json_decode($json)->{self::FIELD_REPLY} ?? $fields);
+                    $replyJson = json_encode($replyPayload, JSON_PRESERVE_ZERO_FRACTION);
+                    if ($replyJson === false) {
+                        throw new PeerTransportException('Cannot encode nested peer reply');
+                    }
+                    $reply = PeerDTO::fromWireData($fields, $replyJson);
                 }
-                $reply = PeerDTO::fromWireData($fields, $replyJson);
             }
         } catch (InvalidFormatException $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);

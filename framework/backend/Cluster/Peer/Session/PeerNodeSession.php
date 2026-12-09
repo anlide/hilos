@@ -18,6 +18,9 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Core\Daemon\SignalDispatch;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -99,8 +102,6 @@ final class PeerNodeSession
     public int $announcedLeaves = 0;
     /** Local leaving change: null before shutdown, zero while awaiting its RT turn, then its numbered position. */
     public ?int $leavingPosition = null;
-    /** Placement finished the initial handshake on this session, including its leader's rejoin query. */
-    public bool $placementHandshakeComplete = false;
     /** Receiver's loss moment, recorded before any other end observer runs. */
     public private(set) ?float $rtReplicaLossAt = null;
     /** The master and its original worker recipients have all taken the freeze. */
@@ -148,9 +149,12 @@ final class PeerNodeSession
     private array $rtRowHolds = [];
     /** @var array<string, int> Frames naming each agent that wait for their turn behind the stream's writes, until written */
     private array $waitingInTurn = [];
+
+    /** @var array<string, PeerPlacementTopicSession> Opted-in topics keyed by name, owned by this exact session */
+    private array $placementTopics = [];
     /** Host frames queued behind RT, including frames that name no agent. */
     private int $waitingTurns = 0;
-    /** Places, stops and queries still waiting in the RT stream. */
+    /** Placement orders and dependent frames still waiting in the RT stream. */
     private int $waitingPlacementTurns = 0;
 
     /** @var array<int, PeerFrameReply> Application outcomes still waiting to take a position */
@@ -188,7 +192,66 @@ final class PeerNodeSession
                 $ended($this, $reason, $leftover);
             },
             cleanup: $cleanup,
+            onReceipt: $this->placementTopicProgress(...),
         );
+    }
+
+    /**
+     * @param PeerTopicName $topic Opted-in topic
+     * @return ?PeerPlacementTopicSession State, if this exact session has used the topic
+     */
+    public function placementTopic(PeerTopicName $topic): ?PeerPlacementTopicSession
+    {
+        return $this->placementTopics[$topic->value] ?? null;
+    }
+
+    /**
+     * @param PeerTopicName $topic Opted-in topic
+     * @param PeerPlacementTopicSession $delivery Both directions of the exact topic
+     */
+    public function storePlacementTopic(PeerTopicName $topic, PeerPlacementTopicSession $delivery): void
+    {
+        $this->placementTopics[$topic->value] = $delivery;
+    }
+
+    /** @param ?EventLoop $loop Current transport loop or null during detach */
+    public function bindPlacementTopics(?EventLoop $loop): void
+    {
+        foreach ($this->placementTopics as $delivery) {
+            $delivery->bind($loop);
+        }
+    }
+
+    /** Cues affected topics after this exact session advanced its receipt or current writer. */
+    public function placementTopicProgress(): void
+    {
+        foreach ($this->placementTopics as $delivery) {
+            $delivery->progress();
+        }
+    }
+
+    /**
+     * Withdraws the exact session's subscriptions, copies and pending turns.
+     *
+     * @throws Throwable First observer or cleanup failure after canceling both topics
+     */
+    public function retirePlacementTopics(): void
+    {
+        $topics = $this->placementTopics;
+        $this->placementTopics = [];
+        $failure = null;
+        foreach ($topics as $delivery) {
+            try {
+                $delivery->close();
+            } catch (Throwable $raised) {
+                if ($failure === null || $raised instanceof RandomException) {
+                    $failure = $raised;
+                }
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
     }
 
     /**
@@ -424,6 +487,7 @@ final class PeerNodeSession
             $this->session->detach();
             $this->link = null;
             ++$this->writerLosses;
+            $this->placementTopicProgress();
         }
     }
 
@@ -466,10 +530,19 @@ final class PeerNodeSession
      * @param list<string> $agentIds Agents named by the frame
      * @param bool $placementTurn Whether a following Stop must not overtake the frame
      * @param ?PeerFrameReply $reply Application outcome while no position owns it yet
+     * @param bool $followsPlacementTurn Whether a parked placement predecessor also holds this frame
      */
-    public function writeInTurn(Closure $write, array $agentIds = [], bool $placementTurn = false, ?PeerFrameReply $reply = null): void
-    {
-        if ($this->rtSyncStream === null) {
+    public function writeInTurn(
+        Closure $write,
+        array $agentIds = [],
+        bool $placementTurn = false,
+        ?PeerFrameReply $reply = null,
+        bool $followsPlacementTurn = false,
+    ): void {
+        $hosted = $this->placementTopic(PeerTopicName::HostedAgents);
+        $orderedPlacement = $placementTurn || $followsPlacementTurn;
+        if ($this->rtSyncStream === null && ($hosted === null
+            || (!array_any($agentIds, $hosted->holdsAgent(...)) && !($orderedPlacement && $this->waitsForPlacementTurn())))) {
             $write();
 
             return;
@@ -486,7 +559,7 @@ final class PeerNodeSession
             $replyId = ++$this->turnReplySequence;
             $this->unsentTurnReplies[$replyId] = $reply;
         }
-        $this->rtSyncStream->writeInTurn(function () use ($write, $agentIds, $placementTurn, $replyId): void {
+        $finish = function () use ($write, $agentIds, $placementTurn, $replyId): void {
             --$this->waitingTurns;
             if ($replyId !== null) {
                 unset($this->unsentTurnReplies[$replyId]);
@@ -500,7 +573,17 @@ final class PeerNodeSession
                 --$this->waitingPlacementTurns;
             }
             $write();
-        });
+        };
+        $release = $finish;
+        if ($hosted !== null && ($agentIds !== [] || $orderedPlacement)) {
+            $position = $hosted->requiredPositionFor($agentIds);
+            $release = static fn () => $hosted->writeAfterPublication($agentIds, $position, $finish, $placementTurn, $orderedPlacement);
+        }
+        if ($this->rtSyncStream === null) {
+            $release();
+        } else {
+            $this->rtSyncStream->writeInTurn($release);
+        }
     }
 
     /** @return bool Whether a file action may have to wait behind an RT operation or another host frame */
@@ -515,7 +598,8 @@ final class PeerNodeSession
      */
     public function waitsInTurn(?string $agentId): bool
     {
-        return $agentId !== null && isset($this->waitingInTurn[$agentId]);
+        return $agentId !== null && (isset($this->waitingInTurn[$agentId])
+            || ($this->placementTopic(PeerTopicName::HostedAgents)?->holdsAgent($agentId) ?? false));
     }
 
     /** @return bool Whether a place, stop or query still waits for its turn behind the stream's writes */
@@ -1031,6 +1115,7 @@ final class PeerNodeSession
         $this->identity = $link->remoteIdentity();
         $link->bindSession($this);
         $this->uploadStream?->resume();
+        $this->placementTopicProgress();
         return true;
     }
 

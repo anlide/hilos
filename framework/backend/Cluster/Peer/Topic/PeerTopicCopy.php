@@ -18,16 +18,19 @@ final class PeerTopicCopy
     public private(set) bool $fresh = false;
     public private(set) ?PeerTopicPicture $picture = null;
     private ?PeerNodeSession $session = null;
+    private int $seenVersion = 0;
 
     /**
      * @param PeerTopicName $topic Topic of the copy
      * @param string $nodeId Node that owns the picture
      * @param ?Closure(FreezeIntent): void $retainFreeze Binds accepted freeze data to its local retirement owner
+     * @param ?PeerNodeSession $recoverySession Exact source of a copy that can heal within its session
      */
     public function __construct(
         public readonly PeerTopicName $topic,
         public readonly string $nodeId,
         private readonly ?Closure $retainFreeze = null,
+        private readonly ?PeerNodeSession $recoverySession = null,
     ) {
     }
 
@@ -41,6 +44,12 @@ final class PeerTopicCopy
         if ($session->nodeId !== $this->nodeId || $snapshot->topic !== $this->topic) {
             throw new PeerTransportException('Peer topic snapshot belongs to another copy');
         }
+        if ($this->recoverySession !== null) {
+            if (!$this->acceptsRecoverySnapshot($session, $snapshot->version)) {
+                return;
+            }
+            $this->seenVersion = $snapshot->version;
+        }
         if ($snapshot->picture instanceof FreezePicture && $snapshot->picture->intent !== null) {
             ($this->retainFreeze)?->__invoke($snapshot->picture->intent);
         }
@@ -51,6 +60,17 @@ final class PeerTopicCopy
     }
 
     /**
+     * @param PeerNodeSession $session Exact source of the incoming snapshot
+     * @param int $version Complete version offered by the source
+     * @return bool Whether a recovery topic would replace its current copy
+     */
+    public function acceptsRecoverySnapshot(PeerNodeSession $session, int $version): bool
+    {
+        return $session === $this->recoverySession && $session->session->endReason() === null
+            && $version >= $this->seenVersion && $version > $this->version;
+    }
+
+    /**
      * @param PeerNodeSession $session Source session
      * @param PeerTopicChangeDTO $frame Numbered change received from the owner
      * @return ?PeerTopicChange Accepted fact for the reader to act on, or null when the copy cannot use it
@@ -58,6 +78,17 @@ final class PeerTopicCopy
      */
     public function applyChange(PeerNodeSession $session, PeerTopicChangeDTO $frame): ?PeerTopicChange
     {
+        if ($this->recoverySession !== null) {
+            if ($session !== $this->recoverySession || $session->session->endReason() !== null
+                || $frame->topic !== $this->topic || $frame->version <= $this->seenVersion) {
+                return null;
+            }
+            $this->seenVersion = $frame->version;
+            if ($frame->version !== $this->version + 1) {
+                $this->fresh = false;
+                return null;
+            }
+        }
         if (!$this->isFreshFor($session) || $this->picture === null || $frame->topic !== $this->topic || $frame->version <= $this->version) {
             return null;
         }
@@ -84,12 +115,21 @@ final class PeerTopicCopy
         return $this->fresh && $this->session === $session;
     }
 
+    /** @return bool Whether a missing version still needs a complete picture */
+    public function needsResync(): bool
+    {
+        return $this->recoverySession !== null && !$this->fresh && $this->seenVersion > $this->version;
+    }
+
     /** @param PeerNodeSession $session Session that ended */
     public function markStale(PeerNodeSession $session): void
     {
         if ($this->session === $session) {
             $this->session = null;
             $this->fresh = false;
+            if ($this->recoverySession !== null) {
+                $this->picture = null;
+            }
         }
     }
 }

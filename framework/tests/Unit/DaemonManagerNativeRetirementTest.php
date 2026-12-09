@@ -26,7 +26,10 @@ use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
 use Hilos\ProtectedMode\ProtectedModeSyncScheduler;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Cluster\Peer\PeerCleanup;
@@ -140,11 +143,12 @@ final class DaemonManagerNativeRetirementTest extends TestCase
                 }
             }
             $server = array_find($this->servers, static fn ($owner) => $owner instanceof PeerServer);
-            $prefix = $server->newPlacementPrefix();
-            $prefix->append((new PeerPlacementQueryDTO('retired', 0))->toJson(), PeerPlacementQueryDTO::MESSAGE_TYPE);
-            $snapshot = $prefix->span();
-            $block = WeakReference::create(new ReflectionProperty($snapshot, 'root')->getValue($snapshot));
-            unset($prefix);
+            $resync = new PeerTopicResyncDTO(PeerTopicName::HostedAgents);
+            $span = PeerPayloadSpan::single($resync->toJson(), $resync->getType());
+            $cleanup = new ReflectionProperty(PeerServer::class, 'peerCleanup')->getValue($server);
+            $snapshot = new PeerPayloadSnapshot($span, $cleanup);
+            $block = WeakReference::create($span);
+            unset($span);
             $input = WeakReference::create(new ReflectionProperty(PeerLink::class, 'inputChunks')->getValue($writer));
             $append = new ReflectionMethod(PeerLink::class, 'appendReadBytes');
             for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN * 2; ++$i) {

@@ -13,11 +13,9 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
-use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
-use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
@@ -25,8 +23,9 @@ use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameOutcome;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
-use Hilos\Cluster\Placement\PlacementStopIndex;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerPayloadBlocks;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnd;
@@ -369,7 +368,7 @@ final class PeerSessionWaitTest extends TestCase
     /** @param bool $prepared Whether the placement owner indexed the Stops before the cut */
     #[TestWith([false])]
     #[TestWith([true])]
-    public function testOnlyTheValidatedNumberedPlacementTurnSurvivesACut(bool $prepared): void
+    public function testOnlyNumberedValidatedFramesSurviveACut(bool $packed): void
     {
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
@@ -378,26 +377,24 @@ final class PeerSessionWaitTest extends TestCase
         $pipe->cut();
         $this->network->run();
         $before = $held->session->counters()->sent;
-        $broken = $this->fact('unencodable', INF);
-        self::assertFalse($server->sendToNode('b', $broken));
-        $badPrefix = $server->newPlacementPrefix();
-        $badPrefix->append($broken->toJson(), $broken->getType());
-        foreach ([[$this->fact('valid'), $broken], $badPrefix] as $prefix) {
-            self::assertFalse($server->sendToNode('b', new PeerPlacementQueryDTO('bad-prefix', 1, $prefix)));
-        }
-        self::assertSame($before, $held->session->counters()->sent);
-        $stops = [new PeerStopAgentDTO('reader', 'one', 1, 'one'), new PeerStopAgentDTO('reader', 'two', 1, 'two')];
+        self::assertFalse($server->sendToNode('b', $this->fact('unencodable', INF)));
         $ping = new PeerPingDTO('link-local');
-        if ($prepared) {
-            $prefix = $server->newPlacementPrefix();
-            foreach ($stops as $stop) {
-                $prefix->append($stop->toJson(), $stop->getType());
+        self::assertFalse($server->sendToNode('b', $ping));
+        self::assertSame($before, $held->session->counters()->sent);
+
+        $resync = new PeerTopicResyncDTO(PeerTopicName::PlacementView);
+        $frames = [$this->fact('first'), $this->fact('second'), $resync];
+        if ($packed) {
+            $blocks = new PeerPayloadBlocks();
+            foreach ($frames as $frame) {
+                $blocks->append($frame->toJson(), $frame->getType());
             }
+            self::assertSame(PeerSendAdmission::Accepted, $held->session->sendSpan($blocks->freeze()));
         } else {
-            $prefix = [$stops[0], $ping, $stops[1]];
+            foreach ($frames as $frame) {
+                self::assertTrue($server->sendToNode('b', $frame));
+            }
         }
-        $query = new PeerPlacementQueryDTO('after-stops', 1, $prefix);
-        self::assertTrue($server->sendToNode('b', $query));
         self::assertSame($before + 3, $held->session->counters()->sent);
         $redial = $this->network->link('a', 'b');
         $this->network->run();
@@ -405,15 +402,15 @@ final class PeerSessionWaitTest extends TestCase
         foreach ($redial->deliveredFrames('a') as $line) {
             self::assertNotSame($ping->toJson(), $line);
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerStopAgentDTO || $frame instanceof PeerPlacementQueryDTO) {
+            if ($frame instanceof PeerDbSyncDTO || $frame instanceof PeerTopicResyncDTO) {
                 $replay[] = [json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE], $frame->toJson()];
             }
         }
-        self::assertSame([[$before + 1, $stops[0]->toJson()], [$before + 2, $stops[1]->toJson()], [$before + 3, $query->toJson()]], $replay);
+        self::assertSame([[$before + 1, $frames[0]->toJson()], [$before + 2, $frames[1]->toJson()], [$before + 3, $resync->toJson()]], $replay);
     }
 
     /**
-     * @param bool $pastBoundary Whether a Stop overflows before the main query gets a position
+     * @param bool $pastBoundary Whether another numbered frame takes the overflow position before the last frame
      * @param bool $pageOutcome Whether the boundary position is an addressed browser completion
      */
     #[TestWith([false])]
@@ -439,11 +436,6 @@ final class PeerSessionWaitTest extends TestCase
             self::assertSame(DeliveryOutcome::NotDelivered, $frame->outcome);
             $outcomes[] = [$frame->sequence, $frame->frameType];
         });
-        $prefix = $server->newPlacementPrefix();
-        if ($pastBoundary) {
-            $stop = new PeerStopAgentDTO('reader', null, 1, 'final');
-            $prefix->append($stop->toJson(), $stop->getType());
-        }
         $unwritten = [];
         if ($pageOutcome) {
             $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
@@ -456,13 +448,20 @@ final class PeerSessionWaitTest extends TestCase
                 $server->sendPageOutcomeToClientNode('b', 'tab', $signal, null, $reply, static fn (): bool => true));
             self::assertSame([], $unwritten);
         } else {
-            self::assertSame(!$pastBoundary, $server->sendToNode('b', new PeerPlacementQueryDTO('main', 1, $prefix)));
+            $resync = new PeerTopicResyncDTO(PeerTopicName::PlacementView);
+            $span = PeerPayloadSpan::single($resync->toJson(), $resync->getType());
+            if ($pastBoundary) {
+                $fact = $this->fact('overflow');
+                $span = PeerPayloadSpan::join(PeerPayloadSpan::single($fact->toJson(), $fact->getType()), $span);
+            }
+            self::assertSame($pastBoundary ? PeerSendAdmission::Refused : PeerSendAdmission::RetainedOnOverflow,
+                $held->session->sendSpan($span));
         }
         self::assertSame($before + 3, $held->session->counters()->sent);
         self::assertFalse($server->sendToNode('b', $this->fact('after-end')));
         $this->network->run();
         $boundaryType = $pageOutcome ? PeerClientSignalDTO::MESSAGE_TYPE
-            : ($pastBoundary ? PeerStopAgentDTO::MESSAGE_TYPE : PeerPlacementQueryDTO::MESSAGE_TYPE);
+            : ($pastBoundary ? PeerDbSyncDTO::MESSAGE_TYPE : PeerTopicResyncDTO::MESSAGE_TYPE);
         self::assertSame([
             [$before + 1, PeerDbSyncDTO::MESSAGE_TYPE], [$before + 2, PeerDbSyncDTO::MESSAGE_TYPE],
             [$before + 3, $boundaryType],
@@ -506,7 +505,7 @@ final class PeerSessionWaitTest extends TestCase
         self::assertSame($before + ($restart ? 0 : 1), $current->session->counters()->sent);
     }
 
-    /** @param bool $prepared Whether placement prepared the prefix before the query was sent */
+    /** @param bool $prepared Whether the old suffix was admitted as a packed span */
     #[TestWith([false])]
     #[TestWith([true])]
     public function testFreshWriterRunsBetweenPortionsOfTheOldSuffix(bool $prepared): void
@@ -522,27 +521,20 @@ final class PeerSessionWaitTest extends TestCase
         $pipe->hold('a');
 
         $types = [];
-        $prefix = $prepared ? $server->newPlacementPrefix() : [new PeerPingDTO('unnumbered')];
-        for ($i = 0; $i < PeerPayloadSpan::BLOCK_FRAMES * 2 + 1; ++$i) {
-            $frame = $i % 2 === 0 ? new PeerStopAgentDTO('reader', (string)$i, 1, (string)$i) : $this->fact((string)$i);
+        $blocks = new PeerPayloadBlocks();
+        $old->link()->sendFrame(new PeerPingDTO('unnumbered'));
+        for ($i = 0; $i < PeerPayloadSpan::BLOCK_FRAMES * 2 + 2; ++$i) {
+            $frame = $i % 2 === 0 ? new PeerTopicResyncDTO(PeerTopicName::HostedAgents) : $this->fact((string)$i);
             $types[] = $frame->getType();
             if ($prepared) {
-                $prefix->append($frame->toJson(), $frame->getType());
+                $blocks->append($frame->toJson(), $frame->getType());
             } else {
-                $prefix[] = $frame;
+                self::assertTrue($this->network->within('a', fn () => $server->sendToNode('b', $frame)));
             }
         }
         if ($prepared) {
-            $stops = new PlacementStopIndex(new PeerCleanup());
-            $stop = new PeerStopAgentDTO('reader', 'indexed', 1, 'last-stop');
-            $stops->update(1, $stop->toJson());
-            $stops->advance();
-            $stops->appendTo($prefix);
-            $types[] = $stop->getType();
+            self::assertSame(PeerSendAdmission::Accepted, $old->session->sendSpan($blocks->freeze()));
         }
-        $query = new PeerPlacementQueryDTO('suffix', 1, $prefix);
-        $types[] = $query->getType();
-        self::assertTrue($this->network->within('a', fn () => $server->sendToNode('b', $query)));
         $old->link()->write();
         $written = $old->session->writtenThrough();
         self::assertGreaterThan($ack, $written);

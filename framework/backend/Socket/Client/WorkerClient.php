@@ -1002,9 +1002,20 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         $this->workerServer->refuseAgentRecovery($agentId);
-        $recovery = $this->workerServer->reportPlacementStartFailure($agentId, $placementId, $dto->reason);
-        if ($this->agentManager->getAgent($agentId) === $agent) {
-            $this->agentManager->handleAgentStartFailed($dto, $recovery);
+        $settlePlacement = null;
+        try {
+            $recovery = $this->workerServer->reportPlacementStartFailure($agentId, $placementId, $dto->reason,
+                static function (Closure $settle) use (&$settlePlacement): void {
+                    $settlePlacement = $settle;
+                },
+            );
+            if ($this->agentManager->getAgent($agentId) === $agent) {
+                $this->agentManager->handleAgentStartFailed($dto, $recovery);
+            }
+        } finally {
+            if ($settlePlacement !== null) {
+                $this->agentManager->afterStreamedWrites($settlePlacement);
+            }
         }
         Hilos::$cluster?->protectedModeEntryGate()?->dispatchReady();
     }

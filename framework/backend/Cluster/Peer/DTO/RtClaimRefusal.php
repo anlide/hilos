@@ -18,7 +18,7 @@ final class RtClaimRefusal extends BaseDTO
     public const string FIELD_STATE_IDS = 'stateIds';
     public const string FIELD_HOLDER_NODE_ID = 'holderNodeId';
     public const string FIELD_HOLDER_AGENT_ID = 'holderAgentId';
-    public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
+    public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
 
     /** @var list<string> Rows over which the claim lost, in their original order */
     public array $stateIds {

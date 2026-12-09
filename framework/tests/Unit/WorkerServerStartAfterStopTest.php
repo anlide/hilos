@@ -4,6 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
@@ -14,9 +24,6 @@ use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\Topic\MembershipLeadership;
@@ -661,6 +668,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $worker->reportStop();
         $server->disconnectWorker(self::ORIGINAL_WORKER);
         $mesh->sent = [];
+        $before = count($this->hostedChanges($placement, 'leader'));
 
         $this->lift($server);
         $server->rosterStepPublic();
@@ -668,14 +676,13 @@ final class WorkerServerStartAfterStopTest extends TestCase
 
         self::assertFalse($manager->hasAgent(self::AGENT_TYPE));
         self::assertNull($placement->localPlacementId(self::AGENT_TYPE));
-        self::assertCount(1, $mesh->sent);
-        [$leader, $failed] = $mesh->sent[0];
-        self::assertSame('leader', $leader);
-        self::assertInstanceOf(PeerAgentStatusDTO::class, $failed);
-        self::assertSame(PlacementState::Failed, $failed->state);
-        self::assertNull($failed->workerId);
-        self::assertSame([], $failed->refusals);
-        self::assertTrue($id->equals($failed->placementId));
+        self::assertSame([], $mesh->sent);
+        $changes = array_slice($this->hostedChanges($placement, 'leader'), $before);
+        self::assertCount(1, $changes);
+        $failed = $changes[0]->value;
+        self::assertInstanceOf(HostedAgentFailure::class, $failed);
+        self::assertTrue($id->equals($failed->key->placementId));
+        self::assertStringContainsString('No suitable regular worker available', $failed->reason);
         self::assertSame(7, $failed->authorityTerm);
         self::assertSame($id, $placement->placementRecovery(self::AGENT_TYPE)?->origin);
     }
@@ -685,7 +692,10 @@ final class WorkerServerStartAfterStopTest extends TestCase
         [$server, $manager, $worker, $placement, $mesh, $id] = $this->managedAgent();
         self::assertFalse($mesh->sent[0][1]->workerStarted, 'The early worker address is provisional');
         $worker->reportStarted();
-        self::assertTrue($mesh->sent[1][1]->workerStarted);
+        $started = array_last($this->hostedChanges($placement, 'leader'))->value;
+        self::assertInstanceOf(PeerPlacedAgentEntry::class, $started);
+        self::assertTrue($started->workerStarted);
+        self::assertTrue($id->equals($started->placementId));
 
         $this->close($server);
         $server->rosterStepPublic();
@@ -700,20 +710,22 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $worker->reportFailure('old link');
         self::assertSame($replacement, $manager->getAgent(self::AGENT_TYPE)?->getWorkerClient());
         self::assertSame([], $mesh->sent);
-        $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('during-replay', 7));
-        self::assertSame(PlacementState::Placing, $mesh->sent[0][1]->agents[0]->state);
-        self::assertFalse($mesh->sent[0][1]->agents[0]->workerStarted);
+        $report = $this->firstHostedPicture($placement, 'observer');
+        self::assertSame(PlacementState::Placing, $report->agents[0]->state);
+        self::assertFalse($report->agents[0]->workerStarted);
 
         $sink = new StartAfterStopTestStartSink();
         $manager->registerAgentStartSink($sink);
         $replacement->reportFailure('source did not arrive');
         $replacement->reportFailure('duplicate failure');
-        self::assertCount(2, $mesh->sent);
-        $failed = $mesh->sent[1][1];
-        self::assertSame(PlacementState::Failed, $failed->state);
-        self::assertSame('source did not arrive', $failed->error);
+        self::assertSame([], $mesh->sent);
+        $changes = $this->hostedChanges($placement, 'observer');
+        self::assertCount(1, $changes);
+        $failed = $changes[0]->value;
+        self::assertInstanceOf(HostedAgentFailure::class, $failed);
+        self::assertSame('source did not arrive', $failed->reason);
         self::assertSame([$id], $sink->failedRecoveryOrders);
-        self::assertTrue($id->equals($failed->placementId));
+        self::assertTrue($id->equals($failed->key->placementId));
         self::assertNull($placement->localPlacementId(self::AGENT_TYPE));
     }
 
@@ -731,17 +743,15 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertNull($placement->localPlacementId(self::AGENT_TYPE));
         self::assertSame([], $mesh->sent);
 
+        $before = $this->hostedChanges($placement, 'leader');
+        self::assertSame([], array_filter($before, static fn (HostedAgentsChange $change): bool => $change->value instanceof HostedAgentRemoval));
         $this->settleOldWrite();
-        self::assertCount(1, $mesh->sent);
-        [$leader, $stopped] = $mesh->sent[0];
-        self::assertSame('leader', $leader);
-        self::assertInstanceOf(PeerAgentStatusDTO::class, $stopped);
-        self::assertSame(PlacementState::Stopped, $stopped->state);
-        self::assertSame($order->term, $stopped->authorityTerm);
-        self::assertTrue($order->equals($stopped->placementId));
-        self::assertNull($stopped->stopId);
+        $published = array_slice($this->hostedChanges($placement, 'leader'), count($before));
+        self::assertCount(1, $published);
+        self::assertEquals(new HostedAgentRemoval(self::AGENT_TYPE, null, $order), $published[0]->value);
         $worker->reportStarted();
-        self::assertCount(1, $mesh->sent);
+        self::assertSame([...$before, ...$published], $this->hostedChanges($placement, 'leader'));
+        self::assertSame([], $mesh->sent);
     }
 
     public function testRevokingAFrozenPolicyOrderCancelsItsReplayWithoutFailure(): void
@@ -799,12 +809,12 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertSame([self::AGENT_TYPE], $worker->startedAgentTypes);
 
         $this->observeMaster('successor', 8);
-        $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('query-in-new-term', 8));
+        PlacementTopicsFixture::recognize($placement, 'successor', 8);
         self::assertSame([], $mesh->sent);
         $mesh->releaseRtWritesAnswered();
         self::assertSame([], $mesh->sent);
         $placement->tick(1000.0);
-        self::assertEquals([['successor', new PeerPlacementReportDTO([], queryId: 'query-in-new-term')]], $mesh->sent);
+        self::assertEquals(new HostedAgentsPicture([], null), $this->firstHostedPicture($placement, 'successor'));
     }
 
     public function testConfirmedTerminalViewRevokesReplayBeforeTheStopArrives(): void
@@ -818,7 +828,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertTrue($server->isAgentAwaitingStopReport(self::AGENT_TYPE));
 
         $terminal = new PlacementRecord(self::AGENT_TYPE, null, 'follower', PlacementState::Stopped, placementId: $order);
-        $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [$terminal])));
+        PlacementTopicsFixture::receiveView($placement, 'leader',
+            new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, [$terminal])));
         $mesh->sent = [];
         $worker->reportStop();
         $server->advancePublic();
@@ -837,10 +848,11 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $recovery = $placement->placementRecovery(self::AGENT_TYPE);
         self::assertNotNull($recovery);
         $this->observeMaster('successor', 8);
-        $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('takeover', 8));
+        PlacementTopicsFixture::recognize($placement, 'successor', 8);
         $new = new PlacementId('successor', 8, 1);
+        $agents = ['other' => [new PeerPlacedAgentEntry(self::AGENT_TYPE, null)]];
         $next = new PlacementRecord(self::AGENT_TYPE, null, 'other', $state, placementId: $new);
-        $placement->onPlacementView('successor', new PeerPlacementViewDTO('successor', [],
+        PlacementTopicsFixture::receiveView($placement, 'successor', new PlacementView('successor', $agents,
             new PlacementSnapshot('successor', 8, 1, [$next])));
         self::assertFalse($placement->isLocalPlacementCurrent(self::AGENT_TYPE, $order));
         $this->lift($server);
@@ -853,7 +865,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertNull($placement->startedPlacementRecovery(self::AGENT_TYPE, $recovery));
 
         $proof = new PlacementRecord(self::AGENT_TYPE, null, 'other', PlacementState::Started, placementId: $new, workerStarted: true);
-        $placement->onPlacementView('successor', new PeerPlacementViewDTO('successor', [],
+        PlacementTopicsFixture::receiveView($placement, 'successor', new PlacementView('successor', $agents,
             new PlacementSnapshot('successor', 8, 2, [$proof])));
         self::assertSame(AgentLocationKind::Node, $placement->startedPlacementRecovery(self::AGENT_TYPE, $recovery)?->kind);
     }
@@ -869,7 +881,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         [$server, $manager, $worker, $placement, $mesh, $order] = $this->managedAgent();
         $earlier = new PlacementId('leader', 6, $order->sequence);
         $record = new PlacementRecord(self::AGENT_TYPE, null, null, PlacementState::Stopped, placementId: $earlier);
-        $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [$record])));
+        PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, [$record])));
         $worker->reportStarted();
 
         $this->close($server);
@@ -877,9 +889,9 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $placement->onPlacementRelease('leader', 1000.0);
         $mesh->sent = [];
         $this->observeMaster('successor', 8);
-        $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('rebuild', 8));
-        $report = $mesh->sent[0][1];
-        self::assertInstanceOf(PeerPlacementReportDTO::class, $report);
+        PlacementTopicsFixture::recognize($placement, 'successor', 8);
+        self::assertSame([], $mesh->sent);
+        $report = $this->firstHostedPicture($placement, 'successor');
         self::assertTrue($order->equals($report->agents[0]->placementId));
         self::assertSame(PlacementState::Placing, $report->agents[0]->state);
 
@@ -889,11 +901,11 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $server->advancePublic();
         $worker->reportStarted();
         self::assertTrue($manager->isAgentStarted(self::AGENT_TYPE));
-        $started = array_last($mesh->sent)[1];
-        self::assertInstanceOf(PeerAgentStatusDTO::class, $started);
+        $started = array_last($this->hostedChanges($placement, 'successor'))->value;
+        self::assertInstanceOf(PeerPlacedAgentEntry::class, $started);
         self::assertTrue($started->workerStarted);
         self::assertTrue($order->equals($started->placementId));
-        self::assertSame(8, $started->authorityTerm);
+        self::assertSame(PlacementState::Started, $started->state);
     }
 
     /** @param bool $waitForWorker Whether the next replay waits for a worker instead of its earlier stop report */
@@ -974,7 +986,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertSame([], $mesh->sent);
         $mesh->holdRtWritesAnswered = true;
         $this->observeMaster('successor', 8);
-        $placement->onPlacementQuery('successor', new PeerPlacementQueryDTO('query-in-new-term', 8));
+        PlacementTopicsFixture::recognize($placement, 'successor', 8);
         self::assertNull($placement->startedPlacementRecovery(self::AGENT_TYPE, $recovery));
         self::assertTrue($worker->awaitsStopReport(self::AGENT_TYPE));
         if (!$freeze) {
@@ -985,11 +997,11 @@ final class WorkerServerStartAfterStopTest extends TestCase
             $mesh->releaseRtWritesAnswered();
             self::assertSame([], $mesh->sent);
             $placement->tick(1000.0);
-            self::assertEquals([['successor', new PeerPlacementReportDTO([], queryId: 'query-in-new-term')]], $mesh->sent);
+            self::assertEquals(new HostedAgentsPicture([], null), $this->firstHostedPicture($placement, 'successor'));
         } else {
-            self::assertInstanceOf(PeerPlacementReportDTO::class, $mesh->sent[0][1] ?? null);
-            self::assertSame(PlacementState::Placing, $mesh->sent[0][1]->agents[0]->state);
-            self::assertFalse($mesh->sent[0][1]->agents[0]->workerStarted);
+            $picture = $this->firstHostedPicture($placement, 'successor');
+            self::assertSame(PlacementState::Placing, $picture->agents[0]->state);
+            self::assertFalse($picture->agents[0]->workerStarted);
             self::assertTrue($order->equals($placement->localPlacementId(self::AGENT_TYPE)));
         }
     }
@@ -1018,7 +1030,7 @@ final class WorkerServerStartAfterStopTest extends TestCase
         self::assertTrue(new ReflectionMethod($server, 'rtClaimRefusesStart')->invoke($server, self::AGENT_TYPE, null));
         $stop = new PeerStopAgentDTO(self::AGENT_TYPE, null, 7, 'exact-stop', $order);
         $mesh->receiveStopRequest($placement, 'leader', $stop);
-        $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('after-stop', 7));
+        PlacementTopicsFixture::recognize($placement, 'leader', 7);
         self::assertSame([], $mesh->sent);
         $worker->reportStop();
         self::assertFalse($manager->hasAgent(self::AGENT_TYPE));
@@ -1028,10 +1040,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $mesh->releaseRtWritesAnswered();
         self::assertEquals([['leader', $stop->stoppedStatus()]], $mesh->sent);
         $placement->tick(1000.0);
-        self::assertEquals([
-            ['leader', $stop->stoppedStatus()],
-            ['leader', new PeerPlacementReportDTO([], queryId: 'after-stop')],
-        ], $mesh->sent);
+        self::assertEquals([['leader', $stop->stoppedStatus()]], $mesh->sent);
+        self::assertEquals(new HostedAgentsPicture([], null), $this->firstHostedPicture($placement, 'observer'));
     }
 
     public function testLateWorkerFailureAfterAuthorityReleaseKeepsTheOriginalRecovery(): void
@@ -1106,10 +1116,37 @@ final class WorkerServerStartAfterStopTest extends TestCase
         $this->lift($server);
         $server->rosterStepPublic();
         self::assertCount(3, $worker->startedAgentTypes, 'The failed worker no longer owes a stop report');
+        $before = count($this->hostedChanges($placement, 'leader'));
         $worker->reportStarted();
-        self::assertCount(1, $mesh->sent);
-        self::assertTrue($mesh->sent[0][1]->workerStarted);
-        self::assertTrue($order->equals($mesh->sent[0][1]->placementId));
+        self::assertSame([], $mesh->sent);
+        $published = array_slice($this->hostedChanges($placement, 'leader'), $before);
+        self::assertCount(1, $published);
+        $entry = $published[0]->value;
+        self::assertInstanceOf(PeerPlacedAgentEntry::class, $entry);
+        self::assertTrue($entry->workerStarted);
+        self::assertTrue($order->equals($entry->placementId));
+    }
+
+    /** @return list<HostedAgentsChange> Hosted deltas retained for this recipient's exact session */
+    private function hostedChanges(ClusterPlacement $placement, string $node): array
+    {
+        $changes = [];
+        foreach (PlacementTopicsFixture::forPlacement($placement)->frames($node) as $frame) {
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof HostedAgentsChange) {
+                $changes[] = $frame->change;
+            }
+        }
+        return $changes;
+    }
+
+    /** @return HostedAgentsPicture First version delivered to a new recipient */
+    private function firstHostedPicture(ClusterPlacement $placement, string $node): HostedAgentsPicture
+    {
+        $frames = PlacementTopicsFixture::forPlacement($placement)->subscribe($node);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0] ?? null);
+        self::assertSame(PeerTopicName::HostedAgents, $frames[0]->topic);
+        self::assertInstanceOf(HostedAgentsPicture::class, $frames[0]->picture);
+        return $frames[0]->picture;
     }
 
     /** @return array{StartAfterStopTestWorkerServer, StartAfterStopTestAgentManagerDaemon, StartAfterStopTestWorkerClient,
@@ -1123,6 +1160,8 @@ final class WorkerServerStartAfterStopTest extends TestCase
         Hilos::$cluster->registerLeadership(new MembershipLeadership());
         $this->observeMaster('leader', 7);
         Hilos::$cluster->registerPlacement($placement);
+        $topics = new PlacementTopicsFixture('follower', $placement, rejoinStops: true);
+        $topics->subscribe('leader');
         $this->mountProtectedMode();
         $id = new PlacementId('leader', 7, 1);
         $mesh->receivePlaceRequest($placement, 'leader', new PeerPlaceAgentDTO(self::AGENT_TYPE, null, $id));

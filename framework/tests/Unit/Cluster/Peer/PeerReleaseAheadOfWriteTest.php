@@ -15,17 +15,17 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementId;
@@ -33,6 +33,7 @@ use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
@@ -102,9 +103,9 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         self::assertSame([['render', '1']], $this->executor->executed);
         $this->holdWriteCredit();
         $place = new PeerPlaceAgentDTO('render', '2', new PlacementId('l', 1, 2));
-        $query = new PeerPlacementQueryDTO('late', 1);
+        $stop = new PeerStopAgentDTO('render', '1', 1, 'late', $first->placementId);
         $this->send($place);
-        $this->send($query);
+        $this->send($stop);
         $beforeLoss = count($this->hostPipe->deliveredFrames('l'));
         $this->voterPipe->cut();
         $this->network->run();
@@ -123,9 +124,9 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $this->hostPipe->release('h');
         $this->network->run();
         self::assertFalse($this->hostSession->rtSyncStream()->isWriting());
-        self::assertEquals([$first, $place, $query], $this->placementCommands());
+        self::assertEquals([$first, $place, $stop], $this->placementCommands());
         self::assertSame([['render', '1']], $this->executor->executed);
-        self::assertSame([], $this->queryReports());
+        self::assertSame([], $this->executor->revoked);
     }
 
     public function testTheHostedCopyFencesBeforeTheNextLeaderPlacesItAtThirteenSeconds(): void
@@ -136,9 +137,19 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $original = $this->masterPlacement('l', new NativePlacementExecutor());
         $nextExecutor = new NativePlacementExecutor();
         $successor = $this->masterPlacement('v', $nextExecutor);
-        $this->network->link('v', 'n');
         $toHost = $this->network->link('v', 'h');
-        $this->network->run();
+        $repairLoop = new EventLoop();
+        $author = $this->session('h', 'l')->placementTopic(PeerTopicName::HostedAgents);
+        try {
+            $author->bind($repairLoop);
+            $this->network->run();
+            $this->network->within('h', $repairLoop->tick(...));
+            $this->network->run();
+        } finally {
+            $author->bind(null);
+            $repairLoop->close();
+        }
+        self::assertNotNull($this->session('l', 'h')->placementTopic(PeerTopicName::HostedAgents)?->freshPicture());
         $this->electLeader();
         $this->network->within('l', function () use ($original): void {
             $this->leader->tick($this->now);
@@ -146,12 +157,18 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
             $original->placeAgentOnNode('render', '1', 'h');
         });
         $this->network->run();
-        $this->network->within('l', fn () => $original->tick($this->now));
+        $this->network->within('l', function () use ($original): void {
+            $original->tick($this->now);
+            $original->tick($this->now);
+        });
         $this->network->run();
+        $this->network->within('v', fn () => $successor->tick($this->now));
         self::assertSame([['render', '1']], $this->executor->executed);
         $copy = $successor->placementSnapshot()?->records[0];
         self::assertSame('h', $copy?->nodeId);
         self::assertSame(PlacementState::Started, $copy->state);
+        $this->network->link('v', 'n');
+        $this->network->run();
 
         // Separate the majority (V, N) from L and H while keeping L's write to H connected.
         $this->holdWriteCredit(10);
@@ -227,13 +244,13 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         self::assertFalse($this->hostSession->rtSyncStream()->isWriting());
     }
 
-    public function testQueryPassesAnOpenWriteUntilThereIsAPlaceToFollow(): void
+    public function testStopPassesAnOpenWriteUntilThereIsAPlaceToFollow(): void
     {
         $this->electLeader();
         $this->holdWriteCredit();
-        $early = new PeerPlacementQueryDTO('before-place', 1);
+        $early = new PeerStopAgentDTO('render', '2', 1, 'before-place');
         $place = new PeerPlaceAgentDTO('render', '1', new PlacementId('l', 1, 1));
-        $late = new PeerPlacementQueryDTO('after-place', 1);
+        $late = new PeerStopAgentDTO('render', '1', 1, 'after-place', $place->placementId);
         $this->send($early);
         $this->send($place);
         $this->send($late);
@@ -244,11 +261,8 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $this->network->run();
         self::assertFalse($this->hostSession->waitsForPlacementTurn());
         self::assertEquals([$early, $place, $late], $this->placementCommands());
-        $reports = $this->queryReports();
-        self::assertSame(['before-place', 'after-place'], array_column($reports, 'queryId'));
-        self::assertSame([], $reports[0]->agents);
-        self::assertCount(1, $reports[1]->agents);
-        self::assertEquals($place->placementId, $reports[1]->agents[0]->placementId);
+        self::assertSame([['render', '1']], $this->executor->executed);
+        self::assertContains(['render', '1'], $this->executor->revoked);
     }
 
     /** @param bool $place Whether the waiting frame also orders placement */
@@ -258,7 +272,9 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
     {
         $this->electLeader();
         $this->holdWriteCredit();
-        $waiting = $place ? new PeerPlaceAgentDTO('render', '1', new PlacementId('l', 1, 1)) : PeerAgentStatusDTO::started('render', '1', 1);
+        $waiting = $place
+            ? new PeerPlaceAgentDTO('render', '1', new PlacementId('l', 1, 1))
+            : new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('render', '1', 1));
         $ordered = [];
         $write = function (PeerDTO $frame, string $label) use (&$ordered): void {
             $this->hostSession->writer()->sendPackedFrame($frame, $frame->toJson(),
@@ -291,7 +307,8 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $claims = [];
         foreach (array_slice($this->hostPipe->deliveredFrames('l'), $from) as $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerTopicChangeDTO && $frame->change->value instanceof MembershipLeadershipClaim) {
+            if ($frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Membership
+                && $frame->change->value instanceof MembershipLeadershipClaim) {
                 $claims[] = $frame->change->value;
             }
         }
@@ -344,6 +361,15 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
             $placement = new ClusterPlacement($node, $server, $executor);
             new ReflectionProperty($server, 'placement')->setValue($server, $placement);
             Hilos::$cluster->registerPlacement($placement);
+            $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+            $server->registerPlacementViewTopic($placement);
+            foreach ($server->activeLinkSnapshot() as $link) {
+                $held = $link->nodeSession();
+                $placement->openHostedStopSession($held);
+                $server->startPlacementTopic($held, PeerTopicName::HostedAgents);
+                $server->startPlacementTopic($held, PeerTopicName::PlacementView);
+                $link->sendFrame(new PeerTopicResyncDTO(PeerTopicName::HostedAgents));
+            }
             $observer = $this->createStub(MembershipObserver::class);
             $observer->method('onNodeLeft')->willReturnCallback(fn (ClusterNode $lost) => $placement->noteNodeOffline($lost->nodeId, $this->now));
             Hilos::$cluster->registerMembershipObserver($observer);
@@ -393,24 +419,17 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
     /** @param PeerDTO $frame Command for the host */
     private function send(PeerDTO $frame): void
     {
-        if ($frame instanceof PeerPlaceAgentDTO) {
+        if ($frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO) {
             $this->network->within('l', fn () => $this->network->server('l')->request('h', $frame, static function (): void {}));
             return;
         }
         self::assertTrue($this->network->within('l', fn () => $this->network->server('l')->sendToNode('h', $frame)));
     }
 
-    /** @return list<PeerPlaceAgentDTO|PeerPlacementQueryDTO> Placement commands delivered to H */
+    /** @return list<PeerPlaceAgentDTO|PeerStopAgentDTO> Placement commands delivered to H */
     private function placementCommands(): array
     {
         return array_values(array_filter(array_map(PeerDTO::fromWire(...), $this->hostPipe->deliveredFrames('l')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerPlacementQueryDTO));
-    }
-
-    /** @return list<PeerPlacementReportDTO> Answers actually returned by H */
-    private function queryReports(): array
-    {
-        return array_values(array_filter(array_map(PeerDTO::fromWire(...), $this->hostPipe->deliveredFrames('h')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementReportDTO && $frame->queryId !== null));
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO));
     }
 }

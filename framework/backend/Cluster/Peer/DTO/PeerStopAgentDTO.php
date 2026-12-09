@@ -30,7 +30,7 @@ final class PeerStopAgentDTO extends PeerDTO
     /** @var string Payload key: agent index */
     public const string FIELD_AGENT_INDEX = 'agentIndex';
 
-    public const string FIELD_AUTHORITY_TERM = PeerPlacementQueryDTO::FIELD_AUTHORITY_TERM;
+    public const string FIELD_AUTHORITY_TERM = PeerDTO::FIELD_AUTHORITY_TERM;
 
     public const string FIELD_STOP_ID = 'stopId';
 

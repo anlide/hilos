@@ -33,6 +33,18 @@ final class PlacementSelection
     /** @var ?Closure(): bool Exact Stop and target slots observed before the next port */
     public ?Closure $continuation = null;
 
+    /** Latest known order before installing an unsubmitted reservation. */
+    public ?PlacementId $previousHostedOrder = null;
+
+    /** Registry basis to restore if the hosted admission check holds a peer order. */
+    public ?PlacementRecord $previousHostedRecord = null;
+
+    /** @var ?Closure(): bool Live demand that must still own the next Place */
+    public ?Closure $hostedDemand = null;
+
+    /** @var ?Closure(): void Re-enters placement at the demand's guarded entry point */
+    public ?Closure $resumeHostedPlacement = null;
+
     /** Operator move that owns the named and fallback selections. */
     public ?PlacementRestartIntent $restart = null;
 

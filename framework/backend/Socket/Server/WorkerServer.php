@@ -3547,7 +3547,9 @@ abstract class WorkerServer extends AbstractServer implements
     {
         if ($this->acceptsPlacementStartReport($agentId, $placementId)) {
             $agent = $this->parseAgentId($agentId);
-            Hilos::$cluster?->placement()?->noteAgentStarted($agent->type, $agent->index, placementId: $placementId);
+            Hilos::$cluster?->placement()?->noteAgentStarted(
+                $agent->type, $agent->index, placementId: $placementId, afterWrites: $this->agentManager->afterStreamedWrites(...),
+            );
         }
     }
 
@@ -3557,13 +3559,18 @@ abstract class WorkerServer extends AbstractServer implements
      * @param string $agentId Agent that was starting
      * @param ?PlacementId $placementId Managed order, if any
      * @param string $reason Reason supplied by the wait or worker
+     * @param ?Closure(Closure): void $afterWrites Schedules the hosting fact and exact outcome after cleanup and local writes
      * @return ?PlacementRecovery Live replay obligation captured before forgetting the hosted order
      * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      */
-    public function reportPlacementStartFailure(string $agentId, ?PlacementId $placementId, string $reason): ?PlacementRecovery
-    {
+    public function reportPlacementStartFailure(
+        string $agentId,
+        ?PlacementId $placementId,
+        string $reason,
+        ?Closure $afterWrites = null,
+    ): ?PlacementRecovery {
         $placement = Hilos::$cluster?->placement();
         if ($placementId === null || !$placementId->equals($placement?->localPlacementId($agentId))) {
             return null;
@@ -3572,11 +3579,11 @@ abstract class WorkerServer extends AbstractServer implements
         $agent = $this->parseAgentId($agentId);
         if ($this->rtClaimRefusesStart($agent->type, $agent->index)) {
             $placement->cancelPlacementRecovery($agentId);
-            $placement->discardLocalStart($agentId, $placementId);
+            $placement->discardLocalStart($agentId, $placementId, $afterWrites);
             return null;
         }
         if (!$placement->isLocalPlacementCurrent($agentId, $placementId)) {
-            $placement->discardLocalStart($agentId, $placementId);
+            $placement->discardLocalStart($agentId, $placementId, $afterWrites);
             return $placement->placementRecovery($agentId);
         }
         if ($this->protectedModeRefusesStart($agent->type, $agent->index)) {
@@ -3584,7 +3591,7 @@ abstract class WorkerServer extends AbstractServer implements
         }
 
         $recovery = $placement->placementRecovery($agentId);
-        $placement->noteAgentStartFailed($agent->type, $agent->index, $reason, placementId: $placementId);
+        $placement->noteAgentStartFailed($agent->type, $agent->index, $reason, placementId: $placementId, afterWrites: $afterWrites);
 
         return $recovery;
     }

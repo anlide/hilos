@@ -1,0 +1,1078 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Tests\Unit\Cluster\Peer;
+
+use Closure;
+use Generator;
+use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\MembershipObserver;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
+use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\PeerCleanup;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsCover;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\MembershipTopic;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopic;
+use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\PeerTopicPicture;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Cluster\Peer\Topic\PlacementViewChange;
+use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
+use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\HostedStopRemovals;
+use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Placement\PlacementSnapshot;
+use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Hilos;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Tests\Unit\Cluster\Placement\FakePlacementExecutor;
+use Hilos\Tests\Unit\Cluster\Placement\FakePlacementMesh;
+use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
+
+final class PeerPlacementTopicTest extends TestCase
+{
+    use PeerResendWindowScenario;
+
+    private const PeerTopicName HOSTED = PeerTopicName::HostedAgents;
+    private const PeerTopicName VIEW = PeerTopicName::PlacementView;
+
+    private ScriptedPeerNetwork $network;
+
+    /** @var array<string, EventLoop> Manually advanced transport loops */
+    private array $loops = [];
+
+    /** @var array<string, array<string, list<array{PeerNodeSession, int, ?PeerTopicPicture}>>> Committed observations */
+    private array $observed = [];
+
+    protected function setUp(): void
+    {
+        $this->network = new ScriptedPeerNetwork();
+        foreach (['a', 'b'] as $node) {
+            $this->network->addNode($node);
+            $this->attachLoop($node);
+        }
+    }
+
+    protected function tearDown(): void
+    {
+        foreach ($this->loops as $node => $loop) {
+            $this->network->server($node)->detachEventLoop();
+            $loop->close();
+        }
+        $this->network->close();
+    }
+
+    #[TestWith([false], 'refused at once')]
+    #[TestWith([true], 'refused at the RT turn')]
+    public function testTheLastRemovalRepairsOnTheSameWriterBeforeDependentControls(bool $behindRt): void
+    {
+        $pipe = $this->connect();
+        $mesh = new FakePlacementMesh(['a' => ['slots=10']], linked: ['b']);
+        $placement = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
+        $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('b', 1, 1));
+        $this->network->within('a', static fn () => $mesh->receivePlaceRequest($placement, 'b', $place));
+        $reader = new PeerPlacedAgentEntry($place->agentType, $place->agentIndex, $place->placementId, PlacementState::Started);
+        $this->network->server('a')->registerHostedAgentsTopic($placement, static function (): void {});
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->network->run();
+        $a = $this->session('a', 'b');
+        $b = $this->session('b', 'a');
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::once())->method('deliverSignalToAgent')->willReturnCallback(function () use ($b): void {
+            self::assertSame([], $this->fresh('b', $b, self::HOSTED)->agents);
+        });
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $writer = $a->writer();
+        $last = $a->session->counters()->sent;
+        $pipe->hold('a');
+        $stream = null;
+        if ($behindRt) {
+            $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
+            $stream = $a->rtSyncStream();
+            $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        } else {
+            $this->fillPhysicalQueue($writer);
+        }
+
+        $key = PeerLink::orderAgentId($reader->agentType, $reader->agentIndex);
+        $mesh->holdRtWritesAnswered = true;
+        $stop = static fn () => $placement->noteAgentStopped($reader->agentType, $reader->agentIndex);
+        $publication = $this->network->within('a', fn () => $this->network->server('a')->captureBroadcastDelivery($stop));
+        if (!$behindRt) {
+            $this->deliverPublications($publication);
+        }
+        self::assertCount(1, $mesh->heldRtWritesAnswered);
+        self::assertSame([], $placement->hostedAgentsPicture()->agents);
+        self::assertTrue($a->placementTopic(self::HOSTED)->holdsAgent($key));
+        self::assertSame($last, $a->session->counters()->sent);
+        if ($behindRt) {
+            $this->fillPhysicalQueue($writer);
+        }
+        $this->request('a', 'b', new PeerStopAgentDTO($reader->agentType, $reader->agentIndex, 1, 'stop-after-removal'));
+        $this->request('a', 'b', new PeerAgentRestartDTO('after-stop', 'a', 'unrelated', null, null, false));
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('after-removal'), new SignalData(), [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value],
+        );
+        self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendSignalToNode(
+            'b', $reader->agentType, $reader->agentIndex, $signal,
+        )));
+        if ($stream !== null) {
+            $this->deliverPublications($publication);
+            $this->network->within('a', $stream->releaseWaiting(...));
+        }
+        self::assertSame($last, $a->session->counters()->sent, 'The failed removal and dependent stop have no positions');
+        self::assertEquals([$reader], $this->fresh('b', $b, self::HOSTED)->agents);
+
+        $this->network->within('a', $writer->write(...));
+        if (!$behindRt) {
+            // The readiness event got through, but another independent batch used the freed slots.
+            $this->fillPhysicalQueue($writer);
+        }
+        $this->tick('a');
+        self::assertSame($last, $a->session->counters()->sent, 'A refused or still marked retry cannot give the stop its position');
+
+        $pipe->release('a');
+        $this->network->run();
+        if ($stream !== null) {
+            $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
+        }
+        $this->tick('a');
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+
+        self::assertSame($writer, $a->writer());
+        self::assertSame($b, $this->session('b', 'a'));
+        self::assertSame([], $this->fresh('b', $b, self::HOSTED)->agents);
+        self::assertFalse($a->placementTopic(self::HOSTED)->holdsAgent($key));
+        self::assertSame([1, 2], array_column($this->observations('b', self::HOSTED), 1));
+        $numbered = $this->numberedAfter($pipe, 'a', $last);
+        self::assertSame(
+            [PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerStopAgentDTO::MESSAGE_TYPE, PeerAgentRestartDTO::MESSAGE_TYPE],
+            array_column($numbered, PeerDTO::TYPE),
+        );
+        self::assertSame([$last + 1, $last + 2, $last + 3], array_column($numbered, PeerSessionWire::FIELD_SEQUENCE));
+        self::assertSame([], $this->framesOf($pipe, 'b', PeerTopicResyncDTO::MESSAGE_TYPE));
+        if ($behindRt) {
+            $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames('a'));
+            $rt = array_search(PeerRtSyncStreamDTO::MESSAGE_TYPE, $types, true);
+            self::assertIsInt($rt);
+            self::assertLessThan(array_key_last(array_filter($types, static fn (?string $type): bool =>
+                $type === PeerTopicSnapshotDTO::MESSAGE_TYPE)), $rt);
+        }
+    }
+
+    public function testTheSameVersionRepairFencesOnlyAddressesKnownByThatSession(): void
+    {
+        $pipe = $this->connect();
+        $reader = new PeerPlacedAgentEntry('reader', '5');
+        $this->hosted('a', [$reader]);
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->network->run();
+        $session = $this->session('a', 'b');
+        $last = $session->session->counters()->sent;
+        $topic = $session->placementTopic(self::HOSTED);
+        $key = PeerLink::orderAgentId($reader->agentType, $reader->agentIndex);
+
+        $this->network->within('a', $topic->requestSnapshot(...));
+        self::assertTrue($topic->holdsAgent($key));
+        self::assertFalse($topic->holdsAgent(PeerLink::orderAgentId('other', null)));
+        $this->request('a', 'b', new PeerStopAgentDTO($reader->agentType, $reader->agentIndex, 1, 'stop-after-repair'));
+        self::assertSame($last, $session->session->counters()->sent);
+
+        $this->tick('a');
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+        self::assertSame(
+            [PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerStopAgentDTO::MESSAGE_TYPE],
+            array_column($this->numberedAfter($pipe, 'a', $last), PeerDTO::TYPE),
+        );
+        self::assertFalse($topic->holdsAgent($key));
+    }
+
+    #[TestWith([false], 'gap after a fresh copy')]
+    #[TestWith([true], 'gap before the first fresh copy')]
+    public function testAGapRetriesTheRequestAndHealsWithoutANewPublication(bool $beforeFirst): void
+    {
+        $pipe = $this->connect();
+        $publisher = $this->view('a', $this->viewPicture('a', 1));
+        if (!$beforeFirst) {
+            $this->view('b');
+            $this->start('b', 'a', self::VIEW);
+        }
+        $this->start('a', 'b', self::VIEW);
+        $this->network->run();
+        if ($beforeFirst) {
+            $this->view('b');
+        }
+
+        $latest = $this->viewPicture('a', 3);
+        $walk = $this->holdViewPublications($publisher, $latest);
+        $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::VIEW, 3, new PlacementViewChange($latest)));
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::VIEW, 2, $this->viewPicture('a', 2)));
+        $this->network->run();
+        $a = $this->session('a', 'b');
+        $b = $this->session('b', 'a');
+        $writer = $b->writer();
+        self::assertNull($this->fresh('b', $b, self::VIEW));
+        self::assertSame($beforeFirst ? [] : [1, 1], array_column($this->observations('b', self::VIEW), 1));
+
+        $this->fillPhysicalQueue($writer);
+        $last = $b->session->counters()->sent;
+        $this->tick('b');
+        self::assertSame($last, $b->session->counters()->sent, 'The first recovery request acquired no position');
+        $repairPipe = $pipe;
+        if ($beforeFirst) {
+            $this->network->run();
+        } else {
+            $pipe->cut();
+            $this->network->run();
+            $repairPipe = $this->connect();
+            self::assertSame($b, $this->session('b', 'a'));
+            self::assertNotSame($writer, $b->writer());
+        }
+        $this->tick('b');
+        self::assertSame($last + 1, $b->session->counters()->sent);
+        if ($beforeFirst) {
+            $this->fillPhysicalQueue($a->writer());
+            $this->deliverPublications($walk);
+            $this->network->within('a', $a->writer()->write(...));
+            $this->tick('a');
+        }
+        $this->network->within('b', $b->writer()->write(...));
+        $this->network->within('a', $a->writer()->read(...));
+        $requests = array_values(array_filter($repairPipe->deliveredFrames('b'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerTopicResyncDTO::MESSAGE_TYPE));
+        self::assertCount(1, $requests);
+        $duplicate = $requests[0] . "\n";
+        self::assertSame(strlen($duplicate), $repairPipe->endFor('b')->write($duplicate));
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+        $this->tick('b');
+
+        self::assertEquals($latest, $this->fresh('b', $b, self::VIEW));
+        self::assertSame($beforeFirst ? [3] : [1, 1, 3], array_column($this->observations('b', self::VIEW), 1));
+        self::assertSame($a, $this->session('a', 'b'));
+        self::assertSame($last + 1, $b->session->counters()->sent);
+        if (!$beforeFirst) {
+            $this->deliverPublications($walk);
+        }
+        $this->network->run();
+        $versions = $this->snapshotVersions($pipe, 'a', self::VIEW);
+        if ($repairPipe !== $pipe) {
+            $versions = [...$versions, ...$this->snapshotVersions($repairPipe, 'a', self::VIEW)];
+        }
+        self::assertSame([1, 2, 3], $versions, 'A queued sufficient snapshot also satisfies the request');
+
+        if (!$beforeFirst) {
+            $this->assertStandaloneReceiptMakesARequestRunnable($repairPipe);
+        }
+    }
+
+    public function testAChangeWhileTheRepairIsBeingPreparedFollowsItsSnapshot(): void
+    {
+        $pipe = $this->connect();
+        $entry = new PeerPlacedAgentEntry('reader', null);
+        $replacement = new PeerPlacedAgentEntry('replacement', null);
+        $publisher = null;
+        $publisher = $this->hosted('a', [$entry], static function (PeerNodeSession $held, PeerTopicSnapshotDTO $frame) use (
+            &$publisher, $replacement,
+        ): array {
+            if ($frame->version === 2) {
+                $publisher->publish(new HostedAgentsChange($replacement), [PeerLink::orderAgentId($replacement->agentType, null)]);
+            }
+            return $frame->picture->entriesByOrderKey();
+        });
+        $this->hosted('b');
+        $this->start('a', 'b', self::HOSTED);
+        $this->network->run();
+        $a = $this->session('a', 'b');
+        $b = $this->session('b', 'a');
+        $this->fillPhysicalQueue($a->writer());
+        $this->network->within('a', static fn () => $publisher->publish(
+            new HostedAgentsChange(new HostedAgentRemoval($entry->agentType, null, null)), [PeerLink::orderAgentId($entry->agentType, null)],
+        ));
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+
+        self::assertSame([1, 2, 3], array_column($this->observations('b', self::HOSTED), 1));
+        self::assertEquals([[$entry], [], [$replacement]], array_column(array_column($this->observations('b', self::HOSTED), 2), 'agents'));
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, 2, new HostedAgentsPicture([$entry], null)));
+        $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, 3, new HostedAgentsPicture([$replacement], null)));
+        $this->network->run();
+        self::assertSame([1, 2, 3], array_column($this->observations('b', self::HOSTED), 1));
+
+        $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
+        $stream = $a->rtSyncStream();
+        $positions = $a->session->counters()->sent;
+        $this->network->within('a', static function () use ($publisher, $stream, $entry, $replacement): void {
+            $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+            $publisher->publish(new HostedAgentsChange(new HostedAgentRemoval($replacement->agentType, null, null)));
+            $publisher->publish(new HostedAgentsChange($entry));
+        });
+        self::assertSame($positions, $a->session->counters()->sent);
+        $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
+        $this->network->run();
+        $this->tick('a');
+        $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
+        $this->network->run();
+        $deltas = array_filter(
+            $this->framesOf($pipe, 'a', PeerTopicChangeDTO::MESSAGE_TYPE),
+            static fn (array $header): bool => $header[PeerTopicChangeDTO::FIELD_TOPIC] === self::HOSTED->value,
+        );
+        self::assertSame([4, 5], array_column($deltas, PeerTopicChangeDTO::FIELD_VERSION));
+
+        $retired = $b->placementTopic(self::HOSTED);
+        $pipe->cut();
+        $this->network->run();
+        $this->network->outlast('b', 'a');
+        $this->network->within('a', static fn () =>
+            $publisher->publish(new HostedAgentsChange(new HostedAgentRemoval($entry->agentType, null, null))));
+        $newPipe = $this->connect();
+        $fresh = $this->session('b', 'a');
+        self::assertNotSame($b, $fresh);
+        $retired->receive(new PeerTopicSnapshotDTO(self::HOSTED, 7, new HostedAgentsPicture([$entry], null)));
+        $retired->progress();
+        $this->tick('b');
+
+        self::assertNull($this->fresh('b', $b, self::HOSTED));
+        self::assertSame([], $this->fresh('b', $fresh, self::HOSTED)->agents);
+        self::assertSame([1, 2, 3, 4, 5, 5, 6], array_column($this->observations('b', self::HOSTED), 1));
+        self::assertSame([], $this->framesOf($newPipe, 'b', PeerTopicResyncDTO::MESSAGE_TYPE));
+    }
+
+    public function testReplacementWritersReplayNumberedFactsAndRepairBothDirections(): void
+    {
+        $pipe = $this->connect();
+        $first = new PeerPlacedAgentEntry('first', null);
+        $later = new PeerPlacedAgentEntry('later', null);
+        $hosted = $this->hosted('a', [$first]);
+        $this->hosted('b');
+        $view = $this->view('b', $this->viewPicture('b', 1));
+        $this->view('a');
+        $this->start('a', 'b', self::HOSTED);
+        $this->start('b', 'a', self::VIEW);
+        $this->network->run();
+        $a = $this->session('a', 'b');
+        $b = $this->session('b', 'a');
+        $oldA = $a->writer();
+        $oldB = $b->writer();
+        $last = $a->session->counters()->sent;
+        $pipe->hold('a');
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange($later)));
+        $this->network->within('a', $oldA->write(...));
+        self::assertSame($last + 1, $a->session->writtenThrough());
+
+        $this->fillPhysicalQueue($oldA);
+        $this->fillPhysicalQueue($oldB);
+        $this->network->within('a', static fn () => $hosted->publish(new HostedAgentsChange(new HostedAgentRemoval($first->agentType, null, null))));
+        $this->network->within('b', fn () => $view->publish(new PlacementViewChange($this->viewPicture('b', 2))));
+        self::assertSame($last + 1, $a->session->counters()->sent);
+        self::assertEquals([$first], $this->fresh('b', $b, self::HOSTED)->agents);
+        self::assertEquals($this->viewPicture('b', 1), $this->fresh('a', $a, self::VIEW));
+
+        $pipe->cut();
+        $this->network->run();
+        $replacement = $this->connect();
+        $this->tick('a');
+        $this->tick('b');
+        $this->network->run();
+
+        self::assertSame($a, $this->session('a', 'b'));
+        self::assertSame($b, $this->session('b', 'a'));
+        self::assertNotSame($oldA, $a->writer());
+        self::assertNotSame($oldB, $b->writer());
+        self::assertEquals([$later], $this->fresh('b', $b, self::HOSTED)->agents);
+        self::assertEquals($this->viewPicture('b', 2), $this->fresh('a', $a, self::VIEW));
+        $replay = $this->framesOf($replacement, 'a', PeerTopicChangeDTO::MESSAGE_TYPE);
+        self::assertSame([$last + 1], array_column($replay, PeerSessionWire::FIELD_SEQUENCE));
+        self::assertSame([2], array_column($replay, PeerTopicChangeDTO::FIELD_VERSION));
+
+        $replacement->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $this->network->outlast('b', 'a');
+        $fresh = $this->connect();
+        $freshA = $this->session('a', 'b');
+        $firstPosition = $freshA->session->counters()->sent;
+        $this->fillPhysicalQueue($freshA->writer());
+        $this->start('a', 'b', self::HOSTED);
+        self::assertSame($firstPosition, $freshA->session->counters()->sent, 'The first snapshot acquired no position');
+        $this->start('b', 'a', self::VIEW);
+        $this->network->run();
+        $this->tick('a');
+        $this->network->run();
+        self::assertNotSame($a, $this->session('a', 'b'));
+        self::assertNotSame($b, $this->session('b', 'a'));
+        self::assertSame([3], $this->snapshotVersions($fresh, 'a', self::HOSTED));
+        self::assertSame([2], $this->snapshotVersions($fresh, 'b', self::VIEW));
+    }
+
+    #[TestWith([false], 'the retained copy is current')]
+    #[TestWith([true], 'a gap withdrew the retained copy')]
+    public function testTheReturningWriterRestoresOnlyAUsableHostedCopy(bool $stale): void
+    {
+        $mesh = new FakePlacementMesh(['b' => ['slots=10']], linked: ['b'], online: ['a', 'b']);
+        $placement = new ClusterPlacement('a', $mesh, new FakePlacementExecutor());
+        $observer = $this->createMock(MembershipObserver::class);
+        $observer->method('onNodeJoined')->willReturnCallback(static fn (ClusterNode $node) => $placement->noteNodeOnline($node->nodeId, 1000.2));
+        $observer->method('onNodeLeft')->willReturnCallback(static fn (ClusterNode $node) => $placement->noteNodeOffline($node->nodeId, 1000.1));
+        $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($observer));
+        $this->network->server('a')->registerHostedAgentsTopic($placement, rejoinStops: true);
+        $running = new PeerPlacedAgentEntry('render', '9', new PlacementId('a', 1, 1), PlacementState::Started, workerStarted: true);
+        $this->hosted('b', [$running]);
+        $this->network->within('a', static fn () => $placement->onBecameLeader(1000.0, 1));
+        $this->network->link('b', 'a');
+        $this->network->run();
+        $this->network->within('a', static fn () => $placement->tick(1000.0));
+        $held = $this->session('a', 'b');
+        $writer = $held->writer();
+        self::assertEquals($running->placementId, $this->network->within('a', static fn () => $placement->confirmedWorkerOrder('render:9', 'b')));
+        $server = $this->network->server('b');
+        $membership = new ReflectionProperty($server, 'membershipTopic')->getValue($server);
+        self::assertInstanceOf(MembershipTopic::class, $membership);
+        $this->network->within('b', static fn () => $membership->publishLeaving(null));
+        $this->network->run();
+        self::assertTrue($held->announcedLeave);
+        self::assertNull($this->network->within('a', static fn () => $placement->confirmedWorkerOrder('render:9', 'b')));
+        self::assertNull($this->network->within('a', static fn () => $placement->placeAgentOnBestNode('render', '10')));
+        self::assertSame([], $mesh->sent);
+
+        if ($stale) {
+            $this->sendFrame('b', 'a', new PeerTopicChangeDTO(self::HOSTED, 3, new HostedAgentsChange($running)));
+            $this->network->run();
+            self::assertNull($held->placementTopic(self::HOSTED)->freshPicture());
+        }
+        $replacement = $this->connect();
+        $this->network->within('a', static fn () => $placement->tick(1000.2));
+
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertNotSame($writer, $held->writer());
+        self::assertFalse($held->announcedLeave);
+        self::assertSame([], $this->snapshotVersions($replacement, 'b', self::HOSTED));
+        $routableOrder = $this->network->within('a', static fn () => $placement->confirmedWorkerOrder('render:9', 'b'));
+        self::assertEquals($stale ? null : $running->placementId, $routableOrder);
+        if ($stale) {
+            self::assertSame([], $mesh->sent);
+        } else {
+            self::assertCount(1, $mesh->sent);
+            self::assertInstanceOf(PeerPlaceAgentDTO::class, $mesh->sent[0][1]);
+            self::assertSame('10', $mesh->sent[0][1]->agentIndex);
+        }
+    }
+
+    #[TestWith([null, false], 'writer replacement after the replay')]
+    #[TestWith([PlacementState::Placing, false], 'the current assignment starts while RT holds the replay')]
+    #[TestWith([PlacementState::Started, false], 'the current worker confirms while RT holds the replay')]
+    #[TestWith([null, true], 'the hosted copy needs repair while RT holds the replay')]
+    public function testTheStrayStopGetsNewRequestCoordinatesOnlyOnANewSession(?PlacementState $beforeConfirmation, bool $gap): void
+    {
+        $nowMs = 100000;
+        $this->network->addNode('c', requestNowMs: static function () use (&$nowMs): int {
+            return $nowMs;
+        });
+        $this->attachLoop('c');
+        $server = $this->network->server('c');
+        $placement = new ClusterPlacement('c', $server, new FakePlacementExecutor());
+        $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+        $this->network->within('c', static fn () => $placement->onBecameLeader(1000.0, 1));
+        $current = new PeerPlacedAgentEntry('render', '9', new PlacementId('c', 1, 2), PlacementState::Started, workerStarted: true);
+        $stray = new PeerPlacedAgentEntry('render', '9', new PlacementId('c', 1, 1), PlacementState::Started, workerStarted: true);
+        $starting = $beforeConfirmation === null ? $current : new PeerPlacedAgentEntry('render', '9', $current->placementId, $beforeConfirmation);
+        $currentPublisher = $this->hosted('a', [$starting]);
+        $publisher = $this->hosted('b', [$stray]);
+        $this->network->link('a', 'c');
+        $this->network->run();
+        $this->network->within('c', static fn () => $placement->tick(1000.0));
+
+        $first = $this->network->link('c', 'b');
+        $this->network->run();
+        $old = $this->session('c', 'b');
+        $first->hold('b');
+        $this->network->within('c', static fn () => $placement->tick(1000.1));
+        $this->network->run();
+        $original = $this->framesOf($first, 'c', PeerStopAgentDTO::MESSAGE_TYPE);
+        self::assertCount(1, $original);
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('c', 'b');
+        $this->network->outlast('b', 'c');
+
+        ++$nowMs;
+        $fresh = $this->network->link('c', 'b');
+        $this->network->run();
+        $held = $this->session('c', 'b');
+        self::assertNotSame($old, $held);
+        $writer = $held->writer();
+        $stream = null;
+        if ($beforeConfirmation !== null || $gap) {
+            $server->setRtSyncStreamWake(static function (): void {});
+            $stream = $held->rtSyncStream();
+            $this->network->within('c', static function () use ($stream, $server): void {
+                $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'c');
+                $server->request('b', new PeerPlaceAgentDTO('render', '10', new PlacementId('c', 1, 3)), static function (): void {});
+            });
+        }
+        $this->network->within('c', static fn () => $placement->tick(1000.2));
+        $this->network->run();
+        if ($stream !== null) {
+            self::assertSame([], $this->framesOf($fresh, 'c', PeerStopAgentDTO::MESSAGE_TYPE));
+            if ($beforeConfirmation !== null) {
+                $this->network->within('a', static fn () => $currentPublisher->publish(new HostedAgentsChange($current)));
+                $this->tick('a');
+                $this->network->run();
+                $this->network->within('c', static fn () => $placement->tick(1000.2));
+                self::assertTrue($placement->registry()->get('render:9')?->workerStarted);
+            }
+
+            if ($gap) {
+                $version = $held->placementTopic(self::HOSTED)->copyVersion() + 2;
+                $this->sendFrame('b', 'c', new PeerTopicChangeDTO(self::HOSTED, $version, new HostedAgentsChange($stray)));
+                $this->network->run();
+                self::assertNull($this->fresh('c', $held, self::HOSTED));
+            }
+            $this->network->within('c', $stream->releaseWaiting(...));
+            $this->network->run();
+            if ($gap) {
+                self::assertSame([], $this->framesOf($fresh, 'c', PeerStopAgentDTO::MESSAGE_TYPE));
+                $this->tick('c');
+                $this->sendFrame('b', 'c', new PeerTopicSnapshotDTO(self::HOSTED, $version, new HostedAgentsPicture([$stray], null)));
+                $this->network->run();
+                $this->network->within('c', static fn () => $placement->tick(1000.2));
+                $this->network->run();
+            }
+        }
+        $replay = $this->framesOf($fresh, 'c', PeerStopAgentDTO::MESSAGE_TYPE);
+        self::assertCount(1, $replay);
+        self::assertSame($original[0][PeerStopAgentDTO::FIELD_STOP_ID], $replay[0][PeerStopAgentDTO::FIELD_STOP_ID]);
+        self::assertSame($stray->placementId->toArray(), $replay[0][PeerStopAgentDTO::FIELD_PLACEMENT_ID]);
+        self::assertNotSame($original[0][PeerRequestWire::FIELD_REQUEST_ID], $replay[0][PeerRequestWire::FIELD_REQUEST_ID]);
+        self::assertGreaterThan($original[0][PeerRequestWire::FIELD_DEADLINE_AT_MS], $replay[0][PeerRequestWire::FIELD_DEADLINE_AT_MS]);
+
+        $replacement = $this->network->link('b', 'c');
+        $this->network->run();
+        self::assertSame($held, $this->session('c', 'b'));
+        self::assertNotSame($writer, $held->writer());
+        if ($gap) {
+            $this->sendFrame('b', 'c', new PeerTopicChangeDTO(self::HOSTED, $version + 1, new HostedAgentsChange($stray)));
+        } else {
+            $this->network->within('b', static fn () => $publisher->publish(new HostedAgentsChange($stray)));
+        }
+        $this->tick('b');
+        $this->network->run();
+        $this->network->within('c', static fn () => $placement->tick(1000.3));
+        $this->network->run();
+        self::assertSame([], $this->framesOf($replacement, 'c', PeerStopAgentDTO::MESSAGE_TYPE));
+        self::assertEquals($current->placementId, $placement->registry()->get('render:9')?->placementId);
+    }
+
+    #[TestWith(['outcome'], 'a late outcome releases the paused reader without input')]
+    #[TestWith(['replacement'], 'the new writer replays the paused position and preserves a contradiction')]
+    #[TestWith(['gap'], 'a second gap can check accepted covers while its correcting snapshot waits')]
+    #[TestWith(['authority'], 'authority changes while the next snapshot is waiting')]
+    #[TestWith(['departure'], 'the exact session leaves with the next position still unapplied')]
+    public function testFullHostedCoveragePausesBeforeTheNextReceivePosition(string $finish): void
+    {
+        $mesh = new FakePlacementMesh(['c' => ['slots=10']], linked: ['a', 'c'], online: ['b', 'a', 'c']);
+        $placement = new ClusterPlacement('b', $mesh, new FakePlacementExecutor());
+        $server = $this->network->server('b');
+        $versions = [];
+        $server->registerHostedAgentsTopic($placement, static function (PeerNodeSession $source, ?HostedAgentsPicture $picture, int $version)
+            use (&$versions): void {
+            if ($picture !== null) {
+                $versions[] = $version;
+            }
+        }, rejoinStops: true);
+        $this->view('b');
+        $entry = new PeerPlacedAgentEntry('render', 'stop', new PlacementId('b', 1, 1), PlacementState::Started, workerStarted: true);
+        $this->hosted('a', [$entry]);
+        $this->view('a');
+        $this->network->addNode('c');
+        $this->attachLoop('c');
+        $this->hosted('c');
+        $this->network->within('b', static fn () => $placement->onBecameLeader(1000.0, 1));
+        $this->network->link('c', 'b');
+        $pipe = $this->connect();
+        $held = $this->session('b', 'a');
+        $topic = $held->placementTopic(self::HOSTED);
+        $writer = $held->writer();
+        $coverCount = new ReflectionProperty(PeerPlacementTopicSession::class, 'retainedCoverCount');
+        $coverBytes = new ReflectionProperty(PeerPlacementTopicSession::class, 'retainedCoverBytes');
+        $this->network->within('b', static fn () => $placement->tick(1000.0));
+        self::assertEquals($entry->placementId, $placement->confirmedWorkerOrder('render:stop', 'a'));
+        $this->network->within('b', static fn () => $placement->placeAgentOnNode('render', 'stop', 'c'));
+        self::assertNotEmpty($mesh->sent);
+        $stop = end($mesh->sent)[1];
+        self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
+        $release = $placement->registry()->capacityReleaseRevision();
+
+        // Advance the placement pass separately from peer receipt and the physical cleanup ready ticket.
+        $placementLoop = new EventLoop();
+        $this->network->within('b', static fn () => $placement->attachEventLoop($placementLoop));
+        $advancePlacement = static function () use ($placement, $placementLoop): void {
+            $placementLoop->tick();
+            $placement->dispatchReady();
+        };
+        try {
+            $entries = [];
+            foreach (range(1, 2 * HostedAgentsCover::ENTRIES_PER_BLOCK + 1) as $index) {
+                $entries[] = new PeerPlacedAgentEntry('roster', (string)$index, new PlacementId('b', 1, $index + 1), PlacementState::Started);
+            }
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, 2, new HostedAgentsPicture([$entry, ...$entries], null)));
+            $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, 3,
+                new HostedAgentsChange(new HostedAgentRemoval($entry->agentType, $entry->agentIndex, $entry->placementId))));
+            $version = 3;
+            if ($finish === 'gap') {
+                $version += 2;
+                $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, $version, new HostedAgentsChange($entries[0])));
+            }
+            for ($cover = 0; $cover < PeerPlacementTopicSession::MAX_HOSTED_COVERS; ++$cover) {
+                $picture = new HostedAgentsPicture($finish === 'replacement' && $cover === 1 ? [...$entries, $entry] : $entries, null);
+                $coverVersion = $cover === 0 && $finish === 'gap' ? $version : ++$version;
+                $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, $coverVersion, $picture));
+                if ($cover === 0 && $finish === 'outcome') {
+                    $this->network->run();
+                    self::assertSame(1, $coverCount->getValue($topic));
+                    $space = PeerPlacementTopicSession::HOSTED_COVER_WINDOW_BYTES - $coverBytes->getValue($topic);
+                    self::assertTrue($topic->hasStopCoverCapacity($space));
+                    self::assertFalse($topic->hasStopCoverCapacity($space + 1));
+                }
+            }
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, $version, new HostedAgentsPicture($entries, null)));
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::VIEW, 2, $this->viewPicture('a', 2)));
+            $this->network->run();
+            self::assertSame($version, $topic->copyVersion());
+            self::assertSame(2, $held->placementTopic(self::VIEW)->copyVersion());
+            self::assertSame($this->session('a', 'b')->session->counters()->sent, $held->session->receivedThrough());
+            self::assertSame(1, count(array_keys($versions, $version, true)));
+
+            $basis = new ReflectionProperty(ClusterPlacement::class, 'hostedPlacement')->getValue($placement);
+            $proofs = $basis->snapshotWork['a']->stopRemovals;
+            $covers = new ReflectionProperty(HostedStopRemovals::class, 'covers')->getValue($proofs);
+            $coverBlocks = new ReflectionProperty(HostedAgentsCover::class, 'blocks');
+            self::assertCount(PeerPlacementTopicSession::MAX_HOSTED_COVERS, $covers);
+            self::assertSame(PeerPlacementTopicSession::MAX_HOSTED_COVERS, $coverCount->getValue($topic));
+            $chargedBytes = 0;
+            foreach ($covers as [$coveredVersion, $cover]) {
+                self::assertGreaterThan(0, $cover->bytes);
+                $chargedBytes += $cover->bytes;
+            }
+            self::assertSame($chargedBytes, $coverBytes->getValue($topic));
+            self::assertLessThanOrEqual(PeerPlacementTopicSession::HOSTED_COVER_WINDOW_BYTES, $chargedBytes);
+            $firstCover = $covers->bottom()[1];
+            $blocks = $coverBlocks->getValue($firstCover);
+            self::assertSame([HostedAgentsCover::ENTRIES_PER_BLOCK, HostedAgentsCover::ENTRIES_PER_BLOCK, 1], array_map(count(...), $blocks));
+            unset($blocks);
+
+            if ($finish === 'gap') {
+                $version += 2;
+                $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::HOSTED, $version, new HostedAgentsChange($entries[0])));
+                $this->network->run();
+                self::assertNull($topic->freshPicture());
+            } else {
+                ++$version;
+            }
+            $position = $held->session->receivedThrough();
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::HOSTED, $version, new HostedAgentsPicture($entries, null)));
+            $this->sendFrame('a', 'b', new PeerTopicSnapshotDTO(self::VIEW, 3, $this->viewPicture('a', 3)));
+            $this->network->run();
+            self::assertTrue($topic->holdsSnapshotReader($writer));
+            self::assertSame($position, $held->session->receivedThrough());
+            self::assertSame(2, $held->placementTopic(self::VIEW)->copyVersion());
+            self::assertEquals($entry->placementId, $placement->registry()->get('render:stop')?->placementId);
+
+            if ($finish === 'replacement') {
+                $pipe->cut();
+                $writer->markShouldClose();
+                $this->network->run();
+                $this->connect();
+                self::assertSame($held, $this->session('b', 'a'));
+                self::assertNotSame($writer, $held->writer());
+                self::assertFalse($topic->holdsSnapshotReader($writer));
+                $writer = $held->writer();
+                self::assertTrue($topic->holdsSnapshotReader($writer));
+                self::assertSame($position, $held->session->receivedThrough());
+            } elseif ($finish === 'departure') {
+                $this->network->within('b', static fn () => $held->session->end(PeerSessionEndReason::Left));
+                $this->tick('b');
+                self::assertSame(0, $coverCount->getValue($topic));
+                self::assertCount(0, $coverBlocks->getValue($firstCover));
+                self::assertFalse($topic->holdsSnapshotReader($writer));
+                self::assertNotContains($version, $versions);
+                return;
+            }
+
+            $writer->attachEventLoop($this->loops['b'], $writer->read(...));
+            $this->tick('b');
+            if ($finish === 'outcome') {
+                $cleanup = new ReflectionProperty($server, 'peerCleanup')->getValue($server);
+                $cleanup->advance();
+                $cleanup->beginTurn();
+                $spent = 0;
+                $cleanup->start(static function () use (&$spent): bool {
+                    return ++$spent < PeerCleanup::STEPS_PER_TURN - 1;
+                });
+                self::assertSame(PeerCleanup::STEPS_PER_TURN - 1, $spent);
+                $this->network->within('b', static fn () => $mesh->answerStopRequest($stop));
+                self::assertSame($release + 1, $placement->registry()->capacityReleaseRevision());
+                self::assertNull($cleanup->runPortion(newTurn: false));
+                self::assertCount(2, $coverBlocks->getValue($firstCover));
+                self::assertSame(PeerPlacementTopicSession::MAX_HOSTED_COVERS, $coverCount->getValue($topic));
+                self::assertSame($chargedBytes, $coverBytes->getValue($topic));
+                self::assertSame($position, $held->session->receivedThrough());
+            } elseif ($finish === 'authority') {
+                $this->network->within('b', $placement->onLostLeadership(...));
+            } else {
+                $this->network->within('b', $advancePlacement);
+            }
+
+            // Only the peer cleanup and parser ready tickets run here.
+            $observed = false;
+            $other = $this->loops['b']->createReadyWork(static function () use (&$observed): void {
+                $observed = true;
+            });
+            $other->markReady();
+            for ($turn = 0; $turn < 4 && $topic->copyVersion() !== $version; ++$turn) {
+                $this->tick('b');
+            }
+            self::assertTrue($observed);
+            self::assertFalse($topic->holdsSnapshotReader($writer));
+            self::assertSame($version, $topic->copyVersion());
+            self::assertSame($position + 2, $held->session->receivedThrough());
+            self::assertSame(3, $held->placementTopic(self::VIEW)->copyVersion());
+            self::assertSame(1, count(array_keys($versions, $version, true)));
+
+            for ($turn = 0; $turn < 24 && $placement->hasReadyWork(); ++$turn) {
+                $this->network->within('b', $advancePlacement);
+                $this->tick('b');
+            }
+            self::assertSame(0, $coverCount->getValue($topic));
+            self::assertSame(0, $coverBytes->getValue($topic));
+            if ($finish === 'authority') {
+                self::assertNull($placement->registry()->get('render:stop'));
+                return;
+            }
+            if ($finish === 'replacement') {
+                self::assertSame($release, $placement->registry()->capacityReleaseRevision());
+                self::assertEquals($entry->placementId, $placement->registry()->get('render:stop')?->placementId);
+                $this->network->within('b', static fn () => $mesh->answerStopRequest($stop));
+            } elseif ($finish === 'gap') {
+                self::assertSame($release + 1, $placement->registry()->capacityReleaseRevision());
+                $this->network->within('b', static fn () => $mesh->answerStopRequest($stop));
+            }
+            self::assertSame($release + 1, $placement->registry()->capacityReleaseRevision());
+        } finally {
+            $writer->detachEventLoop();
+            $placement->detachEventLoop();
+            $placementLoop->close();
+        }
+    }
+
+    /**
+     * Releases a small waiting head by a real ACK while the large suffix remains parked and the writer does no I/O.
+     *
+     * @param ScriptedPeerPipe $previous Original connection before opening one with space for the test window
+     */
+    private function assertStandaloneReceiptMakesARequestRunnable(ScriptedPeerPipe $previous): void
+    {
+        $previous->cut();
+        $this->network->run();
+        $pipe = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
+        $this->network->run();
+        $a = $this->session('a', 'b');
+        $b = $this->session('b', 'a');
+        $aWriter = $a->writer();
+        $bWriter = $b->writer();
+
+        $this->sendFrame('a', 'b', new PeerTopicChangeDTO(self::VIEW, 5, new PlacementViewChange($this->viewPicture('a', 5))));
+        $this->network->run();
+        $head = $this->fact('head', str_repeat('x', 2048), 'b');
+        $this->sendFrame('b', 'a', $head);
+        $headPosition = $b->session->counters()->sent;
+        $this->network->within('b', $bWriter->write(...));
+        $this->network->within('a', $aWriter->read(...));
+
+        $pipe->hold('b');
+        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($head->toJson()));
+        $waiting = $this->fact('small-waiting', 'queued', 'b');
+        $this->sendFrame('b', 'a', $waiting);
+        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($waiting->toJson()), write: false);
+        $last = $b->session->counters()->sent;
+        self::assertFalse($bWriter->hasPendingWrite());
+        self::assertFalse($b->session->canRetainPayload(strlen((new PeerTopicResyncDTO(self::VIEW))->toJson())));
+
+        $this->tick('b');
+        self::assertSame($last, $b->session->counters()->sent);
+        $this->network->within('a', $aWriter->write(...));
+        $this->network->within('b', $bWriter->read(...));
+        $acks = $this->framesOf($pipe, 'a', PeerSessionAckDTO::MESSAGE_TYPE);
+        self::assertSame($headPosition, end($acks)[PeerSessionWire::FIELD_ACKNOWLEDGED]);
+        $this->tick('b');
+        self::assertSame($last + 1, $b->session->counters()->sent);
+        self::assertSame($bWriter, $b->writer());
+        self::assertNull($b->session->endReason());
+    }
+
+    /**
+     * @param PeerLink $writer B's writer
+     * @param int $bytes Exact payload space to use
+     * @param bool $write Whether to stage the bytes on the scripted connection
+     */
+    private function fillSessionWindow(PeerLink $writer, int $bytes, bool $write = true): void
+    {
+        for ($offset = 0; $bytes > 0; ++$offset) {
+            $size = $bytes <= self::WINDOW_PART_BYTES * 2 ? $bytes : self::WINDOW_PART_BYTES;
+            $id = 'window-' . $offset;
+            $jsonBytes = strlen($this->fact($id, '', 'b')->toJson());
+            $this->sendFrame('b', 'a', $this->fact($id, str_repeat('x', $size - $jsonBytes), 'b'));
+            if ($write) {
+                $this->network->within('b', $writer->write(...));
+                self::assertFalse($writer->hasPendingWrite());
+            }
+            $bytes -= $size;
+        }
+    }
+
+    /** @param PeerLink $writer Writer to occupy with unrelated link-local traffic */
+    private function fillPhysicalQueue(PeerLink $writer): void
+    {
+        $slots = Closure::bind(static fn (): int => PeerLink::SESSION_FRAMES_PER_WRITE, null, PeerLink::class)();
+        $ping = new PeerPingDTO('occupy-writer');
+        for ($left = $slots; $left > 0 && $writer->hasPlacementTopicWriteSpace(); --$left) {
+            self::assertSame(PeerSendAdmission::Accepted, $writer->sendPackedFrame($ping, $ping->toJson()));
+        }
+        self::assertFalse($writer->hasPlacementTopicWriteSpace());
+    }
+
+    /**
+     * @param PeerPlacementTopic $publisher A's placement view author
+     * @param PlacementViewPicture $latest Last published picture
+     * @return Generator<int, void> The two publications' held recipient walks
+     */
+    private function holdViewPublications(PeerPlacementTopic $publisher, PlacementViewPicture $latest): Generator
+    {
+        $server = $this->network->server('a');
+        return $this->network->within('a', fn () => $server->captureBroadcastDelivery(function () use ($publisher, $latest): void {
+            $publisher->publish(new PlacementViewChange($this->viewPicture('a', 2)));
+            $publisher->publish(new PlacementViewChange($latest));
+        }));
+    }
+
+    /** @param Generator<int, void> $walk Retained publication walk on node a */
+    private function deliverPublications(Generator $walk): void
+    {
+        $this->network->within('a', static function () use ($walk): void {
+            foreach ($walk as $_) {
+            }
+        });
+    }
+
+    /** @return ScriptedPeerPipe Fully activated connection */
+    private function connect(): ScriptedPeerPipe
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        return $pipe;
+    }
+
+    /** @param string $node Node owning the loop */
+    private function attachLoop(string $node): void
+    {
+        $this->loops[$node] = new EventLoop();
+        $this->network->within($node, fn () => $this->network->server($node)->attachEventLoop($this->loops[$node]));
+    }
+
+    /** @param string $node Node whose event loop takes one bounded pass */
+    private function tick(string $node): void
+    {
+        $this->network->within($node, $this->loops[$node]->tick(...));
+    }
+
+    /**
+     * @param string $from Publisher
+     * @param string $to Exact recipient
+     * @param PeerTopicName $topic Opted-in topic
+     */
+    private function start(string $from, string $to, PeerTopicName $topic): void
+    {
+        $this->network->within($from, fn () => $this->network->server($from)->startPlacementTopic($this->session($from, $to), $topic));
+    }
+
+    /**
+     * @param string $from Sender
+     * @param string $to Recipient
+     * @param PeerDTO $frame Frame offered through normal transport
+     */
+    private function sendFrame(string $from, string $to, PeerDTO $frame): void
+    {
+        self::assertTrue($this->network->within($from, fn () => $this->network->server($from)->sendToNode($to, $frame)));
+    }
+
+    /** @param PeerStopAgentDTO|PeerAgentRestartDTO $request Numbered order waiting behind hosted facts */
+    private function request(string $from, string $to, PeerStopAgentDTO|PeerAgentRestartDTO $request): void
+    {
+        $this->network->within($from, fn () => $this->network->server($from)->request($to, $request, static function (): void {}));
+    }
+
+    /**
+     * @param string $node Node with the subscription
+     * @param PeerNodeSession $held Source generation used for the read
+     * @param PeerTopicName $topic Opted-in topic
+     * @return ?PeerTopicPicture Current picture
+     */
+    private function fresh(string $node, PeerNodeSession $held, PeerTopicName $topic): ?PeerTopicPicture
+    {
+        return $this->network->server($node)->freshPlacementTopicPicture($held, $topic);
+    }
+
+    /**
+     * @param string $node Author
+     * @param list<PeerPlacedAgentEntry> $entries Initial roster
+     * @param ?Closure(PeerNodeSession, PeerTopicSnapshotDTO): array<string, PeerPlacedAgentEntry> $snapshotKeys Snapshot's additional addresses
+     * @return PeerPlacementTopic Publication port
+     */
+    private function hosted(string $node, array $entries = [], ?Closure $snapshotKeys = null): PeerPlacementTopic
+    {
+        return $this->register($node, self::HOSTED, new HostedAgentsPicture($entries, null), $snapshotKeys);
+    }
+
+    /**
+     * @param string $node Author
+     * @param ?PlacementViewPicture $picture Initial view
+     * @return PeerPlacementTopic Publication port
+     */
+    private function view(string $node, ?PlacementViewPicture $picture = null): PeerPlacementTopic
+    {
+        return $this->register($node, self::VIEW, $picture ?? new PlacementViewPicture(null));
+    }
+
+    /**
+     * @param string $node Installing node
+     * @param PeerTopicName $topic Opted-in topic
+     * @param PeerTopicPicture $picture Author's initial picture
+     * @param ?Closure(PeerNodeSession, PeerTopicSnapshotDTO): array<string, PeerPlacedAgentEntry> $snapshotKeys Snapshot's additional addresses
+     * @return PeerPlacementTopic Publication port
+     */
+    private function register(string $node, PeerTopicName $topic, PeerTopicPicture $picture, ?Closure $snapshotKeys = null): PeerPlacementTopic
+    {
+        return $this->network->server($node)->registerPlacementTopic(
+            $topic,
+            $picture,
+            function (PeerNodeSession $source, ?PeerTopicPicture $accepted, int $version) use ($node, $topic): void {
+                $this->observed[$node][$topic->value][] = [$source, $version, $accepted];
+            },
+            $snapshotKeys,
+        );
+    }
+
+    /**
+     * @param string $leader Author's node
+     * @param int $revision Version of the complete placement registry
+     * @return PlacementViewPicture Routing and recovery picture
+     */
+    private function viewPicture(string $leader, int $revision): PlacementViewPicture
+    {
+        return new PlacementViewPicture(new PlacementView($leader, [], new PlacementSnapshot($leader, 1, $revision, [])));
+    }
+
+    /**
+     * @param string $node Node receiving the topic
+     * @param PeerTopicName $topic Observed topic
+     * @return list<array{PeerNodeSession, int, ?PeerTopicPicture}> Notifications in commit order
+     */
+    private function observations(string $node, PeerTopicName $topic): array
+    {
+        return $this->observed[$node][$topic->value] ?? [];
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection to inspect
+     * @param string $from Publisher
+     * @param PeerTopicName $topic Opted-in topic
+     * @return list<int> Received snapshot versions of the topic
+     */
+    private function snapshotVersions(ScriptedPeerPipe $pipe, string $from, PeerTopicName $topic): array
+    {
+        $frames = array_filter(
+            $this->framesOf($pipe, $from, PeerTopicSnapshotDTO::MESSAGE_TYPE),
+            static fn (array $header): bool => $header[PeerTopicSnapshotDTO::FIELD_TOPIC] === $topic->value,
+        );
+        return array_column($frames, PeerTopicSnapshotDTO::FIELD_VERSION);
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection to inspect
+     * @param string $from Frame sender
+     * @param string $type DTO type
+     * @return list<array<string, mixed>> Parsed frames of that type
+     */
+    private function framesOf(ScriptedPeerPipe $pipe, string $from, string $type): array
+    {
+        $frames = [];
+        foreach ($pipe->deliveredFrames($from) as $line) {
+            if (ScriptedPeerTransport::frameType($line) === $type) {
+                $frames[] = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            }
+        }
+        return $frames;
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connection to inspect
+     * @param string $from Frame sender
+     * @param int $position Last position preceding the observed turn
+     * @return list<array<string, mixed>> Later numbered frames
+     */
+    private function numberedAfter(ScriptedPeerPipe $pipe, string $from, int $position): array
+    {
+        $frames = [];
+        foreach ($pipe->deliveredFrames($from) as $line) {
+            $frame = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            if (($frame[PeerSessionWire::FIELD_SEQUENCE] ?? 0) > $position) {
+                $frames[] = $frame;
+            }
+        }
+        return $frames;
+    }
+}

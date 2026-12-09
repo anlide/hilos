@@ -191,9 +191,15 @@ a fact that has one owner.
   session it travels whole, inside a session its changes travel in order, and
   the receiver always knows whether its copy is true as of version N or stale. A resumed session replays its missing suffix.
   A fresh session starts with the current snapshot, even for the same node start.
+  The wire frames are `peer_topic_snapshot {topic, version, picture}` and
+  `peer_topic_change {topic, version, change}`.
 - Membership and announced RT claims are copied across the mesh. Any master
   may become leader and needs the claims at once, and a slave needs to know
   its leader. An addressed topic has one recipient per picture.
+- Only `hosted_agents` and `placement_view` repair a gap with a numbered
+  `peer_topic_resync` and a correcting snapshot on the same live session.
+  [Repair On A Live Session](#repair-on-a-live-session) specifies its version
+  and admission rules.
 
 The master publishes `source_interest` as one versioned pair of RT and DB
 collection lists. A new session receives the whole picture. Each change
@@ -356,6 +362,12 @@ until the peer acknowledges them and upload-family frames until the peer's
 the node goes offline, and failover of its agents follows, only with the end of
 its session.
 
+**Protocol version.** Both `peer_hello` and `peer_welcome` carry
+`protocolVersion`. The receiver requires exact equality with
+`PeerProtocol::VERSION` before activating the link. Version 47 replaces
+version 46's placement-specific publications with the two placement topics
+and their repair frame.
+
 **The start number.**
 
 - Both `peer_hello` and `peer_welcome` carry the required `start` field. The
@@ -421,17 +433,12 @@ the range.
 Peer-session work in one master turn is bounded independently of either
 window's size. A valid receipt or attach commits both byte totals, the
 admitted prefix and its FIFO position before an application callback runs.
-Placement records each changed Stop ordinal before calling its mesh or restart sink.
-The server folds those edits into the host index in portions. During that work
-the rejoin selection captures the current eligible orders in insertion order.
-Every open snapshot keeps its version through later edits and gives its blocks
-to the release owner when its last reader leaves. One RT turn reserves
-the announcement, those Stops and the final query together. A mixed PHP prefix
-reserves its numbered positions and interleaved link-local lines in one FIFO
-entry. Serialization records block totals and numbered runs. Admission uses
-those totals to locate the first refusal. The current writer takes the prefix
-of a short turn that fits its available slots and bytes, including ordinary
-lines between numbered handoffs. The writer expands a longer entry in portions. Each writable portion
+Placement keeps each unfinished Stop by recipient and agent address.
+A fresh session captures the Place and Stop issuance boundaries before join
+callbacks can issue new work. After activation it visits that recipient's
+outstanding Stops in bounded portions, checking the exact debt, authority and
+session at each visit. Each eligible Stop uses its own numbered request.
+The writer expands admitted control ranges in portions. Each writable portion
 shares its 64 steps across numbered handoffs, ordinary lines and
 skipped ranges, and can fill up to 8 MiB of native output. One larger frame keeps
 its payload and byte offset between writes. A blocked socket resumes on write readiness. A receipt on either
@@ -471,11 +478,11 @@ settlement.
   content differs. Replay leaves already accepted versions alone and applies
   missing versions to the same copy in order. Those changes can update the
   registry independently of the entry supplied by the handshake.
-  The browser connections and source interest copies also stay with the
-  session, along with its queued RT snapshots and their answers. Placement
-  still follows the handshake after a cut. Each node re-reads its database
-  copies once per session, after its initial interest picture is admitted
-  and the current writer completes the other hand-overs. A replacement can
+  The browser connections, source interest and placement topic copies also
+  stay with the session, along with its queued RT snapshots and their
+  answers. Each node re-reads its database copies once per session, after
+  its initial interest picture is admitted and the current writer completes
+  the other hand-overs. A replacement can
   finish an interrupted hand-over on the same session. A session that ends
   before then re-reads nothing.
 - An addressed send uses the active link. If the route was cut or replaced,
@@ -483,16 +490,13 @@ settlement.
   writer puts the frame through its usual RT ordering. Between connections,
   the session assigns positions behind its outstanding suffix. A guarded RT
   source build still requires its original transport slot.
-- A placement query and its ordered Stops pass packing together. An encoding
-  failure consumes no positions. Only the numbered part of a mixed prefix
-  survives a cut. An unnumbered frame requires a working link. An upload
-  portion waits in its session stream for a writer and is replayed if that
-  writer changes.
+- An unnumbered frame requires a working link. An upload portion waits in its
+  session stream for a writer and is replayed if that writer changes.
 
 The addressed port reports acceptance when the main frame gets a session
 position or enters its writer's RT queue. The latter can return before
 numbering. On overflow, the first payload over the waiting limit owns the
-last position in the remainder. A query beyond that position is refused
+last position in the remainder. A request beyond that position is refused
 immediately. A missing session or a packing failure also returns false.
 
 A subscription, command, parked HTTP request or restart that owns the last
@@ -562,7 +566,9 @@ A fresh session offered by the other peer records an end that happened there.
   and RT claims leave the local indexes while it is offline. On return the
   master restores routes from the fresh connections copy and queues the
   fresh claims in source order using the current term and session. It also
-  restores an eligible addressed refusal picture from the same session.
+  restores an eligible addressed refusal picture from the same session and
+  reapplies its fresh hosted copy after the membership return. That copy
+  supplies current routing evidence without establishing a new Stop boundary.
   Leaving withdraws the orders held at its announcement. Once the source
   session ends, withdrawal is silent and the sender settles its outstanding
   requests through the usual session-end classification. An ordinary writer
@@ -784,8 +790,8 @@ field and hold are not in place yet.
   (not in the code yet — HIL-2383).
 - A held frame holds the later frames of its order group and nothing else:
   `agent` is the frames that name the same agent, `placement` is the placement
-  frames of the same sender — a release or a query does not overtake a held
-  place or stop of the same leader
+  frames of the same sender. A membership release waits behind a held place
+  or stop of the same leader
   (not in the code yet — HIL-2383).
 - The hold is bounded, and its overflow ends the session; a held request whose
   deadline passed is declared `expired` by the receiver
@@ -793,18 +799,19 @@ field and hold are not in place yet.
 - The hand-written list and the per-agent counters of waiting frames are gone
   (not in the code yet — HIL-2383).
 
-The mark is settled for thirteen entries of the current list:
+The after-write declarations cover `peer_signal` outside the upload stream,
+`peer_command_reply`, `peer_page_access_reassess`,
+`peer_source_interest_answered`, `peer_place_agent`, and the `rt_claims`,
+`rt_claim_refusals` and `hosted_agents` topics. A `peer_request_outcome`
+inherits the after-write declaration and agent keys of its typed reply.
+A `peer_placement_verdict` reply names the `agent` group without an
+after-write mark.
 
-- Nine carry the mark: `peer_signal` (not its upload
-  portion), `peer_command_reply`, `peer_page_access_reassess`,
-  the `rt_claims` and `rt_claim_refusals` topics, `peer_source_interest_answered`,
-  `peer_place_agent`, `peer_agent_status` and `peer_placement_report`
-  (not in the code yet — HIL-2383).
-- The other four carry no mark. `peer_placement_query`,
-  `peer_topic_snapshot` and `peer_topic_change` rely on control-lane order
-  for topics without the after-write mark. `peer_request_outcome` carrying
-  a `peer_placement_verdict` reply also carries the reply's `agent` order group
-  (not in the code yet — HIL-2383).
+Topic frames use their topic's declaration. `hosted_agents` holds the
+affected addresses behind preceding RT writes. `placement_view` and
+`peer_topic_resync` have neither an after-write mark nor an order group.
+The receiver-side wire mark and generalized group hold are tracked in
+HIL-2383.
 
 The `source_interest` topic declares state delivery in control, with neither
 `afterWrites` nor an order group. A `peer_rt_snapshot_query` takes its place
@@ -833,7 +840,7 @@ One known defect is cured only in part, and the norm says so. Today the word by
 which a leader releases a node enters control immediately instead of waiting
 behind an RT write, so a slave cut off from its leader can act on the release
 without waiting for a large write (recorded as P-1298). The receiver rejects
-later place, query or stop commands that carry the released term.
+later Place or Stop commands that carry the released term.
 
 - It may still stand behind a held place or stop of the same leader, because
   all three belong to the group `placement`
@@ -878,11 +885,14 @@ lets it conclude something different:
 On the peer channel, the request carries `requestId` and `deadlineAtMs`.
 The recipient sends `peer_request_outcome` with the same `requestId`. The
 `peer_place_agent`, `peer_stop_agent`, and `peer_agent_restart` frames are
-numbered requests with a deadline. A `peer_place_agent` `done` reply carries the first
-`started` or `failed` status for that exact order. A `peer_stop_agent` reply
-carries `stopped` after the worker and its RT writes have finished. A restart's
-`done` means the handler accepted the handoff; its command result returns
-separately in `peer_command_reply`. A `peer_placement_request` returns its typed
+numbered requests with a deadline. A `peer_place_agent` `done` carries the
+initial `started` or `failed` status for that exact order. A
+`peer_stop_agent` `done` carries `stopped` after the worker and its RT writes
+have finished. Both statuses use `peer_agent_status` only as the typed
+`reply` of `peer_request_outcome`. Later hosting facts travel in
+`hosted_agents`. A restart's `done` means the handler accepted the handoff.
+Its command result returns separately in `peer_command_reply`. A
+`peer_placement_request` returns its typed
 `peer_placement_verdict` in `reply`. A confirmed agent signal can return all
 five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
@@ -1427,23 +1437,183 @@ A master does not block —
 rule — and no allowance for silence exists for it: its pulse is strict. What
 follows is what a leader may conclude about a node.
 
-- The only verdict on a node is the end of its session: no missing report and
-  no late answer makes a node gone. Its own membership `leaving` change takes it offline at once.
-  A snapshot can describe an earlier departure without triggering it again.
-- Placement orders use request outcomes. An `unknown` outcome is settled by a
-  report when the node rejoins or by the ordinary failover after its session ends.
-- What a node hosts is a state topic, kept by every master that has a session
-  with the node, so a newly elected leader has the picture at once
-  (not in the code yet — HIL-2375).
-- A node that stays silent about what it hosts while its session lives keeps
-  its work: the leader does not place that work a second time
-  (not in the code yet — HIL-2375).
+A node goes offline when its session ends or its own live membership
+`leaving` change is applied. A membership snapshot may describe an earlier
+departure without triggering it again. A missing or stale placement copy
+leaves uncertainty about its addresses while the session lives. Both placement
+topics subscribe on session activation and retire the subscription and its
+copy at logical session end.
 
-Today a new leader rebuilds the placement picture from the nodes' reports and
-places nothing new until the rebuild ends, and its wait for a linked node's
-report has no deadline. By the owner's decision of 2026-11-29 the leaf that
-was to give that wait a deadline, HIL-2373, is closed as absorbed by HIL-2375:
-with the topic there is no rebuild to wait for.
+### Hosted Agents
+
+Each node's master publishes its own `hosted_agents` facts even when nobody
+is subscribed or no leader is known. Every node with an exact live session
+can read that master's copy. The topic uses `state` delivery in `control`,
+with `afterWrites` and the `agent` order group.
+
+- The snapshot is `{agents, failures, recoverySnapshot}`. Each hosted entry
+  carries `agentType` and nullable `agentIndex`. A managed entry can also
+  carry `placementId`, `state` (`placing` or `started`), and
+  `workerStarted: true` when the worker confirmed its start. An empty
+  `agents` list is a fact about this node. `failures` is required and is
+  empty when there are no open errors.
+- Each change carries one of `upsert`, `remove`, `failed`, `clearFailure`
+  or `recoverySnapshot`. `upsert` carries the current entry, including
+  later worker confirmation. `remove` compares `agentType`, `agentIndex`
+  and `placementId` to the current entry, with nullable index and placement
+  ID where the entry allows them. An ordinary self-stop uses `remove`.
+- A failure carries `agentType`, nullable `agentIndex`, the required
+  `placementId` (`{leaderNodeId, term, sequence}`), the worker's original
+  `reason`, the recognized `authorityTerm` at failure, and `workerStarted`
+  for that instance. `authorityTerm` can differ from the term that issued
+  the placement ID. In one version, `failed` records the failure separately
+  and removes only the matching instance from `agents`. A newer instance
+  can coexist with the older failure. `clearFailure` takes the exact key
+  `{agentType, agentIndex, placementId}`.
+- A full picture replaces entries and failures together. Both full pictures
+  and deltas follow the relevant RT writes. A full picture waits for the
+  older local stops and their writes to finish. Its address order includes
+  current entries and failures as well as addresses dropped since the
+  recipient's previous copy. A later signal or order for such an address
+  waits behind the removal or the snapshot that covers it.
+- The master holds failures across session changes and without subscribers.
+  It clears each failure once a fresh authoritative `placement_view` (the
+  published original on the leader) records `Failed` for the same host,
+  placement ID and reason, or records a newer `Started` placement with
+  worker confirmation that rules out rollback. A pending replacement,
+  absence, receipt, timer or superseded leader leaves the failure open.
+  The master publishes one `clearFailure` per confirmed removal. Clearing
+  the publication leaves the recorded diagnosis and retry intact.
+
+On the leader, a snapshot applies its relevant failures before reconciling
+absent addresses. Placement visits the accepted snapshot in bounded address
+portions. An unread address stays uncertain until its proofs are applied.
+The leader retains the last applied entry for an unchecked address across
+snapshot replacement and repair on the same live session. It tests that
+entry against the latest usable picture and the exact assignment. A change
+that only clears a different assignment's failure leaves that absence
+evidence intact.
+Snapshot recipients waiting on local stops are released in bounded turns
+after the barrier clears. The full frame keeps its RT mark and address order.
+A `failed` delta and a failure in a snapshot use the same
+host, authority term, exact placement ID and rollback checks. If a replacement expires, separately
+proven worker startup of the former instance lets its retained failure
+restore the original reason and normal Retry. Without that proof the
+replacement's expiry keeps its existing outcome. A requester still waiting
+for its own failed operation receives the original reason in its exact
+outcome. Duplicate pictures leave completed requests, released capacity,
+scheduled Retry and canceled or replaced assignments settled.
+
+`recoverySnapshot` carries a confirmed historical registry
+`{leaderNodeId, term, revision, records}` or `null` before one is known.
+Before a new session's first snapshot and on authority changes, the master
+captures its best saved confirmed basis before an incoming original can
+displace it. A better basis changes the published version for every reader.
+Ordinary revisions from the current leader travel on `placement_view`.
+A donor's recovered registry supplies history rather than live hosting proof.
+
+### Placement View
+
+The current leader publishes the initial authoritative `placement_view`
+and subsequent registry revisions. Every peer can receive them on its exact
+session with the leader. A snapshot or change replaces the whole
+`{view}`. The view is `null` until the publisher has an authoritative
+picture. A non-null view has `{leaderNodeId, agents, placementSnapshot}`.
+`agents` maps node IDs, including numeric names, to addressable entries.
+`placementSnapshot` carries the complete registry history, including waiting
+and terminal records. This topic uses `state` in `control` with neither
+`afterWrites` nor an order group.
+The leader combines view changes across the portions of the hosted snapshot
+passes active when the view becomes due. Addressed work continues during
+those passes. Replacement or withdrawal ends the old pass for this
+publication, so a later picture or an outstanding repair cannot extend the
+wait.
+
+The reader requires the exact publishing session and both leader IDs to
+name the recognized leader. It checks the nested snapshot's term against
+consensus on a master or current membership claims on a slave. It rechecks
+an early candidate when it learns the authority. Within one leader and term
+the revision must advance for a changed view.
+A new session can restore a matching confirmed view. An older revision, a
+foreign term or a late `null` from the former leader cannot replace the
+accepted view. A gap withdraws the live projection from that session while
+retaining the last confirmed history. A confirmed empty registry is a
+non-null view with empty records.
+
+### Repair On A Live Session
+
+Only these two topics use the numbered reliable `peer_topic_resync {topic}`
+control frame, with neither `afterWrites` nor an order group. The request
+and correcting snapshot belong to the exact live peer session. The request
+has no application outcome. A missing initial snapshot or a version gap
+makes the copy stale. The reader keeps the highest observed version and at
+most one outstanding resync for that session and topic. A snapshot covering
+that version restores the copy and ordered changes, including when a
+sufficient snapshot was already queued. An older snapshot leaves repair
+pending and an equal duplicate repeats no effects. Updates during repair
+are covered by the snapshot version or follow it in order.
+
+Admission can fail for the first snapshot, a delta, the request or the
+correcting snapshot, including after a deferred RT turn. The exact session
+keeps one repair obligation per direction and topic. The publisher owes
+a current snapshot if its publication could not take a position, even
+when the lost delta was the last removal. The asking side retains an
+unadmitted resync request. Capacity or writer progress wakes the obligation
+without a retry loop, including capacity freed through the old connection.
+Repeated refusals retain the obligation and limit warnings. Session
+liveness is judged separately. A frame retained on overflow stays with
+the session's queue, and a numbered frame uses normal replay across a
+writer change. Logical session end discards its repair state. A new
+session establishes its own version floor. Old callbacks cannot alter it.
+
+### Addressed Placement And Stop
+
+On election the leader starts with its local facts, fresh exact-session
+hosted copies and the best confirmed registry already available. A late
+better donor repairs unresolved history, including waiting, refused and
+canceled work, while preserving newer orders and live facts. The leader
+holds an address while a possible former host with a live session lacks a
+fresh picture, or the address still awaits departure grace or a local stop.
+A fresh empty copy excludes only its author. Free capacity and silence
+supply no hosting evidence. A retained address may hold a place while its
+host is uncertain. Only fresh hosting evidence establishes live worker
+state. Work whose possible old hosts are ruled out can proceed immediately.
+Before sending it the leader rechecks demand, authority and the exact
+order. It publishes only a confirmed original.
+
+Place and Stop are separate requests. An `unknown` outcome keeps the exact
+order pending. A fresh causal picture can settle it, and session loss
+follows the ordinary failover rules. The reader takes orders only from the
+recognized leader in its `authorityTerm`. Membership on slaves and
+authenticated consensus heartbeats on masters establish the current
+authority.
+
+For Stop, the leader keeps an address-specific debt for the exact host,
+`stopId` and `placementId`. On a fresh session it replays only the still
+owned, unsettled debt as an ordinary `peer_stop_agent` request with a new
+request ID and deadline and the same stop and placement IDs. A dependent
+Stop follows the refusal that orders it. The host can reuse the existing
+local stop and returns `done(stopped)` after the worker and RT writes finish.
+The outcome and the hosted fact may arrive in either order. The first
+applicable proof settles that exact debt once.
+
+A removal delta proves an absence when it matches the previously seen
+instance and leaves its address absent. A full picture can prove the absence
+of an older order when the new session
+captured its issuance boundary before new work and the host snapshot waited
+for the older local stops and RT writes. An earlier picture, a picture
+from an old session, or a later version due only to unrelated changes
+cannot settle a newer order. Ambiguity keeps the debt pending. A late result
+cannot clear a newer assignment or another session's debt.
+
+Cleanup of a stray copy carries its own exact Stop. A new session's usable
+hosted fact can repeat that command once while the copy still needs cleanup.
+The request uses a new ID and deadline and keeps the original stop and
+placement IDs. Only a position in the session spends that session's attempt.
+When an unnumbered request is refused, a later usable fact for the same copy
+can wake the debt. A writer replacement on the same session preserves an
+assigned position. The exact stopped reply settles the cleanup without
+changing the leader's assignment.
 
 ## Timer Ladder
 
@@ -1539,21 +1709,22 @@ The session's RT stream holds the marked frames, including
 Topic frames use their topic's after-write declaration. Membership takes
 a control position immediately. The freeze topic keeps its ordered turn
 so protected-mode messages can follow the version that enables them.
-A placement query follows a waiting place, stop or query. A verdict
-follows a waiting frame that names the same agent.
-`agentIdsOf()` names the agent in ordinary signals, status, Place, Stop,
-Restart, placement requests and placement replies. An outcome with a typed
-reply inherits that reply's after-write order and agent keys. An RT refusal snapshot
-or change holds the order of every agent in its list. Both refusal frames
+A verdict follows a waiting frame that names the same agent.
+`agentIdsOf()` names the agent in ordinary signals, Place, Stop, Restart,
+placement requests and placement replies, including a nested status.
+An outcome with a typed reply inherits that reply's after-write order and
+agent keys. A hosted snapshot or change holds affected addresses, including
+addresses it removes. An RT refusal snapshot or change holds the order of
+every agent in its list. Both refusal frames
 follow preceding RT writes and the membership for their term. The order
 holds while the session has no writer. If a refusal misses its position
 when its turn comes, the exact session ends and discards its dependent
 turns. Placement counts a dependent Stop as sent once the Stop acquires
-its session position, so an unsent order remains eligible for the existing
-placement replay. A Stop follows pending placement queries and topic turns in
-its session. Pass, admission and circle follow the ordered topic turns. A
-freeze window broadcast waits in the publisher even while the preceding
-verifying version is still owed a visit on its exact recipient session.
+its session position, so an unsent order remains eligible for replay.
+A Stop follows pending topic turns that hold its address. Pass, admission
+and circle follow the ordered topic turns. A freeze window broadcast waits
+in the publisher even while the preceding verifying version is still owed
+a visit on its exact recipient session.
 
 A closed freeze intent takes its position in the initiator's session before
 the leader assigns ready. Admission into the RT FIFO can precede numbering.
@@ -1584,16 +1755,14 @@ recovery.
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
 | **Topics** | | | | | | |
-| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals, `protected_mode` for freeze | membership, freeze, browser connections and RT topics today |
-| `peer_topic_change` | each recipient session receives every subsequent version, including across a writer change | `state` | `control` | by topic, yes for RT claims and refusals | by topic, `placement` for membership, `agent` for RT claim refusals, `protected_mode` for freeze | membership, freeze, browser connections and RT topics today |
+| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture. For `hosted_agents` and `placement_view` also repairs the live session | `state` | `control` | by topic, yes for RT claims, RT claim refusals and hosted agents | by topic, `placement` for membership, `agent` for RT claim refusals and hosted agents, `protected_mode` for freeze | topic publishers |
+| `peer_topic_change` | each recipient session receives consecutive subsequent versions, including across a writer change. A missed placement topic version is covered by a correcting snapshot | `state` | `control` | by topic, as for the snapshot | by topic, as for the snapshot | topic publishers |
+| `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
-| `peer_place_agent` | a numbered request with a deadline; `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
-| `peer_stop_agent` | a numbered request with a deadline; `done` carries `stopped` after worker and RT writes finish. A rejoin stop remains a separate prefix line | `request` | `control` | no | `agent`, `placement` | today |
-| `peer_agent_restart` | a numbered request with a deadline; `done` means handoff, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
-| `peer_agent_status` | `PeerAgentStatusDTO::delivery()` declares `request`, but a standalone status is not an application request envelope. A place/stop outcome may carry the status as its nested reply. An unsolicited self-stop remains standalone until hosted-agent state moves into a topic | `request` | `control` | yes | `agent` | today; the topic (not in the code yet — HIL-2375) |
-| `peer_placement_query` | asked again only when the node rejoins or the leader changes; on a live link nothing repeats it | `request`, until it leaves | `control` | no | `placement` | leaves with the topic of what a node hosts (not in the code yet — HIL-2375) |
-| `peer_placement_report` | as `peer_placement_query`: the leader's wait for it has no deadline | `state` — what a node hosts | `control` | yes | — | (not in the code yet — HIL-2375) |
-| `peer_placement_view` | the node routes by a stale picture until the picture changes again or the link is dialed anew | `state` — the placement picture | `control` | no | — | (not in the code yet — HIL-2375) |
+| `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
+| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A fresh session replays only outstanding exact Stops | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_agent_restart` | a numbered request with a deadline. `done` means handoff, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
 | `peer_request_outcome` | one outcome for one request; `done` may carry a typed control-lane reply | `reliable` | `control` | from the reply | from the reply | today |
 | `peer_placement_verdict` | returned as the typed reply to `peer_placement_request` | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `agent` | today |
@@ -1640,10 +1809,10 @@ Why a row stands as it does, where the row itself does not say:
 
 - **The mark follows a read of RT at the receiver.** A signal is handled by an
   agent that reads what the sender wrote before it. Told that an agent
-  stopped, or that a node hosts less, the leader places the agent anew — so
-  `peer_agent_status` and `peer_placement_report` are not read ahead of that
-  node's writes. `peer_place_agent` starts an instance that reads and writes
-  the rows its predecessor wrote on the sending node. The leader drops a claim
+  stopped, or that a node hosts less, the leader places the agent anew.
+  The typed status reply and the `hosted_agents` facts follow that node's
+  writes. `peer_place_agent` starts an instance that reads and writes the
+  rows its predecessor wrote on the sending node. The leader drops a claim
   a node no longer reports, so the `rt_claims` topic is read behind the node's
   writes. The caller of a command acts on `peer_command_reply`, so what the
   answering agent wrote before it is applied first. Workers
@@ -1653,25 +1822,19 @@ Why a row stands as it does, where the row itself does not say:
   snapshots. An offer also follows the holder's RT operations in the current
   queue. Its `originNodeId` identifies the writer of the rows, while the
   holder's session owns the offer and its place in the queue.
-- **Four entries of today's list read no RT.** `peer_placement_query`,
-  `peer_topic_snapshot` and `peer_topic_change` for membership need their place among the orders of the same
-  leader, not among writes: absence in a report judges an order only when the
-  query follows that order, and a release that overtook an earlier order would
-  see that order restore the authority it ended. A `peer_request_outcome`
-  carrying `peer_placement_verdict` writes a routing hint or refuses signals
-  held for an agent, and keeps its place among frames that name that agent.
+- **Membership uses the placement group.** A release takes its place among
+  the same leader's orders so an earlier order cannot restore the authority
+  it ended. A nested `peer_placement_verdict` keeps its place among frames
+  naming the same agent, since it updates routing hints or refuses held
+  signals.
 - **A stop and a restart carry no mark and name both groups.** Neither is read
   against a write, and neither may overtake a frame that names the same agent
   or an earlier order of the same leader.
-- **`peer_placement_report` and the `rt_claims` topic name no group.** A report
-  describes what a node hosts, and a claims publication describes its local
-  ownership. The group `placement` orders what a leader sends.
+- **`rt_claims` and `placement_view` name no group.** A node's claims
+  describe its local ownership. The leader's view replaces a projection
+  and does not settle a particular Place or Stop request.
 - **`peer_command_reply` names no group**: it answers a console's caller, not
   an agent.
-- **`peer_agent_status` has two builders** because it does two things today:
-  it answers an order, and it reports a stop nobody ordered. The first becomes
-  the outcome of the request; the second cannot be a request's outcome and
-  becomes part of what the node hosts.
 - **`peer_rt_sync_stream` and the upload family are reliable without the
   control stream's `seq` and `ack`**: each is an ordered stream with its own
   positions. The RT stream's position is the revision an operation was taken

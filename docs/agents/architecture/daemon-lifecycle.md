@@ -366,15 +366,16 @@ Reconciliation calls no role hook and does not build a report or snapshot.
 `AgentDeclarationDuty` owns policy/probe declaration portions; placement and
 worker links remain the truth about an address. A tracked record suppresses
 another declaration regardless of its state. The probe duty has its own
-five-second monotonic retry only after an exception before any record exists;
-applicable source facts may retry earlier. An accepted rebuild, worker or old
-stop-report wait is dormant, not a reason to arm that retry. This is declaration
-pacing, separate from placement's retry rules.
+five-second monotonic retry only after an exception before any record exists.
+Applicable source facts may retry earlier. Waiting on a possible former host,
+a worker, or evidence of an old stop leaves that address dormant. Those waits
+have their own wakeups, separate from the declaration retry.
 
 Pending replies, partial input, held or blocked deliveries, future deadlines,
-ineligible roles and freeze/rebuild waits are not runnable just because they
-occupy a queue. Their owners retain the actual I/O watches and original
-deadlines. There is no global maximum idle wait or periodic polling backstop.
+ineligible roles and waits on freeze or placement evidence are not runnable
+just because they occupy a queue. Their owners retain the actual I/O watches
+and original deadlines. There is no global maximum idle wait or periodic polling
+backstop.
 The [event loop](event-loop.md#ready-work-timers-and-fairness) bounds native
 notifications and owner portions; it does not bound every input's packing,
 snapshot bytes or destruction cost.
@@ -1044,23 +1045,19 @@ On lost leadership only the `CLUSTER`+`LEADER` agents are stopped
 policy-placed singleton lives on the node the policy picked — its failover belongs to
 placement (HIL-183), not to the leader's list.
 
-Coordination state is **not** persisted (MySQL is kept out of coordination). A new
-leader rebuilds membership/placement by re-querying the mesh; singleton agents are
-launched fresh (the previous leader's were killed — see HIL-341 below).
+Coordination state is **not** persisted (MySQL is kept out of coordination).
+A new leader starts from its local hosting facts, the fresh copies of
+`hosted_agents` on the exact peer sessions and the best confirmed placement
+registry it already has. Cluster singletons are launched fresh (see HIL-341
+below).
 
-Until that rebuild and snapshot inheritance settle the new leader places nothing
-(HIL-1217, HIL-446): work waits until every node online to it has reported, and every node
-that went away less than `CLUSTER_FAILOVER_GRACE_MS` ago has been away for that grace —
-a leader cut off from the majority stops its work only a self-fence grace after it lost
-its quorum (*Quorum-loss reaction* below), so a copy started sooner would run beside the
-one it still runs. A node that goes away while awaited is waited out from that moment; one
-that comes back is waited for by its report again. The wait holds the policy pass, the
-probe fleet, a project's own pool and an addressed agent alike — the addressed one is
-held, not refused, and placed with its verdict once the rebuild settles. Known records,
-failover and waiting retries also await import, so a newer donor's cancellation cannot
-be overtaken. The leader logs `Placement rebuild: N node(s) to
-account for their agents …` when it starts waiting and `Placement rebuild settled …`
-when it stops; on a stand whose leader has nothing to wait for it logs neither.
+Policy, probe fleet, project pools and addressed placement all wait per agent.
+A live session with an unresolved possible former host keeps that address
+held. A departure still carries its self-fence and failover grace for affected
+addresses. A later source fact, recovered record or deadline wakes the affected
+work. Before resuming it the leader checks demand, authority and the order
+again. Other addresses can proceed once their possible old placements are
+ruled out. See [Addressed Placement And Stop](transport.md#addressed-placement-and-stop).
 
 ## Who may carry placed work (HIL-445)
 
@@ -1191,16 +1188,16 @@ Placement is resource accounting, not a pick by labels and head count.
   cancellation leaves a `Stopped` tombstone, a move rewrites the record,
   a node loss either moves it or degrades it to Unplaced — each frees the reservation by
   moving the record. A dead node is not online, so while its failover grace runs it is no
-  candidate and its reservation stands in nobody's way. A fresh leader rebuilds the registry
-  (`onBecameLeader()` plus the node reports) and derives the held capacity from it the same way.
+  candidate and its reservation stands in nobody's way. A fresh leader derives held capacity
+  from the registry as it reconciles fresh hosting facts and inherits prior records.
 - **What spends no capacity.** `NODE`-scope replicas and `CLUSTER`+`LEADER` singletons are
   not in the placement registry — no node is chosen for them, and they take no slot. The
   operator declares a node's capacity net of what the node carries by itself.
 - **Waiting and retry (HIL-446).** New work that fits nowhere gets one `Unplaced` record
   with `nodeId=null`, reason and refusals; an error before choosing a host gets `Failed`
-  with `nodeId=null`. Repeated requests upsert the same agent id. The active leader,
-  after its rebuild barrier, retries at most one waiting agent per tick in round-robin
-  order. Periodic attempts are at least five seconds apart per agent. A node joining or
+  with `nodeId=null`. Repeated requests upsert the same agent id. The active leader
+  retries at most one eligible waiting agent per tick in round-robin order.
+  Periodic attempts are at least five seconds apart per agent. A node joining or
   a live reservation being released makes `Unplaced` eligible sooner, without placing
   inside the event callback; `Failed` always keeps its five seconds. Diagnostic revisions
   release no capacity and cannot wake the queue. The periodic pass also covers missed events.
@@ -1230,73 +1227,54 @@ Placement is resource accounting, not a pick by labels and head count.
   address, reservation or retry. With a real node it still awaits stop-ack; acknowledgement
   replaces that node with null and preserves cancellation. New explicit placement or request
   waits for this confirmation, then starts fresh intent; old waiters already answered by
-  cancellation are separate from the new demand. A lost stop-ack uses the existing timeout
-  query: an asked report omitting the agent confirms the stop. Late started statuses or hosted
-  reports repeat the stop, while unrelated stopped/failed statuses cannot acknowledge this
-  stop or erase a fresh placement on another host. A `Refused` truth-source verdict remains
-  terminal. Automatic POLICY/bootstrap and fleet passes declare only absent records and do
-  not lift tombstones. These records are hidden from `inspect`'s working `placements` rows.
-  `Placement canceled: '<agentId>'` logs the explicit transition. An ordinary idle stopped
-  status still forgets the record; the next addressed frame can start the instance again.
-- **Complete peer snapshots (HIL-446).** Peer protocol 22 extends the existing
-  `peer_placement_view` to `{leaderNodeId, agents, placementSnapshot}`. The required snapshot
-  is `{leaderNodeId, term, revision, records}` and names the same leader as the outer frame.
-  Its complete record list includes `Placing`, `Started`, `Failed`, `Unplaced`, `Refused`
-  and explicit `Stopped` tombstones, with each record's nullable host and diagnosis. The
-  `agents` map remains only addressable `Placing`/`Started` work, grouped by actual host;
-  waiting work and tombstones neither reserve capacity nor acquire an address from the copy.
-  The leader publishes once per changed registry revision, including diagnosis-only changes,
-  cancellations, deletion and an empty registry, and hands the same complete version to a
-  new link. Broadcast packing still encodes once for the mesh. An unsettled rebuild sends
-  no view, even after its final report, until the tick settles it; it cannot replace a
-  retained complete copy with a new partial or empty original.
-  A view is accepted only from its named leader on the authenticated peer link. Masters
-  confirm both leader and term against consensus. Slaves confirm them against the masters'
-  own membership claims. An early view remains a candidate. Learning its leader and term
-  wakes placement to confirm that same view. Accepted versions
-  advance by term, then by revision within the same leader/term. Different leaders in one
-  term are a logged conflict, never a comparison of bare revisions.
-  Every node retains its last confirmed immutable copy without a current leader. A departing
-  leader saves its latest complete original before clearing the writable registry and local
-  retries; losing an unfinished rebuild preserves the previous complete copy instead. Query
-  and handshake reports carry `{agents, placementSnapshot}`: `agents` is always what the
-  sender actually hosts, independently of the saved records. The required snapshot key is
-  `null` until a complete copy is known; a snapshot with `records=[]` is an authoritative
-  empty version. `DaemonManager::onBecameLeader()` supplies the real consensus term to placement.
-  The new leader keeps its own retained copy as a donor and selects one freshest complete
-  snapshot from rebuild reports, ordering by term and by revision within one leader/term.
-  A donor may relay a retained snapshot stamped by another node. Same-term source conflicts
-  are logged and keep the accepted copy; revisions from different sources are never compared.
-  A newer empty copy or deletion replaces older waiting and canceled intent, rather than
-  unioning their records. Report snapshots from future terms are refused.
-  Only after every live report and the existing offline/self-fence grace does inheritance
-  add missing `Failed`/`Unplaced` records with their diagnosis. Snapshot `Placing`/`Started`
-  without a confirmed host becomes `Unplaced`; real hosted instances are adopted through
-  reconciliation without a second start. `Stopped` tombstones suppress stale hosted work:
-  repeat the stop, retain cancellation, and hold newer explicit demand for stop-ack. A host
-  absent after the barrier leaves a confirmed null-host tombstone. `Refused` is re-evaluated
-  through the existing new-term declaration path and never enters automatic retry.
-  Rebuild holds every placement door until actual import, including known records and the
-  gap between the last report and tick. Held named or addressed demand then uses the rebuilt
-  truth. The local retry schedule starts afresh: `Failed` waits five seconds from settlement,
-  `Unplaced` is ready then, with one automatic attempt per tick. Recovered waits restore
-  `placementRefusals`; `Placement queue recovered: <N> waiting agent(s)` names recovery,
-  and their first ordinary retry uses `trigger=new_leader` unless another event wakes it.
-  A restarted leader learning its own older snapshot in the same term publishes above that
-  revision, including an empty result and subsequent deletions. The revision offset is local
-  to that leader/term; new terms are ordered by term, not by carrying an old bare revision.
-  `inspect.placementSnapshot` reads that complete original or retained copy on any node,
-  including without a leader, without consuming it. It uses the exact peer object shape;
-  `placements` remains the leader's working rows with nullable `nodeId`, excluding tombstones,
-  and `placementRefusals` remains its separate last-attempt diagnosis.
-  These are coordination replicas in memory, not a quorum-committed or replicated log.
-  Inheritance recovers the latest snapshot delivered to a surviving node and available to
-  rebuild. A leader dying before its last edit is delivered can lose that edit; losing all
-  copies or stopping the whole cluster loses the live accounting. Term/revision are no
-  durable journal and cannot promise recovery after those losses. Live scenario 43 on
-  ecommerce-shop proves retry after a slave returns; scenario 44 on binance-btc-tracker
-  checks complete replicas before leader death, inheritance through re-election and quorum
-  loss, and automatic start when slots return. Both restore the original full stand.
+  cancellation are separate from the new demand. The exact Stop outcome or a
+  causal hosted fact confirms that stop. A late live entry for the canceled
+  placement can prompt a Stop for that instance. A stale result cannot clear
+  a fresh assignment. A `Refused` truth-source verdict remains terminal.
+  Automatic POLICY/bootstrap and fleet passes declare only absent records
+  and do not lift tombstones. These records are hidden from `inspect`'s working
+  `placements` rows. `Placement canceled: '<agentId>'` logs the explicit
+  transition. An ordinary idle removal forgets the record so the next
+  addressed frame can start the instance again.
+- **Complete peer snapshots (HIL-446).** The leader publishes each changed
+  registry revision in the [placement view](transport.md#placement-view),
+  including changes to diagnoses, cancellations, deletion and a confirmed
+  empty registry. The complete snapshot includes `Placing`, `Started`,
+  `Failed`, `Unplaced`, `Refused` and explicit `Stopped` tombstones, with
+  nullable host and diagnosis. Only addressable `Placing` and `Started`
+  work goes in the accompanying map, grouped by host. Waiting work and
+  tombstones pay no capacity and gain no routing address from the copy.
+  Each node retains its last confirmed complete registry during leadership
+  changes. On a new session or authority change the saved copy can travel as
+  the recovery basis in [hosted agents](transport.md#hosted-agents).
+  Inheritance orders donors by term and revision within one leader and
+  term. A donor can relay a copy stamped by another node. Future terms and
+  conflicting sources in one term cannot advance the accepted copy.
+  A newer empty registry or deletion supersedes older waiting and canceled
+  intent. Late donors recover only unresolved history and respect newer
+  orders and live facts.
+  Inherited `Placing` and `Started` records without fresh host proof hold the
+  address while placement remains possible. Once covered by evidence, an
+  absent instance can be queued again. Fresh hosted instances can be adopted
+  without a second start. A `Stopped` tombstone suppresses stale work and
+  holds newer explicit demand until the exact Stop settles. `Refused` is
+  re-evaluated through new-term declaration and never enters automatic retry.
+  Recovered `Failed` work waits five seconds and `Unplaced` becomes eligible
+  when its address is clear. Recovered waits restore `placementRefusals`.
+  A restarted leader learning its own older snapshot in the same term
+  publishes above that revision, including an empty result or deletion.
+  A new term has its own revision sequence.
+  `inspect.placementSnapshot` reads the complete original or retained copy
+  on any node, including without a leader, in the peer snapshot shape.
+  `placements` shows the leader's working rows with nullable `nodeId` and
+  excludes tombstones. `placementRefusals` shows last-attempt diagnoses.
+  These in-memory copies can recover a revision delivered to a surviving
+  node. A leader dying before its last edit is delivered can lose that edit,
+  and losing all copies loses the live accounting. Live scenario 43 on
+  ecommerce-shop proves retry after a slave returns. Scenario 44 on
+  binance-btc-tracker checks complete replicas before leader death,
+  inheritance through re-election and quorum loss, and automatic start
+  when slots return. Both restore the original full stand.
 - **Not here.** Moving running agents when a node appears or capacity
   frees, and draining a node — HIL-1244.
 
@@ -1327,11 +1305,12 @@ node that does take it and has no slot free, or declares other capacities and no
 
 - **One structure, never read back out of a text.** The gate builds the refusal, and
   `PlacementCapabilityException` carries it as `refusal` beside its unchanged text, built
-  by the same factory from the same data. A node that refuses a place frame answers
-  `peer_agent_status` `failed` with the text in `error` and the gate's refusal in
-  `refusals`; a failure the gate did not raise goes with `refusals: []`, never with an
-  invented code. The leader answers a node that asked for an agent with
-  `peer_request_outcome`: `done` carries a nested `peer_placement_verdict`, placed
+  by the same factory from the same data. A host that refuses a Place answers
+  its `peer_request_outcome` with a nested `peer_agent_status` of `failed`.
+  `error` holds the text and `refusals` holds the gate's refusal. A failure from
+  outside the gate carries `refusals: []`. The leader answers a node that asked
+  for an agent with `peer_request_outcome`: `done` carries a nested
+  `peer_placement_verdict`, placed
   with `refusals: []` or not placed with the text in `reason` and the refusals
   behind it — every online node's when none fit, the gate's when the node it tried
   refused. A node that does not lead in the requested term returns `refused` with
@@ -1357,10 +1336,10 @@ node that does take it and has no slot free, or declares other capacities and no
   refusals — replaced by the next failure. New work no node takes also has one `Unplaced`
   record with no host, from which the shared leader retry is derived (HIL-446). Only a real
   attempt writes the diagnosis — choosing a node without placing (`bestNodeFor()`) writes nothing —
-  and it is dropped by an accepted attempt, by the agent's start or its re-adoption from a
-  node's report, by an explicit stop, and with leadership, won or lost. A node that does
-  not lead shows none. A new leader restores waiting diagnoses from the complete inherited
-  records after its rebuild barrier; other last-attempt history remains local to its term.
+  and it is dropped by an accepted attempt, by the agent's start or re-adoption from a
+  fresh hosted copy, by an explicit stop, and with leadership, won or lost. A node that
+  does not lead shows none. A new leader restores waiting diagnoses as it inherits the
+  complete records. Other last-attempt history remains local to its term.
 - **Where to read it.** `test:cluster:inspect` on the leader. Each row of `placements`
   carries `reason` and `refusals` — `null` and `[]` unless its record failed or is
   unplaced — and `placementRefusals` lists the last refusal of each agent:
@@ -1407,14 +1386,13 @@ survivors keep working under the new leader.
 - **Placed work in a minority (HIL-1217).** Before the project hook runs, `onQuorumLost()`
   arms the self-fence of a master hosting placed work (`ClusterPlacement::noteQuorumLost()`),
   whatever leader it answered to — a minority has no leader to take the work over. The
-  leader it answered to is forgotten, so that leader's return calls nothing off; a leader
-  that takes the placements over (`peer_placement_query`, or a placement onto the node)
-  or the node winning a term again does. Otherwise the work stops after
+  former placer is forgotten. Recognizing a leader in authority to take over the work,
+  or winning a term locally, can call off the fence. Otherwise the work stops after
   `CLUSTER_SLAVE_WORK_GRACE_MS` (`Self-fence armed: quorum lost, …` then `Self-fence:
-  quorum lost, stopping N placed agent(s)`), and the majority's fresh leader outwaits it
-  before it starts any of it again (the rebuild above). A fence that fires reports the
-  emptied node to every node still linked, so a leader that adopted the work from the
-  report of a link that came back meanwhile places it again rather than calling it started.
+  quorum lost, stopping N placed agent(s)`). The majority's leader waits out the grace
+  for affected addresses. A fence that fires publishes the local removals in
+  `hosted_agents` after the stops and RT writes, so a leader that adopted work from a
+  returning node can reconcile it again.
   Before this, a leader cut off with placed work kept it running, and the majority ran a
   second copy — the one double-run the slave self-fence below did not cover, because a
   leader answers to nobody. Scenario 24 on the online-testing stand proves both halves on
@@ -1442,13 +1420,12 @@ survivors keep working under the new leader.
   existing shutdown deadline the sender waits for the change's RT turn, its numbered
   position to reach each live writer, and pending socket output to drain.
 - **Slave grace.** On a leader change a slave keeps working (if it was) until a bounded
-  grace deadline (`CLUSTER_SLAVE_WORK_GRACE_MS`) while it awaits the new leader's
-  work-decision, so an isolated slave does not run forever. Now consumed by the self-fence
-  below (HIL-183), or when its leader tells it that it stopped leading (HIL-1287). The new
-  leader still sends `peer_placement_query` at handshake to learn what the slave hosts
-  and take over that work (HIL-440). A slave learns the leader from membership even when
-  it hosts nothing. Accepting a placement order or rebuild query makes it answer to that
-  leader for hosted work and calls off a fence armed against the old placer.
+  grace deadline (`CLUSTER_SLAVE_WORK_GRACE_MS`) while it awaits current authority,
+  including when its old leader releases it (HIL-1287). A slave learns the leader
+  from membership even when it hosts nothing. Recognizing the leader in its
+  current term makes the slave answer to that leader for hosted work and calls
+  off a fence armed against the old placer. The slave supplies its local hosting
+  facts over `hosted_agents`.
 
 ## Node health and failover (HIL-183)
 
@@ -1497,13 +1474,13 @@ equal agents does not pile onto one node.
   move would start a second copy on the node it names — which that re-check against the
   registry is what stops (HIL-719). The HIL-696 guard does not: since HIL-913 a claim whose
   agent id matches the holder reads as the agent having MOVED, the older incarnation is
-  evicted from the leader's map, and a report from a node that has left the mesh is not folded
-  at all. A second copy of a PLACED agent on a node that stayed linked is named by placement
-  itself (HIL-976): a node that takes a `peer_placement_view` giving one of its agents to
-  another node sends `peer_placement_report` at once, and the leader answers `peer_stop_agent`
-  with the "already placed on" line. That reading is for placed agents only. An agent declared
-  `AgentScope::NODE` is never placed, so it never moves; the leader keeps the entry of every
-  node holding it, and a second whole owner of what it owns is still refused for good.
+  evicted from the leader's map. Only a fresh hosted copy on a live session supplies
+  routing facts for its author. Placement reconciles an extra hosted instance against
+  the current registry and sends an exact `peer_stop_agent` when the work belongs to
+  another host (HIL-976). That reconciliation is for placed agents only. An agent
+  declared `AgentScope::NODE` is never placed, so it never moves. The leader keeps
+  the entry of every node holding it, and a second whole owner of what it owns is
+  still refused for good.
   A placement the leader sends over the mesh calls the agent's failover off at once, and logs
   `Failover of '<agent>' armed by the loss of '<node>' called off: placed afresh on '<node>'`
   (HIL-447). The re-check against the registry cannot see the case this covers: a recreated
@@ -1518,59 +1495,48 @@ equal agents does not pile onto one node.
   failure is recorded against that host. `unknown` leaves the exact order `Placing`, because the
   host may have carried it out. A result is applied only while the registry still names that
   order and no worker-started proof or newer fact superseded it; a late start from an old host is
-  stopped instead of replacing the current fact. There is no separate placement-ack timer: a
-  rejoin report judges covered work, and loss of the host session follows the ordinary failover
-  grace above.
+  stopped instead of replacing the current fact. Causal hosted facts can settle
+  ambiguity for the covered order. Session loss follows the ordinary failover
+  grace above. After the initial request outcome, worker startup, self-stop
+  and worker failure reach the leader through `hosted_agents`. A failure
+  carries the original reason for the exact placement.
 - **Exact stop obligations.** An ordinary `peer_stop_agent` is a numbered request with a
-  deadline. If it expires, the leader sends a new request with the same `stopId`; `not_delivered`
-  and `unknown` keep the obligation for rejoin or failover. A repeated `stopId` on the host waits
-  on the existing `localStops`, and each live reply belongs to the session that asked. The host
-  returns `stopped` only after its worker and RT writes finish. At rejoin, each exact stop remains
-  a separate numbered row in the `peer_placement_query` prefix, without `requestId` or
-  `deadlineAtMs`, and returns its own standalone status. The host holds the report until its
-  `localStops` settle. A missing report settles a stop only when its `queryId` is the one that
-  carried that stop in the prefix. This prefix remains while hosted-agent state is not yet a node
-  topic (not in the code yet — HIL-2375).
+  deadline. If it expires, the leader sends a new request with the same `stopId`.
+  `not_delivered` and `unknown` keep the obligation for rejoin or failover.
+  A repeated `stopId` on the host waits on the existing `localStops`, and each
+  live reply belongs to the session that asked. The host returns `stopped` after
+  its worker and RT writes finish. On a fresh session the leader resends only
+  the current debt, with the same `stopId` and `placementId` in a new request.
+  The outcome or a causal hosted observation settles that debt once. See
+  [Addressed Placement And Stop](transport.md#addressed-placement-and-stop).
 - **Self-fence (no double-run).** A node that does not lead — a slave, or a master carrying
-  placed work — whose session ends with the leader it answers to — the one that placed its
-  work, or the one that took it over with a `peer_placement_query` after a re-election
-  (HIL-440) — or is told by that leader that it leads no more (*Released by its leader*
-  above), stops those agents after `CLUSTER_SLAVE_WORK_GRACE_MS`, then reconnects via the
-  existing peer dial; a master that loses its quorum fences the same way whatever it answered
-  to (*Placed work in a minority* above). The self-fence
-  grace is held **at or below** the failover
-  grace, so the old copy of a truth source is stopped before the leader starts a new one.
-  A rejoining master's handshake leaves the slave's isolation deadline running. A fresh
-  claim from that master's session that it still leads in the term holding the work
-  cancels the fence if it arrives before the deadline. A release keeps the original
-  deadline and cause. Taking the work over in a new term still requires a placement order
-  or a rebuild query. Until takeover, release, session loss or fencing, a higher term
-  observed from another master leaves an accepted start and its status reports with the
-  master that holds the work.
-  On rejoin the node reports what it still hosts (`PeerPlacementReportDTO`) and the leader
-  reconciles against its view in both directions. The report is a COMPLETE snapshot and goes
-  out on every new link, empty set included, and again whenever the leader's published view
-  gives an agent this node hosts to another node (HIL-976). For what it NAMES, leader = truth: a
-  `peer_stop_agent` goes back for anything already re-placed elsewhere, so a returning node
-  never resurrects a moved agent. For what it does NOT name, the node is truth: an agent the
-  leader still tracks `Started` there, or a `Placing` order covered by the query's issuance
-  watermark, is running nowhere, so the record is forgotten and the agent re-placed best-fit at
-  once, with no grace waited out (HIL-719) — the emptied node is the least loaded candidate, so
-  its own fleet comes back to it. A container recreated faster than the failover grace is exactly
-  that case, and until it was made to speak up the leader reported a dead fleet as started for
-  the rest of the term. `Refused` (HIL-696), `Failed` and `Unplaced` records are left alone. A
-  `Placing` order is judged only when its sequence is at or below the rejoin query's captured
-  watermark; a newer order may still be in flight. An omitted placement is re-placed only after
-  that exact report judges it. A replacement assignment is judged only for the current leader and
-  term and within the watermark, and its completion still requires proof that the worker actually
-  started.
-  A node that leads answers to nobody and never fences; one that wins with a fence armed calls
-  it off (`Self-fence called off: this node leads now`). The same leader is the one told when a
-  hosted agent stops on its own or goes down with its worker (`peer_agent_status` `stopped`,
-  which forgets the record so the agent's owner places it again), so after a term change the
-  report reaches the leader holding the record. Before HIL-440 it went to the leader that first
-  placed the work, and a slave that had answered the new leader's query still fenced itself
-  against the dead one, stopping a fleet the new leader had just recorded as started.
+  placed work — arms the fence when its session ends with the leader it answers to
+  or that leader releases it (*Released by its leader* above). On expiry of
+  `CLUSTER_SLAVE_WORK_GRACE_MS` it stops those agents and reconnects via the
+  existing peer dial. A master that loses its quorum fences the same way whatever
+  leader it answered to (*Placed work in a minority* above). The self-fence grace
+  is held **at or below** the failover grace, so the old copy of a truth source
+  is stopped before the leader starts a new one.
+  A rejoining master's handshake leaves the slave's isolation deadline running.
+  A fresh claim on that master's exact session that it still leads in the term
+  holding the work cancels the fence if it arrives before the deadline. A release
+  keeps the original deadline and cause. A new leader can take over when the
+  slave recognizes its current authority through membership, or the master
+  recognizes it through consensus on an authenticated heartbeat. An accepted
+  placement order is also scoped to that recognized leader and term. Until
+  takeover, release, session loss or fencing, a higher term observed from
+  another master leaves the accepted start and its outstanding outcome with
+  the master that holds the work.
+  On rejoin, the hosted snapshot includes the entire current local picture,
+  including empty entries, with the old local stop barrier. The leader checks
+  named instances against current authority and placement IDs, stopping any
+  superseded instance. A covered absence allows it to retire the old placement
+  and run best-fit again once the address is clear. A newer Place may still
+  be in flight, so absence must cover its issuance boundary to judge that
+  order, and completion requires the corresponding worker proof.
+  A node that leads answers to nobody and never fences. Winning with a fence
+  armed calls it off (`Self-fence called off: this node leads now`). Local stops
+  and failures continue to update the node's topic across authority changes.
 - **Degrade gracefully.** When re-placement finds no capable+online node, the agent is
   marked `PlacementState::Unplaced`, logged, and the project `onPlacementDegraded()` hook
   fires. A node joining (`onNodeJoined`) only wakes `Unplaced`; the leader's tick makes the

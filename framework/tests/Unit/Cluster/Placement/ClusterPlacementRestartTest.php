@@ -4,8 +4,14 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Placement;
 
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Socket\DeliveryOutcome;
@@ -14,7 +20,6 @@ use Closure;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\ClusterContext;
@@ -181,7 +186,7 @@ final class ClusterPlacementRestartTest extends TestCase
         $stop = $mesh->sent[0][1];
         self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
         $oldStopped = PeerAgentStatusDTO::stopped('chat', '7', $oldOrder, $stop->authorityTerm, $stop->stopId);
-        $placement->onAgentStatus(self::HOST, $oldStopped);
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $oldStopped));
         $place = $mesh->sent[1][1];
         self::assertInstanceOf(PeerPlaceAgentDTO::class, $place);
         $order = $place->placementId;
@@ -220,34 +225,30 @@ final class ClusterPlacementRestartTest extends TestCase
         FakePlacementMesh::status($placement, self::HOST, PeerAgentStatusDTO::stopped('chat', '7'));
         $order = $placement->registry()->get('chat:7')?->placementId;
         self::assertNotNull($order);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
         $proof = new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Started, workerStarted: true);
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([$proof], queryId: $query->queryId));
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([$proof], queryId: 'old-query'));
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([]));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([$proof], null));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([], null));
         $pending = new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Placing);
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([$pending], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([$pending], null));
+        $placement->tick(1001.0);
         self::assertSame([], $sink->placed);
         self::assertSame([], $sink->notPlaced);
         self::assertSame(PlacementState::Placing, $placement->registry()->get('chat:7')?->state);
 
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
         $withoutWorker = new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Started);
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([$withoutWorker], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([$withoutWorker], null));
+        $placement->tick(1002.0);
         self::assertSame(PlacementState::Started, $placement->registry()->get('chat:7')?->state);
         self::assertSame([], $sink->placed);
         self::assertSame([], $sink->notPlaced);
 
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
-        $report = new PeerPlacementReportDTO([$proof], queryId: $query->queryId);
-        $placement->onPlacementReport(self::TARGET, $report);
-        $placement->onPlacementReport(self::TARGET, $report);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
+        $report = new HostedAgentsPicture([$proof], null);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
+        $placement->tick(1003.0);
         self::assertSame([['chat', '7', self::TARGET]], $sink->placed);
         self::assertSame([], $sink->notPlaced);
     }
@@ -262,15 +263,13 @@ final class ClusterPlacementRestartTest extends TestCase
         $this->endReplacementSession($placement, $mesh);
         $mesh->silent = [];
         $placement->noteNodeOnline(self::TARGET, 1000.1);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
-        $report = new PeerPlacementReportDTO([
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
+        $report = new HostedAgentsPicture([
             new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Started, workerStarted: true),
-        ], queryId: $query->queryId);
+        ], null);
 
-        $placement->onPlacementReport(self::TARGET, $report);
-        $placement->onPlacementReport(self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
         self::assertSame([['chat', '7', self::TARGET]], $sink->placed);
         self::assertSame([], $sink->notPlaced);
     }
@@ -329,25 +328,24 @@ final class ClusterPlacementRestartTest extends TestCase
         self::assertInstanceOf(PeerPlaceAgentDTO::class, $place);
         $order = $place->placementId;
         $proof = PeerAgentStatusDTO::started('chat', '7', 3, $order, $order->term, workerStarted: true);
-        $placement->onPeerHandshaked(self::TARGET);
-        $oldQuery = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($oldQuery);
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $previous = $topics->delivery(self::TARGET, PeerTopicName::HostedAgents);
         $placement->noteNodeOffline(self::TARGET, 1000.0);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
         $placement->noteNodeOnline(self::TARGET, 1000.1);
+        $topics->reconnect(self::TARGET);
         if ($earlyProof) {
             $placement->onAgentStatus(self::TARGET, $proof);
         }
         $liveOrder = new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Placing);
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([$liveOrder], queryId: $oldQuery->queryId));
+        $previous->receive(new PeerTopicSnapshotDTO(
+            PeerTopicName::HostedAgents, $previous->copyVersion() + 1, new HostedAgentsPicture([$liveOrder], null),
+        ));
         self::assertSame([], $sink->placed);
         self::assertSame([], $sink->notPlaced);
 
-        $report = new PeerPlacementReportDTO($reported ? [$liveOrder] : [], queryId: $query->queryId);
-        $placement->onPlacementReport(self::TARGET, $report);
-        $placement->onPlacementReport(self::TARGET, $report);
+        $report = new HostedAgentsPicture($reported ? [$liveOrder] : [], null);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
         // Even when the report left the exact Placing record intact, the old reply is retired.
         $mesh->completeRequest($place, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $proof));
         self::assertSame($earlyProof && $reported ? [['chat', '7', self::TARGET]] : [], $sink->placed);
@@ -368,18 +366,16 @@ final class ClusterPlacementRestartTest extends TestCase
         $order = $place->placementId;
         $proof = PeerAgentStatusDTO::started('chat', '7', 3, $order, $order->term, workerStarted: true);
         $placement->noteNodeOffline(self::TARGET, 1000.0);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
         $placement->noteNodeOnline(self::TARGET, 1000.1);
         $placement->onAgentStatus(self::TARGET, $proof);
         self::assertSame([], $sink->placed);
 
         $placement->onLostLeadership();
         $placement->onBecameLeader(1001.0, term: 2);
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([
             new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Started, workerStarted: true),
-        ], queryId: $query->queryId));
+        ], null));
         $mesh->completeRequest($place, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $proof));
         self::assertSame([], $sink->placed);
         self::assertSame([], $sink->notPlaced);
@@ -421,25 +417,25 @@ final class ClusterPlacementRestartTest extends TestCase
     public function testOnlyARejoinQueryAfterTheReplacementOrderCanAttestItsAbsence(): void
     {
         [$placement, $mesh, $sink] = $this->fixture();
-        $placement->onPeerHandshaked(self::TARGET);
-        $old = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($old);
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $topics->reconnect(self::TARGET);
+        $topics->hosted(self::TARGET, new HostedAgentsPicture([], null));
         $placement->restartElsewhere('chat', '7', self::HOST, self::TARGET);
         FakePlacementMesh::status($placement, self::HOST, PeerAgentStatusDTO::stopped('chat', '7'));
         $order = $placement->registry()->get('chat:7')?->placementId;
         self::assertNotNull($order);
         $placement->onAgentStatus(self::TARGET, PeerAgentStatusDTO::started('chat', '7', 3, $order, $order->term));
 
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([], queryId: $old->queryId));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([], null));
         self::assertSame($order, $placement->registry()->get('chat:7')?->placementId);
         self::assertSame([], $sink->notPlaced);
 
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
-        $report = new PeerPlacementReportDTO([], queryId: $query->queryId);
-        $placement->onPlacementReport(self::TARGET, $report);
-        $placement->onPlacementReport(self::TARGET, $report);
+        $placement->noteNodeOffline(self::TARGET, 1000.0);
+        $placement->noteNodeOnline(self::TARGET, 1000.1);
+        $topics->reconnect(self::TARGET);
+        $report = new HostedAgentsPicture([], null);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
         self::assertSame([['chat', '7', 'its worker was lost']], $sink->notPlaced);
         self::assertSame([], $sink->placed);
         self::assertNotSame($order, $placement->registry()->get('chat:7')?->placementId);
@@ -455,12 +451,10 @@ final class ClusterPlacementRestartTest extends TestCase
         $this->endReplacementSession($placement, $mesh);
         $mesh->silent = [];
         $placement->noteNodeOnline(self::TARGET, 1000.1);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
         self::assertSame([], $sink->notPlaced);
 
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO([], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture([], null));
         self::assertSame([['chat', '7', 'its worker was lost']], $sink->notPlaced);
         $record = $placement->registry()->get('chat:7');
         self::assertNotNull($record?->placementId);
@@ -685,13 +679,16 @@ final class ClusterPlacementRestartTest extends TestCase
         $first = $duties->getValue($placement)['chat:7'];
         $leftAt = $sameTime ? 1000.0 : 1001.0;
         $publication = new RuntimeException('Placement publication failed');
+        $completeBefore = $placement->placementSnapshot();
         $arms = 0;
-        $registration = TimerRegistrationFixture::loop(static function () use (&$arms): void {
-            ++$arms;
-            throw new RuntimeException('The renewed Failover could not arm');
+        $registration = TimerRegistrationFixture::loop(static function () use ($placement, $timers, &$arms): void {
+            if (isset($timers->getValue($placement)[PlacementDuty::Failover->value]['chat:7'])) {
+                ++$arms;
+                throw new RuntimeException('The renewed Failover could not arm');
+            }
         });
         $placement->setHoldWake(static function (?string $id) use (
-            $placement, $mesh, $leftAt, $hasCandidate, $proved, $notification, $publication, $native, $registration,
+            $placement, $mesh, $leftAt, $hasCandidate, $proved, $notification, $publication, $native, $registration, $completeBefore,
         ): void {
             $address = $notification === 'capacity' ? null : 'chat:7';
             if ($id !== $address || $placement->registry()->get('chat:7')?->state !== PlacementState::Unplaced) {
@@ -712,9 +709,10 @@ final class ClusterPlacementRestartTest extends TestCase
                 } else {
                     $placement->tick(1001.0);
                 }
-                self::assertNull($placement->placementSnapshot());
+                self::assertSame($completeBefore, $placement->placementSnapshot());
                 if ($notification === 'registration') {
-                    $placement->attachEventLoop($registration);
+                    $placement->detachEventLoop();
+                    new ReflectionProperty(ClusterPlacement::class, 'eventLoop')->setValue($placement, $registration);
                     $placement->setHoldWake(static function (?string $id) use ($placement): void {
                         if ($id === 'chat:7' && $placement->registry()->get($id)?->state === PlacementState::Placing) {
                             $placement->setHoldWake(null);
@@ -772,7 +770,8 @@ final class ClusterPlacementRestartTest extends TestCase
                     self::assertSame($reserved, $placement->registry()->get('chat:7'));
                 }
                 self::assertSame([], $mesh->outcomes);
-                self::assertFalse($placement->placementSnapshot()?->records[0]->workerStarted);
+                self::assertFalse($placement->registry()->get('chat:7')->workerStarted);
+                self::assertNull($placement->confirmedWorkerOrder('chat:7', self::HOST));
             }
             if (!$sameTime) {
                 $advance(1001.9);
@@ -817,7 +816,8 @@ final class ClusterPlacementRestartTest extends TestCase
         $order = $placement->registry()->get('chat:7')->placementId;
         $placement->onAgentStatus(self::HOST, PeerAgentStatusDTO::started('chat', '7', 1, $order, 1, workerStarted: true));
         $placement->noteNodeOffline(self::HOST, 1000.0);
-        self::assertSame($order, $placement->confirmedWorkerOrder('chat:7', self::HOST));
+        self::assertTrue($placement->registry()->get('chat:7')->workerStarted);
+        self::assertNull($placement->confirmedWorkerOrder('chat:7', self::HOST));
         $mesh->capabilities = [];
         $placement->setHoldWake(static function (?string $id) use ($placement, $mesh): void {
             if ($id === 'chat:7' && $placement->registry()->get($id)?->state === PlacementState::Unplaced) {
@@ -831,7 +831,7 @@ final class ClusterPlacementRestartTest extends TestCase
         $reserved = $placement->registry()->get('chat:7');
         foreach ([false, true] as $joined) {
             if ($joined) {
-                $placement->onPeerHandshaked(self::HOST);
+                PlacementTopicsFixture::forPlacement($placement)->reconnect(self::HOST);
                 $placement->noteNodeOnline(self::HOST, 1001.1);
             }
             foreach ([false, true] as $workerStarted) {
@@ -843,10 +843,8 @@ final class ClusterPlacementRestartTest extends TestCase
                 self::assertSame([], $mesh->outcomes);
             }
         }
-        $query = $mesh->takeFixtureQuery(self::HOST);
-        self::assertNotNull($query);
         $entries = [new PeerPlacedAgentEntry('chat', '7', $order, PlacementState::Started, workerStarted: true)];
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO($entries));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture($entries, null));
         self::assertSame($reserved, $placement->registry()->get('chat:7'));
         if ($leavesDuringReport) {
             $placement->setHoldWake(static function (?string $id) use ($placement): void {
@@ -856,16 +854,22 @@ final class ClusterPlacementRestartTest extends TestCase
                 }
             });
         }
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO($entries, queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture($entries, null));
+        $placement->tick(1001.1);
+        if ($leavesDuringReport) {
+            self::assertNull($placement->confirmedWorkerOrder('chat:7', self::HOST));
+            self::assertSame([], $mesh->outcomes);
+            $placement->noteNodeOnline(self::HOST, 1001.3);
+            PlacementTopicsFixture::forPlacement($placement)->reconnect(self::HOST);
+            FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture($entries, null));
+            $placement->tick(1001.3);
+        }
+        $placement->tick(1001.3);
         self::assertSame($order, $placement->confirmedWorkerOrder('chat:7', self::HOST));
         self::assertTrue($placement->placementSnapshot()?->records[0]->workerStarted);
         self::assertCount(1, $mesh->outcomes);
         self::assertSame(self::HOST, $mesh->outcomes[0][1]->reply->nodeId);
 
-        if ($leavesDuringReport) {
-            $placement->onPeerHandshaked(self::HOST);
-            $placement->noteNodeOnline(self::HOST, 1001.3);
-        }
         FakePlacementMesh::status($placement, self::HOST, PeerAgentStatusDTO::started('chat', '7', 1, $order, 1, workerStarted: false));
         self::assertNull($placement->confirmedWorkerOrder('chat:7', self::HOST));
         self::assertSame(PlacementState::Started, $placement->registry()->get('chat:7')?->state);
@@ -959,7 +963,7 @@ final class ClusterPlacementRestartTest extends TestCase
     #[TestWith([true, false])]
     #[TestWith([false, true])]
     #[TestWith([true, true])]
-    public function testASecondCorrelatedRejoinKeepsItsOwnProofAndMissingVerdict(bool $oldReportNamesSecond, bool $answered): void
+    public function testASecondSessionKeepsItsOwnProofAndMissingVerdict(bool $oldReportNamesSecond, bool $answered): void
     {
         [$placement, $mesh] = $this->fixture();
         $placement->registry()->forget('chat:7');
@@ -970,30 +974,30 @@ final class ClusterPlacementRestartTest extends TestCase
         $started = new PeerPlacedAgentEntry('chat', '7', $first->placementId, PlacementState::Started, workerStarted: true);
         $unproved = new PeerPlacedAgentEntry('chat', '8', $second->placementId, PlacementState::Placing);
         $placement->noteNodeOffline(self::HOST, 1000.0);
-        $placement->onPeerHandshaked(self::HOST);
-        $oldQuery = $mesh->takeFixtureQuery(self::HOST);
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $oldSource = $topics->reconnect(self::HOST);
         $placement->noteNodeOnline(self::HOST, 1000.0);
-        $placement->setHoldWake(static function (?string $id) use ($placement, $mesh, $started, $unproved, $oldQuery, $answered): void {
+        $placement->setHoldWake(static function (?string $id) use ($placement, $mesh, $started, $unproved, $oldSource, $topics, $answered): void {
             if ($id !== 'chat:7') {
                 return;
             }
             $placement->setHoldWake(null);
             $placement->noteNodeOffline(self::HOST, 1000.0);
-            $placement->onPeerHandshaked(self::HOST);
-            $query = $mesh->takeFixtureQuery(self::HOST);
-            self::assertNotSame($oldQuery->queryId, $query->queryId);
+            self::assertNotSame($oldSource, $topics->reconnect(self::HOST));
             $placement->noteNodeOnline(self::HOST, 1000.0);
             if ($answered) {
-                $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([$started, $unproved], queryId: $query->queryId));
+                FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([$started, $unproved], null));
             }
         });
         $oldEntries = [$started];
         if ($oldReportNamesSecond) {
             $oldEntries[] = new PeerPlacedAgentEntry('chat', '8', $second->placementId, PlacementState::Started, workerStarted: true);
         }
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO($oldEntries, queryId: $oldQuery->queryId));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture($oldEntries, null));
+        $placement->tick(1000.0);
+        $placement->tick(1000.0);
 
-        self::assertSame($first->placementId, $placement->confirmedWorkerOrder('chat:7', self::HOST));
+        self::assertSame($answered ? $first->placementId : null, $placement->confirmedWorkerOrder('chat:7', self::HOST));
         self::assertSame($second, $placement->registry()->get('chat:8'));
         self::assertNull($placement->confirmedWorkerOrder('chat:8', self::HOST));
         self::assertSame([$first->placementId, $second->placementId], array_column($placement->placementSnapshot()->records, 'placementId'));
@@ -1006,23 +1010,26 @@ final class ClusterPlacementRestartTest extends TestCase
         $placement->registry()->forget('chat:7');
         $placement->placeAgentOnNode('chat', '7', self::HOST);
         $old = $placement->registry()->get('chat:7')->placementId;
-        $placement->onPeerHandshaked(self::HOST);
-        $query = $mesh->takeFixtureQuery(self::HOST);
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $topics->reconnect(self::HOST);
         $retry = null;
         $timers = new ReflectionProperty($placement, 'timers');
-        $placement->setHoldWake(static function (?string $id) use ($placement, $timers, $old, &$retry): void {
+        $placement->setHoldWake(static function (?string $id) use ($placement, $topics, $timers, $old, &$retry): void {
             if ($id !== 'chat:7') {
                 return;
             }
             $placement->setHoldWake(null);
-            $placement->onAgentStatus(self::HOST, PeerAgentStatusDTO::failed('chat', '7', 'Old worker exited', [], $old, 1));
+            $topics->change(self::HOST, new HostedAgentsChange(new HostedAgentFailure(
+                new HostedAgentFailureKey('chat', '7', $old), 'Old worker exited', 1, true,
+            )));
             $placement->placeAgentOnNode('chat', '7', self::TARGET);
             $new = $placement->registry()->get($id)->placementId;
             $placement->onAgentStatus(self::TARGET, PeerAgentStatusDTO::failed('chat', '7', 'Worker unavailable', [], $new, 1));
             $retry = $timers->getValue($placement)[PlacementDuty::Retry->value][$id] ?? null;
         });
         $started = new PeerPlacedAgentEntry('chat', '7', $old, PlacementState::Started, workerStarted: true);
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([$started], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([$started], null));
+        $placement->tick(1000.0);
 
         self::assertSame(PlacementState::Failed, $placement->registry()->get('chat:7')?->state);
         $refusal = $placement->placementRefusals()[0] ?? null;
@@ -1081,17 +1088,16 @@ final class ClusterPlacementRestartTest extends TestCase
         FakePlacementMesh::status($placement, self::HOST, PeerAgentStatusDTO::stopped('chat', '7'));
         $order = $placement->registry()->get('chat:7')->placementId;
         $older = new PlacementId($order->leaderNodeId, $order->term, $order->sequence - 1);
-        $placement->onPeerHandshaked(self::TARGET);
-        $query = $mesh->takeFixtureQuery(self::TARGET);
-        self::assertNotNull($query);
         $entries = [new PeerPlacedAgentEntry('chat', '7', $older, PlacementState::Started, workerStarted: true)];
-        $placement->onPlacementReport(self::TARGET, new PeerPlacementReportDTO($entries));
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO($entries, queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::TARGET, new HostedAgentsPicture($entries, null));
         self::assertSame([], $sink->notPlaced);
 
         $mesh->sent = [];
-        $report = new PeerPlacementReportDTO($entries, queryId: $query->queryId);
-        $placement->onPlacementReport(self::TARGET, $report);
+        $placement->noteNodeOffline(self::TARGET, 1000.0);
+        $placement->noteNodeOnline(self::TARGET, 1000.1);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::TARGET);
+        $report = new HostedAgentsPicture($entries, null);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
         self::assertSame([['chat', '7', 'its worker was lost']], $sink->notPlaced);
         self::assertSame(PlacementState::Stopped, $placement->registry()->get('chat:7')->state);
         self::assertSame($older, $placement->registry()->get('chat:7')->placementId);
@@ -1100,12 +1106,13 @@ final class ClusterPlacementRestartTest extends TestCase
         self::assertSame(self::TARGET, $node);
         self::assertInstanceOf(PeerStopAgentDTO::class, $stop);
         self::assertSame($older, $stop->placementId);
-        $placement->onPlacementReport(self::TARGET, $report);
+        FakePlacementMesh::hosted($placement, self::TARGET, $report);
         $placement->onAgentStatus(self::TARGET, PeerAgentStatusDTO::started('chat', '7', 3, $order, $order->term, workerStarted: true));
         self::assertNull($placement->placeAgentOnBestNode('chat', '7'));
         self::assertCount(1, $mesh->sent);
 
-        $placement->onAgentStatus(self::TARGET, $stop->stoppedStatus());
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
+        $placement->tick(1000.1);
         $new = $placement->registry()->get('chat:7')->placementId;
         self::assertGreaterThan($order->sequence, $new->sequence);
         self::assertSame([], $sink->placed);
@@ -1121,14 +1128,12 @@ final class ClusterPlacementRestartTest extends TestCase
             }
             self::assertSame($frame->placementId, $placement->registry()->get('chat:7')?->placementId);
             self::assertSame(PlacementState::Placing, $placement->registry()->get('chat:7')?->state);
-            $placement->onPeerHandshaked($node);
-            $query = $mesh->takeFixtureQuery($node);
-            self::assertNotNull($query);
+            PlacementTopicsFixture::forPlacement($placement)->reconnect($node);
             $proof = new PeerPlacedAgentEntry('chat', '7', $frame->placementId, PlacementState::Started, workerStarted: true);
-            $report = new PeerPlacementReportDTO([$proof], queryId: $query->queryId);
-            $placement->onPlacementReport($node, $report);
+            $report = new HostedAgentsPicture([$proof], null);
+            FakePlacementMesh::hosted($placement, $node, $report);
             self::assertSame([['chat', '7', $node]], $sink->placed);
-            $placement->onPlacementReport($node, $report);
+            FakePlacementMesh::hosted($placement, $node, $report);
         };
         $placement->restartElsewhere('chat', '7', self::HOST, self::TARGET);
         FakePlacementMesh::status($placement, self::HOST, PeerAgentStatusDTO::stopped('chat', '7'));
@@ -1431,10 +1436,9 @@ final class ClusterPlacementRestartTest extends TestCase
         self::assertSame([], $sink->placed);
 
         $placement->noteNodeOnline(self::HOST, 1000.1);
-        $placement->onPeerHandshaked(self::HOST);
-        $query = $mesh->takeFixtureQuery(self::HOST);
+        PlacementTopicsFixture::forPlacement($placement)->reconnect(self::HOST);
         self::assertSame($original, $placement->registry()->get('chat:7'));
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([], queryId: $query->queryId));
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([], null));
         self::assertSame(self::TARGET, $placement->registry()->get('chat:7')?->nodeId);
         self::assertSame([], $sink->notPlaced);
 
@@ -1548,10 +1552,12 @@ final class ClusterPlacementRestartTest extends TestCase
         if ($completion !== 'local') {
             $stop = $mesh->sent[0][1];
             if ($completion === 'rejoin') {
-                $placement->onPeerHandshaked($host);
-                $query = $mesh->takeFixtureQuery($host);
-                self::assertNotNull($query);
-                $placement->onPlacementReport($host, new PeerPlacementReportDTO([], queryId: $query->queryId));
+                PlacementTopicsFixture::forPlacement($placement)->reconnect($host);
+                FakePlacementMesh::hosted($placement, $host, new HostedAgentsPicture([], null));
+                if ($rebind) {
+                    $loop->tick();
+                    $placement->dispatchReady();
+                }
             } elseif ($completion === 'grace') {
                 $placement->noteNodeOffline($host, 1000.0);
                 unset($mesh->capabilities[$host]);
@@ -1636,10 +1642,8 @@ final class ClusterPlacementRestartTest extends TestCase
 
         new ReflectionProperty($placement, 'tickNow')->setValue($placement, 1000.0);
         if ($rejoin) {
-            $placement->onPeerHandshaked(self::HOST);
-            $query = $mesh->takeFixtureQuery(self::HOST);
-            self::assertNotNull($query);
-            $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([], queryId: $query->queryId));
+            PlacementTopicsFixture::forPlacement($placement)->reconnect(self::HOST);
+            FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([], null));
         } else {
             $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()));
         }
@@ -1686,6 +1690,9 @@ final class ClusterPlacementRestartTest extends TestCase
         [$placement, $mesh, $sink] = $this->fixture();
         $mesh->capabilities['successor'] = [self::SLOTS];
         $mesh->capabilities['new-target'] = [self::SLOTS];
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $topics->hosted('successor', new HostedAgentsPicture([], null));
+        $topics->hosted('new-target', new HostedAgentsPicture([], null));
         $placement->registry()->put(new PlacementRecord('chat', '7', self::HOST, PlacementState::Started,
             placementId: new PlacementId('leader', 1, 1)));
         $placement->restartElsewhere('chat', '7', self::HOST, self::TARGET);
@@ -1774,7 +1781,7 @@ final class ClusterPlacementRestartTest extends TestCase
     public function testTheRequestPortCanReturnAStopReplyImmediately(): void
     {
         [$placement, $mesh] = $this->fixture();
-        $mesh->onDelivered = static function (string $node, PeerDTO $frame) use ($mesh): void {
+        $mesh->whenPositioned = static function (string $node, PeerDTO $frame) use ($mesh): void {
             if ($frame instanceof PeerStopAgentDTO) {
                 $mesh->completeRequest($frame, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $frame->stoppedStatus()));
             }
@@ -1787,17 +1794,18 @@ final class ClusterPlacementRestartTest extends TestCase
 
     public function testLateNotDeliveredDoesNotClearTheSubmittedRejoinStop(): void
     {
-        [$placement, $mesh] = $this->fixture();
+        [$placement, $mesh] = $this->fixture(rejoinStops: true);
         $placement->restartElsewhere('chat', '7', self::HOST, self::TARGET);
         $stop = $mesh->sent[0][1];
         $tracked = new ReflectionProperty(ClusterPlacement::class, 'peerStops')->getValue($placement)['chat:7'];
-        $placement->onPeerHandshaked(self::HOST);
-        $query = $mesh->takeFixtureQuery(self::HOST);
+        $joined = PlacementTopicsFixture::forPlacement($placement)->reconnect(self::HOST);
         $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::NotDelivered));
         self::assertTrue($tracked->sent);
-        self::assertSame($query->queryId, $tracked->queryId);
+        self::assertSame($joined, $tracked->positionedSession->get());
         self::assertSame(self::HOST, $placement->registry()->get('chat:7')?->nodeId);
-        $placement->onPlacementReport(self::HOST, new PeerPlacementReportDTO([], queryId: $query->queryId));
+        $mesh->completeRequest($stop, new PeerRequestOutcome(DeliveryOutcome::Done, reply: $stop->stoppedStatus()), attempt: 1);
+        FakePlacementMesh::hosted($placement, self::HOST, new HostedAgentsPicture([], null));
+        $placement->tick(1001.0);
         self::assertSame(self::TARGET, $placement->registry()->get('chat:7')?->nodeId);
     }
 
@@ -1839,16 +1847,21 @@ final class ClusterPlacementRestartTest extends TestCase
         $placement->beginInPlaceRestart('chat', '7');
         $placement->noteAgentStopped('chat', '7');
         self::assertSame([], $mesh->sent);
-        $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('query', 0));
-        self::assertInstanceOf(PeerPlacementReportDTO::class, $mesh->sent[0][1]);
-        self::assertSame('chat', $mesh->sent[0][1]->agents[0]->agentType);
-        $mesh->sent = [];
+        $topics = PlacementTopicsFixture::forPlacement($placement);
+        $frames = $topics->subscribe('leader');
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        self::assertInstanceOf(HostedAgentsPicture::class, $frames[0]->picture);
+        self::assertSame('chat', $frames[0]->picture->agents[0]->agentType);
+        $order = $placement->localPlacementId('chat:7');
 
         $placement->endInPlaceRestart('chat', '7', false, 'start refused');
-        self::assertCount(1, $mesh->sent);
-        self::assertSame('leader', $mesh->sent[0][0]);
-        self::assertInstanceOf(PeerAgentStatusDTO::class, $mesh->sent[0][1]);
-        self::assertSame(PlacementState::Failed, $mesh->sent[0][1]->state);
+        self::assertSame([], $mesh->sent);
+        $after = array_slice($topics->frames('leader'), count($frames));
+        self::assertCount(1, $after);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $after[0]);
+        self::assertInstanceOf(HostedAgentFailure::class, $after[0]->change->value);
+        self::assertEquals($order, $after[0]->change->value->key->placementId);
+        self::assertSame('start refused', $after[0]->change->value->reason);
     }
 
     public function testTruthSourceRefusalWinsOverAStopDuringRestart(): void
@@ -1879,7 +1892,7 @@ final class ClusterPlacementRestartTest extends TestCase
      * @param ?PlacementObserver $observer Observer whose degraded outcomes the test checks
      * @return array{ClusterPlacement, RestartTestMesh, RestartTestSink} Isolated placement harness
      */
-    private function fixture(?PlacementObserver $observer = null): array
+    private function fixture(?PlacementObserver $observer = null, bool $rejoinStops = true): array
     {
         $mesh = new RestartTestMesh([
             self::HOST => [self::SLOTS],
@@ -1887,11 +1900,16 @@ final class ClusterPlacementRestartTest extends TestCase
         ]);
         $sink = new RestartTestSink();
         $placement = new ClusterPlacement('leader', $mesh, new RestartTestExecutor(), $observer, failoverGraceMs: 1000, restartSink: $sink);
+        $topics = new PlacementTopicsFixture('leader', $placement, $rejoinStops);
         $placement->onBecameLeader(1000.0, term: 1);
-        FakePlacementMesh::reply($placement, self::HOST, new PeerPlacementReportDTO([]));
-        FakePlacementMesh::reply($placement, self::TARGET, new PeerPlacementReportDTO([]));
+        $topics->hosted(self::HOST, new HostedAgentsPicture([], null));
+        $topics->hosted(self::TARGET, new HostedAgentsPicture([], null));
         $placement->tick(1000.0);
-        $placement->registry()->put(new PlacementRecord('chat', '7', self::HOST, PlacementState::Started));
+        $placement->placeAgentOnNode('chat', '7', self::HOST);
+        $order = $mesh->sent[0][1];
+        $mesh->completeRequest($order, new PeerRequestOutcome(DeliveryOutcome::Done,
+            reply: PeerAgentStatusDTO::started('chat', '7', 1, $order->placementId, 1)));
+        $mesh->sent = [];
 
         return [$placement, $mesh, $sink];
     }
@@ -1900,7 +1918,6 @@ final class ClusterPlacementRestartTest extends TestCase
 /** Peer links and capabilities mutable at the stop boundary. */
 final class RestartTestMesh implements PlacementMesh
 {
-    use PlacementQueryFixture;
     use PlacementRequestFixture;
 
     /** @var list<array{string, PeerDTO}> */
@@ -1922,7 +1939,6 @@ final class RestartTestMesh implements PlacementMesh
     {
         $this->sent[] = [$nodeId, $frame];
         $linked = !in_array($nodeId, $this->silent, true);
-        $this->captureFixtureQuery($frame, $nodeId, $linked);
         if (!$linked) {
             return false;
         }
@@ -1933,7 +1949,6 @@ final class RestartTestMesh implements PlacementMesh
 
     public function broadcastToNodes(PeerDTO $frame): void
     {
-        $this->captureFixtureQuery($frame);
     }
 
     public function nodeCapabilities(string $nodeId): ?array

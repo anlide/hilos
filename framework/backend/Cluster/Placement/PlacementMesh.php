@@ -25,8 +25,7 @@ use Hilos\Cluster\Peer\PeerLink;
 interface PlacementMesh
 {
     /**
-     * Sends an addressed placement turn to the target node.
-     * A rejoin prefix may resolve its packed orders and receive a receipt when the turn is positioned.
+     * Sends an addressed placement frame to the target node.
      *
      * @param string $nodeId Target node id
      * @param PeerDTO $frame Placement frame to send
@@ -47,9 +46,6 @@ interface PlacementMesh
 
     /**
      * Delivers a placement frame to every handshaked peer.
-     *
-     * Used for the rebuild query a fresh leader broadcasts to re-learn which node hosts
-     * which placed agent.
      *
      * @param PeerDTO $frame Placement frame to broadcast
      */

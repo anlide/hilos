@@ -21,6 +21,7 @@ use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Cluster\Tls\ClusterCertificateIssuer;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
@@ -179,6 +180,9 @@ final class ClusterPolicySeamTest extends TestCase
         $placement = Hilos::$cluster->placement();
 
         $this->assertNotNull($placement, 'the transport builds the coordinator once an executor is registered');
+        $now = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        $placement->onBecameLeader($now);
+        $placement->tick($now);
         $this->assertNull($placement->placeAgentOnBestNode('render', null));
         $this->assertSame(1, $policy->asked, 'the project policy is what ranked the candidate nodes');
     }

@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
+use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
+use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Cluster\Peer\Topic\PlacementView;
+use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Closure;
 use ErrorException;
 use Generator;
@@ -13,11 +19,8 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementViewDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerSendAdmission;
@@ -307,7 +310,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             $mesh->answerRequest($mesh->sent[0][1], PeerPlacementVerdictDTO::notPlaced('policy', null, PlacementState::Unplaced, 'no host'));
             $placement->requirePlacement('policy', null);
             $mesh->answerRequest($mesh->sent[1][1], PeerPlacementVerdictDTO::placed('policy', null, 'other'));
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, [])));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, [])));
             $holds->release($id);
             new ReflectionMethod(SignalDispatcher::class, 'advanceReleasedSignal')->invoke($dispatcher, $this->workers, null);
             $release = $dispatcher->signalDispatchState()->released;
@@ -2459,7 +2462,8 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
                 $order = new PlacementId('leader', 7, 1);
                 PlaceRequestFixture::receive($placement, 'leader', new PeerPlaceAgentDTO('policy', null, $order));
                 $record = new PlacementRecord('policy', null, 'b', PlacementState::Placing, placementId: $order);
-                $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', ['b' => [new PeerPlacedAgentEntry('policy', null)]],
+                PlacementTopicsFixture::receiveView($placement, 'leader',
+                    new PlacementView('leader', ['b' => [new PeerPlacedAgentEntry('policy', null)]],
                     new PlacementSnapshot('leader', 7, 1, [$record])));
             });
             $this->report(new WorkerAgentStartedDTO('policy', 'policy'));
@@ -2707,7 +2711,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     /** @param bool $leaderKnown Whether consensus can address the new leader as soon as its query arrives */
     #[TestWith([true])]
     #[TestWith([false])]
-    public function testANewLeaderQueryTakesThePeerWaitBeforeTheFailedTimerWalk(bool $leaderKnown): void
+    public function testRecognizedLeadershipTakesThePeerWaitBeforeTheFailedTimerWalk(bool $leaderKnown): void
     {
         $mesh = new FakePlacementMesh(['leader' => ['slots=10']]);
         $authority = new SnapshotTestLeadership('leader', 7);
@@ -2730,23 +2734,23 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
                 $old = $placement->onDemandPause('policy');
                 $authority->leader = $leaderKnown ? 'next' : null;
                 $authority->currentTerm = 8;
-                $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-view', 8));
+                PlacementTopicsFixture::recognize($placement, 'next', 8);
                 self::assertNotNull($old);
                 self::assertSame($old, $placement->onDemandPause('policy'));
             });
             $this->dispatch();
             self::assertSame([], $this->outcomes());
             if (!$leaderKnown) {
-                self::assertCount(2, $mesh->sent);
+                self::assertCount(1, $mesh->sent);
                 self::assertSame(2, $attempts);
                 $authority->leader = 'next';
                 $clock->setValue($placement, 15.0);
                 $this->network->within('b', $loop->tick(...));
                 $this->dispatch();
             }
-            self::assertCount(3, $mesh->sent);
-            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', null, 8)], $mesh->sent[2]);
-            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[2][1],
+            self::assertCount(2, $mesh->sent);
+            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', null, 8)], $mesh->sent[1]);
+            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[1][1],
                 PeerPlacementVerdictDTO::notPlaced('policy', null, PlacementState::Unplaced, 'no host')));
             $this->dispatch();
             self::assertEquals([new PeerRequestOutcomeDTO(77, DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)], $this->outcomes());
@@ -2824,19 +2828,19 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             $this->network->within('b', static function () use ($authority, $placement): void {
                 $authority->leader = 'next';
                 $authority->currentTerm = 8;
-                $placement->onPlacementQuery('next', new PeerPlacementQueryDTO('new-view', 8));
+                PlacementTopicsFixture::recognize($placement, 'next', 8);
             });
             $this->drainReadySignals();
             self::assertSame($remaining, iterator_to_array($holds->agentCandidates('policy'), false));
-            self::assertCount(5, $mesh->sent);
-            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', null, 8)], $mesh->sent[3]);
-            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', 'room', 8)], $mesh->sent[4]);
-            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[4][1],
+            self::assertCount(4, $mesh->sent);
+            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', null, 8)], $mesh->sent[2]);
+            self::assertEquals(['next', new PeerPlacementRequestDTO('policy', 'room', 8)], $mesh->sent[3]);
+            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[3][1],
                 PeerPlacementVerdictDTO::notPlaced('policy', 'room', PlacementState::Unplaced, 'room unavailable')));
             $this->dispatch();
             self::assertEquals([new PeerRequestOutcomeDTO(78, DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)], $this->outcomes());
             self::assertSame($remaining, iterator_to_array($holds->agentCandidates('policy'), false));
-            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[3][1],
+            $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[2][1],
                 PeerPlacementVerdictDTO::notPlaced('policy', null, PlacementState::Unplaced, 'no host')));
             $this->drainReadySignals();
             self::assertSame(array_fill(0, count($original), 'policy-page'), $this->master->unreachable);
@@ -3221,7 +3225,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
 
         $verdict = PeerPlacementVerdictDTO::notPlaced('policy', null, PlacementState::Unplaced, 'no host');
         $this->network->within('b', static fn () =>
-            $placement->onPlacementView('leader', new PeerPlacementViewDTO('leader', [], new PlacementSnapshot('leader', 7, 1, []))));
+            PlacementTopicsFixture::receiveView($placement, 'leader', new PlacementView('leader', [], new PlacementSnapshot('leader', 7, 1, []))));
         $resumeEffects = false;
         $this->master->beforeAgentDelivery = function () use ($placement, $mesh, $verdict, $holds, $firstId, &$resumeEffects): void {
             $this->master->beforeAgentDelivery = null;
@@ -3269,7 +3273,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $mesh = new FakePlacementMesh(['leader' => ['slots=10']]);
         $leadership = new SnapshotTestLeadership('leader', 7);
         $placement = $this->bindPolicyPlacement($mesh, $leadership);
-        $this->network->within('b', static fn () => $placement->onPlacementQuery('leader', new PeerPlacementQueryDTO('view', 7)));
+        $this->network->within('b', static fn () => PlacementTopicsFixture::recognize($placement, 'leader', 7));
         $mesh->sent = [];
         $this->request(52, 'policy');
         self::assertCount(1, $mesh->sent);
@@ -3380,9 +3384,10 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         });
         $placement = $this->bindPolicyPlacement($mesh, new SnapshotTestLeadership('b', 7));
         $this->network->within('b', static function () use ($placement): void {
+            PlacementTopicsFixture::forPlacement($placement);
             $placement->onBecameLeader(10.0, 7);
-            $query = new ReflectionProperty($placement, 'rebuildQueryId')->getValue($placement);
-            $placement->onPlacementReport('c', new PeerPlacementReportDTO([], queryId: $query));
+
+            FakePlacementMesh::hosted($placement, 'c', new HostedAgentsPicture([], null));
             $placement->tick(11.0);
         });
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($this->network->server('b'), $placement);
@@ -3432,10 +3437,11 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $placement = new ClusterPlacement('b', $mesh, $executor);
         $clock = new ReflectionProperty($placement, 'tickNow');
         $clock->setValue($placement, 10.0);
+        PlacementTopicsFixture::forPlacement($placement);
         $placement->onBecameLeader(10.0, 7);
         $placement->attachEventLoop($this->loop);
         if (!$local) {
-            FakePlacementMesh::reply($placement, 'a', new PeerPlacementReportDTO([]));
+            FakePlacementMesh::hosted($placement, 'a', new HostedAgentsPicture([], null));
         }
         $this->network->within('b', $placement->dispatchReady(...));
         new ReflectionProperty(PeerServer::class, 'placement')->setValue($this->network->server('b'), $placement);
@@ -3466,11 +3472,13 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
                     $placement->noteAgentStarted('policy', 'second', placementId: $second);
                 });
             } else {
-                $this->network->within('a', function () use ($first, $second): void {
-                    $peer = $this->network->server('a');
-                    self::assertTrue($peer->sendToNode('b', PeerAgentStatusDTO::failed('policy', 'first', 'no worker',
-                        placementId: $first, authorityTerm: 7)));
-                    self::assertTrue($peer->sendToNode('b', PeerAgentStatusDTO::started('policy', 'second', 1, $second, 7)));
+                $this->network->within('b', static function () use ($placement, $first, $second): void {
+                    $topics = PlacementTopicsFixture::forPlacement($placement);
+                    $topics->change('a', new HostedAgentsChange(new HostedAgentFailure(
+                        new HostedAgentFailureKey('policy', 'first', $first), 'no worker', 7, false,
+                    )));
+                    $topics->change('a', new HostedAgentsChange(new PeerPlacedAgentEntry('policy', 'second', $second, PlacementState::Started)));
+                    $placement->dispatchReady();
                 });
             }
             $failed = PeerPlacementVerdictDTO::notPlaced('policy', 'first', PlacementState::Failed, 'no worker')->withAuthorityTerm(7);
@@ -3527,15 +3535,18 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         });
         $placement = $this->bindPolicyPlacement($mesh, new SnapshotTestLeadership('b', 7));
         new ReflectionProperty($placement, 'tickNow')->setValue($placement, 11.0);
-        $this->network->within('b', static fn () => $placement->onBecameLeader(10.0, 7));
+        $this->network->within('b', static function () use ($placement): void {
+            PlacementTopicsFixture::forPlacement($placement);
+            $placement->onBecameLeader(10.0, 7);
+        });
         $this->request(54, 'policy');
         $this->request(55, 'policy');
         $this->network->within('b', static fn () => $placement->requirePlacement('neighbor', null));
         self::assertSame(2, $this->master->agentSignalHolds()->getParkedCount());
         self::assertSame([], $orders);
         $this->network->within('b', static function () use ($placement): void {
-            $query = new ReflectionProperty($placement, 'rebuildQueryId')->getValue($placement);
-            $placement->onPlacementReport('c', new PeerPlacementReportDTO([], queryId: $query));
+
+            FakePlacementMesh::hosted($placement, 'c', new HostedAgentsPicture([], null));
             $placement->tick(11.0);
         });
         self::assertSame(['policy', 'neighbor'], array_column($orders, 'agentType'));
@@ -3785,7 +3796,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
             Hilos::$cluster->registerWorkerPlacement($placement);
             Hilos::$cluster->registerPlacementVerdictSink($this->master);
             $order = new PlacementId('a', 7, 1);
-            $placement->onPlacementQuery('a', new PeerPlacementQueryDTO('query', 7));
+            PlacementTopicsFixture::recognize($placement, 'a', 7);
             PlaceRequestFixture::receive($placement, 'a', new PeerPlaceAgentDTO('hosted', null, $order));
             $placement->beginLocalPlacementRecovery('hosted', $order);
         });
@@ -3825,7 +3836,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         self::assertNotNull($timer->getDeadline());
         $this->network->within('b', static function () use ($placement): void {
             $record = new PlacementRecord('hosted', null, 'c', PlacementState::Started, placementId: new PlacementId('a', 7, 2), workerStarted: true);
-            $placement->onPlacementView('a', new PeerPlacementViewDTO('a', ['c' => [new PeerPlacedAgentEntry('hosted', null)]],
+            PlacementTopicsFixture::receiveView($placement, 'a', new PlacementView('a', ['c' => [new PeerPlacedAgentEntry('hosted', null)]],
                 new PlacementSnapshot('a', 7, 2, [$record])));
         });
         $this->dispatch();

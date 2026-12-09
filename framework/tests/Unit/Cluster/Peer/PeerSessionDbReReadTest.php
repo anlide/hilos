@@ -15,8 +15,8 @@ use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementQueryDTO;
-use Hilos\Cluster\Peer\DTO\PeerPlacementReportDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
+use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -268,7 +268,7 @@ final class PeerSessionDbReReadTest extends TestCase
     }
 
     /** Quorum recovery can cut the writer after registration and before placement. */
-    public function testWriterCutOnQuorumGainKeepsThePlacementReportAndJoin(): void
+    public function testWriterCutOnQuorumGainKeepsTheHostedSnapshotAndJoin(): void
     {
         $held = null;
         $this->recordJoinsAndLeaves('a');
@@ -302,8 +302,8 @@ final class PeerSessionDbReReadTest extends TestCase
             ],
             $this->events['a'],
         );
-        $report = 'p2 a>b ' . PeerPlacementReportDTO::MESSAGE_TYPE;
-        self::assertCount(2, array_filter($this->network->journal(), static fn (string $event): bool => $event === $report));
+        $hosted = 'p2 a>b ' . PeerTopicSnapshotDTO::MESSAGE_TYPE;
+        self::assertContains($hosted, $this->network->journal());
     }
 
     /**
@@ -320,7 +320,7 @@ final class PeerSessionDbReReadTest extends TestCase
         $membership = $this->createStub(MembershipObserver::class);
         $membership->method('onNodeJoined')->willReturnCallback(function (ClusterNode $peer) use ($server): void {
             $this->events['a'][] = "joined:{$peer->nodeId}";
-            self::assertTrue($server->sendToNode($peer->nodeId, new PeerPlacementQueryDTO('join', 1)));
+            self::assertTrue($server->sendToNode($peer->nodeId, new PeerTopicResyncDTO(PeerTopicName::PlacementView)));
         });
         $this->network->within('a', static fn () => Hilos::$cluster->registerMembershipObserver($membership));
 
@@ -385,14 +385,13 @@ final class PeerSessionDbReReadTest extends TestCase
         $placements = [];
         foreach ($resumed->deliveredFrames('a') as $wire) {
             $frame = PeerDTO::fromWire($wire);
-            if ($frame instanceof PeerPlacementReportDTO || $frame instanceof PeerPlacementQueryDTO) {
+            if ($frame instanceof PeerTopicResyncDTO || ($frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents)) {
                 $placements[json_decode($wire, true)[PeerSessionWire::FIELD_SEQUENCE]] = $frame::MESSAGE_TYPE;
             }
         }
         self::assertSame([
-            $placementPosition => PeerPlacementReportDTO::MESSAGE_TYPE,
-            $placementPosition + 1 => PeerPlacementQueryDTO::MESSAGE_TYPE,
-            $placementPosition + 2 => PeerPlacementReportDTO::MESSAGE_TYPE,
+            $placementPosition => PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            $placementPosition + 1 => PeerTopicResyncDTO::MESSAGE_TYPE,
         ], $placements);
     }
 
@@ -637,7 +636,7 @@ final class PeerSessionDbReReadTest extends TestCase
             ],
             $this->events['a'],
         );
-        self::assertContains('p3 a>b ' . PeerPlacementReportDTO::MESSAGE_TYPE, $this->network->journal());
+        self::assertContains('p3 a>b ' . PeerTopicSnapshotDTO::MESSAGE_TYPE, $this->network->journal());
     }
 
     public function testReconnectingWithinTheSessionWindowKeepsTheCopies(): void
@@ -753,23 +752,18 @@ final class PeerSessionDbReReadTest extends TestCase
     }
 
     /**
-     * @param string $node Node handing over its placement report
-     * @param Closure(): void $handOver Runs once while placement is on the handshake stack
+     * @param string $node Node preparing its first hosted snapshot
+     * @param Closure(): void $handOver Runs once while a snapshot is selected for the exact session
      */
     private function onPlacementHandOver(string $node, Closure $handOver): void
     {
-        $this->network->within($node, function () use ($node, $handOver): void {
-            $server = $this->network->server($node);
-            $placement = new ClusterPlacement($node, $server, $this->createStub(PlacementExecutor::class));
-            $placement->setHoldWake(static function () use ($placement, $handOver): void {
-                $placement->setHoldWake(null);
-                $handOver();
-            });
-            Closure::bind(static function () use ($server, $placement): void {
-                $server->placement = $placement;
-            }, null, PeerServer::class)();
-            Hilos::$cluster->registerPlacement($placement);
-        });
+        $server = $this->network->server($node);
+        $server->registerPlacementTopic(
+            PeerTopicName::HostedAgents,
+            new HostedAgentsPicture([], null),
+            static function (): void {},
+            beforeFirstSnapshot: $handOver,
+        );
     }
 
     /**

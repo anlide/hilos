@@ -16,12 +16,6 @@ final class ReceivedPlacementStop
     /** @var array<int, array{PeerRequestReply, ?int}> Independent answers and the authority they joined under */
     private array $replies = [];
 
-    /** Whether a query prefix also needs the standalone status. */
-    public private(set) bool $report = false;
-
-    /** Placing authority under which the prefix repeated this stop. */
-    public private(set) ?int $reportGeneration = null;
-
     /**
      * @param string $nodeId Leader that sent the stop
      * @param PeerStopAgentDTO $order Accepted command
@@ -42,16 +36,11 @@ final class ReceivedPlacementStop
     }
 
     /**
-     * @param ?PeerRequestReply $reply Session-specific response, or null for a stop in a query prefix
+     * @param PeerRequestReply $reply Session-specific response
      * @param ?int $placingGeneration Placing authority on acceptance, or null to check the current leader
      */
-    public function await(?PeerRequestReply $reply, ?int $placingGeneration): void
+    public function await(PeerRequestReply $reply, ?int $placingGeneration): void
     {
-        if ($reply === null) {
-            $this->report = true;
-            $this->reportGeneration = $placingGeneration;
-            return;
-        }
         $key = spl_object_id($reply);
         $this->replies[$key] = [$reply, $placingGeneration];
         $reply->defer(function () use ($key): void {
