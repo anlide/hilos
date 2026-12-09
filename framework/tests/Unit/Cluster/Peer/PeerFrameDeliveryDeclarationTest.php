@@ -5,13 +5,30 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use DirectoryIterator;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
+use Hilos\Cluster\Peer\Topic\RtClaimsChange;
+use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -21,6 +38,8 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Socket\DeliveryClass;
+use Hilos\Socket\DeliveryOutcome;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -31,6 +50,16 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
     /** Every concrete frame in the DTO directory must supply a complete declaration. */
     public function testEveryConcretePeerFrameDeclaresDelivery(): void
     {
+        $markedTypes = [
+            PeerAgentStatusDTO::class,
+            PeerCommandReplyDTO::class,
+            PeerPageAccessReassessDTO::class,
+            PeerPlaceAgentDTO::class,
+            PeerStopAgentDTO::class,
+            PeerRtReplicaOfferDTO::class,
+            PeerSignalDTO::class,
+            PeerSourceInterestAnsweredDTO::class,
+        ];
         $count = 0;
         foreach (new DirectoryIterator(dirname(__DIR__, 4) . '/backend/Cluster/Peer/DTO') as $file) {
             if (!$file->isFile() || $file->getExtension() !== 'php') {
@@ -42,7 +71,9 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
                 continue;
             }
 
-            $this->assertOrderGroups($class::delivery(), $class);
+            $delivery = $class::delivery();
+            $this->assertOrderGroups($delivery, $class);
+            self::assertSame(in_array($class, $markedTypes, true), $delivery->carriesAfter(), $class);
             ++$count;
         }
 
@@ -58,27 +89,76 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
     #[TestWith([[SignalDelivery::META_KEY => 'unconfirmed'], DeliveryClass::Unguaranteed, DeliveryClass::Unguaranteed])]
     public function testPeerSignalFramesDeclareDelivery(array $meta, DeliveryClass $agentClass, DeliveryClass $clientClass): void
     {
-        $agent = new PeerSignalDTO('a', 'b', 'reader', null, $this->signal(SignalTypeConstants::AGENT_SIGNAL, $meta));
+        $agent = new PeerSignalDTO('a', 'b', 'reader', null, self::signal(SignalTypeConstants::AGENT_SIGNAL, $meta));
         self::assertEquals(new PeerFrameDelivery($agentClass, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent]),
             $agent->frameDelivery());
+        self::assertTrue($agent->frameDelivery()->carriesAfter());
 
-        $client = new PeerClientSignalDTO('a', 'b', 'viewer', $this->signal(SignalTypeConstants::WS_USER, $meta));
-        $fanout = new PeerClientFanoutDTO('a', $this->signal(SignalTypeConstants::WS_ALL, $meta));
+        $client = new PeerClientSignalDTO('a', 'b', 'viewer', self::signal(SignalTypeConstants::WS_USER, $meta));
+        $fanout = new PeerClientFanoutDTO('a', self::signal(SignalTypeConstants::WS_ALL, $meta));
         $clientDelivery = new PeerFrameDelivery($clientClass, PeerLane::Control, afterWrites: false, orderGroups: []);
         self::assertEquals($clientDelivery, $client->frameDelivery());
         self::assertEquals($clientDelivery, $fanout->frameDelivery());
     }
 
-    /** An upload reservation uses its own declaration even when the signal is marked unconfirmed. */
+    /**
+     * @param PeerDTO $frame Frame with an instance-specific declaration
+     * @param PeerFrameDelivery $expected Delivery declared for the decoded instance
+     */
+    #[DataProvider('instanceDeliveries')]
+    public function testPeerInstancesDeclareAfterAndGroups(PeerDTO $frame, PeerFrameDelivery $expected): void
+    {
+        $original = $frame->toJson();
+        $line = PeerSessionWire::packAfter($original, $frame->frameDelivery(), 18);
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $parsed = PeerDTO::fromWireData($data, $line);
+        self::assertEquals($expected, $parsed->frameDelivery());
+        self::assertSame($expected->afterWrites ? 18 : null, PeerSessionWire::afterOf($parsed, $data));
+        if (!$expected->afterWrites) {
+            self::assertSame($original, $line);
+        }
+    }
+
+    /** @return array<string, array{PeerDTO, PeerFrameDelivery}> Declarations selected by the topic, reply, or signal portion */
+    public static function instanceDeliveries(): array
+    {
+        $claims = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: []);
+        $refusals = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent]);
+        $membership = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]);
+        $source = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
+        $status = PeerAgentStatusDTO::started('reader', '1', 1);
+        $verdict = PeerPlacementVerdictDTO::placed('reader', '1', 'node-b')->withAuthorityTerm(2);
+        $upload = new PeerSignalDTO('a', 'b', 'reader', null,
+            self::signal(SignalTypeConstants::FRAME_BINARY, [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]),
+            new UploadMemoryReservationData('window', 'portion', 1));
+
+        return [
+            'claims snapshot' => [new PeerTopicSnapshotDTO(PeerTopicName::RtClaims, 1, new RtClaimsPicture([])), $claims],
+            'claims change' => [new PeerTopicChangeDTO(PeerTopicName::RtClaims, 2, new RtClaimsChange([])), $claims],
+            'refusals snapshot' => [new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([])), $refusals],
+            'refusals change' => [new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([])), $refusals],
+            'membership snapshot' => [PeerTestMembership::snapshot(), $membership],
+            'source interest change' => [PeerSourceInterestFrames::change([], [], 2), $source],
+            'status reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent]),
+            ],
+            'placement verdict reply' => [
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $verdict),
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Agent]),
+            ],
+            'upload reservation' => [
+                $upload,
+                new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []),
+            ],
+        ];
+    }
+
     public function testUploadPortionDeclaresDelivery(): void
     {
         $this->assertOrderGroups(PeerSignalDTO::uploadPortionDelivery(), PeerSignalDTO::class . '::uploadPortionDelivery');
-        $upload = new PeerSignalDTO('a', 'b', 'reader', null,
-            $this->signal(SignalTypeConstants::FRAME_BINARY, [SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]),
-            new UploadMemoryReservationData('window', 'portion', 1));
         $delivery = new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Data, afterWrites: false, orderGroups: []);
         self::assertEquals($delivery, PeerSignalDTO::uploadPortionDelivery());
-        self::assertEquals($delivery, $upload->frameDelivery());
     }
 
     /**
@@ -86,7 +166,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
      * @param array<string, string> $meta Signal envelope metadata
      * @return SignalDTO Signal for a peer frame declaration
      */
-    private function signal(string $type, array $meta): SignalDTO
+    private static function signal(string $type, array $meta): SignalDTO
     {
         return new SignalDTO(new SignalSource(SignalSource::AGENT), new SignalType($type), new SignalName('progress'), new SignalData(), $meta);
     }

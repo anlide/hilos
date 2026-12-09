@@ -4,12 +4,24 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
-use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\MembershipLeaving;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDelivery;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Socket\DeliveryOutcome;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -41,6 +53,8 @@ final class PeerSessionWireTest extends TestCase
         $frame = PeerDTO::fromWireData($data, $line);
         self::assertInstanceOf(PeerSessionAckDTO::class, $frame);
         self::assertSame(7, $frame->acknowledged);
+        self::assertNull(PeerSessionWire::afterOf($frame, $data));
+        self::assertSame($line, PeerSessionWire::packAfter($line, $frame->frameDelivery(), 12));
     }
 
     /** @param string $line A numbered frame with an invalid position */
@@ -69,5 +83,115 @@ final class PeerSessionWireTest extends TestCase
     {
         $frame = PeerTestMembership::change(2, new MembershipLeaving(null));
         self::assertNull(PeerSessionWire::envelopeOf($frame->toArray(), $frame->toJson()));
+    }
+
+    public function testSharedRequestBytesCanCarryDifferentAfterPositions(): void
+    {
+        $frame = $this->agentSignal();
+        $request = new PeerRequestWire(31, 12345);
+        $payload = $request->line($frame);
+        $delivery = $frame->frameDelivery();
+        $first = PeerSessionWire::packAfter($payload, $delivery, 0);
+        $second = PeerSessionWire::packAfter($payload, $delivery, 18);
+
+        self::assertSame('{"after":0,' . substr($payload, 1), $first);
+        self::assertSame('{"after":18,' . substr($payload, 1), $second);
+        self::assertSame(PeerDTO::JSON_ENCODING_FAILURE, PeerSessionWire::packAfter(PeerDTO::JSON_ENCODING_FAILURE, $delivery, 18));
+
+        foreach ([0 => $first, 18 => $second] as $position => $packed) {
+            $line = PeerSessionWire::line(PeerSessionEnvelope::numbered(12, 0, $packed));
+            $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            self::assertEquals($request, PeerRequestWire::envelopeOf($data));
+            self::assertSame($position, PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data));
+            self::assertSame(strlen($line . "\n"), PeerSessionWire::spanBytes(12, 12, 0, strlen($packed)));
+        }
+    }
+
+    public function testOutcomeCarriesOneOuterAfterPositionForItsReply(): void
+    {
+        $reply = PeerAgentStatusDTO::started('reader', '1', 1);
+        $frame = new PeerRequestOutcomeDTO(31, DeliveryOutcome::Done, reply: $reply);
+        $line = PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), 18);
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $parsed = PeerDTO::fromWireData($data, $line);
+
+        self::assertSame(18, $data['after']);
+        self::assertSame($reply->toArray(), $data[PeerRequestOutcomeDTO::FIELD_REPLY]);
+        self::assertEquals($frame, $parsed);
+        self::assertSame(18, PeerSessionWire::afterOf($parsed, $data));
+    }
+
+    public function testUnconfirmedSignalCarriesAfterWithoutSessionOrRequestPositions(): void
+    {
+        $frame = $this->agentSignal([SignalDelivery::META_KEY => SignalDelivery::Unconfirmed->value]);
+        $line = PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), 18);
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+
+        self::assertSame(18, PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data));
+        self::assertNull(PeerSessionWire::envelopeOf($data, $line));
+        self::assertArrayNotHasKey(PeerSessionWire::FIELD_ACKNOWLEDGED, $data);
+        self::assertNull(PeerRequestWire::envelopeOf($data));
+    }
+
+    /** @param array<string, mixed> $fields Mark fields from an incorrectly serialized signal */
+    #[DataProvider('malformedAfterFields')]
+    public function testMarkedSignalRequiresANonnegativeIntegerAfterPosition(array $fields): void
+    {
+        $line = json_encode($fields + $this->agentSignal()->toArray(), JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION);
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        $frame = PeerDTO::fromWireData($data, $line);
+
+        $this->expectException(PeerTransportException::class);
+        PeerSessionWire::afterOf($frame, $data);
+    }
+
+    /** @return array<string, array{array<string, mixed>}> Missing or incorrectly typed after positions */
+    public static function malformedAfterFields(): array
+    {
+        return [
+            'omitted during packing' => [[]],
+            'null revision' => [['after' => null]],
+            'revision formatted as text' => [['after' => '18']],
+            'fractional revision' => [['after' => 1.5]],
+            'revision serialized as a flag' => [['after' => true]],
+            'negative revision' => [['after' => -1]],
+        ];
+    }
+
+    public function testUnmarkedTopicRejectsAnAfterFieldEvenWhenNull(): void
+    {
+        $frame = PeerTestMembership::snapshot();
+        $data = $frame->toArray() + [PeerSessionWire::FIELD_AFTER => null];
+        $line = json_encode($data, JSON_THROW_ON_ERROR);
+
+        $this->expectException(PeerTransportException::class);
+        PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data);
+    }
+
+    public function testOutcomeRejectsAnAlreadyMarkedReply(): void
+    {
+        $reply = PeerAgentStatusDTO::started('reader', '1', 1);
+        $frame = new PeerRequestOutcomeDTO(31, DeliveryOutcome::Done, reply: $reply);
+        $data = $frame->toArray() + [PeerSessionWire::FIELD_AFTER => 18];
+        $data[PeerRequestOutcomeDTO::FIELD_REPLY][PeerSessionWire::FIELD_AFTER] = 18;
+        $line = json_encode($data, JSON_THROW_ON_ERROR);
+
+        $this->expectException(PeerTransportException::class);
+        PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data);
+    }
+
+    /**
+     * @param array<string, string> $meta Declared agent signal delivery
+     * @return PeerSignalDTO Signal carried on the peer control lane
+     */
+    private function agentSignal(array $meta = []): PeerSignalDTO
+    {
+        return new PeerSignalDTO('node-a', 'node-b', 'reader', '1', new SignalDTO(
+            new SignalSource(SignalSource::AGENT),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName('progress'),
+            new SignalData(),
+            $meta,
+        ));
     }
 }

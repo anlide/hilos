@@ -399,7 +399,8 @@ final class DaemonManagerGroupAuthorityTest extends TestCase
         $this->drain($this->operationWork($fresh, $this->peers));
         $this->link->write();
         $bytes = $this->readBytes($this->peerEnd);
-        self::assertSame((new PeerSignalDTO('A', 'B', GroupAuthorityAgent::AGENT_TYPE, null, $fresh))->toJson() . "\n", $bytes);
+        $signalJson = (new PeerSignalDTO('A', 'B', GroupAuthorityAgent::AGENT_TYPE, null, $fresh))->toJson();
+        self::assertSame('{"after":0,' . substr($signalJson, 1) . "\n", $bytes);
         $this->consumeSignal(PeerSignalDTO::fromArray(json_decode(trim($bytes), true, flags: JSON_THROW_ON_ERROR))->signal);
         $expected = $update ? ['seat' => 'updated'] : null;
         self::assertSame([$expected, $expected], [$this->params($fullName), $this->mirrorParams($fullName)]);

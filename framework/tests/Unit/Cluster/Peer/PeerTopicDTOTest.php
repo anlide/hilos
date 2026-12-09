@@ -19,7 +19,6 @@ use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
@@ -119,7 +118,7 @@ final class PeerTopicDTOTest extends TestCase
                 $frame->frameDelivery(),
             );
             self::assertTrue($frame->frameDelivery()->isNumbered());
-            self::assertFalse(PeerLink::readsBehindRtWrites($frame));
+            self::assertFalse($frame->frameDelivery()->carriesAfter());
         }
     }
 
@@ -448,7 +447,7 @@ final class PeerTopicDTOTest extends TestCase
         self::assertSame($wire, json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR));
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
         self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, $afterWrites, $groups), $frame->frameDelivery());
-        self::assertSame($afterWrites, PeerLink::readsBehindRtWrites($frame));
+        self::assertSame($afterWrites, $frame->frameDelivery()->carriesAfter());
 
         $frameClass = $frame::class;
         try {

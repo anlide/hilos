@@ -23,6 +23,7 @@ use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Tests\Unit\PerInstanceFallbackAgent;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClusterNode;
+use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ClusterClientLocation;
@@ -40,6 +41,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerServer;
@@ -51,6 +53,8 @@ use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
+use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\WorkerPlacement;
@@ -87,10 +91,12 @@ use Hilos\Core\Daemon\BrowserDeliveryTarget;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageSubscriptionContext;
 use Hilos\Core\Daemon\ParkedAgentSignal;
+use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Page\AbstractPage;
@@ -1402,108 +1408,257 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
 
     /** @param string $stage Progress of the outgoing action when its route ends */
     #[TestWith(['rejected'])]
-    #[TestWith(['waiting behind RT'])]
     #[TestWith(['numbered'])]
+    #[TestWith(['before offer with open RT'])]
+    #[TestWith(['waiting behind RT'])]
     #[TestWith(['offered'])]
     #[TestWith(['reopened behind RT'])]
     #[TestWith(['reopened after offer'])]
+    #[TestWith(['released between writers'])]
+    #[TestWith(['writer failed after offer'])]
     public function testPeerActionRefusalStopsAtTheFirstWriterOffer(string $stage): void
     {
-        [$client, $socket] = $this->connect();
-        [$neighbor, $neighborSocket] = $this->connect();
+        [$client, $socket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('a', ClusterAcceptKey::RANDOM_LENGTH)));
+        [$neighbor, $neighborSocket] = $this->connect(ClusterAcceptKey::compose('socket', str_repeat('b', ClusterAcceptKey::RANDOM_LENGTH)));
         $subscription = $this->subscribe($client);
         $client->completeDelivery($subscription->data->page, $subscription->data->deliveryId);
-        $router = Hilos::$sr;
         $destination = $stage === 'rejected' ? 'absent' : 'remote';
-        $router->bindPageAgent($client->acceptKey, 'delivery', 'owner', null, $destination);
+        Hilos::$sr->bindPageAgent($client->acceptKey, 'delivery', 'owner', null, $destination);
 
         [$peer, $link, $reader] = $this->connectPeer('socket', 'remote');
+        [$remote, $incomingLink, $incomingSocket] = $this->connectPeer('remote', 'socket');
         $this->master->registerServer($peer);
         $peer->setRtSyncStreamWake(static function (): void {});
-        $replacement = null;
-        $replacementReader = null;
+        $remote->setRtSyncStreamWake(static function (): void {});
+        $cluster = Hilos::$cluster;
+        $pair = [[$link, $reader], [$incomingLink, $incomingSocket]];
         try {
-            $plan = PeerSessionPlan::fresh('0000000000000001');
-            self::assertTrue(new ReflectionMethod(PeerServer::class, 'applySession')->invoke($peer, $link, 'remote', 'start', $plan));
-            $held = $link->nodeSession();
-            self::assertNotNull($held);
+            $held = $this->installPeerSession($peer, $link, 'remote');
             $session = $held->session;
-            $behindRt = in_array($stage, ['waiting behind RT', 'reopened behind RT'], true);
-            if ($behindRt) {
-                $held->rtSyncStream()->send(new RtSyncCreatedSignalData(
-                    DeliveryFlowSessionRuntime::connections, $client->acceptKey, [StateHilosConnection::userId => 1],
-                ));
+            $incoming = $this->installPeerSession($remote, $incomingLink, 'socket');
+            $after = in_array($stage, ['rejected', 'numbered', 'offered'], true) ? 0 : 1;
+            if ($after === 1) {
+                $this->stagePeerActionRtPrefix($held, $link, $reader, $incomingLink, $incomingSocket, $client->acceptKey);
             }
+            $beforeOffer = in_array($stage, ['numbered', 'before offer with open RT', 'reopened behind RT'], true);
             if ($stage === 'numbered') {
                 $link->close();
                 self::assertNull($held->writer());
+            } elseif ($beforeOffer) {
+                new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($link, 0);
+            } elseif ($stage === 'writer failed after offer') {
+                $this->failPeerActionOffer($session, PeerSignalDTO::class, handoff: true);
             }
-
-            $this->acceptProofAction($client, 'peer-action');
+            $requestId = 'peer-action';
+            $this->acceptProofAction($client, $requestId);
             $this->master->drain();
+            self::assertSame($stage === 'rejected' ? 0 : 1, $session->counters()->sent);
+            self::assertSame($beforeOffer || $stage === 'rejected' ? 0 : 1, $session->writtenThrough());
 
-            $offered = in_array($stage, ['offered', 'reopened after offer'], true);
-            self::assertSame($behindRt, $held->waitsInTurn('owner'));
-            self::assertSame($behindRt || $stage === 'rejected' ? 0 : 1, $session->counters()->sent);
-            self::assertSame($offered ? 1 : 0, $session->writtenThrough());
-            if ($stage === 'offered') {
-                [$frame] = $this->takePeerFrames($link, $reader, 1);
-                self::assertInstanceOf(PeerSignalDTO::class, $frame);
-                self::assertSame($client->acceptKey, $frame->signal->data->acceptKey);
-                self::assertSame('peer-action', $frame->signal->data->requestId);
-            }
-            if ($stage === 'reopened behind RT' || $stage === 'reopened after offer') {
-                $link->close();
-                [, $replacement, $replacementReader] = $this->connectPeer('socket', 'remote', $peer);
-                if ($offered) {
-                    // Resume with the new writer's current write allowance already spent.
-                    new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($replacement, 0);
-                }
-                self::assertTrue($held->attachTo($replacement, 0));
-                self::assertSame($held, $replacement->nodeSession());
-                self::assertSame($behindRt, $held->waitsInTurn('owner'));
-                if ($behindRt) {
-                    self::assertSame(0, $session->counters()->sent);
-                    while ($held->rtSyncStream()->pump(new RtWorkBudget())) {
-                    }
-                    self::assertFalse($held->waitsInTurn('owner'));
-                    self::assertSame(1, $session->writtenThrough());
-                } else {
-                    self::assertTrue($replacement->hasPendingWrite());
-                    self::assertSame(0, $session->counters()->resent);
-                }
-                $offered = true;
-            }
-
-            $failure = [[
-                'type' => SignalConstants::ACTION_ERROR,
-                'data' => [
-                    'action' => DeliveryFlowClient::PROOF_ACTION,
-                    'reason' => 'Сейчас это действие недоступно, попробуйте позже',
-                    'requestId' => 'peer-action',
-                ],
-                'outcome' => 'fail',
-                'requestId' => 'peer-action',
-            ]];
             $client->write();
+            $failure = [$this->transportActionError($requestId)];
             self::assertSame($stage === 'rejected' ? $failure : [], $this->read($socket));
 
+            $sink = $this->createMock(AgentSignalSink::class);
+            $delivered = [];
+            $released = in_array($stage, ['reopened after offer', 'released between writers'], true);
+            $sink->expects($released || $stage === 'offered' ? self::once() : self::never())
+                ->method('deliverSignalToAgent')
+                ->willReturnCallback(static function (string $type, ?string $index, SignalDTO $signal) use (&$delivered): void {
+                    $delivered[] = [$type, $index, $signal->data->acceptKey, $signal->data->requestId];
+                });
+            Hilos::$cluster = new ClusterContext();
+            Hilos::$cluster->registerAgentSignalSink($sink);
+            if (in_array($stage, ['reopened behind RT', 'writer failed after offer'], true)) {
+                if ($stage === 'writer failed after offer') {
+                    self::assertNull($held->writer());
+                } else {
+                    $link->close();
+                }
+                [, $link, $reader] = $this->connectPeer('socket', 'remote', $peer);
+                $pair[] = [$link, $reader];
+                self::assertTrue($held->attachTo($link, 0));
+                self::assertSame($held, $link->nodeSession());
+                $beforeOffer = false;
+            }
+            if (!$beforeOffer && $stage !== 'rejected') {
+                $line = $this->takePeerActionLine($link, $reader, $after, $client->acceptKey, $requestId, 1);
+                $this->feedPeerWire($incomingLink, $incomingSocket, $line . "\n");
+                self::assertSame(1, $session->writtenThrough());
+                self::assertSame(1, $incoming->session->receivedThrough());
+                self::assertSame(0, $incoming->rtSyncStream()->incomingCompletedThrough());
+                $expectedDelivery = [['owner', null, $client->acceptKey, $requestId]];
+                self::assertSame($stage === 'offered' ? $expectedDelivery : [], $delivered);
+                self::assertFalse($session->hasReceipt(1));
+                $receipt = PeerTestSession::drainWriter($incomingLink, $incomingSocket);
+                self::assertInstanceOf(PeerSessionAckDTO::class, PeerDTO::fromWire(trim($receipt)));
+
+                if ($stage === 'reopened after offer') {
+                    $link->close();
+                    $incomingLink->close();
+                    [, $link, $reader] = $this->connectPeer('socket', 'remote', $peer);
+                    [, $incomingLink, $incomingSocket] = $this->connectPeer('remote', 'socket', $remote);
+                    $pair[] = [$link, $reader];
+                    $pair[] = [$incomingLink, $incomingSocket];
+                    new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($link, 0);
+                    self::assertTrue($held->attachTo($link, 0));
+                    self::assertTrue($incoming->attachTo($incomingLink, 0));
+                    self::assertSame($incoming, $incomingLink->nodeSession());
+                    self::assertSame(0, $session->counters()->resent);
+                    $link->write();
+                    self::assertSame($line, $this->takePeerActionLine($link, $reader, $after, $client->acceptKey, $requestId, 1));
+                    self::assertSame(1, $session->counters()->resent);
+                    $this->feedPeerWire($incomingLink, $incomingSocket, $line . "\n");
+                    self::assertSame(1, $incoming->session->receivedThrough());
+                    self::assertSame(0, $incoming->rtSyncStream()->incomingCompletedThrough());
+                }
+                $this->feedPeerWire($link, $reader, $receipt);
+                self::assertTrue($session->hasReceipt(1));
+                if ($stage === 'released between writers') {
+                    $incomingLink->close();
+                    self::assertNull($incoming->writer());
+                }
+                if ($released) {
+                    $this->finishPeerActionRtPrefix($remote, $incoming);
+                    self::assertSame($expectedDelivery, $delivered);
+                }
+            } else {
+                self::assertSame(0, $incoming->session->receivedThrough());
+            }
+
+            Hilos::$cluster = $cluster;
             $session->end(PeerSessionEndReason::Silence);
             $peer->onTick();
             $this->master->drain();
             $client->write();
             $neighbor->write();
-            self::assertSame(!$offered && $stage !== 'rejected' ? $failure : [], $this->read($socket));
+            self::assertSame($beforeOffer ? $failure : [], $this->read($socket));
             self::assertSame([], $this->read($neighborSocket));
             self::assertSame([], $this->worker->requests);
         } finally {
-            $replacement?->close();
-            if ($replacementReader !== null) {
-                socket_close($replacementReader);
+            Hilos::$cluster = $cluster;
+            foreach ($pair as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
             }
-            $link->close();
-            socket_close($reader);
         }
+    }
+
+    /**
+     * @param PeerServer $server Server owning the session cleanup work
+     * @param PeerLink $link Authenticated test transport
+     * @param string $nodeId Address of the other endpoint
+     * @param string $id Negotiated id of this generation
+     * @return PeerNodeSession Session with the server's control and RT cleanup owners
+     */
+    private function installPeerSession(PeerServer $server, PeerLink $link, string $nodeId, string $id = '0000000000000001'): PeerNodeSession
+    {
+        $plan = PeerSessionPlan::fresh($id);
+        self::assertTrue(new ReflectionMethod(PeerServer::class, 'applySession')->invoke($server, $link, $nodeId, 'start', $plan));
+        $session = $link->nodeSession();
+        self::assertNotNull($session);
+        return $session;
+    }
+
+    /**
+     * @param PeerNodeSession $sender Session taking the RT position ahead of an action
+     * @param PeerLink $writer Sender's writer
+     * @param Socket $output Socket draining the writer
+     * @param PeerLink $reader Receiving peer which leaves RT work open
+     * @param Socket $input Socket feeding that reader
+     * @param string $acceptKey Connection row used in the ordinary RT write
+     */
+    private function stagePeerActionRtPrefix(
+        PeerNodeSession $sender, PeerLink $writer, Socket $output, PeerLink $reader, Socket $input, string $acceptKey,
+    ): void {
+        $stream = $sender->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData(
+            DeliveryFlowSessionRuntime::connections, $acceptKey, [StateHilosConnection::userId => 1],
+        ), $reader->remoteIdentity()->nodeId);
+        while ($stream->pump(new RtWorkBudget())) {
+        }
+        $this->feedPeerWire($reader, $input, PeerTestSession::drainWriter($writer, $output));
+        $incoming = $reader->nodeSession()->rtSyncStream();
+        self::assertTrue($incoming->isReading());
+        self::assertSame(0, $incoming->incomingCompletedThrough());
+    }
+
+    /**
+     * @param PeerServer $reader Receiving master which owns the action hold
+     * @param PeerNodeSession $session Exact session with the still-open RT position
+     */
+    private function finishPeerActionRtPrefix(PeerServer $reader, PeerNodeSession $session): void
+    {
+        $stream = $session->rtSyncStream();
+        while ($stream->pump(new RtWorkBudget())) {
+        }
+        self::assertSame(1, $stream->incomingCompletedThrough());
+        $reader->onTick();
+    }
+
+    /**
+     * @param PeerLink $reader Actual peer parser for the receiving session
+     * @param Socket $input Socket feeding that parser
+     * @param string $bytes Original serialized peer frames
+     */
+    private function feedPeerWire(PeerLink $reader, Socket $input, string $bytes): void
+    {
+        self::assertNotSame('', $bytes);
+        self::assertSame(strlen($bytes), socket_write($input, $bytes));
+        $reader->read();
+    }
+
+    /**
+     * @param PeerLink $link Writer carrying the original action
+     * @param Socket $socket Peer socket draining the wire
+     * @param int $after Preceding RT position
+     * @param string $acceptKey Original browser address
+     * @param string $requestId Original browser correlation
+     * @param int $sequence Position taken on this hop
+     * @param bool $relay Whether placement forwarded the action
+     * @param bool $refusal Whether the original route granted the right to refuse
+     * @return string Original action wire line with its transport coordinates
+     */
+    private function takePeerActionLine(
+        PeerLink $link, Socket $socket, int $after, string $acceptKey, string $requestId, int $sequence, bool $relay = false, bool $refusal = true,
+    ): string {
+        $lines = explode("\n", trim(PeerTestSession::drainWriter($link, $socket)));
+        $actions = array_values(array_filter($lines, static fn (string $line): bool => PeerDTO::fromWire($line) instanceof PeerSignalDTO));
+        self::assertCount(1, $actions);
+        [$line] = $actions;
+        $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($sequence, $wire[PeerSessionWire::FIELD_SEQUENCE]);
+        self::assertSame($after, $wire[PeerSessionWire::FIELD_AFTER]);
+        $frame = PeerDTO::fromWire($line);
+        self::assertSame($relay, $frame->placementRecoveryRelay);
+        self::assertSame($refusal, $frame->actionRefusalAllowed);
+        self::assertSame($acceptKey, $frame->signal->data->acceptKey);
+        self::assertSame($requestId, $frame->signal->data->requestId);
+        return $line;
+    }
+
+    /**
+     * @param PeerSession $session Session whose output port fails during admission
+     * @param class-string<PeerDTO> $type Frame whose first offer reaches the failing port
+     * @param bool $handoff Whether the writer takes the frame before the port reports failure
+     */
+    private function failPeerActionOffer(PeerSession $session, string $type, bool $handoff): void
+    {
+        $port = new ReflectionProperty(PeerSession::class, 'offer');
+        $offer = $port->getValue($session);
+        $port->setValue($session, static function (
+            PeerSession $session, int $first, int $last, int $bytes, bool $paced, ?PeerPayloadSpan $span,
+        ) use ($port, $offer, $type, $handoff): void {
+            if ($span === null || !PeerDTO::fromWire($span->payload(0)) instanceof $type) {
+                $offer($session, $first, $last, $bytes, $paced, $span);
+                return;
+            }
+            $port->setValue($session, $offer);
+            if ($handoff) {
+                $offer($session, $first, $last, $bytes, $paced, $span);
+            }
+            throw new InvalidArgumentException('Action output port failed');
+        });
     }
 
     /** @param string $failure Stage at which the receiving node proves non-delivery */
@@ -1618,12 +1773,15 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
     }
 
     /** @param string $stage Outgoing relay position when its destination session ends */
-    #[TestWith(['waiting behind RT'])]
+    #[TestWith(['before offer with open RT'])]
     #[TestWith(['numbered'])]
     #[TestWith(['offered'])]
+    #[TestWith(['relay writer failed after offer'])]
     #[TestWith(['origin session ended'])]
     #[TestWith(['origin writer closed'])]
+    #[TestWith(['origin writer replaced'])]
     #[TestWith(['full return window'])]
+    #[TestWith(['return writer failed before offer'])]
     #[TestWith(['legacy peer'])]
     public function testHeldActionRelayRefusalStopsAtTheFirstWriterOffer(string $stage): void
     {
@@ -1634,45 +1792,76 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $router = Hilos::$sr;
         $cluster = Hilos::$cluster;
         [$socketPeer, $socketLink, $outgoing] = $this->connectPeer('socket', 'relay', logicalSession: true);
-        [$relayPeer, $originLink, $returns] = $this->connectPeer('relay', 'socket', logicalSession: true);
+        [$relayPeer, $originLink, $returns] = $this->connectPeer('relay', 'socket');
         [, $nextLink, $nextReader] = $this->connectPeer('relay', 'remote', $relayPeer);
+        [$remote, $remoteLink, $remoteSocket] = $this->connectPeer('remote', 'relay', logicalSession: true);
+        $pairs = [[$socketLink, $outgoing], [$originLink, $returns], [$nextLink, $nextReader], [$remoteLink, $remoteSocket]];
         $requestId = 'relayed-action';
         try {
             $this->master->registerServer($socketPeer);
+            $socketPeer->setRtSyncStreamWake(static function (): void {});
+            $relayPeer->setRtSyncStreamWake(static function (): void {});
+            $remote->setRtSyncStreamWake(static function (): void {});
             $router->bindPageAgent($client->acceptKey, 'delivery', 'owner', null, 'relay');
+            $sender = $socketLink->nodeSession();
+            $origin = $this->installPeerSession($relayPeer, $originLink, 'socket');
+            $this->stagePeerActionRtPrefix($sender, $socketLink, $outgoing, $originLink, $returns, $client->acceptKey);
             $this->acceptProofAction($client, $requestId);
             $this->master->drain();
-            [$forwarded] = $this->takePeerFrames($socketLink, $outgoing, 1);
-            self::assertInstanceOf(PeerSignalDTO::class, $forwarded);
+            self::assertSame(1, $sender->session->writtenThrough());
+            $line = $this->takePeerActionLine($socketLink, $outgoing, 1, $client->acceptKey, $requestId, 1);
 
             $relay = new DeliveryFlowMaster();
             $relay->registerServer(new DeliveryFlowWorkerServer());
             $relay->registerServer($relayPeer);
-            $relayPeer->setRtSyncStreamWake(static function (): void {});
-            $plan = PeerSessionPlan::fresh('0000000000000001');
-            self::assertTrue(new ReflectionMethod(PeerServer::class, 'applySession')->invoke($relayPeer, $nextLink, 'remote', 'start', $plan));
-            $target = $nextLink->nodeSession();
-            self::assertNotNull($target);
+            $target = $this->installPeerSession($relayPeer, $nextLink, 'remote');
             $placement = $this->beginRelayRecovery();
             Hilos::$cluster->registerClientLocation(new ClusterClientLocation('relay'));
             Hilos::$cluster->registerAgentSignalSink($relay);
             if ($stage === 'legacy peer') {
-                $legacy = $forwarded->toArray();
-                unset($legacy['actionRefusalAllowed']);
-                $forwarded = PeerSignalDTO::fromArray($legacy);
+                $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                unset($wire[PeerSignalDTO::FIELD_ACTION_REFUSAL_ALLOWED]);
+                $line = json_encode($wire, JSON_THROW_ON_ERROR);
             }
-            $relayPeer->onSignalReceived($originLink, $forwarded);
+            $this->feedPeerWire($originLink, $returns, $line . "\n");
+            self::assertSame(1, $origin->session->receivedThrough());
+            self::assertSame(0, $origin->rtSyncStream()->incomingCompletedThrough());
+            self::assertFalse($sender->session->hasReceipt(1));
+            $this->feedPeerWire($socketLink, $outgoing, PeerTestSession::drainWriter($originLink, $returns));
+            self::assertTrue($sender->session->hasReceipt(1));
             $relay->drain();
-            self::assertCount(1, $this->heldAgentFrames($relay));
+            self::assertSame([], $this->heldAgentFrames($relay));
 
-            $behindRt = $stage !== 'numbered' && $stage !== 'offered';
-            if ($behindRt) {
-                $target->rtSyncStream()->send(new RtSyncCreatedSignalData(
-                    DeliveryFlowSessionRuntime::connections, $client->acceptKey, [StateHilosConnection::userId => 1],
-                ));
-            } elseif ($stage === 'numbered') {
+            $originLink->close();
+            self::assertNull($origin->writer());
+            [, $originLink, $returns] = $this->connectPeer('relay', 'socket', $relayPeer);
+            $pairs[] = [$originLink, $returns];
+            self::assertTrue($origin->attachTo($originLink, 0));
+            $this->finishPeerActionRtPrefix($relayPeer, $origin);
+            $relay->drain();
+            $parked = $this->heldAgentFrames($relay);
+            self::assertCount(1, $parked);
+            $source = $parked[0]->signal->signalSource;
+            self::assertInstanceOf(PeerActionRequestSource::class, $source);
+            self::assertSame($stage !== 'legacy peer', $source->refusalAllowed);
+            self::assertSame($stage === 'legacy peer' ? null : $origin, $source->origin);
+            self::assertSame($requestId, $parked[0]->signal->data->requestId);
+            self::assertSame($client->acceptKey, $parked[0]->signal->data->acceptKey);
+            PeerTestSession::drainWriter($originLink, $returns);
+            while ($origin->rtSyncStream()->pump(new RtWorkBudget())) {
+            }
+            PeerTestSession::drainWriter($originLink, $returns);
+            self::assertFalse($origin->rtSyncStream()->hasPendingAnswer());
+
+            $offered = in_array($stage, ['offered', 'relay writer failed after offer'], true);
+            $this->stagePeerActionRtPrefix($target, $nextLink, $nextReader, $remoteLink, $remoteSocket, $client->acceptKey);
+            if ($stage === 'numbered') {
                 $nextLink->close();
                 self::assertNull($target->writer());
+            } elseif (!$offered) {
+                new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($nextLink, 0);
+            } elseif ($stage === 'relay writer failed after offer') {
+                $this->failPeerActionOffer($target->session, PeerSignalDTO::class, handoff: true);
             }
             $order = new PlacementId('socket', 1, 2);
             $record = new PlacementRecord('owner', null, 'remote', PlacementState::Started, placementId: $order, workerStarted: true);
@@ -1681,68 +1870,134 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             ));
             $relay->drain();
             self::assertSame([], $this->heldAgentFrames($relay));
-            self::assertSame($behindRt, $target->waitsInTurn('owner'));
-            self::assertSame($behindRt ? 0 : 1, $target->session->counters()->sent);
-            self::assertSame($stage === 'offered' ? 1 : 0, $target->session->writtenThrough());
+            self::assertSame(1, $target->session->counters()->sent);
+            self::assertSame($offered ? 1 : 0, $target->session->writtenThrough());
             self::assertFalse($originLink->hasPendingWrite());
-            if ($stage === 'offered') {
-                [$relayed] = $this->takePeerFrames($nextLink, $nextReader, 1);
-                self::assertInstanceOf(PeerSignalDTO::class, $relayed);
-                self::assertTrue($relayed->placementRecoveryRelay);
-                self::assertTrue($relayed->actionRefusalAllowed);
-                self::assertSame($requestId, $relayed->signal->data->requestId);
+            self::assertFalse($origin->hasKnownActionRefusal());
+            if ($offered) {
+                if ($stage === 'relay writer failed after offer') {
+                    self::assertNull($target->writer());
+                    [, $nextLink, $nextReader] = $this->connectPeer('relay', 'remote', $relayPeer);
+                    $pairs[] = [$nextLink, $nextReader];
+                    self::assertTrue($target->attachTo($nextLink, 0));
+                    self::assertSame($target, $nextLink->nodeSession());
+                }
+                $line = $this->takePeerActionLine($nextLink, $nextReader, 1, $client->acceptKey, $requestId, 1, relay: true);
+                $relayCluster = Hilos::$cluster;
+                $sink = $this->createMock(AgentSignalSink::class);
+                $sink->expects(self::never())->method('deliverSignalToAgent');
+                Hilos::$cluster = new ClusterContext();
+                Hilos::$cluster->registerAgentSignalSink($sink);
+                try {
+                    $this->feedPeerWire($remoteLink, $remoteSocket, $line . "\n");
+                } finally {
+                    Hilos::$cluster = $relayCluster;
+                }
+                self::assertSame(1, $remoteLink->nodeSession()->session->receivedThrough());
+                self::assertSame(0, $remoteLink->nodeSession()->rtSyncStream()->incomingCompletedThrough());
+                self::assertFalse($target->session->hasReceipt(1));
             }
+
+            $nextLink->close();
+            self::assertNull($target->writer());
+            self::assertNull($target->session->endReason());
+            self::assertSame($offered ? 1 : 0, $target->session->writtenThrough());
             $relayPeer->prepareShutdown();
-            $originLink->write();
-            $this->readBytes($returns);
-            $origin = $originLink->nodeSession();
-            self::assertNotNull($origin);
+            $relayPeer->onTick();
+            self::assertSame([], $this->takePeerClientSignalLines($originLink, $returns));
+            self::assertFalse($originLink->hasPendingWrite());
+            self::assertFalse($origin->rtSyncStream()->hasPendingAnswer());
             self::assertTrue($relayPeer->isReadyToShutdown());
+            if ($origin->session->writtenThrough() > 0) {
+                $origin->session->receive(PeerSessionEnvelope::acknowledgement($origin->session->writtenThrough()));
+            }
             if ($stage === 'full return window') {
+                // This fixture drives partial writes and drains the socket directly.
+                $originLink->detachEventLoop();
                 $this->fillRelayReturnWindow($relayPeer, $originLink, $returns);
             }
             for ($step = 0; $step < PeerCleanup::STEPS_PER_TURN; ++$step) {
                 $relayPeer->discardPeerData(static fn (): bool => false);
             }
+            $returnPosition = $origin->session->nextPosition();
             $target->session->end(PeerSessionEndReason::Silence);
             $relayPeer->onTick();
-            if ($behindRt && $stage !== 'legacy peer') {
-                $originLink->write();
-                self::assertFalse($originLink->hasPendingWrite());
-                self::assertFalse($relayPeer->isReadyToShutdown(), 'Cleanup still owes a proven refusal to the original session');
+            $owed = !$offered && $stage !== 'legacy peer';
+            self::assertSame([], $this->takePeerClientSignalLines($originLink, $returns));
+            self::assertSame($owed, $origin->hasKnownActionRefusal());
+            if ($owed) {
+                self::assertFalse($relayPeer->isReadyToShutdown());
             }
+
             if ($stage === 'origin session ended') {
                 $origin->session->end(PeerSessionEndReason::Left);
                 self::assertTrue($relayPeer->isReadyToShutdown());
+                [, $originLink, $returns] = $this->connectPeer('relay', 'socket', $relayPeer);
+                $pairs[] = [$originLink, $returns];
+                self::assertNotSame($origin, $this->installPeerSession($relayPeer, $originLink, 'socket', '0000000000000002'));
             }
-            if ($stage === 'origin writer closed') {
+            if ($stage === 'origin writer closed' || $stage === 'origin writer replaced') {
                 $originLink->close();
                 self::assertNull($origin->writer());
                 self::assertTrue($relayPeer->isReadyToShutdown());
+                if ($stage === 'origin writer replaced') {
+                    [, $originLink, $returns] = $this->connectPeer('relay', 'socket', $relayPeer);
+                    $pairs[] = [$originLink, $returns];
+                    self::assertTrue($origin->attachTo($originLink, $origin->session->writtenThrough()));
+                    self::assertSame($origin, $originLink->nodeSession());
+                    self::assertTrue($origin->hasKnownActionRefusal());
+                    self::assertFalse($relayPeer->isReadyToShutdown());
+                }
             }
+
+            $refused = $owed && !in_array($stage, ['origin session ended', 'origin writer closed'], true);
             $relayPeer->onTick();
-            if ($stage === 'waiting behind RT' || $stage === 'full return window') {
-                self::assertFalse($originLink->hasPendingWrite());
-                self::assertFalse($relayPeer->isReadyToShutdown(), 'The dispatcher still owes the addressed return');
+            if ($stage !== 'origin writer closed') {
+                self::assertSame([], $this->takePeerClientSignalLines($originLink, $returns));
+            }
+            if ($refused) {
+                self::assertTrue($origin->hasKnownActionRefusal());
+            }
+            self::assertSame(!$refused, $relayPeer->isReadyToShutdown());
+            if ($stage === 'return writer failed before offer') {
+                $this->failPeerActionOffer($origin->session, PeerClientSignalDTO::class, handoff: false);
             }
             $relay->drain();
+
             if ($stage === 'full return window') {
-                self::assertSame($origin->session->admittedThrough() + 1, $origin->session->counters()->sent);
+                self::assertSame($returnPosition + 1, $origin->session->nextPosition());
+                self::assertSame($returnPosition - 1, $origin->session->admittedThrough());
+                self::assertSame($returnPosition - 1, $origin->session->writtenThrough());
                 self::assertFalse($originLink->hasPendingWrite());
-                self::assertFalse($relayPeer->isReadyToShutdown(), 'The return position still awaits its first offer');
-                $origin->session->receive(PeerSessionEnvelope::acknowledgement($origin->session->writtenThrough()));
+                self::assertTrue($origin->hasKnownActionRefusal());
+                self::assertFalse($relayPeer->isReadyToShutdown());
+                $origin->session->receive(PeerSessionEnvelope::acknowledgement($returnPosition - 1));
             }
-            if ($stage !== 'origin writer closed') {
+            if ($stage === 'return writer failed before offer') {
+                self::assertNull($origin->writer());
+                self::assertSame($returnPosition + 1, $origin->session->nextPosition());
+                self::assertSame($returnPosition - 1, $origin->session->writtenThrough());
+                self::assertTrue($relayPeer->isReadyToShutdown());
+                [, $originLink, $returns] = $this->connectPeer('relay', 'socket', $relayPeer);
+                $pairs[] = [$originLink, $returns];
+                new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($originLink, 0);
+                self::assertTrue($origin->attachTo($originLink, $returnPosition - 1));
+                self::assertTrue($origin->hasKnownActionRefusal());
+                self::assertFalse($relayPeer->isReadyToShutdown());
                 $originLink->write();
             }
-            $bytes = $this->readBytes($returns);
-            $frames = $bytes === '' ? [] : array_map(PeerDTO::fromWire(...), explode("\n", trim($bytes)));
-            $actionReplies = array_values(array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerClientSignalDTO));
-            $refused = in_array($stage, ['waiting behind RT', 'numbered', 'full return window'], true);
+
+            $actionReplies = $stage === 'origin writer closed' ? [] : $this->takePeerClientSignalLines($originLink, $returns);
             self::assertCount($refused ? 1 : 0, $actionReplies);
+            if ($origin->writer() !== null) {
+                self::assertFalse($origin->hasKnownActionRefusal());
+            }
             self::assertTrue($relayPeer->isReadyToShutdown());
             if ($refused) {
-                [$returned] = $actionReplies;
+                [$line] = $actionReplies;
+                self::assertSame($returnPosition, json_decode($line, true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE]);
+                self::assertSame($returnPosition, $origin->session->writtenThrough());
+                $returned = PeerDTO::fromWire($line);
                 self::assertSame($client->acceptKey, $returned->acceptKey);
                 Hilos::$cluster = new ClusterContext();
                 Hilos::$cluster->registerClientSignalSink($this->master);
@@ -1757,13 +2012,25 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         } finally {
             Hilos::$sr = $router;
             Hilos::$cluster = $cluster;
-            $nextLink->close();
-            $originLink->close();
-            $socketLink->close();
-            socket_close($nextReader);
-            socket_close($returns);
-            socket_close($outgoing);
+            foreach ($pairs as [$link, $reader]) {
+                $link->close();
+                socket_close($reader);
+            }
         }
+    }
+
+    /**
+     * @param PeerLink $link Relay's writer to the original socket node
+     * @param Socket $reader Socket draining replies and independent transport traffic
+     * @return list<string> Serialized browser frames with their original peer positions
+     */
+    private function takePeerClientSignalLines(PeerLink $link, Socket $reader): array
+    {
+        $bytes = PeerTestSession::drainWriter($link, $reader);
+        $frames = $bytes === '' ? [] : explode("\n", trim($bytes));
+        return array_values(array_filter(
+            $frames, static fn (string $line): bool => PeerDTO::fromWire($line) instanceof PeerClientSignalDTO,
+        ));
     }
 
     /**
@@ -1784,10 +2051,20 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $parts = 128;
         $size = intdiv(PeerSession::RESEND_LIMIT_BYTES, $parts);
         $frame = $fact(str_repeat('x', $size - strlen($fact('')->toJson())));
+        $first = $session->nextPosition();
         for ($position = 0; $position < $parts; ++$position) {
             self::assertTrue($relay->sendToNode('socket', $frame));
-            self::assertNotSame('', PeerTestSession::drainWriter($link, $reader));
-            self::assertFalse($link->hasPendingWrite());
+            $bytes = '';
+            while ($link->hasPendingWrite()) {
+                $link->write();
+                $chunk = $this->readBytes($reader);
+                self::assertNotSame('', $chunk);
+                $bytes .= $chunk;
+            }
+            self::assertSame($first + $position, $session->writtenThrough());
+            $lines = explode("\n", trim($bytes));
+            self::assertCount(1, $lines);
+            self::assertInstanceOf(PeerDbSyncDTO::class, PeerDTO::fromWire($lines[0]));
         }
         self::assertSame($session->counters()->sent, $session->writtenThrough());
     }
@@ -2001,8 +2278,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $relay->onUnreachableSubscription = static function () use ($relayIndex, $acceptKey, $deliveryId, &$refused): void {
                     $refused = $relayIndex->get($acceptKey, $deliveryId);
                 };
-                $held = new PeerNodeSession($peer, 'remote', '0000000000000001', 'start', static fn () => $link->dropForEndedSession());
-                $held->attachTo($link, 0);
+                $held = $this->installPeerSession($peer, $link, 'remote');
                 $payload = str_pad($firstHop->toJson(), PeerSession::RESEND_LIMIT_BYTES, ' ');
                 $held->session->send($payload);
                 $held->session->send($payload);

@@ -4,10 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Core\Router\SignalData;
+use Hilos\Cluster\Peer\Session\PeerAfterHoldFrame;
+use Hilos\Cluster\Peer\Session\PeerAfterHold;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\ClusterCommandConstants;
 use Closure;
 use WeakReference;
 use RuntimeException;
-use ReflectionFunction;
 use ReflectionMethod;
 use ReflectionProperty;
 use Random\RandomException;
@@ -37,7 +43,6 @@ use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadGrantedDTO;
-use Hilos\Cluster\Peer\DTO\PeerUploadReleaseDTO;
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -79,10 +84,8 @@ use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Client\WorkerClient;
-use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
-use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -443,7 +446,7 @@ final class PeerSessionResumeTest extends TestCase
             new PeerPlaceAgentDTO('reader', '1', new PlacementId('a', 1, 1)), static function (): void {}));
         $this->network->within('a', fn () => $this->network->server('a')->request('b',
             new PeerAgentRestartDTO('after-rt', 'a', 'reader', '1', null, false), static function (): void {}));
-        self::assertSame($sent, $a->session->counters()->sent, 'The placement turn waits on the session\'s RT stream');
+        self::assertSame($sent + 2, $a->session->counters()->sent);
         [$new, $dialer] = $this->replaceWithWelcomeHeld();
         self::assertSame($oldA, $a->link());
         self::assertNotSame($oldB, $b->link());
@@ -474,13 +477,14 @@ final class PeerSessionResumeTest extends TestCase
         self::assertFalse($new->isCut());
         self::assertSame(['b-prefix', 'b-missing'], $seen);
         self::assertSame(['a-prefix', 'a-missing'], $this->delivered);
-        $types = array_map(ScriptedPeerTransport::frameType(...), $new->deliveredFrames('a'));
-        $part = array_search(PeerRtSyncStreamDTO::MESSAGE_TYPE, $types, true);
-        self::assertIsInt($part);
-        self::assertSame([
-            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerSessionAckDTO::MESSAGE_TYPE, PeerPlaceAgentDTO::MESSAGE_TYPE,
-            PeerAgentRestartDTO::MESSAGE_TYPE,
-        ], array_slice($types, $part, 4));
+        $placement = array_values(array_filter(
+            array_map(PeerDTO::fromWire(...), $new->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerAgentRestartDTO,
+        ));
+        self::assertSame(
+            [PeerPlaceAgentDTO::class, PeerAgentRestartDTO::class],
+            array_map(static fn (PeerDTO $frame): string => $frame::class, $placement),
+        );
         foreach (['a' => 'b', 'b' => 'a'] as $node => $peer) {
             $held = $this->session($node, $peer);
             self::assertSame($node === 'a' ? $a : $b, $held);
@@ -1296,7 +1300,8 @@ final class PeerSessionResumeTest extends TestCase
             $old->write();
             $this->network->within($peer, $oldReader->read(...));
             $request = new PeerRequestWire(1, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
-            $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($seq, $held->session->receivedThrough(), $request->line($stop)));
+            $payload = '{"after":0,' . substr($request->line($stop), 1);
+            $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($seq, $held->session->receivedThrough(), $payload));
             self::assertContains($wire, $first->deliveredFrames($node));
         } finally {
             $candidate->detachEventLoop();
@@ -1575,67 +1580,8 @@ final class PeerSessionResumeTest extends TestCase
         yield 'signal on its upload lane with positions' => [true, $portion, $numbered];
     }
 
-    #[TestWith([false, false])]
-    #[TestWith([true, false])]
-    #[TestWith([true, true])]
-    #[TestWith([false, false, true])]
-    #[TestWith([true, false, true])]
-    public function testFullWaitingWindowReportsAdmissionOfTheMainFrame(bool $signal, bool $defer, bool $waiter = false): void
-    {
-        $this->network->link('a', 'b');
-        $this->network->run();
-        $session = $this->session('a', 'b')->session;
-        $frame = $this->fact('queued');
-        $restart = $waiter && !$signal ? new PeerAgentRestartDTO('waiting', 'a', 'reader', null, 'b', false) : null;
-        $size = PeerSession::RESEND_LIMIT_BYTES;
-        $this->send($this->fact('first', str_repeat('x', $size - strlen($this->fact('first', '')->toJson()))));
-        $free = strlen($frame->toJson());
-        if ($restart !== null) {
-            $wire = new PeerRequestWire(1, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
-            $free += strlen($wire->line($restart)) - 1;
-        }
-        $this->send($this->fact('second', str_repeat('y', $size - $free - strlen($this->fact('second', '')->toJson()))));
-        $this->send($frame);
-        self::assertNull($session->endReason());
-        $server = $this->network->server('a');
-        $server->setRtSyncStreamWake(static function (): void {});
-        $writer = $this->session('a', 'b')->link();
-        $stream = $writer->rtSyncStream();
-        $payload = $signal && $waiter ? new SignalDTO(
-            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::COMMAND_REQUEST),
-            new SignalName('waiting'), new CommandRequestDTO('pending', 'waiting'),
-        ) : $frame->signal;
-        $last = $session->counters()->sent;
-        if ($defer) {
-            $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
-        }
-        $outcomes = [];
-        if ($restart !== null) {
-            $this->network->within('a', static function () use ($server, $restart, &$outcomes): void {
-                $server->request('b', $restart, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
-                    $outcomes[] = $outcome;
-                });
-            });
-        } else {
-            $accepted = $this->network->within('a', static fn () => $signal
-                ? $server->sendSignalToNode('b', 'reader', null, $payload)
-                : $server->sendToNode('b', $frame));
-            self::assertTrue($accepted);
-        }
-        if ($defer) {
-            self::assertNull($session->endReason());
-            $stream->releaseWaiting();
-        }
-        self::assertSame(PeerSessionEndReason::ResendBufferFull, $session->endReason());
-        self::assertSame($last + 1, $session->counters()->sent);
-        if ($restart !== null) {
-            $this->network->within('a', $server->onTick(...));
-            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $outcomes);
-        }
-        $this->network->within('a', $server->stop(...));
-    }
 
-    public function testPlacementAndDependentRestartWaitTogetherBehindRt(): void
+    public function testPlacementAndDependentRestartTakePositionsWithAnOpenRtWrite(): void
     {
         $pipe = $this->network->link('a', 'b', $this->socketBufferLimit());
         $this->network->run();
@@ -1653,12 +1599,14 @@ final class PeerSessionResumeTest extends TestCase
             $server->request('b', $place, static function (): void {});
             $server->request('b', $restart, static function (): void {});
         });
-        self::assertSame($seq, $held->session->counters()->sent);
+        self::assertSame($seq + 2, $held->session->counters()->sent);
         $held->writer()->sendFrame(new PeerPingDTO('ready'));
         $this->network->run();
-        self::assertSame([PeerPingDTO::MESSAGE_TYPE], array_map(
-            ScriptedPeerTransport::frameType(...), array_slice($pipe->deliveredFrames('a'), $offset),
-        ));
+        $types = array_map(ScriptedPeerTransport::frameType(...), array_slice($pipe->deliveredFrames('a'), $offset));
+        self::assertContains(PeerPingDTO::MESSAGE_TYPE, $types);
+        self::assertContains(PeerPlaceAgentDTO::MESSAGE_TYPE, $types);
+        self::assertContains(PeerAgentRestartDTO::MESSAGE_TYPE, $types);
+        self::assertSame(0, $this->session('b', 'a')->rtSyncStream()->incomingCompletedThrough());
 
         $this->network->within('a', fn () => $stream->pump(new RtWorkBudget()));
         $this->network->run();
@@ -1685,7 +1633,7 @@ final class PeerSessionResumeTest extends TestCase
         for ($i = 0; $i < $portion * 2; ++$i) {
             $stop = new PeerStopAgentDTO('reader', (string)$i, 1, (string)$i);
             $wire = new PeerRequestWire($i + 1, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
-            $blocks->append($wire->line($stop), $stop->getType());
+            $blocks->append(PeerSessionWire::packAfter($wire->line($stop), $stop->frameDelivery(), 0), $stop->getType());
             $expected[] = $stop->toArray();
         }
         self::assertSame(PeerSendAdmission::Accepted, $session->session->sendSpan($blocks->freeze()));
@@ -2106,10 +2054,9 @@ final class PeerSessionResumeTest extends TestCase
     }
 
     /**
-     * A turn waiting behind an RT write is the session's: a cut leaves it in the queue of the session's
-     * stream for the next writer, and only the end of the session surrenders it.
+     * A marked request and its saved payload belong to the session across its writer cut.
      */
-    public function testCutKeepsTheWaitingPeerTurnOnItsSessionAndTheSessionEndSurrendersIt(): void
+    public function testCutKeepsTheNumberedRequestOnItsSessionAndSessionEndSurrendersIt(): void
     {
         $this->network->link('a', 'b');
         $this->network->run();
@@ -2118,15 +2065,11 @@ final class PeerSessionResumeTest extends TestCase
         $held = $this->session('a', 'b');
         $writer = $held->link();
         $this->send($this->fact('kept'));
-        $window = WeakReference::create(Closure::bind(fn () => $this->outstanding, $held->session, PeerSession::class)());
         $channel = $writer->rtSyncStream();
         $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $this->network->within('a', static fn () =>
             $server->request('b', new PeerPlaceAgentDTO('reader', '1', new PlacementId('a', 1, 1)), static function (): void {}));
-        $queued = Closure::bind(fn () => $this->behind->top()[1], $channel, $channel::class)();
-        $write = (new ReflectionFunction($queued))->getStaticVariables()['write'];
-        $turn = WeakReference::create((new ReflectionFunction($write))->getStaticVariables()['turn']);
-        unset($queued, $write);
+        $window = WeakReference::create(new ReflectionProperty(PeerSession::class, 'outstanding')->getValue($held->session));
         $this->network->within('a', fn () => $server->dropClient($writer));
         self::assertSame($held->id, $server->sessionClaimFor('b')->id);
         self::assertNotNull($window->get());
@@ -2134,14 +2077,10 @@ final class PeerSessionResumeTest extends TestCase
         try {
             $this->network->within('a', fn () => $server->attachEventLoop($loop));
             $this->network->within('a', $loop->tick(...));
-            self::assertNotNull($turn->get(), 'The cut leaves the waiting turn to the session\'s next writer');
-            self::assertTrue($held->waitsForPlacementTurn());
             self::assertSame($channel, $held->rtSyncStream());
             $this->network->within('a', fn () => $held->session->end(PeerSessionEndReason::Silence));
-            self::assertFalse($held->waitsForPlacementTurn());
             self::assertNull($server->sessionClaimFor('b'));
             $this->network->within('a', $loop->tick(...));
-            self::assertNull($turn->get(), 'The end of the session surrenders it');
             $this->network->within('a', $server->stop(...));
             self::assertNull($window->get());
             $channel->releaseWaiting();
@@ -2151,47 +2090,6 @@ final class PeerSessionResumeTest extends TestCase
         }
     }
 
-    public function testDependentRestartFromCloseWaitsForItsNextWriter(): void
-    {
-        $pipe = $this->network->link('a', 'b');
-        $this->network->run();
-        $server = $this->network->server('a');
-        $server->setRtSyncStreamWake(static function (): void {});
-        $node = $this->session('a', 'b');
-        $link = $node->link();
-        $frames = [];
-        for ($i = 0; $i <= $this->sessionFrameBudget() + 1; ++$i) {
-            $frames[] = $this->fact((string)$i);
-        }
-        $this->sendSpan($node, $frames);
-        $channel = $link->rtSyncStream();
-        $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
-        $this->network->within('a', fn () => $server->request('b',
-            new PeerPlaceAgentDTO('reader', '1', new PlacementId('a', 1, 1)), static function (): void {}));
-        $restart = new PeerAgentRestartDTO('closed', 'a', 'reader', '1', null, false);
-        $written = $node->session->writtenThrough();
-        $sent = $node->session->counters()->sent;
-        self::assertGreaterThan($written + $this->sessionFrameBudget(), $sent);
-        $end = $link->uploadOutboundPosition();
-        // The socket's close sends the turn while the link is on its way out.
-        $pipe->afterCut(static fn () => $server->request('b', $restart, static function (): void {}));
-        $this->network->within('a', fn () => $server->dropClient($link));
-        self::assertTrue($pipe->isCut());
-        self::assertSame($end, $link->uploadOutboundPosition());
-        self::assertTrue($node->waitsForPlacementTurn(), 'The turn waits on the session, behind the RT write');
-        self::assertSame($sent, $node->session->counters()->sent);
-        self::assertSame($written, $node->session->writtenThrough());
-
-        $replacement = $this->network->link('a', 'b');
-        $this->network->run();
-        self::assertSame($node, $this->session('a', 'b'));
-        $this->network->within('a', fn () => $channel->pump(new RtWorkBudget()));
-        $this->network->run();
-        self::assertFalse($node->waitsForPlacementTurn());
-        $orders = array_filter(array_map(PeerDTO::fromWire(...), $replacement->deliveredFrames('a')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerAgentRestartDTO);
-        self::assertEquals([$restart], array_values($orders));
-    }
 
     public function testFatalEndedBindingContinuesWithTheNextBindingOnTheSameLoop(): void
     {
@@ -2273,7 +2171,7 @@ final class PeerSessionResumeTest extends TestCase
             $refused = false;
             $this->session('a', 'b')->link()->sendPackedFrame($this->fact('prepared'), PeerDTO::JSON_ENCODING_FAILURE, $refused);
             self::assertTrue($refused);
-            self::assertStringContainsString('Peer send refused: JSON encoding failed in the peer_db_sync turn', (string) file_get_contents($log));
+            self::assertStringContainsString('Peer send refused: JSON encoding failed for peer_db_sync', (string) file_get_contents($log));
         } finally {
             Logger::resetLogFile();
             unlink($log);
@@ -2344,7 +2242,7 @@ final class PeerSessionResumeTest extends TestCase
     {
         $blocks = new PeerPayloadBlocks();
         foreach ($frames as $frame) {
-            $blocks->append($frame->toJson(), $frame->getType());
+            $blocks->append(PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), $held->outgoingRtRevision()), $frame->getType());
         }
         self::assertSame(PeerSendAdmission::Accepted, $held->session->sendSpan($blocks->freeze()));
     }
@@ -2413,4 +2311,138 @@ final class PeerSessionResumeTest extends TestCase
     {
         self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendToNode('b', $frame)));
     }
+    public function testIncomingAfterHoldRetainsItsReplyThroughAWriterCut(): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $held = $this->session('b', 'a');
+        $server = $this->network->server('b');
+        $wire = new PeerRequestWire(17, self::REQUEST_NOW_MS + PeerFrameDelivery::DEFAULT_REQUEST_DEADLINE_MS);
+        $reply = $server->newRequestReply($held, $wire);
+        $calls = 0;
+        $held->acceptIncoming(new PeerAfterHoldFrame(1, 1, ['agent:reader' => true, 'placement:a' => true],
+            static function (?PeerRequestReply $original) use ($server, $reply, &$calls): void {
+                self::assertSame($reply, $original);
+                $server->handleRequest($original, static function () use (&$calls): void {
+                    ++$calls;
+                });
+            }, $reply));
+
+        $pipe->cut();
+        $this->network->run();
+        self::assertNull($held->writer());
+        self::assertSame($held->id, $server->sessionClaimFor('a')->id);
+        $stream = $held->rtSyncStream();
+        $skip = RtSyncStreamFrame::skip(bin2hex(str_repeat('a', RtSyncStreamFrame::STREAM_ID_BYTES)), 1);
+        $this->network->within('b', fn () => $stream->receive($skip));
+        self::assertSame(1, $stream->incomingCompletedThrough());
+        self::assertSame(0, $calls);
+        $this->network->run();
+        self::assertSame(1, $calls);
+
+        $replacement = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame($held, $this->session('b', 'a'));
+        $outcomes = array_filter($replacement->deliveredFrames('b'),
+            static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerRequestOutcomeDTO::MESSAGE_TYPE);
+        self::assertCount(1, $outcomes);
+        self::assertEquals(new PeerRequestOutcomeDTO($wire->requestId, DeliveryOutcome::Done), PeerDTO::fromWire(reset($outcomes)));
+        self::assertSame(1, $calls);
+    }
+
+    public function testIncomingAfterHoldOverflowEndsItsExactGeneration(): void
+    {
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $held = $this->session('b', 'a');
+        $server = $this->network->server('b');
+        $dispatch = static fn () => self::fail('Neither held frame can dispatch without RT progress');
+        $held->acceptIncoming(new PeerAfterHoldFrame(PeerAfterHold::LIMIT_BYTES, 1, ['agent:reader' => true], $dispatch));
+        self::assertNull($held->session->endReason());
+        $received = $held->session->receivedThrough();
+        $status = PeerAgentStatusDTO::started('reader', null, 1);
+        $outcome = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status);
+        self::assertTrue($this->network->within('a', fn () => $this->network->server('a')->sendToNode('b', $outcome)));
+        $this->network->run();
+        self::assertSame(PeerSessionEndReason::AfterHoldFull, $held->session->endReason());
+        self::assertSame($received, $held->session->receivedThrough(), 'An unadmitted frame earns no receipt');
+        self::assertNull($server->sessionClaimFor('a'));
+        $ended = $server->inspectPeerSessions()[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS];
+        self::assertSame('after_hold_full', $ended[0][ClusterCommandConstants::FIELD_SESSION_END_REASON]);
+    }
+
+    public function testNumberedSendFromCloseTakesItsPositionForTheNextWriter(): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $server = $this->network->server('a');
+        $server->setRtSyncStreamWake(static function (): void {});
+        $node = $this->session('a', 'b');
+        $link = $node->link();
+        $frames = [];
+        for ($i = 0; $i <= $this->sessionFrameBudget(); ++$i) {
+            $frames[] = $this->fact((string)$i);
+        }
+        $frames[] = new PeerTopicResyncDTO(PeerTopicName::PlacementView);
+        $this->sendSpan($node, $frames);
+        $channel = $link->rtSyncStream();
+        $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $this->network->within('a', fn () => $server->request('b',
+            new PeerPlaceAgentDTO('reader', '1', new PlacementId('a', 1, 1)), static function (): void {}));
+        $fact = $this->fact('held');
+        $written = $node->session->writtenThrough();
+        $sent = $node->session->counters()->sent;
+        self::assertGreaterThan($written + $this->sessionFrameBudget(), $sent);
+        $end = $link->uploadOutboundPosition();
+        // The socket's close sends the frame while the link is on its way out.
+        $pipe->afterCut(static fn () => $server->sendToNode('b', $fact));
+        $this->network->within('a', fn () => $server->dropClient($link));
+        self::assertTrue($pipe->isCut());
+        self::assertSame($end, $link->uploadOutboundPosition());
+        self::assertSame($sent + 1, $node->session->counters()->sent);
+        self::assertSame($written, $node->session->writtenThrough());
+
+        $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame($node, $this->session('a', 'b'));
+        $this->network->within('a', fn () => $channel->pump(new RtWorkBudget()));
+        $this->network->run();
+        self::assertSame('held', $this->delivered[array_key_last($this->delivered)], 'Its numbered line reaches the node by the next writer');
+    }
+
+    /** @param bool $signal Whether the payload is a confirmed signal */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testFullWaitingWindowReportsAnUnwrittenRequest(bool $signal): void
+    {
+        $this->network->link('a', 'b');
+        $this->network->run();
+        $held = $this->session('a', 'b');
+        $size = PeerSession::RESEND_LIMIT_BYTES;
+        foreach (['first', 'second'] as $name) {
+            $this->send($this->fact($name, str_repeat('x', $size - strlen($this->fact($name, '')->toJson()))));
+        }
+        $server = $this->network->server('a');
+        $server->setRtSyncStreamWake(static function (): void {});
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $before = $held->session->counters()->sent;
+        $outcomes = [];
+        $outcome = static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome->outcome;
+        };
+        $this->network->within('a', static function () use ($server, $signal, $outcome): void {
+            if ($signal) {
+                $payload = new SignalDTO(new SignalSource(SignalSource::AGENT, 'sender'), new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                    new SignalName('waiting'), new SignalData());
+                $server->sendSignalToNode('b', 'reader', null, $payload, onOutcome: $outcome);
+            } else {
+                $server->request('b', new PeerAgentRestartDTO('waiting', 'a', 'reader', null, 'b', false), $outcome);
+            }
+        });
+        self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
+        self::assertSame($before + 1, $held->session->counters()->sent);
+        $this->network->within('a', $server->onTick(...));
+        self::assertSame([DeliveryOutcome::NotDelivered], $outcomes);
+    }
+
 }

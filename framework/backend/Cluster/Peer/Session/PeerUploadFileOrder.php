@@ -23,16 +23,11 @@ final class PeerUploadFileOrder
     private array $pending = [];
     /** @var array<string, SplQueue<array{int, Closure(bool): void}>> Ordinary actions in arrival order */
     private array $waiting = [];
-    /** @var array<int, array{int, PeerFrameReply}> Bytes and browser correlations still waiting behind RT on this session */
-    private array $unnumbered = [];
     private int $waitingBytes = 0;
     private bool $closed = false;
 
-    /**
-     * @param PeerCleanup $cleanup Master's shared allowance for ready and abandoned queues
-     * @param string $nodeId Original destination of a turn awaiting numbering
-     */
-    public function __construct(private readonly PeerCleanup $cleanup, private readonly string $nodeId)
+    /** @param PeerCleanup $cleanup Master's shared allowance for ready and abandoned queues */
+    public function __construct(private readonly PeerCleanup $cleanup)
     {
     }
 
@@ -91,45 +86,22 @@ final class PeerUploadFileOrder
 
     /**
      * @param string $file File named by the action
-     * @param PeerSignalDTO $frame Action whose encoded bytes occupy this wait
+     * @param string|Closure(): string $packed Charged wire bytes or a serializer for a received action
      * @param Closure(bool): void $deliver True when ready for delivery, false when the session discards the queued action
      * @return ?PeerSendAdmission Null when the ordinary path can proceed now
      */
-    public function defer(string $file, PeerSignalDTO $frame, Closure $deliver): ?PeerSendAdmission
+    public function defer(string $file, string|Closure $packed, Closure $deliver): ?PeerSendAdmission
     {
         if (!isset($this->pending[$file]) && !isset($this->waiting[$file])) {
             return null;
         }
-        $json = $frame->toJson();
+        $json = $packed instanceof Closure ? $packed() : $packed;
         $bytes = strlen($json);
         if ($json === PeerSignalDTO::JSON_ENCODING_FAILURE || !$this->holdBytes($bytes)) {
             return PeerSendAdmission::Refused;
         }
         ($this->waiting[$file] ??= new SplQueue())->enqueue([$bytes, $deliver]);
         return PeerSendAdmission::Accepted;
-    }
-
-    /**
-     * @param PeerFrameReply $reply Browser refusal until the turn enters numbered admission
-     * @param int $bytes Size of the packed action waiting in the RT stream
-     * @param Closure(): void $write Ordinary admission on the session's current writer
-     * @return ?Closure(): void The turn that transfers the correlation to numbered admission, or null when full
-     */
-    public function awaitNumbering(PeerFrameReply $reply, int $bytes, Closure $write): ?Closure
-    {
-        if (!$this->holdBytes($bytes)) {
-            return null;
-        }
-        $id = spl_object_id($reply);
-        $this->unnumbered[$id] = [$bytes, $reply];
-        return function () use ($id, $bytes, $write): void {
-            if ($this->closed) {
-                return;
-            }
-            unset($this->unnumbered[$id]);
-            $this->releaseBytes($bytes);
-            $write();
-        };
     }
 
     /**
@@ -165,7 +137,7 @@ final class PeerUploadFileOrder
             return;
         }
         $this->closed = true;
-        if ($this->waiting !== [] || $this->pending !== [] || $this->unnumbered !== []) {
+        if ($this->waiting !== [] || $this->pending !== []) {
             $this->cleanup->discard($this->discardNext(...));
         }
     }
@@ -174,26 +146,16 @@ final class PeerUploadFileOrder
     private function discardNext(): bool
     {
         try {
-            $id = array_key_first($this->unnumbered);
-            if ($id !== null) {
-                [$bytes, $reply] = $this->unnumbered[$id];
-                unset($this->unnumbered[$id]);
-                $this->releaseBytes($bytes);
-                if (!$this->cleanup->terminal) {
-                    $reply->reportUnwritten($this->nodeId, null);
-                }
-            } else {
-                $file = array_key_first($this->waiting) ?? array_key_first($this->pending);
-                if ($file === null) {
-                    return false;
-                }
-                unset($this->pending[$file]);
-                $this->advance($file);
+            $file = array_key_first($this->waiting) ?? array_key_first($this->pending);
+            if ($file === null) {
+                return false;
             }
+            unset($this->pending[$file]);
+            $this->advance($file);
         } catch (Throwable $failure) {
             $this->cleanup->discard($this->discardNext(...));
             throw $failure;
         }
-        return $this->waiting !== [] || $this->pending !== [] || $this->unnumbered !== [];
+        return $this->waiting !== [] || $this->pending !== [];
     }
 }

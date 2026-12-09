@@ -24,6 +24,9 @@ final class PlacementStop
     /** @var ?WeakReference<PeerNodeSession> Exact generation that last positioned this Stop */
     public ?WeakReference $positionedSession = null;
 
+    /** Leave epoch of the ordinary position while it can still account for this Stop. */
+    public ?int $ordinaryPositionedLeaves = null;
+
     /** @var ?WeakReference<PeerNodeSession> Previous distinct generation to position this Stop */
     public ?WeakReference $previousPositionedSession = null;
 

@@ -13,6 +13,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 final class PeerSessionRange
 {
     public private(set) int $skippedBytes = 0;
+    public private(set) int $materializedThrough = 0;
     private ?PeerSessionEnvelope $frame = null;
     private string $prefix = '';
     private int $offset = 0;
@@ -68,6 +69,7 @@ final class PeerSessionRange
         $this->remainingBytes -= $length;
         if ($this->offset === $size) {
             $bytes .= "\n";
+            $this->materializedThrough = $this->frame->sequence;
             if ($this->frame->sequence === $this->through) {
                 $this->skippedBytes = $this->remainingBytes;
                 $this->remainingBytes = 0;

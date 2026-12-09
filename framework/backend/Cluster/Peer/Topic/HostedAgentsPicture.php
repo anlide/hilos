@@ -91,6 +91,12 @@ final class HostedAgentsPicture extends PlacementTopicPayload implements PeerTop
         return $emptyCover;
     }
 
+    /** @param HostedAgentsCover $cover Local projection for a received snapshot at dispatch */
+    public function prepareStopCover(HostedAgentsCover $cover): void
+    {
+        $this->preparedCover = $this->takeStopCover($cover);
+    }
+
     /** Releases a decoded projection that the placement observer did not take. */
     public function discardPreparedStopCover(): void
     {

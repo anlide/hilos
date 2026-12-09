@@ -21,7 +21,7 @@ final class PeerRequestReply
     /** A worker FIFO, unwritten IPC position or onward request now owns this signal's answer. */
     public private(set) bool $signalAdmitted = false;
 
-    /** Absolute deadline on a confirmed incoming signal, before it crosses its next transport. */
+    /** Absolute deadline while a request is held or a confirmed signal is still unwritten. */
     public private(set) ?int $signalDeadlineAtMs = null;
 
     /** @var ?Closure(PeerRequestOutcome): void Alive until the first answer */
@@ -43,6 +43,32 @@ final class PeerRequestReply
         Closure $send, private readonly ?WeakMap $deferredReplies = null, public readonly ?int $deadlineAtMs = null,
     ) {
         $this->send = $send;
+    }
+
+    /**
+     * @param PeerSignalDeadlines $deadlines The master's existing incoming request clock and timer
+     * @param int $at UTC deadline from the request envelope
+     * @param Closure(self): void $withdraw Releases this frame from its receive hold
+     */
+    public function holdBeforeHandler(PeerSignalDeadlines $deadlines, int $at, Closure $withdraw): void
+    {
+        $this->handling = false;
+        $this->watchSignal($deadlines, $at);
+        $this->onSignalWithdrawal($withdraw);
+    }
+
+    /** Drop the held reply when its generation no longer owes local dispatch. */
+    public function discardBeforeHandler(): void
+    {
+        $this->send = null;
+        $this->finishSignalWait();
+    }
+
+    /** Publish expiry for a request whose handler has never started. */
+    public function expireBeforeHandler(): void
+    {
+        $this->handling = false;
+        $this->expired();
     }
 
     /**
@@ -246,7 +272,9 @@ final class PeerRequestReply
         } catch (Throwable $failure) {
             Logger::warning("Failed to clean up an unwritten peer signal: {$failure->getMessage()}");
         }
-        $this->complete($outcome);
+        if ($this->send !== null) {
+            $this->complete($outcome);
+        }
     }
 
     /** @param PeerRequestOutcome $outcome First answer wins even if sending it ends the generation */

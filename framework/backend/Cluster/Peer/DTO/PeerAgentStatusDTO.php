@@ -172,8 +172,7 @@ final class PeerAgentStatusDTO extends PeerDTO
     }
 
     /**
-     * The status answers a placement order. An unsolicited stop joins the state topic for the node's hosted agents
-     * (not in the code yet — HIL-2375).
+     * The status answers a placement order inside its numbered request outcome.
      *
      * @return PeerFrameDelivery Delivery of the agent status frame
      */

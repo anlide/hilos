@@ -12,10 +12,11 @@ use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Placement\PlacementId;
-use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
@@ -307,12 +308,11 @@ final class PeerSessionWaitTest extends TestCase
         $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $before = $held->session->counters()->sent;
         $writer->markShouldClose();
-        $addressed = new PeerPlaceAgentDTO('addressed', null, new PlacementId('a', 1, 1));
-        $broadcast = new PeerPlaceAgentDTO('broadcast', null, new PlacementId('a', 1, 2));
+        $addressed = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('addressed', null, 1));
+        $broadcast = new PeerRequestOutcomeDTO(2, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('broadcast', null, 2));
         self::assertTrue($server->sendToNode('b', $addressed));
         $server->broadcastToNodes($broadcast);
-        self::assertTrue($held->waitsForPlacementTurn(), 'Both wait behind the RT write the closing writer never carried');
-        self::assertSame($before, $held->session->counters()->sent);
+        self::assertSame($before + 2, $held->session->counters()->sent);
         $pipe->cut();
         $this->network->run();
         $redial = $this->network->link('a', 'b');
@@ -321,19 +321,16 @@ final class PeerSessionWaitTest extends TestCase
         self::assertSame($stream, $held->rtSyncStream());
         $this->network->within('a', fn () => $stream->pump(new RtWorkBudget()));
         $this->network->run();
-        self::assertFalse($held->waitsForPlacementTurn());
         $order = [];
         $positions = [];
         foreach ($redial->deliveredFrames('a') as $line) {
             $frame = PeerDTO::fromWire($line);
-            if ($frame instanceof PeerRtSyncStreamDTO) {
-                $order[] = PeerRtSyncStreamDTO::MESSAGE_TYPE;
-            } elseif ($frame instanceof PeerPlaceAgentDTO && in_array($frame->toJson(), [$addressed->toJson(), $broadcast->toJson()], true)) {
+            if ($frame instanceof PeerRequestOutcomeDTO && in_array($frame->toJson(), [$addressed->toJson(), $broadcast->toJson()], true)) {
                 $order[] = $frame->toJson();
                 $positions[] = json_decode($line, true)[PeerSessionWire::FIELD_SEQUENCE];
             }
         }
-        self::assertSame([PeerRtSyncStreamDTO::MESSAGE_TYPE, $addressed->toJson(), $broadcast->toJson()], $order,
+        self::assertSame([$addressed->toJson(), $broadcast->toJson()], $order,
             'The redial carries the write, then the frames that waited behind it, in the order they were sent');
         self::assertSame($positions[0] + 1, $positions[1]);
     }
@@ -479,9 +476,9 @@ final class PeerSessionWaitTest extends TestCase
         $server = $this->network->server('a');
         $old = $this->session('a', 'b');
         $guard = $server->nodeRouteGuard('b');
-        $place = new PeerPlaceAgentDTO('captured', null, new PlacementId('a', 1, 1));
-        $walk = $server->addressedDelivery('b', function () use ($server, $place, $restart): void {
-            self::assertSame(!$restart, $server->sendToNode('b', $place));
+        $status = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('captured', null, 1));
+        $walk = $server->addressedDelivery('b', function () use ($server, $status, $restart): void {
+            self::assertSame(!$restart, $server->sendToNode('b', $status));
             self::assertFalse($server->sendToNode('b', new PeerPingDTO('old-slot')));
         });
         $walk->rewind();
@@ -500,7 +497,6 @@ final class PeerSessionWaitTest extends TestCase
         $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $before = $current->session->counters()->sent;
         $this->network->within('a', static fn () => iterator_to_array($walk));
-        self::assertSame($before, $current->session->counters()->sent);
         $this->network->within('a', $stream->releaseWaiting(...));
         self::assertSame($before + ($restart ? 0 : 1), $current->session->counters()->sent);
     }

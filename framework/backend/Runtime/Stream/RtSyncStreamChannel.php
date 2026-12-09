@@ -213,12 +213,14 @@ final class RtSyncStreamChannel
     private ?string $incomingStreamId = null;
     private int $expectedSequence = 1;
     private int $expectedPart = 0;
+    /** Terminal prefix of this channel's incoming sequence. It lives with the channel across writers. */
+    private int $incomingCompletedThrough = 0;
     private int $lastRevision = 0;
     /** @var array<string, array<string, true>> Rows of a refused operation, by collection and state id, until recovery */
     private array $heldRows = [];
     /** @var array<int, ?object> Host receipts of final parts accepted and not yet settled, by sequence */
     private array $receipts = [];
-    /** @var array<int, true> Positions accepted to their end - a final part, a skip - and not answered yet, by sequence */
+    /** @var array<int, true> Open positions the receiver went past, in ascending sequence order */
     private array $unanswered = [];
     /** @var array<int, array<string, RtStalenessBacking<float>>> Worker freeze notices received after accepted parts, by position */
     private array $receivedFreezes = [];
@@ -277,6 +279,8 @@ final class RtSyncStreamChannel
      *        ({@see RtSyncStreamKeptFrame::$mark}): on a link that carries other frames it must send again, the place
      *        among them the part went out at. Null gives no mark
      * @param ?Closure(): bool $hasWriteSlot Whether the writer can take one whole frame now
+     * @param ?Closure(self): void $wakeAfterIncomingAdvance Schedules a host pass when the incoming terminal prefix
+     *        advances. The host processes work waiting on that prefix in its own pass.
      */
     public function __construct(
         private readonly Closure $write,
@@ -288,6 +292,7 @@ final class RtSyncStreamChannel
         private readonly ?Closure $hasWriter = null,
         private readonly ?Closure $mark = null,
         private readonly ?Closure $hasWriteSlot = null,
+        private readonly ?Closure $wakeAfterIncomingAdvance = null,
     ) {
         $this->streamId = RandomHelper::hex(RtSyncStreamFrame::STREAM_ID_BYTES);
         $this->outbox = new SplQueue();
@@ -372,6 +377,12 @@ final class RtSyncStreamChannel
     public function outgoingRevision(): int
     {
         return $this->revision;
+    }
+
+    /** @return int Last position in the contiguous prefix of applied, refused or skipped incoming positions, initially zero */
+    public function incomingCompletedThrough(): int
+    {
+        return $this->incomingCompletedThrough;
     }
 
     /**
@@ -1042,10 +1053,8 @@ final class RtSyncStreamChannel
         }
         if ($part->isSkip()) {
             $this->passPosition();
-            $this->unanswered[$part->sequence] = true;
         } elseif ($part->final) {
             $this->passPosition();
-            $this->unanswered[$part->sequence] = true;
             if ($this->receipt !== null) {
                 $this->receipts[$part->sequence] = ($this->receipt)();
             }
@@ -1135,7 +1144,7 @@ final class RtSyncStreamChannel
             }
             $part = $this->incoming->bottom();
             if ($part->isSkip()) {
-                // Nothing to read: the position closed when the skip was accepted, and its answer keeps its turn.
+                // Nothing to decode. The skip closes at its turn, after the parts ahead of it were read.
                 $this->incoming->dequeue();
                 $this->answerClosing($part, RtSyncStreamStatus::Skipped);
                 continue;
@@ -1838,6 +1847,13 @@ final class RtSyncStreamChannel
         if ($part->sequence >= $this->expectedSequence - self::CLOSED_POSITIONS) {
             $this->closingAnswers[$part->sequence] = $answer;
         }
+        if ($part->sequence === $this->incomingCompletedThrough + 1) {
+            // Passed positions absent from the open set have closed, even when their answers have aged out.
+            $this->incomingCompletedThrough = (array_key_first($this->unanswered) ?? $this->expectedSequence) - 1;
+            if ($this->wakeAfterIncomingAdvance !== null) {
+                ($this->wakeAfterIncomingAdvance)($this);
+            }
+        }
         $this->emit($answer);
     }
 
@@ -1852,12 +1868,13 @@ final class RtSyncStreamChannel
 
     /**
      * Moves the receiving direction past the position it expected - accepted to its end, or given up - to the
-     * first part of the next one. The closing answer of the position {@see self::CLOSED_POSITIONS} behind the
-     * one passed is forgotten with it: that position falls out of the last ones remembered.
+     * first part of the next one. The position stays open until its terminal outcome is recorded. The closing
+     * answer of the position {@see self::CLOSED_POSITIONS} behind the one passed falls out of the ones remembered.
      */
     private function passPosition(): void
     {
         unset($this->closingAnswers[$this->expectedSequence - self::CLOSED_POSITIONS]);
+        $this->unanswered[$this->expectedSequence] = true;
         ++$this->expectedSequence;
         $this->expectedPart = 0;
     }

@@ -138,7 +138,7 @@ final class PeerLinkLaneTest extends TestCase
         self::assertTrue(PeerDTO::fromWire($lines[0])->frame->final);
     }
 
-    public function testFinalPartReleasesItsNumberedTurnBeforeTheNextDataSlot(): void
+    public function testControlCanTakeAPositionWhileItsRtPrefixWaitsForCredit(): void
     {
         $stream = $this->sender->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('orders', 'large', ['body' => str_repeat('r', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
@@ -146,17 +146,20 @@ final class PeerLinkLaneTest extends TestCase
         $status = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('reader', '1', 1));
         $this->writer->sendFrame($status);
         $stream->send(new RtSyncCreatedSignalData('orders', 'next', []), 'a');
-        self::assertSame($seq, $this->sender->session->nextPosition());
-        self::assertCount(1, $this->writePortion());
-        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         self::assertSame($seq + 1, $this->sender->session->nextPosition());
+        $opening = $this->writePortion();
+        self::assertCount(1, $opening);
+        self::assertFalse(PeerDTO::fromWire($opening[0])->frame->final);
+        $control = $this->writePortion();
+        self::assertCount(1, $control);
+        $fields = json_decode($control[0], true, flags: JSON_THROW_ON_ERROR);
+        self::assertSame($seq, $fields[PeerSessionWire::FIELD_SEQUENCE]);
+        self::assertSame(1, $fields[PeerSessionWire::FIELD_AFTER], 'The second RT operation was taken after control entered transport');
+        self::assertSame($status->toJson(), PeerDTO::fromWire($control[0])->toJson());
+        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $final = $this->writePortion();
         self::assertCount(1, $final);
         self::assertTrue(PeerDTO::fromWire($final[0])->frame->final);
-        $control = $this->writePortion();
-        self::assertCount(1, $control);
-        self::assertSame($seq, json_decode($control[0], true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE]);
-        self::assertSame($status->toJson(), PeerDTO::fromWire($control[0])->toJson());
         $next = $this->writePortion();
         self::assertCount(1, $next);
         self::assertSame(2, PeerDTO::fromWire($next[0])->frame->sequence);
@@ -166,10 +169,12 @@ final class PeerLinkLaneTest extends TestCase
     {
         $first = $this->fact('before');
         $this->writer->sendFrame($first);
+        $before = $this->writePortion();
         $this->sender->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'between', []), 'a');
         $last = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started('reader', '1', 1));
         $this->writer->sendFrame($last);
-        $old = [...$this->writePortion(), ...$this->writePortion(), ...$this->writePortion()];
+        $old = [...$before, ...$this->writePortion(), ...$this->writePortion()];
+        self::assertSame(1, json_decode($old[2], true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_AFTER]);
         self::assertSame([$first->getType(), PeerRtSyncStreamDTO::MESSAGE_TYPE, $last->getType()],
             array_map(ScriptedPeerTransport::frameType(...), $old));
         $this->writer->sendFrame(new PeerPingDTO('old link'));

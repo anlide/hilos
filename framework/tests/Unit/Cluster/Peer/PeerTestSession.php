@@ -53,8 +53,8 @@ final class PeerTestSession
     {
         $bytes = '';
         foreach ($frames as $frame) {
-            $json = $frame->toJson();
             $delivery = $frame->frameDelivery();
+            $json = PeerSessionWire::packAfter($frame->toJson(), $delivery, 0);
             if ($delivery->lane === PeerLane::Control && $delivery->deliveryClass !== DeliveryClass::Unguaranteed) {
                 $json = $this->numberedLine($link, $json);
             }
@@ -66,7 +66,8 @@ final class PeerTestSession
     /** Encode a numbered request for the fixture's simulated peer. */
     public function requestLine(PeerLink $link, PeerDTO $frame, PeerRequestWire $wire): string
     {
-        return $this->numberedLine($link, $wire->line($frame)) . "\n";
+        $json = PeerSessionWire::packAfter($wire->line($frame), $frame->frameDelivery(), 0);
+        return $this->numberedLine($link, $json) . "\n";
     }
 
     private function numberedLine(PeerLink $link, string $json): string

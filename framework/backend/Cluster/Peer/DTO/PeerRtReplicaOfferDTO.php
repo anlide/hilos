@@ -69,7 +69,7 @@ final class PeerRtReplicaOfferDTO extends PeerDTO
     }
 
     /**
-     * On the control lane an offer follows earlier snapshots. HIL-2383 may instead carry it in the data lane.
+     * The receiving control hold applies an offer after the preceding RT operations settle.
      *
      * @return PeerFrameDelivery Delivery of the RT replica offer frame
      */

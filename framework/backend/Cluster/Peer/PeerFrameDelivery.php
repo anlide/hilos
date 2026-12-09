@@ -11,7 +11,7 @@ use Hilos\Socket\DeliveryClass;
  * A peer frame's delivery declaration from docs/agents/architecture/transport.md.
  *
  * The session numbers guaranteed control. The writer uses the instance declaration to schedule its lane.
- * HIL-2383 applies the after-write mark and order groups.
+ * The receiving session applies the after-write mark and order groups.
  */
 final readonly class PeerFrameDelivery
 {
@@ -42,6 +42,12 @@ final readonly class PeerFrameDelivery
         if ($this->lane !== PeerLane::Control) {
             throw new PeerTransportException('A peer request reply must use the control lane');
         }
+    }
+
+    /** @return bool Whether a frame carries the session's outgoing RT position */
+    public function carriesAfter(): bool
+    {
+        return $this->lane === PeerLane::Control && $this->afterWrites;
     }
 
     /** @return bool Whether a session assigns positions to frames with this delivery declaration */

@@ -76,7 +76,7 @@ final class PeerStopAgentDTO extends PeerDTO
         return new PeerFrameDelivery(
             DeliveryClass::Request,
             PeerLane::Control,
-            afterWrites: false,
+            afterWrites: true,
             orderGroups: [PeerOrderGroup::Agent, PeerOrderGroup::Placement],
         );
     }

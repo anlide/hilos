@@ -41,6 +41,8 @@ final class PeerPlacementTopicSession
     private int $retainedCoverBytes = 0;
     private ?PeerLink $snapshotReader = null;
     private int $waitingCoverBytes = 0;
+    /** @var ?array{int, Closure(): void} Ready held snapshot awaiting cover capacity */
+    private ?array $waitingCoverDispatch = null;
 
     private int $positionedVersion = 0;
     private int $subscriptionVersion = 0;
@@ -89,7 +91,10 @@ final class PeerPlacementTopicSession
     private bool $resyncOutstanding = false;
     private bool $resyncWarned = false;
 
-    /** @var SplPriorityQueue<array{int, int, int}, array{Closure(): void, list<string>, int}> Turns ordered by required version and then arrival */
+    /**
+     * @var SplPriorityQueue<array{int, int, int}, array{Closure(): void, list<string>, int, ?Closure(): void}>
+     *      Turns ordered by required version and then arrival
+     */
     private SplPriorityQueue $dependents;
     private int $lastDependent = 0;
 
@@ -232,6 +237,20 @@ final class PeerPlacementTopicSession
     }
 
     /**
+     * @param int $bytes Wire bytes of the admitted hosted snapshot
+     * @param Closure(): void $wake Makes this exact receive head runnable again
+     * @return bool Whether the snapshot must wait for cover capacity
+     */
+    public function awaitStopCoverCapacity(int $bytes, Closure $wake): bool
+    {
+        if ($this->hasStopCoverCapacity($bytes)) {
+            return false;
+        }
+        $this->waitingCoverDispatch = [$bytes, $wake];
+        return true;
+    }
+
+    /**
      * @param PeerLink $reader Current writer's reader parked before the next receive position
      * @param int $bytes Wire bytes waiting for capacity
      */
@@ -287,6 +306,11 @@ final class PeerPlacementTopicSession
     {
         --$this->retainedCoverCount;
         $this->retainedCoverBytes -= $bytes;
+        $dispatch = $this->waitingCoverDispatch;
+        if ($dispatch !== null && $this->hasStopCoverCapacity($dispatch[0])) {
+            $this->waitingCoverDispatch = null;
+            $dispatch[1]();
+        }
         $reader = $this->snapshotReader;
         if ($reader !== null && $this->hasStopCoverCapacity($this->waitingCoverBytes)) {
             $this->forgetSnapshotReader($reader);
@@ -386,16 +410,19 @@ final class PeerPlacementTopicSession
     }
 
     /**
-     * Parks dependent control after its RT mark clears so RT and receipts can continue.
+     * Parks dependent control until its earlier hosted facts take numbered positions.
      *
      * @param list<string> $keys Addresses named by the following frame
      * @param array{int, int} $position Fact version and snapshot turn owed before this frame was offered
      * @param Closure(): void $write Completes the control turn at release
      * @param bool $placementTurn Whether the parked turn also orders subsequent placement frames
      * @param bool $followsPlacementTurn Whether this frame follows a parked placement turn
+     * @param ?Closure(): void $unwritten Reports an application frame whose session ended before numbering
      * @throws Throwable When an immediately runnable turn fails
      */
-    public function writeAfterPublication(array $keys, array $position, Closure $write, bool $placementTurn, bool $followsPlacementTurn): void
+    public function writeAfterPublication(
+        array $keys, array $position, Closure $write, bool $placementTurn, bool $followsPlacementTurn, ?Closure $unwritten = null,
+    ): void
     {
         if ($this->closed) {
             return;
@@ -423,7 +450,7 @@ final class PeerPlacementTopicSession
         if ($placementTurn) {
             $this->dependentPlacement = [$through, $snapshot, $ordinal];
         }
-        $this->dependents->insert([$write, $keys, $ordinal], [-$through, -$snapshot, -$ordinal]);
+        $this->dependents->insert([$write, $keys, $ordinal, $unwritten], [-$through, -$snapshot, -$ordinal]);
         $this->wake();
     }
 
@@ -433,6 +460,7 @@ final class PeerPlacementTopicSession
         $this->closed = true;
         $this->snapshotReader = null;
         $this->waitingCoverBytes = 0;
+        $this->waitingCoverDispatch = null;
         $this->ready?->close();
         $this->ready = null;
         $this->topic->unsubscribe($this->held);
@@ -449,8 +477,10 @@ final class PeerPlacementTopicSession
         $dependents = $this->dependents;
         $this->dependents = new SplPriorityQueue();
         if (!$dependents->isEmpty()) {
+            $dependents->setExtractFlags(SplPriorityQueue::EXTR_DATA);
             ($this->discard)(static function () use ($dependents): bool {
-                $dependents->extract();
+                [, , , $unwritten] = $dependents->extract();
+                $unwritten?->__invoke();
                 return !$dependents->isEmpty();
             });
         }
@@ -506,76 +536,69 @@ final class PeerPlacementTopicSession
     }
 
     /**
-     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Attempt kept until its actual RT turn runs
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Attempt retained until it takes a numbered position
      * @param string $json Packed frame
      * @param array<string, int> $keys Address versions covered by this attempt
      */
     private function send(PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json, array $keys): void
     {
+        if ($this->closed) {
+            return;
+        }
         $this->sendReady = false;
         $this->sending = $frame;
         $this->sendingKeys = $keys;
-        $write = function () use ($frame, $json): void {
-            if ($this->closed || $this->sending !== $frame) {
-                return;
-            }
-            try {
-                $admission = ($this->admit)(
-                    $this->held,
-                    $frame,
-                    $json,
-                    function (PeerSession $session, int $position) use ($frame): void {
-                        if ($this->closed || $session !== $this->held->session || $this->sending !== $frame) {
-                            return;
-                        }
-                        if ($frame instanceof PeerTopicSnapshotDTO) {
-                            $this->snapshotPosition = $position;
-                            $this->positionedSnapshot = $this->sendingSnapshot;
-                            $this->sendingSnapshot = $this->sendingSnapshotVersion = null;
-                            $this->knownAgents = $this->snapshotAgents;
-                            $this->snapshotAgents = $this->refusedSnapshotAgents = [];
-                            $this->knownFailures = $this->snapshotFailures;
-                            $this->snapshotFailures = $this->refusedSnapshotFailures = [];
-                        } else {
-                            $this->rememberPositionedChange($frame);
-                        }
-                        // Publisher visits can start before this point. Only numbering advances the live floor.
-                        $this->positionedVersion = $frame->version;
-                        $this->sending = null;
-                        $this->sendingKeys = [];
-                        $this->sendWarned = false;
-                        $this->sendReady = $this->snapshotOwed || !$this->pendingChanges->isEmpty();
-                        $this->wake();
-                    },
-                );
-            } finally {
-                if (!$this->closed && $this->sending === $frame) {
-                    $this->sending = null;
-                    $this->owedKeys += $this->sendingKeys;
-                    $this->sendingKeys = [];
-                    if ($this->sendingSnapshot !== null) {
-                        $this->owedSnapshot ??= $this->sendingSnapshot;
-                        $this->sendingSnapshot = $this->sendingSnapshotVersion = null;
-                        $this->refusedSnapshotAgents = $this->snapshotAgents;
-                        $this->snapshotAgents = [];
-                        $this->refusedSnapshotFailures = $this->snapshotFailures;
-                        $this->snapshotFailures = [];
+        try {
+            $admission = ($this->admit)(
+                $this->held,
+                $frame,
+                $json,
+                function (PeerSession $session, int $position) use ($frame): void {
+                    if ($this->closed || $session !== $this->held->session || $this->sending !== $frame) {
+                        return;
                     }
-                    if (($admission ?? null) !== PeerSendAdmission::RetainedOnOverflow) {
-                        $this->oweSnapshot();
-                        $this->sendReady = false;
-                        if (!$this->sendWarned) {
-                            Logger::warning("Peer {$this->held->nodeId} is owed a {$this->topic->name->value} snapshot");
-                            $this->sendWarned = true;
-                        }
+                    if ($frame instanceof PeerTopicSnapshotDTO) {
+                        $this->snapshotPosition = $position;
+                        $this->positionedSnapshot = $this->sendingSnapshot;
+                        $this->sendingSnapshot = $this->sendingSnapshotVersion = null;
+                        $this->knownAgents = $this->snapshotAgents;
+                        $this->snapshotAgents = $this->refusedSnapshotAgents = [];
+                        $this->knownFailures = $this->snapshotFailures;
+                        $this->snapshotFailures = $this->refusedSnapshotFailures = [];
+                    } else {
+                        $this->rememberPositionedChange($frame);
+                    }
+                    // Publisher visits can start before this point. Only numbering advances the live floor.
+                    $this->positionedVersion = $frame->version;
+                    $this->sending = null;
+                    $this->sendingKeys = [];
+                    $this->sendWarned = false;
+                    $this->sendReady = $this->snapshotOwed || !$this->pendingChanges->isEmpty();
+                    $this->wake();
+                },
+            );
+        } finally {
+            if (!$this->closed && $this->sending === $frame) {
+                $this->sending = null;
+                $this->owedKeys += $this->sendingKeys;
+                $this->sendingKeys = [];
+                if ($this->sendingSnapshot !== null) {
+                    $this->owedSnapshot ??= $this->sendingSnapshot;
+                    $this->sendingSnapshot = $this->sendingSnapshotVersion = null;
+                    $this->refusedSnapshotAgents = $this->snapshotAgents;
+                    $this->snapshotAgents = [];
+                    $this->refusedSnapshotFailures = $this->snapshotFailures;
+                    $this->snapshotFailures = [];
+                }
+                if (($admission ?? null) !== PeerSendAdmission::RetainedOnOverflow) {
+                    $this->oweSnapshot();
+                    $this->sendReady = false;
+                    if (!$this->sendWarned) {
+                        Logger::warning("Peer {$this->held->nodeId} is owed a {$this->topic->name->value} snapshot");
+                        $this->sendWarned = true;
                     }
                 }
             }
-        };
-        if ($frame->frameDelivery()->afterWrites) {
-            $this->held->writeInTurn($write);
-        } else {
-            $write();
         }
     }
 

@@ -7,8 +7,8 @@ namespace Hilos\Cluster\Peer;
 /**
  * Order group declared by a peer frame in docs/agents/architecture/transport.md.
  *
- * The type declares membership. The frame supplies the key, as in {@see PeerLink::agentIdOf()} for an agent.
- * The transport does not read this declaration yet. HIL-2383 uses it to keep frames of the same group in order.
+ * The type declares membership and the receiving transport keys it by the addressed agent,
+ * the sending node or the session's protected-mode flow.
  */
 enum PeerOrderGroup: string
 {

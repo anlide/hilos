@@ -57,7 +57,6 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
-use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerLink;
@@ -77,6 +76,7 @@ use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementObserver;
 use Hilos\Cluster\Placement\PlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementPolicy;
+use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\Probe\ProbeFleetSupervisor;
 use Hilos\Cluster\DbSyncMesh;
@@ -847,6 +847,12 @@ abstract class DaemonManager extends BaseManager implements
      */
     private RtClusterClaimRegistry $rtClaimRegistry;
     private ?int $rtClaimElectionPendingTerm = null;
+
+    /** @var array<string, RtClaimRefusalList> Last normalized decisions per remote recipient in this authority */
+    private array $preparedRemoteRtClaimRefusals = [];
+
+    /** @var ?WeakMap<RtClaimRefusal, bool> Exact remote handoffs, false while the placement call is on the stack */
+    private ?WeakMap $remoteRtClaimRefusalHandoffs = null;
 
     /** @var CommandReplyOrigins Node holding each console connection answered on this node */
     private readonly CommandReplyOrigins $commandReplyOrigins;
@@ -12652,10 +12658,8 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Completes a forwarded reply's page wait, or delivers it to this node's held console.
      *
-     * The reply rides the master's effect queue, as a signal to an agent does
-     * ({@see self::deliverSignalToAgent()}): the node that answered wrote it behind the writes its agent
-     * made before ({@see PeerLink::readsBehindRtWrites()}), and here it waits behind the read of those
-     * writes, so the caller acting on the outcome reads them in this node's copy.
+     * The receiving peer session waits for the RT prefix declared on the reply before dispatch.
+     * The reply then rides the master's effect queue so its caller reads the applied writes.
      *
      * @param SignalDTO $signal COMMAND_REPLY signal already addressed by correlation id
      * @throws EventLoopException When the next restart caller deadline cannot be armed or canceled

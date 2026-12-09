@@ -27,6 +27,12 @@ enum PeerTopicName: string
         return $this === self::HostedAgents || $this === self::PlacementView;
     }
 
+    /** @return string Receive order key for successive versions of the topic in one session */
+    public function orderKey(): string
+    {
+        return 'topic:' . $this->value;
+    }
+
     /** @return class-string<PeerTopicPicture> The picture type on this topic */
     public function pictureClass(): string
     {

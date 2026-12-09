@@ -51,6 +51,9 @@ final class RtSyncStreamChannelContinuationTest extends TestCase
     /** @var list<int> Revision of everything handed to the receiving host, writes and snapshots, in order */
     private array $revisions = [];
 
+    /** @var list<int> Incoming terminal prefixes seen when the host is asked to schedule a pass */
+    private array $incomingAdvances = [];
+
     /** Whether an apply the receiving host runs in portions may end */
     private bool $applyMayEnd = true;
 
@@ -65,6 +68,97 @@ final class RtSyncStreamChannelContinuationTest extends TestCase
 
     /** What the sending end's host says of its own writing when asked for a mark */
     private int $mark = 0;
+
+    /** The receiver records applied, refused and skipped positions at their terminal outcomes, whatever the writer. */
+    public function testTheIncomingPrefixAdvancesOnlyOnTerminalOutcomesEvenWithoutAWriter(): void
+    {
+        [$sender, $receiver] = $this->pair();
+        $sender->send($this->write('w1', 1));
+        $this->sendEmptySnapshot($sender);
+        $this->drain($sender);
+        [$firstPart] = array_splice($this->toReceiver, 0);
+
+        $receiver->receive($firstPart);
+        $this->drain($receiver);
+        $receiver->receive($firstPart);
+        $this->assertSame([[1, 0, RtSyncStreamStatus::Next], [1, 0, RtSyncStreamStatus::Next]], $this->answers($this->toSender));
+        $this->assertSame(0, $receiver->incomingCompletedThrough());
+        $this->assertSame([], $this->incomingAdvances);
+        $this->answer($sender);
+        $this->drain($sender);
+        [$final, $snapshot] = $this->toReceiver;
+        $skip = RtSyncStreamFrame::skip($sender->streamId, 3);
+
+        $this->receiverHasWriter = false;
+        $this->applyMayEnd = false;
+        $receiver->receive($final);
+        $this->assertTrue($receiver->pump(new RtWorkBudget()));
+        $receiver->receive($final);
+        $this->assertSame(0, $receiver->incomingCompletedThrough(), 'The final part was accepted and its apply is still open');
+        $this->assertSame([], $this->incomingAdvances);
+        $this->applyMayEnd = true;
+        $this->drain($receiver);
+        $this->assertSame([1], $this->incomingAdvances);
+
+        $this->refuses = true;
+        $receiver->receive($snapshot);
+        $this->assertSame(1, $receiver->incomingCompletedThrough(), 'The snapshot final part is waiting to be processed');
+        $this->drain($receiver);
+        $this->assertSame([1, 2], $this->incomingAdvances);
+        $receiver->receive($skip);
+        $this->assertSame(2, $receiver->incomingCompletedThrough(), 'The skip still waits for its turn');
+        $this->drain($receiver);
+        $this->assertSame([1, 2, 3], $this->incomingAdvances);
+        $this->assertSame([], $this->toSender, 'The terminal outcomes were recorded without a reverse writer');
+
+        $this->receiverHasWriter = true;
+        $this->assertSame([], $this->resume($receiver));
+        $receiver->receive($final);
+        $receiver->receive($snapshot);
+        $receiver->receive($skip);
+        $this->assertSame([
+            [1, 1, RtSyncStreamStatus::Applied],
+            [2, 0, RtSyncStreamStatus::Refused],
+            [3, 0, RtSyncStreamStatus::Skipped],
+        ], $this->answers($this->toSender));
+        $this->assertSame([1, 2], $this->revisions, 'The host processes the write and snapshot once each');
+        $this->assertSame(3, $receiver->incomingCompletedThrough());
+        $this->assertSame([1, 2, 3], $this->incomingAdvances, 'A change of writer and repeats schedule no new pass');
+    }
+
+    /** A host may settle accepted writes on its own turn, in a different order from their reception. */
+    public function testTheIncomingPrefixStopsAtEachOpenPositionAndIncludesClosuresBehindIt(): void
+    {
+        $settlements = [];
+        [$sender, $receiver] = $this->pair(static function (RtSyncStreamOperation $operation, Closure $settled) use (&$settlements): null {
+            $settlements[$operation->revision] = $settled;
+
+            return null;
+        });
+        foreach (['w1', 'w2', 'w3', 'w4'] as $row) {
+            $sender->send($this->write($row));
+        }
+        $this->drain($sender);
+        [, $second] = $this->toReceiver;
+        $receiver->receive($second);
+        $this->assertSame([[2, 0, RtSyncStreamStatus::Gap]], $this->answers($this->toSender));
+        $this->assertSame(0, $receiver->incomingCompletedThrough(), 'A gap closes no position');
+        $this->carry($sender, $receiver);
+        $this->assertSame([1, 2, 3, 4], array_keys($settlements));
+
+        $settlements[2](true);
+        $settlements[4](true);
+        $receiver->receive($second);
+        $this->assertSame(0, $receiver->incomingCompletedThrough());
+        $this->assertSame([], $this->incomingAdvances, 'Closures and repeats behind the first open position wake nothing');
+
+        $settlements[1](true);
+        $this->assertSame(2, $receiver->incomingCompletedThrough());
+        $this->assertSame([2], $this->incomingAdvances);
+        $settlements[3](true);
+        $this->assertSame(4, $receiver->incomingCompletedThrough());
+        $this->assertSame([2, 4], $this->incomingAdvances);
+    }
 
     public function testASkipInTheExpectedPositionIsAnsweredSkippedAndTheOperationBehindItIsApplied(): void
     {
@@ -171,14 +265,7 @@ final class RtSyncStreamChannelContinuationTest extends TestCase
         } catch (InvalidFormatException) {
             $this->assertSame([], $this->cut, 'The pass did not run yet');
         }
-        // Cut where this process holds no RT state, so the snapshot is one empty part.
-        $previous = Hilos::$rt;
-        Hilos::$rt = null;
-        try {
-            $sender->sendSnapshot(self::COLLECTION, RtSnapshotScope::whole());
-        } finally {
-            Hilos::$rt = $previous;
-        }
+        $this->sendEmptySnapshot($sender);
         $sender->send($this->write('w3'));
         $this->carry($sender, $receiver);
 
@@ -564,9 +651,10 @@ final class RtSyncStreamChannelContinuationTest extends TestCase
      * a writer while the case says so, the sending one gives the mark the case set, and the receiving one
      * applies in portions, its apply ending once the case lets it.
      *
+     * @param ?Closure(RtSyncStreamOperation, Closure(bool): void): null $deliver Host that settles writes on its own turn
      * @return list<RtSyncStreamChannel> Sender and receiver
      */
-    private function pair(): array
+    private function pair(?Closure $deliver = null): array
     {
         $sender = new RtSyncStreamChannel(
             function (RtSyncStreamFrame $frame): void {
@@ -584,13 +672,33 @@ final class RtSyncStreamChannelContinuationTest extends TestCase
             function (RtSyncStreamFrame $frame): void {
                 $this->toSender[] = $frame;
             },
-            fn (RtSyncStreamOperation|RtSyncStreamSnapshot $operation, Closure $settled): Generator => $this->apply($operation, $settled),
+            $deliver ?? fn (RtSyncStreamOperation|RtSyncStreamSnapshot $operation, Closure $settled): Generator =>
+                $this->apply($operation, $settled),
             static function (): void {
             },
             hasWriter: fn (): bool => $this->receiverHasWriter,
+            wakeAfterIncomingAdvance: function (RtSyncStreamChannel $channel): void {
+                $this->incomingAdvances[] = $channel->incomingCompletedThrough();
+            },
         );
 
         return [$sender, $receiver];
+    }
+
+    /**
+     * Cut where this process holds no RT state, so the snapshot is one empty part.
+     *
+     * @param RtSyncStreamChannel $sender Sending end taking the snapshot
+     */
+    private function sendEmptySnapshot(RtSyncStreamChannel $sender): void
+    {
+        $previous = Hilos::$rt;
+        Hilos::$rt = null;
+        try {
+            $sender->sendSnapshot(self::COLLECTION, RtSnapshotScope::whole());
+        } finally {
+            Hilos::$rt = $previous;
+        }
     }
 
     /**

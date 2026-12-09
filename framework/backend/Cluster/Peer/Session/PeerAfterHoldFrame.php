@@ -1,0 +1,32 @@
+<?php
+
+declare(strict_types=1);
+
+namespace Hilos\Cluster\Peer\Session;
+
+use Closure;
+use Hilos\Cluster\Peer\Request\PeerRequestReply;
+
+/** One accepted control frame and its generation-owned dispatch. */
+final readonly class PeerAfterHoldFrame
+{
+    /**
+     * @param int $bytes Original control line's byte count
+     * @param ?int $after Required terminal RT prefix, absent for an unmarked frame
+     * @param array<string, true> $groups Distinct local order keys established at admission
+     * @param Closure(?PeerRequestReply): void $dispatch Handler bound to the session, independent of the source link
+     * @param ?PeerRequestReply $reply Original session reply, if the frame is a request
+     * @param ?Closure(): bool $isPlacementRelease Whether this membership frame can pass the placement group when first on its topic
+     * @param ?Closure(Closure(): void): bool $awaitCapacity Parks a ready snapshot until its Stop cover fits
+     */
+    public function __construct(
+        public int $bytes,
+        public ?int $after,
+        public array $groups,
+        public Closure $dispatch,
+        public ?PeerRequestReply $reply = null,
+        public ?Closure $isPlacementRelease = null,
+        public ?Closure $awaitCapacity = null,
+    ) {
+    }
+}

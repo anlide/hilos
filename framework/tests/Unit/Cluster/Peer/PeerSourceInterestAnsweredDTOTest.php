@@ -10,7 +10,6 @@ use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerSourceInterestAnsweredDTO;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
@@ -26,7 +25,7 @@ final class PeerSourceInterestAnsweredDTOTest extends TestCase
             $frame->toArray());
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
         self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, true, []), $frame->frameDelivery());
-        self::assertTrue(PeerLink::readsBehindRtWrites($frame));
+        self::assertTrue($frame->frameDelivery()->carriesAfter());
     }
 
     #[TestWith([false])]
@@ -38,7 +37,7 @@ final class PeerSourceInterestAnsweredDTOTest extends TestCase
             $frame->toArray());
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
         self::assertEquals(new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, true, []), $frame->frameDelivery());
-        self::assertTrue(PeerLink::readsBehindRtWrites($frame));
+        self::assertTrue($frame->frameDelivery()->carriesAfter());
     }
 
     #[TestWith([['version' => 2]])]

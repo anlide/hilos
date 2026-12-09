@@ -34,7 +34,6 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
-use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
@@ -2570,9 +2569,15 @@ final class ClusterPlacement implements WorkerPlacement
             return;
         }
 
+        $leaves = $session?->announcedLeaves;
+        if ($sendRefusedStop !== null && $session !== null && $stop->sent && $stop->positionedSession === $sessionRef
+            && $stop->ordinaryPositionedLeaves === $leaves) {
+            // The ordinary request already owns its outcome in this session and leave epoch.
+            return;
+        }
+
         $generation = $this->authorityGeneration;
         $placementAttempt = $this->placementAttempts[$agentId] ?? null;
-        $leaves = $session?->announcedLeaves;
         $stop->sendAttempt = $attempt = ++$this->peerStopSendSequence;
         $stop->sent = $positioned = false;
         $settled = false;
@@ -2587,13 +2592,13 @@ final class ClusterPlacement implements WorkerPlacement
             && ($session === null || ($session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)))
             && ($sendRefusedStop !== null || !$stop->dependsOnRefusal);
         $outcome = function (PeerRequestOutcome $outcome, ?Closure $retryRoute = null) use (
-            $agentId, $stop, $attempt, $ownsDuty, $mayAdmit, $sendRefusedStop, $session, &$positioned, &$settled,
+            $agentId, $stop, $attempt, $ownsDuty, $mayAdmit, $sendRefusedStop, $session, $leaves, &$positioned, &$settled,
         ): void {
             if ($settled) {
                 return;
             }
             $settled = true;
-            if (!$ownsDuty() || ($session !== null && $sendRefusedStop === null && $stop->dependsOnRefusal)) {
+            if (!$ownsDuty()) {
                 return;
             }
             if ($outcome->outcome === DeliveryOutcome::Done && ($session === null || $positioned)) {
@@ -2605,16 +2610,30 @@ final class ClusterPlacement implements WorkerPlacement
             }
             if ($outcome->outcome === DeliveryOutcome::NotDelivered || $outcome->outcome === DeliveryOutcome::Expired) {
                 $stop->sent = false;
-                if ($outcome->outcome === DeliveryOutcome::Expired && $mayAdmit() && ($sendRefusedStop === null || $retryRoute !== null)) {
+                if ($outcome->outcome !== DeliveryOutcome::Expired) {
+                    return;
+                }
+                if ($session !== null && $sendRefusedStop === null && $stop->dependsOnRefusal) {
+                    if ($positioned && $session->announcedLeaves === $leaves && $this->ownsHostedStop($agentId, $stop, $session)) {
+                        $route = $this->hostedRefusalRoute?->__invoke($session);
+                        if ($route !== null) {
+                            $this->requestStop($agentId, $stop, $route);
+                        }
+                    }
+                } elseif ($mayAdmit() && ($sendRefusedStop === null || $retryRoute !== null)) {
                     $this->requestStop($agentId, $stop, $session === null ? $retryRoute : $sendRefusedStop);
                 }
+            } elseif ($outcome->reason === DeliveryRefusalReason::NotLeader) {
+                // A later refusal publication may offer its own Stop after this definite refusal.
+                $stop->ordinaryPositionedLeaves = null;
             } elseif ($outcome->reason === DeliveryRefusalReason::HandlerFailed) {
                 Logger::warning("Stop of '{$agentId}' failed on '{$stop->nodeId}'");
             }
         };
-        $admitted = static function () use ($stop, $mayAdmit, $sessionRef, &$positioned): void {
+        $admitted = static function () use ($stop, $mayAdmit, $sessionRef, $sendRefusedStop, $leaves, &$positioned): void {
             if ($mayAdmit()) {
                 $stop->sent = $positioned = true;
+                $stop->ordinaryPositionedLeaves = $sendRefusedStop === null ? $leaves : null;
                 if ($sessionRef !== null && $stop->positionedSession !== $sessionRef) {
                     $stop->previousPositionedSession = $stop->positionedSession;
                     $stop->positionedSession = $sessionRef;
@@ -4642,7 +4661,7 @@ final class ClusterPlacement implements WorkerPlacement
      * @param int $term Term in which it holds the work
      * @return bool Whether the slave still answers to that master for this term
      */
-    private function isPlacingAuthority(string $nodeId, int $term): bool
+    public function isPlacingAuthority(string $nodeId, int $term): bool
     {
         return $this->placingLeaderId === $nodeId && $this->placingAuthorityTerm === $term;
     }
@@ -4728,11 +4747,12 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
-     * Node side: a release from the leader this node answers to.
+     * Node side: withdraw the admitted claim and fence work held by the releasing leader.
      *
      * That leader leads no more, so it is forgotten - its return says nothing, as after a lost
      * quorum - and placed work is fenced unless a leader takes it over ({@see answerTo()}) or this
-     * node leads ({@see onBecameLeader()}); from any other node it changes nothing. The frame is
+     * node leads ({@see onBecameLeader()}). A release by a successor that has yet to take over
+     * closes its term to new orders and leaves the current owner's work in place. The frame is
      * lost only with its session, and the end of the leader's session arms the isolation fence
      * anyway (HIL-1287).
      *
@@ -4741,15 +4761,21 @@ final class ClusterPlacement implements WorkerPlacement
      *
      * @param string $fromNodeId Id of the node that stopped leading
      * @param float $now Local monotonic observation in seconds
+     * @param ?int $term Observed term carried by a membership change
+     * @param ?int $revokedTerm Term of the exact admitted leadership claim that was withdrawn
      * @throws EventLoopException When a native placement deadline cannot be armed
      */
-    public function onPlacementRelease(string $fromNodeId, float $now): void
+    public function onPlacementRelease(string $fromNodeId, float $now, ?int $term = null, ?int $revokedTerm = null): void
     {
-        if ($fromNodeId !== $this->placingLeaderId) {
+        if ($revokedTerm !== null && !$this->isLeader) {
+            $this->releasedAuthorityTerm = max($this->releasedAuthorityTerm ?? 0, $revokedTerm);
+        }
+        $fencingTerm = $revokedTerm ?? $term;
+        if ($fromNodeId !== $this->placingLeaderId || ($fencingTerm !== null && $fencingTerm < $this->placingAuthorityTerm)) {
             return;
         }
 
-        $this->releasedAuthorityTerm = $this->placingAuthorityTerm;
+        $this->releasedAuthorityTerm = max($this->releasedAuthorityTerm ?? 0, $this->placingAuthorityTerm);
         $this->placingLeaderId = null;
         $this->signalStartHints = [];
         ++$this->authorityGeneration;

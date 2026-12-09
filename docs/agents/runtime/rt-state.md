@@ -392,91 +392,56 @@ The restriction on direct membership writes is checked automatically:
 
 ### What waits behind the writes
 
-A frame written on a link after an RT write goes in its turn behind that write
-when the receiver, acting on the frame, relies on the write being applied there.
-The sender holds the frame until the write's last part or skip is staged for
-the physical writer (`RtSyncStreamChannel::writeInTurn()`). The receiver
-applies the write before it hands the frame on: a master holds such a frame of a worker while its stream
-reads (`WorkerClient::waitsForRtSyncStream()`), a worker holds such a frame of its
-master the same way (`WorkerManager::nextDaemonMessage()`), and a node queues such
-a frame of another node in its master's effect queue behind the read of the write
-(`DaemonManager::deliverSignalToAgent()`). A worker and a node name the set once:
-`WorkerManager::readsBehindRtWrites()` and `PeerLink::readsBehindRtWrites()`. A
-master writing to a worker has no such list: each caller that writes a frame of the
-set puts it through the link's one door, `WorkerClient::sendInTurn()` -
-`WorkerServer::sendSignalToAgent()`, `DaemonManager::walkWorkerFrame()`, and the
-link's own `WorkerClient::sendAgentStart()`, `sendRtStaleness()` and
-`sendNamingAgent()`.
+Between master and worker, the sender holds a dependent frame until the final
+RT part or skip is staged (`RtSyncStreamChannel::writeInTurn()`). A master holds
+such a frame of a worker while its stream reads
+(`WorkerClient::waitsForRtSyncStream()`). A worker holds such a frame of its
+master through `WorkerManager::nextDaemonMessage()`. The worker declares the
+set in `WorkerManager::readsBehindRtWrites()`. A master uses the worker link's
+`WorkerClient::sendInTurn()` from the worker server, daemon fan-out, and the
+link's own start, staleness and agent-addressed send methods.
 
-For node-to-node frames, the nine types marked `after: yes` in the
-[transport table](../architecture/transport.md#delivery-class-of-every-message)
-keep this sender-side wait today. The `after` wire field and the receiver's
-hold are still future work.
+Between peers, a Control frame declared with `afterWrites` captures the last
+outgoing RT position at admission to its exact session. The outer envelope
+carries the mark for a request outcome with a marked reply. The receiver can
+receipt the control position before dispatch. It dispatches only after the
+marked RT prefix has terminal outcomes (`applied`, `refused` or `skipped`)
+and the frame is at the head of every group it names. The receiving direction
+keeps that completion cursor separately from the control stream's `seq` and
+`ack` and from the RT answer replay cache.
+
+The [transport table](../architecture/transport.md#delivery-class-of-every-message)
+lists the types that carry `after`.
 
 | What the receiver relies on | Worker → master | Master → worker | Node → node |
 |---|---|---|---|
-| (a) A signal to an agent | an agent's signal | a signal to an agent (`DaemonAgentMessageDTO`) | `PeerSignalDTO`, but the budgeted portion of an upload |
-| (b) Work or a role is over, and another may start writing the same rows | the release of what a stopped agent owned in RT, the report of its stop | an agent's start (`AgentStartDTO`) | the status of an agent of the node (`PeerAgentStatusDTO`), the report of what the node hosts (`PeerPlacementReportDTO`), the claims of its agents (the `rt_claims` topic), an order to place an agent (`PeerPlaceAgentDTO`) |
+| (a) A signal to an agent | an agent's signal | a signal to an agent (`DaemonAgentMessageDTO`) | ordinary `PeerSignalDTO`. Upload portions use the upload stream |
+| (b) Work or a role is over, and another may start writing the same rows | the release of what a stopped agent owned in RT, the report of its stop | an agent's start (`AgentStartDTO`) | the status of an agent of the node (`PeerAgentStatusDTO`), the report of what the node hosts (`PeerPlacementReportDTO`), RT claims and claim refusals, an order to place an agent (`PeerPlaceAgentDTO`) |
 | (c) An answer confirming the work is done | an agent's command reply, the outcome of a cron rule a console asked to fire, the response to a browser's handshake and what goes to the same socket behind it | - | a forwarded command reply (`PeerCommandReplyDTO`), the answer to a node's announcement of what it reads (`PeerSourceInterestAnsweredDTO`), behind the snapshots it owed |
 | (d) A decision that reads RT | an access re-decision of pages - by user, by connection, by session | the relays of those re-decisions | an access re-decision of pages (`PeerPageAccessReassessDTO`) |
 | (e) The freshness the write gave back | - | the thaw of a row (`WorkerRtStalenessMessageDTO` without a moment) | - |
+| A replica holder offers rows | - | - | the holder's offer (`PeerRtReplicaOfferDTO`), after the preceding writes and snapshots on the holder's exact session have settled |
 | Only behind a waiting frame of the same agent | the report of its start or stop | its stop, the answer to its protected-mode entry, the verdict on its re-hydrate announcement | a placement verdict (`PeerRequestOutcomeDTO` carrying `PeerPlacementVerdictDTO`) |
-| Only behind a waiting placement frame | - | - | a placement query (`PeerPlacementQueryDTO`) behind a waiting place, stop or query |
+| Only behind a waiting placement frame | - | - | a placement query (`PeerPlacementQueryDTO`) behind pending placement orders from that sender |
 
-At the node, stop and restart also wait behind a frame of the same agent or a
-placement frame already waiting on that connection (place, stop or query).
-Membership topic frames enter control immediately, without waiting behind an
-RT write. A receiver-side hold for the `placement` group is described in the
-transport specification and is still ahead. Everything else goes at once with
-respect to the write-behind rules,
-and may reach the other end first:
-transport control - ping and pong, heartbeat and votes, the clock, membership and a
-node's leave; the stream's own frames - an RT snapshot is an
-operation of the stream, cut when the stream takes it, and so already in its turn;
-the requests and queries for a snapshot (`PeerRtSnapshotRequestDTO`,
-`PeerRtSnapshotQueryDTO`) and the announcement of what a node reads; snapshots with
-a cut of their own - replica offers, the placement view, the browser connections a
-node holds; DB sync and re-hydrate; uploads; HTTP replies and the
-answers to browsers, which read no RT - all but the response to a browser's handshake,
-which waits in row (c): the browser acts on it with frames judged against RT, joining
-its groups on a worker that reads who the socket is from its copy of the connection row
-the agent wrote right before the response; the other lifecycle reports,
-placement queries with no earlier placement frame waiting on that connection,
-cron
-and system signals; a row's freeze; and protected mode, which cuts by its own quiesce
-and sync. A reader that must see a write before it acts is told by a signal to its
-agent.
+The peer receiver makes Stop and Restart wait behind pending frames for the
+same agent and behind pending placement orders from the same sender.
+Membership keeps its own version order and shares the placement group.
+A valid withdrawal of the preceding leading claim can pass held placement
+orders as described in the [transport rules](../architecture/transport.md#lanes-and-the-after-write-mark).
+Independent agent addresses, pulses, control receipts, RT data and RT answers
+can progress while a group waits. Replica offers reach their handler after
+the preceding RT prefix closes. The handler checks that the holder's exact
+session still serves the offer and that the receiver can apply the offered rows.
 
-A replacement of the link moves nothing: the RT stream and the frames waiting behind
-its writes are the node session's (`PeerNodeSession::writeInTurn()`), and the
-session's new writer carries them on from the same place
-(`PeerNodeSession::attachTo()`). What went out and is not answered is kept as bytes - the last part of every operation
-waiting for its closing answer, a skip waiting for its own, the part waiting for its
-`next` - each with the session position already admitted to the old writer when it
-was written. On the new writer the kept parts and the session's numbered frames go
-out again in the order the old link carried them (`PeerSession::attach()`), and the
-stream goes on where it stood: a write or a snapshot already begun is not begun
-again, and no snapshot is canceled or sent in its stead. A frame waiting behind a
-write not yet staged waits in the session's stream, with a writer or without one, and
-only the end of the session surrenders it (`PeerServer::onSessionEnded()`). The waits
-for the stream's answers end the same way: neither a replacement nor the close of the
-replaced link ends one. Upload positions and unacknowledged frames also belong to the
-session; the physical writer releases its byte charge when it removes or drops its
-staged bytes.
-
-The receiving side needs no fence of its own. The replaced connection parses nothing
-more (`PeerLink::markReplaced()`): what it had read and not parsed, and whatever it
-reads after, is dropped. What it carried and the node had not taken comes again on the
-new connection - the session's numbered frames from the position the handshake names,
-the RT stream's parts not answered yet by the stream's own repeat - in the order the
-old one carried it and ahead of anything new, and the receiver answers a repeat of what
-it already took instead of applying it twice. So what the old connection carried
-applies before what the new one carries, once, and a frame that waited behind a write
-is handled after it: what the old connection parsed already stands in the master's
-effect queue ahead of whatever the new one parses - the same queue that keeps the order
-on one connection. As on one connection, a signal is not promised ahead of the next
-write: a pump already queued in that queue takes a write that came after the signal.
-An unnumbered frame the old connection had not parsed is lost, as its class allows.
+The session keeps the RT stream's open positions, the unreceipted numbered
+control suffix and the receiver's admitted holds across writer replacement.
+The new writer resumes the stream and replays the numbered suffix from the
+handshake position. The receiver handles repeats through the existing
+positions. The replaced link stops parsing. An unnumbered frame it had not
+parsed can be lost. Dispatch on either writer follows the marked RT prefix
+and shared group keys. Independent work on the new writer can pass a hold
+admitted on the old one.
 
 What names an agent keeps its order too. A master writing to a worker puts what it
 writes for an agent a waiting frame names - its stop, the answer to its protected-mode
@@ -485,16 +450,10 @@ entry, the verdict on its re-hydrate announcement - behind that frame
 sent to it before, or ahead of its start; the worker holds such a frame on receipt the
 same way. An agent's start waits on its own: the worker applies a streamed write to a
 row whoever holds it, so a write of the old instance read after the start would hide
-from the new one what the old one wrote, and land over what the new one writes. A node
-writing to another puts a stop or a restart of an agent behind a frame naming the
-same agent - a signal to it, its status, an order to place it - that still waits
-(`PeerLink::sendFrame()`), and an order to place an agent always waits: the new
-instance reads and writes the rows the old one wrote when it ran on the sending node.
-The receiving master acts on a stop, a restart or a placement as it reads it; a signal
-it read before and still holds in its effect queue behind the read of a write is not
-ordered against them. A report of an agent's start or stop goes, on both ends, behind
-a waiting report of the same agent, so an agent restarted on one worker is never read
-as started ahead of its old stop. What names a socket keeps its order the same way: an
+from the new one what the old one wrote, and land over what the new one writes.
+A report of an agent's start or stop goes, on both ends, behind a waiting report of
+the same agent, so an agent restarted on one worker is never read as started ahead
+of its old stop. What names a socket keeps its order the same way: an
 answer a worker writes to a socket whose handshake response waits - the rotation ticket,
 the answer to its sign-in - goes behind that response on the worker and on the master
 (`WorkerManager::orderKeyOf()`, `WorkerClient::orderKeyOf()`), so the browser never reads

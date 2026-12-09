@@ -237,10 +237,16 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertTrue($intent->target->barrierClosed);
         self::assertSame($generation, $intent->target->descriptor->freezeId);
         self::assertSame($phase, $this->row(self::LEADER)->phase);
-        self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
-        $frameTypes = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertContains(PeerRtSyncStreamDTO::MESSAGE_TYPE, $frameTypes);
-        self::assertNotContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $frameTypes);
+        self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
+        $frames = array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames(self::LEADER));
+        $closed = array_find_key($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO
+            && $frame->change instanceof FreezeChange && $frame->change->value instanceof FreezeIntent
+            && $frame->change->value->target?->barrierClosed === true);
+        $ready = array_find_key($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerProtectedModeReadyDTO);
+        self::assertIsInt($closed);
+        self::assertIsInt($ready);
+        self::assertLessThan($ready, $closed);
+        self::assertTrue($held->rtSyncStream()->isWriting());
         $this->assertEffect($peer, 'notifyInitiatorReady', 0);
 
         $pipe->release($peer);
@@ -348,7 +354,7 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
     }
 
-    public function testVerifyRefusesAnUnpositionedFullReadyAndAllowsAnotherEnable(): void
+    public function testVerifyCanFollowAPositionedFullReadyDuringAnRtWrite(): void
     {
         $peer = $this->addParticipant(NodeRole::Slave);
         $this->initiator = $peer;
@@ -371,7 +377,7 @@ final class PeerFreezeTopicTest extends TestCase
         $this->network->run();
         $closed = new ReflectionProperty(ClusterProtectedMode::class, 'leaderIntent')->getValue($this->modes[self::LEADER]);
         self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $closed->target->phase);
-        self::assertFalse($this->network->server(self::LEADER)->hasPositionedFreezeIntent($held, $closed));
+        self::assertTrue($this->network->server(self::LEADER)->hasPositionedFreezeIntent($held, $closed));
 
         $this->network->within($peer, fn () => $this->modes[$peer]->requestVerify(new ProtectedModeVerifySignalData(self::AGENT, null)));
         $pipe->release($peer);
@@ -379,8 +385,8 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertSame($held, $this->session(self::LEADER, $peer));
         self::assertSame(ProtectedModeRuntime::PHASE_VERIFYING, $this->row(self::LEADER)->phase);
         $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
-        self::assertNotContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $types);
+        self::assertContains(PeerProtectedModeReadyDTO::MESSAGE_TYPE, $types);
+        self::assertNotContains(PeerProtectedModeRefusedDTO::MESSAGE_TYPE, $types);
 
         $this->completeDatabase(self::WITNESS);
         $this->completeDatabase($peer);
@@ -391,13 +397,13 @@ final class PeerFreezeTopicTest extends TestCase
         self::assertNotSame($generation, $this->enable());
         $this->assertEffect($peer, 'notifyInitiatorReady', 1);
         $types = array_map(ScriptedPeerTransport::frameType(...), $pipe->deliveredFrames(self::LEADER));
-        self::assertCount(1, array_keys($types, PeerProtectedModeRefusedDTO::MESSAGE_TYPE, true));
-        self::assertCount(1, array_keys($types, PeerProtectedModeReadyDTO::MESSAGE_TYPE, true));
+        self::assertNotContains(PeerProtectedModeRefusedDTO::MESSAGE_TYPE, $types);
+        self::assertCount(2, array_keys($types, PeerProtectedModeReadyDTO::MESSAGE_TYPE, true));
     }
 
     #[TestWith(['ended'], 'positioned session ends before the first visit')]
     #[TestWith(['release'], 'leader releases before the first visit')]
-    #[TestWith(['new version'], 'new version still waits behind an RT write')]
+    #[TestWith(['new version'], 'new version takes a position during an RT write')]
     public function testLatePeerOwesCatchUpOnceTheIntentHasAPosition(string $change): void
     {
         $generation = $this->enable(direct: true);
@@ -435,7 +441,7 @@ final class PeerFreezeTopicTest extends TestCase
             $latest = $intentProperty->getValue($leader);
             self::assertNotSame($intent, $latest);
             self::assertSame($generation, $latest->target->descriptor->freezeId);
-            self::assertFalse($server->hasPositionedFreezeIntent($held, $latest));
+            self::assertTrue($server->hasPositionedFreezeIntent($held, $latest));
         }
 
         $this->tickFreeze(self::LEADER);

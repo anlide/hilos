@@ -8,6 +8,7 @@ namespace Hilos\Cluster\Peer\Session;
 enum PeerSessionEndReason: string
 {
     case ResendBufferFull = 'resend_buffer_full';
+    case AfterHoldFull = 'after_hold_full';
     case TopicAdmissionRefused = 'topic_admission_refused';
     case Silence = 'silence';
     case NewStart = 'new_start';

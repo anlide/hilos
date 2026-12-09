@@ -850,4 +850,46 @@ final class PeerSessionTest extends TestCase
             // The same session must still accept the next valid connection.
         }
     }
+    public function testAReentrantReplayCannotPublishReceiptBeforeAdmission(): void
+    {
+        $pipe = $this->connect();
+        $this->a->send('waiting for admission');
+        $pipe->acceptorEnd()->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES);
+        $incoming = PeerSessionEnvelope::numbered(1, 0, 'waiting for admission');
+        $this->b->receive($incoming, function (Closure $accepted) use ($incoming): void {
+            $this->b->receive($incoming, static fn () => self::fail('The position is already being admitted'));
+            $this->b->flushAcknowledgement();
+            $this->b->send('independent');
+            self::assertSame(0, $this->b->receivedThrough());
+            $accepted();
+            $this->b->send('after admission');
+        });
+
+        self::assertSame([[1, 0, 'independent'], [2, 1, 'after admission']], $this->readPass($pipe->dialerEnd(), $this->a));
+    }
+
+    /** @param bool $end Whether to report a session end or retire locally */
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testClosingAWindowReleasesOrderKeysInSeparatePortions(bool $end): void
+    {
+        $cleanup = new PeerCleanup();
+        $session = new PeerSession(null, static function (): void {}, cleanup: $cleanup);
+        $keys = [];
+        for ($i = 0; $i <= PeerCleanup::STEPS_PER_TURN * 2; ++$i) {
+            $keys["reader:{$i}"] = true;
+        }
+        $session->send('{}', groups: $keys);
+        self::assertSame(1, $session->pendingOrderPosition('reader:0'));
+
+        $end ? $session->end(PeerSessionEndReason::Silence) : $session->retire();
+        self::assertSame(0, $session->pendingOrderPosition('reader:0'));
+        self::assertNull($cleanup->runPortion());
+        self::assertTrue($cleanup->hasPending());
+        self::assertNull($cleanup->runPortion());
+        self::assertTrue($cleanup->hasPending());
+        self::assertNull($cleanup->runPortion());
+        self::assertFalse($cleanup->hasPending());
+    }
+
 }

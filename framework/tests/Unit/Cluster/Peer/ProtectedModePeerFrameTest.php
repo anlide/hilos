@@ -4,6 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\TruthSource\RtReplicaOriginMap;
+use Hilos\TruthSource\RtNodeSourceMap;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Runtime\Stream\RtSyncStreamSettle;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Cluster\RtSyncSink;
+use Hilos\Cluster\Placement\NodeCapacities;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use PHPUnit\Framework\Attributes\TestWith;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
@@ -46,7 +55,6 @@ use Hilos\Cluster\Peer\Topic\RtClaimsChange;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
-use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
@@ -67,7 +75,6 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
-use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
@@ -88,7 +95,6 @@ use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\View\Context\RtContext;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use Hilos\Tests\Unit\Cluster\Placement\PlaceRequestFixture;
 
 require_once dirname(__DIR__) . '/Placement/ClusterPlacementTest.php';
 
@@ -117,62 +123,7 @@ final class ProtectedModePeerFrameTest extends TestCase
         parent::tearDown();
     }
 
-    public function testRestartFollowsQueuedPlaceAndStopOnThePeerLink(): void
-    {
-        $server = $this->protectedModePeerServer();
-        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-        $server->publishLeadership(1, true);
-        $this->protectedModePeerFrames($peer);
 
-        $stream = $peer[0]->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row', ['id' => 'row']), 'node-a');
-        $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 1, 1));
-        $stop = new PeerStopAgentDTO('render', '9', 1, 'stop', $order->placementId);
-        $refused = new RtClaimRefusal('test_collection', [], 'render', '9', 'render:9', 'node-a', 'holder', 1);
-        $restart = new PeerAgentRestartDTO('after-stop', 'node-a', 'render', '9', null, false);
-        $server->request('follower', $order, static function (): void {});
-        $server->publishRtClaimRefusals('follower', [$refused]);
-        $server->request('follower', $stop, static function (): void {});
-        $server->request('follower', $restart, static function (): void {});
-
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        $change = new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([$refused]));
-        self::assertEquals([$order, $change, $stop, $restart], $frames);
-    }
-
-    /** @param bool $replaceLink Whether the queued restart transfers to a successor */
-    #[DataProvider('authorityLinks')]
-    public function testAStopForAnUnrelatedAgentFollowsAQueuedRestart(bool $replaceLink): void
-    {
-        $server = $this->protectedModePeerServer();
-        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-        $this->protectedModePeerFrames($peer);
-        $stream = $peer[0]->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
-            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
-        $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
-        self::assertTrue($server->sendToNode('follower', $place));
-        $restart = new PeerAgentRestartDTO('restart', 'node-a', 'render', '9', null, false);
-        $server->request('follower', $restart, static function (): void {});
-        self::assertSame([PeerRtSyncStreamDTO::class], array_map(
-            static fn(PeerDTO $frame): string => $frame::class,
-            $this->protectedModePeerFrames($peer),
-        ));
-
-        if ($replaceLink) {
-            $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-            $this->protectedModePeerFrames($peer);
-        }
-        $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
-        $server->request('follower', $stop, static function (): void {});
-        self::assertSame([], $this->protectedModePeerFrames($peer));
-        $stream = $peer[0]->rtSyncStream();
-        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$place, $restart, $stop], $frames);
-    }
 
     /** Shutdown drains the numbered leaving change while the RT stream still awaits credit. */
     public function testShutdownDrainsTheLeavingChangeWhileAnRtWriteWaitsForCredit(): void
@@ -198,47 +149,8 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertTrue($server->isReadyToShutdown());
     }
 
-    /**
-     * @param bool $snapshot Whether the release is carried by a snapshot or a change
-     * @param bool $stopFirst Whether the Stop was issued before the topic frame
-     */
-    #[TestWith([false, false])]
-    #[TestWith([false, true])]
-    #[TestWith([true, false])]
-    #[TestWith([true, true])]
-    public function testTopicFramesPassStopsAndRestartsWaitingForPlacement(bool $snapshot, bool $stopFirst): void
-    {
-        $server = $this->protectedModePeerServer();
-        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-        $this->protectedModePeerFrames($peer);
-        $stream = $peer[0]->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
-            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
-        $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
-        self::assertTrue($server->sendToNode('follower', $place));
-        $restart = new PeerAgentRestartDTO('pending-restart', 'node-a', 'render', '9', null, false);
-        $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
-        $claim = new MembershipLeadershipClaim(8, false);
-        $release = $snapshot ? PeerTestMembership::snapshot(leadership: $claim) : PeerTestMembership::change(2, $claim);
-        $ordered = $stopFirst ? [$restart, $stop, $release] : [$release, $stop, $restart];
-        foreach ($ordered as $frame) {
-            if ($frame instanceof PeerStopAgentDTO || $frame instanceof PeerAgentRestartDTO) {
-                $server->request('follower', $frame, static function (): void {});
-            } else {
-                $server->sendToNode('follower', $frame);
-            }
-        }
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals([$release], $frames);
 
-        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertEquals($stopFirst ? [$place, $restart, $stop] : [$place, $stop, $restart], $frames);
-    }
-
-    /** @param bool $replaceLink Whether another writer takes over before the pending topic is numbered */
+    /** @param bool $replaceLink Whether another writer takes the numbered topic frames */
     #[TestWith([false], 'same writer')]
     #[TestWith([true], 'replacement writer')]
     public function testFreezeVersionsFollowMembershipThroughTheSessionWriter(bool $replaceLink): void
@@ -251,6 +163,12 @@ final class ProtectedModePeerFrameTest extends TestCase
         $stream = $peer[0]->rtSyncStream();
         $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
             ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+        [$firstPart] = $frames;
+        self::assertTrue($stream->isWriting());
+        $firstPosition = $session->session->nextPosition();
         $membership = PeerTestMembership::snapshot(leadership: new MembershipLeadershipClaim(1, true));
         $server->sendToNode('follower', $membership);
         $first = new FreezeIntent(1, null, [], []);
@@ -273,64 +191,32 @@ final class ProtectedModePeerFrameTest extends TestCase
             return true;
         });
 
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertCount(2, $frames);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
-        self::assertEquals($membership, $frames[1]);
-        self::assertSame(1, $admissionChecks);
+        self::assertSame($firstPosition + 4, $session->session->counters()->sent);
+        self::assertSame(2, $admissionChecks);
         if ($replaceLink) {
             $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
             self::assertSame($session, $server->freezeSession('follower'));
-            $this->protectedModePeerFrames($peer);
         }
-        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        $pass = array_pop($frames);
-        self::assertInstanceOf(PeerProtectedModePassDTO::class, $pass);
-        self::assertSame('pass-hash', $pass->passHash);
-        self::assertSame([2, 3, 4], array_column($frames, 'version'));
-        self::assertEquals(
-            [$first, $next, $window],
-            array_map(static fn (PeerTopicChangeDTO $frame): FreezeIntent => $frame->change->value, $frames),
-        );
+        if ($replaceLink) {
+            self::assertInstanceOf(PeerWelcomeDTO::class, array_shift($frames));
+            self::assertEquals($firstPart, array_shift($frames));
+        }
+        self::assertEquals([
+            $membership,
+            new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, new FreezeChange(FreezeChange::KIND_INTENT, $first)),
+            new PeerTopicChangeDTO(PeerTopicName::Freeze, 3, new FreezeChange(FreezeChange::KIND_INTENT, $next)),
+            new PeerTopicChangeDTO(PeerTopicName::Freeze, 4, new FreezeChange(FreezeChange::KIND_INTENT, $window)),
+            new PeerProtectedModePassDTO('backup', null, 'pass-hash'),
+        ], $frames);
+        self::assertTrue($stream->isWriting());
         self::assertSame(2, $admissionChecks);
-    }
-
-    /** @param bool $direct Whether closing moves to verifying or active */
-    #[TestWith([false], 'full stop')]
-    #[TestWith([true], 'direct window')]
-    public function testReadyWaitsForTheClosedTargetsPositionBehindRtWrites(bool $direct): void
-    {
-        $server = $this->protectedModePeerServer();
-        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
-        $this->protectedModePeerFrames($peer);
-        $held = $server->freezeSession('follower');
-        self::assertNotNull($held);
-        $stream = $peer[0]->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
-            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
-        $freeze = new ProtectedModeQuiesceData('restore', 'backup', null, 'follower', null, 'generation');
-        $target = new FreezeTarget($direct ? ProtectedModeRuntime::PHASE_VERIFYING : ProtectedModeRuntime::PHASE_ACTIVE,
-            $direct ? ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW : ProtectedModeRuntime::ENTRY_MODE_FREEZE,
-            true, $direct ? ['follower'] : ['node-a', 'follower'], $freeze, null);
-        $intent = new FreezeIntent(1, $target, [], []);
-        $server->publishFreezeIntent($intent);
-        self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
+        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
         $frames = $this->protectedModePeerFrames($peer);
         self::assertCount(1, $frames);
         self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
-
-        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
-        self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
-        $server->sendReady($held, static fn (): bool => true);
-        $frames = $this->protectedModePeerFrames($peer);
-        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
-        self::assertCount(2, $frames);
-        self::assertSame(PeerTopicName::Freeze, $frames[0]->topic);
-        self::assertEquals($intent, $frames[0]->change->value);
-        self::assertInstanceOf(PeerProtectedModeReadyDTO::class, $frames[1]);
     }
+
 
     public function testTheSuccessorCarriesTheSameNumberedStopAfterTheDonorEof(): void
     {
@@ -584,8 +470,9 @@ final class ProtectedModePeerFrameTest extends TestCase
         self::assertNull($address->invoke($placement, 'lookup'));
         $term = 8;
 
-        $stop = new PeerStopAgentDTO('render', '10', 8, 'next-stop', $other);
-        socket_write($peer[1], $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(5, PHP_INT_MAX)));
+        $stop = new PeerStopAgentDTO('render', '10', 8, 'after-claims', $other);
+        socket_write($peer[1], $this->peerSession->lines($peer[0], $current)
+            . $this->peerSession->requestLine($peer[0], $stop, new PeerRequestWire(5, PHP_INT_MAX)));
         $peer[0]->read();
         self::assertNull($placement->localPlacementId('render:10'));
     }
@@ -1309,6 +1196,184 @@ final class ProtectedModePeerFrameTest extends TestCase
             PeerProtectedModeCircleDTO::FIELD_SESSION_TOKEN_HASHES => ['hash-a', 7],
         ]);
     }
+    /**
+     * @param bool $snapshot Whether the release is carried by a snapshot or a change
+     * @param bool $stopFirst Whether the Stop was issued before the topic frame
+     */
+    #[TestWith([false, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, false])]
+    #[TestWith([true, true])]
+    public function testMembershipWithdrawalPassesTheHeldPlacementGroup(bool $snapshot, bool $stopFirst): void
+    {
+        $network = new ScriptedPeerNetwork();
+        $executor = new FakePlacementExecutor(workerId: 5);
+        try {
+            [$pipe, $write] = $this->placementWireWithOpenRt($network, $executor);
+            $server = $network->server('node-a');
+            $host = $network->server('follower');
+            $sender = $server->activeLinkSnapshot()['follower']->nodeSession();
+            $reader = $host->activeLinkSnapshot()['node-a']->nodeSession();
+            $copy = new ReflectionProperty(PeerServer::class, 'membershipTopic')->getValue($host)->copyFor($reader);
+            self::assertTrue($copy->isFreshFor($reader));
+            self::assertEquals(new MembershipLeadershipClaim(8, true), $copy->picture->leadership);
+            self::assertSame('node-a', $network->within('follower', $host->leaderNodeId(...)));
+            $version = $copy->version + 1;
+            $claim = new MembershipLeadershipClaim(8, false);
+            $release = $snapshot
+                ? new PeerTopicSnapshotDTO(PeerTopicName::Membership, $version, $copy->picture->withChange(new MembershipChange($claim)))
+                : PeerTestMembership::change($version, $claim);
+            $place = new PeerPlaceAgentDTO('render', '9', new PlacementId('node-a', 8, 1));
+            $stop = new PeerStopAgentDTO('per_node', null, 8, 'stop');
+            $ordered = $stopFirst ? [$place, $stop, $release] : [$place, $release, $stop];
+            $placePosition = $sender->session->nextPosition();
+            $from = count($pipe->deliveredFrames('node-a'));
+            $replyFrom = count($pipe->deliveredFrames('follower'));
+            $network->within('node-a', static function () use ($server, $ordered): void {
+                foreach ($ordered as $frame) {
+                    if ($frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO) {
+                        $server->request('follower', $frame, static function (): void {});
+                    } else {
+                        self::assertTrue($server->sendToNode('follower', $frame));
+                    }
+                }
+            });
+            $network->run();
+            $this->assertPlacementWire(array_slice($pipe->deliveredFrames('node-a'), $from), $placePosition, ...$ordered);
+            self::assertFalse($sender->rtSyncStream()->isIdle());
+            self::assertSame(0, $reader->rtSyncStream()->incomingCompletedThrough());
+            self::assertTrue($sender->session->hasReceipt($placePosition + 2));
+            self::assertTrue($copy->isFreshFor($reader));
+            self::assertSame($version, $copy->version);
+            self::assertEquals($claim, $copy->picture->leadership);
+            self::assertNull($network->within('follower', $host->leaderNodeId(...)));
+            self::assertSame([], $this->placementReplies($pipe, $replyFrom));
+            self::assertSame([], $executor->executed);
+            self::assertSame([], $executor->revoked);
+
+            $network->within('follower', static fn () => RtSyncStreamSettle::settle($write->data, true));
+            $network->run();
+            self::assertSame(1, $reader->rtSyncStream()->incomingCompletedThrough());
+            self::assertSame([], $executor->executed);
+            self::assertSame([], $executor->revoked);
+            self::assertEquals([
+                new PeerRequestOutcomeDTO(1, DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader),
+                new PeerRequestOutcomeDTO(2, DeliveryOutcome::Refused, DeliveryRefusalReason::NotLeader),
+            ], $this->placementReplies($pipe, $replyFrom));
+        } finally {
+            $network->close();
+        }
+    }
+
+    /**
+     * @param ScriptedPeerNetwork $network Owner of the two test nodes
+     * @param FakePlacementExecutor $executor Receives local placement effects on the follower
+     * @return array{ScriptedPeerPipe, SignalDTO} Live link and the RT write awaiting local settlement
+     */
+    private function placementWireWithOpenRt(ScriptedPeerNetwork $network, FakePlacementExecutor $executor): array
+    {
+        $network->addNode('node-a');
+        $network->addNode('follower', NodeRole::Slave, [ResourceProfile::RESOURCE_SLOTS . NodeCapacities::CAPACITY_SEPARATOR . '2']);
+        $host = $network->server('follower');
+        $write = null;
+        $sink = $this->createStub(RtSyncSink::class);
+        $sink->method('captureRtSyncReceipt')->willReturnCallback(static fn (string $nodeId) =>
+            new RtReplicaOriginMap()->captureConfirmation($nodeId, new RtNodeSourceMap()));
+        $sink->method('applyRemoteRtSync')->willReturnCallback(static function (string $nodeId, string $type, SignalDTO $signal) use (&$write): void {
+            $write = $signal;
+        });
+        $network->within('follower', static function () use ($host, $executor, $sink): void {
+            Hilos::$cluster->registerPlacementExecutor($executor);
+            new ReflectionMethod($host, 'onStart')->invoke($host);
+            Hilos::$cluster->registerRtSyncSink($sink);
+        });
+        $pipe = $network->link('node-a', 'follower');
+        $network->run();
+        $server = $network->server('node-a');
+        $network->within('node-a', static fn () => $server->publishLeadership(8, true));
+        $network->run();
+        $stream = $server->activeLinkSnapshot()['follower']->nodeSession()->rtSyncStream();
+        $from = count($pipe->deliveredFrames('node-a'));
+        $network->within('node-a', static fn () =>
+            $stream->send(new RtSyncCreatedSignalData('test_collection', 'row', ['id' => 'row']), 'node-a'));
+        $network->run();
+        $lines = array_slice($pipe->deliveredFrames('node-a'), $from);
+        self::assertCount(1, $lines);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, PeerDTO::fromWire($lines[0]));
+        self::assertFalse($stream->isIdle());
+        self::assertInstanceOf(SignalDTO::class, $write);
+
+        return [$pipe, $write];
+    }
+
+    /**
+     * @param list<string> $lines Outbound wire since the RT part or writer attach
+     * @param int $position First command position on the session
+     * @param PeerDTO ...$expected Exact payloads in their numbered order
+     */
+    private function assertPlacementWire(array $lines, int $position, PeerDTO ...$expected): void
+    {
+        self::assertCount(count($expected), $lines);
+        foreach ($expected as $index => $frame) {
+            $line = $lines[$index];
+            self::assertEquals($frame, PeerDTO::fromWire($line));
+            $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            self::assertSame($position + $index, $wire[PeerSessionWire::FIELD_SEQUENCE]);
+            if ($frame instanceof PeerPlaceAgentDTO) {
+                self::assertSame(1, $wire[PeerSessionWire::FIELD_AFTER]);
+            }
+        }
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Active writer pair
+     * @param int $from Offset of the first frame from the follower in this phase
+     * @return list<PeerRequestOutcomeDTO> Correlated placement replies in wire order
+     */
+    private function placementReplies(ScriptedPeerPipe $pipe, int $from): array
+    {
+        return array_values(array_filter(
+            array_map(PeerDTO::fromWire(...), array_slice($pipe->deliveredFrames('follower'), $from)),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO,
+        ));
+    }
+
+    /** @param bool $direct Whether closing moves to verifying or active */
+    #[TestWith([false], 'full stop')]
+    #[TestWith([true], 'direct window')]
+    public function testReadyFollowsThePositionedClosedTargetWhileRtWritesAreOpen(bool $direct): void
+    {
+        $server = $this->protectedModePeerServer();
+        $peer = $this->protectedModePeerLink($server, 'follower', NodeRole::Slave);
+        $this->protectedModePeerFrames($peer);
+        $held = $server->freezeSession('follower');
+        self::assertNotNull($held);
+        $stream = $peer[0]->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('test_collection', 'row',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-a');
+        $freeze = new ProtectedModeQuiesceData('restore', 'backup', null, 'follower', null, 'generation');
+        $target = new FreezeTarget($direct ? ProtectedModeRuntime::PHASE_VERIFYING : ProtectedModeRuntime::PHASE_ACTIVE,
+            $direct ? ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW : ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            true, $direct ? ['follower'] : ['node-a', 'follower'], $freeze, null);
+        $intent = new FreezeIntent(1, $target, [], []);
+        self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
+        $server->publishFreezeIntent($intent);
+        self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
+        self::assertFalse($server->hasPositionedFreezeIntent($held, new FreezeIntent(1, $target, [], [])));
+        $server->sendReady($held, static fn (): bool => $server->hasPositionedFreezeIntent($held, $intent));
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, array_shift($frames));
+        self::assertEquals([
+            new PeerTopicChangeDTO(PeerTopicName::Freeze, 2, new FreezeChange(FreezeChange::KIND_INTENT, $intent)),
+            new PeerProtectedModeReadyDTO(),
+        ], $frames);
+        self::assertTrue($stream->isWriting());
+        $stream->receive(RtSyncStreamFrame::ack($stream->streamId, 1, 0, RtSyncStreamStatus::Next));
+        $frames = $this->protectedModePeerFrames($peer);
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(PeerRtSyncStreamDTO::class, $frames[0]);
+    }
+
 }
 
 /** No project state is needed to observe the framework freeze row at the wire boundary. */

@@ -10,7 +10,6 @@ use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\Consensus\ClusterConsensusConfig;
 use Hilos\Cluster\Consensus\ClusterCoordinator;
 use Hilos\Cluster\Consensus\ConsensusRole;
-use Hilos\Cluster\Exception\ClusterException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\LeadershipObserver;
 use Hilos\Cluster\DbSyncSink;
@@ -299,7 +298,7 @@ final class PeerMembershipTopicTest extends TestCase
     {
         $close = $failureSource === 'entropy' ? new RandomException('Entropy unavailable') : new PeerTransportException('Stream wake failed');
         $observer = $this->createMock(LeadershipObserver::class);
-        $observer->expects($failureSource === 'stream close' ? self::once() : self::never())->method('onBecameLeader')->with(1);
+        $observer->expects($failureSource === 'entropy' ? self::never() : self::once())->method('onBecameLeader')->with(1);
         [$coordinator, $surviving, $slave] = $this->campaignWithSlave($observer, $close);
         $server = $this->network->server('a');
         $writer = new PeerTransportException('Writer failed after session end');
@@ -319,16 +318,15 @@ final class PeerMembershipTopicTest extends TestCase
                 }));
             try {
                 $coordinator->onVoteReply(new PeerVoteReplyDTO(1, true, 'b'));
-                self::assertSame('stream close', $failureSource);
+                self::assertNotSame('entropy', $failureSource);
             } catch (RandomException $fatal) {
+                self::assertSame('entropy', $failureSource);
                 self::assertSame($close, $fatal);
-            } catch (ClusterException $failure) {
-                self::assertSame('writer after end', $failureSource);
-                self::assertSame($writer, $failure->getPrevious());
             }
         });
         self::assertSame(PeerSessionEndReason::PeerEnded, $slave->session->endReason());
         self::assertSame($failureSource === 'entropy' ? [] : [$close], $reports);
+        self::assertTrue($coordinator->hasQuorum());
         self::assertTrue($coordinator->amLeader());
         $this->network->run();
         $frames = $this->topicFrames($surviving, 'a');
@@ -459,7 +457,7 @@ final class PeerMembershipTopicTest extends TestCase
                 ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
             $server->publishLeadership($intent->term, true);
             $server->publishFreezeIntent($intent);
-            self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
+            self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
         });
         $this->network->run();
         self::assertSame('a', $this->network->within('s', $slave->leaderNodeId(...)));

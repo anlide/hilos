@@ -51,10 +51,10 @@ use WeakReference;
  * is not begun again. Between connections the stream waits for a writer: it cuts no part and writes
  * no answer. A new session is a new stream with a new id.
  *
- * The frames the node reads behind the writes streamed before them wait in the stream's queue here
- * ({@see self::writeInTurn()}), so a change of link neither moves nor drops them, and so do the waits
- * for the stream's answers ({@see self::afterRtWritesAnswered()}). Only the end of the session lets
- * go of them.
+ * Waits for the stream's answers also survive a link change ({@see self::afterRtWritesAnswered()}).
+ *
+ * Incoming control waiting on this stream's terminal prefix belongs to the same generation. RT progress
+ * schedules release on the master's peer work queue without dispatching from the RT callback.
  *
  * Framework-first: the master owns these link handles and callbacks for this session's
  * lifetime. No worker or other node can use them, and a new master starts a new session. The stream,
@@ -100,7 +100,7 @@ final class PeerNodeSession
     public bool $announcedLeave = false;
     /** Invalidates work accepted before an announced departure even if the same session returns. */
     public int $announcedLeaves = 0;
-    /** Local leaving change: null before shutdown, zero while awaiting its RT turn, then its numbered position. */
+    /** Local leaving change: null before shutdown, zero while awaiting a position, then its numbered position. */
     public ?int $leavingPosition = null;
     /** Receiver's loss moment, recorded before any other end observer runs. */
     public private(set) ?float $rtReplicaLossAt = null;
@@ -116,8 +116,7 @@ final class PeerNodeSession
     private ?PeerLink $link = null;
     private ?PeerSessionBinding $firstBinding = null;
     private ?PeerSessionBinding $lastBinding = null;
-    /** @var ?Closure(): void Dispatches the already parsed frame on its source link during receive */
-    private ?Closure $delivery = null;
+    private ?PeerAfterHold $incomingHold = null;
     /** Upload payloads kept for replay until a reverse upload receipt or the end of this generation. */
     public private(set) ?PeerUploadStream $uploadStream = null;
     /** Source portions awaiting acceptance, and receiver portions awaiting local consumption, respectively. */
@@ -145,23 +144,11 @@ final class PeerNodeSession
      *      until one of them is published ({@see self::requestRtSnapshotAgain()})
      */
     private array $rtSnapshotsContested = [];
-    /** @var array<string, stdClass> Exact hold periods reported by the stream */
-    private array $rtRowHolds = [];
-    /** @var array<string, int> Frames naming each agent that wait for their turn behind the stream's writes, until written */
-    private array $waitingInTurn = [];
-
     /** @var array<string, PeerPlacementTopicSession> Opted-in topics keyed by name, owned by this exact session */
     private array $placementTopics = [];
-    /** Host frames queued behind RT, including frames that name no agent. */
-    private int $waitingTurns = 0;
-    /** Placement orders and dependent frames still waiting in the RT stream. */
-    private int $waitingPlacementTurns = 0;
 
-    /** @var array<int, PeerFrameReply> Application outcomes still waiting to take a position */
-    private array $unsentTurnReplies = [];
-
-    private int $turnReplySequence = 0;
-
+    /** @var array<string, stdClass> Exact hold periods reported by the stream */
+    private array $rtRowHolds = [];
     /**
      * @param PeerServer $server Peer server of this node: the ports of the session's RT stream
      * @param string $nodeId Certified peer node
@@ -182,12 +169,13 @@ final class PeerNodeSession
         $this->uploadRefusals = new WeakMap();
         $this->actionRelayRefusals = new WeakMap();
         $this->actionRefusals = new WeakMap();
-        $this->sentUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
-        $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup, $this->nodeId);
+        $this->sentUploadFiles = new PeerUploadFileOrder($cleanup);
+        $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup);
         $this->rtSnapshotEnd = new PeerRtSnapshotEnd();
         $this->session = new PeerSession(
-            fn () => ($this->delivery)(),
+            null,
             function (PeerSessionEndReason $reason, PeerSessionRemainder $leftover) use ($ended): void {
+                $this->incomingHold?->close();
                 $this->server->recordRtSnapshotEnd($this);
                 $ended($this, $reason, $leftover);
             },
@@ -256,14 +244,13 @@ final class PeerNodeSession
 
     /**
      * The master is leaving and has no successor transport for this session: its RT stream takes no more
-     * and the waits for its answers end ({@see self::closeRtSyncStream()}). The frames
-     * still waiting behind the stream's writes are the server's to surrender first
-     * ({@see self::takeUnsentTurns()}).
+     * and the waits for its answers end ({@see self::closeRtSyncStream()}).
      *
      * @throws Throwable First failure of a wait told its answers will not come, once the session is retired
      */
     public function retire(): void
     {
+        $this->incomingHold?->close();
         $this->closeUploadStream();
         $this->releaseDisconnectTimer();
         try {
@@ -518,94 +505,19 @@ final class PeerNodeSession
     }
 
     /**
-     * Writes a frame for the node in its turn among the operations of the session's RT stream
-     * ({@see RtSyncStreamChannel::writeInTurn()}): at once while the stream is not open or has nothing
-     * unsent, otherwise behind the final part of the last operation taken before it. The frame is
-     * counted for each agent it names and, when requested, as a placement turn. A later operation
-     * of any of those agents, or a Stop awaiting placement, can then follow it. The queue survives
-     * a cut. At release, a numbered frame uses the session's current writer and a link-local
-     * frame can write only on its original connection.
-     *
-     * @param Closure(): void $write Checks the writer and admits or refuses the turn at release
-     * @param list<string> $agentIds Agents named by the frame
-     * @param bool $placementTurn Whether a following Stop must not overtake the frame
-     * @param ?PeerFrameReply $reply Application outcome while no position owns it yet
-     * @param bool $followsPlacementTurn Whether a parked placement predecessor also holds this frame
+     * @param ?int $after Required terminal RT prefix of the next hosted snapshot
+     * @return bool Whether parking the reader leaves admitted hosted control and RT work runnable
      */
-    public function writeInTurn(
-        Closure $write,
-        array $agentIds = [],
-        bool $placementTurn = false,
-        ?PeerFrameReply $reply = null,
-        bool $followsPlacementTurn = false,
-    ): void {
-        $hosted = $this->placementTopic(PeerTopicName::HostedAgents);
-        $orderedPlacement = $placementTurn || $followsPlacementTurn;
-        if ($this->rtSyncStream === null && ($hosted === null
-            || (!array_any($agentIds, $hosted->holdsAgent(...)) && !($orderedPlacement && $this->waitsForPlacementTurn())))) {
-            $write();
-
-            return;
-        }
-        foreach ($agentIds as $agentId) {
-            $this->waitingInTurn[$agentId] = ($this->waitingInTurn[$agentId] ?? 0) + 1;
-        }
-        if ($placementTurn) {
-            ++$this->waitingPlacementTurns;
-        }
-        ++$this->waitingTurns;
-        $replyId = null;
-        if ($reply !== null) {
-            $replyId = ++$this->turnReplySequence;
-            $this->unsentTurnReplies[$replyId] = $reply;
-        }
-        $finish = function () use ($write, $agentIds, $placementTurn, $replyId): void {
-            --$this->waitingTurns;
-            if ($replyId !== null) {
-                unset($this->unsentTurnReplies[$replyId]);
-            }
-            foreach ($agentIds as $agentId) {
-                if (--$this->waitingInTurn[$agentId] === 0) {
-                    unset($this->waitingInTurn[$agentId]);
-                }
-            }
-            if ($placementTurn) {
-                --$this->waitingPlacementTurns;
-            }
-            $write();
-        };
-        $release = $finish;
-        if ($hosted !== null && ($agentIds !== [] || $orderedPlacement)) {
-            $position = $hosted->requiredPositionFor($agentIds);
-            $release = static fn () => $hosted->writeAfterPublication($agentIds, $position, $finish, $placementTurn, $orderedPlacement);
-        }
-        if ($this->rtSyncStream === null) {
-            $release();
-        } else {
-            $this->rtSyncStream->writeInTurn($release);
-        }
+    public function canPauseForHostedCover(?int $after): bool
+    {
+        return ($after ?? 0) <= ($this->rtSyncStream?->incomingCompletedThrough() ?? 0)
+            && !($this->incomingHold?->holdsGroup(PeerTopicName::HostedAgents->orderKey()) ?? false);
     }
 
-    /** @return bool Whether a file action may have to wait behind an RT operation or another host frame */
-    public function hasUnsentTurns(): bool
+    /** @return int Last RT operation taken by this generation's outgoing stream */
+    public function outgoingRtRevision(): int
     {
-        return $this->waitingTurns > 0 || ($this->rtSyncStream?->isWriting() ?? false);
-    }
-
-    /**
-     * @param ?string $agentId Agent a frame names, or null when it names none
-     * @return bool Whether a frame naming that agent still waits for its turn behind the stream's writes
-     */
-    public function waitsInTurn(?string $agentId): bool
-    {
-        return $agentId !== null && (isset($this->waitingInTurn[$agentId])
-            || ($this->placementTopic(PeerTopicName::HostedAgents)?->holdsAgent($agentId) ?? false));
-    }
-
-    /** @return bool Whether a place, stop or query still waits for its turn behind the stream's writes */
-    public function waitsForPlacementTurn(): bool
-    {
-        return $this->waitingPlacementTurns > 0;
+        return $this->rtSyncStream?->outgoingRevision() ?? 0;
     }
 
     /**
@@ -926,53 +838,6 @@ final class PeerNodeSession
         $this->rtReplicasFrozen = true;
     }
 
-    /**
-     * Takes the frames still waiting for their turn behind the stream's writes, for the owner to
-     * surrender once the session is over or the master leaves ({@see RtSyncStreamChannel::takeUnsentWrites()}):
-     * no writer will carry them.
-     *
-     * @return ?Closure(): bool Discards one waiting frame per call until empty, or null when none waits
-     */
-    public function takeUnsentTurns(): ?Closure
-    {
-        $this->waitingInTurn = [];
-        $this->waitingTurns = 0;
-        $this->waitingPlacementTurns = 0;
-
-        return $this->rtSyncStream?->takeUnsentWrites();
-    }
-
-    /**
-     * @param ?string $leaderId Leader associated with the end of the session
-     * @return ?Closure(): bool Bounded report of unnumbered outcomes. The step rethrows RandomException after retaining the remaining replies.
-     */
-    public function takeUnsentTurnReplies(?string $leaderId): ?Closure
-    {
-        $replies = $this->unsentTurnReplies;
-        $this->unsentTurnReplies = [];
-        if ($replies === []) {
-            return null;
-        }
-        $nodeId = $this->nodeId;
-        $cleanup = $this->cleanup;
-        return static function () use ($nodeId, $leaderId, $cleanup, &$replies): bool {
-            if ($cleanup->terminal) {
-                return false;
-            }
-            $id = array_key_first($replies);
-            $reply = $replies[$id];
-            unset($replies[$id]);
-            try {
-                $reply->reportUnwritten($nodeId, $leaderId);
-            } catch (RandomException $failure) {
-                if ($replies !== [] && !$cleanup->terminal) {
-                    $cleanup->schedule(Closure::getCurrent());
-                }
-                throw $failure;
-            }
-            return $replies !== [];
-        };
-    }
 
     /**
      * Takes the waits for the stream's answers out of the stream, for the server to end on its own pass
@@ -1063,19 +928,40 @@ final class PeerNodeSession
 
     /**
      * @param PeerSessionEnvelope $envelope Numbered frame from either reader
-     * @param Closure(): void $deliver Dispatches this frame on the connection it arrived on
+     * @param Closure(Closure(): void): void $admit Admits this frame and publishes its receipt once accepted
      * @throws PeerTransportException If a position is invalid or the handler refuses the frame
      * @throws InvalidArgumentException If a newly admitted position cannot form a numbered envelope
      */
-    public function receive(PeerSessionEnvelope $envelope, Closure $deliver): void
+    public function receive(PeerSessionEnvelope $envelope, Closure $admit): void
     {
-        $previous = $this->delivery;
-        $this->delivery = $deliver;
-        try {
-            $this->session->receive($envelope);
-        } finally {
-            $this->delivery = $previous;
+        $this->session->receive($envelope, $admit);
+    }
+
+    /**
+     * @param PeerAfterHoldFrame $frame Validated control frame with local group keys
+     * @param ?Closure(): void $accepted Publishes the numbered receipt after admission
+     * @throws Throwable If immediate dispatch or the session end raises
+     */
+    public function acceptIncoming(PeerAfterHoldFrame $frame, ?Closure $accepted = null): void
+    {
+        if ($this->session->endReason() !== null || $this->rtSyncStreamClosed) {
+            return;
         }
+        ($this->incomingHold ??= $this->openIncomingHold())->accept($frame, $accepted);
+    }
+
+    /** @return PeerAfterHold Receive hold for this generation, seeded from any RT work it already read */
+    private function openIncomingHold(): PeerAfterHold
+    {
+        $session = WeakReference::create($this);
+        return new PeerAfterHold(
+            $this->cleanup,
+            $this->server->incomingRequestDeadlines(),
+            static function () use ($session): void {
+                $session->get()?->session->end(PeerSessionEndReason::AfterHoldFull);
+            },
+            $this->rtSyncStream?->incomingCompletedThrough() ?? 0,
+        );
     }
 
     /**
@@ -1161,6 +1047,9 @@ final class PeerNodeSession
             // At a data slot every already admitted control position precedes the part on this writer.
             mark: static fn (): int => $session->get()?->session->admittedThrough()
                 ?? throw new LogicException("The RT stream of the session to '{$nodeId}' wrote a part after its session was gone"),
+            wakeAfterIncomingAdvance: static function (RtSyncStreamChannel $stream) use ($session): void {
+                $session->get()?->incomingHold?->advanceThrough($stream->incomingCompletedThrough());
+            },
         );
     }
 

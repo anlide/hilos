@@ -59,7 +59,7 @@ final class PeerSignalOutcomeTest extends TestCase
     }
 
     /**
-     * @param ?Closure(): bool $mayAdmit Permission at the RT turn
+     * @param ?Closure(): bool $mayAdmit Permission at admission to the exact session
      * @param SignalDelivery $delivery Delivery declared on the signal
      */
     private function send(?Closure $mayAdmit = null, SignalDelivery $delivery = SignalDelivery::Confirmed): void
@@ -206,49 +206,86 @@ final class PeerSignalOutcomeTest extends TestCase
         self::assertEquals([new PeerRequestOutcome($written ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered)], $this->outcomes);
     }
 
-    public function testPageHandoffRelayStillOwnsItsOutcomeBeforeItsRtTurnTakesAPosition(): void
+    /** @param bool $offered Whether the writer takes the relay position before the session ends */
+    #[TestWith([false], 'ends before the first offer')]
+    #[TestWith([true], 'offered while the receiving RT prefix is open')]
+    public function testNumberedPageHandoffRelayOwnsItsOutcomeWhileRtIsOpen(bool $offered): void
     {
         $held = $this->session('a', 'b');
+        $reader = $this->session('b', 'a');
         $server = $this->network->server('a');
         $server->setRtSyncStreamWake(static function (): void {});
-        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $stream = $held->rtSyncStream();
+        $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        if (!$offered) {
+            $this->pipe->cut();
+            $this->network->run();
+        }
+        self::assertSame($offered, $held->writer() !== null);
+        $sink = $this->createMock(AgentSignalSink::class);
+        $sink->expects(self::never())->method('deliverSignalToAgent');
+        $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($sink));
+        $refusedOn = [];
         $reply = new PeerFrameReply(
             PeerSignalDTO::MESSAGE_TYPE,
-            fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
+            function (string $nodeId) use (&$refusedOn): void {
+                $refusedOn[] = $nodeId;
+                $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::NotDelivered);
+            },
             fn () => $this->outcomes[] = new PeerRequestOutcome(DeliveryOutcome::Unknown),
         );
         $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
             new SignalName('room'), new WebSocketPageSubscribeSignalDTO('tab', 'room', deliveryId: 'tab:1'));
-        $before = $held->session->counters()->sent;
+        $position = $held->session->nextPosition();
         self::assertSame(PeerSendAdmission::Accepted, $this->network->within('a', fn () =>
             $server->sendPageRelayToNode('b', 'reader', '5', $signal, $reply, static fn (): bool => true)));
-        self::assertSame($before, $held->session->counters()->sent);
-        self::assertSame([], $this->outcomes);
-        $this->pipe->cut();
-        $this->network->run();
+        self::assertSame($position, $held->session->counters()->sent);
+        if ($offered) {
+            $stream->send(new RtSyncCreatedSignalData('orders', 'later', []), 'a');
+            self::assertSame(2, $stream->outgoingRevision());
+            $this->network->run();
+            $wire = $this->signalWire();
+            self::assertSame($position, $wire[PeerSessionWire::FIELD_SEQUENCE]);
+            self::assertSame(1, $wire[PeerSessionWire::FIELD_AFTER]);
+            self::assertEquals(
+                new PeerSignalDTO('a', 'b', 'reader', '5', $signal, placementRecoveryRelay: true),
+                PeerSignalDTO::fromArray($wire),
+            );
+            self::assertSame(0, $reader->rtSyncStream()->incomingCompletedThrough());
+            self::assertTrue($held->session->hasReceipt($position));
+            self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Unknown)], $this->outcomes);
+            $this->pipe->cut();
+            $this->network->run();
+        } else {
+            self::assertLessThan($position, $held->session->writtenThrough());
+            self::assertSame([], $this->outcomes);
+        }
         $this->network->outlast('a', 'b');
         $this->network->run();
-        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
+        self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
+        self::assertSame($offered ? [] : ['b'], $refusedOn);
+        self::assertEquals([new PeerRequestOutcome($offered ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered)], $this->outcomes);
     }
 
     public function testSessionRefusesAPermittedTurnWhenItsReconnectWindowHasElapsed(): void
     {
         $held = $this->session('a', 'b');
         $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
-        $stream = $held->rtSyncStream();
-        $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $this->pipe->cut();
+        $this->network->run();
+        self::assertSame($held, $this->session('a', 'b'));
+        self::assertNull($held->writer());
+        self::assertNull($held->session->endReason());
+        $held->disconnectDeadline = 0.0;
+        $sent = $held->session->counters()->sent;
         $checks = 0;
         $this->send(static function () use (&$checks): bool {
             ++$checks;
             return true;
         });
-        $this->pipe->cut();
-        $this->network->run();
         self::assertSame(0, $checks);
-        self::assertNull($held->session->endReason());
-        $held->disconnectDeadline = 0.0;
-        $this->network->within('a', $stream->releaseWaiting(...));
-        self::assertSame(1, $checks);
+        self::assertSame($sent, $held->session->counters()->sent);
         self::assertSame(PeerSessionEndReason::Silence, $held->session->endReason());
         $this->network->run();
         self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::NotDelivered)], $this->outcomes);
@@ -258,34 +295,27 @@ final class PeerSignalOutcomeTest extends TestCase
     #[TestWith([false, true])]
     #[TestWith([true, false])]
     #[TestWith([true, true])]
-    public function testPermissionIsCheckedOnceAtAdmissionWithOrWithoutAWriter(bool $deferred, bool $disconnected): void
+    public function testPermissionIsCheckedOnceAtAdmissionWithOrWithoutAWriter(bool $openWrite, bool $disconnected): void
     {
         $held = $this->session('a', 'b');
         $this->network->server('a')->setRtSyncStreamWake(static function (): void {});
         $stream = $held->rtSyncStream();
-        if ($deferred) {
+        if ($openWrite) {
             $stream->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         }
-        if ($disconnected && !$deferred) {
+        if ($disconnected) {
             $this->pipe->cut();
             $this->network->run();
         }
+        self::assertSame($disconnected, $held->writer() === null);
+        self::assertNull($held->session->endReason());
+        self::assertSame($openWrite, !$stream->isIdle());
         $checks = 0;
-        $permitted = $deferred;
         $sent = $held->session->counters()->sent;
-        $this->send(static function () use (&$checks, &$permitted): bool {
+        $this->send(static function () use (&$checks): bool {
             ++$checks;
-            return $permitted;
+            return false;
         });
-        if ($deferred) {
-            self::assertSame(0, $checks);
-            if ($disconnected) {
-                $this->pipe->cut();
-                $this->network->run();
-            }
-            $permitted = false;
-            $this->network->within('a', $stream->releaseWaiting(...));
-        }
         self::assertSame(1, $checks);
         self::assertSame($sent, $held->session->counters()->sent);
         self::assertSame([], $this->outcomes);
@@ -296,9 +326,15 @@ final class PeerSignalOutcomeTest extends TestCase
         }
         $this->network->run();
         $this->send();
-        $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
         $this->network->run();
+        if ($openWrite) {
+            $this->network->within('a', static fn () => $stream->pump(new RtWorkBudget()));
+            $this->network->run();
+            $reader = $this->session('b', 'a')->rtSyncStream();
+            self::assertSame(1, $reader->incomingCompletedThrough());
+        }
         self::assertSame($held, $this->session('a', 'b'));
+        self::assertSame(1, $checks);
         self::assertEquals([
             new PeerRequestOutcome(DeliveryOutcome::NotDelivered),
             new PeerRequestOutcome(DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent),

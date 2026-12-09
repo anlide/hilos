@@ -12,7 +12,6 @@ use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerLane;
-use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
@@ -77,7 +76,7 @@ final class PeerConnectionsTopicTest extends TestCase
         $delivery = $snapshots[2]->frameDelivery();
         self::assertSame(DeliveryClass::State, $delivery->deliveryClass);
         self::assertSame(PeerLane::Control, $delivery->lane);
-        self::assertFalse(PeerLink::readsBehindRtWrites($snapshots[2]));
+        self::assertFalse($snapshots[2]->frameDelivery()->carriesAfter());
         self::assertNull($this->remote->nodeFor('old'));
         self::assertNull($this->remote->nodeFor('pending'));
         foreach ($keys as $key) {

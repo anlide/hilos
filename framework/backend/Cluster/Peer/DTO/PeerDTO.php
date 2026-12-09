@@ -15,7 +15,7 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  *
  * Each frame type declares its delivery according to docs/agents/architecture/transport.md.
  * The peer link uses the instance declaration to number guaranteed control and schedule each frame on its declared lane.
- * HIL-2383 applies the after-write mark and order groups.
+ * The receiving session applies the after-write mark and order groups.
  *
  * A peer frame is newline-delimited JSON tagged with a `type`; this base uses that tag to
  * dispatch a raw frame to the right concrete DTO. The handshake frames share a payload shape via {@see PeerHandshakeDTO};

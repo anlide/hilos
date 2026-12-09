@@ -19,16 +19,18 @@ final class PeerOutboundSegment
     /**
      * @param string $bytes Serialized bytes not yet appended to the native buffer
      * @param int $remainingBytes Wire bytes still to materialize from this reservation
-     * @param ?PeerWriteLane $lane Writer destination
+     * @param PeerWriteLane $lane Writer destination
      * @param bool $budgeted Whether pacing or existing upload grants cover this span outside the ordinary cap
      * @param ?PeerSessionRange $range Numbered positions to acquire as the socket makes room
+     * @param int $sequence Position of a single eager numbered line, or zero for other segments
      */
     public function __construct(
         public string $bytes,
         public int $remainingBytes,
-        public readonly ?PeerWriteLane $lane,
+        public readonly PeerWriteLane $lane,
         public readonly bool $budgeted,
         public readonly ?PeerSessionRange $range = null,
+        public readonly int $sequence = 0,
     ) {
     }
 

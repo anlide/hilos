@@ -349,10 +349,11 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         $server->setRtSyncStreamWake(static function (): void {});
         $channel = $held->rtSyncStream();
         $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'local');
+        $position = $held->session->nextPosition();
         $link->sendFrame(new PeerPlaceAgentDTO('waiting', null, new PlacementId('local', 1, 1)));
-        self::assertTrue($held->waitsForPlacementTurn());
-        $behind = new ReflectionProperty($channel, 'behind');
-        $pending = WeakReference::create($behind->getValue($channel)->bottom()[1]);
+        self::assertSame($position + 1, $held->session->nextPosition());
+        $outstanding = new ReflectionProperty($held->session, 'outstanding');
+        self::assertNotNull($outstanding->getValue($held->session));
         $answered = false;
         $held->afterRtWritesAnswered(static function () use (&$answered): void { $answered = true; });
         $end = $link->uploadOutboundPosition();
@@ -372,9 +373,7 @@ final class DaemonManagerNativeRetirementTest extends TestCase
         self::assertSame($socket, $link->getSocket());
         self::assertTrue(socket_getsockname($socket, $address));
         self::assertSame([$link], array_values($server->getClients()));
-        self::assertNull($pending->get(), 'The waiting turn is surrendered with its session');
-        self::assertTrue($behind->getValue($channel)->isEmpty());
-        self::assertFalse($held->waitsForPlacementTurn());
+        self::assertNull($outstanding->getValue($held->session), 'The numbered backlog is surrendered with its session');
         self::assertTrue($answered, 'The waits end with the session, whatever became of the socket');
         self::assertFalse($link->hasRemovedUploadThrough($end));
         self::assertSame(1, $pool->getUsedBytes());

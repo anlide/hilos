@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
@@ -71,7 +72,12 @@ final class PeerProtectedModeCircleDTO extends PeerDTO
      */
     public static function delivery(): PeerFrameDelivery
     {
-        return new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
+        return new PeerFrameDelivery(
+            DeliveryClass::State,
+            PeerLane::Control,
+            afterWrites: false,
+            orderGroups: [PeerOrderGroup::ProtectedMode],
+        );
     }
 
     /**

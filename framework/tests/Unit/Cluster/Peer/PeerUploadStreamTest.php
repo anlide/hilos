@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Tests\Unit\Cluster\Placement\PlacementTopicsFixture;
 use Closure;
 use Hilos\Cluster\ClientSignalSink;
@@ -17,6 +18,10 @@ use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
+use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
+use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
@@ -32,10 +37,9 @@ use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEnd;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerUploadFileOrder;
+use Hilos\Cluster\Peer\Session\PeerUploadStream;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
-use Hilos\Cluster\Placement\PlacementRecord;
-use Hilos\Cluster\Placement\PlacementState;
 use Hilos\Cluster\RtSyncSink;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
@@ -341,29 +345,42 @@ final class PeerUploadStreamTest extends TestCase
         $this->assertCredit(5);
         $grants = array_column($this->uploads($this->pipe, 'b'), 'reservationId');
         self::assertCount(2, $grants);
+        self::assertSame([1, 2], array_column($this->uploads($this->pipe, 'a'), PeerUploadStream::FIELD_SEQUENCE));
 
         $rt = $this->createMock(RtSyncSink::class);
         $rt->method('captureRtSyncReceipt')->willReturnCallback(static fn (string $node) =>
             new RtReplicaOriginMap()->captureConfirmation($node, new RtNodeSourceMap()));
+        $settleRt = null;
         $rt->expects(self::once())->method('applyRemoteRtSync')->willReturnCallback(
-            static function (string $node, string $type, SignalDTO $signal): void {
+            static function (string $node, string $type, SignalDTO $signal) use (&$settleRt): void {
                 self::assertSame('between', $signal->data->stateId);
-                RtSyncStreamSettle::settle($signal->data, true);
+                $settleRt = static fn () => RtSyncStreamSettle::settle($signal->data, true);
             },
         );
         $this->network->within('b', static fn () => Hilos::$cluster->registerRtSyncSink($rt));
 
+        $recipient = $this->network->server('b');
+        $incoming = $recipient->uploadSessionToNode('a');
+        $outcomes = [];
+        $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($recipient);
+        $pending = $requests->open($incoming, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+            $outcomes[] = $outcome;
+        });
+        $before = $session->session->counters()->sent;
         $this->pipe->hold('a');
         self::assertTrue($server->sendToNode('b', new PeerTopicResyncDTO(PeerTopicName::PlacementView)));
         $this->network->within('a', fn () => $session->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'between', ['value' => 1]), 'a'));
         $status = PeerAgentStatusDTO::started('reader', '1', 1, new PlacementId('b', 1, 1), 1);
-        self::assertTrue($server->sendToNode('b', new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status)));
+        self::assertTrue($server->sendToNode('b', new PeerRequestOutcomeDTO($pending->id, DeliveryOutcome::Done, reply: $status)));
         $this->network->run();
         $this->sendBytes('abcde');
         $this->network->run();
         self::assertSame([], $this->sink->signals);
         self::assertSame(5, $this->source->inspect()['usedBytes']);
         self::assertSame($this->pipe->endFor('a'), $session->writer()->getSocket());
+        self::assertSame($before + 2, $session->session->writtenThrough());
+        self::assertTrue($session->uploadStream->retains(3));
+        self::assertTrue($session->uploadStream->retains(5));
 
         $replacement = $this->network->link('a', 'b', capacityBytes: 128);
         $this->network->run();
@@ -371,21 +388,38 @@ final class PeerUploadStreamTest extends TestCase
         self::assertSame($replacement->endFor('a'), $session->writer()->getSocket());
         $order = [];
         $windows = [];
+        $control = [];
         foreach ($replacement->deliveredFrames('a') as $line) {
             $frame = PeerDTO::fromWire($line);
             if ($frame instanceof PeerTopicResyncDTO || $frame instanceof PeerRtSyncStreamDTO
                 || $frame instanceof PeerRequestOutcomeDTO || $frame instanceof PeerSignalDTO) {
                 $order[] = $frame->getType();
             }
+            if ($frame instanceof PeerTopicResyncDTO || $frame instanceof PeerRequestOutcomeDTO) {
+                $control[] = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            }
             if ($frame instanceof PeerSignalDTO) {
                 $windows[] = $frame->uploadReservation->reservationId;
             }
         }
         self::assertSame([
-            PeerTopicResyncDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE,
+            PeerTopicResyncDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE,
             PeerSignalDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE,
         ], $order);
+        self::assertSame([$before + 1, $before + 2], array_column($control, PeerSessionWire::FIELD_SEQUENCE));
+        self::assertSame(1, $control[1][PeerSessionWire::FIELD_AFTER]);
+        self::assertSame($pending->id, $control[1][PeerRequestWire::FIELD_REQUEST_ID]);
+        self::assertNotNull($settleRt);
+        self::assertSame(0, $incoming->rtSyncStream()->incomingCompletedThrough());
+        self::assertSame([], $outcomes);
+        $this->network->within('b', $settleRt);
+        $this->network->run();
+        self::assertSame(1, $incoming->rtSyncStream()->incomingCompletedThrough());
+        self::assertEquals([new PeerRequestOutcome(DeliveryOutcome::Done, reply: $status)], $outcomes);
         self::assertSame($grants, $windows);
+        $portions = array_filter($this->uploads($replacement, 'a'),
+            static fn (array $header): bool => $header[PeerDTO::TYPE] === PeerSignalDTO::MESSAGE_TYPE);
+        self::assertSame([3, 5], array_column($portions, PeerUploadStream::FIELD_SEQUENCE));
         $this->pipe->release('a');
         $this->network->run();
         self::assertTrue($this->pipe->isCut());
@@ -2764,19 +2798,22 @@ final class PeerUploadStreamTest extends TestCase
                     $outcomes[] = $frame->outcome;
                 }
             });
-            $this->network->within('b', function () use ($relay, $server, $target, $handed): void {
+            $this->network->within('b', function () use ($relay, $target, $handed): void {
                 $relay->drain();
                 self::assertSame(1, $relay->agentSignalHolds()->getWatermark());
                 if ($handed) {
                     $target->writer()->getSocket()->holdIncoming();
                 } else {
-                    $server->setRtSyncStreamWake(static function (): void {});
-                    $target->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'b');
+                    $target->writer()->markShouldClose();
                 }
                 $sent = $target->session->counters()->sent;
+                $written = $target->session->writtenThrough();
                 $this->publishUploadPlacement(2, 'c', 2);
                 $relay->drain();
-                self::assertSame($sent + ($handed ? 1 : 0), $target->session->counters()->sent);
+                self::assertSame($sent + 1, $target->session->counters()->sent);
+                if (!$handed) {
+                    self::assertSame($written, $target->session->writtenThrough());
+                }
             });
             if ($cut) {
                 $this->pipe->cut();
@@ -2807,9 +2844,9 @@ final class PeerUploadStreamTest extends TestCase
                 $this->network->within('b', $origin->writer()->write(...));
                 self::assertFalse($origin->writer()->hasPendingWrite());
             }
-            self::assertSame($handed ? [DeliveryOutcome::Unknown] : [], $outcomes);
+            self::assertSame([$handed ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered], $outcomes);
             $owesReturn = !$handed && !$originEnded && !$cut;
-            self::assertSame(!$owesReturn, $server->isReadyToShutdown());
+            self::assertSame(!$full, $server->isReadyToShutdown());
             self::assertSame('', $this->readBrowser($client, $reader));
             $this->network->run();
             if ($full) {
@@ -2824,6 +2861,17 @@ final class PeerUploadStreamTest extends TestCase
             self::assertSame($owesReturn ? 1 : 0, substr_count($wire, SignalConstants::ACTION_ERROR));
             self::assertSame($owesReturn, str_contains($wire, '"requestId":"cancel"'));
             self::assertTrue($server->isReadyToShutdown());
+            if ($cut) {
+                $replacement = $this->network->link('a', 'b');
+                $this->network->run();
+                self::assertSame($origin, $server->uploadSessionToNode('a'));
+                self::assertSame($replacement->endFor('b'), $origin->writer()->getSocket());
+                $this->network->within('a', $manager->drain(...));
+                $wire = $this->readBrowser($client, $reader);
+                self::assertSame(1, substr_count($wire, SignalConstants::ACTION_ERROR));
+                self::assertStringContainsString('"requestId":"cancel"', $wire);
+                self::assertTrue($server->isReadyToShutdown());
+            }
         }, HilosSignalConstants::HILOS_UPLOAD_CANCEL);
     }
 
@@ -3449,7 +3497,7 @@ final class PeerUploadStreamTest extends TestCase
         }
     }
 
-    public function testUnnumberedUploadRefusalLeavesThePageReplyOnItsCleanupQueue(): void
+    public function testUnwrittenUploadRefusalLeavesThePageReplyOnItsCleanupQueue(): void
     {
         $server = $this->network->server('b');
         $this->network->addNode('c');
@@ -3461,7 +3509,7 @@ final class PeerUploadStreamTest extends TestCase
         $this->pipe->cut();
         $this->network->run();
         $sent = $held->session->counters()->sent;
-        $server->setRtSyncStreamWake(static function (): void {});
+        $held->writer()->markShouldClose();
         $pages = [];
         $numbered = [];
         $server->onSessionFrameOutcome(static function (PeerSessionEnd $end, PeerFrameOutcome $frame) use ($held, &$numbered): void {
@@ -3469,8 +3517,7 @@ final class PeerUploadStreamTest extends TestCase
                 $numbered[] = $frame;
             }
         });
-        $this->network->within('b', function () use ($held, $server, &$pages): void {
-            $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'b');
+        $this->network->within('b', function () use ($server, &$pages): void {
             $received = $this->sink->signals[0];
             $local = new SignalDTO($received->signalSource, $received->signalType, $received->signalName,
                 new WebSocketActionSignalDTO('local', $received->data->action, $received->data->data, 'local'));
@@ -3484,7 +3531,8 @@ final class PeerUploadStreamTest extends TestCase
             self::assertSame(PeerSendAdmission::Accepted,
                 $server->sendPageRelayToNode('c', 'reader', '1', $request, $reply, static fn (): bool => true));
         });
-        self::assertSame($sent, $held->session->counters()->sent);
+        self::assertSame($sent + 3, $held->session->counters()->sent);
+        self::assertSame($sent, $held->session->writtenThrough());
         $this->network->within('b', static fn () => $held->session->end(PeerSessionEndReason::Left));
         $failure = $this->failReturnFreeze();
         $return->disconnectDeadline = 0.0;
@@ -3496,7 +3544,7 @@ final class PeerUploadStreamTest extends TestCase
         }
         $this->network->run();
         self::assertSame(['c'], $pages);
-        self::assertSame([], $numbered);
+        self::assertSame(array_fill(0, 3, DeliveryOutcome::NotDelivered), array_column($numbered, 'outcome'));
         $local = $this->network->within('b', static fn () => Hilos::$sr->getNextQueuedSignal());
         self::assertSame('local', $local?->data->data->requestId);
         self::assertSame(0, $this->network->within('b', static fn () => Hilos::$sr->getQueuedSignalCount()));
@@ -3518,35 +3566,33 @@ final class PeerUploadStreamTest extends TestCase
     }
 
     /** @param bool $handed Whether the replacement writer receives the actions before the session ends */
-    #[TestWith([false], 'waiting for RT')]
-    #[TestWith([true], 'handed to the replacement writer')]
+    #[TestWith([false], 'numbered and still waiting for a writer slot')]
+    #[TestWith([true], 'handed to the writer')]
     public function testTheBrowserReceivesOnlyProvenFileActionRefusals(bool $handed): void
     {
         $server = $this->network->server('a');
         $server->setRtSyncStreamWake(static function (): void {});
         $this->openUpload(3, 3);
         $held = $server->uploadSessionToNode('b');
+        $writer = $held->writer();
         $this->pipe->hold('b');
         $this->sendBytes('abc');
         $this->sendFileAction(new UploadCancelActionDTO('file'), 'cancel');
         $this->network->run();
         self::assertSame(['abc'], $this->receivedBytes());
-        $channel = $held->rtSyncStream();
-        $channel->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
         $sent = $held->session->counters()->sent;
+        // Let the grant settle in the read pass after this writer has spent its handoff allowance.
+        new ReflectionProperty(PeerLink::class, 'writeSteps')->setValue($writer, 0);
         $this->pipe->release('b');
-        $this->network->run();
+        $this->network->within('a', $writer->read(...));
         self::assertContains(PeerUploadAcceptedDTO::MESSAGE_TYPE, array_column($this->uploads($this->pipe, 'b'), PeerDTO::TYPE));
         $this->sendFileAction(new UploadInitActionDTO('unit', 'file', 'new.txt', 'text/plain', 4), 'declare');
-        self::assertSame($sent, $held->session->counters()->sent);
+        self::assertSame($sent + 2, $held->session->counters()->sent);
+        self::assertSame($sent, $held->session->writtenThrough());
+        self::assertSame([], $this->browserActionErrors());
         $this->consume(3);
 
-        $this->pipe->cut();
-        $this->network->run();
-        $replacement = $this->network->link('b', 'a');
-        $this->network->run();
-        self::assertSame($held, $server->uploadSessionToNode('b'));
-        self::assertSame([], $this->browserActionErrors());
         $outcomes = [];
         $server->onSessionFrameOutcome(static function (PeerSessionEnd $end, PeerFrameOutcome $frame) use ($held, &$outcomes): void {
             if ($end->sessionId === $held->id && $frame->frameType === PeerSignalDTO::MESSAGE_TYPE) {
@@ -3554,19 +3600,21 @@ final class PeerUploadStreamTest extends TestCase
             }
         });
         if ($handed) {
-            $replacement->hold('a');
-            $this->network->within('a', fn () => $channel->pump(new RtWorkBudget()));
-            $this->network->run();
+            $this->pipe->hold('a');
+            $this->network->within('a', static function () use ($writer): void {
+                $writer->write();
+                $writer->write();
+            });
+            self::assertSame($sent + 2, $held->session->writtenThrough());
         }
-        $replacement->cut();
+        $this->pipe->cut();
         $this->network->run();
-        self::assertSame($sent + ($handed ? 2 : 0), $held->session->counters()->sent);
         $this->network->outlast('a', 'b');
         $this->network->outlast('b', 'a');
         $this->network->link('a', 'b');
         $this->network->run();
         self::assertNotSame($held, $server->uploadSessionToNode('b'));
-        self::assertSame($handed ? [DeliveryOutcome::Unknown, DeliveryOutcome::Unknown] : [], $outcomes);
+        self::assertSame(array_fill(0, 2, $handed ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered), $outcomes);
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
         socket_set_nonblock($sockets[1]);
         $client = new DeliveryTestClient($sockets[0]);
@@ -3693,7 +3741,12 @@ final class PeerUploadStreamTest extends TestCase
         $server->setRtSyncStreamWake(static function (): void {});
         $held = $server->uploadSessionToNode('b');
         if ($deferred) {
-            $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'row', []), 'a');
+            $this->openUpload(3, 3);
+            $this->pipe->hold('b');
+            $this->sendBytes('abc');
+            $this->network->run();
+            self::assertSame(['abc'], $this->receivedBytes());
+            $this->consume(3);
         }
         $this->sendFileAction(new UploadCancelActionDTO('file'), 'at-admission', static function () use ($held): bool {
             $held->session->end(PeerSessionEndReason::Left);
@@ -3701,7 +3754,7 @@ final class PeerUploadStreamTest extends TestCase
         });
         if ($deferred) {
             self::assertSame([], $this->browserActionErrors());
-            $this->network->within('a', fn () => $held->rtSyncStream()->pump(new RtWorkBudget()));
+            $this->pipe->release('b');
         }
         $this->network->run();
         self::assertSame([['browser', HilosSignalConstants::HILOS_UPLOAD_CANCEL, 'at-admission']], $this->browserActionErrors());
@@ -3940,4 +3993,35 @@ final class PeerUploadStreamTest extends TestCase
         }
         return $uploads;
     }
+    /** @param bool $cancel Whether this action cancels or replaces the open declaration */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testFileActionsKeepTheRtMarkTheyTookWhileWaitingForAnUploadReceipt(bool $cancel): void
+    {
+        $server = $this->network->server('a');
+        $server->setRtSyncStreamWake(static function (): void {});
+        $this->openUpload(3, 3);
+        $held = $server->uploadSessionToNode('b');
+        $offset = count($this->pipe->deliveredFrames('a'));
+        $this->pipe->hold('b');
+        $this->sendBytes('abc');
+        $this->network->run();
+        self::assertSame(['abc'], $this->receivedBytes());
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'first', []), 'a');
+        $action = $cancel ? new UploadCancelActionDTO('file') : new UploadInitActionDTO('unit', 'file', 'new.txt', 'text/plain', 4);
+        $this->sendFileAction($action, 'waiting');
+        $held->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'second', []), 'a');
+        $this->pipe->release('b');
+        $this->network->run();
+
+        $marks = [];
+        foreach (array_slice($this->pipe->deliveredFrames('a'), $offset) as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerSignalDTO && $frame->signal->data instanceof WebSocketActionSignalDTO) {
+                $marks[$frame->signal->data->requestId] = json_decode($line, true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_AFTER];
+            }
+        }
+        self::assertSame(['waiting' => 1], $marks);
+    }
+
 }

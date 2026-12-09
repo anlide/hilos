@@ -107,13 +107,13 @@ here.
   `agent_stopped` when the worker no longer hosts the addressee, and
   `page_connection_closed` when closing a page connection discards its
   signal while it waits for sources.
-- **Mark `after`** — a field of a control frame: the number of the last
-  operation the RT stream took before the frame
-  (not in the code yet — HIL-2383).
-- **Order group** — `agent` or `placement` (`PeerOrderGroup`). A peer frame type
-  declares its group memberships alongside its after-write mark. A held frame
-  keeps later frames of the same group and key behind it
-  (not in the code yet — HIL-2383).
+- **Mark `after`** — the last RT position taken in the sending direction of
+  the exact node session when the frame is packed for admission. The receiver
+  waits for terminal results through that position. Zero means that direction
+  has taken no RT operation.
+- **Order group** — `agent`, `placement` or `protected_mode` (`PeerOrderGroup`).
+  The receiver derives the groups and their keys from the frame and session.
+  A held frame keeps later frames sharing any of its keys behind it.
 - **Signal delivery** — what a signal payload declares: `confirmed`, the
   default, or `unconfirmed` through `UnconfirmedSignalData`.
 
@@ -213,12 +213,13 @@ Workers still report their interest to the master over IPC as `source_interest`.
 
 The master publishes `rt_claims` from its immutable local source reports.
 Its first known picture includes the empty list. Each change replaces the
-owner's whole list. A fresh session takes its snapshot after membership and
-behind already queued RT writes. The session keeps the snapshot and consecutive
-changes through a writer replacement, including the time without a writer.
-A refused admission ends the exact session, including when a turn is refused
-after waiting behind RT writes. A version gap or session end withdraws that
-copy's contribution to arbitration.
+owner's whole list. A fresh session takes its snapshot after membership.
+Each publication carries the outgoing RT position for its exact recipient
+session as described under [Lanes And The After-Write Mark](#lanes-and-the-after-write-mark).
+The session keeps the snapshot and consecutive changes through a writer
+replacement, including the time without a writer. A refused admission ends
+the exact session. A version gap or session end withdraws that copy's
+contribution to arbitration.
 
 The source FIFO retains delivery across bounded passes over the original
 session slots. A change has one version and one encoded frame. Each visit uses
@@ -243,8 +244,8 @@ A recipient applies refusals with fresh membership for their term and the
 same authority check as a Stop. A follower master can take the picture before
 it takes the heartbeat that establishes its consensus leader. Only a picture
 compatible with the local term and known leader can hold a dependent order.
-The master's source FIFO gives each picture and dependent order its place at
-receipt. A continuation can apply only its original picture and release only
+After transport dispatch, the master's source FIFO gives each picture and
+dependent order its application position. A continuation can apply only its original picture and release only
 its original prefix of orders. A replacement keeps the eligible remainder at
 its new place in the FIFO and settles the remaining orders for the removed
 targets. Preparation and release of retained pictures use the same bounded
@@ -364,9 +365,9 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` before activating the link. Version 47 replaces
-version 46's placement-specific publications with the two placement topics
-and their repair frame.
+`PeerProtocol::VERSION` before activating the link. Version 48 carries
+the receiver-side after-write mark on marked control and uses two placement
+topics with a repair frame.
 
 **The start number.**
 
@@ -395,8 +396,9 @@ A second link continuing the same session follows the rule for a duplicate link 
   pass it can send a standalone receipt for a position still owed. The upload
   stream has its own positions and piggybacks its acknowledgment on its next
   outgoing frame.
-- A receipt records acceptance into the session and frees the acknowledged
-  prefix of the sender's resend buffer. The sender's delivery outcome is separate.
+- A receipt records admission to the receiving session's bounded hold or
+  handoff to processing. It frees the acknowledged prefix of the sender's
+  resend buffer. The request outcome is separate and can follow much later.
 - Numbered control frames begin with two integer fields, `seq` ≥ 1 and
   `ack` ≥ 0, followed by the original frame fields. A reply can carry the
   receipt. At the end of the read pass, any receipt still due goes alone as
@@ -423,8 +425,8 @@ the retained suffix. A smaller payload behind the first one still waiting
 keeps its place. An ordinary cut or a writer replacement preserves both queues.
 
 The current writer reserves the wire span of the admitted control range in its
-FIFO, after the queued handshake prefix. Bootstrap, released RT callbacks and
-other control frames keep their session order there. RT and upload data remain
+FIFO, after the queued handshake prefix. Numbered bootstrap and other control
+frames keep their session order there. RT and upload data remain
 in their own session streams; the writer pulls from them only when its output
 buffer is empty. The session owns each control payload until its receipt. A
 position counts as handed to a writer when that writer takes the frame from
@@ -444,9 +446,8 @@ skipped ranges, and can fill up to 8 MiB of native output. One larger frame keep
 its payload and byte offset between writes. A blocked socket resumes on write readiness. A receipt on either
 reader frees session capacity. Bytes already handed to the FIFO keep their
 place until transport removal, including across partial writes. Ordinary
-output keeps its 8 MiB backpressure cap. Within a turn, each oversized
-numbered frame is paced individually and its ordinary neighbors retain their
-full wire charge. On another replacement, the replaced writer writes nothing
+output keeps its 8 MiB backpressure cap. The writer paces each oversized
+numbered frame individually. On another replacement, the replaced writer writes nothing
 more: what it still held, including a partly written frame, is dropped
 (`PeerLink::markReplaced()`). The session's sole writer replays every numbered
 control position after the one the peer's handshake says it received. The
@@ -467,9 +468,10 @@ settlement.
 **A cut link.**
 
 - When both peers agree to resume, the new link carries the unacknowledged
-  suffix. The receiver skips positions it already accepted and dispatches the
-  remaining frames once, in order. An unknown seed dial with a null claim
-  starts a fresh session.
+  suffix. The receiver accepts new numbered positions in sequence and drops
+  duplicates. Accepted holds survive the link change and still dispatch by RT
+  readiness and shared keys. An unknown seed dial with a null claim starts a
+  fresh session.
 - A cut takes the link off the node's route, and the side that dialed it dials
   again at once. The node is judged by its session, below: it stays online, and
   its RT copies and collection interest stay as they were.
@@ -486,18 +488,17 @@ settlement.
   finish an interrupted hand-over on the same session. A session that ends
   before then re-reads nothing.
 - An addressed send uses the active link. If the route was cut or replaced,
-  numbered control can still enter the original live node session. A replacement
-  writer puts the frame through its usual RT ordering. Between connections,
-  the session assigns positions behind its outstanding suffix. A guarded RT
-  source build still requires its original transport slot.
-- An unnumbered frame requires a working link. An upload portion waits in its
-  session stream for a writer and is replayed if that writer changes.
+  numbered control can still enter the original live node session. Between
+  connections, the session assigns positions behind its outstanding suffix.
+  A guarded RT source build still requires its original transport slot.
+- An unnumbered control frame requires a working link. An upload portion
+  waits in its session stream for a writer, and that stream replays it after
+  a writer change.
 
-The addressed port reports acceptance when the main frame gets a session
-position or enters its writer's RT queue. The latter can return before
-numbering. On overflow, the first payload over the waiting limit owns the
-last position in the remainder. A request beyond that position is refused
-immediately. A missing session or a packing failure also returns false.
+For numbered control, the addressed port reports acceptance when the session
+assigns a position. On overflow, the first payload over the waiting limit
+owns the last position in the remainder. A send beyond that position, a
+missing session or a packing failure returns false.
 
 A subscription, command, parked HTTP request or restart that owns the last
 position on overflow returns true, including when the send itself ends the
@@ -525,7 +526,7 @@ A fresh session offered by the other peer records an end that happened there.
 | the node came back with a new start number | ends the old session immediately |
 | a control payload exceeds the resend limit, or the waiting queue exceeds its own limit | `PeerSession` ends with `ResendBufferFull` |
 | a browser connections publication is refused while the recipient session still lives | `TopicAdmissionRefused`: the next handshake starts a fresh session with the current picture |
-| the hold of frames waiting for their mark overflowed | (not in the code yet — HIL-2383) |
+| the receiving control hold exceeded a bound | `AfterHoldFull` (`after_hold_full` in the session row) ends only that exact session |
 | the node left by itself | `Left`: the close of its writer ends the session at once, and a silence that runs out first ends it too |
 
 - When the session's current writer closes on its own silence timeout
@@ -577,13 +578,14 @@ A fresh session offered by the other peer records an end that happened there.
   deadline and end no session, `Left` included, and the sessions its terminal
   cleanup disposes of depart nobody. A session ended for another cause while
   the master prepares to stop departs its node as usual.
-- Both byte limits are inclusive. The first end freezes the receipt, highest
-  writer handoff and last position. The owner receives one remainder with
-  an immediate count. Bounded reads return the original payloads in position
-  order and indicate which reached a writer. On overflow the final position
-  holds the first payload over the waiting limit. The session reserves that cause before
-  offering the admitted prefix and reports the actual handoffs even if the
-  writer ends the session or throws during the offer.
+- The resend and waiting byte limits are inclusive. The first end freezes
+  the receipt, highest writer handoff and last position. The owner receives
+  one remainder with an immediate count. Bounded reads return the original
+  payloads in position order and indicate which reached a writer. On overflow
+  the final position holds the first payload over the waiting limit. The
+  session reserves that cause before offering the admitted prefix and reports
+  the actual handoffs even if the writer ends the session or throws during
+  the offer.
 - The master unpublishes the ended session and detaches its writer before
   close observers run. Its readers stop dispatching, including unnumbered
   frames. The server releases old bindings, socket queues and acknowledged or
@@ -593,9 +595,10 @@ A fresh session offered by the other peer records an end that happened there.
   Reusing payload capacity pays for the bytes of the retired leaf and leaves
   the remaining credit available for subsequent sends. After a failed step the first error
   reaches the caller and independent work keeps a live ticket. A cut releases
-  the old writer's socket queue. The session keeps its RT operations and the
-  turns waiting behind them across a change of writer.
-  Ending the session surrenders those unsent turns. Terminal shutdown releases
+  the old writer's socket queue. The session keeps its RT operations, admitted
+  control and receiving hold across a change of writer. A session end
+  immediately revokes the old hold's callbacks and releases its entries in
+  portions. A fresh generation cannot dispatch them. Terminal shutdown releases
   disconnected sessions and finishes surrendered work, including a running
   continuation. Outgoing upload receipts settle after the physical writer has
   removed the staged wire bytes and the last raw reference has gone.
@@ -717,157 +720,114 @@ of arrival — and gets the same result on every run.
 
 ## Lanes And The After-Write Mark
 
-There is one physical link between a pair of nodes. Its writer fills one
-output buffer from three queues: unguaranteed, control and data. Frame types
-declare their lane through `PeerDTO::delivery()->lane`; the lane is not a wire
-field. Control positions belong to the node session, not to the physical link.
+One physical writer serves the node session at a time. It stages unguaranteed
+traffic ahead of ordinary control when eligible and pulls data when its output
+buffer is empty. Control numbering, the RT stream and the upload stream all
+belong to the exact session and continue across writer replacement.
 
-**Two lanes.** The RT stream — operations and snapshots — already has positions
-of its own and answers every operation `applied`, `refused` or `gap`, and the
-skip in the place of an operation dropped before its first part `skipped`
-(`RtSyncStreamChannel`). It belongs to the node session (`PeerNodeSession`):
-one pair of directions per session, opened at the session's first use of it,
-with an id minted per session — a new session is a new stream.
+- The numbered control stream uses `seq` and `ack`. The outstanding suffix
+  replays after the receive position agreed at attach.
+- The RT stream gives writes and snapshots their own positions in each
+  direction. It continues an open write or snapshot across a replacement.
+  The saved RT part's control position still places that part within replay.
+- The upload family, including the portion of `peer_signal` with
+  `uploadReservation`, uses its own `uploadSeq` and `uploadAck`. Its windows
+  and replay also survive a writer change. The writer alternates eligible RT
+  and upload work, with a separate upload budget.
+- For one agent address, a writer keeps a confirmed C1, an unconfirmed U2 and
+  a confirmed C3 in their accepted order. U2 can take a place in the control
+  queue behind pending numbered frames or keep a later numbered frame behind
+  it. A cut drops U2 if it did not arrive. Confirmed frames can replay, and a
+  U2 already admitted at the receiver keeps its place in the same session.
+  Other addresses, heartbeats, receipts, and RT data and their answers can
+  progress while a group waits.
 
-- The peer link reads each type's declaration and puts control frames in the
-  session's numbered `PeerSession` stream. The control envelope carries
-  `seq` and `ack`, but not the lane.
-- A control frame that waits behind an RT write remains held at the sender.
-  `RtSyncStreamChannel::writeBehind()` releases its callback through
-  `PeerLink::queueInTurn()` after the final part or skip is staged. The frame
-  then enters the session's control stream. A writer change preserves this
-  order; unanswered numbered frames replay after the position the handshake
-  says the peer received (`PeerSession::attach()`).
-- The stream belongs to the session and goes on from the same place when the
-  link changes: a write or a snapshot already begun is not begun again, and no
-  snapshot is sent or asked for in its stead.
-- The upload family — `peer_upload_reserve`, `peer_upload_granted`,
-  `peer_upload_accepted`, `peer_upload_release` and the portion of
-  `peer_signal` that carries `uploadReservation` — is one ordered stream in the
-  data lane per node session. Each frame carries integer `uploadSeq` and
-  `uploadAck` at the top level; `PeerUploadStream` sets them when it stages the
-  frame. The sender retains unacknowledged frames, replays them in order on a
-  replacement writer and the receiver drops positions it has already accepted.
-  Upload windows and acknowledgments survive a writer change within the same
-  session.
-- The writer sends all unguaranteed frames first, then control frames until its
-  output buffer is full. It pulls one data frame only while that buffer is
-  empty, alternating between the RT and upload streams. A ready control
-  callback follows the final RT part or skip. The upload budget is separate
-  from the ordinary output buffer's 8 MiB cap.
+**Wire shape.** A frame whose effective `frameDelivery()` is Control with
+`afterWrites` carries a required top-level JSON integer `after` ≥ 0
+(`PeerSessionWire::FIELD_AFTER`). Zero means the sending direction has taken
+no RT operation. `PeerPackedFrame::pack()` captures the last position taken
+by that session's outgoing RT stream for the selected destination, before
+byte accounting and numbering. A fan-out captures it per recipient at
+admission. Resending uses the same value.
 
-**What a type declares.**
+- An unconfirmed ordinary `peer_signal` carries `after` without `seq`,
+  `ack`, replay or a delivery outcome. Its origin is checked at admission,
+  and each admitted instance can execute once.
+- A `peer_request_outcome` inherits the effective after-write declaration
+  and groups of its typed control reply. If it needs a mark, only the outer
+  envelope carries it. An outcome without a reply has no mark.
+- Frames outside the declaration omit the key. These include RT data and
+  its answers, the upload stream, handshakes and separate control receipts.
+  Lane, order groups and their keys are local to the transport. No separate
+  agent identifier is added by the envelope.
+- The reader validates the mark before changing session state. A missing
+  required key, an extra key, or a value that is null, a string, a fraction,
+  a boolean or negative is a protocol error. A future integer position is
+  valid. Peers must agree on protocol version. Version 48 requires this
+  shape and is incompatible with version 47.
 
-Together with its class, each peer frame type declares its lane, whether it
-must follow preceding RT writes, and its order groups. The writer reads the
-declared lane; the envelope carries no lane field.
-`PeerFrameDeliveryDeclarationTest` visits every concrete peer frame type and
-the upload portion of `peer_signal`, checking that each returns a declaration
-with a list of distinct order groups.
+**Terminal RT prefix.** The receiving master releases control with
+`after: N` only once every position through N has an `applied`, `refused`
+or `skipped` terminal outcome. A transport receipt can arrive while that
+prefix is still open. The prefix starts at zero. Closing N+1 while N is still
+open leaves the prefix below N. Seeing the last part, passing a
+position, receiving a repeat, answering `next` or `gap`, acknowledging
+transport receipt and switching writers leave the prefix unchanged. A
+dropped outgoing operation can send an explicit skip for its position.
+`RtSyncStreamChannel::answerClosing()` advances a cursor in the receiving
+direction to the position before the first open one, or before the next
+expected position when none are open. The cursor survives eviction of
+individual answers from the replay cache. Advancing it wakes the hold for
+bounded dispatch even when the reverse writer is unavailable.
+The receiving master's FIFO finishes the preceding RT operation before
+`peer_place_agent` can dispatch the first worker start. For an applied write,
+the master has published its rows before handing off that start. A
+`peer_rt_replica_offer` is marked Control on its holder's exact session and
+reaches the offer handler after that session's preceding RT prefix closes.
 
-**The mark.** Some control frames are read against the receiver's copy of RT:
-a signal an agent sent right after its write must not be handled before that
-write is applied. Today the sender keeps these frames behind the write until
-its final part or skip is staged; `PeerLink::readsBehindRtWrites()` identifies
-frames that must follow writes, including the holder's RT replica offer. The receiver-side `after`
-field and hold are not in place yet.
+**Receiving order.** A numbered frame gets its receipt after admission to
+the hold or handoff for processing. Replayed positions get no second effect.
+The session retains the admitted frame and its original reply across
+physical links. Dispatch checks that same generation, including when no
+writer is connected.
 
-- A frame that must be read after a write carries `after`: the number of the
-  last operation the RT stream *took* before the frame, and the transport sets
-  it, not the caller
-  (not in the code yet — HIL-2383).
-- The receiver hands the frame to its handler once operation N is applied,
-  refused or skipped
-  (not in the code yet — HIL-2383).
-- The stream carries the number an operation was taken under: its position is
-  the revision it was taken under, one count for writes and snapshots, spent
-  only once the operation is built.
-- The stream says an explicit "skipped" on the wire for an operation dropped
-  before its first part: a skip
-  `{"kind":"skip","streamId":"<32 hex>","sequence":N}` takes its position and
-  is answered `skipped` at part zero.
-- An operation the stream skipped lifts the mark like one applied or refused
-  (not in the code yet — HIL-2383).
-- A held frame holds the later frames of its order group and nothing else:
-  `agent` is the frames that name the same agent, `placement` is the placement
-  frames of the same sender. A membership release waits behind a held place
-  or stop of the same leader
-  (not in the code yet — HIL-2383).
-- The hold is bounded, and its overflow ends the session; a held request whose
-  deadline passed is declared `expired` by the receiver
-  (not in the code yet — HIL-2383).
-- The hand-written list and the per-agent counters of waiting frames are gone
-  (not in the code yet — HIL-2383).
+- A frame must be eligible at its mark and first among pending frames on
+  every shared key. An agent key names one addressed agent, and a frame
+  naming several agents, such as an RT claim refusal picture, waits on each
+  of them. A placement key names the sender in that session. Each topic
+  also has its own version order. Freeze shares its group with the dependent
+  pass, admit and circle messages. The publisher checks authorization at
+  admission to the selected session.
+- The next membership version on a live exact master session can pass its
+  held placement orders when `leads=false` withdraws the preceding accepted
+  leading claim. The publication can carry that term or a higher one. The
+  receiver closes the withdrawn claim's term to new orders. A match with the
+  actual placing master and term allows the withdrawal even after membership
+  observes a higher term. For a claimant that has yet to take over, eligibility
+  still follows observed membership. The host fences work only while the
+  releasing authority still holds it. The withdrawal follows its own topic's
+  version order. A released command still goes through placement's authority
+  checks, including `ClusterPlacement::acceptsLeaderCommand()` for Stop.
+  A numbered Stop carries its own mark and follows its placement group.
+- The hold counts each original line once. Its 64 MiB limit is inclusive.
+  It also limits the number of entries, group references and key storage.
+  The shared peer work budget portions release and cleanup. The request
+  deadline owner also processes expiry in bounded portions. A line leaves
+  the accounting on dispatch, expiry or cleanup. On the first overflow the
+  exact session ends with `after_hold_full`. Its request outcomes follow the
+  usual session-end rules.
 
-The after-write declarations cover `peer_signal` outside the upload stream,
-`peer_command_reply`, `peer_page_access_reassess`,
-`peer_source_interest_answered`, `peer_place_agent`, and the `rt_claims`,
-`rt_claim_refusals` and `hosted_agents` topics. A `peer_request_outcome`
-inherits the after-write declaration and agent keys of its typed reply.
-A `peer_placement_verdict` reply names the `agent` group without an
-after-write mark.
+See the declarations in [Delivery Class Of Every Message](#delivery-class-of-every-message)
+and the deadline in [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed).
 
-Topic frames use their topic's declaration. `hosted_agents` holds the
-affected addresses behind preceding RT writes. `placement_view` and
-`peer_topic_resync` have neither an after-write mark nor an order group.
-The receiver-side wire mark and generalized group hold are tracked in
-HIL-2383.
-
-The `source_interest` topic declares state delivery in control, with neither
-`afterWrites` nor an order group. A `peer_rt_snapshot_query` takes its place
-in the accepting session's source FIFO after the interest picture. The
-current control path puts `peer_rt_replica_offer` behind preceding RT
-operations of the holder's session. The receiver applies the offer in its
-FIFO after those operations and checks that the holder's session still lives.
-
-The mark and the group of every type are in the table of
-[Delivery Class Of Every Message](#delivery-class-of-every-message).
-
-**What the mark does not do.** Two things stand next to it and are not it.
-
-An agent that moves between nodes is not kept in order by the mark. The fact
-that the old instance stopped leaves its node only after every live node
-session answered the RT writes handed to it before (HIL-2108): `ClusterPlacement`
-wraps the stop's fact, and `afterRtWritesAnswered()` releases it. A cut or a
-replacement of a session's link does not end that wait; the end of the session
-does. Whoever ended the session — a send that overflowed the resend buffer, a
-sender or the timer that found the disconnect window run out, the restart of
-the node, the close of a silent link — the fact leaves on the master's next
-pass, not inside that call, and what it raises is reported on the peer server's
-connection card. That stays as it is.
-
-One known defect is cured only in part, and the norm says so. Today the word by
-which a leader releases a node enters control immediately instead of waiting
-behind an RT write, so a slave cut off from its leader can act on the release
-without waiting for a large write (recorded as P-1298). The receiver rejects
-later Place or Stop commands that carry the released term.
-
-- It may still stand behind a held place or stop of the same leader, because
-  all three belong to the group `placement`
-  (not in the code yet — HIL-2383).
-
-**Two decisions left to the building leaf.** Each has a default and a line it
-must hold.
-
-- The start of a placed agent begins after operation N is read on the receiver
-  (not in the code yet — HIL-2383).
-- It must keep this: the handler of a marked frame, and what follows from it at
-  the worker, never runs ahead of the reading of operation N in the receiving
-  master's queue
-  (not in the code yet — HIL-2383).
-
-Whether an agent's start reaches the worker later than the write is read — a
-synchronous handler against the master's queue — is not settled by reading the
-code.
-
-- `peer_rt_replica_offer` takes either the mark or a place in the data lane
-  (not in the code yet — HIL-2383).
-- It must keep this: an offer of rows is not judged at the receiver before the
-  snapshots handed over before it
-  (not in the code yet — HIL-2383).
-
-Whether an offer that overtakes the stream breaks the stream's logic is not
-checked.
+**Stop before relocation.** The old instance's stop fact leaves its node
+only after every live node session has answered the RT writes handed to it
+before that stop (HIL-2108). `ClusterPlacement` wraps the fact, and
+`afterRtWritesAnswered()` releases it. A cut or writer replacement preserves
+the wait. The end of a session settles its part of the wait, and the master's
+next pass releases the fact with any callback failure reported on the peer
+server's connection card. This is a sender-side barrier on the stop fact.
+The master–worker channel keeps its own ordering rules below.
 
 ## The Outcome A Sender Is Owed
 
@@ -898,6 +858,30 @@ five outcomes. Its refusal carries `reason` and, for `busy`, the worker's
 `until` in UTC epoch milliseconds. Other signal outcomes carry only the
 request ID and outcome.
 
+A known Stop `done` settles the original live obligation by its host, term,
+stop ID and placement ID even if a rejoin has already numbered a retry. A
+refused per-node instance without a placement ID also belongs to the recipient
+process that published its claim. A new process's decision has its own Stop ID.
+Negative outcomes apply to their own position. The request owner records the
+accepted answer before queuing the application callback. A Report or Started
+from the same session and leave epoch can renew a refused Stop if the incoming
+position follows that answer. A held report retains its original position.
+A correlated closing report can also renew a direct replay when it still
+names the exact instance.
+
+A Stop offer reserves one basis and consumes it on acceptance. An offer that
+never took a position leaves its live basis for the next eligible turn. An
+accepted Stop keeps its original request and position if writer notification
+fails. A new RT refusal can supply a basis for its own decision while the
+addressed picture is still being prepared. During comparison of a replacement
+picture, a temporarily unavailable refusal remains a candidate for the next
+offer. Numbering still needs the live verdict and the accepted picture in the
+exact session and leave epoch. A cleanup Stop whose exact request expired can
+issue again while its original basis still describes the stray copy. An open
+request stays with its position across a writer change, including when
+placement first queries an established session. A new session or leave epoch
+can supply its own authority for a returning attempt.
+
 A master that relays a held signal to its new placement opens a request to
 that node and returns its outcome to the original session, preserving the
 refusal reason and the `until` of a busy worker. Delivery continues if the
@@ -911,6 +895,12 @@ Only a control-lane reply may be nested. The outcome travels as reliable
 control and inherits the reply's after-write declaration and order groups.
 An agent signal outcome has no nested reply and can leave ahead of queued RT
 writes on the return hop.
+A held peer request uses its existing absolute deadline. The receiver arms
+the nearest deadline even while RT is stalled and checks `now >= deadlineAtMs`
+again before handoff. Expiry removes the request from all of its groups,
+wakes eligible successors and sends one `peer_request_outcome` with the same
+`requestId` and `outcome=expired`. A writer change carries the original reply
+forward, and replay cannot run an admitted or expired request again.
 The handler prepares its answer while running. Successful return publishes
 that answer, including one prepared with a deferred handle before return.
 An exception from the peer handler is logged and publishes one `refused`
@@ -959,7 +949,7 @@ outcome:
 | it was never handed to any link | `not_delivered` | reported for each such position in the suffix |
 | it was handed to a link at least once and remains unacknowledged | `unknown` | reported for each such position in the suffix |
 | it was acknowledged and the request still lacks an answer | `unknown` | reported when its session ends |
-| the recipient accepted it and held it for its mark | `unknown` | (not in the code yet — HIL-2383) |
+| the recipient accepted it and held it for its mark | `unknown` | reported if the session ends before the answer |
 | the recipient carried it out and the answer was lost with the session | `unknown`, though the fact is `done` | reported when its session ends |
 
 The sign in the first row is sticky. It is "never handed to a link", not "was
@@ -1085,11 +1075,13 @@ link keeps a place in the shared address capacity up to the byte writer, and
 keeps the original reply only when the route permits it. The link retires its
 position before scheduling the refusal.
 When a receiving node relays a held action to a new placement, the outgoing
-peer session carries the original permission and owns the refusal while its
-RT turn or numbered position has yet to reach a writer. Graceful shutdown
-allows a proven refusal to drain within its usual deadline, through cleanup
-and until the return is first offered to the original session's available
-writer. Losing the return path during shutdown releases that obligation.
+peer session carries the original permission. If the session ends before the
+numbered position's first offer to a writer, it can prove non-delivery. The
+receiving session releases the action once its terminal RT prefix reaches the frame's `after`
+position. Graceful shutdown allows a proven refusal to drain within its usual
+deadline, through cleanup and until the return is first offered to the
+original session's available writer. Losing the return path during shutdown
+releases that obligation.
 
 After possible handoff, a lost session or missing result leaves the browser's
 ordinary wait in place. The tab reports a timeout after 30 seconds if the result
@@ -1554,7 +1546,7 @@ pending and an equal duplicate repeats no effects. Updates during repair
 are covered by the snapshot version or follow it in order.
 
 Admission can fail for the first snapshot, a delta, the request or the
-correcting snapshot, including after a deferred RT turn. The exact session
+correcting snapshot. The exact session
 keeps one repair obligation per direction and topic. The publisher owes
 a current snapshot if its publication could not take a position, even
 when the lost delta was the last removal. The asking side retains an
@@ -1591,8 +1583,8 @@ authority.
 For Stop, the leader keeps an address-specific debt for the exact host,
 `stopId` and `placementId`. On a fresh session it replays only the still
 owned, unsettled debt as an ordinary `peer_stop_agent` request with a new
-request ID and deadline and the same stop and placement IDs. A dependent
-Stop follows the refusal that orders it. The host can reuse the existing
+request ID and deadline and the same stop and placement IDs. Once the refusal for an address has a numbered position, its dependent Stop
+follows that frame and waits for its own terminal RT prefix. The host can reuse the existing
 local stop and returns `done(stopped)` after the worker and RT writes finish.
 The outcome and the hosted fact may arrive in either order. The first
 applicable proof settles that exact debt once.
@@ -1682,7 +1674,8 @@ columns:
 - **Class** — its delivery class.
 - **Lane** — `control` or `data`.
 - **`after`** — whether the frame carries the mark.
-- **Order group** — `agent`, `placement` or none.
+- **Order group** — `agent`, `placement`, `protected_mode` or none. Topic
+  rows also show their local version order.
 - **Built by** — the leaf that gives the type its class in the code.
 
 How a row is read:
@@ -1695,56 +1688,40 @@ How a row is read:
   `frameDelivery()` from the signal declaration. The upload portion has its own
   declaration in `PeerSignalDTO::uploadPortionDelivery()`.
 - The writer selects the declared lane when staging each frame.
-- The **`after`** and **Order group** columns hold once the mark replaces
-  today's list; a type that names a group and carries no mark is never held by
-  itself, it waits behind a held frame of its group
-  (not in the code yet — HIL-2383).
+- A frame carrying an order group can wait behind a held frame of its group
+  even when it carries no mark of its own.
 - `peer_signal`, `peer_client_signal` and `peer_client_fanout` select their
   class from the signal they carry through `frameDelivery()`.
 - The handshake and the keepalive of a link stay below the session, which
   numbers none of their frames and carries none of them over to another link.
 
-The session's RT stream holds the marked frames, including
-`peer_rt_replica_offer`, until their preceding writes reach a final part or skip.
-Topic frames use their topic's after-write declaration. Membership takes
-a control position immediately. The freeze topic keeps its ordered turn
-so protected-mode messages can follow the version that enables them.
-A verdict follows a waiting frame that names the same agent.
-`agentIdsOf()` names the agent in ordinary signals, Place, Stop, Restart,
-placement requests and placement replies, including a nested status.
-An outcome with a typed reply inherits that reply's after-write order and
-agent keys. A hosted snapshot or change holds affected addresses, including
-addresses it removes. An RT refusal snapshot or change holds the order of
-every agent in its list. Both refusal frames
-follow preceding RT writes and the membership for their term. The order
-holds while the session has no writer. If a refusal misses its position
-when its turn comes, the exact session ends and discards its dependent
-turns. Placement counts a dependent Stop as sent once the Stop acquires
-its session position, so an unsent order remains eligible for replay.
-A Stop follows pending topic turns that hold its address. Pass, admission
-and circle follow the ordered topic turns. A freeze window broadcast waits
-in the publisher even while the preceding verifying version is still owed
-a visit on its exact recipient session.
+The receiving session holds marked control until its terminal RT prefix
+and all of the frame's shared keys are ready. `agentIdsOf()` derives the keys
+for ordinary signals, hosted facts, Place, Stop, Restart, placement requests and
+placement replies. It also names each affected agent in an RT claim refusal
+snapshot or change. The refusal follows the preceding RT prefix, and applying
+it still requires fresh membership for its term. The order and original
+reply survive writer replacement. Placement records a rejoin Stop as sent
+when it acquires a session position, leaving an unsent order eligible for
+the existing replay.
 
+Window broadcasts follow the preceding freeze versions on each recipient
+session. The publisher checks the exact session, term, generation and phase
+both on its visit and at numbering, including between writers. Rights
+updates within the same window preserve that authority. A full window's
+circle can follow its generation from closed active into verifying.
 A closed freeze intent takes its position in the initiator's session before
-the leader assigns ready. Admission into the RT FIFO can precede numbering.
-Window broadcasts check the exact session, term, generation and phase both on
-the publisher's visit and at numbering, including between writers. Rights
-updates within the same window preserve that authority. A full window's circle
-can follow its generation from closed active into verifying. Numbered frames
-remain in the session's replay tail. The sender checks the positioned intent and
-its current authority before assigning ready. The recipient retains ready until
-it has applied the closed target for its live request. A recovered barrier
-provides closure for a live request in the new
-term. A request lost with the previous authority receives no ready from
-recovery.
+the leader assigns ready. The sender checks that position and its current
+authority. The recipient retains ready until it has applied the closed
+target for its live request. A recovered barrier provides closure for a
+live request in the new term.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
 | **Link** | | | | | | |
 | `peer_hello` | the handshake stalls, 5 s of silence closes the link, and it is dialed again | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_welcome` | as `peer_hello`. It carries the accepting node's verdict on the link in `keepNew` | `unguaranteed`, below the session | `control` | no | — | today |
-| `peer_session_ack` | the next acknowledgment covers it | `unguaranteed`, below the session | `control` | no | — | today |
+| `peer_session_ack` | the next acknowledgment covers it | `unguaranteed`, standalone session receipt | `control` | no | — | today |
 | `peer_ping` | another ping follows a second later; 5 s of silence closes the link | `unguaranteed`, below the session | `control` | no | — | today |
 | `peer_pong` | as `peer_ping`: any byte from the peer counts as heard | `unguaranteed`, below the session | `control` | no | — | today |
 | **Election** | | | | | | |
@@ -1760,7 +1737,7 @@ recovery.
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
 | `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
-| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A fresh session replays only outstanding exact Stops | `request` | `control` | no | `agent`, `placement` | today |
+| `peer_stop_agent` | a numbered request with a deadline. `done` carries `stopped` after worker and RT writes finish. A fresh session replays only outstanding exact Stops | `request` | `control` | yes | `agent`, `placement` | today |
 | `peer_agent_restart` | a numbered request with a deadline. `done` means handoff, and the command result follows in `peer_command_reply` | `request` | `control` | no | `agent`, `placement` | today |
 | `peer_agent_status` | only the typed reply to Place or Stop inside `peer_request_outcome` | `request` reply, carried by reliable `peer_request_outcome` | `control` | yes | `agent` | Place and Stop handlers |
 | `peer_placement_request` | after an outcome without a valid placement reply, the address pauses for 5 s; a placement fact wakes it sooner | `request`, through the peer request mechanism | `control` | no | `agent` | today |
@@ -1784,9 +1761,9 @@ recovery.
 | `peer_rt_sync_stream` | lost only with its session: a cut or a replacement of the link loses nothing, as the stream sends again what went out unanswered; an operation the session ended on marks the origin's rows stale, and the next session hands snapshots over. A cut leaves the session and its accepted interest in place | `reliable`, by the stream's own positions and answers | `data` | no | — | today |
 | `peer_rt_snapshot_query` | `nodeId` and `collectionKeys` ask for rows after the asker's interest picture is applied on the exact session | `state` — what a node reads | `control` | no | — | today |
 | `peer_rt_snapshot_request` | `nodeId`, `collectionKey` and `repairId` address the repair on the exact session. A refusal leaves the row marks in place | `state` — what a node reads | `control` | no | — | today |
-| `peer_rt_replica_offer` | `originNodeId`, `collectionKey` and `rows` carry the holder's offer behind the RT operations of its exact session | `state` — what a node reads | `control` today, or `data` | yes in `control` | — | today; the choice of mark or data lane (not in the code yet — HIL-2383) |
+| `peer_rt_replica_offer` | `originNodeId`, `collectionKey` and `rows` carry the holder's offer, which dispatches after the marked terminal prefix of its exact session | `state` — what a node reads | `control` | yes | — | today |
 | **Source interest** | | | | | | |
-| `peer_topic_snapshot` and `peer_topic_change` for `source_interest` | a new session starts with the whole picture. Consecutive versions replace `rtCollections` and `dbCollections` together. A gap makes the copy stale and withdraws its filter | `state` — what a node reads | `control` | no | — | today |
+| `peer_topic_snapshot` and `peer_topic_change` for `source_interest` | a new session starts with the whole picture. Consecutive versions replace `rtCollections` and `dbCollections` together. A gap makes the copy stale and withdraws its filter | `state` — what a node reads | `control` | no | topic order | today |
 | `peer_source_interest_answered` | `nodeId` with `version` and `refusedCollections`, or `nodeId` with `repairId` and `refused`, reports the exact session's disposition after its snapshots | `state` — what a node reads | `control` | yes | — | today |
 | **DB** | | | | | | |
 | `peer_db_sync` | session delivery. Copies are re-read after the first handshake that completes the session's hand-overs. A matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | today |
@@ -1799,40 +1776,34 @@ recovery.
 | `peer_protected_mode_refused` | the initiator waits out its own deadline | `request` — the answer to enable | `control` | no | — | (not in the code yet — HIL-2381) |
 | `peer_protected_mode_verify` | a lost request leaves the leader on its current phase | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_progress` | the next mark of progress replaces it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_admit` | the verifier is not admitted on that node | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_circle` | that node does not know the circle of verifiers | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_admit` | the verifier is not admitted on that node | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
+| `peer_protected_mode_circle` | that node does not know the circle of verifiers | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_refreeze` | the window never closes, and the operator's command times out | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
 | `peer_protected_mode_node_report` | the next report follows within 5 s | `unguaranteed` | `control` | no | — | today |
 
 Why a row stands as it does, where the row itself does not say:
 
-- **The mark follows a read of RT at the receiver.** A signal is handled by an
-  agent that reads what the sender wrote before it. Told that an agent
-  stopped, or that a node hosts less, the leader places the agent anew.
-  The typed status reply and the `hosted_agents` facts follow that node's
-  writes. `peer_place_agent` starts an instance that reads and writes the
-  rows its predecessor wrote on the sending node. The leader drops a claim
+- **The mark follows terminal RT outcomes at the receiver.** A signal can act
+  on rows from writes already applied. The receiver also releases the signal
+  after a refusal or a skip closes the preceding RT position. Told that an agent
+  stopped, or that a node hosts less, the leader places the agent anew — so
+  hosted facts and status replies follow that node's marked RT prefix. `peer_place_agent` starts an instance that reads and writes
+  the rows its predecessor wrote on the sending node. The leader drops a claim
   a node no longer reports, so the `rt_claims` topic is read behind the node's
-  writes. The caller of a command acts on `peer_command_reply`, so what the
-  answering agent wrote before it is applied first. Workers
+  writes. The caller receives `peer_command_reply` after the answering
+  session's marked RT prefix has settled. Workers
   re-decide `peer_page_access_reassess` against their RT copy, where who is
   behind a connection is a row. A node takes `peer_source_interest_answered`
   as the disposition of an exact interest version or repair after its
-  snapshots. An offer also follows the holder's RT operations in the current
-  queue. Its `originNodeId` identifies the writer of the rows, while the
-  holder's session owns the offer and its place in the queue.
-- **Membership uses the placement group.** A release takes its place among
-  the same leader's orders so an earlier order cannot restore the authority
-  it ended. A nested `peer_placement_verdict` keeps its place among frames
-  naming the same agent, since it updates routing hints or refuses held
-  signals.
-- **A stop and a restart carry no mark and name both groups.** Neither is read
-  against a write, and neither may overtake a frame that names the same agent
-  or an earlier order of the same leader.
-- **`rt_claims` and `placement_view` name no group.** A node's claims
-  describe its local ownership. The leader's view replaces a projection
-  and does not settle a particular Place or Stop request.
+  snapshots. An offer follows the terminal RT prefix of the holder's exact
+  session. Its `originNodeId` identifies the writer of the rows.
+- **Membership uses its placement order without a mark.** A valid withdrawal
+  takes effect in membership version order even while placement waits for RT.
+  A placement view keeps its own topic version order and carries no mark.
+- **A Stop carries the mark and a Restart follows its groups.** Both name
+  the agent and placement groups. The placement key orders commands of one
+  sender. An RT claims publication also follows its topic's versions.
 - **`peer_command_reply` names no group**: it answers a console's caller, not
   an agent.
 - **`peer_rt_sync_stream` and the upload family are reliable without the

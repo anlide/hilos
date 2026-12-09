@@ -25,6 +25,7 @@ use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
@@ -3967,6 +3968,7 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         ));
         $sessions = new ReflectionProperty(PeerServer::class, 'sessions')->getValue($this->network->server('a'));
         $line = new PeerRequestWire($id, $deadline)->line($frame);
+        $line = PeerSessionWire::packAfter($line, $frame->frameDelivery(), $sessions['b']->outgoingRtRevision());
         $admission = $this->network->within('a', fn () => $sessions['b']->session->send($line, $frame->getType()));
         self::assertSame(PeerSendAdmission::Accepted, $admission);
         $this->network->run();

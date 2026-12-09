@@ -14,7 +14,7 @@ use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
 
-/** The receiving master's single timer for confirmed signals still waiting for handoff. */
+/** The receiving master's single timer for held requests and confirmed signals still waiting for handoff. */
 final class PeerSignalDeadlines
 {
     private const int WAITS_PER_PORTION = 64;
@@ -57,13 +57,22 @@ final class PeerSignalDeadlines
         $this->deadlines = new SignalHoldIndex();
     }
 
-    /** @param PeerRequestReply $reply Confirmed signal before its first local delivery step */
+    /** @param PeerRequestReply $reply Request before dispatch or confirmed signal before its first local delivery step */
     public function add(PeerRequestReply $reply): void
     {
         $at = $reply->signalDeadlineAtMs;
         $this->deadlines->add($at);
         $this->waiting[$at][spl_object_id($reply)] = $reply;
         $this->armNext();
+    }
+
+    /**
+     * @param int $at UTC deadline from the request envelope
+     * @return bool Whether the recipient's clock has reached the deadline
+     */
+    public function isDue(int $at): bool
+    {
+        return ($this->nowMs)() >= $at;
     }
 
     /** @param PeerRequestReply $reply Signal whose first byte, relay admission or terminal outcome ended the wait */
@@ -91,7 +100,7 @@ final class PeerSignalDeadlines
      */
     public function terminal(PeerRequestReply $reply): ?DeliveryOutcome
     {
-        if (($this->nowMs)() >= $reply->signalDeadlineAtMs) {
+        if ($this->isDue($reply->signalDeadlineAtMs)) {
             return DeliveryOutcome::Expired;
         }
         return $this->unarmed === $reply ? DeliveryOutcome::Refused : null;

@@ -7,7 +7,9 @@ namespace Hilos\Cluster\Peer\Session;
 use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
+use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Core\Exception\InvalidArgumentException;
 
 /**
@@ -23,8 +25,32 @@ final class PeerSessionWire
     /** @var string Wire key for the last position the sender accepted */
     public const string FIELD_ACKNOWLEDGED = PeerSessionAckDTO::FIELD_ACK;
 
+    /** @var string Wire key for the sender's last outgoing RT operation */
+    public const string FIELD_AFTER = 'after';
+
     /** Decimal numbering contributes another byte at every power of this base. */
     private const int DECIMAL_BASE = 10;
+
+    /**
+     * Pack the mark before charging payload bytes or assigning a sequence.
+     *
+     * @param string $payload Original serialized peer object, before transport adds after or session positions
+     * @param PeerFrameDelivery $delivery Delivery of the packed instance
+     * @param int $outgoingRevision Last RT operation taken by the destination session's outgoing stream
+     * @return string Payload to admit, preserving the serialization failure marker for the caller
+     * @throws PeerTransportException If a required outgoing revision is negative
+     */
+    public static function packAfter(string $payload, PeerFrameDelivery $delivery, int $outgoingRevision): string
+    {
+        if (!$delivery->carriesAfter() || $payload === PeerDTO::JSON_ENCODING_FAILURE) {
+            return $payload;
+        }
+        if ($outgoingRevision < 0) {
+            throw new PeerTransportException('Outgoing peer after position must be nonnegative');
+        }
+
+        return sprintf('{"%s":%d,', self::FIELD_AFTER, $outgoingRevision) . substr($payload, 1);
+    }
 
     /**
      * @param PeerSessionEnvelope $envelope Outgoing numbered payload or standalone receipt
@@ -87,6 +113,29 @@ final class PeerSessionWire
     }
 
     /**
+     * @param PeerDTO $frame Frame parsed from these fields, with its instance-specific delivery
+     * @param array<string, mixed> $data Decoded peer frame
+     * @return ?int Required RT position, or null when the declaration omits it
+     * @throws PeerTransportException When the mark is missing, malformed, or in a frame or reply that cannot carry it
+     */
+    public static function afterOf(PeerDTO $frame, array $data): ?int
+    {
+        self::requireUnmarkedReplies($frame, $data);
+        if (!$frame->frameDelivery()->carriesAfter()) {
+            if (array_key_exists(self::FIELD_AFTER, $data)) {
+                throw new PeerTransportException('Unexpected after position on a peer frame');
+            }
+            return null;
+        }
+
+        $after = $data[self::FIELD_AFTER] ?? null;
+        if (!is_int($after) || $after < 0) {
+            throw new PeerTransportException('Peer frame requires an integer position after >= 0');
+        }
+        return $after;
+    }
+
+    /**
      * @param array<string, mixed> $data Decoded peer frame
      * @param string $line Original frame bytes to hand to the receiving session
      * @return ?PeerSessionEnvelope Numbered envelope, or null when the sequence key is absent
@@ -106,5 +155,21 @@ final class PeerSessionWire
         }
 
         return PeerSessionEnvelope::numbered($sequence, $acknowledged, $line);
+    }
+
+    /**
+     * @param PeerDTO $frame Parsed outer frame
+     * @param array<string, mixed> $data Fields the frame was parsed from
+     * @throws PeerTransportException When a nested reply carries its own mark
+     */
+    private static function requireUnmarkedReplies(PeerDTO $frame, array $data): void
+    {
+        while ($frame instanceof PeerRequestOutcomeDTO && $frame->reply !== null) {
+            $data = $data[PeerRequestOutcomeDTO::FIELD_REPLY];
+            if (array_key_exists(self::FIELD_AFTER, $data)) {
+                throw new PeerTransportException('A nested peer reply cannot carry its own after position');
+            }
+            $frame = $frame->reply;
+        }
     }
 }

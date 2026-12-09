@@ -116,9 +116,8 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         self::assertFalse($this->leader->hasQuorum());
         self::assertFalse($this->leader->amLeader());
         self::assertTrue($this->hostSession->rtSyncStream()->isWriting());
-        self::assertTrue($this->hostSession->waitsForPlacementTurn());
         self::assertNull($this->network->within('h', static fn () => Hilos::$cluster->placement()->knownLeaderId()));
-        self::assertEquals([$first], $this->placementCommands());
+        self::assertEquals([$first, $place, $stop], $this->placementCommands());
         self::assertEquals([new MembershipLeadershipClaim(1, false)], $this->claimsSince($beforeLoss));
 
         $this->hostPipe->release('h');
@@ -244,7 +243,7 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         self::assertFalse($this->hostSession->rtSyncStream()->isWriting());
     }
 
-    public function testStopPassesAnOpenWriteUntilThereIsAPlaceToFollow(): void
+    public function testStopAndPlaceAreNumberedWhileAnRtWriteIsOpen(): void
     {
         $this->electLeader();
         $this->holdWriteCredit();
@@ -255,11 +254,9 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
         $this->send($place);
         $this->send($late);
         $this->network->run();
-        self::assertTrue($this->hostSession->waitsForPlacementTurn());
-        self::assertEquals([$early], $this->placementCommands());
+        self::assertEquals([$early, $place, $late], $this->placementCommands());
         $this->hostPipe->release('h');
         $this->network->run();
-        self::assertFalse($this->hostSession->waitsForPlacementTurn());
         self::assertEquals([$early, $place, $late], $this->placementCommands());
         self::assertSame([['render', '1']], $this->executor->executed);
         self::assertContains(['render', '1'], $this->executor->revoked);
@@ -289,13 +286,11 @@ final class PeerReleaseAheadOfWriteTest extends TestCase
             $write(new PeerAgentRestartDTO("restart-$index", 'l', 'render', $index, 'h', false), "restart $index");
             $write(new PeerStopAgentDTO('render', $index, 1, "stop-$index"), "stop $index");
         }
-        self::assertSame($place ? ['verdict 2'] : ['verdict 2', 'restart 2', 'stop 2'], array_values($ordered));
+        self::assertSame(['first', 'verdict 2', 'restart 2', 'stop 2', 'verdict 1', 'restart 1', 'stop 1'], array_values($ordered));
         $this->hostPipe->hold('l');
         $this->hostPipe->release('h');
         $this->network->run();
-        self::assertSame($place
-            ? ['verdict 2', 'first', 'restart 2', 'stop 2', 'verdict 1', 'restart 1', 'stop 1']
-            : ['verdict 2', 'restart 2', 'stop 2', 'first', 'verdict 1', 'restart 1', 'stop 1'], array_values($ordered));
+        self::assertSame(['first', 'verdict 2', 'restart 2', 'stop 2', 'verdict 1', 'restart 1', 'stop 1'], array_values($ordered));
     }
 
     /**
