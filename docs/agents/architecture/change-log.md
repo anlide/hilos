@@ -145,11 +145,16 @@ creates the row during that action, on the web, agent, CLI, cron and migration
 channels. `JournalReceiptScope` writes no journal-row SQL of its own. It calls
 the receipt actions `createReceipt`, `adjustHandovers`, `deleteIfEmpty` and
 `deleteEmptyMigrationReceipt`.
-An INSERT whose response was lost is ambiguous and is never replayed to try to
-recover its number; its failure reaches the caller without running the work.
-A link that died before the INSERT was sent leaves nothing ambiguous: a read
-ahead of every receipt INSERT replaces it through the ordinary reconnect, and
-the operation goes on.
+A receipt INSERT that fails with a lost link is resolved by looking up the row
+by the values it sent. Any other INSERT failure refuses the operation at once,
+with no lookup and no retry. One row found is the receipt, and the operation
+goes on. No row found is taken to mean the INSERT has not landed: it is sent
+once more over the new link. That retry is the only one: if it loses the link
+or fails too, the operation is refused. Two identical rows, or a database that
+does not answer the lookup, fail the operation without running the work. One
+remainder stays: an INSERT the server commits after the lookup leaves an empty
+receipt behind. A receipt that writes a local hold also leaves that hold, and
+nothing releases it; a migration receipt writes none.
 
 Under impersonation the administrator is at the keyboard and the session's
 person is the one on whose behalf the action runs. That is already the session's

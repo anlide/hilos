@@ -969,6 +969,33 @@ def wait_db_value(node, key, expected, timeout, desc):
                           f"last value {node} answered for {key}: {last!r}")
 
 
+def command_receipt_count(action, member):
+    """The journal's receipts of one CLI command, counted on `member`: the count as printed,
+    or '' when the SQL failed."""
+    journal = "`" + (STAND.database.name + "-change-log").replace("`", "``") + "`"
+    return db_sql(f"SELECT COUNT(*) FROM {journal}.`hilos_change_log_receipt` "
+                  f"WHERE `channel` = 'cli' AND `action` = '{action}'", member)
+
+
+def wait_command_receipts(node, action, member, expected, timeout):
+    """Poll the journal until `node`'s CLI command receipts count `expected` again.
+
+    An empty receipt is deleted after its command answers, so the count settles after the
+    reply rather than with it. The timeout names the node and the receipts left over.
+    """
+    deadline = time.time() + timeout
+    last = None
+    while time.time() < deadline:
+        last = command_receipt_count(action, member)
+        if last == expected:
+            return
+        time.sleep(POLL_INTERVAL)
+    extra = int(last) - int(expected) if last and last.isdigit() else "an unknown number of"
+    raise ScenarioTimeout(f"timed out after {timeout:.0f}s waiting for {node}'s {action} receipts to "
+                          f"return to {expected}: {extra} extra receipt(s) left in the journal "
+                          f"(last count {last!r})")
+
+
 def replication_log_reason(member):
     """Prefer the replica's MariaDB error code to a later generic error line."""
     lines = db_log(member).splitlines()
@@ -7736,7 +7763,9 @@ def scenario_49_application_connections_read_what_was_written():
     Inspect both logical databases on every node. With multiple writable backends, require the
     READ bit and disabled dirty reads, and choose a reader on another backend. A direct UPDATE
     of the non-journaled probe row separates a fresh query from the process's held copy. Killing
-    the reader's actual connection then exercises Database::sql's ordinary reconnect path.
+    the reader's actual connection then exercises Database::sql's ordinary reconnect path; the
+    first command after KILL is led by the handler of a lost receipt insert, and the journal must
+    count that command's receipts as it did before KILL.
     """
     wait_converge(ALL_NODES)
     multi = len(STAND.database_sql_backends) > 1
@@ -7787,8 +7816,13 @@ def scenario_49_application_connections_read_what_was_written():
                                 "expected causal-1")
 
     connection_id = query["databaseConnectionId"]
-    db_sql(f"KILL {connection_id}", by_host.get(query["databaseMember"]))
+    killed_member = by_host.get(query["databaseMember"])
+    receipts = command_receipt_count("test:cluster:db:session", killed_member)
+    assert receipts.isdigit(), (f"could not count {reader}'s test:cluster:db:session receipts "
+                                f"before KILL: {receipts!r}")
+    db_sql(f"KILL {connection_id}", killed_member)
     session = application_session(reader, "primary")
+    wait_command_receipts(reader, "test:cluster:db:session", killed_member, receipts, CONVERGE_TIMEOUT)
     new_id = session["databaseConnectionId"]
     assert new_id != connection_id, (f"{reader} kept databaseConnectionId={connection_id} after KILL: "
                                      "the application did not reconnect")

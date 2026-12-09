@@ -222,6 +222,11 @@ session when the stand has multiple writable backends; it reads a write from
 another node through the application's own connection (and, on multiple
 backends, from another backend), distinguishes that fresh query from the process
 copy, and verifies the next query after the reader connection is killed.
+Before the kill it counts the reader command's receipts in the journal, and
+after the first command on the new connection it waits for the same count: the
+receipt insert that met the dead link was resolved and left no extra receipt.
+A row written whose reply was lost is proved by the integration test, not here:
+the stand cannot cut the link between the write and its reply.
 Scenario 49 has one multi-primary carrier, roblox-game-server; other
 multi-primary stands do not repeat it.
 binance-btc-tracker, ecommerce-shop and online-testing declare no database

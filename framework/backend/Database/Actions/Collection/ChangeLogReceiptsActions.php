@@ -34,7 +34,7 @@ use Hilos\HilosException;
 class ChangeLogReceiptsActions extends DbActions
 {
     /**
-     * Inserts one receipt and returns the view of the row the object insert already read.
+     * Inserts one receipt and returns the view of the row the object insert built.
      *
      * @param JournalReceiptData $data Attribution stored on the receipt
      * @param bool $retainLocal Whether the insert keeps one local handover
@@ -42,7 +42,7 @@ class ChangeLogReceiptsActions extends DbActions
      * @throws CreateNotAllowedException When no truth source in this process may add a receipt
      * @throws ExternalWriterException When the mounted Entity declares an external database writer
      * @throws WriteNotAllowedException When the receipt table is not application-writable
-     * @throws DatabaseException When the binding, insert, or stored-row read fails
+     * @throws DatabaseException When the binding fails, the insert fails and is not recovered, or no id is returned
      * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
      * @throws SourceChangeSubscriberException Whatever a subscriber to the announcement raises
      * @throws ObjectGetIdStringNotImplementedException When the stored row has no id

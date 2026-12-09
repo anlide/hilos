@@ -57,6 +57,7 @@ use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Database as FrameworkDatabase;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseSql;
 use Hilos\Database\Migration;
 use Hilos\Database\Object\Collection\ChangeLogReceipts;
 use Hilos\Database\Object\Objects;
@@ -911,36 +912,38 @@ final class JournalReceiptCronIntegrationTest extends IntegrationTestCase
         $this->assertSame(1, (int) $this->receipt($id)['open_handovers']);
     }
 
-    /** A link lost after the safe receipt probe must not replay the INSERT. */
-    public function testLostStartDoesNotReplayTheInsertOrChangeTheCurrentIndex(): void
+    /** A start whose receipt reply was lost finds the stored row, inserts no second one, and keeps the current index. */
+    public function testLostStartFindsTheStoredRowAndKeepsTheCurrentIndex(): void
     {
         $previousConnectionIndex = Database::getCurrentIndex();
         $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
         $original = $mounted->getObjectCollection();
-        $losing = JournalReceiptCronLinkLostAfterProbe::initDB(Objects::LAZY_STRATEGY_KEY);
-        $losing->afterProbe = $this->killPrimaryConnection(...);
+        $losing = JournalReceiptCronReplyLostAfterInsert::initDB(Objects::LAZY_STRATEGY_KEY);
+        $losing->afterSend = function (int $connectionIndex): void {
+            $this->killPrimaryConnection();
+            FrameworkDatabase::sql(DatabaseSql::PING, tryReconnect: false, index: $connectionIndex);
+        };
         try {
             $mounted->setObjectCollection($losing);
             Database::useConnection(ChangeLogDatabase::CONNECTION_INDEX);
-            try {
-                JournalReceiptScope::start(JournalReceiptData::cron('lost-start', null, 'initiator'));
-                self::fail('The receipt INSERT must fail after the safe probe loses the link');
-            } catch (DatabaseException) {
-                $this->assertSame(ChangeLogDatabase::CONNECTION_INDEX, Database::getCurrentIndex());
-                $this->assertNull(JournalReceiptScope::currentId());
-            }
+            $id = JournalReceiptScope::start(JournalReceiptData::cron('lost-start', null, 'initiator'));
+            $this->assertSame(ChangeLogDatabase::CONNECTION_INDEX, Database::getCurrentIndex());
+            $this->assertNull(JournalReceiptScope::currentId());
         } finally {
             $mounted->setObjectCollection($original);
             Database::useConnection($previousConnectionIndex);
         }
+        $this->assertNotNull($id);
         $this->assertConnectionReceipt(null);
         $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-        Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = 'lost-start'");
-        $this->assertSame(0, (int) Database::field('count'));
-        $id = JournalReceiptScope::start(JournalReceiptData::cron('next-start', null, 'initiator'));
-        $this->assertNotNull($id);
+        Database::sql("SELECT `id` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = ?", ['lost-start']);
+        $this->assertSame([$id], array_map(static fn (array $row): int => (int) $row['id'], Database::rows()));
         JournalReceiptScope::finish($id);
         $this->assertNull($this->receipt($id));
+        $nextId = JournalReceiptScope::start(JournalReceiptData::cron('next-start', null, 'initiator'));
+        $this->assertNotNull($nextId);
+        JournalReceiptScope::finish($nextId);
+        $this->assertNull($this->receipt($nextId));
     }
 
     /** With no journal configured the lifecycle calls the work and leaves both SQL and stack alone. */
@@ -1427,20 +1430,28 @@ final class JournalReceiptCronSweepSettings extends SettingsAccessor
     }
 }
 
-final class JournalReceiptCronLinkLostAfterProbe extends ChangeLogReceipts
+final class JournalReceiptCronReplyLostAfterInsert extends ChangeLogReceipts
 {
-    public ?Closure $afterProbe = null;
+    /** @var ?Closure(int): void Runs once, after the first insert was stored */
+    public ?Closure $afterSend = null;
 
     /**
-     * Drops the link after the safe parent probe.
+     * Sends the insert, then lets the hook lose the reply; a repeat is sent as it is.
      *
+     * @param string $insert Receipt INSERT statement
+     * @param list<mixed> $params Sent values
      * @param int $connectionIndex Receipt binding connection
+     * @return int Auto-increment id returned for the insert
      */
-    protected function reopenLostLink(int $connectionIndex): void
+    protected function sendReceiptInsert(string $insert, array $params, int $connectionIndex): int
     {
-        parent::reopenLostLink($connectionIndex);
-        if ($this->afterProbe !== null) {
-            ($this->afterProbe)();
+        $receiptId = parent::sendReceiptInsert($insert, $params, $connectionIndex);
+        $afterSend = $this->afterSend;
+        $this->afterSend = null;
+        if ($afterSend !== null) {
+            $afterSend($connectionIndex);
         }
+
+        return $receiptId;
     }
 }

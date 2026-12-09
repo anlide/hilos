@@ -35,6 +35,9 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.reconnected_query_value = "direct"
         self.copy_refreshed = False
         self.value = None
+        self.receipts = 3
+        self.leftover_receipts = 0
+        self.receipt_count_fails = False
         self.copies = {}
         self.events = []
         self.key = f"{scenarios.DB_PROBE_KEY}_causal_m1"
@@ -44,6 +47,9 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.read = self.contexts.enter_context(patch.object(scenarios, "db_read", side_effect=self.db_read))
         self.wait = self.contexts.enter_context(patch.object(scenarios, "wait_db_value", side_effect=self.wait_db_value))
         self.converge = self.contexts.enter_context(patch.object(scenarios, "wait_converge"))
+
+    def advance(self, seconds):
+        self.now += seconds
 
     def use_stand(self, data_members=1, replicas=0):
         primary = Database("db1", "example-db1", "app", "example", "app")
@@ -110,6 +116,11 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
             self.assertEqual(f"UPDATE `hilos_probe_value` SET `value` = 'direct' WHERE `key` = '{self.key}'", statement)
             self.value = "direct"
             return ""
+        if statement.startswith("SELECT COUNT(*) "):
+            self.assertEqual(self.receipt_count_sql, statement)
+            if self.receipt_count_fails:
+                return ""
+            return str(self.receipts + (self.leftover_receipts if self.reconnected else 0))
         if statement.startswith("KILL "):
             connection_id = int(statement.split()[1])
             node = next(node for node in self.nodes if self.ids[node] == connection_id)
@@ -118,6 +129,9 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
             self.reconnected = True
             return ""
         self.fail(f"unexpected SQL: {statement}")
+
+    receipt_count_sql = ("SELECT COUNT(*) FROM `app-change-log`.`hilos_change_log_receipt` "
+                         "WHERE `channel` = 'cli' AND `action` = 'test:cluster:db:session'")
 
     def db_read(self, node, key):
         self.assertEqual(self.key, key)
@@ -151,8 +165,12 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.assertEqual([call(node, "test:cluster:db:session", database)
                           for node in self.nodes for database in ("primary", "change_log")]
                          + [call("m2", "test:cluster:db:session", "primary")], session_calls)
-        self.assertEqual([None, None], [item.args[1] for item in self.sql.call_args_list])
-        self.assertEqual(call("KILL 102", None), self.sql.call_args_list[-1])
+        self.assertEqual([None] * 4, [item.args[1] for item in self.sql.call_args_list])
+        self.assertEqual([call(self.receipt_count_sql, None), call("KILL 102", None),
+                          call(self.receipt_count_sql, None)], self.sql.call_args_list[-3:])
+        kill_index = self.events.index(("sql", "KILL 102", None))
+        self.assertEqual([("session", "m2", "primary"), ("sql", self.receipt_count_sql, None)],
+                         self.events[kill_index + 1:kill_index + 3])
         write_index = self.events.index(("write", "m1", "causal-1"))
         self.assertEqual(("query", "m2"), self.events[write_index + 1])
         self.assertEqual([("wait", "m2", "causal-1"), ("wait", "m2", "causal-2")],
@@ -166,7 +184,8 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.assertIn("reconnected 103 -> 203 via db2-host", detail)
         self.assertEqual([call("SELECT @@hostname", "db1"), call("SELECT @@hostname", "db2"),
                           call(f"UPDATE `hilos_probe_value` SET `value` = 'direct' WHERE `key` = '{self.key}'", "db1"),
-                          call("KILL 103", "db2")], self.sql.call_args_list)
+                          call(self.receipt_count_sql, "db2"), call("KILL 103", "db2"),
+                          call(self.receipt_count_sql, "db2")], self.sql.call_args_list)
         self.assertEqual([call("m3", self.key, "causal-1", scenarios.CONVERGE_TIMEOUT,
                                "m3's copy holds m1's causal-1"),
                           call("m3", self.key, "causal-2", scenarios.CONVERGE_TIMEOUT,
@@ -177,7 +196,8 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.use_stand(replicas=1)
         self.overrides["m2", "primary"] = dict(wsrepSyncWait=0, wsrepDirtyReads=True)
         self.run_scenario()
-        self.assertEqual(call("KILL 102", "db1"), self.sql.call_args_list[-1])
+        self.assertEqual([call(self.receipt_count_sql, "db1"), call("KILL 102", "db1"),
+                          call(self.receipt_count_sql, "db1")], self.sql.call_args_list[-3:])
 
     def test_all_application_sessions_on_one_backend_refuse_with_its_name(self):
         self.use_stand(data_members=2)
@@ -231,6 +251,23 @@ class ScenarioApplicationConnectionsTest(unittest.TestCase):
         self.keep_connection_id = True
         with self.assertRaisesRegex(AssertionError, "m2 kept databaseConnectionId=102 after KILL"):
             self.run_scenario()
+
+    def test_a_receipt_left_after_the_first_command_on_the_new_connection_is_refused(self):
+        self.leftover_receipts = 1
+        self.now = 0.0
+        self.contexts.enter_context(patch.object(scenarios.time, "time", side_effect=lambda: self.now))
+        self.contexts.enter_context(patch.object(scenarios.time, "sleep", side_effect=self.advance))
+        with self.assertRaisesRegex(scenarios.ScenarioTimeout,
+                                    "m2's test:cluster:db:session receipts to return to 3: 1 extra receipt"):
+            self.run_scenario()
+        self.assertFalse(any(event == ("query", "m2") for event in
+                             self.events[self.events.index(("sql", "KILL 102", None)):]))
+
+    def test_an_uncounted_journal_before_kill_is_refused_without_killing(self):
+        self.receipt_count_fails = True
+        with self.assertRaisesRegex(AssertionError, "could not count m2's test:cluster:db:session receipts"):
+            self.run_scenario()
+        self.assertFalse(any(event[0] == "sql" and event[1].startswith("KILL ") for event in self.events))
 
     def test_reconnected_session_rechecks_both_settings_on_multiple_backends(self):
         self.use_multiple_backends()

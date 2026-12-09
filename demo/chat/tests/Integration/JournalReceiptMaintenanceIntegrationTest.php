@@ -516,7 +516,7 @@ PHP);
     }
 
     /**
-     * A continuation whose link is lost after its safe probe must not poll under another scope.
+     * A continuation whose receipt insert and its one repeat both lose the link must not poll under another scope.
      *
      * @param bool $daemon Schedule entrance whose continuation must wait for its own receipt
      */
@@ -549,8 +549,8 @@ PHP);
             $outerId = JournalReceiptScope::currentId();
             $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
             $original = $mounted->getObjectCollection();
-            $losing = JournalReceiptMaintenanceLinkLostAfterProbe::initDB(Objects::LAZY_STRATEGY_KEY);
-            $losing->afterProbe = static function (): void {
+            $losing = JournalReceiptMaintenanceLinkLostBeforeEachInsert::initDB(Objects::LAZY_STRATEGY_KEY);
+            $losing->beforeSend = static function (): void {
                 Database::sql('SELECT CONNECTION_ID() AS `id`');
                 $connectionId = (int)Database::field('id');
                 $config = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -569,7 +569,7 @@ PHP);
                 $mounted->setObjectCollection($losing);
                 try {
                     $this->tickBackup();
-                    self::fail('The new receipt must fail after the safe probe loses the link, before polling');
+                    self::fail('The new receipt must fail when its insert and the one repeat both lose the link, before polling');
                 } catch (DatabaseException) {
                     self::assertSame(1, $polls);
                     self::assertSame($child, self::property($agent, 'childProcess'));
@@ -1454,20 +1454,25 @@ final class JournalReceiptMaintenanceEnv extends EnvAccessor
     }
 }
 
-final class JournalReceiptMaintenanceLinkLostAfterProbe extends ChangeLogReceipts
+final class JournalReceiptMaintenanceLinkLostBeforeEachInsert extends ChangeLogReceipts
 {
-    public ?Closure $afterProbe = null;
+    /** @var ?Closure(): void Runs before every insert, the repeat after a lost reply included */
+    public ?Closure $beforeSend = null;
 
     /**
-     * Drops the link after the safe parent probe.
+     * Lets the hook drop the link, then sends the insert on it.
      *
+     * @param string $insert Receipt INSERT statement
+     * @param list<mixed> $params Sent values
      * @param int $connectionIndex Receipt binding connection
+     * @return int Auto-increment id returned for the insert
      */
-    protected function reopenLostLink(int $connectionIndex): void
+    protected function sendReceiptInsert(string $insert, array $params, int $connectionIndex): int
     {
-        parent::reopenLostLink($connectionIndex);
-        if ($this->afterProbe !== null) {
-            ($this->afterProbe)();
+        if ($this->beforeSend !== null) {
+            ($this->beforeSend)();
         }
+
+        return parent::sendReceiptInsert($insert, $params, $connectionIndex);
     }
 }

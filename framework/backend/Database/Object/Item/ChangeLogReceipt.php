@@ -109,7 +109,8 @@ class ChangeLogReceipt extends Object_
     /**
      * Applies a stored insert this collection already wrote, and announces the new row.
      *
-     * The snapshot is the row read back after the insert, including its epoch-ms creation stamp.
+     * The snapshot is built from the values the insert sent and the id it returned, including its
+     * epoch-ms creation stamp.
      * No second write is issued. A later rollback cuts the tie to the row and leaves the values.
      *
      * @param array<string, mixed> $row Stored receipt columns, open_handovers included
@@ -199,8 +200,8 @@ class ChangeLogReceipt extends Object_
     }
 
     /**
-     * Core columns a receipt insert may read back. The handover column is included only when
-     * the statement wrote it, so a migration that predates the column does not select it.
+     * Core receipt columns, quoted for a projection. The handover column is included only when
+     * asked, so a statement over a migration that predates the column does not select it.
      *
      * @param bool $includeHandovers Whether the handover column is part of the projection
      * @return string Comma-separated quoted core columns

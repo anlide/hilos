@@ -39,19 +39,21 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseBinding;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\DatabaseSql;
+use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Entity\Collection\ChangeLogReceipts as EntityChangeLogReceipts;
 use Hilos\Database\Entity\Item\ChangeLogChange as EntityChangeLogChange;
 use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogTable as EntityChangeLogTable;
 use Hilos\Database\Entity\Item\ChangeLogValue as EntityChangeLogValue;
+use Hilos\Database\MysqlClientErrorCode;
 use Hilos\Database\Object\Exception\ObjectGetIdStringNotImplementedException;
 use Hilos\Database\Object\Item\ChangeLogReceipt as ObjectChangeLogReceipt;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Hilos;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Utils\Logger;
 use Hilos\HilosException;
 
 /**
@@ -82,6 +84,9 @@ class ChangeLogReceipts extends Objects
 
     /** @var string Result column for the count of journal rows on one receipt */
     private const string ENTRY_COUNT_COLUMN = 'entry_count';
+
+    /** @var int Stored rows a lost-insert search reads: enough to tell one match from several */
+    private const int SENT_RECEIPT_SEARCH_LIMIT = 2;
 
     /**
      * UNION, full-key navigation and summaries cannot be expressed by scalar key/page reads.
@@ -325,25 +330,28 @@ class ChangeLogReceipts extends Objects
     }
 
     /**
-     * Inserts one receipt and returns the object built from the stored row.
+     * Inserts one receipt and returns the object built from the values it sent.
      *
-     * The insert is not the generic entity save: a migration receipt omits open_handovers, and an
-     * insert whose outcome is ambiguous is never sent again. The handover column is written only
-     * when the caller retains a local attempt. Membership is the ordinary collection door.
-     * A read before every insert may reopen a link that died before anything was sent.
+     * The insert is not the generic entity save: a migration receipt omits open_handovers, and a
+     * lost reply is resolved here. The handover column is written only when the caller retains a
+     * local attempt. Membership is the ordinary collection door.
+     * The statement goes once, without a reconnect. A failure that lost the link, or found the slot
+     * empty, is followed by a search for the sent row on the same connection; that read may
+     * reconnect. One match is this receipt; none sends the same insert once more; anything else
+     * refuses with the first failure. Any other failure refuses at once.
      *
      * The mounted changeLogReceipts collection is the door. The statement uses that collection's
      * entity binding and its row connection, which for the journal is the primary connection.
      *
      * @param JournalReceiptData $data Attribution stored on the receipt
      * @param bool $retainLocal Whether the insert keeps one local handover
-     * @return ObjectChangeLogReceipt Receipt built from the stored row
-     * @throws DatabaseException When the binding, insert, or stored-row read fails
+     * @return ObjectChangeLogReceipt Receipt built from the sent values and the returned id
+     * @throws DatabaseException When the binding fails, the insert fails and is not recovered, or no id is returned
      * @throws CreateNotAllowedException When no truth source in this process may add a receipt
      * @throws WriteNotAllowedException When the receipt table is not application-writable
      * @throws InvalidArgumentException When the queued DB-sync signal cannot be named
      * @throws SourceChangeSubscriberException Whatever a subscriber to the announcement raises
-     * @throws ObjectGetIdStringNotImplementedException When the stored row has no id
+     * @throws ObjectGetIdStringNotImplementedException When the built row has no id
      */
     public function insertReceipt(JournalReceiptData $data, bool $retainLocal): ObjectChangeLogReceipt
     {
@@ -362,46 +370,40 @@ class ChangeLogReceipts extends Objects
             $columns .= ', `' . $entityClass::open_handovers . '`';
             $values .= ', 1';
         }
-        $this->reopenLostLink($binding->connectionIndex);
+        $createdAt = TimeHelper::nowMs();
+        $insert = "INSERT INTO {$table} ({$columns}) VALUES ({$values})";
+        $params = [
+            $data->actorUserId,
+            $data->subjectUserId,
+            $data->sessionId,
+            $data->channel,
+            $data->action,
+            $data->agent,
+            $data->source,
+            $createdAt,
+        ];
         try {
-            Database::sql(
-                "INSERT INTO {$table} ({$columns}) VALUES ({$values})",
-                [
-                    $data->actorUserId,
-                    $data->subjectUserId,
-                    $data->sessionId,
-                    $data->channel,
-                    $data->action,
-                    $data->agent,
-                    $data->source,
-                    TimeHelper::nowMs(),
-                ],
-                tryReconnect: false,
-                index: $binding->connectionIndex,
-            );
+            $receiptId = $this->sendReceiptInsert($insert, $params, $binding->connectionIndex);
         } catch (DatabaseException $failure) {
-            try {
-                // A lost INSERT response is ambiguous. Never replay it; drop a dead link
-                // so the next receipt can open a clean one instead of retrying the write.
-                Database::setJournalReceiptId(JournalReceiptScope::currentId());
-            } catch (DatabaseException) {
-                // Keep the INSERT failure; setJournalReceiptId has discarded the link.
-            }
-            throw $failure;
+            $receiptId = $this->recoverLostReceiptInsert($failure, $binding, $data, $createdAt, $retainLocal, $insert, $params);
+        }
+        if ($receiptId <= 0) {
+            throw new DatabaseException('Journal receipt insert did not return an id');
         }
 
-        $receiptId = Database::lastInsertId($binding->connectionIndex);
-        $row = $this->readInsertedReceipt(
-            $binding,
-            $entityClass,
-            $receiptId,
-            $objectClass::columnProjection($retainLocal),
-        );
-        if (!$retainLocal) {
-            $row[$entityClass::open_handovers] = 0;
-        }
         $receipt = $objectClass::create();
-        $receipt->acceptStoredInsert($row);
+        $receipt->acceptStoredInsert([
+            $entityClass::id => $receiptId,
+            $entityClass::created_at => $createdAt,
+            $entityClass::actor_user_id => $data->actorUserId,
+            $entityClass::subject_user_id => $data->subjectUserId,
+            $entityClass::session_id => $data->sessionId,
+            $entityClass::channel => $data->channel,
+            $entityClass::action => $data->action,
+            $entityClass::agent => $data->agent,
+            $entityClass::source => $data->source,
+            $entityClass::open_handovers => $retainLocal ? 1 : 0,
+        ]);
         $this[$receipt->getIdString()] = $receipt;
 
         return $receipt;
@@ -557,44 +559,118 @@ class ChangeLogReceipts extends Objects
     }
 
     /**
-     * An occupied slot can still hold a dead connection. A link lost before the insert leaves no
-     * ambiguous write because nothing has been sent; only this read may reconnect.
+     * The only place a receipt INSERT is sent: once, without a reconnect, for the first insert and
+     * for the one repeat after a lost reply.
      *
+     * @param string $insert Receipt INSERT statement
+     * @param list<mixed> $params Sent values, the creation stamp included
      * @param int $connectionIndex Receipt binding connection
-     * @throws DatabaseException When the link cannot be reopened.
+     * @return int Auto-increment id returned for the insert
+     * @throws DatabaseException When the statement fails, the slot is empty, or the link is lost
      */
-    protected function reopenLostLink(int $connectionIndex): void
+    protected function sendReceiptInsert(string $insert, array $params, int $connectionIndex): int
     {
-        Database::sql(DatabaseSql::PING, index: $connectionIndex);
+        Database::sql($insert, $params, tryReconnect: false, index: $connectionIndex);
+
+        return Database::lastInsertId($connectionIndex);
     }
 
     /**
-     * Reads the inserted receipt by id on the same binding connection. Does not repeat the insert.
+     * Resolves a failed first send. A lost link or an empty slot is resolved by a search for the
+     * sent row and at most one repeat of the same insert; any other failure is final. A refusal
+     * drops the dead link and rethrows the first failure, so its class and code reach the caller.
      *
+     * @param DatabaseException $failure Failure of the first send
      * @param DatabaseBinding $binding Receipt binding the insert used
-     * @param class-string $entityClass Entity class of this collection
-     * @param int $receiptId Auto-increment id returned for the insert
-     * @param string $projection Quoted core columns, without a column the insert did not write
-     * @return array<string, mixed> Stored core columns
-     * @throws DatabaseException When the stored row is not exactly one
+     * @param JournalReceiptData $data Attribution the insert sent
+     * @param int $createdAt Creation stamp the insert sent
+     * @param bool $retainLocal Whether the insert wrote one local handover
+     * @param string $insert Receipt INSERT statement
+     * @param list<mixed> $params Sent values
+     * @return int Id of the stored receipt
+     * @throws DatabaseException The first failure, when it did not lose the reply or the receipt cannot be recovered
      */
-    private function readInsertedReceipt(
+    private function recoverLostReceiptInsert(
+        DatabaseException $failure,
         DatabaseBinding $binding,
-        string $entityClass,
-        int $receiptId,
-        string $projection,
-    ): array {
-        $table = $binding->getSqlTableName($entityClass::_table);
-        $rows = Database::sql(
-            'SELECT ' . $projection . ' FROM ' . $table . ' WHERE `' . $entityClass::id . '` = ?',
-            [$receiptId],
-            index: $binding->connectionIndex,
-        )->rows();
-        if (count($rows) !== 1) {
-            throw new DatabaseException('Journal receipt insert did not return the stored row');
+        JournalReceiptData $data,
+        int $createdAt,
+        bool $retainLocal,
+        string $insert,
+        array $params,
+    ): int {
+        if (MysqlClientErrorCode::isConnectionLost($failure->getCode()) || $failure instanceof DatabaseConnectionException) {
+            try {
+                $found = $this->findSentReceiptIds($binding, $data, $createdAt, $retainLocal);
+                if (count($found) === 1) {
+                    return $found[0];
+                }
+                if ($found === []) {
+                    return $this->sendReceiptInsert($insert, $params, $binding->connectionIndex);
+                }
+                Logger::error('Cannot recover a lost journal receipt insert: two rows match what was sent');
+            } catch (DatabaseException $recovery) {
+                Logger::error("Cannot recover a lost journal receipt insert: {$recovery->getMessage()}");
+            }
+        }
+        try {
+            // Drop a dead link so the next receipt opens a clean one.
+            Database::setJournalReceiptId(JournalReceiptScope::currentId());
+        } catch (DatabaseException) {
+            // Keep the INSERT failure; setJournalReceiptId has discarded the link.
         }
 
-        return $rows[0];
+        throw $failure;
+    }
+
+    /**
+     * Finds the receipt rows that match every value a lost insert sent. The insert is this
+     * collection's own statement, and the search stands in for the read by id: it runs before a
+     * receipt object exists, loads nothing into the collection and announces nothing. It is an
+     * ordinary read on the binding connection, so it reconnects in place of the dead link.
+     *
+     * @param DatabaseBinding $binding Receipt binding the insert used
+     * @param JournalReceiptData $data Attribution the insert sent
+     * @param int $createdAt Creation stamp the insert sent
+     * @param bool $retainLocal Whether the insert wrote one local handover
+     * @return list<int> Ids of the matching rows, at most two
+     * @throws DatabaseException When the search fails
+     */
+    private function findSentReceiptIds(
+        DatabaseBinding $binding,
+        JournalReceiptData $data,
+        int $createdAt,
+        bool $retainLocal,
+    ): array {
+        $entityClass = static::entityClass();
+        $sql = 'SELECT `' . $entityClass::id . '` FROM ' . $binding->getSqlTableName($entityClass::_table)
+            . ' WHERE `' . $entityClass::created_at . '` = ? AND `' . $entityClass::channel . '` = ?'
+            . ' AND `' . $entityClass::action . '` = ? AND `' . $entityClass::actor_user_id . '` <=> ?'
+            . ' AND `' . $entityClass::subject_user_id . '` <=> ? AND `' . $entityClass::session_id . '` <=> ?'
+            . ' AND `' . $entityClass::agent . '` <=> ? AND `' . $entityClass::source . '` <=> ?';
+        if ($retainLocal) {
+            $sql .= ' AND `' . $entityClass::open_handovers . '` = 1';
+        }
+        $rows = Database::sql(
+            $sql . ' LIMIT ' . self::SENT_RECEIPT_SEARCH_LIMIT,
+            [
+                $createdAt,
+                $data->channel,
+                $data->action,
+                $data->actorUserId,
+                $data->subjectUserId,
+                $data->sessionId,
+                $data->agent,
+                $data->source,
+            ],
+            index: $binding->connectionIndex,
+        )->rows();
+        $ids = [];
+        foreach ($rows as $row) {
+            $ids[] = (int) $row[$entityClass::id];
+        }
+
+        return $ids;
     }
 
     /**

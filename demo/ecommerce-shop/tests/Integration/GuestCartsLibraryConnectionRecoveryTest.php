@@ -132,8 +132,8 @@ final class GuestCartsLibraryConnectionRecoveryTest extends IntegrationTestCase
         }
     }
 
-    /** The receipt pings through primary even when the separate journal link is unavailable. */
-    public function testReceiptPingReportsLossBeforeRunningItsCallback(): void
+    /** A receipt on a killed primary opens with the first call, while the separately killed journal link stays closed. */
+    public function testReceiptOnAKilledPrimaryOpensWithTheFirstCallWhileTheJournalLinkStaysClosed(): void
     {
         $primary = Database::getConnectionConfig(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $observer = new mysqli($primary->host, $primary->user, $primary->password, $primary->database, $primary->port);
@@ -163,10 +163,6 @@ final class GuestCartsLibraryConnectionRecoveryTest extends IntegrationTestCase
                 DatabaseConnectionDefaults::PRIMARY_INDEX,
                 ChangeLogDatabase::CONNECTION_INDEX,
             );
-            self::assertLostPing($runReceipt);
-            self::assertFalse(Database::isConnected());
-            self::assertNull(JournalReceiptScope::currentId());
-
             self::assertIsInt($runReceipt());
             self::assertNotSame($primaryThread, self::threadId(DatabaseConnectionDefaults::PRIMARY_INDEX));
             self::assertNull(JournalReceiptScope::currentId());

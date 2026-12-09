@@ -80,6 +80,7 @@ use Hilos\Database\Exception\Transaction\TransactionNotOpenException;
 use Hilos\Database\Migration;
 use Hilos\Database\Object\Collection\ChangeLogEntries as ObjectChangeLogEntries;
 use Hilos\Database\Object\Collection\ChangeLogReceipts as ObjectChangeLogReceipts;
+use Hilos\Database\Object\Item\ChangeLogReceipt as ObjectChangeLogReceipt;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\ResultSet\ResultSetCollection;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
@@ -1035,6 +1036,10 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
      * The isolated writer commits on its own primary connection while the archive's
      * primary connection keeps the original read view open.
      *
+     * A fixture trigger stores the writer's receipt at the start of the archived month, and the
+     * writer's receipt collection takes that stored moment back, so the receipt it holds keys the
+     * same row the archive reads.
+     *
      * @param bool $afterSnapshot Whether the change and hold release follow the first snapshot SELECT
      */
     #[DataProvider('receiptCommitOrders')]
@@ -1867,10 +1872,17 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
         }
     }
 
-    /** Writes a setting under the ordinary receipt path on a separate primary connection. */
+    /**
+     * Writes a setting under the ordinary receipt path on a separate primary connection.
+     *
+     * The receipt collection is the stored-moment one, so the receipt this process closes carries
+     * the creation moment the fixture trigger stored, not the one the insert sent.
+     */
     public static function runSettingWriter(): void
     {
         Database::initialize(initHilos: true);
+        Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts)
+            ->setObjectCollection(ArchiveReceiptStoredMoment::initDB(Objects::LAZY_STRATEGY_KEY));
         JournalReceiptScope::run(JournalReceiptData::agent(self::RUN_ACTION, self::OWNER), static function (): void {
             echo JournalReceiptScope::currentId() . PHP_EOL;
             if (fgets(STDIN) !== "write\n") {
@@ -1952,7 +1964,7 @@ final class ChangeLogArchiveTransferIntegrationTest extends IntegrationTestCase
 
     /**
      * @param bool $afterSnapshot Whether to release the writer only after the snapshot reads
-     * @param int $when Past timestamp the insert fixture should assign to the receipt
+     * @param int $when Past moment the fixture trigger stores and the writer's receipt takes back
      */
     private function archiveWithSettingWriter(bool $afterSnapshot, int $when): void
     {
@@ -2380,6 +2392,29 @@ final class NightlyArchiveFsContext extends FsContext
     public function configure(): void
     {
         $this->registerDirectory(self::CHANGE_LOG_ARCHIVE, $this->path, DirectoryScope::CLUSTER);
+    }
+}
+
+/**
+ * Takes the creation moment a fixture trigger stored back into the receipt it just opened.
+ *
+ * The insert builds its receipt from the moment it sent; a trigger that moves the row into the
+ * archived month would leave that receipt keyed to a row that no longer exists.
+ */
+final class ArchiveReceiptStoredMoment extends ObjectChangeLogReceipts
+{
+    public function insertReceipt(JournalReceiptData $data, bool $retainLocal): ObjectChangeLogReceipt
+    {
+        $receipt = parent::insertReceipt($data, $retainLocal);
+        $binding = $this->getDatabase() ?? throw new RuntimeException('The receipt collection lost its database binding');
+        $entityClass = static::entityClass();
+        $receipt->created_at = (int)Database::sql(
+            'SELECT `' . $entityClass::created_at . '` FROM ' . $binding->getSqlTableName($entityClass::_table)
+            . ' WHERE `' . $entityClass::id . '` = ?',
+            [$receipt->id],
+            index: $binding->connectionIndex,
+        )->field($entityClass::created_at);
+        return $receipt;
     }
 }
 

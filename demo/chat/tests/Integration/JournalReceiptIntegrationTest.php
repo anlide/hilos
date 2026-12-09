@@ -51,11 +51,14 @@ use Hilos\Database\Database as FrameworkDatabase;
 use Hilos\Database\DatabaseConnectionConfig;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\DatabaseSql;
 use Hilos\Database\Entity\Item\ChangeLogEntry as EntityChangeLogEntry;
 use Hilos\Database\Entity\Item\ChangeLogReceipt as EntityChangeLogReceipt;
 use Hilos\Database\Entity\Item\Setting;
+use Hilos\Database\Exception\DatabaseRuntimeException;
 use Hilos\Database\Exception\SqlRuntime\DataTooLongException;
 use Hilos\Database\Migration;
+use Hilos\Database\MysqlClientErrorCode;
 use Hilos\Database\Object\Collection\ChangeLogReceipts;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\Settings\SettingsCatalogConstants;
@@ -887,7 +890,10 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
         }, DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 
-    /** A dead link before receipt creation can be replaced before any write is sent. */
+    /**
+     * A link killed before the operation loses the receipt INSERT; none is found on the new link,
+     * it is sent once more, and the work runs under one receipt.
+     */
     public function testReceiptOpensOnANewLinkAfterTheOldOneDied(): void
     {
         DatabaseFixtureScope::run(function (): void {
@@ -910,39 +916,39 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             $this->assertTrue($handlerRan);
             $this->assertNotNull($id);
             $this->assertSame(1, $this->logCount($id));
+            $this->assertSame(1, $this->receiptCount('setting.after-lost-link'));
             Database::sql('SELECT CONNECTION_ID() AS `id`');
             $this->assertNotSame($previousConnectionId, (int) Database::field('id'));
         }, DatabaseConnectionDefaults::PRIMARY_INDEX);
     }
 
-    /** A link lost after the safe probe must not cause the receipt INSERT to be replayed. */
-    public function testLostReceiptInsertIsNotReplayed(): void
+    /** A reply lost after the receipt was stored finds that row: the operation runs under it, nothing is inserted twice. */
+    public function testLostReceiptReplyFindsTheStoredRowAndInsertsNothing(): void
     {
         DatabaseFixtureScope::run(function (): void {
             Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
             $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
             $original = $mounted->getObjectCollection();
-            $losing = JournalReceiptLinkLostAfterProbe::initDB(Objects::LAZY_STRATEGY_KEY);
-            $losing->afterProbe = $this->killPrimaryConnection(...);
+            $losing = JournalReceiptReplyLostAfterInsert::initDB(Objects::LAZY_STRATEGY_KEY);
+            $losing->afterSend = $this->loseLinkAfterSend(...);
             $mounted->setObjectCollection($losing);
             try {
-                JournalReceiptScope::run(
+                $handlerId = JournalReceiptScope::run(
                     JournalReceiptData::web(53, null, 54, 'setting.lost-insert', null),
-                    static function (): void {
-                        self::fail('The handler must not run after a lost receipt insert');
+                    static function (): ?int {
+                        Database::sql('INSERT INTO `hilos_setting` (`key`, `type`, `value`) VALUES (?, ?, ?)',
+                            [self::KEY_PREFIX . 'lost-insert', 'string', 'written']);
+                        return JournalReceiptScope::currentId();
                     },
                 );
-                self::fail('The lost receipt insert must fail');
-            } catch (DatabaseException) {
-                // The outcome of the INSERT is ambiguous; no automatic replay is allowed.
             } finally {
                 $mounted->setObjectCollection($original);
             }
 
-            $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
-            Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = ?",
-                ['setting.lost-insert']);
-            $this->assertSame(0, (int) Database::field('count'));
+            $this->assertNotNull($handlerId);
+            $this->assertSame(1, $this->receiptCount('setting.lost-insert'));
+            $this->assertSame($handlerId, $this->newestReceiptId());
+            $this->assertSame(1, $this->logCount($handlerId));
 
             $nextId = JournalReceiptScope::run(
                 JournalReceiptData::web(55, null, 56, 'setting.next', null),
@@ -950,6 +956,52 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
             );
             $this->assertNotNull($nextId);
             $this->assertNull($this->receiptFields($nextId));
+            Database::sql('SELECT @hilos_receipt AS `id`');
+            $this->assertNull(Database::field('id'));
+        }, DatabaseConnectionDefaults::PRIMARY_INDEX);
+    }
+
+    /** Two stored rows that match a lost reply cannot tell which one is this receipt: the operation is refused. */
+    public function testLostReceiptReplyMatchingTwoRowsRefusesTheOperation(): void
+    {
+        DatabaseFixtureScope::run(function (): void {
+            Database::connect(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            $mounted = Hilos::$db->getDbItemCollection(HilosDbContext::changeLogReceipts);
+            $original = $mounted->getObjectCollection();
+            $losing = JournalReceiptReplyLostAfterInsert::initDB(Objects::LAZY_STRATEGY_KEY);
+            $losing->afterSend = function (string $insert, array $params, int $connectionIndex): void {
+                $twin = $this->openSideConnection();
+                FixtureCleanup::run(
+                    static fn () => $twin->execute_query($insert, $params),
+                    $twin->close(...),
+                );
+                $this->loseLinkAfterSend($insert, $params, $connectionIndex);
+            };
+            $mounted->setObjectCollection($losing);
+            $handlerRan = false;
+            try {
+                JournalReceiptScope::run(
+                    JournalReceiptData::web(53, null, 54, 'setting.lost-insert-twice', null),
+                    static function () use (&$handlerRan): void {
+                        $handlerRan = true;
+                    },
+                );
+                self::fail('A lost receipt reply matching two rows must fail');
+            } catch (DatabaseRuntimeException $failure) {
+                $this->assertTrue(MysqlClientErrorCode::isConnectionLost($failure->getCode()));
+                $this->assertSame(DatabaseSql::PING, $failure->getQuery());
+            } finally {
+                $mounted->setObjectCollection($original);
+            }
+
+            $this->assertFalse($handlerRan);
+            $this->assertSame(2, $this->receiptCount('setting.lost-insert-twice'));
+
+            $nextId = JournalReceiptScope::run(
+                JournalReceiptData::web(55, null, 56, 'setting.next', null),
+                static fn (): ?int => JournalReceiptScope::currentId(),
+            );
+            $this->assertNotNull($nextId);
             Database::sql('SELECT @hilos_receipt AS `id`');
             $this->assertNull(Database::field('id'));
         }, DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -1751,17 +1803,43 @@ final class JournalReceiptIntegrationTest extends IntegrationTestCase
     {
         Database::sql('SELECT CONNECTION_ID() AS `id`');
         $connectionId = (int) Database::field('id');
-        $killer = new mysqli(
+        $killer = $this->openSideConnection();
+        FixtureCleanup::run(
+            static fn () => $killer->query("KILL {$connectionId}"),
+            $killer->close(...),
+        );
+    }
+
+    private function openSideConnection(): mysqli
+    {
+        return new mysqli(
             Hilos::$env[EnvConstants::DB_HOST]->string(),
             Hilos::$env[EnvConstants::DB_USERNAME]->string(),
             Hilos::$env[EnvConstants::DB_PASSWORD]->string(),
             Hilos::$env[EnvConstants::DB_DATABASE]->string(),
             Hilos::$env[EnvConstants::DB_PORT]->int(),
         );
-        FixtureCleanup::run(
-            static fn () => $killer->query("KILL {$connectionId}"),
-            $killer->close(...),
-        );
+    }
+
+    /**
+     * Kills the link a receipt insert has just used, then lets a real statement on it, sent without
+     * a reconnect, report the loss out of the send.
+     *
+     * @param string $insert Receipt INSERT the seam sent
+     * @param list<mixed> $params Values the seam sent
+     * @param int $connectionIndex Receipt binding connection
+     */
+    private function loseLinkAfterSend(string $insert, array $params, int $connectionIndex): void
+    {
+        $this->killPrimaryConnection();
+        FrameworkDatabase::sql(DatabaseSql::PING, tryReconnect: false, index: $connectionIndex);
+    }
+
+    private function receiptCount(string $action): int
+    {
+        $database = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        Database::sql("SELECT COUNT(*) AS `count` FROM {$database}.`hilos_change_log_receipt` WHERE `action` = ?", [$action]);
+        return (int) Database::field('count');
     }
 
     /**
@@ -1969,21 +2047,29 @@ final class JournalReceiptInterruptedControl extends mysqli
     }
 }
 
-final class JournalReceiptLinkLostAfterProbe extends ChangeLogReceipts
+final class JournalReceiptReplyLostAfterInsert extends ChangeLogReceipts
 {
-    public ?Closure $afterProbe = null;
+    /** @var ?Closure(string, list<mixed>, int): void Runs once, after the first insert was stored */
+    public ?Closure $afterSend = null;
 
     /**
-     * Drops the link after the parent probe has reopened it.
+     * Sends the insert, then lets the hook lose the reply; a repeat is sent as it is.
      *
+     * @param string $insert Receipt INSERT statement
+     * @param list<mixed> $params Sent values
      * @param int $connectionIndex Receipt binding connection
+     * @return int Auto-increment id returned for the insert
      */
-    protected function reopenLostLink(int $connectionIndex): void
+    protected function sendReceiptInsert(string $insert, array $params, int $connectionIndex): int
     {
-        parent::reopenLostLink($connectionIndex);
-        if ($this->afterProbe !== null) {
-            ($this->afterProbe)();
+        $receiptId = parent::sendReceiptInsert($insert, $params, $connectionIndex);
+        $afterSend = $this->afterSend;
+        $this->afterSend = null;
+        if ($afterSend !== null) {
+            $afterSend($insert, $params, $connectionIndex);
         }
+
+        return $receiptId;
     }
 }
 
