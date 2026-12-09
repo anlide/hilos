@@ -1380,7 +1380,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         try {
             return ExecutionContext::run(
                 new ExecutionFrame(agentId: $agentId, acceptKey: $acceptKey),
-                $fanOut === null ? $refuse
+                $fanOut === null
+                    ? fn (): PageResendOutcome => $router->withPageAnswerAuthority(
+                        new PageSubscriptionContext($router, $acceptKey, $subscription),
+                        $refuse,
+                        $subscription->admittedIdentity,
+                    )
                     : fn (): PageResendOutcome => $router->withPageFanOutAnswer($fanOut, $refuse, $subscription->admittedIdentity),
             );
         } catch (PageSignalRouterNotFoundException) {
@@ -3466,12 +3471,27 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $trackedHandoff = $identityRouted && $signalData->deliveryId !== null;
                     $subscription = Hilos::$sr?->pageSubscription($acceptKey);
                     if ($reassess && (!$identityRouted || (!$proof && $source !== SignalSource::DAEMON))) {
-                        if (!$identityRouted) {
+                        $reassessRouter = Hilos::$sr;
+                        $reassessAuthority = $reassessRouter !== null && $subscription !== null && $subscription->page === $page
+                            ? new PageSubscriptionContext($reassessRouter, $acceptKey, $subscription)
+                            : $signalData;
+                        $reassessAnswer = function () use ($agentId, $agent, $signalData, $source, $name): void {
                             $this->getPageSignalRouter($agentId, $agent)->dispatchPageAccessReassess($signalData, $source, $name);
+                        };
+                        if (!$identityRouted) {
+                            if ($reassessRouter !== null) {
+                                $reassessRouter->withPageAnswerAuthority($reassessAuthority, $reassessAnswer);
+                            } else {
+                                $reassessAnswer();
+                            }
                             Hilos::$sr?->bindPageAgent($acceptKey, $page, $agent->getType(), $agent->getIndex());
                         } elseif ($subscription?->page === $page && $subscription->agentType === $agent->getType()
                             && $subscription->agentIndex === $agent->getIndex()) {
-                            $this->getPageSignalRouter($agentId, $agent)->dispatchPageAccessReassess($signalData, $source, $name);
+                            if ($reassessRouter !== null) {
+                                $reassessRouter->withPageAnswerAuthority($reassessAuthority, $reassessAnswer);
+                            } else {
+                                $reassessAnswer();
+                            }
                         }
                         break;
                     }
@@ -3596,12 +3616,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                             $pageRouter->dispatchPageSubscribe($signalData, $source, $name);
                         }
                     };
-                    if ($trackedHandoff || !$reassess) {
-                        // The first answer is built before this request has a worker mirror.
-                        Hilos::$sr->withPageAnswerAuthority($signalData, $answer, $trackedHandoff ? $expected : null);
-                    } else {
-                        $answer();
-                    }
+                    // The answer is built before rememberPageSubscriptionAfterSubscribe replaces the worker mirror.
+                    Hilos::$sr->withPageAnswerAuthority($signalData, $answer, $trackedHandoff ? $expected : null);
                     if ($trackedHandoff && (Hilos::$sr?->pageSubscription($acceptKey) !== $before
                         || $this->agentManager->getAgent($agentId) !== $agent
                         || $expected != PageHandoffIdentity::current($acceptKey))) {

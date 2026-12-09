@@ -104,12 +104,14 @@ use Hilos\Core\Page\AbstractPageFactory;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\Config\PageAgentIndexRoute;
 use Hilos\Core\Page\Config\PageAgentIndexSource;
+use Hilos\Core\Page\DTO\PageMovedSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
+use Hilos\Core\Page\Exception\PageMovedException;
 use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\Exception\PageUnauthorizedException;
 use Hilos\Core\Page\PageAccessLevel;
@@ -3999,6 +4001,298 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $daemon->close();
             socket_close($reader);
             Hilos::$rt = $previousRt;
+            Hilos::$sr = $masterRouter;
+        }
+    }
+
+    /**
+     * @return iterable<string, array{
+     *     string,
+     *     string,
+     *     bool,
+     *     ?PageResendOutcome,
+     *     list<array{string, string}>,
+     *     bool,
+     *     ?int,
+     * }>
+     */
+    public static function companionFrameAdmissionCases(): iterable
+    {
+        $target = 'target';
+        $other = 'other';
+        $before = ['independent_before', $target];
+        $during = ['independent_during', $other];
+        $after = ['independent_after', $other];
+        $fullFrames = [
+            $before,
+            ['own_state', $target],
+            $during,
+            [SignalTypeConstants::PAGE_RESPONSE, $target],
+            [SignalTypeConstants::TABLE_FACET_COUNTS, $target],
+            ['after_response', $target],
+            $after,
+        ];
+        $coldFullFrames = [
+            $before,
+            [SignalTypeConstants::RT_STALENESS, $target],
+            ['own_state', $target],
+            $during,
+            [SignalTypeConstants::PAGE_RESPONSE, $target],
+            [SignalTypeConstants::TABLE_FACET_COUNTS, $target],
+            ['after_response', $target],
+            [SignalConstants::DELIVERY_COMPLETE, $target],
+            $after,
+        ];
+        $coldErrorFrames = [
+            $before,
+            [SignalTypeConstants::RT_STALENESS, $target],
+            $during,
+            [SignalConstants::SUBSCRIPTION_PAGE_ERROR, $target],
+            [SignalConstants::DELIVERY_COMPLETE, $target],
+            $after,
+        ];
+        $coldMoveFrames = [
+            $before,
+            [SignalTypeConstants::RT_STALENESS, $target],
+            $during,
+            [SignalConstants::PAGE_MOVED, $target],
+            [SignalConstants::DELIVERY_COMPLETE, $target],
+            $after,
+        ];
+        $errorFrames = [
+            $before,
+            $during,
+            [SignalConstants::SUBSCRIPTION_PAGE_ERROR, $target],
+            $after,
+        ];
+        $moveFrames = [
+            $before,
+            $during,
+            [SignalConstants::PAGE_MOVED, $target],
+            $after,
+        ];
+        $silentFrames = [$before, $during, $after];
+
+        yield 'cold subscribe: full answer keeps own_state before page_response in FIFO' => [
+            'cold', 'ok', false, null, $coldFullFrames, false, null,
+        ];
+        yield 'cold subscribe: refusal after own_state drops companion and sends subscription_page_error' => [
+            'cold', 'refusal', false, null, $coldErrorFrames, true, HttpConstants::HTTP_NOT_FOUND,
+        ];
+        yield 'cold subscribe: first internal failure after own_state drops companion and reports error once' => [
+            'cold', 'runtime_error', false, null, $coldErrorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        yield 'cold subscribe: move after own_state drops companion and sends only page_moved' => [
+            'cold', 'move', false, null, $coldMoveFrames, false, null,
+        ];
+        yield 'access reassess: full answer keeps own_state before page_response in FIFO' => [
+            'reassess', 'ok', false, null, $fullFrames, false, null,
+        ];
+        yield 'access reassess: refusal after own_state drops companion and sends subscription_page_error' => [
+            'reassess', 'refusal', false, null, $errorFrames, true, HttpConstants::HTTP_NOT_FOUND,
+        ];
+        yield 'access reassess: first internal failure after own_state drops companion and sends error once' => [
+            'reassess', 'runtime_error', false, null, $errorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        yield 'access reassess: move after own_state drops companion and sends only page_moved' => [
+            'reassess', 'move', false, null, $moveFrames, false, null,
+        ];
+        yield 'un-owed resend: first internal failure reports error once without own_state and silences repeat' => [
+            'resend_first_failure', 'runtime_error', false, PageResendOutcome::Failed, $errorFrames, true, HttpConstants::HTTP_INTERNAL_ERROR,
+        ];
+        yield 'owed resend: silent runtime failure drops own_state and keeps debt' => [
+            'resend_owed', 'runtime_error', true, PageResendOutcome::Failed, $silentFrames, true, null,
+        ];
+        yield 'owed resend: silent internal subscription failure drops own_state and keeps debt' => [
+            'resend_owed', 'internal_error', true, PageResendOutcome::Failed, $silentFrames, true, null,
+        ];
+        yield 'owed resend: silent refusal drops own_state and keeps debt' => [
+            'resend_owed', 'refusal', true, PageResendOutcome::Refused, $silentFrames, true, null,
+        ];
+        yield 'owed resend: silent move without reportMove drops own_state and keeps debt' => [
+            'resend_owed', 'move', true, PageResendOutcome::Refused, $silentFrames, true, null,
+        ];
+        yield 'owed resend: permitted refusal on delete drops own_state and sends only subscription_page_error' => [
+            'resend_owed_delete', 'refusal', true, PageResendOutcome::Refused, $errorFrames, true, HttpConstants::HTTP_NOT_FOUND,
+        ];
+        yield 'owed resend: permitted move on recovery drops own_state and sends only page_moved' => [
+            'resend_owed_move', 'move', true, PageResendOutcome::Moved, $moveFrames, false, null,
+        ];
+        yield 'owed resend: full recovery answer keeps own_state before page_response and clears debt' => [
+            'resend_owed', 'ok', true, PageResendOutcome::Answered, $fullFrames, false, null,
+        ];
+    }
+
+    /**
+     * @param list<array{string, string}> $expectedFrames Expected [signalName, acceptKey] pairs in IPC FIFO order
+     */
+    #[DataProvider('companionFrameAdmissionCases')]
+    public function testWorkerIpcAdmitsEarlyCompanionFramesOnlyWithAcceptedPageResponse(
+        string $entry,
+        string $outcomeKind,
+        bool $seedDebt,
+        ?PageResendOutcome $expectedResendOutcome,
+        array $expectedFrames,
+        bool $expectedDebt,
+        ?int $expectedErrorHttpCode,
+    ): void {
+        $masterRouter = Hilos::$sr;
+        $router = new SignalRouter();
+        $worker = new DeliveryFlowWorker($this->pages, $router);
+        [$daemon, $reader] = $this->attachWorkerIpc($worker);
+        $page = DeliveryFlowPage::PAGE;
+        $key = 'target';
+        $other = 'other';
+        $params = ['key' => 'same'];
+        $movedParams = ['key' => 'moved'];
+        $queueIndependent = static function (string $name, string $acceptKey) use ($router): void {
+            $router->queueSignal(
+                new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName($name),
+                new WebSocketSignalData(new SignalData(), targetAcceptKey: $acceptKey),
+            );
+        };
+
+        try {
+            if ($entry !== 'cold') {
+                $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($key, $page, $params));
+                $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            }
+            if ($seedDebt) {
+                $router->markPageDeliveryFailure($key);
+            }
+            if ($entry === 'reassess') {
+                $this->browser->accessDependsOnIdentity = true;
+            } elseif ($entry === 'resend_first_failure') {
+                $this->browser->sendWholeOnFact = true;
+            } elseif ($entry === 'resend_owed_delete') {
+                $router->bindPageResource($key, PageResource::db('fixture', 'observed'));
+            } elseif ($entry === 'resend_owed_move') {
+                $router->bindPageResource($key, PageResource::db('fixture', 'observed')->addressedBy('key', 'slug'));
+                $this->browser->reportsMoveOnRecovery = true;
+            }
+
+            $this->factory->page()->projection = static function () use (
+                $queueIndependent,
+                $other,
+                $outcomeKind,
+                $page,
+                $movedParams,
+            ): void {
+                $queueIndependent('independent_during', $other);
+                match ($outcomeKind) {
+                    'ok' => null,
+                    'runtime_error' => throw new RuntimeException('projection failed'),
+                    'internal_error' => throw new PageInternalErrorException('projection internal error'),
+                    'refusal' => throw new PageResourceNotFoundException(),
+                    'move' => throw new PageMovedException($page, $movedParams),
+                };
+            };
+
+            $outcomes = [];
+            if ($expectedResendOutcome !== null) {
+                $resender = $this->createMock(PageResender::class);
+                $resender->expects($entry === 'resend_first_failure' ? self::exactly(2) : self::once())
+                    ->method('resendPage')
+                    ->willReturnCallback(
+                        static function (string $resendPage, string $resendKey, array $resendParams, bool $reportRefusal) use (
+                            $worker,
+                            &$outcomes,
+                        ): PageResendOutcome {
+                            $outcome = $worker->resendPage($resendPage, $resendKey, $resendParams, $reportRefusal);
+                            $outcomes[] = $outcome;
+
+                            return $outcome;
+                        },
+                    );
+                $this->browser->bindPageResender($resender);
+            }
+
+            $queueIndependent('independent_before', $key);
+            if ($entry === 'cold') {
+                $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
+                    DeliveryFlowAgent::AGENT_TYPE,
+                    new SignalDTO(
+                        new SignalSource(SignalSource::WEBSOCKET),
+                        new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+                        new SignalName($page),
+                        new WebSocketPageSubscribeSignalDTO($key, $page, $params, deliveryId: $key . ':1'),
+                    ),
+                ));
+            } elseif ($entry === 'reassess') {
+                $worker->handleDaemonMessage(new DaemonAgentMessageDTO(
+                    DeliveryFlowAgent::AGENT_TYPE,
+                    new SignalDTO(
+                        new SignalSource(SignalSource::WORKER),
+                        new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS),
+                        new SignalName($page),
+                        new WebSocketPageSubscribeSignalDTO($key, $page, $params),
+                    ),
+                ));
+            } elseif ($entry === 'resend_first_failure') {
+                $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['name' => 'updated']));
+                self::assertSame([], $this->browser->flushToSignalRouter());
+            } elseif ($entry === 'resend_owed_delete') {
+                $this->browser->record(SourceChange::dbDeleted('fixture', 'observed'));
+                self::assertSame([], $this->browser->flushToSignalRouter());
+            } elseif ($entry === 'resend_owed_move') {
+                $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['slug' => 'moved']));
+                self::assertSame([], $this->browser->flushToSignalRouter());
+            } else {
+                $this->browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['portion' => 'first']), []);
+                self::assertSame([], $this->browser->flushToSignalRouter());
+            }
+            $queueIndependent('independent_after', $other);
+
+            $signals = $this->drainWorkerSignals($worker, $daemon, $reader);
+            $actualFrames = [];
+            foreach ($signals as $signal) {
+                self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+                $actualFrames[] = [$signal->signalName->getName(), $signal->data->targetAcceptKey];
+                $payload = $signal->data->data;
+                if ($payload instanceof PageResponseSignalData) {
+                    self::assertSame($page, $payload->pageKey);
+                    self::assertSame([], $payload->payload->data);
+                } elseif ($payload instanceof PageSubscriptionErrorSignalData) {
+                    self::assertSame($page, $payload->page);
+                    self::assertSame($expectedErrorHttpCode, $payload->httpCode);
+                } elseif ($payload instanceof PageMovedSignalData) {
+                    self::assertSame($page, $payload->page);
+                    self::assertSame($page, $payload->targetPage);
+                    self::assertSame($movedParams, $payload->targetParams);
+                } elseif ($payload instanceof DeliveryCompleteSignalData) {
+                    self::assertSame($page, $payload->page);
+                    self::assertSame($key . ':1', $payload->deliveryId);
+                }
+            }
+
+            self::assertSame($expectedFrames, $actualFrames);
+            if ($expectedResendOutcome !== null) {
+                self::assertSame([$expectedResendOutcome], $outcomes);
+            }
+            self::assertSame($expectedDebt, Hilos::$sr->hasPageDeliveryFailure($key));
+
+            if ($entry === 'resend_first_failure') {
+                $queueIndependent('independent_before', $key);
+                $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['name' => 'updated-again']));
+                self::assertSame([], $this->browser->flushToSignalRouter());
+                $queueIndependent('independent_after', $other);
+
+                $repeatFrames = array_map(
+                    static fn (SignalDTO $signal): array => [$signal->signalName->getName(), $signal->data->targetAcceptKey],
+                    $this->drainWorkerSignals($worker, $daemon, $reader),
+                );
+                self::assertSame(
+                    [['independent_before', $key], ['independent_during', $other], ['independent_after', $other]],
+                    $repeatFrames,
+                );
+                self::assertSame([PageResendOutcome::Failed, PageResendOutcome::Failed], $outcomes);
+                self::assertTrue(Hilos::$sr->hasPageDeliveryFailure($key));
+            }
+        } finally {
+            $daemon->close();
+            socket_close($reader);
             Hilos::$sr = $masterRouter;
         }
     }
@@ -9419,6 +9713,8 @@ final class DeliveryFlowBrowser extends BrowserContext
 {
     public ConnectionIdentity $identity;
     public bool $sendWholeOnFact = false;
+    public bool $accessDependsOnIdentity = false;
+    public bool $reportsMoveOnRecovery = false;
     /** @var ?Closure(string): void */
     public ?Closure $duringAccess = null;
 
@@ -9427,10 +9723,20 @@ final class DeliveryFlowBrowser extends BrowserContext
         return $this->sendWholeOnFact && $page === DeliveryFlowPage::PAGE && $change->sourceKey === 'fixture';
     }
 
+    protected function reportsMoveOnPageRecovery(string $page): bool
+    {
+        return $this->reportsMoveOnRecovery;
+    }
+
     public function __construct()
     {
         parent::__construct();
         $this->identity = ConnectionIdentity::resolved(null);
+    }
+
+    public function pageAccessDependsOnIdentity(string $page): bool
+    {
+        return $this->accessDependsOnIdentity || parent::pageAccessDependsOnIdentity($page);
     }
 
     public function assertSubscriptionAccess(string $page, string $acceptKey, PageRouteParams $params): void

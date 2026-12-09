@@ -86,6 +86,7 @@ use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use WeakReference;
+use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketAcceptKeySignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
@@ -261,6 +262,9 @@ class SignalRouter
 
     /** @var ?PageHandoffIdentity Certified identity expected by the current handoff */
     private ?PageHandoffIdentity $pageAnswerIdentity = null;
+
+    /** Active worker-local page answer attempt binding companion and main frames to one outcome. */
+    private ?PageAnswerAttempt $pageAnswerAttempt = null;
 
     /** Worker envelope currently passing through the synchronous, overridable queueSignal hook. */
     private ?SignalDTO $incomingWorkerSignal = null;
@@ -630,9 +634,12 @@ class SignalRouter
         } else {
             $meta = $receivedMeta + $meta;
         }
+        $attempt = null;
+        $attemptOutcome = null;
         if ($signalType->getType() === SignalTypeConstants::WS_USER && $signalData instanceof WebSocketSignalData
             && $signalData->targetAcceptKey !== null) {
-            $fanOut = $this->pageFanOutAnswer($signalData->targetAcceptKey);
+            $isDeliveryComplete = $signalData->data instanceof DeliveryCompleteSignalData;
+            $fanOut = $isDeliveryComplete ? null : $this->pageFanOutAnswer($signalData->targetAcceptKey);
             if ($fanOut !== null) {
                 if (!$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
                     return;
@@ -668,6 +675,27 @@ class SignalRouter
                     $meta[WebSocketPageSubscribeSignalDTO::PAGE] = $tableRegistration->page;
                 }
             }
+            $activeAttempt = $this->pageAnswerAttempt;
+            if (!$isDeliveryComplete && $activeAttempt !== null && $activeAttempt->acceptKey === $signalData->targetAcceptKey) {
+                if ($answerPage !== null) {
+                    if ($activeAttempt->matchesPage($answerPage)) {
+                        $attempt = $activeAttempt;
+                        $attemptOutcome = match (true) {
+                            $signalData->data instanceof PageResponseSignalData => PageAnswerOutcome::Response,
+                            $signalData->data instanceof PageMovedSignalData => PageAnswerOutcome::Moved,
+                            default => PageAnswerOutcome::Error,
+                        };
+                        $attemptGuard = $activeAttempt->mainFrameGuard($attemptOutcome);
+                        $current = $current === null ? $attemptGuard : static fn (): bool => $attemptGuard() && $current();
+                    }
+                } else {
+                    if (!$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
+                        return;
+                    }
+                    $attemptGuard = $activeAttempt->companionFrameGuard();
+                    $current = $current === null ? $attemptGuard : static fn (): bool => $attemptGuard() && $current();
+                }
+            }
         }
         $signal = new SignalDTO(
             $signalSource,
@@ -687,6 +715,9 @@ class SignalRouter
             $localSend = $this->numberAgentSend($signal, $localSender, $localSendId);
         }
         $this->enqueueEnvelope($signal, $localSend, $current);
+        if ($attempt !== null && $attemptOutcome !== null) {
+            $attempt->acceptMainFrame($attemptOutcome);
+        }
     }
 
     /**
@@ -825,18 +856,39 @@ class SignalRouter
         $previousIdentity = $this->pageAnswerIdentity;
         $previousContext = $this->pageAnswerContext;
         $previousEffects = $this->pageAnswerEffects;
+        $previousAttempt = $this->pageAnswerAttempt;
         $this->pageAnswerEffects = [];
         $this->pageAnswerAuthority = $authority;
         $this->pageAnswerIdentity = $identity;
         $this->pageAnswerContext = $authority instanceof PageSubscriptionContext
             ? $authority : new PageSubscriptionContext($this, $authority->acceptKey, $this->pageSubscription($authority->acceptKey));
+        $authorityPage = $authority instanceof WebSocketPageSubscribeSignalDTO
+            ? $authority->page
+            : $authority->subscription?->page;
+        $attempt = new PageAnswerAttempt(
+            $authority->acceptKey,
+            $authorityPage,
+            $this->buildAttemptAddressGuard($authority, $identity),
+        );
+        $this->pageAnswerAttempt = $attempt;
         try {
-            return $answer();
+            $result = $answer();
+            if (!$this->isPageAnswerCurrent($authority->acceptKey)) {
+                $attempt->cancel();
+            }
+
+            return $result;
+        } catch (Throwable $e) {
+            if (!$this->isPageAnswerCurrent($authority->acceptKey)) {
+                $attempt->cancel();
+            }
+            throw $e;
         } finally {
             $this->pageAnswerAuthority = $previous;
             $this->pageAnswerIdentity = $previousIdentity;
             $this->pageAnswerContext = $previousContext;
             $this->pageAnswerEffects = $previousEffects;
+            $this->pageAnswerAttempt = $previousAttempt;
         }
     }
 
@@ -861,17 +913,119 @@ class SignalRouter
             };
             try {
                 $outcome = $answer();
-                if (!$this->isPageAnswerCurrent($authority->acceptKey)) {
+                if (!$this->isPageAnswerCurrent($authority->acceptKey) || $outcome === PageResendOutcome::Unserved) {
+                    $this->pageAnswerAttempt?->cancel();
+
                     return PageResendOutcome::Unserved;
                 }
-                $accepted = $outcome !== PageResendOutcome::Unserved;
+                $accepted = true;
 
                 return $outcome;
+            } catch (Throwable $e) {
+                $this->pageAnswerAttempt?->cancel();
+                throw $e;
             } finally {
                 $this->pageFanOutAnswerContext = $previous;
                 $this->pageFanOutQueueGuard = $previousGuard;
             }
         }, $identity);
+    }
+
+    /**
+     * Runs one page answer handler inside the active unclaimed attempt for the same target,
+     * or starts a new attempt bound to this call, router, page, and connection.
+     *
+     * @template T
+     * @param string $acceptKey Connection addressed by this page attempt
+     * @param string $page Page key being assembled
+     * @param Closure(): T $answer Synchronous page handler
+     * @param ?WebSocketPageSubscribeSignalDTO $request Original subscribe frame when no mirror authority is active
+     * @return T Result of the page handler
+     */
+    public function withPageAnswerFrame(
+        string $acceptKey,
+        string $page,
+        Closure $answer,
+        ?WebSocketPageSubscribeSignalDTO $request = null,
+    ): mixed {
+        $active = $this->pageAnswerAttempt;
+        if ($active !== null && !$active->isClaimed() && $active->acceptKey === $acceptKey && $active->matchesPage($page)) {
+            $active->claim($page);
+            $result = $answer();
+            if ($result === PageResendOutcome::Unserved || !$this->isPageAnswerCurrent($acceptKey)) {
+                $active->cancel();
+            }
+
+            return $result;
+        }
+
+        $subscription = $this->pageSubscription($acceptKey);
+        $authority = $subscription !== null && $subscription->page === $page && $request?->deliveryId === null
+            ? new PageSubscriptionContext($this, $acceptKey, $subscription)
+            : ($request ?? new PageSubscriptionContext($this, $acceptKey, $subscription));
+
+        return $this->withPageAnswerAuthority($authority, function () use ($acceptKey, $page, $answer): mixed {
+            $attempt = $this->pageAnswerAttempt;
+            $attempt?->claim($page);
+            $result = $answer();
+            if ($result === PageResendOutcome::Unserved || !$this->isPageAnswerCurrent($acceptKey)) {
+                $attempt?->cancel();
+            }
+
+            return $result;
+        });
+    }
+
+    /**
+     * @param string $acceptKey Connection addressed by the active page attempt
+     * @param string $page Page key being assembled
+     * @return bool Whether this attempt already had a full page_response accepted into FIFO
+     */
+    public function hasAcceptedPageResponse(string $acceptKey, string $page): bool
+    {
+        $attempt = $this->pageAnswerAttempt;
+
+        return $attempt !== null
+            && $attempt->acceptKey === $acceptKey
+            && $attempt->matchesPage($page)
+            && $attempt->hasAcceptedResponse();
+    }
+
+    /**
+     * @param WebSocketPageSubscribeSignalDTO|PageSubscriptionContext $authority Original request or live mirror
+     * @param ?PageHandoffIdentity $identity Certified identity when answering an owner handoff
+     * @return Closure(): bool Queue-time address check bound to the original routing incarnation
+     */
+    private function buildAttemptAddressGuard(
+        WebSocketPageSubscribeSignalDTO|PageSubscriptionContext $authority,
+        ?PageHandoffIdentity $identity,
+    ): Closure {
+        $router = WeakReference::create($this);
+        $acceptKey = $authority->acceptKey;
+        $original = $authority instanceof PageSubscriptionContext ? $authority->subscription : null;
+
+        return static function () use ($router, $acceptKey, $original, $identity): bool {
+            $owner = $router->get();
+            if ($owner === null || Hilos::$sr !== $owner) {
+                return false;
+            }
+            $current = $owner->pageSubscription($acceptKey);
+            if ($original === null) {
+                if ($current !== null && !$current->admitsPageAnswer($acceptKey)) {
+                    return false;
+                }
+            } elseif (
+                $current === null
+                || (!$original->isSameRegistration($current)
+                    && !$original->isSameServingRegistration($current)
+                    && !$original->isSamePageReturnRegistration($current))
+                || !$current->admitsPageAnswer($acceptKey)
+            ) {
+                return false;
+            }
+
+            return $identity === null || $identity == PageHandoffIdentity::current($acceptKey);
+        };
     }
 
     /**

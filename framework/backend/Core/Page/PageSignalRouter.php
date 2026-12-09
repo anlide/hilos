@@ -340,13 +340,8 @@ class PageSignalRouter
             reportMove: $router?->pageFanOutAnswer($acceptKey)?->reportMove === true,
         );
 
-        // The answer pays the debt before after-response hooks run. A hook throwing after it
-        // cannot turn a delivered full answer into a failed silent probe.
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return PageResendOutcome::Unserved;
-        }
-        if ($owed && $router?->hasPageDeliveryFailure($acceptKey) === false) {
-            return PageResendOutcome::Answered;
         }
 
         return $outcome;
@@ -397,49 +392,53 @@ class PageSignalRouter
             return PageResendOutcome::Unserved;
         }
 
-        $fanOut = $router->pageFanOutAnswer($acceptKey);
-        $pageInstance = $this->resolvePage($page, false);
-        if ($pageInstance === null || ($fanOut !== null && !$router->isPageAnswerCurrent($acceptKey))) {
-            return PageResendOutcome::Unserved;
-        }
-
-        $missing = new PageResourceNotFoundException();
-        $httpCode = $missing->httpCode;
-        $errorCode = $missing->errorCode;
-        $transitionMessage = PageErrorMessages::RESOURCE_DELETED_MESSAGE;
-        try {
-            $this->assertAnswerAccess($pageInstance, $page, $acceptKey, new PageRouteParams($subscription->params));
-        } catch (PageSubscriptionException $refusal) {
-            // Rights and the freeze outrank the row. Their 401, 403 and 503 go out as
-            // that ordinary status. Every other verdict of these guards is the deletion.
-            if (
-                $refusal->httpCode === HttpConstants::HTTP_UNAUTHORIZED
-                || $refusal->httpCode === HttpConstants::HTTP_FORBIDDEN
-                || $refusal->httpCode === HttpConstants::HTTP_SERVICE_UNAVAILABLE
-            ) {
-                $httpCode = $refusal->httpCode;
-                $errorCode = $refusal->errorCode;
-                $transitionMessage = null;
+        return $router->withPageAnswerFrame($acceptKey, $page, function () use ($router, $subscription, $page, $acceptKey): PageResendOutcome {
+            $pageInstance = $this->resolvePage($page, false);
+            if ($pageInstance === null || !$router->isPageAnswerCurrent($acceptKey)) {
+                return PageResendOutcome::Unserved;
             }
-        }
 
-        if ($fanOut !== null && !$router->isPageAnswerCurrent($acceptKey)) {
-            return PageResendOutcome::Unserved;
-        }
-        $this->releaseUnservedConnection($pageInstance, $acceptKey);
-        if ($fanOut !== null && !$router->isPageAnswerCurrent($acceptKey)) {
-            return PageResendOutcome::Unserved;
-        }
-        $this->sendSubscriptionError(
-            $pageInstance->getAgent()->getAgentSignalSource(),
-            $page,
-            $acceptKey,
-            $httpCode,
-            $errorCode,
-            $transitionMessage,
-        );
+            $missing = new PageResourceNotFoundException();
+            $httpCode = $missing->httpCode;
+            $errorCode = $missing->errorCode;
+            $transitionMessage = PageErrorMessages::RESOURCE_DELETED_MESSAGE;
+            try {
+                $this->assertAnswerAccess($pageInstance, $page, $acceptKey, new PageRouteParams($subscription->params));
+            } catch (PageSubscriptionException $refusal) {
+                // Rights and the freeze outrank the row. Their 401, 403 and 503 go out as
+                // that ordinary status. Every other verdict of these guards is the deletion.
+                if (
+                    $refusal->httpCode === HttpConstants::HTTP_UNAUTHORIZED
+                    || $refusal->httpCode === HttpConstants::HTTP_FORBIDDEN
+                    || $refusal->httpCode === HttpConstants::HTTP_SERVICE_UNAVAILABLE
+                ) {
+                    $httpCode = $refusal->httpCode;
+                    $errorCode = $refusal->errorCode;
+                    $transitionMessage = null;
+                }
+            }
 
-        return PageResendOutcome::Refused;
+            if (!$router->isPageAnswerCurrent($acceptKey)) {
+                return PageResendOutcome::Unserved;
+            }
+            $this->releaseUnservedConnection($pageInstance, $acceptKey);
+            if (!$router->isPageAnswerCurrent($acceptKey)) {
+                return PageResendOutcome::Unserved;
+            }
+            $this->sendSubscriptionError(
+                $pageInstance->getAgent()->getAgentSignalSource(),
+                $page,
+                $acceptKey,
+                $httpCode,
+                $errorCode,
+                $transitionMessage,
+            );
+            if (!$router->isPageAnswerCurrent($acceptKey)) {
+                return PageResendOutcome::Unserved;
+            }
+
+            return PageResendOutcome::Refused;
+        });
     }
 
     /**
@@ -470,25 +469,34 @@ class PageSignalRouter
             return PageResendOutcome::Unserved;
         }
 
-        $pageInstance = $this->resolvePage($page, false);
-        if ($pageInstance === null || !$router->isPageAnswerCurrent($acceptKey)) {
-            return PageResendOutcome::Unserved;
-        }
-
-        $this->releaseUnservedConnection($pageInstance, $acceptKey);
-        if (!$router->isPageAnswerCurrent($acceptKey)) {
-            return PageResendOutcome::Unserved;
-        }
-        $this->sendPageMoved(
-            $pageInstance->getAgent()->getAgentSignalSource(),
-            $page,
+        return $router->withPageAnswerFrame(
             $acceptKey,
-            $subscription->params,
             $page,
-            $targetParams,
-        );
+            function () use ($router, $subscription, $page, $acceptKey, $targetParams): PageResendOutcome {
+                $pageInstance = $this->resolvePage($page, false);
+                if ($pageInstance === null || !$router->isPageAnswerCurrent($acceptKey)) {
+                    return PageResendOutcome::Unserved;
+                }
 
-        return PageResendOutcome::Refused;
+                $this->releaseUnservedConnection($pageInstance, $acceptKey);
+                if (!$router->isPageAnswerCurrent($acceptKey)) {
+                    return PageResendOutcome::Unserved;
+                }
+                $this->sendPageMoved(
+                    $pageInstance->getAgent()->getAgentSignalSource(),
+                    $page,
+                    $acceptKey,
+                    $subscription->params,
+                    $page,
+                    $targetParams,
+                );
+                if (!$router->isPageAnswerCurrent($acceptKey)) {
+                    return PageResendOutcome::Unserved;
+                }
+
+                return PageResendOutcome::Refused;
+            },
+        );
     }
 
     /**
@@ -568,161 +576,108 @@ class PageSignalRouter
                 return PageResendOutcome::Unserved;
             }
 
-            $pageInstance = $this->resolvePage($page, $reportFailure);
+            $execute = fn (): PageResendOutcome => $this->executePageSubscribeFrame(
+                $data,
+                $page,
+                $recordVisit,
+                $reportFailure,
+                $reportRefusal,
+                $reportMove,
+            );
+            if ($router === null) {
+                return $execute();
+            }
+
+            return $router->withPageAnswerFrame($data->acceptKey, $page, $execute, $data);
+        } finally {
+            $this->completePageDelivery($data->acceptKey, $page !== '' ? $page : $name, $data->deliveryId);
+        }
+    }
+
+    /**
+     * Executes one resolved page subscribe attempt inside its active answer scope.
+     *
+     * @param WebSocketPageSubscribeSignalDTO $data Signal data
+     * @param string $page Resolved non-empty page key
+     * @param bool $recordVisit Whether an accepted answer records a new page visit
+     * @param bool $reportFailure Whether a refusal or failure must be reported to the connection and log
+     * @param bool $reportRefusal Whether this deletion attempt may report its current domain refusal
+     * @param bool $reportMove Whether a source probe may report a verified move and end the previous address
+     * @return PageResendOutcome Whether the page was answered, moved, refused, failed, or unserved
+     * @throws InvalidArgumentException When the subscription-error or page-moved signal cannot be named
+     */
+    private function executePageSubscribeFrame(
+        WebSocketPageSubscribeSignalDTO $data,
+        string $page,
+        bool $recordVisit,
+        bool $reportFailure,
+        bool $reportRefusal,
+        bool $reportMove,
+    ): PageResendOutcome {
+        $router = Hilos::$sr;
+        $pageInstance = $this->resolvePage($page, $reportFailure);
+        if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+            return PageResendOutcome::Unserved;
+        }
+        if ($pageInstance === null) {
+            if (!$reportFailure) {
+                return PageResendOutcome::Refused;
+            }
+            $this->sendSubscriptionError(
+                $this->pageFactory->getAgent()->getAgentSignalSource(),
+                $page,
+                $data->acceptKey,
+                HttpConstants::HTTP_NOT_FOUND,
+                PageErrorCode::NOT_SERVED,
+            );
             if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
                 return PageResendOutcome::Unserved;
             }
-            if ($pageInstance === null) {
-                if (!$reportFailure) {
-                    return PageResendOutcome::Refused;
-                }
-                $this->sendSubscriptionError(
-                    $this->pageFactory->getAgent()->getAgentSignalSource(),
-                    $page,
-                    $data->acceptKey,
-                    HttpConstants::HTTP_NOT_FOUND,
-                    PageErrorCode::NOT_SERVED,
-                );
-                return PageResendOutcome::Refused;
+
+            return PageResendOutcome::Refused;
+        }
+
+        $current = $recordVisit ? null : Hilos::$sr?->pageSubscription($data->acceptKey);
+        $keepRecovery = $current?->page === $page
+            && ($current->params === $data->params || $current->stringParams() === $data->params);
+        try {
+            // The whole verdict is reached BEFORE onSubscribe — the declared access
+            // level, then the freeze, the route params and the page's browser guards.
+            // onSubscribe is where a page reads domain state and runs its own side
+            // effects, so a session that will be refused must not reach it at all: the
+            // work would be done for an answer that never ships. The denial lands in
+            // the PageSubscriptionException catch below, keeping the subscription alive
+            // for live-promotion after sign-in or an admin grant.
+            $params = new PageRouteParams($data->params);
+            // Held for the one reader that needs it and only until the answer is built: the
+            // windows this tab is holding decide which window each of the page's viewport
+            // tables answers with (HIL-642). Written before the guards rather than after,
+            // because a refusal has to clear it too, and the take does that.
+            Hilos::$sr?->reportTableWindows($data->acceptKey, $data->tableWindows);
+            $this->assertAnswerAccess($pageInstance, $page, $data->acceptKey, $params);
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            $pageInstance->onSubscribe($data->acceptKey, $params);
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            if ($router !== null && !$router->hasAcceptedPageResponse($data->acceptKey, $page)) {
+                return PageResendOutcome::Unserved;
+            }
+            if ($recordVisit) {
+                $this->recordPersonEvent($data->acceptKey, AnalyticsPersonEvent::PAGE_OPEN, page: $page, params: $params->toArray());
             }
 
-            $current = $recordVisit ? null : Hilos::$sr?->pageSubscription($data->acceptKey);
-            $keepRecovery = $current?->page === $page
-                && ($current->params === $data->params || $current->stringParams() === $data->params);
-            try {
-                // The whole verdict is reached BEFORE onSubscribe — the declared access
-                // level, then the freeze, the route params and the page's browser guards.
-                // onSubscribe is where a page reads domain state and runs its own side
-                // effects, so a session that will be refused must not reach it at all: the
-                // work would be done for an answer that never ships. The denial lands in
-                // the PageSubscriptionException catch below, keeping the subscription alive
-                // for live-promotion after sign-in or an admin grant.
-                $params = new PageRouteParams($data->params);
-                // Held for the one reader that needs it and only until the answer is built: the
-                // windows this tab is holding decide which window each of the page's viewport
-                // tables answers with (HIL-642). Written before the guards rather than after,
-                // because a refusal has to clear it too, and the take does that.
-                Hilos::$sr?->reportTableWindows($data->acceptKey, $data->tableWindows);
-                $this->assertAnswerAccess($pageInstance, $page, $data->acceptKey, $params);
-                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                    return PageResendOutcome::Unserved;
-                }
-                $pageInstance->onSubscribe($data->acceptKey, $params);
-                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                    return PageResendOutcome::Unserved;
-                }
-                if ($recordVisit) {
-                    $this->recordPersonEvent($data->acceptKey, AnalyticsPersonEvent::PAGE_OPEN, page: $page, params: $params->toArray());
-                }
-
+            return PageResendOutcome::Answered;
+        } catch (PageSubscriptionException $e) {
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            if (!$reportFailure && $router?->hasAcceptedPageResponse($data->acceptKey, $page) === true) {
                 return PageResendOutcome::Answered;
-            } catch (PageSubscriptionException $e) {
-                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                    return PageResendOutcome::Unserved;
-                }
-                if ($e->httpCode === HttpConstants::HTTP_INTERNAL_ERROR) {
-                    $this->releaseUnservedConnection($pageInstance, $data->acceptKey, $keepRecovery);
-                    if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                        return PageResendOutcome::Unserved;
-                    }
-                    if (!$reportFailure) {
-                        return PageResendOutcome::Failed;
-                    }
-                    Logger::error(
-                        "Page subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
-                    );
-                    $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        $e->httpCode,
-                        $e->errorCode,
-                    );
-
-                    return PageResendOutcome::Failed;
-                }
-                if ($e instanceof PageMovedException && !$this->movesElsewhere($page, $data->params, $e)) {
-                    // A move that names no address or the very address it was judged at is a
-                    // broken declaration of the page, not a verdict: answered exactly as the node
-                    // being wrong about itself above, instead of a loop of subscriptions.
-                    $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
-                    if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                        return PageResendOutcome::Unserved;
-                    }
-                    if (!$reportFailure) {
-                        return PageResendOutcome::Failed;
-                    }
-                    $broken = new PageInternalErrorException("Page moved to a broken target {$e->targetPage}", $e);
-                    Logger::error(
-                        "Page subscription error: page={$page}, httpCode={$broken->httpCode}, error={$broken->errorCode}, "
-                        . "message={$broken->getMessage()}",
-                    );
-                    $this->sendSubscriptionError(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        $broken->httpCode,
-                        $broken->errorCode,
-                    );
-
-                    return PageResendOutcome::Failed;
-                }
-                if (!$reportFailure && $reportRefusal && Hilos::$sr?->hasPageDeliveryFailure($data->acceptKey) === false) {
-                    return PageResendOutcome::Answered;
-                }
-                $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
-                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                    return PageResendOutcome::Unserved;
-                }
-                if (!$reportFailure && !$reportRefusal && !($reportMove && $e instanceof PageMovedException)) {
-                    return PageResendOutcome::Refused;
-                }
-                if ($e instanceof PageMovedException) {
-                    // Not a refusal: the browser follows the frame to the new address, and its
-                    // next page_subscribe goes through the whole verdict there. The registration
-                    // stays until then, and no page debt is set.
-                    if ($reportFailure) {
-                        Logger::info("Page moved: page={$page}, target={$e->targetPage}");
-                    }
-                    $this->sendPageMoved(
-                        $pageInstance->getAgent()->getAgentSignalSource(),
-                        $page,
-                        $data->acceptKey,
-                        $data->params,
-                        $e->targetPage,
-                        $e->targetParams,
-                    );
-
-                    return $reportMove ? PageResendOutcome::Moved : PageResendOutcome::Refused;
-                }
-                // The subscription registration is intentionally KEPT alive, not torn down.
-                // What stays alive is that registration, not what the page held for the
-                // connection: that is released before this frame
-                // ({@see AbstractPage::onUnsubscribe()}). A guard failure is a transient
-                // state, not a dead end: if the missing resource later appears (e.g. user
-                // #10 is created while a client sits on its 404 page) or access is later
-                // granted, the guard starts passing and the live fan-out promotes the error
-                // page into the real page with no re-subscribe — the Hilos live-promotion
-                // model. Because the subscription stays registered, the browser delivery
-                // paths must re-check the guard on every fan-out (not rely on the
-                // subscription being absent): a guard-failed subscription receives nothing
-                // WHILE the guard fails, yet resumes the instant it passes.
-                if ($reportFailure) {
-                    Logger::info("Page subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}");
-                }
-                $this->sendSubscriptionError(
-                    $pageInstance->getAgent()->getAgentSignalSource(),
-                    $page,
-                    $data->acceptKey,
-                    $e->httpCode,
-                    $e->errorCode,
-                );
-
-                return PageResendOutcome::Refused;
-            } catch (Throwable $e) {
-                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
-                    return PageResendOutcome::Unserved;
-                }
+            }
+            if ($e->httpCode === HttpConstants::HTTP_INTERNAL_ERROR) {
                 $this->releaseUnservedConnection($pageInstance, $data->acceptKey, $keepRecovery);
                 if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
                     return PageResendOutcome::Unserved;
@@ -730,27 +685,141 @@ class PageSignalRouter
                 if (!$reportFailure) {
                     return PageResendOutcome::Failed;
                 }
-                Logger::error("Unexpected page subscription error: page={$page}, exception={$e->getMessage()}");
+                Logger::error(
+                    "Page subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}",
+                );
                 $this->sendSubscriptionError(
                     $pageInstance->getAgent()->getAgentSignalSource(),
                     $page,
                     $data->acceptKey,
-                    HttpConstants::HTTP_INTERNAL_ERROR,
-                    'internal_error',
+                    $e->httpCode,
+                    $e->errorCode,
                 );
+                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                    return PageResendOutcome::Unserved;
+                }
 
                 return PageResendOutcome::Failed;
-            } finally {
-                // The report does not outlive the frame it arrived in, whatever the verdict was:
-                // an answer takes it above, and a refusal drops it here. Left standing, it would
-                // still be there when this page is re-sent to the same connection later, and the
-                // window it names may by then be one the tab has moved on from.
-                if ($router?->isPageAnswerCurrent($data->acceptKey) !== false) {
-                    $router?->takeReportedTableWindows($data->acceptKey);
-                }
             }
+            if ($e instanceof PageMovedException && !$this->movesElsewhere($page, $data->params, $e)) {
+                // A move that names no address or the very address it was judged at is a
+                // broken declaration of the page, not a verdict: answered exactly as the node
+                // being wrong about itself above, instead of a loop of subscriptions.
+                $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
+                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                    return PageResendOutcome::Unserved;
+                }
+                if (!$reportFailure) {
+                    return PageResendOutcome::Failed;
+                }
+                $broken = new PageInternalErrorException("Page moved to a broken target {$e->targetPage}", $e);
+                Logger::error(
+                    "Page subscription error: page={$page}, httpCode={$broken->httpCode}, error={$broken->errorCode}, "
+                    . "message={$broken->getMessage()}",
+                );
+                $this->sendSubscriptionError(
+                    $pageInstance->getAgent()->getAgentSignalSource(),
+                    $page,
+                    $data->acceptKey,
+                    $broken->httpCode,
+                    $broken->errorCode,
+                );
+                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                    return PageResendOutcome::Unserved;
+                }
+
+                return PageResendOutcome::Failed;
+            }
+            $this->releaseUnservedConnection($pageInstance, $data->acceptKey);
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            if (!$reportFailure && !$reportRefusal && !($reportMove && $e instanceof PageMovedException)) {
+                return PageResendOutcome::Refused;
+            }
+            if ($e instanceof PageMovedException) {
+                // Not a refusal: the browser follows the frame to the new address, and its
+                // next page_subscribe goes through the whole verdict there. The registration
+                // stays until then, and no page debt is set.
+                if ($reportFailure) {
+                    Logger::info("Page moved: page={$page}, target={$e->targetPage}");
+                }
+                $this->sendPageMoved(
+                    $pageInstance->getAgent()->getAgentSignalSource(),
+                    $page,
+                    $data->acceptKey,
+                    $data->params,
+                    $e->targetPage,
+                    $e->targetParams,
+                );
+                if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                    return PageResendOutcome::Unserved;
+                }
+
+                return $reportMove ? PageResendOutcome::Moved : PageResendOutcome::Refused;
+            }
+            // The subscription registration is intentionally KEPT alive, not torn down.
+            // What stays alive is that registration, not what the page held for the
+            // connection: that is released before this frame
+            // ({@see AbstractPage::onUnsubscribe()}). A guard failure is a transient
+            // state, not a dead end: if the missing resource later appears (e.g. user
+            // #10 is created while a client sits on its 404 page) or access is later
+            // granted, the guard starts passing and the live fan-out promotes the error
+            // page into the real page with no re-subscribe — the Hilos live-promotion
+            // model. Because the subscription stays registered, the browser delivery
+            // paths must re-check the guard on every fan-out (not rely on the
+            // subscription being absent): a guard-failed subscription receives nothing
+            // WHILE the guard fails, yet resumes the instant it passes.
+            if ($reportFailure) {
+                Logger::info("Page subscription error: page={$page}, httpCode={$e->httpCode}, error={$e->errorCode}, message={$e->getMessage()}");
+            }
+            $this->sendSubscriptionError(
+                $pageInstance->getAgent()->getAgentSignalSource(),
+                $page,
+                $data->acceptKey,
+                $e->httpCode,
+                $e->errorCode,
+            );
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+
+            return PageResendOutcome::Refused;
+        } catch (Throwable $e) {
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            if (!$reportFailure && $router?->hasAcceptedPageResponse($data->acceptKey, $page) === true) {
+                return PageResendOutcome::Answered;
+            }
+            $this->releaseUnservedConnection($pageInstance, $data->acceptKey, $keepRecovery);
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+            if (!$reportFailure) {
+                return PageResendOutcome::Failed;
+            }
+            Logger::error("Unexpected page subscription error: page={$page}, exception={$e->getMessage()}");
+            $this->sendSubscriptionError(
+                $pageInstance->getAgent()->getAgentSignalSource(),
+                $page,
+                $data->acceptKey,
+                HttpConstants::HTTP_INTERNAL_ERROR,
+                'internal_error',
+            );
+            if ($router?->isPageAnswerCurrent($data->acceptKey) === false) {
+                return PageResendOutcome::Unserved;
+            }
+
+            return PageResendOutcome::Failed;
         } finally {
-            $this->completePageDelivery($data->acceptKey, $page !== '' ? $page : $name, $data->deliveryId);
+            // The report does not outlive the frame it arrived in, whatever the verdict was:
+            // an answer takes it above, and a refusal drops it here. Left standing, it would
+            // still be there when this page is re-sent to the same connection later, and the
+            // window it names may by then be one the tab has moved on from.
+            if ($router?->isPageAnswerCurrent($data->acceptKey) !== false) {
+                $router?->takeReportedTableWindows($data->acceptKey);
+            }
         }
     }
 
@@ -2991,7 +3060,6 @@ class PageSignalRouter
         ?string $transitionMessage = null,
     ): void {
         $router = Hilos::$sr;
-        $fanOut = $router->pageFanOutAnswer($acceptKey);
         $router->queueSignal(
             signalSource: $signalSource,
             signalType: new SignalType(SignalTypeConstants::WS_USER),
@@ -3006,7 +3074,7 @@ class PageSignalRouter
                 targetAcceptKey: $acceptKey,
             ),
         );
-        if ($httpCode !== HttpConstants::HTTP_UNAUTHORIZED && $fanOut?->isCurrent() !== false) {
+        if ($httpCode !== HttpConstants::HTTP_UNAUTHORIZED && $router->isPageAnswerCurrent($acceptKey)) {
             $router->markPageDeliveryFailure($acceptKey);
         }
     }
