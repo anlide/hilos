@@ -336,9 +336,17 @@ describe.each(cases)('Legal held $tableKey after access re-answer', (table) => {
         ])
 
         test.reconnect(!admin)
-        expect(test.frames.at(-1)).toMatchObject({
-          type: 'page_subscribe',
-          tableWindows: { [test.tableKey]: held },
+        const subscribe = test.frames.at(-1)
+        expect(subscribe).toMatchObject({ type: 'page_subscribe' })
+        expect(subscribe?.tableWindows).toEqual({
+          [test.tableKey]: {
+            filter: { document: 'terms', search: 'retention' },
+            sort: order,
+            limit: 25,
+            pageIndex: 2,
+            facets: held?.facets,
+            rendered: held?.rendered,
+          },
         })
         test.answer(table.rows, metadata)
         await nextTick()

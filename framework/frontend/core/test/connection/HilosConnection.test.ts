@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
@@ -1164,6 +1165,81 @@ describe('table viewport send', () => {
     stop()
     unbind()
     controller.dispose()
+    connection.close()
+  })
+
+  it('reports numbered and anchored windows in the reconnect subscription', () => {
+    const { connection } = createConnection({
+      projectSchemas: PAGE_SIGNAL_SCHEMAS,
+    })
+    const scopes = new ScopeManager()
+    const pages = bindPageScope(connection, scopes)
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+    pages.subscribe('p', { id: '42' })
+    pages.releaseOnSession()
+
+    const bindWindow = (tableKey: string) => {
+      const controller = new TableViewportController({
+        resolve: (row) => row,
+        sendViewport: (descriptor) =>
+          connection.sendTableViewport('p', tableKey, descriptor),
+        frame: { columns: [] },
+      })
+      const unbind = bindTableViewport(
+        connection,
+        scopes,
+        { page: 'p', tableKey },
+        controller,
+      )
+      return { controller, unbind }
+    }
+    const numbered = bindWindow('numbered')
+    const anchored = bindWindow('anchored')
+    const window = {
+      filter: {},
+      rows: [{ rowKey: 'first', slots: {} }],
+      totalCount: 3,
+      totalExact: true,
+      limit: 1,
+      sort: [{ field: 'id', direction: 'asc' }],
+      firstAnchor: { id: 1 },
+      lastAnchor: { id: 1 },
+    }
+    socket.message(
+      JSON.stringify({
+        type: 'page_response',
+        data: {
+          page: 'p',
+          payload: { windows: { numbered: window, anchored: window } },
+        },
+      }),
+    )
+    numbered.controller.setPage(2)
+    anchored.controller.nextPage()
+
+    socket.drop()
+    vi.advanceTimersByTime(1000)
+    const reconnected = MockWebSocket.last
+    expect(reconnected).not.toBe(socket)
+    reconnected.open()
+    pages.releaseOnSession()
+
+    const expected = JSON.parse(
+      readFileSync(
+        new URL('./fixtures/page-subscribe-windows.json', import.meta.url),
+        'utf8',
+      ),
+    )
+    expect(reconnected.sent).toHaveLength(1)
+    expect(JSON.parse(reconnected.sent[0] as string)).toStrictEqual(expected)
+
+    for (const { controller, unbind } of [numbered, anchored]) {
+      unbind()
+      controller.dispose()
+    }
+    pages.unsubscribe()
     connection.close()
   })
 

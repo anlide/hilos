@@ -840,7 +840,6 @@ describe('document tab table lifecycle', () => {
               limit: 25,
               anchor: null,
               anchorDirection: 'after',
-              pageIndex: null,
               rendered: departing.controller.descriptor()?.rendered,
             },
           },
@@ -873,7 +872,14 @@ describe('document tab table lifecycle', () => {
           ])
           h.pages.subscribe(test.page, { documentKey: 'terms' })
           expect(h.frames.at(-1)?.tableWindows).toEqual({
-            [test.table]: mounted.controller.descriptor(),
+            [test.table]: {
+              filter: { document: 'terms' },
+              sort: [{ field: test.field, direction: test.direction }],
+              limit: 25,
+              anchor: null,
+              anchorDirection: 'after',
+              rendered: mounted.controller.descriptor()?.rendered,
+            },
           })
         } finally {
           mounted.dispose()
@@ -923,23 +929,37 @@ describe('document tab table lifecycle', () => {
         h.connection.connect()
         h.emit('open')
         h.pages.releaseOnSession()
+        const openingReport = {
+          filter: { document: 'terms' },
+          sort: [{ field: test.field, direction: test.direction }],
+          limit: 25,
+          anchor: null,
+          anchorDirection: 'after',
+          rendered: departing.controller.descriptor(true)?.rendered,
+        }
         expect(h.frames.at(-1)?.tableWindows).toEqual({
-          [test.table]: departing.controller.descriptor(),
+          [test.table]: {
+            filter: { document: 'terms' },
+            sort: [{ field: test.field, direction: test.direction }],
+            limit: 25,
+            pageIndex: 2,
+            rendered: departing.controller.descriptor()?.rendered,
+          },
         })
         h.navigate(test.page, { documentKey: 'terms' })
-        const reports = h.frames.at(-1)?.tableWindows as Record<
-          string,
-          TableViewportDescriptor
-        >
-        expect(reports[test.table]?.pageIndex).toBeNull()
-        expect(reports[test.table]?.anchor).toBeNull()
+        expect(h.frames.at(-1)?.tableWindows).toEqual({
+          [test.table]: openingReport,
+        })
         departing.dispose()
         h.project(opening)
         const mounted = test.create(h.context, createSignal('terms'))
         const before = h.frames.length
         mounted.start()
         try {
-          expect(mounted.controller.descriptor()).toEqual(reports[test.table])
+          expect(mounted.controller.descriptor()).toEqual({
+            ...openingReport,
+            pageIndex: null,
+          })
           expect(mounted.controller.frame.footer.get()).toMatchObject({
             totalCount: 101,
             page: 0,
@@ -1053,10 +1073,18 @@ describe('document tab table lifecycle', () => {
       h.connection.connect()
       h.emit('open')
       h.pages.releaseOnSession()
+      const held = departing.controller.descriptor()
       expect(h.frames.at(-1)?.tableWindows).toEqual({
-        [test.table]: departing.controller.descriptor(),
+        [test.table]: {
+          filter: { document: 'terms', revision: 'current', search: 'current' },
+          sort: held?.sort,
+          limit: 25,
+          anchor: null,
+          anchorDirection: 'after',
+          rendered: held?.rendered,
+        },
       })
-      expect(departing.controller.descriptor()?.filter).toEqual({
+      expect(held?.filter).toEqual({
         document: 'terms',
         revision: 'current',
         search: 'current',
@@ -1236,7 +1264,14 @@ describe('document tab table lifecycle', () => {
         expect(h.actions).toEqual([])
         h.pages.subscribe(test.page, { documentKey: 'terms' })
         expect(h.frames.at(-1)?.tableWindows).toEqual({
-          [test.table]: mounted.controller.descriptor(),
+          [test.table]: {
+            filter: { document: 'terms' },
+            sort: [{ field: test.field, direction: test.direction }],
+            limit: 25,
+            anchor: null,
+            anchorDirection: 'after',
+            rendered: mounted.controller.descriptor()?.rendered,
+          },
         })
       } finally {
         mounted?.dispose()

@@ -251,13 +251,23 @@ describe('moderation kind detail', () => {
     expect(detail.row.get()).toBeNull()
     expect(registered).toHaveBeenCalledTimes(1)
     expect(unregistered).not.toHaveBeenCalled()
+    const opening = detail.controller.descriptor(true)
     expect(
       sent.filter((frame) => frame.type === 'page_subscribe').at(-1),
     ).toEqual({
       type: 'page_subscribe',
       page: PAGE,
       params: { kind: 'second' },
-      tableWindows: { [TABLE]: detail.controller.descriptor(true) },
+      tableWindows: {
+        [TABLE]: {
+          filter: opening?.filter,
+          sort: null,
+          limit: 1,
+          anchor: null,
+          anchorDirection: 'after',
+          rendered: opening?.rendered,
+        },
+      },
     })
     answer('first')
     expect(detail.row.get()).toBeNull()
@@ -397,7 +407,16 @@ describe('moderation kind detail', () => {
       type: 'page_subscribe',
       page: PAGE,
       params: { kind: 'first' },
-      tableWindows: { [TABLE]: detail.controller.descriptor() },
+      tableWindows: {
+        [TABLE]: {
+          filter: { kind: 'first' },
+          sort: null,
+          limit: 1,
+          anchor: null,
+          anchorDirection: 'after',
+          rendered: detail.controller.descriptor()?.rendered,
+        },
+      },
     })
     answer('first', { model: 'reconnected-model', ownRuleCount: 2 })
     expect(detail.row.get()?.model).toBe('reconnected-model')

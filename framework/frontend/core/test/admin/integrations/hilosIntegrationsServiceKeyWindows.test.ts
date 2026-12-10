@@ -657,8 +657,16 @@ describe('Service key windows', () => {
 
       backend.context.connection.close()
       backend.connect()
-      expect(backend.subscriptions().at(-1)?.tableWindows).toMatchObject({
-        [tableKey]: reported,
+      expect(backend.subscriptions().at(-1)?.tableWindows).toEqual({
+        [tableKey]: {
+          filter: reported?.filter,
+          sort: reported?.sort,
+          limit: reported?.limit,
+          facets: reported?.facets,
+          rendered: reported?.rendered,
+          anchor: changed === 'anchor' ? boundary : null,
+          anchorDirection: 'after',
+        },
       })
       const asks = backend.viewports().length
       const next = prepareTable(backend)
@@ -796,8 +804,17 @@ describe('Service key windows', () => {
         page: serviceKeysPage,
         params: {},
       })
-      expect(backend.subscriptions().at(-1)?.tableWindows).toMatchObject({
-        [INTEGRATIONS_SERVICE_KEYS_TABLE]: controller.descriptor(),
+      const reported = controller.descriptor()
+      expect(backend.subscriptions().at(-1)?.tableWindows).toEqual({
+        [INTEGRATIONS_SERVICE_KEYS_TABLE]: {
+          filter: reported?.filter,
+          sort: reported?.sort,
+          limit: reported?.limit,
+          facets: reported?.facets,
+          rendered: reported?.rendered,
+          anchor: null,
+          anchorDirection: 'after',
+        },
       })
       const previousAsks = backend.viewports().length
       table.dispose()

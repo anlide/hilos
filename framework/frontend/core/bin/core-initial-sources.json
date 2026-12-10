@@ -210,6 +210,7 @@
   "src/table/tableView.ts",
   "src/table/tableViewPreference.ts",
   "src/table/tableWindowApplication.ts",
+  "src/table/tableWindowWireAddress.ts",
   "src/table/tableViewportGeometry.ts",
   "src/theme/themeBrowser.ts",
   "src/theme/themeChoice.ts",

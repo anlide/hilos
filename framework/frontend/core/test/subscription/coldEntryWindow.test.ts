@@ -213,7 +213,16 @@ describe('the cold entry of a table', () => {
         type: 'page_subscribe',
         page: PAGE,
         params: {},
-        tableWindows: { [TABLE]: controller.descriptor(true) },
+        tableWindows: {
+          [TABLE]: {
+            filter: {},
+            sort: [{ field: 'key', direction: 'asc' }],
+            limit: 10,
+            anchor: null,
+            anchorDirection: 'after',
+            rendered: controller.descriptor(true)?.rendered,
+          },
+        },
       })
       expect(controller.descriptor()?.filter).toEqual({ search: 'kept' })
       unbind()

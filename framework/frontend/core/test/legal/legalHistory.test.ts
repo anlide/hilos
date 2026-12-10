@@ -459,19 +459,21 @@ describe.each(['terms', 'privacy'] as const)(
       socket.emit('open')
       socket.message('handshake', { build: 'test' })
       w.pages.releaseOnSession()
-      expect(
-        socket.frames().find((frame) => frame.type === 'page_subscribe'),
-      ).toMatchObject({
+      const subscribe = socket
+        .frames()
+        .find((frame) => frame.type === 'page_subscribe')
+      expect(subscribe).toMatchObject({
         page: w.page,
         tableWindows: {
           [w.tableKey]: {
-            pageIndex: null,
             anchor: { rowKey: first.revisionId },
             anchorDirection: 'after',
             limit: 25,
           },
         },
       })
+      const reports = subscribe?.tableWindows as Record<string, unknown>
+      expect(reports[w.tableKey]).not.toHaveProperty('pageIndex')
       w.answer(w.agreement, true, w.page, [w.text.revisions[0]!], socket)
       expect(w.history.controller.rows.get()).toHaveLength(1)
       expect(w.history.document.get()).toEqual(w.text)

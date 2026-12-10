@@ -20,8 +20,13 @@ import {
   type HilosPageCopyright,
 } from '../routing/pageCopyright.js'
 import {
+  FIELD_FACETS,
+  FIELD_FILTER,
+  FIELD_LIMIT,
   FIELD_PAGE,
   FIELD_PARAMS,
+  FIELD_RENDERED,
+  FIELD_SORT,
   FIELD_TABLE_WINDOWS,
   FIELD_TYPE,
   SIGNAL_TYPE_PAGE_SUBSCRIBE,
@@ -41,6 +46,7 @@ import {
   INTEGRATIONS_SERVICE_KEYS_TABLE,
   snapshotWindowDescriptor,
 } from '../table/tableWindowApplication.js'
+import { tableWindowWireAddress } from '../table/tableWindowWireAddress.js'
 import {
   PAGE_ERROR_NOT_SERVED,
   type PageSubscriptionError,
@@ -1020,10 +1026,28 @@ export class PageSubscription {
             : undefined,
         isOpening: isCurrent,
       }
-      if (sent) windows[INTEGRATIONS_SERVICE_KEYS_TABLE] = sent
     }
-    if (Object.keys(windows).length > 0) {
-      frame[FIELD_TABLE_WINDOWS] = windows
+    const entries = Object.entries(windows)
+    if (entries.length > 0) {
+      frame[FIELD_TABLE_WINDOWS] = Object.fromEntries(
+        entries.map(([tableKey, held]) => {
+          const descriptor =
+            tableKey === INTEGRATIONS_SERVICE_KEYS_TABLE
+              ? (serviceKeys?.reported ?? held)
+              : held
+          return [
+            tableKey,
+            {
+              [FIELD_FILTER]: descriptor.filter,
+              [FIELD_SORT]: descriptor.sort,
+              [FIELD_LIMIT]: descriptor.limit,
+              ...tableWindowWireAddress(descriptor),
+              [FIELD_FACETS]: descriptor.facets,
+              [FIELD_RENDERED]: descriptor.rendered,
+            },
+          ]
+        }),
+      )
     }
     const text = JSON.stringify(frame)
     if (!isCurrent()) return

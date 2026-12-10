@@ -310,6 +310,13 @@ function productMove(from: string, to: string, targetPage = 'product') {
   }
 }
 
+const numberedProductReport = {
+  limit: 20,
+  filter: { search: 'in stock' },
+  sort: null,
+  pageIndex: 2,
+}
+
 describe('bootHilos', () => {
   afterEach(() => {
     // The stack is the shared singleton every boot binds to.
@@ -1919,7 +1926,7 @@ describe('bootHilos', () => {
           type: 'page_subscribe',
           page: 'product',
           params: { slug },
-          tableWindows: { products: window },
+          tableWindows: { products: numberedProductReport },
         })
         expect(socket.sent).toHaveLength(3)
       } finally {
@@ -2141,7 +2148,10 @@ describe('bootHilos', () => {
           second.open()
           second.message(sessionAnswer(7, 'Asia/Tokyo'))
           expect(second.sent).toEqual([
-            { ...subscriptionA, tableWindows: { products: window } },
+            {
+              ...subscriptionA,
+              tableWindows: { products: numberedProductReport },
+            },
           ])
           expect(scopes.page()).toBe(scope)
         } else {
@@ -2152,7 +2162,10 @@ describe('bootHilos', () => {
           if (outcome === 'accept') {
             expect(first.sent).toEqual([
               subscriptionA,
-              { ...subscriptionB, tableWindows: { products: window } },
+              {
+                ...subscriptionB,
+                tableWindows: { products: numberedProductReport },
+              },
             ])
           }
         }
@@ -2293,7 +2306,10 @@ describe('bootHilos', () => {
         second.open()
         second.message(signedIn)
         expect(second.sent).toEqual([
-          { ...subscriptionA, tableWindows: { products: window } },
+          {
+            ...subscriptionA,
+            tableWindows: { products: numberedProductReport },
+          },
         ])
         second.message(productAnswer('a', false))
         expect(scopes.page()).toBe(scope)
@@ -2406,7 +2422,7 @@ describe('bootHilos', () => {
       second.open()
       second.message(grant)
       expect(second.sent).toEqual([
-        { ...subscriptionA, tableWindows: { products: window } },
+        { ...subscriptionA, tableWindows: { products: numberedProductReport } },
       ])
       expect(scopes.page()).toBe(waitingScope)
       expect(state.loading.get()).toBe(true)
@@ -3305,7 +3321,12 @@ describe('bootHilos', () => {
           params: { slug: 'a' },
         }
         const expected = { ...subscribeA, page, params: { slug } }
-        const withWindow = { ...expected, tableWindows: { products: window } }
+        const withWindow = {
+          ...expected,
+          tableWindows: {
+            products: { limit: 20, filter: {}, sort: null, pageIndex: 2 },
+          },
+        }
         expect(first.sent).toEqual(
           disconnect || action === 'rebind' || slug === 'a'
             ? [subscribeA]

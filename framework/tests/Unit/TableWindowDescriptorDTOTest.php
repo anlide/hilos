@@ -88,6 +88,33 @@ final class TableWindowDescriptorDTOTest extends TestCase
         $this->assertSame(1, $restored->tableWindows['settings']->pageIndex);
     }
 
+    /** The reconnect fixture also serves as the SDK's outbound frame expectation. */
+    public function testTheBrowserSubscribeFrameRestoresNumberedAndAnchoredWindows(): void
+    {
+        $frame = json_decode(
+            file_get_contents(dirname(__DIR__, 2) . '/frontend/core/test/connection/fixtures/page-subscribe-windows.json'),
+            associative: true,
+            flags: JSON_THROW_ON_ERROR,
+        );
+        $restored = WebSocketPageSubscribeSignalDTO::fromArray([
+            ...$frame,
+            WebSocketPageSubscribeSignalDTO::ACCEPT_KEY => 'ak-1',
+        ]);
+
+        $this->assertSame('p', $restored->page);
+        $this->assertSame(['id' => '42'], $restored->params);
+        $this->assertSame(['numbered', 'anchored'], array_keys($restored->tableWindows));
+
+        $numbered = $restored->tableWindows['numbered'];
+        $this->assertSame(2, $numbered->pageIndex);
+        $this->assertNull($numbered->anchor);
+
+        $anchored = $restored->tableWindows['anchored'];
+        $this->assertNull($anchored->pageIndex);
+        $this->assertSame(['id' => 1], $anchored->anchor?->toArray());
+        $this->assertSame(TableAnchorDirection::After, $anchored->anchorDirection);
+    }
+
     public function testASubscribeFrameThatReportsNoWindowCarriesNoKeyForThem(): void
     {
         $frame = new WebSocketPageSubscribeSignalDTO(acceptKey: 'ak-1', page: 'settings');

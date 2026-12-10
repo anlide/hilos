@@ -1,0 +1,22 @@
+{
+  "type": "page_subscribe",
+  "page": "p",
+  "params": { "id": "42" },
+  "tableWindows": {
+    "numbered": {
+      "filter": {},
+      "sort": [{ "field": "id", "direction": "asc" }],
+      "limit": 1,
+      "pageIndex": 2,
+      "rendered": []
+    },
+    "anchored": {
+      "filter": {},
+      "sort": [{ "field": "id", "direction": "asc" }],
+      "limit": 1,
+      "anchor": { "id": 1 },
+      "anchorDirection": "after",
+      "rendered": []
+    }
+  }
+}

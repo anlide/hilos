@@ -4,15 +4,12 @@
 // Authentication and authorization are separate machines and do not live here.
 import {
   FIELD_ACTION,
-  FIELD_ANCHOR,
-  FIELD_ANCHOR_DIRECTION,
   FIELD_DATA,
   FIELD_FACETS,
   FIELD_FILTER,
   FIELD_GROUP,
   FIELD_LIMIT,
   FIELD_PAGE,
-  FIELD_PAGE_INDEX,
   FIELD_RENDERED,
   FIELD_ROW_KEY,
   FIELD_REQUEST_ID,
@@ -72,6 +69,7 @@ import {
   snapshotWindowDescriptor,
   type TableWindowApplication,
 } from '../table/tableWindowApplication.js'
+import { tableWindowWireAddress } from '../table/tableWindowWireAddress.js'
 import {
   isSameProtectedModeStatus,
   PROTECTED_MODE_INACTIVE,
@@ -1310,15 +1308,10 @@ export class HilosConnection {
       [FIELD_PAGE]: page,
       [FIELD_TABLE_KEY]: tableKey,
       [FIELD_LIMIT]: descriptor.limit,
+      ...tableWindowWireAddress(descriptor),
     }
     if (descriptor.requestId !== undefined) {
       frame[FIELD_REQUEST_ID] = descriptor.requestId
-    }
-    if (descriptor.pageIndex === null) {
-      frame[FIELD_ANCHOR] = descriptor.anchor
-      frame[FIELD_ANCHOR_DIRECTION] = descriptor.anchorDirection
-    } else {
-      frame[FIELD_PAGE_INDEX] = descriptor.pageIndex
     }
     if (Object.keys(descriptor.filter).length > 0) {
       frame[FIELD_FILTER] = descriptor.filter

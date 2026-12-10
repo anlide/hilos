@@ -350,12 +350,20 @@ describe('moderation Rules', () => {
     })
     const requests = h.viewports().length
     h.reopen()
-    expect(
-      h.sent.filter((frame) => frame.type === 'page_subscribe').at(-1),
-    ).toMatchObject({
+    const subscribe = h.sent
+      .filter((frame) => frame.type === 'page_subscribe')
+      .at(-1)
+    expect(subscribe).toMatchObject({
       page: PAGE,
       params: { kind: 'first' },
-      tableWindows: { [TABLE]: held },
+    })
+    const windows = subscribe?.tableWindows as Record<string, unknown>
+    expect(windows[TABLE]).toEqual({
+      filter: { kind: 'first', search: 'retained' },
+      sort: [{ field: 'rule', direction: 'asc' }],
+      limit: 25,
+      pageIndex: 2,
+      rendered: ['rule', 'id', 'kind'],
     })
     expect(held).not.toHaveProperty('requestId')
     h.answer([], 0, {
@@ -425,12 +433,20 @@ describe('moderation Rules', () => {
     })
     const requests = h.viewports().length
     h.reopen()
-    expect(
-      h.sent.filter((frame) => frame.type === 'page_subscribe').at(-1),
-    ).toMatchObject({
+    const subscribe = h.sent
+      .filter((frame) => frame.type === 'page_subscribe')
+      .at(-1)
+    expect(subscribe).toMatchObject({
       page: PAGE,
       params: { kind: 'first' },
-      tableWindows: { [TABLE]: held },
+    })
+    const windows = subscribe?.tableWindows as Record<string, unknown>
+    expect(windows[TABLE]).toEqual({
+      filter: { kind: 'first', search: 'retained' },
+      sort: [{ field: 'id', direction: 'desc' }],
+      limit: 25,
+      pageIndex: 0,
+      rendered: ['rule', 'id', 'kind'],
     })
     h.answer(
       [

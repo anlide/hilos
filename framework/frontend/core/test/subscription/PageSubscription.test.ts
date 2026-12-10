@@ -646,7 +646,17 @@ describe('PageSubscription leader recovery', () => {
           type: 'page_subscribe',
           page: 'picture',
           params: { room: '42' },
-          tableWindows: connection.windows,
+          tableWindows: {
+            placement: {
+              filter: { query: 'current' },
+              sort: [{ field: 'name', direction: 'desc' }],
+              limit: 25,
+              rendered: ['name', 'state'],
+              ...(position === 'anchor'
+                ? { anchor: { name: 'last', id: 9 }, anchorDirection: 'before' }
+                : { pageIndex: 4 }),
+            },
+          },
         },
       ])
       expect(scopes.page()).toBe(scope)
@@ -877,18 +887,26 @@ describe('PageSubscription page moves', () => {
     })
     expect(descriptors).toHaveBeenCalledTimes(1)
     expect(descriptors).toHaveBeenCalledWith(false)
+    const subscription = {
+      type: 'page_subscribe',
+      page: 'product',
+      params: { slug: 'summer-meadow', prepared: 'yes' },
+      tableWindows: {
+        reviews: {
+          filter: { query: 'fresh' },
+          sort: [{ field: 'stars', direction: 'desc' }],
+          limit: 25,
+          pageIndex: 3,
+        },
+      },
+    }
     expect(connection.sent).toEqual([
       {
         type: 'page_subscribe',
         page: 'product',
         params: { slug: 'morning-meadow', prepared: 'yes' },
       },
-      {
-        type: 'page_subscribe',
-        page: 'product',
-        params: { slug: 'summer-meadow', prepared: 'yes' },
-        tableWindows: connection.windows,
-      },
+      subscription,
     ])
     expect(pages.pageKey()).toBe('product')
     expect(scopes.page()).toBe(scope)
@@ -921,12 +939,7 @@ describe('PageSubscription page moves', () => {
     connection.setState('connected')
     pages.releaseOnSession()
     expect(prepare).toHaveBeenCalledTimes(2)
-    expect(connection.sent.at(-1)).toEqual({
-      type: 'page_subscribe',
-      page: 'product',
-      params: { slug: 'summer-meadow', prepared: 'yes' },
-      tableWindows: connection.windows,
-    })
+    expect(connection.sent.at(-1)).toEqual(subscription)
   })
 
   it('keeps an opening waiting through the follow until the new address answers', () => {
@@ -1074,7 +1087,14 @@ describe('PageSubscription', () => {
       type: 'page_subscribe',
       page: 'other',
       params: {},
-      tableWindows: connection.windows,
+      tableWindows: {
+        settings: {
+          filter: {},
+          sort: [{ field: 'key', direction: 'asc' }],
+          limit: 25,
+          pageIndex: 2,
+        },
+      },
     })
   })
 
