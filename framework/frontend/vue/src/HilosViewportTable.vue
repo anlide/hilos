@@ -625,25 +625,25 @@ function onSelectPage(event: Event): void {
               </span>
             </th>
             <th scope="col" class="text-end text-nowrap">
-              <span
-                class="hilos-table-marks invisible"
-                aria-hidden="true"
-                inert
-              >
-                <i class="bi bi-snow"></i>
-                <span class="hilos-stack">
-                  <span
-                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                    ><i class="bi bi-arrows-move"></i> Will move</span
-                  >
-                  <span
-                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                    ><i class="bi bi-box-arrow-right"></i> Will leave</span
-                  >
-                </span>
+              <span class="hilos-table-marks">
+                <i class="bi bi-snow invisible" aria-hidden="true" inert></i>
+                <span
+                  class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                  aria-hidden="true"
+                  inert
+                  ><i class="bi bi-arrows-move"></i> Will move</span
+                >
+                <span
+                  class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                  aria-hidden="true"
+                  inert
+                  ><i class="bi bi-box-arrow-right"></i> Will leave</span
+                >
                 <span
                   v-if="detailFields.length > 0"
-                  class="btn btn-sm btn-outline-secondary"
+                  class="btn btn-sm btn-outline-secondary invisible"
+                  aria-hidden="true"
+                  inert
                   ><i class="bi bi-chevron-down"></i
                 ></span>
               </span>
@@ -820,85 +820,81 @@ function onSelectPage(event: Event): void {
                 v-if="!view.placeholder && view.row !== null"
                 class="text-end text-nowrap"
               >
-                <span class="hilos-stack">
+                <span class="hilos-table-marks">
+                  <i class="bi bi-snow invisible" aria-hidden="true" inert></i>
                   <span
-                    class="hilos-table-marks invisible"
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
                     aria-hidden="true"
                     inert
+                    ><i class="bi bi-arrows-move"></i> Will move</span
                   >
-                    <i class="bi bi-snow"></i>
-                    <span class="hilos-stack">
-                      <span
-                        class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                        ><i class="bi bi-arrows-move"></i> Will move</span
-                      >
-                      <span
-                        class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                        ><i class="bi bi-box-arrow-right"></i> Will leave</span
-                      >
-                    </span>
-                    <span
-                      v-if="detailFields.length > 0"
-                      class="btn btn-sm btn-outline-secondary"
-                      ><i class="bi bi-chevron-down"></i
-                    ></span>
+                  <span
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                    aria-hidden="true"
+                    inert
+                    ><i class="bi bi-box-arrow-right"></i> Will leave</span
+                  >
+                  <span
+                    v-if="detailFields.length > 0"
+                    class="btn btn-sm btn-outline-secondary invisible"
+                    aria-hidden="true"
+                    inert
+                    ><i class="bi bi-chevron-down"></i
+                  ></span>
+                  <!-- The freshness mark comes first and the waiting badge after
+              it: a row can both wait and stand on values that are behind, and
+              neither statement stands in for the other. -->
+                  <template v-if="view.staleSources.length > 0">
+                    <i
+                      class="bi bi-snow"
+                      :data-id="`hilos-table-stale-row-${view.rowKey}`"
+                      aria-hidden="true"
+                    ></i>
+                    <span class="visually-hidden">{{
+                      TABLE_STALENESS_COPY.rowMark
+                    }}</span>
+                  </template>
+                  <span
+                    v-if="view.pending === 'move'"
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                    :data-id="`hilos-table-pending-move-${view.rowKey}`"
+                  >
+                    <i class="bi bi-arrows-move" aria-hidden="true"></i> Will
+                    move
                   </span>
-                  <span class="hilos-table-marks">
-                    <!-- The freshness mark comes first and the waiting badge after
-                it: a row can both wait and stand on values that are behind, and
-                neither statement stands in for the other. -->
-                    <template v-if="view.staleSources.length > 0">
-                      <i
-                        class="bi bi-snow"
-                        :data-id="`hilos-table-stale-row-${view.rowKey}`"
-                        aria-hidden="true"
-                      ></i>
-                      <span class="visually-hidden">{{
-                        TABLE_STALENESS_COPY.rowMark
-                      }}</span>
-                    </template>
-                    <span
-                      v-if="view.pending === 'move'"
-                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                      :data-id="`hilos-table-pending-move-${view.rowKey}`"
-                    >
-                      <i class="bi bi-arrows-move" aria-hidden="true"></i> Will
-                      move
-                    </span>
-                    <span
-                      v-else-if="view.pending === 'remove'"
-                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                      :data-id="`hilos-table-pending-remove-${view.rowKey}`"
-                    >
-                      <i class="bi bi-box-arrow-right" aria-hidden="true"></i>
-                      Will leave
-                    </span>
-                    <!-- The control comes last of the three and stands at the very
-                edge: the snowflake and the badge STATE something about the row,
-                while this one is the only thing in the cell the reader acts on. -->
-                    <button
-                      v-if="detailFields.length > 0 && view.expandable"
-                      type="button"
-                      class="btn btn-sm btn-outline-secondary ms-auto"
-                      :data-id="`hilos-table-expand-${view.rowKey}`"
-                      :aria-expanded="view.expanded"
-                      :aria-controls="detailId(view.rowKey)"
-                      @click="controller.expandRow(view.rowKey, !view.expanded)"
-                    >
-                      <i
-                        :class="[
-                          'bi',
-                          view.expanded ? 'bi-chevron-up' : 'bi-chevron-down',
-                        ]"
-                        aria-hidden="true"
-                      ></i>
-                      <span class="visually-hidden">{{
-                        view.expanded
-                          ? TABLE_DETAIL_COPY.hide
-                          : TABLE_DETAIL_COPY.show
-                      }}</span>
-                    </button>
+                  <span
+                    v-else-if="view.pending === 'remove'"
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                    :data-id="`hilos-table-pending-remove-${view.rowKey}`"
+                  >
+                    <i class="bi bi-box-arrow-right" aria-hidden="true"></i>
+                    Will leave
                   </span>
+                  <!-- The control comes last of the three and stands at the very
+              edge: the snowflake and the badge STATE something about the row,
+              while this one is the only thing in the cell the reader acts on. -->
+                  <button
+                    v-if="detailFields.length > 0 && view.expandable"
+                    type="button"
+                    class="btn btn-sm btn-outline-secondary ms-auto"
+                    :data-id="`hilos-table-expand-${view.rowKey}`"
+                    :aria-expanded="view.expanded"
+                    :aria-controls="detailId(view.rowKey)"
+                    @click="controller.expandRow(view.rowKey, !view.expanded)"
+                  >
+                    <i
+                      :class="[
+                        'bi',
+                        view.expanded ? 'bi-chevron-up' : 'bi-chevron-down',
+                      ]"
+                      aria-hidden="true"
+                    ></i>
+                    <span class="visually-hidden">{{
+                      view.expanded
+                        ? TABLE_DETAIL_COPY.hide
+                        : TABLE_DETAIL_COPY.show
+                    }}</span>
+                  </button>
                 </span>
               </td>
               <td

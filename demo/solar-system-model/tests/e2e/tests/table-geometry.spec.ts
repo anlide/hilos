@@ -9,6 +9,8 @@ import {
   expectTableRowOrder,
   expectTableWrappingStress,
   fitsInScrollport,
+  fitsWithoutOverflow,
+  fitsWithoutSidewaysScroll,
   openTableFixture,
   settleTableLayout,
   shownByTestId,
@@ -390,6 +392,36 @@ for (const projection of ['wide', 'card'] as const) {
         await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
         await settleTableLayout(page)
         await evidence(mirrored, page, info, 'direction-handoff')
+      })
+
+      test('G14 a row with every mark keeps its expand control inside the row-state cell and the table from scrolling sideways', async ({
+        page,
+      }, info) => {
+        await page.getByTestId('geometry-edge').selectOption('end')
+        await page.getByTestId('geometry-detail').selectOption('collapsed')
+        await press(page, 'geometry-configure')
+        await settleTableLayout(page)
+        const observed = await watch(page)
+        await page.getByTestId('geometry-stale').check()
+        for (const pending of ['move', 'remove'] as const) {
+          await page.getByTestId('geometry-pending').selectOption(pending)
+          await press(page, 'geometry-configure')
+          const mark = shownByTestId(page, `hilos-table-pending-${pending}-a`)
+          await expect(mark).toBeVisible()
+          if (pending === 'move')
+            await shownByTestId(page, 'hilos-table-select-a').check()
+          await expect(
+            shownByTestId(page, 'hilos-table-stale-row-a'),
+          ).toBeVisible()
+          await expect(
+            shownByTestId(page, 'hilos-table-expand-a'),
+          ).toBeVisible()
+          await settleTableLayout(page)
+          const cell = mark.locator('xpath=ancestor::td[1]')
+          await fitsWithoutOverflow(cell)
+          await fitsWithoutSidewaysScroll(cell)
+        }
+        await evidence(observed, page, info, 'row-marks')
       })
     }
 

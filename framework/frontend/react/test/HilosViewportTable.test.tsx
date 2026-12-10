@@ -1574,8 +1574,7 @@ describe('HilosViewportTable drawing a row as a card', () => {
       group?.querySelector('[data-id="hilos-table-pending-move-a"]'),
     ).not.toBeNull()
     const marks = Array.from(
-      group?.querySelector('.hilos-table-marks:not(.invisible)')?.children ??
-        [],
+      group?.querySelectorAll('.hilos-table-marks > :not(.invisible)') ?? [],
     ).map((mark) => mark.getAttribute('data-id') ?? mark.className)
     expect(marks).toEqual([
       'hilos-table-stale-row-a',
@@ -5393,7 +5392,7 @@ describe('HilosViewportTable connected geometry', () => {
           ?.getAttribute('colspan'),
       ).toBe('5')
       const reserves = container.querySelectorAll(
-        '.hilos-table-marks.invisible, .hilos-table-room',
+        '.hilos-table-marks > .invisible, .hilos-table-room',
       )
       expect(reserves.length).toBeGreaterThan(0)
       reserves.forEach((reserve) => {
@@ -5444,11 +5443,10 @@ describe('HilosViewportTable connected geometry', () => {
       expect(
         container.querySelectorAll('[data-id="hilos-table-row-a"] > td'),
       ).toHaveLength(4)
+      const grids = container.querySelectorAll('.hilos-table-marks')
+      expect(grids).toHaveLength(3) // header, row, card
       expect(
-        container.querySelectorAll('.hilos-table-marks.invisible'),
-      ).toHaveLength(3)
-      expect(
-        container.querySelectorAll('.hilos-table-marks.invisible > .btn'),
+        container.querySelectorAll('.hilos-table-marks > .btn.invisible'),
       ).toHaveLength(detail === 'absent' ? 0 : 3)
       expect(
         container.querySelectorAll('thead th:first-child .bi-snow.invisible'),
@@ -5479,15 +5477,28 @@ describe('HilosViewportTable connected geometry', () => {
       expect(
         card.querySelector('.hilos-table-card-marks [data-id="project-badge"]'),
       ).toBeNull()
-      container
-        .querySelectorAll('.hilos-table-marks.invisible')
-        .forEach((twin) => {
+      grids.forEach((grid) => {
+        const twins = [...grid.children].filter((child) =>
+          child.classList.contains('invisible'),
+        )
+        expect(twins).toHaveLength(detail === 'absent' ? 3 : 4)
+        expect(twins.filter((twin) => twin.matches('.bi-snow'))).toHaveLength(1)
+        expect(
+          twins
+            .filter((twin) => twin.matches('.badge'))
+            .map((badge) => badge.textContent?.trim()),
+        ).toEqual(['Will move', 'Will leave'])
+        expect(twins.filter((twin) => twin.matches('.btn'))).toHaveLength(
+          detail === 'absent' ? 0 : 1,
+        )
+        twins.forEach((twin) => {
           expect(twin.getAttribute('aria-hidden')).toBe('true')
           expect(twin.hasAttribute('inert')).toBe(true)
           expect(
             twin.querySelector('[id], [data-id], button, input, a, [tabindex]'),
           ).toBeNull()
         })
+      })
     },
   )
 

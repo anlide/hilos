@@ -3344,25 +3344,33 @@ describe('HilosViewportTable permanent geometry chrome', () => {
         expect(
           wrapper.get('tr[data-id="hilos-table-row-a"]').findAll('td'),
         ).toHaveLength(3)
-        const holders = wrapper.findAll('.hilos-table-marks.invisible')
-        expect(holders).toHaveLength(3) // header, row, card
-        for (const holder of holders) {
-          expect(holder.attributes('aria-hidden')).toBe('true')
-          expect(holder.attributes()).toHaveProperty('inert')
-          expect(holder.findAll('.bi-snow')).toHaveLength(1)
-          expect(holder.findAll('.badge').map((badge) => badge.text())).toEqual(
-            ['Will move', 'Will leave'],
+        const grids = wrapper.findAll('.hilos-table-marks')
+        expect(grids).toHaveLength(3) // header, row, card
+        for (const grid of grids) {
+          const twins = [...grid.element.children].filter((child) =>
+            child.classList.contains('invisible'),
           )
-          expect(holder.findAll('.btn')).toHaveLength(
-            detail === 'absent' ? 0 : 1,
+          expect(twins).toHaveLength(detail === 'absent' ? 3 : 4)
+          expect(twins.filter((twin) => twin.matches('.bi-snow'))).toHaveLength(
+            1,
           )
           expect(
-            holder
-              .find(
+            twins
+              .filter((twin) => twin.matches('.badge'))
+              .map((badge) => badge.textContent?.trim()),
+          ).toEqual(['Will move', 'Will leave'])
+          expect(twins.filter((twin) => twin.matches('.btn'))).toHaveLength(
+            detail === 'absent' ? 0 : 1,
+          )
+          for (const twin of twins) {
+            expect(twin.getAttribute('aria-hidden')).toBe('true')
+            expect(twin.hasAttribute('inert')).toBe(true)
+            expect(
+              twin.querySelector(
                 '[id], [data-id], [data-autofocus], button, input, [tabindex], a',
-              )
-              .exists(),
-          ).toBe(false)
+              ),
+            ).toBeNull()
+          }
         }
         expect(
           wrapper.findAll('[data-id="hilos-table-expand-a"]'),
@@ -3418,7 +3426,7 @@ describe('HilosViewportTable permanent geometry chrome', () => {
       10,
     )
     const wrapper = mountTable(controller)
-    expect(wrapper.findAll('.hilos-table-marks.invisible > .btn')).toHaveLength(
+    expect(wrapper.findAll('.hilos-table-marks > .btn.invisible')).toHaveLength(
       3,
     )
     expect(

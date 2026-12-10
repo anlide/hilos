@@ -262,8 +262,8 @@ export async function watchTableTextRoom(
 
 /**
  * Watch the inline footprint across a text-only update or disclosure toggle.
- * Whole-port excess stays diagnostic (invisible mark reserves: P-698); text
- * must add none, and neither the used table nor any track may grow or shrink.
+ * A scroll extent wider than the port is a refusal, in the first reading and
+ * in every later one; neither the used table nor any track may grow or shrink.
  * Keep the same browser chrome and layout conditions between these readings.
  */
 export async function watchTableTextInline(
@@ -288,6 +288,10 @@ export async function watchTableTextInline(
     })
   const initial = await read()
   const frames = [initial]
+  expect(
+    initial.excess,
+    JSON.stringify({ rowKey, initial }),
+  ).toBeLessThanOrEqual(SLACK_PX)
   return {
     async unchanged() {
       const current = await read()
@@ -297,9 +301,7 @@ export async function watchTableTextInline(
         Math.abs(current.available - initial.available),
         diagnostic,
       ).toBeLessThanOrEqual(SLACK_PX)
-      expect(current.excess, diagnostic).toBeLessThanOrEqual(
-        initial.excess + SLACK_PX,
-      )
+      expect(current.excess, diagnostic).toBeLessThanOrEqual(SLACK_PX)
       expect(
         Math.abs(current.table - initial.table),
         diagnostic,
@@ -312,16 +314,7 @@ export async function watchTableTextInline(
         ).toBeLessThanOrEqual(SLACK_PX)
     },
     async evidence() {
-      return JSON.stringify(
-        {
-          rowKey,
-          wholePortAttribution:
-            'P-698: invisible mark reserves; age not established',
-          frames,
-        },
-        null,
-        2,
-      )
+      return JSON.stringify({ rowKey, frames }, null, 2)
     },
   }
 }
@@ -387,8 +380,6 @@ export async function expectTableTextGeometry(
       clientWidth: node.clientWidth,
       scrollportWidth: scrollport.clientWidth,
       scrollportExtent: scrollport.scrollWidth,
-      wholePortAttribution:
-        'P-698: invisible mark reserves; age not established',
       tableWidth: tableBox.width / zoom,
       tableLeft: (tableBox.left - portBox.left) / zoom,
       tableClass: table.className,
@@ -456,6 +447,9 @@ export async function expectTableTextGeometry(
   )
   expect(sample.tableLeft, diagnostic).toBeGreaterThanOrEqual(-SLACK_PX)
   expect(sample.tableLeft + sample.tableWidth, diagnostic).toBeLessThanOrEqual(
+    sample.scrollportWidth + SLACK_PX,
+  )
+  expect(sample.scrollportExtent, diagnostic).toBeLessThanOrEqual(
     sample.scrollportWidth + SLACK_PX,
   )
   expect(
@@ -969,8 +963,8 @@ export async function watchTableGeometry(
         records[key] = record(key)
         const id = `hilos-table-${prefix}-${key}`
         const mark = root.querySelector(`[data-id="${id}"] .hilos-table-marks`)
-        // The inert sizing twin is invisible but still occupies layout room.
-        // A display:none branch, in contrast, has no client rects.
+        // The grid holds its own invisible twins, so it occupies layout room
+        // even without a live mark. A display:none branch has no client rects.
         if (mark instanceof HTMLElement && mark.getClientRects().length > 0) {
           const box = mark.getBoundingClientRect()
           marks[key] = {

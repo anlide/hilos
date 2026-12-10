@@ -533,7 +533,7 @@ export async function expectInertTableHolders(
   page: Page,
 ): Promise<void> {
   const holders = page.locator(
-    '.hilos-table-marks.invisible, .hilos-table-room, th .bi-snow.invisible',
+    '.hilos-table-marks > .invisible, .hilos-table-room, th .bi-snow.invisible',
   )
   expect(await holders.count()).toBeGreaterThan(0)
   for (const holder of await holders.all()) {

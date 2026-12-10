@@ -400,24 +400,34 @@ export function HilosViewportTable<R>({
 
   // Only framework copy and inert spans size the mark room; no record renderer
   // or interactive twin participates in measuring it.
-  function markRoom(): ReactNode {
+  function markTwins(): ReactNode {
     return (
-      <span className="hilos-table-marks invisible" aria-hidden="true" inert>
-        <i className="bi bi-snow" />
-        <span className="hilos-stack">
-          <span className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle">
-            <i className="bi bi-arrows-move" /> Will move
-          </span>
-          <span className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle">
-            <i className="bi bi-box-arrow-right" /> Will leave
-          </span>
+      <>
+        <i className="bi bi-snow invisible" aria-hidden="true" inert />
+        <span
+          className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+          aria-hidden="true"
+          inert
+        >
+          <i className="bi bi-arrows-move" /> Will move
+        </span>
+        <span
+          className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+          aria-hidden="true"
+          inert
+        >
+          <i className="bi bi-box-arrow-right" /> Will leave
         </span>
         {detailFields.length > 0 ? (
-          <span className="btn btn-sm btn-outline-secondary">
+          <span
+            className="btn btn-sm btn-outline-secondary invisible"
+            aria-hidden="true"
+            inert
+          >
             <i className="bi bi-chevron-down" />
           </span>
         ) : null}
-      </span>
+      </>
     )
   }
 
@@ -426,45 +436,43 @@ export function HilosViewportTable<R>({
     panelId: string,
   ): ReactNode {
     return (
-      <span className="hilos-stack">
-        {markRoom()}
-        <span className="hilos-table-marks">
-          {view.staleSources.length > 0 ? (
-            <>
-              <i
-                className="bi bi-snow"
-                data-id={`hilos-table-stale-row-${view.rowKey}`}
-                aria-hidden="true"
-              />
-              <span className="visually-hidden">
-                {TABLE_STALENESS_COPY.rowMark}
-              </span>
-            </>
-          ) : null}
-          {view.pending === 'move' ? (
-            <span
-              className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-              data-id={`hilos-table-pending-move-${view.rowKey}`}
-            >
-              <i className="bi bi-arrows-move" aria-hidden="true" /> Will move
+      <span className="hilos-table-marks">
+        {markTwins()}
+        {view.staleSources.length > 0 ? (
+          <>
+            <i
+              className="bi bi-snow"
+              data-id={`hilos-table-stale-row-${view.rowKey}`}
+              aria-hidden="true"
+            />
+            <span className="visually-hidden">
+              {TABLE_STALENESS_COPY.rowMark}
             </span>
-          ) : view.pending === 'remove' ? (
-            <span
-              className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-              data-id={`hilos-table-pending-remove-${view.rowKey}`}
-            >
-              <i className="bi bi-box-arrow-right" aria-hidden="true" /> Will
-              leave
-            </span>
-          ) : null}
-          {detailFields.length > 0 && view.expandable
-            ? expandControl(
-                view,
-                panelId,
-                'btn btn-sm btn-outline-secondary ms-auto',
-              )
-            : null}
-        </span>
+          </>
+        ) : null}
+        {view.pending === 'move' ? (
+          <span
+            className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+            data-id={`hilos-table-pending-move-${view.rowKey}`}
+          >
+            <i className="bi bi-arrows-move" aria-hidden="true" /> Will move
+          </span>
+        ) : view.pending === 'remove' ? (
+          <span
+            className="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+            data-id={`hilos-table-pending-remove-${view.rowKey}`}
+          >
+            <i className="bi bi-box-arrow-right" aria-hidden="true" /> Will
+            leave
+          </span>
+        ) : null}
+        {detailFields.length > 0 && view.expandable
+          ? expandControl(
+              view,
+              panelId,
+              'btn btn-sm btn-outline-secondary ms-auto',
+            )
+          : null}
       </span>
     )
   }
@@ -1118,7 +1126,7 @@ export function HilosViewportTable<R>({
                 </th>
               ))}
               <th scope="col" className="text-end text-nowrap">
-                {markRoom()}
+                <span className="hilos-table-marks">{markTwins()}</span>
                 <span className="visually-hidden">Row state and controls</span>
               </th>
               {selectionEdge === 'end' ? selectPageCell : null}

@@ -375,24 +375,26 @@ class HilosViewportTableRecord {
                 </th>
               }
               <th scope="col" class="text-end text-nowrap">
-                <span
-                  class="hilos-table-marks invisible"
-                  aria-hidden="true"
-                  inert
-                >
-                  <i class="bi bi-snow"></i>
-                  <span class="hilos-stack">
-                    <span
-                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                      ><i class="bi bi-arrows-move"></i> Will move</span
-                    >
-                    <span
-                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                      ><i class="bi bi-box-arrow-right"></i> Will leave</span
-                    >
-                  </span>
+                <span class="hilos-table-marks">
+                  <i class="bi bi-snow invisible" aria-hidden="true" inert></i>
+                  <span
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                    aria-hidden="true"
+                    inert
+                    ><i class="bi bi-arrows-move"></i> Will move</span
+                  >
+                  <span
+                    class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                    aria-hidden="true"
+                    inert
+                    ><i class="bi bi-box-arrow-right"></i> Will leave</span
+                  >
                   @if (detailFields().length > 0) {
-                    <span class="btn btn-sm btn-outline-secondary">
+                    <span
+                      class="btn btn-sm btn-outline-secondary invisible"
+                      aria-hidden="true"
+                      inert
+                    >
                       <i class="bi bi-chevron-down"></i>
                     </span>
                   }
@@ -545,104 +547,99 @@ class HilosViewportTableRecord {
                   }
                   @if (!view.placeholder) {
                     <td class="text-end text-nowrap">
-                      <span class="hilos-stack">
-                        <span
-                          class="hilos-table-marks invisible"
+                      <span class="hilos-table-marks">
+                        <i
+                          class="bi bi-snow invisible"
                           aria-hidden="true"
                           inert
+                        ></i>
+                        <span
+                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                          aria-hidden="true"
+                          inert
+                          ><i class="bi bi-arrows-move"></i> Will move</span
                         >
-                          <i class="bi bi-snow"></i>
-                          <span class="hilos-stack">
-                            <span
-                              class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                              ><i class="bi bi-arrows-move"></i> Will move</span
-                            >
-                            <span
-                              class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                              ><i class="bi bi-box-arrow-right"></i> Will
-                              leave</span
-                            >
+                        <span
+                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                          aria-hidden="true"
+                          inert
+                          ><i class="bi bi-box-arrow-right"></i> Will
+                          leave</span
+                        >
+                        @if (detailFields().length > 0) {
+                          <span
+                            class="btn btn-sm btn-outline-secondary invisible"
+                            aria-hidden="true"
+                            inert
+                          >
+                            <i class="bi bi-chevron-down"></i>
                           </span>
-                          @if (detailFields().length > 0) {
-                            <span class="btn btn-sm btn-outline-secondary">
-                              <i class="bi bi-chevron-down"></i>
-                            </span>
-                          }
-                        </span>
-                        <span class="hilos-table-marks">
-                          <!-- The freshness mark comes first and the waiting badge
-                      after it: a row can both wait and stand on values that are
-                      behind, and neither statement stands in for the other. -->
-                          @if (view.staleSources.length > 0) {
+                        }
+                        <!-- The freshness mark comes first and the waiting badge
+                    after it: a row can both wait and stand on values that are
+                    behind, and neither statement stands in for the other. -->
+                        @if (view.staleSources.length > 0) {
+                          <i
+                            class="bi bi-snow"
+                            [attr.data-id]="
+                              'hilos-table-stale-row-' + view.rowKey
+                            "
+                            aria-hidden="true"
+                          ></i>
+                          <span class="visually-hidden">{{ rowMark }}</span>
+                        }
+                        @if (view.pending === 'move') {
+                          <span
+                            class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                            [attr.data-id]="
+                              'hilos-table-pending-move-' + view.rowKey
+                            "
+                          >
+                            <i class="bi bi-arrows-move" aria-hidden="true"></i>
+                            Will move
+                          </span>
+                        } @else if (view.pending === 'remove') {
+                          <span
+                            class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                            [attr.data-id]="
+                              'hilos-table-pending-remove-' + view.rowKey
+                            "
+                          >
                             <i
-                              class="bi bi-snow"
-                              [attr.data-id]="
-                                'hilos-table-stale-row-' + view.rowKey
-                              "
+                              class="bi bi-box-arrow-right"
                               aria-hidden="true"
                             ></i>
-                            <span class="visually-hidden">{{ rowMark }}</span>
-                          }
-                          @if (view.pending === 'move') {
-                            <span
-                              class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                              [attr.data-id]="
-                                'hilos-table-pending-move-' + view.rowKey
-                              "
-                            >
-                              <i
-                                class="bi bi-arrows-move"
-                                aria-hidden="true"
-                              ></i>
-                              Will move
-                            </span>
-                          } @else if (view.pending === 'remove') {
-                            <span
-                              class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                              [attr.data-id]="
-                                'hilos-table-pending-remove-' + view.rowKey
-                              "
-                            >
-                              <i
-                                class="bi bi-box-arrow-right"
-                                aria-hidden="true"
-                              ></i>
-                              Will leave
-                            </span>
-                          }
-                          <!-- The control comes last and stands at the very edge: the
-                    badge STATES something about the row, while this one is the
-                    only thing in the cell the reader acts on. -->
-                          @if (detailFields().length > 0 && view.expandable) {
-                            <button
-                              type="button"
-                              class="btn btn-sm btn-outline-secondary ms-auto"
-                              [attr.data-id]="
-                                'hilos-table-expand-' + view.rowKey
-                              "
-                              [attr.aria-expanded]="view.expanded"
-                              [attr.aria-controls]="detailId(view.rowKey)"
-                              (click)="
-                                controller().expandRow(
-                                  view.rowKey,
-                                  !view.expanded
-                                )
-                              "
-                            >
-                              <i
-                                class="bi"
-                                [class.bi-chevron-up]="view.expanded"
-                                [class.bi-chevron-down]="!view.expanded"
-                                aria-hidden="true"
-                              ></i>
-                              <span class="visually-hidden">{{
-                                view.expanded
-                                  ? detailCopy.hide
-                                  : detailCopy.show
-                              }}</span>
-                            </button>
-                          }
-                        </span>
+                            Will leave
+                          </span>
+                        }
+                        <!-- The control comes last and stands at the very edge: the
+                  badge STATES something about the row, while this one is the
+                  only thing in the cell the reader acts on. -->
+                        @if (detailFields().length > 0 && view.expandable) {
+                          <button
+                            type="button"
+                            class="btn btn-sm btn-outline-secondary ms-auto"
+                            [attr.data-id]="'hilos-table-expand-' + view.rowKey"
+                            [attr.aria-expanded]="view.expanded"
+                            [attr.aria-controls]="detailId(view.rowKey)"
+                            (click)="
+                              controller().expandRow(
+                                view.rowKey,
+                                !view.expanded
+                              )
+                            "
+                          >
+                            <i
+                              class="bi"
+                              [class.bi-chevron-up]="view.expanded"
+                              [class.bi-chevron-down]="!view.expanded"
+                              aria-hidden="true"
+                            ></i>
+                            <span class="visually-hidden">{{
+                              view.expanded ? detailCopy.hide : detailCopy.show
+                            }}</span>
+                          </button>
+                        }
                       </span>
                     </td>
                   }
@@ -1112,90 +1109,86 @@ class HilosViewportTableRecord {
                 <span
                   class="hilos-table-card-marks d-flex justify-content-end w-100 flex-shrink-0"
                 >
-                  <span class="hilos-stack">
-                    <span
-                      class="hilos-table-marks invisible"
+                  <span class="hilos-table-marks">
+                    <i
+                      class="bi bi-snow invisible"
                       aria-hidden="true"
                       inert
+                    ></i>
+                    <span
+                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                      aria-hidden="true"
+                      inert
+                      ><i class="bi bi-arrows-move"></i> Will move</span
                     >
-                      <i class="bi bi-snow"></i>
-                      <span class="hilos-stack">
-                        <span
-                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                          ><i class="bi bi-arrows-move"></i> Will move</span
-                        >
-                        <span
-                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                          ><i class="bi bi-box-arrow-right"></i> Will
-                          leave</span
-                        >
+                    <span
+                      class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle invisible"
+                      aria-hidden="true"
+                      inert
+                      ><i class="bi bi-box-arrow-right"></i> Will leave</span
+                    >
+                    @if (detailFields().length > 0) {
+                      <span
+                        class="btn btn-sm btn-outline-secondary invisible"
+                        aria-hidden="true"
+                        inert
+                      >
+                        <i class="bi bi-chevron-down"></i>
                       </span>
-                      @if (detailFields().length > 0) {
-                        <span class="btn btn-sm btn-outline-secondary">
-                          <i class="bi bi-chevron-down"></i>
-                        </span>
-                      }
-                    </span>
-                    <span class="hilos-table-marks">
-                      @if (view.staleSources.length > 0) {
+                    }
+                    @if (view.staleSources.length > 0) {
+                      <i
+                        class="bi bi-snow"
+                        [attr.data-id]="'hilos-table-stale-row-' + view.rowKey"
+                        aria-hidden="true"
+                      ></i>
+                      <span class="visually-hidden">{{ rowMark }}</span>
+                    }
+                    @if (view.pending === 'move') {
+                      <span
+                        class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                        [attr.data-id]="
+                          'hilos-table-pending-move-' + view.rowKey
+                        "
+                      >
+                        <i class="bi bi-arrows-move" aria-hidden="true"></i>
+                        Will move
+                      </span>
+                    } @else if (view.pending === 'remove') {
+                      <span
+                        class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
+                        [attr.data-id]="
+                          'hilos-table-pending-remove-' + view.rowKey
+                        "
+                      >
+                        <i class="bi bi-box-arrow-right" aria-hidden="true"></i>
+                        Will leave
+                      </span>
+                    }
+                    @if (detailFields().length > 0 && view.expandable) {
+                      <button
+                        type="button"
+                        class="btn btn-sm btn-outline-secondary ms-auto"
+                        [attr.data-id]="'hilos-table-expand-' + view.rowKey"
+                        [attr.aria-expanded]="view.expanded"
+                        [attr.aria-controls]="
+                          recordDetailId(projection, view.rowKey)
+                        "
+                        (click)="
+                          controller().expandRow(view.rowKey, !view.expanded)
+                        "
+                      >
                         <i
-                          class="bi bi-snow"
-                          [attr.data-id]="
-                            'hilos-table-stale-row-' + view.rowKey
-                          "
+                          class="bi"
+                          [class.bi-chevron-up]="view.expanded"
+                          [class.bi-chevron-down]="!view.expanded"
                           aria-hidden="true"
                         ></i>
-                        <span class="visually-hidden">{{ rowMark }}</span>
-                      }
-                      @if (view.pending === 'move') {
-                        <span
-                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                          [attr.data-id]="
-                            'hilos-table-pending-move-' + view.rowKey
-                          "
-                        >
-                          <i class="bi bi-arrows-move" aria-hidden="true"></i>
-                          Will move
-                        </span>
-                      } @else if (view.pending === 'remove') {
-                        <span
-                          class="badge text-bg-warning-subtle text-warning-emphasis border border-warning-subtle"
-                          [attr.data-id]="
-                            'hilos-table-pending-remove-' + view.rowKey
-                          "
-                        >
-                          <i
-                            class="bi bi-box-arrow-right"
-                            aria-hidden="true"
-                          ></i>
-                          Will leave
-                        </span>
-                      }
-                      @if (detailFields().length > 0 && view.expandable) {
-                        <button
-                          type="button"
-                          class="btn btn-sm btn-outline-secondary ms-auto"
-                          [attr.data-id]="'hilos-table-expand-' + view.rowKey"
-                          [attr.aria-expanded]="view.expanded"
-                          [attr.aria-controls]="
-                            recordDetailId(projection, view.rowKey)
-                          "
-                          (click)="
-                            controller().expandRow(view.rowKey, !view.expanded)
-                          "
-                        >
-                          <i
-                            class="bi"
-                            [class.bi-chevron-up]="view.expanded"
-                            [class.bi-chevron-down]="!view.expanded"
-                            aria-hidden="true"
-                          ></i>
-                          <span class="visually-hidden">{{
-                            view.expanded ? detailCopy.hide : detailCopy.show
-                          }}</span>
-                        </button>
-                      }
-                    </span>
+                        <span class="visually-hidden">{{
+                          view.expanded ? detailCopy.hide : detailCopy.show
+                        }}</span>
+                      </button>
+                    }
                   </span>
                 </span>
                 @if (selectionEnabled() && selectionEdge === 'end') {

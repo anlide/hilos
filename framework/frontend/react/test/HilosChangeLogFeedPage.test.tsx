@@ -538,7 +538,9 @@ describe('HilosChangeLogFeedPage', () => {
     expect(unattributed.textContent).toContain(
       'Changed past the application — no receipt',
     )
-    expect(unattributed.querySelector('.badge:not([inert] *)')).toBeNull()
+    expect(
+      unattributed.querySelector('.badge:not([inert], [inert] *)'),
+    ).toBeNull()
   })
 
   it('labels a bare change whose receipt is in the archive', () => {

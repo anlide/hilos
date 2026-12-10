@@ -1557,31 +1557,39 @@ describe('HilosViewportTable permanent state room', () => {
         }
         const fixture = mountDeclaredWithEdge(controller, edge)
         const root = fixture.nativeElement as HTMLElement
-        const holders = root.querySelectorAll('.hilos-table-marks.invisible')
+        const grids = root.querySelectorAll('.hilos-table-marks')
 
         expect(root.querySelectorAll('thead th')).toHaveLength(3)
         expect(root.querySelectorAll('colgroup col')).toHaveLength(3)
         expect(
           root.querySelectorAll('[data-id="hilos-table-row-a"] td'),
         ).toHaveLength(3)
-        expect(holders).toHaveLength(3)
-        for (const holder of holders) {
-          expect(holder.getAttribute('aria-hidden')).toBe('true')
-          expect(holder.hasAttribute('inert')).toBe(true)
-          expect(holder.querySelectorAll('.bi-snow')).toHaveLength(1)
-          expect(
-            Array.from(holder.querySelectorAll('.badge')).map((badge) =>
-              badge.textContent?.trim(),
-            ),
-          ).toEqual(['Will move', 'Will leave'])
-          expect(holder.querySelectorAll('.btn')).toHaveLength(
-            detail === 'absent' ? 0 : 1,
+        expect(grids).toHaveLength(3) // header, row, card
+        for (const grid of grids) {
+          const twins = Array.from(grid.children).filter((child) =>
+            child.classList.contains('invisible'),
+          )
+          expect(twins).toHaveLength(detail === 'absent' ? 3 : 4)
+          expect(twins.filter((twin) => twin.matches('.bi-snow'))).toHaveLength(
+            1,
           )
           expect(
-            holder.querySelector(
-              '[id], [data-id], [data-autofocus], button, input, [tabindex], a',
-            ),
-          ).toBeNull()
+            twins
+              .filter((twin) => twin.matches('.badge'))
+              .map((badge) => badge.textContent?.trim()),
+          ).toEqual(['Will move', 'Will leave'])
+          expect(twins.filter((twin) => twin.matches('.btn'))).toHaveLength(
+            detail === 'absent' ? 0 : 1,
+          )
+          for (const twin of twins) {
+            expect(twin.getAttribute('aria-hidden')).toBe('true')
+            expect(twin.hasAttribute('inert')).toBe(true)
+            expect(
+              twin.querySelector(
+                '[id], [data-id], [data-autofocus], button, input, [tabindex], a',
+              ),
+            ).toBeNull()
+          }
         }
         expect(
           root.querySelectorAll('[data-id="hilos-table-expand-a"]'),
@@ -1589,11 +1597,7 @@ describe('HilosViewportTable permanent state room', () => {
         expect(
           root.querySelectorAll('[data-id="hilos-table-stale-column-name"]'),
         ).toHaveLength(stale ? 1 : 0)
-        expect(
-          root.querySelectorAll(
-            'th .bi-snow.invisible, th .hilos-table-marks.invisible .bi-snow',
-          ),
-        ).toHaveLength(2)
+        expect(root.querySelectorAll('th .bi-snow.invisible')).toHaveLength(2)
 
         if (pending === 'remove') {
           controller.apply()

@@ -15,6 +15,8 @@ import {
   expectTableTileDeparture,
   expectTableTilePictures,
   expectTableWrappingStress,
+  fitsWithoutOverflow,
+  fitsWithoutSidewaysScroll,
   loadLateTableFont,
   markDocument,
   openTableFixture,
@@ -287,10 +289,12 @@ for (const detail of ['absent', 'collapsed', 'expanded'] as const) {
         for (const pending of ['move', 'remove']) {
           await page.getByTestId('geometry-pending').selectOption(pending)
           await press(page, 'geometry-configure')
-          await expect(
-            shownByTestId(page, `hilos-table-pending-${pending}-a`),
-          ).toBeVisible()
+          const mark = shownByTestId(page, `hilos-table-pending-${pending}-a`)
+          await expect(mark).toBeVisible()
           await geometry.check()
+          const cell = mark.locator('xpath=ancestor::td[1]')
+          await fitsWithoutOverflow(cell)
+          await fitsWithoutSidewaysScroll(cell)
         }
         if (detail === 'absent')
           await expect(page.getByTestId('hilos-table-expand-a')).toHaveCount(0)
