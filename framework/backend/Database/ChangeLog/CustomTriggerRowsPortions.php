@@ -17,15 +17,6 @@ use Hilos\Database\Entity\Item\ChangeLogEntry;
  */
 final class CustomTriggerRowsPortions
 {
-    /** @var string Journal mutation of a row recorded as created */
-    public const string CREATE = 'create';
-
-    /** @var string Journal mutation of a row recorded as updated */
-    public const string UPDATE = 'update';
-
-    /** @var string Journal mutation of a row recorded as deleted */
-    public const string DELETE = 'delete';
-
     /** @var int Most distinct keys in one portion: the owner rereads and announces each of them within one frame */
     public const int MAX_KEYS = 128;
 
@@ -40,7 +31,11 @@ final class CustomTriggerRowsPortions
     private const int LINE_JSON_FLAGS = JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE;
 
     /** @var list<string> Mutation lists of a portion in payload order */
-    private const array MUTATIONS = [self::CREATE, self::UPDATE, self::DELETE];
+    private const array MUTATIONS = [
+        ChangeLogEntry::MUTATION_CREATE,
+        ChangeLogEntry::MUTATION_UPDATE,
+        ChangeLogEntry::MUTATION_DELETE,
+    ];
 
     /**
      * Drops exact repeats and cuts the keys into portions in order of each key's first touch.

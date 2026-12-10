@@ -38,7 +38,6 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\NamedDatabaseException;
 use Hilos\Database\Object\Item\ChangeLogEntry as ObjectChangeLogEntry;
 use Hilos\Database\Object\Objects;
-use Hilos\Database\PhpType;
 use Hilos\Database\Schema\JournaledTables;
 use Hilos\Database\View\Collection\ChangeLogEntries as ViewChangeLogEntries;
 use Hilos\Hilos;
@@ -200,7 +199,7 @@ class ChangeLogEntries extends Objects
      * @param CustomTriggerWriteColumns $catalog Verified physical catalog
      * @param string $collectionKey Mounted collection of the target
      * @param class-string<Entity> $entity Entity mapped to the physical table
-     * @return array{CustomTriggerDeliveryKey, list<value-of<PhpType>>}|string Physical key and mapped types, or a refusal reason
+     * @return array{CustomTriggerDeliveryKey, array<string, ?string>}|string Physical key and entity types, or a refusal reason
      * @throws NamedDatabaseException When the target binding has no physical identity
      * @throws DatabaseException When the target connection is not configured
      */
@@ -212,22 +211,9 @@ class ChangeLogEntries extends Objects
             return $key;
         }
 
-        $mappedTypes = [];
-        foreach ($key->columns as $column => $physical) {
-            $mapped = $entity::_types[$column] ?? null;
-            if ($physical->value === $mapped) {
-                $mappedTypes[] = $mapped;
-                continue;
-            }
-            if ($physical === PhpType::INTEGER && $mapped === PhpType::BOOLEAN->value
-                && Hilos::$db->mountedObjectCollection($collectionKey)?->customTriggerRowAddressing()?->confirmsBooleanDomain === true) {
-                $mappedTypes[] = $mapped;
-                continue;
-            }
-            return 'mapped primary key type or domain is unconfirmed for ' . $column;
-        }
+        $confirmed = Hilos::$db->mountedObjectCollection($collectionKey)?->customTriggerRowAddressing()?->confirmsBooleanDomain === true;
 
-        return [$key, $mappedTypes];
+        return $key->typesRefusal($entity::_types, $confirmed) ?? [$key, $entity::_types];
     }
 
     /**
@@ -237,31 +223,24 @@ class ChangeLogEntries extends Objects
      * @param string $recordKey Stored record key as written by the service trigger
      * @param bool $readsUtf8 Whether the journal connection reads text as UTF-8 without narrowing it
      * @param CustomTriggerDeliveryKey $physicalKey Confirmed physical primary key and its CHAR widths
-     * @param list<value-of<PhpType>> $types Confirmed component types in primary key order
+     * @param array<string, ?string> $entityTypes Entity column types already admitted for this table
      * @return list<int|string>|string Exact wire components or a refusal reason
      */
-    private static function deliveryKey(string $recordKey, bool $readsUtf8, CustomTriggerDeliveryKey $physicalKey, array $types): array|string
-    {
+    private static function deliveryKey(
+        string $recordKey,
+        bool $readsUtf8,
+        CustomTriggerDeliveryKey $physicalKey,
+        array $entityTypes,
+    ): array|string {
         $decoded = json_decode($recordKey);
-        if (!is_array($decoded) || count($decoded) !== count($types)) {
-            return 'journal key is not a portable array of the confirmed width';
+        if (!is_array($decoded)) {
+            return 'journal key is not a JSON array';
         }
-        foreach ($types as $position => $type) {
-            $part = $decoded[$position];
-            if (!$readsUtf8 && is_string($part)) {
-                return 'journal connection does not confirm exact UTF-8 reads';
-            }
-            $exact = match ($type) {
-                PhpType::INTEGER->value => is_int($part),
-                PhpType::BOOLEAN->value => $part === 0 || $part === 1,
-                default => is_string($part),
-            };
-            if (!$exact) {
-                return 'journal key component is not an exact value of its physical type';
-            }
+        if (!$readsUtf8 && array_any($decoded, static fn(mixed $value): bool => is_string($value))) {
+            return 'journal connection does not confirm exact UTF-8 reads';
         }
 
-        return $physicalKey->paddingRefusal($decoded) ?? $decoded;
+        return $physicalKey->valuesRefusal($entityTypes, $decoded) ?? $decoded;
     }
 
     /**
@@ -656,10 +635,11 @@ class ChangeLogEntries extends Objects
         if ($filter->field !== null) {
             $changes = $binding->getSqlTableName(EntityChangeLogChange::_table);
             $fields = $binding->getSqlTableName(EntityChangeLogField::_table);
-            $where[] = "l.`mutation_type` = 'update' AND EXISTS (SELECT 1"
+            $where[] = "l.`mutation_type` = ? AND EXISTS (SELECT 1"
                 . " FROM {$changes} ch"
                 . " JOIN {$fields} f ON f.`id` = ch.`field_id`"
                 . ' WHERE ch.`log_id` = l.`id` AND ch.`created_at` = l.`created_at` AND f.`name` = ?)';
+            $params[] = EntityChangeLogEntry::MUTATION_UPDATE;
             $params[] = $filter->field;
         }
         if ($filter->who !== null) {

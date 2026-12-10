@@ -6,6 +6,7 @@ namespace Hilos\Pages\ChangeLog\DTO;
 
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
+use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Pages\ChangeLog\HilosChangeLogDetailWire;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTableRow;
 use Hilos\Tables\ChangeLog\HilosChangeLogTableParts;
@@ -15,7 +16,11 @@ final class HilosChangeLogEntryReadReplyDTO extends ActionReplyDTO
 {
     public const string entry = 'entry';
 
-    private const array MUTATIONS = ['create', 'update', 'delete'];
+    private const array MUTATIONS = [
+        ChangeLogEntry::MUTATION_CREATE,
+        ChangeLogEntry::MUTATION_UPDATE,
+        ChangeLogEntry::MUTATION_DELETE,
+    ];
     private const array CHANGE_KINDS = ['inline', 'fact', 'long'];
 
     /** @param array<string, mixed> $entry Serialized full entry */

@@ -20,9 +20,9 @@ final class CustomTriggerRowsPortionsTest extends TestCase
         self::assertSame([
             $this->portion(update: [[7, 'a'], [8, 'b']]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch([7, 'a'], 'update'),
-            $this->touch([8, 'b'], 'update'),
-            $this->touch([7, 'a'], 'update'),
+            $this->touch([7, 'a'], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch([8, 'b'], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch([7, 'a'], ChangeLogEntry::MUTATION_UPDATE),
         ]));
     }
 
@@ -31,8 +31,8 @@ final class CustomTriggerRowsPortionsTest extends TestCase
         self::assertSame([
             $this->portion(update: [[7], ['7']]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch([7], 'update'),
-            $this->touch(['7'], 'update'),
+            $this->touch([7], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch(['7'], ChangeLogEntry::MUTATION_UPDATE),
         ]));
     }
 
@@ -41,9 +41,9 @@ final class CustomTriggerRowsPortionsTest extends TestCase
         self::assertSame([
             $this->portion(create: [[7]], delete: [[7], [8]]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch([7], 'delete'),
-            $this->touch([8], 'delete'),
-            $this->touch([7], 'create'),
+            $this->touch([7], ChangeLogEntry::MUTATION_DELETE),
+            $this->touch([8], ChangeLogEntry::MUTATION_DELETE),
+            $this->touch([7], ChangeLogEntry::MUTATION_CREATE),
         ]));
     }
 
@@ -53,10 +53,10 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(delete: [[1], [2]]),
             $this->portion(create: [[3]], delete: [[3]]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch([1], 'delete'),
-            $this->touch([2], 'delete'),
-            $this->touch([3], 'delete'),
-            $this->touch([3], 'create'),
+            $this->touch([1], ChangeLogEntry::MUTATION_DELETE),
+            $this->touch([2], ChangeLogEntry::MUTATION_DELETE),
+            $this->touch([3], ChangeLogEntry::MUTATION_DELETE),
+            $this->touch([3], ChangeLogEntry::MUTATION_CREATE),
         ], 2, 64));
     }
 
@@ -66,7 +66,11 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(update: [[1], [2], [3]]),
             $this->portion(update: [[4], [5], [6]]),
             $this->portion(update: [[7]]),
-        ], CustomTriggerRowsPortions::cut(array_map(fn (int $id): array => $this->touch([$id], 'update'), range(1, 7)), 3, 64));
+        ], CustomTriggerRowsPortions::cut(
+            array_map(fn (int $id): array => $this->touch([$id], ChangeLogEntry::MUTATION_UPDATE), range(1, 7)),
+            3,
+            64,
+        ));
     }
 
     public function testTheByteLimitCutsWideKeysBeforeTheKeyLimit(): void
@@ -80,9 +84,9 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(update: [$first, $second]),
             $this->portion(update: [$third]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch($first, 'update'),
-            $this->touch($second, 'update'),
-            $this->touch($third, 'update'),
+            $this->touch($first, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($second, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($third, ChangeLogEntry::MUTATION_UPDATE),
         ], 3, 64));
     }
 
@@ -96,9 +100,9 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(update: [$wide], delete: [$wide]),
             $this->portion(update: [$next]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch($wide, 'update'),
-            $this->touch($wide, 'delete'),
-            $this->touch($next, 'update'),
+            $this->touch($wide, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($wide, ChangeLogEntry::MUTATION_DELETE),
+            $this->touch($next, ChangeLogEntry::MUTATION_UPDATE),
         ], 3, 64));
     }
 
@@ -111,8 +115,8 @@ final class CustomTriggerRowsPortionsTest extends TestCase
         self::assertSame([
             $this->portion(update: [$letters, $next]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch($letters, 'update'),
-            $this->touch($next, 'update'),
+            $this->touch($letters, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($next, ChangeLogEntry::MUTATION_UPDATE),
         ], 3, 50));
     }
 
@@ -126,10 +130,10 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(update: [$wide]),
             $this->portion(update: [['b']]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch($narrow, 'update'),
-            $this->touch($wide, 'update'),
-            $this->touch($narrow, 'delete'),
-            $this->touch(['b'], 'update'),
+            $this->touch($narrow, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($wide, ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch($narrow, ChangeLogEntry::MUTATION_DELETE),
+            $this->touch(['b'], ChangeLogEntry::MUTATION_UPDATE),
         ], 3, 64));
     }
 
@@ -139,11 +143,11 @@ final class CustomTriggerRowsPortionsTest extends TestCase
             $this->portion(create: [[2]], update: [[3], [1]], delete: [[1]]),
             $this->portion(update: [[4]]),
         ], CustomTriggerRowsPortions::cut([
-            $this->touch([3], 'update'),
-            $this->touch([2], 'create'),
-            $this->touch([1], 'update'),
-            $this->touch([4], 'update'),
-            $this->touch([1], 'delete'),
+            $this->touch([3], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch([2], ChangeLogEntry::MUTATION_CREATE),
+            $this->touch([1], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch([4], ChangeLogEntry::MUTATION_UPDATE),
+            $this->touch([1], ChangeLogEntry::MUTATION_DELETE),
         ], 3, 64));
     }
 
@@ -166,9 +170,9 @@ final class CustomTriggerRowsPortionsTest extends TestCase
     private function portion(array $create = [], array $update = [], array $delete = []): array
     {
         return [
-            CustomTriggerRowsPortions::CREATE => $create,
-            CustomTriggerRowsPortions::UPDATE => $update,
-            CustomTriggerRowsPortions::DELETE => $delete,
+            ChangeLogEntry::MUTATION_CREATE => $create,
+            ChangeLogEntry::MUTATION_UPDATE => $update,
+            ChangeLogEntry::MUTATION_DELETE => $delete,
         ];
     }
 }

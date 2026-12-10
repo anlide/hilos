@@ -388,6 +388,25 @@ final class CustomTriggerRowsRereadIntegrationTest extends FrameworkIntegrationT
         self::assertSame(10, $held->valueForColumn('quantity'));
     }
 
+    /** A bucket recorded as text is refused by the same type rule the journal uses, before any read. */
+    public function testBucketRecordedAsTextIsSkippedBeforeReading(): void
+    {
+        $table = TriggerRereadEntity::_table;
+        CustomTriggerWriteColumnSource::publish([
+            new CustomTriggerFile(self::TRIGGER, 0, false, 'fixture catalog only', $table, 'AFTER', 'UPDATE',
+                new CustomTriggerHeader([$table => ['quantity']], [], [])),
+            new CustomTriggerFile(self::OTHER_TRIGGER, 0, false, 'fixture catalog only', $table, 'AFTER', 'UPDATE',
+                new CustomTriggerHeader([$table => ['label']], [], [])),
+        ], [$table => new CustomTriggerDeliveryKey(['bucket' => PhpType::STRING, 'code' => PhpType::STRING])]);
+
+        $this->assertSkippedWithoutReading(
+            'key column bucket is mapped to an Entity type other than its physical type',
+            [],
+            [self::FIRST_KEY],
+            [],
+        );
+    }
+
     public function testNonStringDeclarationsSkipTheirRowsAndDeliverTheNextStringAddress(): void
     {
         $this->createIntegerTarget();

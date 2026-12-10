@@ -23,6 +23,15 @@ class ChangeLogEntry extends Entity
     public const string record_key_hash = 'record_key_hash';
     public const string mutation_type = 'mutation_type';
 
+    /** @var string Journal mutation of a row recorded as created */
+    public const string MUTATION_CREATE = 'create';
+
+    /** @var string Journal mutation of a row recorded as updated */
+    public const string MUTATION_UPDATE = 'update';
+
+    /** @var string Journal mutation of a row recorded as deleted */
+    public const string MUTATION_DELETE = 'delete';
+
     public const string _table = 'hilos_change_log';
     public const string _database = DatabaseNames::CHANGE_LOG;
     public const array _primary = [self::id, self::created_at];

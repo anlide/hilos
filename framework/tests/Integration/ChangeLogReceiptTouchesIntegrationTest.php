@@ -402,6 +402,27 @@ final class ChangeLogReceiptTouchesIntegrationTest extends ChangeLogReceiptTouch
         self::assertSame(['id' => PhpType::STRING], $mixedModes->columns);
         self::assertSame(['id' => 12], $mixedModes->charWidths);
     }
+
+    /** A person id recorded as text is refused by the same type rule the row owner uses. */
+    public function testPersonIdRecordedAsTextIsLeftOutOfTheReceipt(): void
+    {
+        $catalog = new CustomTriggerWriteColumns([], [
+            User::_table => new CustomTriggerDeliveryKey([User::id => PhpType::STRING]),
+        ]);
+        ob_start();
+        try {
+            $touches = Hilos::$db->changeLogEntries->receiptTouches(self::RECEIPT, [User::_table], $catalog);
+        } finally {
+            $log = ob_get_clean();
+        }
+
+        self::assertSame(['hasTargetEntries' => true, 'rowsByTable' => []], $touches);
+        self::assertStringContainsString('Custom trigger journal row skipped.', $log);
+        self::assertStringContainsString(
+            'key column id is mapped to an Entity type other than its physical type',
+            $log,
+        );
+    }
 }
 
 final class ChangeLogReceiptTouchesDb extends HilosDbContext

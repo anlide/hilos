@@ -11,6 +11,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\WholeCollectionOwner;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseParamsException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
@@ -90,9 +91,9 @@ final class CustomTriggerDelivery
                 $trackDelivery($from->sendToAgent(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new CustomTriggerRowsSignalData(
                     $collectionKey,
                     $targets[$table],
-                    $portion[CustomTriggerRowsPortions::CREATE],
-                    $portion[CustomTriggerRowsPortions::UPDATE],
-                    $portion[CustomTriggerRowsPortions::DELETE],
+                    $portion[ChangeLogEntry::MUTATION_CREATE],
+                    $portion[ChangeLogEntry::MUTATION_UPDATE],
+                    $portion[ChangeLogEntry::MUTATION_DELETE],
                 )));
             }
         }

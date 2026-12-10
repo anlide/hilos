@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Database\ChangeLog;
 
 use Hilos\Backup\Anonymization\LiveTableSchema;
+use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Exception\UnplacedJournalColumnException;
 use Hilos\Database\Schema\JournalColumnPlacement;
 
@@ -117,10 +118,10 @@ final class JournalTriggerRenderer
         $lines[] = "    SET v_created_at = TIMESTAMPDIFF(MICROSECOND, '1970-01-01 00:00:00', UTC_TIMESTAMP(6)) DIV 1000;";
 
         if ($event === 'insert') {
-            array_push($lines, ...self::logStatements($schema, 'NEW', 'create'));
+            array_push($lines, ...self::logStatements($schema, 'NEW', ChangeLogEntry::MUTATION_CREATE));
         } elseif ($event === 'delete') {
-            array_push($lines, ...self::logStatements($schema, 'OLD', 'delete'));
-            array_push($lines, ...self::fieldStatements($schema, $kinds, 'delete'));
+            array_push($lines, ...self::logStatements($schema, 'OLD', ChangeLogEntry::MUTATION_DELETE));
+            array_push($lines, ...self::fieldStatements($schema, $kinds, ChangeLogEntry::MUTATION_DELETE));
         } else {
             $keyChanges = [];
             foreach ($schema->primaryKey as $column) {
@@ -133,14 +134,14 @@ final class JournalTriggerRenderer
                 }
             }
             $lines[] = '    IF ' . implode(' OR ', $keyChanges) . ' THEN';
-            array_push($lines, ...self::indent(self::logStatements($schema, 'OLD', 'delete')));
-            array_push($lines, ...self::indent(self::fieldStatements($schema, $kinds, 'delete')));
-            array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', 'create')));
+            array_push($lines, ...self::indent(self::logStatements($schema, 'OLD', ChangeLogEntry::MUTATION_DELETE)));
+            array_push($lines, ...self::indent(self::fieldStatements($schema, $kinds, ChangeLogEntry::MUTATION_DELETE)));
+            array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', ChangeLogEntry::MUTATION_CREATE)));
             if ($valueChanges !== []) {
                 $lines[] = '    ELSEIF ' . implode(' OR ', $valueChanges) . ' THEN';
                 array_push($lines, ...self::indent(JournalTriggerAttribution::readContexts($schema->table)));
-                array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', 'update')));
-                array_push($lines, ...self::indent(self::fieldStatements($schema, $kinds, 'update')));
+                array_push($lines, ...self::indent(self::logStatements($schema, 'NEW', ChangeLogEntry::MUTATION_UPDATE)));
+                array_push($lines, ...self::indent(self::fieldStatements($schema, $kinds, ChangeLogEntry::MUTATION_UPDATE)));
             }
             $lines[] = '    END IF;';
         }
@@ -152,7 +153,7 @@ final class JournalTriggerRenderer
     /**
      * @param LiveTableSchema $schema Live table
      * @param string $side OLD or NEW
-     * @param string $mutation create, update, or delete
+     * @param string $mutation ChangeLogEntry::MUTATION_* value
      * @return list<string> Indented SQL lines for one log row
      */
     private static function logStatements(LiveTableSchema $schema, string $side, string $mutation): array
@@ -175,13 +176,13 @@ final class JournalTriggerRenderer
     /**
      * @param LiveTableSchema $schema Live table
      * @param array<string, string> $kinds Storage kinds
-     * @param string $event update or delete
+     * @param string $mutation ChangeLogEntry::MUTATION_* value
      * @return list<string> Field rows, with long values in their side table
      */
     private static function fieldStatements(
         LiveTableSchema $schema,
         array $kinds,
-        string $event,
+        string $mutation,
     ): array {
         $db = self::DATABASE_TOKEN;
         $lines = [];
@@ -191,7 +192,7 @@ final class JournalTriggerRenderer
             }
             $old = 'OLD.' . self::identifier($column);
             $new = 'NEW.' . self::identifier($column);
-            if ($event === 'update') {
+            if ($mutation === ChangeLogEntry::MUTATION_UPDATE) {
                 $lines[] = '    IF ' . self::changed($column, $schema->typeOf($column)) . ' THEN';
             }
             $row = [
@@ -203,10 +204,12 @@ final class JournalTriggerRenderer
             ];
             $columns = '`created_at`, `log_id`, `field_id`, `kind`, `old_present`, `new_present`, `old_value`, `new_value`';
             $oldValue = $kind === 'inline' ? "CAST({$old} AS CHAR)" : 'NULL';
-            $newValue = $event === 'update' && $kind === 'inline' ? "CAST({$new} AS CHAR)" : 'NULL';
-            $newPresent = $event === 'update' ? '1' : '0';
+            $newValue = $mutation === ChangeLogEntry::MUTATION_UPDATE && $kind === 'inline'
+                ? "CAST({$new} AS CHAR)"
+                : 'NULL';
+            $newPresent = $mutation === ChangeLogEntry::MUTATION_UPDATE ? '1' : '0';
             $values = "v_created_at, v_log_id, v_field_id, '{$kind}', 1, {$newPresent}, {$oldValue}, {$newValue}";
-            if ($event === 'update') {
+            if ($mutation === ChangeLogEntry::MUTATION_UPDATE) {
                 $columns .= ', `custom_trigger_name`';
                 $values .= ', ' . JournalTriggerAttribution::nameFor($column);
             }
@@ -216,11 +219,11 @@ final class JournalTriggerRenderer
                 $row[] = '    SET v_change_id = LAST_INSERT_ID();';
                 $row[] = "    INSERT INTO {$db}.`hilos_change_log_value`"
                     . ' (`created_at`, `change_id`, `old_value`, `new_value`)';
-                $longNew = $event === 'update' ? "CAST({$new} AS CHAR)" : 'NULL';
+                $longNew = $mutation === ChangeLogEntry::MUTATION_UPDATE ? "CAST({$new} AS CHAR)" : 'NULL';
                 $row[] = "        VALUES (v_created_at, v_change_id, CAST({$old} AS CHAR), {$longNew});";
             }
-            array_push($lines, ...($event === 'update' ? self::indent($row) : $row));
-            if ($event === 'update') {
+            array_push($lines, ...($mutation === ChangeLogEntry::MUTATION_UPDATE ? self::indent($row) : $row));
+            if ($mutation === ChangeLogEntry::MUTATION_UPDATE) {
                 $lines[] = '    END IF;';
             }
         }

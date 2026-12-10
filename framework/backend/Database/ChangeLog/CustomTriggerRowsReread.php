@@ -68,19 +68,18 @@ final class CustomTriggerRowsReread
         }
         $physicalKey = $catalog?->deliveryKey($binding, $entityClass::_table, $primary) ?? 'physical primary key is unconfirmed';
         $addressing = $collection->customTriggerRowAddressing();
-        $primaryTypes = [];
-        foreach ($primary as $column) {
-            $primaryTypes[] = $entityClass::_types[$column] ?? null;
-        }
+        $keyRefusal = is_string($physicalKey)
+            ? $physicalKey
+            : $physicalKey->typesRefusal($entityClass::_types, $addressing?->confirmsBooleanDomain === true);
 
         $created = self::indexKeys($rows->created);
         $updated = self::indexKeys($rows->updated);
         $deleted = self::indexKeys($rows->deleted);
         $columns = null;
         foreach ($created + $updated + $deleted as $recordKey => $values) {
-            [$idString, $reason] = is_string($physicalKey)
-                ? [null, $physicalKey]
-                : self::rowAddress($physicalKey, $primaryTypes, $values, $addressing);
+            [$idString, $reason] = $keyRefusal !== null
+                ? [null, $keyRefusal]
+                : self::rowAddress($physicalKey, $entityClass::_types, $values, $addressing);
             if ($idString === null) {
                 Logger::warning('Custom trigger row skipped.', ['collectionKey' => $key, 'reason' => $reason]);
                 continue;
@@ -149,36 +148,31 @@ final class CustomTriggerRowsReread
 
     /**
      * @param CustomTriggerDeliveryKey $physicalKey Exact physical key confirmed by the installed catalog
-     * @param list<?string> $primaryTypes Entity types in declared primary key order
+     * @param array<string, ?string> $entityTypes Entity column types already admitted for this frame
      * @param list<int|string> $values Primary key values from the journal
      * @param ?CustomTriggerRowAddress $addressing Address calculation approved by the mounted loader
      * @return array{string, null}|array{null, string} Mount address or refusal reason
      */
     private static function rowAddress(
         CustomTriggerDeliveryKey $physicalKey,
-        array $primaryTypes,
+        array $entityTypes,
         array $values,
         ?CustomTriggerRowAddress $addressing,
     ): array {
-        if (!array_is_list($values) || count($values) !== count($primaryTypes)) {
-            return [null, 'key width differs from the declared primary key'];
-        }
-        $paddingRefusal = $physicalKey->paddingRefusal($values);
-        if ($paddingRefusal !== null) {
-            return [null, $paddingRefusal];
+        $refusal = $physicalKey->valuesRefusal($entityTypes, $values);
+        if ($refusal !== null) {
+            return [null, $refusal];
         }
 
-        $physicalTypes = array_values($physicalKey->columns);
-        $nonIntegerParts = count($primaryTypes) - count(array_keys($primaryTypes, PhpType::INTEGER->value, true));
+        $nonIntegerParts = 0;
+        foreach (array_keys($physicalKey->columns) as $column) {
+            if (($entityTypes[$column] ?? null) !== PhpType::INTEGER->value) {
+                $nonIntegerParts++;
+            }
+        }
         $parts = [];
-        foreach ($values as $position => $value) {
-            if ($primaryTypes[$position] === PhpType::BOOLEAN->value && $addressing?->confirmsBooleanDomain !== true) {
-                return [null, 'mounted loader has no confirmed boolean primary key domain'];
-            }
-            $part = self::addressPart($physicalTypes[$position], $primaryTypes[$position], $value);
-            if ($part === null) {
-                return [null, 'key component cannot be represented exactly in the row address'];
-            }
+        foreach (array_keys($physicalKey->columns) as $position => $column) {
+            $part = self::addressPart($entityTypes[$column] ?? null, $values[$position]);
             if ($nonIntegerParts > 1 && str_contains($part, self::ID_SEPARATOR)) {
                 return [null, 'composite key contains a separator and has multiple non-integer columns'];
             }
@@ -212,26 +206,20 @@ final class CustomTriggerRowsReread
     }
 
     /**
-     * @param PhpType $physical Confirmed type of the physical journal component
-     * @param ?string $mounted Entity's mapping of that column
-     * @param mixed $value Original journal component
-     * @return ?string Exact standard address part
+     * Standard address part of an admitted component.
+     *
+     * @param ?string $mapped Entity type of the admitted column
+     * @param int|string $value Admitted key component
+     * @return string Address part of the component
      */
-    private static function addressPart(PhpType $physical, ?string $mounted, mixed $value): ?string
+    private static function addressPart(?string $mapped, int|string $value): string
     {
-        if ($physical === PhpType::INTEGER && is_int($value)) {
-            return match ($mounted) {
-                PhpType::INTEGER->value => (string)$value,
-                PhpType::BOOLEAN->value => match ($value) {
-                    0 => '',
-                    1 => '1',
-                    default => null,
-                },
-                default => null,
-            };
+        // A confirmed boolean stores 0 or 1, and false is the empty address part.
+        if ($mapped === PhpType::BOOLEAN->value && $value !== 1) {
+            return '';
         }
 
-        return $physical !== PhpType::INTEGER && $physical->value === $mounted && is_string($value) ? $value : null;
+        return (string)$value;
     }
 
     /**
