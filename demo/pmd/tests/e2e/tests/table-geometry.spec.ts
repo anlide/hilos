@@ -350,6 +350,26 @@ test.describe('wide', () => {
     await expect(shownByTestId(page, 'geometry-badge-a')).toHaveText('Paused')
   })
 
+  test('G13 a language or direction change under an open table refits its columns', async ({
+    page,
+  }, info) => {
+    // Allocation captures the native box read before the handoff watch replaces it.
+    const tracks = await observeAllocation(page, 'a', projection)
+    const words = await watchTableHandoff(expect, page, 'geometry-body')
+    await page.getByTestId('geometry-language').selectOption('de')
+    await expect(shownByTestId(page, 'hilos-table-sort-name')).toContainText(
+      'Datensatzbezeichnung',
+    )
+    await settleTableLayout(page)
+    await evidence(words, page, info, 'language-handoff')
+    await tracks.changed('tracks')
+    const mirrored = await watchTableHandoff(expect, page, 'geometry-body')
+    await page.getByTestId('geometry-rtl').check()
+    await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+    await settleTableLayout(page)
+    await evidence(mirrored, page, info, 'direction-handoff')
+  })
+
   for (const [reason, text] of REASONS) {
     test(`G02 ${reason}: departure carries only its reason in both mounted trees`, async ({
       page,

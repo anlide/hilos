@@ -583,6 +583,9 @@ function createMount(
       style.paddingLeft,
       style.paddingRight,
       getComputedStyle(node.ownerDocument.documentElement).fontSize,
+      // Language words and mirrored direction release the old track latch.
+      node.closest('[lang]')?.getAttribute('lang') ?? '',
+      style.direction,
     ].join('|')
     return {
       wide: [
@@ -782,7 +785,7 @@ function createMount(
   )
     mutations?.observe(node, {
       attributes: true,
-      attributeFilter: ['class', 'style', 'hidden'],
+      attributeFilter: ['class', 'style', 'hidden', 'lang', 'dir'],
     })
   document.addEventListener('visibilitychange', schedule)
   window.addEventListener('resize', schedule)

@@ -1526,7 +1526,8 @@ interface TableHandoffFrame {
 }
 
 /**
- * Arm before mounting a table. Observe its actual auto layout and first fixed
+ * Arm before mounting a table, or on an open table before a change that
+ * releases its fixed tracks. Observe its actual auto layout and first fixed
  * layout, including calibration. A reading policy also checks every paint's
  * reserve and block bounds; pending DOM guards may change height before paint,
  * while the auto-to-fixed inline tracks must still agree on every native read.

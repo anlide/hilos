@@ -1,10 +1,17 @@
-import { useEffect, useLayoutEffect, useRef, useState } from 'react'
+import {
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ChangeEvent,
+} from 'react'
 import { flushSync } from 'react-dom'
 import {
   HIDDEN_VALUE,
   Scope,
   TABLE_VIEW_BROWSER_VALUE,
   TableViewportController,
+  createSignal,
   eraseBrowserValues,
   hilosTableRemovalReason,
   ingest,
@@ -99,6 +106,22 @@ const ARCHIVE_COLUMNS = [
   ['duration', 'Duration', '2.7 s'],
   ['restore', 'Restore', 'No restore'],
 ] as const
+const COLUMN_LABELS = {
+  en: {
+    name: 'Name',
+    paragraph: 'Description',
+    badge: 'Status',
+    actions: 'Actions',
+    detail: 'Expanded detail',
+  },
+  de: {
+    name: 'Datensatzbezeichnung',
+    paragraph: 'Ausführliche Beschreibung',
+    badge: 'Bearbeitungsstatus',
+    actions: 'Verfügbare Aktionen',
+    detail: 'Erweiterte Einzelheiten',
+  },
+} as const
 const entityRef = (key: string): EntityRef => ({ type: SOURCE, id: key })
 const raw = (key: string): TableRow => ({
   rowKey: key,
@@ -176,6 +199,9 @@ export function TableGeometryFixture() {
   const [actionLog, setActionLog] = useState<string[]>([])
   const [tiles, setTiles] = useState(false)
   const [rightToLeft, setRightToLeft] = useState(false)
+  // A core signal: column labels recompute inside computedSignal, which tracks
+  // core signals and does not track React state.
+  const [language] = useState(() => createSignal<'en' | 'de'>('en'))
   const bodyRef = useRef<HTMLDivElement>(null)
   const previous = useRef<TableViewportController<RecordValue> | null>(null)
 
@@ -213,52 +239,55 @@ export function TableGeometryFixture() {
             },
           }
         : {}),
-      columns: [
-        ...(withTiles
-          ? [{ key: 'picture', label: 'Picture', source: SOURCE }]
-          : []),
-        {
-          key: 'name',
-          label: 'Name',
-          source: SOURCE,
-          sortable: true,
-          card: 'title',
-        },
-        {
-          key: 'paragraph',
-          label: 'Description',
-          source: SOURCE,
-          ...(reading ? { heightContent: readingContent } : {}),
-          progress: true,
-        },
-        {
-          key: 'badge',
-          label: 'Status',
-          source: SOURCE,
-          card: 'badge',
-          ...(withTiles ? { sortable: true } : {}),
-        },
-        ...(archive
-          ? ARCHIVE_COLUMNS.map(([key, label]) => ({
-              key,
-              label,
-              cellClass: 'text-nowrap',
-            }))
-          : []),
-        {
-          key: 'actions',
-          label: archive ? '' : 'Actions',
-          reads: [],
-          card: 'field',
-          cellClass: archive ? 'text-end' : undefined,
-        },
-        {
-          key: 'detail',
-          label: 'Expanded detail',
-          detail: true,
-          detailWide: true,
-        },
-      ],
+      columns: () => {
+        const labels = COLUMN_LABELS[language.get()]
+        return [
+          ...(withTiles
+            ? [{ key: 'picture', label: 'Picture', source: SOURCE }]
+            : []),
+          {
+            key: 'name',
+            label: labels.name,
+            source: SOURCE,
+            sortable: true,
+            card: 'title',
+          },
+          {
+            key: 'paragraph',
+            label: labels.paragraph,
+            source: SOURCE,
+            ...(reading ? { heightContent: readingContent } : {}),
+            progress: true,
+          },
+          {
+            key: 'badge',
+            label: labels.badge,
+            source: SOURCE,
+            card: 'badge',
+            ...(withTiles ? { sortable: true } : {}),
+          },
+          ...(archive
+            ? ARCHIVE_COLUMNS.map(([key, label]) => ({
+                key,
+                label,
+                cellClass: 'text-nowrap',
+              }))
+            : []),
+          {
+            key: 'actions',
+            label: archive ? '' : labels.actions,
+            reads: [],
+            card: 'field',
+            cellClass: archive ? 'text-end' : undefined,
+          },
+          {
+            key: 'detail',
+            label: labels.detail,
+            detail: true,
+            detailWide: true,
+          },
+        ]
+      },
       ...(rowHeight ? { rowHeight } : {}),
       bulkActions: [
         {
@@ -754,6 +783,17 @@ export function TableGeometryFixture() {
         }),
     ],
   ]
+  // The language attribute is written before the signal, so a reader of the
+  // document sees the new language in the same turn as the label change.
+  function applyLanguage(event: ChangeEvent<HTMLSelectElement>): void {
+    const raw = event.target.value
+    const value = raw === 'en' || raw === 'de' ? raw : null
+    if (value === null) {
+      return
+    }
+    document.documentElement.setAttribute('lang', value)
+    language.set(value)
+  }
   function select(
     id: string,
     label: string,
@@ -825,6 +865,17 @@ export function TableGeometryFixture() {
             }}
           />
           Right to left
+        </label>
+        <label>
+          Language
+          <select
+            className="form-select"
+            data-id="geometry-language"
+            onChange={applyLanguage}
+          >
+            <option value="en">English</option>
+            <option value="de">Deutsch</option>
+          </select>
         </label>
         {select('target', 'Target', target, TARGETS, setTarget)}
         {select(

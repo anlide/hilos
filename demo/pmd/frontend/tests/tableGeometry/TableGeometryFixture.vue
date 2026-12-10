@@ -16,6 +16,7 @@ import {
   Scope,
   TableViewportController,
   HIDDEN_VALUE,
+  createSignal,
   hilosTableRemovalReason,
   ingest,
   subscribeSignal,
@@ -102,6 +103,25 @@ const focusModalOpen = ref(false)
 const tilesEnabled = ref(false)
 const ambiguousFocus = ref(false)
 const rightToLeft = ref(false)
+// A core signal: column labels recompute inside computedSignal, which tracks
+// core signals and does not track a Vue ref.
+const language = createSignal<'en' | 'de'>('en')
+const COLUMN_LABELS = {
+  en: {
+    name: 'Name',
+    paragraph: 'Description',
+    badge: 'Status',
+    actions: 'Actions',
+    detail: 'Expanded detail',
+  },
+  de: {
+    name: 'Datensatzbezeichnung',
+    paragraph: 'Ausführliche Beschreibung',
+    badge: 'Bearbeitungsstatus',
+    actions: 'Verfügbare Aktionen',
+    detail: 'Erweiterte Einzelheiten',
+  },
+} as const
 // Self-contained pictures exercise native image decoding without a file service.
 const PICTURES = ['circle', 'rect', 'ellipse'].map(
   (shape) =>
@@ -124,38 +144,46 @@ const frame: HilosTableFrame = {
   subtitle: 'Synthetic controller ingress; no server delivery is claimed.',
   search: { placeholder: 'Find geometry records' },
   filters: [{ kind: 'toggle', key: 'status', label: 'Paused', on: 'paused' }],
-  columns: () => [
-    {
-      key: 'name',
-      label: 'Name',
-      source: SOURCE,
-      sortable: true,
-      card: 'title',
-    },
-    {
-      key: 'paragraph',
-      label: 'Description',
-      heightContent: mountedHeightContent.value,
-      progress: true,
-      source: SOURCE,
-    },
-    { key: 'badge', label: 'Status', card: 'badge', source: SOURCE },
-    ...(iconActions.value
-      ? ARCHIVE_COLUMNS.map(({ key, label }) => ({
-          key,
-          label,
-          cellClass: 'text-nowrap',
-        }))
-      : []),
-    {
-      key: 'actions',
-      label: iconActions.value ? '' : 'Actions',
-      cellClass: iconActions.value ? 'text-end' : undefined,
-      reads: [],
-      card: 'field',
-    },
-    { key: 'detail', label: 'Expanded detail', detail: true, detailWide: true },
-  ],
+  columns: () => {
+    const labels = COLUMN_LABELS[language.get()]
+    return [
+      {
+        key: 'name',
+        label: labels.name,
+        source: SOURCE,
+        sortable: true,
+        card: 'title',
+      },
+      {
+        key: 'paragraph',
+        label: labels.paragraph,
+        heightContent: mountedHeightContent.value,
+        progress: true,
+        source: SOURCE,
+      },
+      { key: 'badge', label: labels.badge, card: 'badge', source: SOURCE },
+      ...(iconActions.value
+        ? ARCHIVE_COLUMNS.map(({ key, label }) => ({
+            key,
+            label,
+            cellClass: 'text-nowrap',
+          }))
+        : []),
+      {
+        key: 'actions',
+        label: iconActions.value ? '' : labels.actions,
+        cellClass: iconActions.value ? 'text-end' : undefined,
+        reads: [],
+        card: 'field',
+      },
+      {
+        key: 'detail',
+        label: labels.detail,
+        detail: true,
+        detailWide: true,
+      },
+    ]
+  },
   bulkActions: [
     {
       key: 'inspect',
@@ -421,6 +449,22 @@ function applyDirection(): void {
     'dir',
     rightToLeft.value ? 'rtl' : 'ltr',
   )
+}
+
+// The language attribute is written before the signal, so a reader of the
+// document sees the new language in the same turn as the label change.
+function applyLanguage(event: Event): void {
+  const element = event.target
+  if (!(element instanceof HTMLSelectElement)) {
+    return
+  }
+  const raw = element.value
+  const value = raw === 'en' || raw === 'de' ? raw : null
+  if (value === null) {
+    return
+  }
+  document.documentElement.setAttribute('lang', value)
+  language.set(value)
 }
 
 function badge(): void {
@@ -760,6 +804,17 @@ onScopeDispose(() => {
           @change="applyDirection()"
         />Right to left</label
       >
+      <label
+        >Language
+        <select
+          class="form-select"
+          data-id="geometry-language"
+          @change="applyLanguage"
+        >
+          <option value="en">English</option>
+          <option value="de">Deutsch</option>
+        </select>
+      </label>
       <label
         >Target
         <select v-model="target" class="form-select" data-id="geometry-target">

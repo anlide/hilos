@@ -1345,10 +1345,13 @@ occupies only the inner block. Bootstrap supplies the grid, 4:3 ratio frame, and
 spacing; only measured numeric values travel through `--hilos-*` properties.
 
 Each adapter compares two independent signatures: one for wide/card and one for
-Tiles. Shared root width, zoom, and typography contribute to both. The wide/card
-signature tracks its wide layout environment. The tile's measured width, grid
-column count, tile-specific font and zoom, and grid gutters contribute only to
-Tiles.
+Tiles. Shared root width, zoom, and typography contribute to both. That shared
+part also includes the language of the nearest ancestor that carries a `lang`
+attribute and the table's computed direction. The ancestor attribute observer
+also watches `lang` and `dir`, so a language change without a reload releases
+the table the way a font change does. The wide/card signature tracks its wide
+layout environment. The tile's measured width, grid column count, tile-specific
+font and zoom, and grid gutters contribute only to Tiles.
 The probes read actual boxes rather than inferring columns from breakpoints, and a
 hidden grid reads as zero. A signature change invalidates its associated
 projection or projection pair. Column-key changes and completion of a relevant

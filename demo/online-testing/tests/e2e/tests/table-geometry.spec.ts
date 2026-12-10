@@ -746,6 +746,43 @@ test('G12 a table mounted right to left fixes its columns and takes a row update
   await expect(shownByTestId(page, 'geometry-badge-a')).toHaveText('Paused')
 })
 
+test('G13 a language or direction change under an open table refits its columns', async ({
+  page,
+}, info) => {
+  // Allocation captures the native box read before the handoff watch replaces it.
+  await observed(
+    page,
+    info,
+    'column-tracks',
+    await watchTableAllocation(expect, page, 'a', 'wide'),
+    async (tracks) => {
+      await observed(
+        page,
+        info,
+        'language-handoff',
+        await watchTableHandoff(expect, page, 'geometry-body'),
+        async () => {
+          await page.getByTestId('geometry-language').selectOption('de')
+          await expect(
+            shownByTestId(page, 'hilos-table-sort-name'),
+          ).toContainText('Datensatzbezeichnung')
+        },
+      )
+      await tracks.changed('tracks')
+      await observed(
+        page,
+        info,
+        'direction-handoff',
+        await watchTableHandoff(expect, page, 'geometry-body'),
+        async () => {
+          await page.getByTestId('geometry-rtl').check()
+          await expect(page.locator('html')).toHaveAttribute('dir', 'rtl')
+        },
+      )
+    },
+  )
+})
+
 test('B01/B03 first live archive actions fit their tracks and take native clicks and keyboard', async ({
   page,
 }, info) => {

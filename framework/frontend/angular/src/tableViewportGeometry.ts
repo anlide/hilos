@@ -471,6 +471,9 @@ export function createTableViewportGeometry(
       style.letterSpacing,
       style.wordSpacing,
       getComputedStyle(node.ownerDocument.documentElement).fontSize,
+      // Language words and mirrored direction release the old track latch.
+      node.closest('[lang]')?.getAttribute('lang') ?? '',
+      style.direction,
     ].join('|')
     return {
       wide: [
@@ -749,7 +752,7 @@ export function createTableViewportGeometry(
     for (let node: HTMLElement | null = root; node; node = node.parentElement)
       mutations?.observe(node, {
         attributes: true,
-        attributeFilter: ['class', 'style', 'hidden'],
+        attributeFilter: ['class', 'style', 'hidden', 'lang', 'dir'],
       })
     for (const node of [table, table?.parentElement])
       if (node)

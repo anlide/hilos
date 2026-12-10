@@ -20,6 +20,7 @@ import {
   HIDDEN_VALUE,
   Scope,
   TableViewportController,
+  createSignal,
   hilosTableRemovalReason,
   ingest,
   isHiddenValue,
@@ -92,6 +93,22 @@ const ARCHIVE_COLUMNS = [
   { key: 'duration', label: 'Duration', value: '2.7 s' },
   { key: 'restore', label: 'Restore', value: 'No restore' },
 ] as const
+const COLUMN_LABELS = {
+  en: {
+    name: 'Name',
+    paragraph: 'Description',
+    badge: 'Status',
+    actions: 'Actions',
+    detail: 'Expanded detail',
+  },
+  de: {
+    name: 'Datensatzbezeichnung',
+    paragraph: 'Ausführliche Beschreibung',
+    badge: 'Bearbeitungsstatus',
+    actions: 'Verfügbare Aktionen',
+    detail: 'Erweiterte Einzelheiten',
+  },
+} as const
 
 function entityRef(key: string): EntityRef {
   return { type: SOURCE, id: key }
@@ -378,6 +395,22 @@ function raw(key: string): TableRow {
           />
           Right to left
         </label>
+        <label>
+          Language
+          <select
+            #languageInput
+            class="form-select"
+            data-id="geometry-language"
+            (change)="applyLanguage(languageInput.value)"
+          >
+            <option [value]="'en'" [selected]="language.get() === 'en'">
+              English
+            </option>
+            <option [value]="'de'" [selected]="language.get() === 'de'">
+              Deutsch
+            </option>
+          </select>
+        </label>
       </div>
       <div class="d-flex flex-wrap gap-2 mb-3">
         @for (command of commands; track command.id) {
@@ -619,6 +652,7 @@ export class TableGeometryFixture {
   protected iconActions = false
   protected tilesEnabled = false
   protected rightToLeft = false
+  protected readonly language = createSignal<'en' | 'de'>('en')
   protected readonly archive = signal(false)
   protected readonly mounted = signal(true)
   protected readonly modalOpen = signal(false)
@@ -821,6 +855,15 @@ export class TableGeometryFixture {
     document.documentElement.setAttribute('dir', enabled ? 'rtl' : 'ltr')
   }
 
+  protected applyLanguage(raw: string): void {
+    const value = raw === 'en' || raw === 'de' ? raw : null
+    if (value === null) {
+      return
+    }
+    document.documentElement.setAttribute('lang', value)
+    this.language.set(value)
+  }
+
   protected startReading(): void {
     this.readingMode = true
     this.replace()
@@ -919,45 +962,53 @@ export class TableGeometryFixture {
             },
           }
         : {}),
-      columns: [
-        ...(tiles
-          ? [{ key: 'picture', label: 'Picture', source: SOURCE }]
-          : []),
-        {
-          key: 'name',
-          label: 'Name',
-          source: SOURCE,
-          sortable: true,
-          card: 'title',
-        },
-        {
-          key: 'paragraph',
-          label: 'Description',
-          source: SOURCE,
-          ...(reading ? { heightContent: this.heightContent } : {}),
-          progress: true,
-        },
-        { key: 'badge', label: 'Status', source: SOURCE, card: 'badge' },
-        ...(archive
-          ? ARCHIVE_COLUMNS.map(({ key, label }) => ({
-              key,
-              label,
-              cellClass: 'text-nowrap',
-            }))
-          : []),
-        {
-          key: 'actions',
-          label: archive ? '' : 'Actions',
-          reads: [],
-          cellClass: archive ? 'text-end' : undefined,
-        },
-        {
-          key: 'detail',
-          label: 'Expanded detail',
-          detail: true,
-          detailWide: true,
-        },
-      ],
+      columns: () => {
+        const labels = COLUMN_LABELS[this.language.get()]
+        return [
+          ...(tiles
+            ? [{ key: 'picture', label: 'Picture', source: SOURCE }]
+            : []),
+          {
+            key: 'name',
+            label: labels.name,
+            source: SOURCE,
+            sortable: true,
+            card: 'title',
+          },
+          {
+            key: 'paragraph',
+            label: labels.paragraph,
+            source: SOURCE,
+            ...(reading ? { heightContent: this.heightContent } : {}),
+            progress: true,
+          },
+          {
+            key: 'badge',
+            label: labels.badge,
+            source: SOURCE,
+            card: 'badge',
+          },
+          ...(archive
+            ? ARCHIVE_COLUMNS.map(({ key, label }) => ({
+                key,
+                label,
+                cellClass: 'text-nowrap',
+              }))
+            : []),
+          {
+            key: 'actions',
+            label: archive ? '' : labels.actions,
+            reads: [],
+            cellClass: archive ? 'text-end' : undefined,
+          },
+          {
+            key: 'detail',
+            label: labels.detail,
+            detail: true,
+            detailWide: true,
+          },
+        ]
+      },
       ...(rowHeight ? { rowHeight } : {}),
       ...(viewsAlone
         ? {}
