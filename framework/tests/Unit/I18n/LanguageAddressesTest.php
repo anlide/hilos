@@ -23,6 +23,7 @@ final class LanguageAddressesTest extends TestCase
     private ?EnvAccessor $previousEnv;
     private string|false $previousHosts;
     private string|false $previousMainHost;
+    private string|false $previousCookieDomain;
 
     protected function setUp(): void
     {
@@ -30,7 +31,9 @@ final class LanguageAddressesTest extends TestCase
         $this->previousEnv = Hilos::$env;
         $this->previousHosts = getenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
         $this->previousMainHost = getenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         Hilos::$env = new EnvAccessor(EnvCatalogStub::class);
     }
 
@@ -45,6 +48,11 @@ final class LanguageAddressesTest extends TestCase
             putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name);
         } else {
             putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=' . $this->previousMainHost);
+        }
+        if ($this->previousCookieDomain === false) {
+            putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        } else {
+            putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
         }
         Hilos::$env = $this->previousEnv;
         parent::tearDown();
@@ -277,6 +285,70 @@ final class LanguageAddressesTest extends TestCase
         putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
 
         $this->assertNull(LanguageAddresses::forTab(false));
+    }
+
+    public function testSessionCookieDomainCoversEveryLanguageAddress(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $this->assertSame(
+            "Session cookie domain 'example.org' covers language addresses: "
+            . 'example.org (main), de.example.org, ru.example.org',
+            LanguageAddresses::sessionCookieDomainCoverage(),
+        );
+    }
+
+    public function testSessionCookieDomainCoversSomeLanguageAddresses(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=de=de.example.org,ru=example.de');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $this->assertSame(
+            "Session cookie domain 'example.org' covers language addresses: "
+            . 'example.org (main), de.example.org; outside it: example.de',
+            LanguageAddresses::sessionCookieDomainCoverage(),
+        );
+    }
+
+    public function testSessionCookieDomainCoversNoLanguageAddress(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=de=de.example.org,ru=example.de');
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=example.org');
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.com');
+
+        $this->assertSame(
+            "Session cookie domain 'example.com' covers no language address; outside it: "
+            . 'example.org (main), de.example.org, example.de',
+            LanguageAddresses::sessionCookieDomainCoverage(),
+        );
+
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+
+        $this->assertSame(
+            'Session cookie domain is not set (HILOS_SESSION_COOKIE_DOMAIN): no language address is covered: '
+            . 'example.org (main), de.example.org, example.de',
+            LanguageAddresses::sessionCookieDomainCoverage(),
+        );
+
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name);
+
+        $this->assertNull(LanguageAddresses::sessionCookieDomainCoverage());
+    }
+
+    public function testSessionCookieDomainLeavesTheMainHostOutside(): void
+    {
+        putenv(EnvConstants::HILOS_LANGUAGE_HOSTS->name . '=' . self::DECLARED);
+        putenv(EnvConstants::HILOS_LANGUAGE_MAIN_HOST->name . '=www.example.net');
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $this->assertSame(
+            "Session cookie domain 'example.org' covers language addresses: "
+            . 'de.example.org, ru.example.org; outside it: www.example.net (main)',
+            LanguageAddresses::sessionCookieDomainCoverage(),
+        );
     }
 
     /**

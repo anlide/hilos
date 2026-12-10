@@ -262,7 +262,16 @@ shares one session with every other address under it; any host outside that
 domain — and every installation that leaves it unset — receives a host-only
 cookie and keeps a session of its own. Everything under the declared session
 domain receives the session token: the domain is a single trust zone, so do not
-host third-party or untrusted content under it. In the language window on an
+host third-party or untrusted content under it. The daemon writes one line at
+start naming which of the main host and the language addresses lie under the
+session domain and which lie outside it
+(`LanguageAddresses::sessionCookieDomainCoverage()`). That line is about the
+hosts of pages when the socket is opened on the page's host; with `VITE_WS_URL`
+the cookie is decided by the socket's host, which the daemon does not see. A
+guest's choice of a language that has no address of its own reaches the main
+address only when both the main host and the language address lie under the
+session domain; otherwise the main address opens with a session of its own. In
+the language window on an
 address a person's choice counts only when it is of the tab's own language: a
 choice of another language (Russian in the account on a German address) does not
 take effect and is not marked — the address's language is marked without a

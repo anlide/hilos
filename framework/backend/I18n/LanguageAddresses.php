@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\I18n;
 
+use Hilos\Auth\Session\SessionCookieDomain;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Environment\Exception\EnvException;
@@ -123,6 +124,73 @@ final class LanguageAddresses
         }
 
         return $host;
+    }
+
+    /**
+     * Startup line naming which language-address hosts sit under the session cookie domain.
+     *
+     * The line speaks about those hosts, not about a session: the cookie is decided by the
+     * Host of the socket, and VITE_WS_URL is not visible to the daemon. Environment only, no I/O.
+     *
+     * @return ?string Info line; null when no language address is declared
+     * @throws EnvException When a key is absent from the environment catalog
+     * @throws EnvInvalidValueException When the declaration of language addresses or of the main host
+     *     is malformed, which the daemon start has refused already
+     */
+    public static function sessionCookieDomainCoverage(): ?string
+    {
+        $hosts = self::hosts();
+        if ($hosts === []) {
+            return null;
+        }
+        $mainHost = self::mainHost();
+        if ($mainHost === null) {
+            return null;
+        }
+
+        $mainLabel = $mainHost . ' (main)';
+        $domain = SessionCookieDomain::declared();
+        if ($domain === null) {
+            // Decided before the split: forHost() answers null for every host when the domain is
+            // unset, which would report a domain that covers nothing instead of one that is not set.
+            $labels = [$mainLabel];
+            foreach ($hosts as $host) {
+                $labels[] = $host;
+            }
+
+            return 'Session cookie domain is not set ('
+                . EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name
+                . '): no language address is covered: '
+                . implode(', ', $labels);
+        }
+
+        $covered = [];
+        $outside = [];
+        if (SessionCookieDomain::forHost($mainHost) !== null) {
+            $covered[] = $mainLabel;
+        } else {
+            $outside[] = $mainLabel;
+        }
+        foreach ($hosts as $host) {
+            if (SessionCookieDomain::forHost($host) !== null) {
+                $covered[] = $host;
+            } else {
+                $outside[] = $host;
+            }
+        }
+        if ($covered === []) {
+            return "Session cookie domain '{$domain}' covers no language address; outside it: "
+                . implode(', ', $outside);
+        }
+        if ($outside === []) {
+            return "Session cookie domain '{$domain}' covers language addresses: "
+                . implode(', ', $covered);
+        }
+
+        return "Session cookie domain '{$domain}' covers language addresses: "
+            . implode(', ', $covered)
+            . '; outside it: '
+            . implode(', ', $outside);
     }
 
     /**

@@ -16,8 +16,8 @@ use Hilos\Hilos;
  * cookie carry Domain=<domain> for requests whose Host matches or sits beneath that domain,
  * allowing a split page host and WebSocket host to share one session.
  *
- * Every call reads Hilos::$env directly with no I/O or process cache, keeping {@see forHost()}
- * safe on the master WebSocket handshake path.
+ * The declared domain is read from Hilos::$env on every call, with no I/O or process cache,
+ * keeping {@see forHost()} safe on the master WebSocket handshake path.
  */
 final class SessionCookieDomain
 {
@@ -34,6 +34,25 @@ final class SessionCookieDomain
     private const string HOST_ONLY_COOKIE_PREFIX = '__Host-';
 
     /**
+     * Declared session cookie domain, trimmed and read in lower case.
+     *
+     * Empty or blank is not a domain. This does not judge the shape of the value;
+     * assertConfigured() does that and quotes it as declared.
+     *
+     * @return ?string Lowercase domain; null when the variable is unset or blank
+     * @throws EnvException When the environment value cannot be read
+     */
+    public static function declared(): ?string
+    {
+        $declared = trim(Hilos::$env[EnvConstants::HILOS_SESSION_COOKIE_DOMAIN]->string());
+        if ($declared === '') {
+            return null;
+        }
+
+        return strtolower($declared);
+    }
+
+    /**
      * Resolves the cookie Domain attribute for a request Host header.
      *
      * Pure memory lookup (env and header string only, no I/O), safe to call on the master
@@ -45,8 +64,8 @@ final class SessionCookieDomain
      */
     public static function forHost(?string $hostHeader): ?string
     {
-        $declared = trim(Hilos::$env[EnvConstants::HILOS_SESSION_COOKIE_DOMAIN]->string());
-        if ($declared === '' || $hostHeader === null) {
+        $domain = self::declared();
+        if ($domain === null || $hostHeader === null) {
             return null;
         }
 
@@ -55,7 +74,6 @@ final class SessionCookieDomain
             return null;
         }
 
-        $domain = strtolower($declared);
         if ($host === $domain || str_ends_with($host, self::LABEL_SEPARATOR . $domain)) {
             return $domain;
         }
