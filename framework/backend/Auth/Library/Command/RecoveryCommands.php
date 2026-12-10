@@ -120,13 +120,15 @@ final class RecoveryCommands extends AbstractLibraryCommands
      * challenge that is already gone is answered before a code is judged against it, so a
      * stale screen is never told it made a typo.
      *
-     * The grant is written for THIS address only - a session with a second tab parked on
-     * another address must not have that one opened by a code proven here - and it is
-     * written by the session holder rather than here (HIL-685): it edits parked rows,
-     * which this library may add and remove but not amend, and the holder is already
-     * walking those very rows to converge the session's other tabs. Making sure the
-     * initiator has a row at all, which a browser that reconnected between the code and
-     * this submit would have lost, moved with it.
+     * The grant is written for THIS address only, and it is written by the session holder
+     * rather than here (HIL-685): it edits parked rows, which this library may add and
+     * remove but not amend, and the holder is already walking those very rows to converge
+     * the session's other tabs. A session recovers one address (HIL-2562), so a code proven
+     * here for an address the session has since left takes the recovery back to it: the
+     * holder sends the tabs of the other address to the address field before it grants, the
+     * last proven code being the session's last word. Making sure the initiator has a row
+     * at all, which a browser that reconnected between the code and this submit would have
+     * lost, moved with it.
      *
      * @param string $acceptKey Accept key the action arrived on
      * @param ConfirmPasswordResetActionDTO $dto Parsed confirm payload (email, code)
@@ -202,6 +204,12 @@ final class RecoveryCommands extends AbstractLibraryCommands
      * list (HIL-650). That list lives only on the server, and this refusal also precedes
      * the code spend, preserving the recovery grant for another submit.
      *
+     * A fifth way splits the missing grant in two (HIL-2562): a session that still has rows
+     * of a recovery and no grant on them took its recovery onto another address in another
+     * tab, which un-granted this one. That tab is told the recovery moved, the same words
+     * the holder sent it when it happened ({@see recoveryMovedOutcome()}), rather than that a
+     * code it may well have proven expired. Only a session with no rows at all hears "expired".
+     *
      * The force-logout is the point of resetting a password at all: it is done when access
      * has leaked, so the reset takes the account back rather than adding one more live
      * session to it. The trust of the person's other browsers goes with it: the person's agent
@@ -224,7 +232,7 @@ final class RecoveryCommands extends AbstractLibraryCommands
 
         $email = $this->grantedRecoveryIdentifier($acting->sessionToken);
         if ($email === null) {
-            return AuthFlowOutcome::rejectTo(
+            return $this->recoveryMovedOutcome($acting) ?? AuthFlowOutcome::rejectTo(
                 AuthFlowOutcome::CODE_RESET_CODE_EXPIRED,
                 AuthFlowStep::IDENTIFIER,
                 AuthFlowIntent::RECOVERY,
@@ -315,5 +323,33 @@ final class RecoveryCommands extends AbstractLibraryCommands
         }
 
         return null;
+    }
+
+    /**
+     * The refusal a password save gets when its session went on to recover another address (HIL-2562).
+     *
+     * The recovery twin of {@see AbstractLibraryCommands::registrationMovedOutcome()}. A session
+     * recovers one address, so another tab of the browser asking a code for a different one
+     * takes the recovery away from this tab, grant included. The sessions holder sends this
+     * tab back to the address field when that happens; a tab that missed the frame learns it
+     * here instead, at its save. The rows the session still has are the sign: a session with
+     * none has no recovery that could have moved, and the caller's "expired" stands for it.
+     *
+     * @param ActingSession $acting Browser that submitted the password
+     * @return ?AuthFlowOutcome The move back to the address field, or null when the session has no recovery rows
+     * @throws HilosException When the runtime read fails
+     */
+    private function recoveryMovedOutcome(ActingSession $acting): ?AuthFlowOutcome
+    {
+        if (Hilos::$rt->hilosRecoveryWaiters->forSessionToken($acting->sessionToken) === []) {
+            return null;
+        }
+
+        return AuthFlowOutcome::rejectTo(
+            AuthFlowOutcome::CODE_RECOVERY_MOVED,
+            AuthFlowStep::IDENTIFIER,
+            AuthFlowIntent::RECOVERY,
+            AuthMessages::RECOVERY_MOVED,
+        );
     }
 }

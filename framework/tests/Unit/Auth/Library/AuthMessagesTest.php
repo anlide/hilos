@@ -29,6 +29,10 @@ final class AuthMessagesTest extends TestCase
             'taken address' => ['identifier_taken', 'That address already has an account — sign in instead.'],
             'expired registration' => ['reservation_expired', 'That registration expired. Ask for a new code.'],
             'moved registration' => ['registration_moved', 'You started another registration in another tab, so this one was closed.'],
+            'moved recovery' => [
+                'recovery_moved',
+                'You started another password recovery in another tab, so this one was closed.',
+            ],
             'expired reset' => ['reset_code_expired', 'That reset code has expired. Ask for a new one.'],
             'completed recovery' => [
                 'password_already_changed',

@@ -2025,12 +2025,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * the grant belongs to the SESSION, so a connection that never submitted anything still
      * inherits the step its siblings reached.
      *
-     * The row is chosen by the SAME rule the saving step finds its address with
-     * ({@see RecoveryCommands::grantedRecoveryIdentifier()}): the first row of the session
-     * carrying a grant names the password step, and with no granted row the first parked
-     * row names the code step. One rule and not two - a screen and a submit that picked
-     * different rows would offer "choose a new password" and then refuse the save for an
-     * address the person never saw.
+     * The address is the session's one ({@see self::sessionRecoveryAddress()}): a session
+     * recovers a single address, its rows all name it (HIL-2562), so there is no row to
+     * choose between. The step is the password one when any row of the session carries the
+     * grant - the same rows the saving step reads its address off
+     * ({@see RecoveryCommands::grantedRecoveryIdentifier()}) - and the code one otherwise.
      *
      * Answered only while the code behind it is still alive, because the grant is worth
      * exactly what the code is: a dead code makes the password step a screen that refuses
@@ -2055,22 +2054,19 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             return null;
         }
 
-        $granted = null;
-        $firstParked = null;
+        $identifier = $this->sessionRecoveryAddress($session->token);
+        if ($identifier === null) {
+            return null;
+        }
+
+        $step = AuthFlowStep::CODE;
         foreach (Hilos::$rt?->hilosRecoveryWaiters->forSessionToken($session->token) ?? [] as $parked) {
-            $firstParked ??= $parked;
             if ($parked->codeAccepted) {
-                $granted = $parked;
+                $step = AuthFlowStep::SET_PASSWORD;
                 break;
             }
         }
 
-        $waiter = $granted ?? $firstParked;
-        if ($waiter === null) {
-            return null;
-        }
-
-        $identifier = $waiter->identifier;
         if (!new PasswordRecoveryService()->hasLiveCode($identifier)) {
             return null;
         }
@@ -2087,14 +2083,29 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             HandshakeResponseSignalData::identifier => $identifier,
             HandshakeResponseSignalData::kind => IdentifierDetection::KIND_EMAIL,
             HandshakeResponseSignalData::intent => AuthFlowIntent::RECOVERY,
-            HandshakeResponseSignalData::step => $granted === null
-                ? AuthFlowStep::CODE
-                : AuthFlowStep::SET_PASSWORD,
+            HandshakeResponseSignalData::step => $step,
             HandshakeResponseSignalData::channel => null,
             HandshakeResponseSignalData::expiresAt => $expiresAt,
             HandshakeResponseSignalData::code => null,
             HandshakeResponseSignalData::message => null,
         ];
+    }
+
+    /**
+     * The one address a session recovers, or null when it recovers none (HIL-2562).
+     *
+     * A session recovers one address at a time: the rows of an address it leaves are released
+     * when it moves ({@see self::leaveRecoveryAddress()}), so every row it still has names the
+     * same address and the first one answers for all. The runtime is read null-safe because the
+     * handshake reaches here too, where a project without recovery may carry no runtime.
+     *
+     * @param string $sessionToken Session token whose recovery address is wanted
+     * @return ?string Address the session's recovery rows name, or null when it has no row
+     * @throws HilosException When the runtime read fails
+     */
+    private function sessionRecoveryAddress(string $sessionToken): ?string
+    {
+        return (Hilos::$rt?->hilosRecoveryWaiters->forSessionToken($sessionToken) ?? [])[0]->identifier ?? null;
     }
 
     /**
@@ -4360,19 +4371,13 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
 
         // The recovery half is read by SESSION, never by address: another session recovering
         // the same address is still recovering it. A tab with no row of its own is named by the
-        // address the handshake would describe - the granted row first, else the first parked.
+        // session's one recovery address, the one the handshake would describe (HIL-2562).
         $recovering = [];
-        $granted = null;
-        $firstParked = null;
         foreach (Hilos::$rt->hilosRecoveryWaiters->forSessionToken($sessionToken) as $waiter) {
             $recovering[$waiter->acceptKey] = $waiter->identifier;
-            $firstParked ??= $waiter->identifier;
-            if ($waiter->codeAccepted) {
-                $granted ??= $waiter->identifier;
-            }
         }
 
-        $recoveryAddress = $granted ?? $firstParked;
+        $recoveryAddress = $this->sessionRecoveryAddress($sessionToken);
         if ($recoveryAddress !== null) {
             foreach ($this->sessionConnectionKeys($sessionToken) as $acceptKey) {
                 $recovering[$acceptKey] ??= $recoveryAddress;
@@ -4486,6 +4491,71 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
+     * Sends back to the address field the tabs of a session left on an address it no longer
+     * recovers (HIL-2562).
+     *
+     * A session recovers one address at a time, as it registers one. A tab that asks a code
+     * for another address, or proves one, moves the whole recovery there, and the tabs still
+     * standing on the older address would otherwise keep a code screen - or a password screen
+     * whose grant the move took away - that ends in a refusal. They are found the two ways
+     * {@see self::leaveRegistrationAddress()} finds its tabs: a row of the session naming
+     * another address, and a tab with no row at all, named by that address - it may have
+     * opened its code screen off the session's step frame without ever parking. A tab whose
+     * row already names the new address is this recovery's own and is left alone, so asking
+     * the same address again moves nobody.
+     *
+     * Everything is read before anything is released, so the left address is known even when
+     * the only row naming it is the initiator's. The initiator's row is not released: the
+     * caller re-points it next, and its own action reply answers it. The registration wait,
+     * its hold and the send-progress line are not touched - a registration is not a recovery.
+     *
+     * @param string $sessionToken Session token whose recovery moves
+     * @param string $identifier Normalized address the recovery moves to (lowercased email)
+     * @param string $initiatorAcceptKey Accept key that moved it, answered by its own action reply
+     * @throws HilosException On runtime failure
+     * @throws InvalidArgumentException When a converge frame cannot be named
+     */
+    private function leaveRecoveryAddress(string $sessionToken, string $identifier, string $initiatorAcceptKey): void
+    {
+        $left = [];
+        $leftAddress = null;
+        foreach (Hilos::$rt->hilosRecoveryWaiters->forSessionToken($sessionToken) as $waiter) {
+            if ($waiter->identifier !== $identifier) {
+                $left[$waiter->acceptKey] = $waiter->identifier;
+                $leftAddress ??= $waiter->identifier;
+            }
+        }
+
+        if ($leftAddress !== null) {
+            foreach ($this->sessionConnectionKeys($sessionToken) as $acceptKey) {
+                if (!isset(Hilos::$rt->hilosRecoveryWaiters[$acceptKey])) {
+                    $left[$acceptKey] ??= $leftAddress;
+                }
+            }
+        }
+
+        foreach ($left as $acceptKey => $leftIdentifier) {
+            if ($acceptKey === $initiatorAcceptKey) {
+                continue;
+            }
+
+            Hilos::$rt->hilosRecoveryWaiters->actions->release($acceptKey);
+            $this->sendToUser(
+                HilosSignalConstants::HILOS_AUTH_CONVERGE,
+                $acceptKey,
+                new AuthConvergeSignalData(
+                    $acceptKey,
+                    $leftIdentifier,
+                    AuthFlowStep::IDENTIFIER,
+                    AuthFlowIntent::RECOVERY,
+                    AuthMessages::forNoticeCode(AuthFlowOutcome::CODE_RECOVERY_MOVED),
+                    AuthFlowOutcome::CODE_RECOVERY_MOVED,
+                ),
+            );
+        }
+    }
+
+    /**
      * Opens the password step in the other tabs of a session that just proved its address (HIL-825).
      *
      * The registration twin of {@see grantRecoveryToSession()}. A code accepted in one tab
@@ -4544,11 +4614,12 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * The tabs are the SESSION's, not the parked rows' (HIL-915). The runtime list is a
      * projection and not the truth, exactly as {@see self::parkedAcceptKeys()} says of the
      * registration half: a row is written only when a socket asks for a code or handshakes
-     * into a live recovery, so a tab that was open before the recovery began holds none,
-     * and one that asked earlier may hold a row naming an address the session has since
-     * left. Every live socket of the session is entitled to the step whether or not it was
-     * ever parked - the handshake derives it from the session, which is why a reload
-     * always cured such a tab - so the push reads the same two sources.
+     * into a live recovery, so a tab that was open before the recovery began holds none.
+     * A row naming an address the session has since left is not among them any more: the
+     * move released it and sent its tab to the address field (HIL-2562). Every live socket
+     * of the session is entitled to the step whether or not it was ever parked - the
+     * handshake derives it from the session, which is why a reload always cured such a
+     * tab - so the push reads the same two sources.
      *
      * No row is tested for the address: a socket read off the connection registry carries
      * none. The frame names the proven address and the surface that receives it drops it
@@ -10134,8 +10205,14 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     /**
      * Opens the password step for a browser whose recovery code was just accepted.
      *
-     * Four steps, and the order is the mechanism (HIL-416, HIL-685). The initiator's row
-     * is made to say THIS address first - a browser that reconnected between asking for
+     * Five steps, and the order is the mechanism (HIL-416, HIL-685, HIL-2562). The tabs of
+     * the session standing on another address are sent to the address field first
+     * ({@see self::leaveRecoveryAddress()}): a code proven for an address the session has
+     * since left takes the recovery back to it, the last action of the session deciding, as
+     * the grant below already decides by the last proven code. That is read before the
+     * initiator's row moves, so a session whose only row is the initiator's still knows
+     * which address it left. The initiator's row
+     * is made to say THIS address next - a browser that reconnected between asking for
      * the code and proving it lost the row its grant is written on, and one whose
      * wait-moved frame never arrived has a row naming the address it walked away from.
      * Re-pointing rather than parking is what makes this handler answer for itself: the
@@ -10158,6 +10235,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      */
     private function openRecoveryPasswordStep(AuthRecoveryGrantedSignalData $frame): void
     {
+        $this->leaveRecoveryAddress($frame->sessionToken, $frame->identifier, $frame->initiatorAcceptKey);
         Hilos::$rt->hilosRecoveryWaiters->actions->repoint(
             $frame->initiatorAcceptKey,
             $frame->identifier,
@@ -10354,7 +10432,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * address it was proven for and of no other. A person who asks for a second code from
      * the same tab has left the first address, and the grant does not follow them.
      *
-     * The step the session now recovers on goes to every tab of it once the row stands (HIL-2561).
+     * The move is the whole session's (HIL-2562): a session recovers one address, so before the
+     * row is re-pointed the tabs left on the older address are released and sent to the address
+     * field ({@see self::leaveRecoveryAddress()}) - read first, while the rows still say which
+     * address that was. The step the session now recovers on goes to every tab of it last, once
+     * the row stands (HIL-2561).
      *
      * @param AuthRecoveryWaitMovedSignalData $frame Connection, address, and session it recovers now
      * @throws HilosException On runtime failure
@@ -10362,6 +10444,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      */
     private function moveRecoveryWait(AuthRecoveryWaitMovedSignalData $frame): void
     {
+        $this->leaveRecoveryAddress($frame->sessionToken, $frame->identifier, $frame->acceptKey);
         Hilos::$rt->hilosRecoveryWaiters->actions->repoint(
             $frame->acceptKey,
             $frame->identifier,

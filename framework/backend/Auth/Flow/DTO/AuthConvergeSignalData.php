@@ -25,7 +25,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketAcceptKeySignalDTO;
  * parked on one address, and a step change for a different one must be ignorable
  * rather than applied to whatever the person is typing now.
  *
- * Three cases produce it, and the difference is entirely in the fields: a confirmed
+ * Four cases produce it, and the difference is entirely in the fields: a confirmed
  * registration sends {@see AuthFlowStep::DONE} with no code (the session is signed
  * in as the new account by then), and an expired reservation sends
  * {@see AuthFlowStep::CODE_EXPIRED} under {@see AuthFlowIntent::REGISTER} with
@@ -34,7 +34,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketAcceptKeySignalDTO;
  * type with an error that would read as "wrong code" (HIL-828). A tab whose session took
  * its registration onto another address is sent {@see AuthFlowStep::IDENTIFIER} under
  * {@see AuthFlowIntent::REGISTER} with {@see AuthFlowOutcome::CODE_REGISTRATION_MOVED},
- * named by the address it was standing on (HIL-2560).
+ * named by the address it was standing on (HIL-2560). A tab whose session took its password
+ * recovery onto another address is sent the same step under {@see AuthFlowIntent::RECOVERY}
+ * with {@see AuthFlowOutcome::CODE_RECOVERY_MOVED}, named by the address it left (HIL-2562).
  */
 final class AuthConvergeSignalData extends BaseDTO implements SignalDataInterface, WebSocketAcceptKeySignalDTO
 {

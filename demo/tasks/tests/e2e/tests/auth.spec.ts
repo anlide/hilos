@@ -1112,6 +1112,64 @@ test('opens a fresh tab on the new-password step once the code is accepted', asy
   await expect(second.getByTestId('self-user')).toHaveText(nameFromEmail(email))
 })
 
+test('sends a tab off its new-password screen when another tab of the browser asks a recovery code for a different address', async ({
+  page,
+  context,
+}) => {
+  // HIL-2562. A session holds one password recovery, so tab B asking a code for
+  // another address moves the recovery there whole; tab A, already on the
+  // password screen of its own address, is told at once and leaves it for the
+  // field, keeping its address and saying why - it cannot save a password of an
+  // address the session no longer recovers.
+  const left = uniqueEmail()
+  const moved = uniqueEmail()
+
+  await createTestUser(expect, page, { email: left })
+  await gotoPage(expect, page, '/profile')
+  await expect(page.getByTestId('profile-name')).toBeVisible()
+  await logout(expect, page)
+  await createTestUser(expect, page, { email: moved })
+  await gotoPage(expect, page, '/profile')
+  await expect(page.getByTestId('profile-name')).toBeVisible()
+  await logout(expect, page)
+
+  await gotoPage(expect, page, '/profile')
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  // Tab B types its own address BEFORE tab A proves its code: an empty field of
+  // the session follows the session's step, an address typed in it does not.
+  const second = await context.newPage()
+  await gotoPage(expect, second, '/')
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await typeInto(second.getByTestId('auth-identifier'), moved)
+  await expect(second.getByTestId('auth-password')).toBeVisible()
+
+  // Tab A recovers its address as far as the password screen.
+  await typeInto(page.getByTestId('auth-identifier'), left)
+  await expect(page.getByTestId('auth-password')).toBeVisible()
+  await page.getByTestId('auth-recovery').click()
+  await expect(page.getByTestId('auth-code')).toBeVisible()
+  await typeInto(
+    page.getByTestId('auth-code'),
+    await readPasswordResetCode(left),
+  )
+  await clickSubmit(expect, page.getByTestId('auth-submit'))
+  await expect(page.getByTestId('auth-new-password')).toBeVisible()
+
+  await second.getByTestId('auth-recovery').click()
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+
+  await expect(page.getByTestId('auth-new-password')).toHaveCount(0)
+  await expect(page.getByTestId('auth-identifier')).toHaveValue(left)
+  await expect(page.getByTestId('auth-notice')).toContainText(
+    'another password recovery',
+  )
+
+  // The tab that moved keeps the recovery it asked for.
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+})
+
 // FIXME(F-037, 2026-10-26): test timeout waiting for auth-surface to close · свой · попытка 2 · HIL-1655
 test.fixme('tells the tab that did not save the password that the flow succeeded', async ({
   page,

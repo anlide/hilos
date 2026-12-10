@@ -35,6 +35,10 @@ use Hilos\Runtime\Exception\RtWriteBackpressureException;
  * in one tab opens the password step in every tab of that session and in no tab of
  * anyone else's, which is the session-binding this flow is named for.
  *
+ * A session's rows name ONE address (HIL-2562). Nothing here enforces it: the holder does,
+ * by releasing the rows of the address a session leaves before it re-points the row that
+ * moved it - on a new code asked and on a code proven alike.
+ *
  * @extends RtActions<RecoveryWaiter, RecoveryWaiters, StateRecoveryWaiters>
  * @property-read StateRecoveryWaiters $stateCollection
  */
@@ -138,12 +142,13 @@ final class RecoveryWaitersActions extends RtActions
      * because a session is its tabs - refusing the second tab would be refusing the
      * same person.
      *
-     * The identifier is half the grant, not decoration. A session is its tabs, and two
-     * tabs may be parked on two DIFFERENT addresses; granting by session alone would
-     * let a code proven for one address open the password step of the other, which is
-     * an account takeover with no code involved. So the address that was proven is
-     * granted and every other address of the session is un-granted in the same pass:
-     * a session is on one recovery at a time, and the last code it proved says which.
+     * The identifier is half the grant, not decoration. A session recovers one address at a
+     * time, and the holder keeps its rows on that one (HIL-2562): two tabs parked on two
+     * different addresses are no longer a state the flow reaches. The match by address
+     * stays as the backstop of that rule - granting by session alone would let a row the
+     * rule ever missed open the password step of an address no code was proven for. So the
+     * address that was proven is granted and every other address of the session is
+     * un-granted in the same pass, and the last code the session proved says which.
      *
      * A session with no parked row is a silent no-op: the caller has already answered
      * the code, and there is nothing here that could make that answer wrong.

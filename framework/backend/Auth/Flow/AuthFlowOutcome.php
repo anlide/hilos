@@ -44,6 +44,12 @@ final class AuthFlowOutcome extends ActionReplyDTO
      */
     public const string CODE_REGISTRATION_MOVED = 'registration_moved';
 
+    /**
+     * The session took its password recovery onto another address in another tab: this one
+     * goes back to the address field (HIL-2562).
+     */
+    public const string CODE_RECOVERY_MOVED = 'recovery_moved';
+
     public const string CODE_CONSENT_REQUIRED = 'consent_required';
     public const string CODE_CONSENT_REVISED = 'consent_revised';
     public const string CODE_OAUTH_SIGN_IN_EXPIRED = 'oauth_sign_in_expired';

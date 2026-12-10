@@ -111,6 +111,10 @@ final class AuthFlowOutcomeTest extends TestCase
             'taken address' => ['identifier_taken', 'That address already has an account — sign in instead.'],
             'expired registration' => ['reservation_expired', 'That registration expired. Ask for a new code.'],
             'moved registration' => ['registration_moved', 'You started another registration in another tab, so this one was closed.'],
+            'moved recovery' => [
+                'recovery_moved',
+                'You started another password recovery in another tab, so this one was closed.',
+            ],
             'expired reset' => ['reset_code_expired', 'That reset code has expired. Ask for a new one.'],
             'completed recovery' => [
                 'password_already_changed',
@@ -162,6 +166,11 @@ final class AuthFlowOutcomeTest extends TestCase
                 'registration_moved',
                 AuthMessages::REGISTRATION_MOVED,
                 'You started another registration in another tab, so this one was closed.',
+            ],
+            'moved recovery' => [
+                'recovery_moved',
+                AuthMessages::RECOVERY_MOVED,
+                'You started another password recovery in another tab, so this one was closed.',
             ],
             'reset' => ['reset_code_expired', AuthMessages::RESET_CODE_EXPIRED, 'That reset code is no longer valid, please start again'],
             'link' => ['magic_link_invalid', AuthMessages::MAGIC_LINK_INVALID, 'This sign-in link is invalid or expired'],

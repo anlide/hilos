@@ -106,6 +106,12 @@ final class AuthMessages
      */
     public const string REGISTRATION_MOVED = 'You started another registration in another tab, so this one was closed.';
 
+    /**
+     * Message for a tab whose password recovery the session moved onto another address (HIL-2562).
+     * One sentence for the converge and the action reply alike, as {@see self::REGISTRATION_MOVED}.
+     */
+    public const string RECOVERY_MOVED = 'You started another password recovery in another tab, so this one was closed.';
+
     public const string CONSENT_REVISED =
         'The terms were updated while you were reading. Review the differences and accept again.';
     public const string TERMS_UNPUBLISHED =
@@ -324,6 +330,7 @@ final class AuthMessages
             AuthFlowOutcome::CODE_IDENTIFIER_TAKEN => 'That address already has an account — sign in instead.',
             AuthFlowOutcome::CODE_RESERVATION_EXPIRED => 'That registration expired. Ask for a new code.',
             AuthFlowOutcome::CODE_REGISTRATION_MOVED => self::REGISTRATION_MOVED,
+            AuthFlowOutcome::CODE_RECOVERY_MOVED => self::RECOVERY_MOVED,
             AuthFlowOutcome::CODE_RESET_CODE_EXPIRED => 'That reset code has expired. Ask for a new one.',
             AuthFlowOutcome::CODE_PASSWORD_ALREADY_CHANGED =>
                 'The password was already changed on another device. Sign in with the new one.',

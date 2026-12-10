@@ -17,6 +17,7 @@ use Hilos\Auth\Flow\AuthFlowIntent;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Flow\AuthFlowStep;
 use Hilos\Auth\Flow\DTO\AuthConvergeSignalData;
+use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownActionException;
@@ -167,52 +168,62 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
     }
 
     /**
-     * A code proven for one address grants that address and no other of the session.
+     * A code asked in another tab sends the first tab back to its address (HIL-2562).
      *
-     * Two tabs of one browser share a session token and may be parked on two different
-     * addresses. Granting by session alone would let somebody prove the code of an
-     * address they own and then save a password for the one they do not - with no code
-     * for it ever asked for, and the owner logged out of the account afterwards.
+     * A session recovers one address, as it registers one. Two tabs of one browser asking codes
+     * for two addresses used to leave both parked, and the older one learned of the move only
+     * when its code or its save was refused. Now the older tab is told at once, under the
+     * address it was standing on and the code that names why; its row is gone, the tab that
+     * moved is answered by its own action reply, and a fresh tab of the session opens on the
+     * code step of the newer address.
      *
      * @throws HilosException When setup or reset handling fails
      */
-    public function testAProvenCodeGrantsOnlyTheAddressItWasProvenFor(): void
+    public function testACodeAskedInAnotherTabSendsTheFirstTabBackToItsAddress(): void
     {
         $agent = $this->bootAgent();
-        $mine = $this->uniqueEmail();
-        $theirs = $this->uniqueEmail();
-        $this->seedUserWithPassword($mine);
-        $this->seedUserWithPassword($theirs);
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $this->seedUserWithPassword($first);
+        $this->seedUserWithPassword($second);
 
-        $token = $this->openSession($agent, 'two-tabs-mine-ak');
-        $this->openSession($agent, 'two-tabs-theirs-ak', $token);
+        $token = $this->openSession($agent, 'moved-first-ak');
+        $this->openSession($agent, 'moved-second-ak', $token);
 
         try {
-            ExecutionContext::setCurrentAcceptKey('two-tabs-theirs-ak');
-            $this->requestReset($agent, 'two-tabs-theirs-ak', $theirs);
-            ExecutionContext::setCurrentAcceptKey('two-tabs-mine-ak');
-            $this->requestReset($agent, 'two-tabs-mine-ak', $mine);
-            $this->seedKnownCode($mine);
+            ExecutionContext::setCurrentAcceptKey('moved-first-ak');
+            $this->requestReset($agent, 'moved-first-ak', $first);
+            $this->drainConvergeSignals();
 
-            $this->confirm($agent, 'two-tabs-mine-ak', $mine, self::CODE);
+            ExecutionContext::setCurrentAcceptKey('moved-second-ak');
+            $this->requestReset($agent, 'moved-second-ak', $second);
+            $converged = $this->drainConvergeSignals();
 
-            $this->assertTrue(Hilos::$rt->hilosRecoveryWaiters['two-tabs-mine-ak']?->codeAccepted);
-            $this->assertFalse(
-                Hilos::$rt->hilosRecoveryWaiters['two-tabs-theirs-ak']?->codeAccepted,
-                'The address nobody proved a code for stays shut',
+            $this->assertArrayHasKey('moved-first-ak', $converged, 'The tab on the left address is told');
+            $this->assertSame($first, $converged['moved-first-ak']->identifier, 'Under the address it was standing on');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $converged['moved-first-ak']->step);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $converged['moved-first-ak']->intent);
+            $this->assertSame('recovery_moved', $converged['moved-first-ak']->code);
+            $this->assertSame(AuthMessages::RECOVERY_MOVED, $converged['moved-first-ak']->message);
+            $this->assertArrayNotHasKey(
+                'moved-second-ak',
+                $converged,
+                'The tab that moved is answered by its action reply, not by a converge',
             );
-
-            $outcome = $this->complete($agent, 'two-tabs-mine-ak', self::NEW_PASSWORD);
-
-            $this->assertTrue($outcome->ok);
-            $this->assertTrue(
-                password_verify(self::NEW_PASSWORD, (string)$this->readSecret($mine)),
-                'The save lands on the address the code was proven for',
+            $this->assertNull(
+                Hilos::$rt->hilosRecoveryWaiters['moved-first-ak'],
+                'The tab that was sent away no longer waits on anything',
             );
-            $this->assertTrue(
-                password_verify(self::OLD_PASSWORD, (string)$this->readSecret($theirs)),
-                'The other address keeps its password',
-            );
+            $this->assertSame($second, Hilos::$rt->hilosRecoveryWaiters['moved-second-ak']?->identifier);
+            $this->assertFalse(Hilos::$rt->hilosRecoveryWaiters['moved-second-ak']?->codeAccepted);
+
+            $this->drainHandshakeResponses();
+            $this->openSession($agent, 'moved-fresh-ak', $token);
+            $step = $this->drainHandshakeResponses()['moved-fresh-ak']?->pendingAuthStep;
+
+            $this->assertNotNull($step, 'A fresh tab is told the session recovers');
+            $this->assertSame($second, $step[HandshakeResponseSignalData::identifier], 'The session recovers one address');
+            $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
         } finally {
             $this->cleanUp();
         }
@@ -263,48 +274,189 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
     }
 
     /**
-     * A tab parked on another address hears the step and keeps no grant for it (HIL-915).
+     * The password screen of a left address saves no password (HIL-2562).
      *
-     * Where the address rule lives now. The push is addressed to every tab of the session,
-     * and a socket read off the connection registry names no address to test, so the frame
-     * names the PROVEN one and the surface that receives it drops it unless it shows that
-     * address. What is granted is a different act and stays scoped: the address nobody
-     * proved a code for stays shut.
+     * A tab that proved its code stands on the password screen; another tab of the session asks
+     * a code for another address, which takes the recovery and its grant away. The first tab
+     * is told so, and a save it sends anyway - a frame that came late - is answered the same
+     * way and writes nothing, rather than hearing that a code it did prove expired. The
+     * recovery that moved still goes through.
      *
      * @throws HilosException When setup or reset handling fails
      */
-    public function testATabParkedOnAnotherAddressIsSentTheFrameAndNotTheGrant(): void
+    public function testThePasswordScreenOfALeftAddressSavesNoPassword(): void
     {
         $agent = $this->bootAgent();
-        $mine = $this->uniqueEmail();
-        $theirs = $this->uniqueEmail();
-        $this->seedUserWithPassword($mine);
-        $this->seedUserWithPassword($theirs);
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $this->seedUserWithPassword($first);
+        $this->seedUserWithPassword($second);
 
-        $token = $this->openSession($agent, 'frame-mine-ak');
-        $this->openSession($agent, 'frame-theirs-ak', $token);
+        $token = $this->openSession($agent, 'left-screen-first-ak');
+        $this->openSession($agent, 'left-screen-second-ak', $token);
 
         try {
-            ExecutionContext::setCurrentAcceptKey('frame-theirs-ak');
-            $this->requestReset($agent, 'frame-theirs-ak', $theirs);
-            ExecutionContext::setCurrentAcceptKey('frame-mine-ak');
-            $this->requestReset($agent, 'frame-mine-ak', $mine);
-            $this->seedKnownCode($mine);
+            ExecutionContext::setCurrentAcceptKey('left-screen-first-ak');
+            $this->requestReset($agent, 'left-screen-first-ak', $first);
+            $this->seedKnownCode($first);
+            $this->confirm($agent, 'left-screen-first-ak', $first, self::CODE);
+            $this->assertTrue(Hilos::$rt->hilosRecoveryWaiters['left-screen-first-ak']?->codeAccepted);
             $this->drainConvergeSignals();
 
-            $this->confirm($agent, 'frame-mine-ak', $mine, self::CODE);
+            ExecutionContext::setCurrentAcceptKey('left-screen-second-ak');
+            $this->requestReset($agent, 'left-screen-second-ak', $second);
             $converged = $this->drainConvergeSignals();
 
-            $this->assertArrayHasKey('frame-theirs-ak', $converged, 'Every tab of the session is told');
-            $this->assertSame(
-                $mine,
-                $converged['frame-theirs-ak']->identifier,
-                'The frame names the proven address, so the surface can judge it',
+            $this->assertArrayHasKey('left-screen-first-ak', $converged, 'The password screen is told the recovery moved');
+            $this->assertSame(AuthFlowOutcome::CODE_RECOVERY_MOVED, $converged['left-screen-first-ak']->code);
+
+            ExecutionContext::setCurrentAcceptKey('left-screen-first-ak');
+            $outcome = $this->complete($agent, 'left-screen-first-ak', self::NEW_PASSWORD);
+
+            $this->assertFalse($outcome->ok);
+            $this->assertSame(AuthFlowOutcome::CODE_RECOVERY_MOVED, $outcome->code, 'Moved, not expired');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $outcome->step);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $outcome->intent);
+            $this->assertTrue(password_verify(self::OLD_PASSWORD, (string)$this->readSecret($first)));
+            $this->assertTrue(password_verify(self::OLD_PASSWORD, (string)$this->readSecret($second)));
+
+            ExecutionContext::setCurrentAcceptKey('left-screen-second-ak');
+            $this->seedKnownCode($second);
+            $this->confirm($agent, 'left-screen-second-ak', $second, self::CODE);
+            $this->assertTrue($this->complete($agent, 'left-screen-second-ak', self::NEW_PASSWORD)->ok);
+
+            $this->assertTrue(
+                password_verify(self::NEW_PASSWORD, (string)$this->readSecret($second)),
+                'The save lands on the address the recovery moved to',
             );
-            $this->assertFalse(
-                Hilos::$rt->hilosRecoveryWaiters['frame-theirs-ak']?->codeAccepted,
-                'Being told is not being granted: the other address stays shut',
+            $this->assertTrue(
+                password_verify(self::OLD_PASSWORD, (string)$this->readSecret($first)),
+                'The left address keeps its password',
             );
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A tab with no row of its own on the left address is sent back too (HIL-2562).
+     *
+     * The listener was open before the recovery began, so it never parked - but it may have
+     * opened the code screen of the first address off the session's step frame. When the same
+     * tab that asked the first code asks a second, the listener is named by the address the
+     * session left, and the tab that moved hears nothing but its own reply.
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testARowlessTabOnTheLeftAddressIsSentBack(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $this->seedUserWithPassword($first);
+        $this->seedUserWithPassword($second);
+
+        $token = $this->openSession($agent, 'rowless-listener-ak');
+        $this->openSession($agent, 'rowless-mover-ak', $token);
+
+        try {
+            $this->requestReset($agent, 'rowless-mover-ak', $first);
+            $this->drainConvergeSignals();
+            $this->assertNull(Hilos::$rt->hilosRecoveryWaiters['rowless-listener-ak'], 'The listener holds no row');
+
+            $this->requestReset($agent, 'rowless-mover-ak', $second);
+            $converged = $this->drainConvergeSignals();
+
+            $this->assertArrayHasKey('rowless-listener-ak', $converged, 'The tab with no row is told');
+            $this->assertSame($first, $converged['rowless-listener-ak']->identifier, 'Named by the address the session left');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $converged['rowless-listener-ak']->step);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $converged['rowless-listener-ak']->intent);
+            $this->assertSame(AuthFlowOutcome::CODE_RECOVERY_MOVED, $converged['rowless-listener-ak']->code);
+            $this->assertArrayNotHasKey('rowless-mover-ak', $converged, 'The tab that moved is answered by its reply');
+            $this->assertSame($second, Hilos::$rt->hilosRecoveryWaiters['rowless-mover-ak']?->identifier);
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A code proven for the left address takes the recovery back to it (HIL-2562).
+     *
+     * A tab that missed the move still holds the code of the address it was on, and proving it
+     * is the session's last action: the recovery returns to that address with its grant, and
+     * the tab that had moved it away is the one sent to the address field now.
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testAProvenCodeOfTheLeftAddressTakesTheRecoveryBack(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $this->seedUserWithPassword($first);
+        $this->seedUserWithPassword($second);
+
+        $token = $this->openSession($agent, 'back-to-first-ak');
+        $this->openSession($agent, 'back-to-second-ak', $token);
+
+        try {
+            ExecutionContext::setCurrentAcceptKey('back-to-first-ak');
+            $this->requestReset($agent, 'back-to-first-ak', $first);
+            $this->seedKnownCode($first);
+            ExecutionContext::setCurrentAcceptKey('back-to-second-ak');
+            $this->requestReset($agent, 'back-to-second-ak', $second);
+            $this->drainConvergeSignals();
+            $this->assertNull(Hilos::$rt->hilosRecoveryWaiters['back-to-first-ak'], 'The first tab was sent away');
+
+            ExecutionContext::setCurrentAcceptKey('back-to-first-ak');
+            $outcome = $this->confirm($agent, 'back-to-first-ak', $first, self::CODE);
+            $converged = $this->drainConvergeSignalLists();
+
+            $this->assertTrue($outcome->ok);
+            $this->assertSame(AuthFlowStep::SET_PASSWORD, $outcome->step);
+            $this->assertSame($first, Hilos::$rt->hilosRecoveryWaiters['back-to-first-ak']?->identifier);
+            $this->assertTrue(Hilos::$rt->hilosRecoveryWaiters['back-to-first-ak']?->codeAccepted);
+            $this->assertNull(Hilos::$rt->hilosRecoveryWaiters['back-to-second-ak'], 'The tab that moved it away waits on nothing');
+
+            $moved = array_values(array_filter(
+                $converged['back-to-second-ak'] ?? [],
+                static fn(AuthConvergeSignalData $frame): bool => $frame->code === AuthFlowOutcome::CODE_RECOVERY_MOVED,
+            ));
+            $this->assertCount(1, $moved, 'The tab on the newer address is told the recovery moved back');
+            $this->assertSame($second, $moved[0]->identifier, 'Under the address it was standing on');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $moved[0]->step);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $moved[0]->intent);
+            $this->assertArrayNotHasKey('back-to-first-ak', $converged, 'The tab that proved is answered by its reply');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * The same address asked for again from another tab moves nothing (HIL-2562).
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testTheSameAddressFromAnotherTabSendsNobodyBack(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $this->seedUserWithPassword($email);
+
+        $token = $this->openSession($agent, 'same-first-ak');
+        $this->openSession($agent, 'same-second-ak', $token);
+
+        try {
+            ExecutionContext::setCurrentAcceptKey('same-first-ak');
+            $this->requestReset($agent, 'same-first-ak', $email);
+            $this->drainConvergeSignals();
+
+            ExecutionContext::setCurrentAcceptKey('same-second-ak');
+            $this->requestReset($agent, 'same-second-ak', $email);
+
+            $this->assertSame([], $this->drainConvergeSignals(), 'Nobody is told anything');
+            $this->assertSame($email, Hilos::$rt->hilosRecoveryWaiters['same-first-ak']?->identifier, 'The row stands');
+            $this->assertSame($email, Hilos::$rt->hilosRecoveryWaiters['same-second-ak']?->identifier);
         } finally {
             $this->cleanUp();
         }
@@ -1018,6 +1170,28 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
             $payload = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
             if ($payload instanceof AuthConvergeSignalData) {
                 $converged[$payload->acceptKey] = $payload;
+            }
+        }
+
+        return $converged;
+    }
+
+    /**
+     * Empties the signal queue and returns every converge signal it held, by target in order.
+     *
+     * The keyed drain above keeps the last frame of each tab; a tab told two things by one act
+     * - the recovery moved, then the password step of an address it no longer shows - needs
+     * them all.
+     *
+     * @return array<string, list<AuthConvergeSignalData>> Converge payloads by target accept key
+     */
+    private function drainConvergeSignalLists(): array
+    {
+        $converged = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) instanceof SignalDTO) {
+            $payload = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
+            if ($payload instanceof AuthConvergeSignalData) {
+                $converged[$payload->acceptKey][] = $payload;
             }
         }
 
