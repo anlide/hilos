@@ -35,6 +35,7 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\ProtectedModeAgentStopSink;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
 use Hilos\Socket\Server\WorkerServer;
@@ -294,6 +295,37 @@ final class WorkerDeathForgetsItsAgentsTest extends TestCase
         $this->assertFalse($sink->rosterStillNamedIt);
     }
 
+    public function testAFailingCleanupStepStillForgetsEveryAgentAndRaisesTheFirstFailure(): void
+    {
+        // A framework step that fails for one agent must not leave the next one recorded on the
+        // dead worker, nor keep the loss report from being made: the failure leaves only after.
+        $manager = new WorkerDeathTestAgentManagerDaemon();
+        $refusal = new RuntimeException('The stop sink refused the first agent.');
+        $stopSink = new WorkerDeathTestRefusingStopSink($this->agentId('1'), $refusal);
+        $lossSink = new WorkerDeathTestLossSink();
+        $manager->registerAgentStopSink($stopSink);
+        $manager->registerAgentLossSink($lossSink);
+        $manager->addAgent($this->agentId('1'), new WorkerDeathTestAgentDaemon('1'), self::HOST_WORKER, false);
+        $manager->addAgent($this->agentId('2'), new WorkerDeathTestAgentDaemon('2'), self::HOST_WORKER, false);
+
+        $raised = null;
+        try {
+            $manager->forgetAgentsOfWorker(self::HOST_WORKER, false);
+        } catch (Throwable $e) {
+            $raised = $e;
+        }
+
+        $this->assertSame($refusal, $raised, 'The first cleanup failure is the one that leaves.');
+        $this->assertFalse($manager->hasAgent($this->agentId('1')));
+        $this->assertFalse($manager->hasAgent($this->agentId('2')), 'The agent after the failing step still leaves the roster.');
+        $this->assertSame([$this->agentId('1'), $this->agentId('2')], $stopSink->heard);
+        $this->assertSame(
+            [[self::HOST_WORKER, false, [$this->agentId('1'), $this->agentId('2')]]],
+            $lossSink->reports,
+            'The loss is still reported once, naming every agent the worker hosted.',
+        );
+    }
+
     public function testARosterThatStillNamesTheAgentRefusesToStartItAgain(): void
     {
         // The defect itself, held so the assertion below means something: while the record
@@ -499,6 +531,37 @@ final class WorkerDeathTestLossSink implements AgentLossSink
 
         if ($this->manager !== null && $this->watchedAgentId !== null) {
             $this->rosterStillNamedIt = $this->manager->hasAgent($this->watchedAgentId);
+        }
+    }
+}
+
+/**
+ * Stop sink that hears every stop and refuses one of them.
+ */
+final class WorkerDeathTestRefusingStopSink implements ProtectedModeAgentStopSink
+{
+    /** @var list<string> Every agent id the sink was told about, in order */
+    public array $heard = [];
+
+    /**
+     * @param string $refusedAgentId Agent whose stop the sink fails on
+     * @param RuntimeException $refusal Failure raised for that agent, kept by the test to compare
+     */
+    public function __construct(
+        private readonly string $refusedAgentId,
+        private readonly RuntimeException $refusal,
+    ) {
+    }
+
+    /**
+     * @param string $agentId Id of the agent that stopped
+     */
+    public function onAgentStopped(string $agentId): void
+    {
+        $this->heard[] = $agentId;
+
+        if ($agentId === $this->refusedAgentId) {
+            throw $this->refusal;
         }
     }
 }

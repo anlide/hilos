@@ -1571,7 +1571,10 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
      * last write must not be overtaken.
      *
      * A failing stop hook is contained per agent so one bad hook never strands the rest of the
-     * roster, mirroring the worker-side cleanup this is the daemon's answer to.
+     * roster, mirroring the worker-side cleanup this is the daemon's answer to. The framework's own
+     * steps hold the same line: every agent goes through all four of them whatever one of them
+     * threw, the loss report names every agent, each failure is written to that agent's log, and
+     * the first one leaves only after the report has been made.
      *
      * @param int $workerIndex Index of the worker that died
      * @param bool $isMonopolistic True when that worker was monopolistic
@@ -1593,6 +1596,7 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             }
         }
 
+        $failure = null;
         foreach ($agentIds as $agentId) {
             try {
                 $this->getAgent($agentId)?->onStop();
@@ -1602,10 +1606,16 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
                     "Stop hook failed for an agent lost with its worker: {$e->getMessage()}",
                 );
             }
-            $this->clearPlacementWorkerProof($agentId);
-            $this->removeAgent($agentId);
-            $this->notePlacementAgentStopped($agentId);
-            $this->agentStopSink?->onAgentStopped($agentId);
+            $failure = $this->forgetLostAgentStep(
+                $agentId, 'placement proof', fn () => $this->clearPlacementWorkerProof($agentId), $failure,
+            );
+            $failure = $this->forgetLostAgentStep($agentId, 'roster', fn () => $this->removeAgent($agentId), $failure);
+            $failure = $this->forgetLostAgentStep(
+                $agentId, 'placement stop', fn () => $this->notePlacementAgentStopped($agentId), $failure,
+            );
+            $failure = $this->forgetLostAgentStep(
+                $agentId, 'stop sink', fn () => $this->agentStopSink?->onAgentStopped($agentId), $failure,
+            );
         }
 
         // Told once for the worker rather than once per agent: what a reader can act on is that a
@@ -1613,7 +1623,22 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
         // roster is empty, so a sink that looks at it finds them already gone - the same order
         // {@see handleAgentStopped()} keeps for the stop sink.
         if ($agentIds !== []) {
-            $this->agentLossSink?->reportAgentsLostWithWorker($workerIndex, $isMonopolistic, $agentIds);
+            try {
+                $this->agentLossSink?->reportAgentsLostWithWorker($workerIndex, $isMonopolistic, $agentIds);
+            } catch (Throwable $reportFailure) {
+                if ($failure === null) {
+                    $failure = $reportFailure;
+                } else {
+                    Logger::error(
+                        "Loss report for worker {$workerIndex} failed, displaced by an earlier cleanup failure: "
+                        . $reportFailure->getMessage(),
+                    );
+                }
+            }
+        }
+
+        if ($failure !== null) {
+            throw $failure;
         }
 
         return $agentIds;
@@ -1674,6 +1699,31 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
     {
         $stopped = AgentId::fromId($agentId);
         Hilos::$cluster?->placement()?->noteAgentStopped($stopped->type, $stopped->index, $this->afterStreamedWrites(...));
+    }
+
+    /**
+     * Runs one cleanup step for an agent lost with its worker, so its failure strands no other step.
+     *
+     * @param string $agentId Agent being forgotten
+     * @param string $step Name of the step, for the agent's log
+     * @param Closure(): void $run The step itself
+     * @param ?Throwable $failure First failure of the cleanup so far, if any
+     * @return ?Throwable The first failure of the cleanup, this step's when it is the first to fail
+     */
+    private function forgetLostAgentStep(string $agentId, string $step, Closure $run, ?Throwable $failure): ?Throwable
+    {
+        try {
+            $run();
+        } catch (Throwable $stepFailure) {
+            Logger::logAgentError(
+                $agentId,
+                "Cleanup step '{$step}' failed for an agent lost with its worker: {$stepFailure->getMessage()}",
+            );
+
+            return $failure ?? $stepFailure;
+        }
+
+        return $failure;
     }
 
     /** @param string $agentId Agent whose worker can no longer prove it runs */
