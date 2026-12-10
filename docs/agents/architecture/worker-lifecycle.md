@@ -113,6 +113,17 @@ than 5 seconds late, it restarts the silence count. Once it sends SIGTERM, the
 grace period is fixed. After 5 seconds it sends SIGKILL if the worker is still
 running. The worker's loss and replacement follow the ordinary worker-death path.
 
+A registered worker whose connection closed while its process is still running
+is stopped the same way, whoever closed the connection: SIGTERM at once, then
+SIGKILL 5 seconds later if it is still running. Its slot is released on its exit
+or on the SIGKILL, the replacement follows the ordinary path, and a per-node
+agent left waiting for a worker is seated on it. Every ordinary exit passes
+through here: a SIGTERM that finds the process after its `cleanup()` does no
+harm. Two cases stay outside: while the node is stopping, the stop waves own the
+processes, and a worker whose output pipe failed is retired at once. The master
+logs one ERROR line for a worker that outlived its connection, and only at the
+SIGKILL.
+
 The worker's own re-read of the database (db_rehydrate, db_re_read) is not declared: past the strict allowance the worker is replaced, the re-hydrate barrier drops it like any worker that left mid-round, and its replacement opens the database already in place.
 The worker reloads only collections it had previously read in full. If it
 leaves while still pending, the barrier drops it without an error. If the
@@ -133,8 +144,8 @@ disconnects (HIL-1136).
 On SIGTERM or SIGINT, after the stop hooks' frames, the worker reports each stopped agent with
 `agent_stopped`; the master removes them as stopped before the connection closes. A "Worker #N died
 hosting ..." line and its loss chain mean the worker did not report them: it died, was killed at
-the shutdown timeout, became an orphan, lost the master first, exited on its own error, or was
-replaced for silence.
+the shutdown timeout, became an orphan, lost the master first, exited on its own error, was
+replaced for silence, or outlived its closed connection.
 
 A node stops its workers in two waves when one of its agents asks for it
 (`AgentDaemonInterface::stopsAfterOtherWorkers()`, today the analytics journal agent of the node —

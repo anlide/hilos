@@ -1216,7 +1216,9 @@ incoming frame proves life on its first read, including a frame held for RT.
 - The channel has a pulse both ways, and a worker silent for 60 seconds is sent
   SIGTERM, then SIGKILL 5 seconds later if it is still running, and is replaced.
   A master that observes its timer more than 5 seconds late restarts the silence
-  count. Once it has sent SIGTERM the escalation deadline stands.
+  count. Once it has sent SIGTERM the escalation deadline stands. Outside a node
+  stop, a worker that outlives its closed link gets the same SIGTERM, and
+  SIGKILL 5 seconds later if it is still running.
 - An agent that is about to be silent longer declares the long operation and
   the moment it ends; inside that time its silence is not counted, and after
   the declared moment the same 60 seconds run.

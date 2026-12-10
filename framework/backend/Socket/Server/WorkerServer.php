@@ -1536,6 +1536,10 @@ abstract class WorkerServer extends AbstractServer implements
         $status = $process->getStatus();
         if ($status[Process::STATUS_RUNNING]) {
             $process->killFromStatus($status);
+            if ($client->silenceWatch()->outlivedLink()) {
+                Logger::error("Worker #{$client->getWorkerIndex()} [type={$this->workerTypeName($client->isMonopolistic())}] "
+                    . 'outlived its closed link by ' . MasterHeartbeat::STOP_GRACE_SECONDS . 's; SIGKILL');
+            }
         }
         $client->silenceWatch()->markKilled();
         if (!isset($this->registeredClients[spl_object_id($client)])) {
@@ -1889,8 +1893,16 @@ abstract class WorkerServer extends AbstractServer implements
      * stop wave, the upload buffers and, while the node is not leaving, the per-node agents a lost worker took
      * ({@see self::removeClient()}).
      *
+     * A registered process that outlived its link, not condemned for silence, gets SIGTERM at once and SIGKILL after
+     * {@see MasterHeartbeat::STOP_GRACE_SECONDS} while the node is not stopping, whoever closed the link: its slot goes
+     * on its exit or on the kill, and the pool replaces it the usual way
+     * ({@see self::stopWorkerOutlivingItsLink()}).
+     *
      * @param ClientInterface $client Client removed
      * @throws SocketException When standalone window cleanup cannot report a lost outcome
+     * @throws FailedToGetStatusException When the process that outlived its link cannot be observed
+     * @throws FailedToTerminateProcessException When SIGTERM to the process that outlived its link fails
+     * @throws EventLoopException When the grace of the process that outlived its link cannot bind to the process loop
      */
     private function endRemovedClient(ClientInterface $client): void
     {
@@ -1910,6 +1922,8 @@ abstract class WorkerServer extends AbstractServer implements
                     $this->retireWorker($key, $worker);
                 } elseif ($watch->killAt() !== null) {
                     $this->watchClosedWorker($key, $worker, $client);
+                } elseif (!$this->preparingShutdown && !$this->queuesStopping) {
+                    $this->stopWorkerOutlivingItsLink($key, $worker, $client);
                 }
             }
             $lifetime = $this->uploadWorkerLifetimes[spl_object_id($client)] ?? null;
@@ -2001,6 +2015,35 @@ abstract class WorkerServer extends AbstractServer implements
         if ($this->processLoop !== null) {
             $link->watchStopAfterClose($this->processLoop, fn () => $this->runWorkerProcess($key, $worker));
         }
+    }
+
+    /**
+     * Gives a registered process that outlived its link the tail of a silence stop: SIGTERM now, SIGKILL after the
+     * same grace. A process already gone, or one the master cannot observe or signal, leaves its slot at once.
+     *
+     * @param string $key Pool slot
+     * @param array<string, Process|string|int> $worker Captured incarnation
+     * @param WorkerClient $link Closed registered socket of this process
+     * @throws FailedToGetStatusException When the child cannot be observed
+     * @throws FailedToTerminateProcessException When SIGTERM fails
+     * @throws EventLoopException When the grace cannot bind to the process loop
+     */
+    private function stopWorkerOutlivingItsLink(string $key, array $worker, WorkerClient $link): void
+    {
+        $process = $worker[WorkerConstants::FIELD_WORKER_PROCESS];
+        try {
+            $status = $process->getStatus();
+            if (!$status[Process::STATUS_RUNNING]) {
+                $this->retireWorker($key, $worker);
+                return;
+            }
+            $process->stopFromStatus($status);
+        } catch (FailedToGetStatusException | FailedToTerminateProcessException $failure) {
+            $this->retireWorker($key, $worker);
+            throw $failure;
+        }
+        $link->silenceWatch()->beginStopAfterClose($link->pulseNow());
+        $this->watchClosedWorker($key, $worker, $link);
     }
 
     /**

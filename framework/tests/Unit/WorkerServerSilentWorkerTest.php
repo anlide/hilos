@@ -5799,6 +5799,75 @@ final class WorkerServerSilentWorkerTest extends TestCase
         self::assertFalse($this->client->silenceWatch()->isStopping());
     }
 
+    public function testAWorkerThatOutlivesItsClosedLinkIsStoppedAndReplaced(): void
+    {
+        new ReflectionProperty(Hilos::class, 'appClass')->setValue(null, SilentWorkerTestHilos::class);
+        $base = $this->startNativeClock();
+        $this->server->requestStart('node_replica');
+        $this->server->dropClient($this->client);
+        self::assertSame(['TERM'], $this->process->signals);
+        self::assertCount(1, $this->server->children);
+        self::assertTrue($this->server->isAgentAwaitingWorker('node_replica'));
+        $this->client->now = $base + 4.99;
+        $this->pump();
+        self::assertSame(['TERM'], $this->process->signals);
+        self::assertCount(1, $this->server->children);
+        $this->client->now = $base + 5;
+        ob_start();
+        try {
+            $this->pump();
+        } finally {
+            $log = ob_get_clean();
+        }
+        self::assertSame(['TERM', 'KILL'], $this->process->signals);
+        self::assertStringContainsString('Worker #1 [type=regular] outlived its closed link by 5s; SIGKILL', $log);
+        self::assertCount(2, $this->server->children);
+        self::assertSame(1, $this->server->workerRestarts24h());
+        [$replacement, $peer] = $this->registerWorker();
+        try {
+            $this->pump();
+            $replacement->write();
+            self::assertStringContainsString((new AgentStartDTO('node_replica'))->toJson() . "\n", socket_read($peer, 8192));
+            self::assertSame($replacement, $this->roster->getAgent('node_replica')?->getWorkerClient());
+        } finally {
+            $replacement->close();
+            socket_close($peer);
+        }
+    }
+
+    public function testAWorkerLeavingWithinTheGraceOfItsClosedLinkIsNotKilled(): void
+    {
+        $base = $this->startNativeClock();
+        ob_start();
+        try {
+            $this->server->dropClient($this->client);
+            $signalsAtClose = $this->process->signals;
+            $this->client->now = $base + 2;
+            $this->process->running = false;
+            ($this->process->observeChild)();
+            $this->pump();
+            $childrenAfterExit = count($this->server->children);
+            $this->client->now = $base + 5;
+            $this->pump();
+        } finally {
+            $log = ob_get_clean();
+        }
+        self::assertSame(['TERM'], $signalsAtClose);
+        self::assertSame(2, $childrenAfterExit);
+        self::assertSame(['TERM'], $this->process->signals);
+        self::assertStringNotContainsString('outlived', $log);
+        self::assertSame([], $this->server->children[1]->signals);
+    }
+
+    public function testAStoppingNodeKeepsTheLinkClosureFromSendingTerm(): void
+    {
+        $this->server->prepareShutdown();
+        $this->server->dropClient($this->client);
+        $this->pump();
+        self::assertSame(['shutdown'], $this->process->signals);
+        self::assertFalse($this->client->silenceWatch()->isStopping());
+    }
+
     public function testLateMasterGivesAnExpiredDeclarationAFreshSilenceWindow(): void
     {
         $this->arrive(new WorkerLongOperationDTO('agent', 'copy', 20));

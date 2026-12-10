@@ -16,6 +16,7 @@ final class WorkerSilenceWatch
     private ?float $questionSentAt = null;
     private bool $killed = false;
     private ?float $killAt = null;
+    private bool $outlivedLink = false;
 
     /** @param float $now First receipt of a complete frame */
     public function frameReceived(float $now): void
@@ -120,6 +121,21 @@ final class WorkerSilenceWatch
     public function beginStop(float $now): void
     {
         $this->killAt ??= $now + MasterHeartbeat::STOP_GRACE_SECONDS;
+    }
+
+    /** @param float $now Time the master sent TERM to a child whose registered link had already closed */
+    public function beginStopAfterClose(float $now): void
+    {
+        if ($this->killAt === null) {
+            $this->outlivedLink = true;
+        }
+        $this->beginStop($now);
+    }
+
+    /** @return bool Whether the stop was decided after the link closed rather than for silence */
+    public function outlivedLink(): bool
+    {
+        return $this->outlivedLink;
     }
 
     /** @return ?float Irrevocable escalation deadline */

@@ -65,6 +65,12 @@ declaration or 60 seconds past its deadline, the master sends SIGTERM. If the
 worker is still running 5 seconds later, the master sends SIGKILL. Replacement
 follows the ordinary [worker loss path](../architecture/worker-lifecycle.md#pulse-and-a-silent-worker).
 
+A closed connection clears the declaration too. A worker that is still running
+then gets SIGTERM at once and SIGKILL 5 seconds later, as
+[the same section](../architecture/worker-lifecycle.md#pulse-and-a-silent-worker)
+describes. The time left in the declaration does not protect the step: the
+master has already taken the agent off that worker.
+
 `sleep()` is forbidden even inside a declared operation. Polling a running
 [external binary](../antipatterns/child-process-for-long-work.md#two-allowed-shapes-for-an-external-binary)
 waits for that process to exit or reach its timeout. A worker's permission to

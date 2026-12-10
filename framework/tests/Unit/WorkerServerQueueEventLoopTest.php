@@ -1800,6 +1800,11 @@ final class QueueLoopChild extends Process
         ++$this->stops;
     }
 
+    /** @param array<string, mixed> $status Explicit running fact; the SIGTERM after a closed link reaches no process */
+    public function stopFromStatus(array $status): void
+    {
+    }
+
     /** Release inherited native bindings without creating or reaping a process. */
     public function __destruct()
     {
