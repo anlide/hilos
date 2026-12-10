@@ -4604,12 +4604,20 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * - nothing was achieved on their device, and what they are owed is the inline
      * "already changed" line this method sends them.
      *
+     * Every other session that waited on the address is then told the step it stands on now
+     * (HIL-2561); the saving session is not, because it signs in or its second factor holds it,
+     * and the frame of either follows. Nor is it when its sign-in was refused - blocked, deleted
+     * or merged ({@see settleRefusedRecovery()}): the refusal frame already went to every tab of it
+     * ({@see publishBlockedCardState()} and its neighbors), and the step in that frame is null,
+     * because the code was spent before the PASSWORD_CHANGED frame.
+     *
      * @param string $identifier Normalized address whose password was just saved (lowercased email)
      * @param string $sessionToken Session token that saved it, whose tabs go to done
      * @param string $initiatorAcceptKey Accept key of the connection that submitted the password
      * @param bool $sameSessionHeld Whether the saving session is held on its second factor, so its own tabs are
      *     released without a word - the frame that holds them follows (HIL-494)
      * @throws HilosException On runtime failure
+     * @throws InvalidArgumentException When a state frame cannot be named
      */
     private function convergeRecovery(
         string $identifier,
@@ -4617,8 +4625,12 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         string $initiatorAcceptKey,
         bool $sameSessionHeld = false,
     ): void {
+        $otherSessionTokens = [];
         foreach ($this->parkedRecoveryAcceptKeys($identifier) as $acceptKey => $parkedSessionToken) {
             Hilos::$rt->hilosRecoveryWaiters->actions->release($acceptKey);
+            if ($parkedSessionToken !== $sessionToken && !in_array($parkedSessionToken, $otherSessionTokens, true)) {
+                $otherSessionTokens[] = $parkedSessionToken;
+            }
             if ($acceptKey === $initiatorAcceptKey) {
                 continue;
             }
@@ -4642,6 +4654,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                     $isSameSession ? null : AuthFlowOutcome::CODE_PASSWORD_ALREADY_CHANGED,
                 ),
             );
+        }
+        foreach ($otherSessionTokens as $otherSessionToken) {
+            $this->publishAuthStep($otherSessionToken);
         }
     }
 
@@ -5075,6 +5090,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 }
 
                 $this->leaveRegistrationAddress($holdMoved->sessionToken, $holdMoved->identifier, $holdMoved->initiatorAcceptKey);
+                $this->publishAuthStep($holdMoved->sessionToken);
 
                 return;
 
@@ -5290,11 +5306,22 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * one the agent kept while it wrote the row itself: the code DID go out, so nothing is raised -
      * a wiring refusal is logged as the error it is, and anything else as a lost wait.
      *
+     * Once the wait stands, the step goes to every tab of the session (HIL-2561), under the same
+     * policy: nothing is raised, a wiring refusal is logged as the error it is, and anything else
+     * as tabs that could not be told.
+     *
      * @param AuthRegistrationWaitHeldSignalData $frame Session and the number it waits on
      */
     private function holdRegistrationWait(AuthRegistrationWaitHeldSignalData $frame): void
     {
         $this->writeRegistrationWait($frame->sessionToken, $frame->identifier);
+        try {
+            $this->publishAuthStep($frame->sessionToken);
+        } catch (WiringRefusal $refusal) {
+            $this->logAgentError('No registration step could be told to the tabs: ' . $refusal->getMessage());
+        } catch (HilosException $e) {
+            $this->logAgentWarning('The registration step could not be told to the tabs: ' . $e->getMessage());
+        }
     }
 
     /**
@@ -8235,9 +8262,13 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * code screen because a stranger's attempt ran out would be somebody else's timer
      * ending this person's registration.
      *
+     * Last, the session's tabs are told the step it stands on now (HIL-2561), so a tab with its
+     * window closed opens it on the address field rather than on the code it no longer has.
+     *
      * @param string $sessionToken Session cookie token whose hold just expired
      * @param string $identifier Normalized identifier that hold was on
      * @throws HilosException On runtime failure
+     * @throws InvalidArgumentException When a state frame cannot be named
      */
     private function rollBackRegistrationWaiters(string $sessionToken, string $identifier): void
     {
@@ -8273,6 +8304,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 ),
             );
         }
+        $this->publishAuthStep($sessionToken);
     }
 
     /**
@@ -9136,6 +9168,61 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 outcome: $outcome,
             ));
         }
+    }
+
+    /**
+     * Tells every live tab of a session the registration or recovery step it waits on now (HIL-2561).
+     *
+     * The same state frame a handshake answers with, carrying {@see pendingAuthStepFor()} - the
+     * answer a reload would get. Sent when the session takes up or lets go of a step, so a tab
+     * that connected before the address was taken opens its window on the code instead of empty.
+     * The tab that started the step is not left out: the project widens the frame to every socket
+     * of the session anyway, and the frame does not know which tab started it.
+     *
+     * A step with a reason is not sent live: the frame carries null in its place. Such a step comes
+     * from one of two places. A race for the address that the session lost
+     * ({@see lostRegistrationStepFor()}, identifier_taken) has its live news delivered as a
+     * converge, filtered by the address; the browser would apply the step to an open window
+     * whatever address is typed in it (the auth surface's applyReportedStep()), so sending it here
+     * too would carry the reason to windows about a different address. A second-factor wait that
+     * is gone ({@see secondFactorGoneStep()}) has no converge; the second factor speaks in a frame
+     * of its own ({@see publishSecondFactorStep()}). A registration hold that ran out is not among
+     * them: it answers null rather than a step with a reason, and that frame goes as it is.
+     *
+     * Null is sent rather than nothing because a tab that was told a code step before must lose it:
+     * its closed window then opens empty, as it would on a reload, instead of on a dead code screen.
+     * An open window does nothing on null, so the reason still reaches nobody here.
+     *
+     * @param string $sessionToken Session cookie token whose tabs are told
+     * @throws InvalidArgumentException When the state frame cannot be named, or the loaded session
+     *     object type does not match the collection
+     * @throws HilosException When the session, its step or its connections cannot be read
+     */
+    private function publishAuthStep(string $sessionToken): void
+    {
+        $session = Hilos::$db->sessions->findByToken($sessionToken);
+        if ($session === null) {
+            return;
+        }
+
+        $step = $this->pendingAuthStepFor($session);
+        if ($step !== null && ($step[HandshakeResponseSignalData::code] ?? null) !== null) {
+            $step = null;
+        }
+
+        $acceptKeys = $this->sessionConnectionKeys($sessionToken);
+        if ($acceptKeys === []) {
+            return;
+        }
+
+        $this->publishSessionState(new SessionStateSignalData(
+            sessionToken: $session->token,
+            sessionId: $session->id,
+            userId: $session->userId,
+            acceptKeys: $acceptKeys,
+            pendingAck: $this->sessionPendingAck($session),
+            pendingAuthStep: $step,
+        ));
     }
 
     /**
@@ -10238,10 +10325,12 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * library itself, because that answer never stood on the wait: the row is what a
      * converge reaches the OTHER tabs of the session through. The tabs of the session still
      * standing on the address it left are sent back to the address field between the two
-     * writes, while the session row still names that address (HIL-2560).
+     * writes, while the session row still names that address (HIL-2560). Once both writes
+     * stand, the step the session now waits on goes to every tab of it (HIL-2561).
      *
      * @param AuthRegistrationWaitMovedSignalData $frame Connection, address, and session it waits on now
      * @throws HilosException On runtime or database failure
+     * @throws InvalidArgumentException When a state frame cannot be named
      */
     private function moveRegistrationWait(AuthRegistrationWaitMovedSignalData $frame): void
     {
@@ -10252,6 +10341,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         );
         $this->leaveRegistrationAddress($frame->sessionToken, $frame->identifier, $frame->acceptKey);
         $this->writeRegistrationWait($frame->sessionToken, $frame->identifier);
+        $this->publishAuthStep($frame->sessionToken);
     }
 
     /**
@@ -10264,8 +10354,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      * address it was proven for and of no other. A person who asks for a second code from
      * the same tab has left the first address, and the grant does not follow them.
      *
+     * The step the session now recovers on goes to every tab of it once the row stands (HIL-2561).
+     *
      * @param AuthRecoveryWaitMovedSignalData $frame Connection, address, and session it recovers now
      * @throws HilosException On runtime failure
+     * @throws InvalidArgumentException When a state frame cannot be named
      */
     private function moveRecoveryWait(AuthRecoveryWaitMovedSignalData $frame): void
     {
@@ -10274,6 +10367,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $frame->identifier,
             $frame->sessionToken,
         );
+        $this->publishAuthStep($frame->sessionToken);
     }
 
     /**

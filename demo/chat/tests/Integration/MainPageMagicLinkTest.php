@@ -1443,6 +1443,41 @@ final class MainPageMagicLinkTest extends IntegrationTestCase
     }
 
     /**
+     * A tab opened before both requests is told the session left the code screen for the link (HIL-2561).
+     *
+     * The early tab was told the code step of the older address when it was taken; the link
+     * to a free address moves the session's hold away from it, and the tab is told that the
+     * session now waits on no step - not left holding a code step a reload would not give.
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testALinkToAFreeAddressTellsAnEarlyTabTheCodeStepIsGone(): void
+    {
+        $agent = $this->bootAgent();
+        $registered = $this->uniqueEmail();
+        $linked = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'link-early-ak');
+        $this->openSession($agent, 'link-early-code-ak', $token);
+        $this->openSession($agent, 'link-early-link-ak', $token);
+
+        try {
+            $this->register($agent, 'link-early-code-ak', $registered);
+            $this->drainHandshakeResponses();
+
+            $this->requestLink($agent, 'link-early-link-ak', $linked);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('link-early-ak', $responses, 'The early tab is told the step moved');
+            $this->assertNull(
+                $responses['link-early-ak']->pendingAuthStep,
+                'The link has no code screen behind it, so the code of the older address is not kept',
+            );
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
      * A link to a member's address takes no hold, so the session's registration stays put (HIL-2560).
      *
      * @throws HilosException When setup or the request handling fails

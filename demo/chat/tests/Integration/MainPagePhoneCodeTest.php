@@ -10,6 +10,7 @@ use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Database\Entity\Item\EventUserRegistration as EntityEventUserRegistration;
 use Demo\Chat\Hilos;
 use Hilos\Auth\Library\Command\AuthMessages;
+use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\Library\DTO\ConfirmPhoneCodeActionDTO;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Flow\AuthFlowIntent;
@@ -28,9 +29,11 @@ use Hilos\Database\Object\Collection\UserVerifications as ObjectUserVerification
 use Hilos\Database\Verification\VerificationType;
 use Hilos\HilosException;
 use Hilos\Legal\LegalConsentProjector;
+use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Database\Object\Item\RegistrationReservation as ObjectRegistrationReservation;
+use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -308,6 +311,47 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
     }
 
     /**
+     * A tab opened before the number was held is told the code step once the wait stands (HIL-2561).
+     *
+     * The code agent says the code went out and the session holder writes the wait; the
+     * step that wait stands on goes to every tab of the session, so the early tab, which
+     * never asked for a code, is not left with an empty window until a reload.
+     *
+     * @throws HilosException When setup or the frame handling fails
+     */
+    public function testATabOpenedBeforeTheNumberIsHeldIsToldTheCodeStep(): void
+    {
+        $agent = $this->bootAgent();
+        $phone = $this->uniquePhone();
+        $token = $this->openSession($agent, 'phone-early-ak');
+        $this->openSession($agent, 'phone-actor-ak', $token);
+
+        try {
+            $this->holdNumber('phone-actor-ak', $phone);
+            $this->seedKnownCode($phone);
+            $this->drainHandshakeResponses();
+
+            $library = $this->sessionsLibrary();
+            $frame = new AgentSignalData(new AuthRegistrationWaitHeldSignalData($token, $phone));
+            $this->underAgent(
+                $library,
+                static fn () => $library->onSignalAgent($frame, '', HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_HELD),
+            );
+            $this->deliverLibraryFrames($agent);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('phone-early-ak', $responses, 'The tab that never asked is told the step');
+            $step = $responses['phone-early-ak']->pendingAuthStep;
+            $this->assertNotNull($step);
+            $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
+            $this->assertSame(AuthFlowIntent::REGISTER, $step[HandshakeResponseSignalData::intent]);
+            $this->assertSame($phone, $step[HandshakeResponseSignalData::identifier]);
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
      * Reads the registration hold the browser behind a connection is leading.
      *
      * @param string $acceptKey Accept key whose session is asked about
@@ -318,6 +362,25 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
     {
         return new RegistrationReservationService()
             ->findActiveForSession(Hilos::$rt->connections[$acceptKey]->sessionToken);
+    }
+
+    /**
+     * Empties the signal queue and returns the handshake responses it held, by target.
+     *
+     * @return array<string, HandshakeResponseSignalData> Handshake payload by target accept key
+     */
+    private function drainHandshakeResponses(): array
+    {
+        $responses = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) instanceof SignalDTO) {
+            $envelope = $signal->data instanceof WebSocketSignalData ? $signal->data : null;
+            $payload = $envelope?->data;
+            if ($payload instanceof HandshakeResponseSignalData) {
+                $responses[(string)$envelope?->targetAcceptKey] = $payload;
+            }
+        }
+
+        return $responses;
     }
 
     /**
@@ -373,12 +436,13 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
      *
      * @param ChatAgent $agent Agent handling the handshake
      * @param string $acceptKey Accept key of the connection
+     * @param ?string $sessionToken Token to reuse, opening a second tab of one browser, or null for a new browser
      * @return string The session cookie token registered for the connection
      * @throws HilosException When the handshake fails
      */
-    private function openSession(ChatAgent $agent, string $acceptKey): string
+    private function openSession(ChatAgent $agent, string $acceptKey, ?string $sessionToken = null): string
     {
-        $token = RandomHelper::hex(16);
+        $token = $sessionToken ?? RandomHelper::hex(16);
         $this->deliverHandshake($agent, new WebSocketHandshakeSignalDTO(
             headers: [],
             acceptKey: $acceptKey,

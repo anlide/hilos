@@ -844,13 +844,14 @@ test('gives the code back to a tab that returns to an address another tab of the
   )
 
   // Tab A holds the address and sends the one code. Taking a hold on the same
-  // address broadcasts nothing to the other tabs of the session:
-  // hilos_auth_converge fires on cancel, confirmed code, created account, expiry
+  // address sends no hilos_auth_converge to the other tabs of the session:
+  // that fires on cancel, confirmed code, created account, expiry
   // (cancelRegistration(), grantRegistrationToSession(), convergeRegistration()
   // and rollBackRegistrationWaiters() in AbstractSessionsLibraryAgent.php), and
   // on a hold taken on ANOTHER address, which sends the tabs of the older one
-  // back to the field (HIL-2560, the test below). Tab B stands on no older
-  // registration, so it remains un-moved on its terms screen.
+  // back to the field (HIL-2560). The step the session now waits on does reach
+  // every tab, as a state frame (HIL-2561, the second test below), but a surface
+  // already open does not follow it: tab B stays on its terms screen.
   await submitRegistration(expect, page, email)
   const code = await readRegisterCode(email)
 
@@ -922,6 +923,40 @@ test('sends a tab back to its address when another tab of the browser starts reg
 
   // The tab that moved keeps the registration it started.
   await expect(second.getByTestId('auth-code')).toBeVisible()
+})
+
+test('opens the code of a registration on a tab of the browser that was already connected when it began', async ({
+  page,
+  context,
+}) => {
+  // HIL-2561. The session holder tells every live tab of the session the step it
+  // now waits on, the same step a reload would be handed. A tab that was on the
+  // socket before the address was held, with its surface still closed, opens the
+  // surface on the code of that registration and not on an empty field.
+  const email = uniqueEmail()
+
+  await gotoPage(expect, page, '/profile')
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  // Tab B connects BEFORE tab A holds the address and keeps the surface closed:
+  // a tab that connects while the session holds one is handed the step by its
+  // handshake (HIL-486, HIL-648), so only a tab already connected proves the live frame.
+  const second = await context.newPage()
+  await gotoPage(expect, second, '/')
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+
+  await submitRegistration(expect, page, email)
+  // The holder tells the tabs their step when it takes the hold, before the
+  // letter is sent, so the letter's last state on tab A is the point by which
+  // tab B has been told.
+  const sent = `Sent to ${email}`
+  await expect(page.getByTestId('auth-send-progress')).toContainText(sent)
+
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+  await expect(second.getByTestId('auth-surface')).toContainText(email)
+  // The code screen came from the session, not from a second letter.
+  expect(await mailsTo(email)).toHaveLength(1)
 })
 
 test('carries a proved registration to its password screen, in every tab, and leaves nothing behind if it is dropped', async ({

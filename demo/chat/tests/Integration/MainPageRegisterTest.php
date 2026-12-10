@@ -1907,6 +1907,138 @@ final class MainPageRegisterTest extends IntegrationTestCase
     }
 
     /**
+     * A tab opened before the registration began is told the code step the moment the address is taken (HIL-2561).
+     *
+     * The early tab never asked for anything and holds no row, so before this a window it
+     * opened later came up empty while F5 knew the step. The step belongs to the session,
+     * and the session holder tells every tab of it - the one that asked included - with the
+     * same frame a handshake gets. Another browser is not told about this one's address.
+     *
+     * @throws HilosException When setup or the handling fails
+     */
+    public function testATabOpenedBeforeTheRegistrationIsToldTheCodeStep(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'early-code-ak');
+        $this->openSession($agent, 'actor-code-ak', $token);
+        $this->openSession($agent, 'stranger-code-ak');
+
+        try {
+            $this->drainHandshakeResponses();
+            $this->register($agent, 'actor-code-ak', $email);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('early-code-ak', $responses, 'The tab that never asked is told the step');
+            $early = $responses['early-code-ak']->pendingAuthStep;
+            $this->assertNotNull($early);
+            $this->assertSame(AuthFlowStep::CODE, $early[HandshakeResponseSignalData::step]);
+            $this->assertSame(AuthFlowIntent::REGISTER, $early[HandshakeResponseSignalData::intent]);
+            $this->assertSame($email, $early[HandshakeResponseSignalData::identifier]);
+            $this->assertNotNull($early[HandshakeResponseSignalData::expiresAt], 'The step carries its countdown');
+            $this->assertArrayHasKey('actor-code-ak', $responses, 'The tab that asked is told too');
+            $this->assertSame($early, $responses['actor-code-ak']->pendingAuthStep, 'One step for every tab');
+            $this->assertArrayNotHasKey('stranger-code-ak', $responses, 'Another browser is told nothing');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A tab opened before the registration is told the session stands on no step once its hold is swept (HIL-2561).
+     *
+     * @throws HilosException When setup or sweep handling fails
+     */
+    public function testATabOpenedBeforeTheRegistrationIsToldNoStepWhenTheHoldIsSwept(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'early-swept-ak');
+        $this->openSession($agent, 'actor-swept-ak', $token);
+
+        try {
+            $this->register($agent, 'actor-swept-ak', $email);
+            $this->ageReservationOut($email);
+            $this->drainHandshakeResponses();
+
+            $library = $this->usersLibrary();
+            $this->underAgent($library, static fn () => $library->onTick());
+            $this->deliverLibraryFrames($agent);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('early-swept-ak', $responses, 'The tab with no row is told the hold is gone');
+            $this->assertNull($responses['early-swept-ak']->pendingAuthStep, 'And that the session waits on nothing');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * The tabs of the browser that lost the race are not told a step with a reason live (HIL-2561).
+     *
+     * The news of the lost race reaches them as a converge, filtered by the address; the
+     * state frame stays home, because the browser would lay its reason over any open
+     * window, whatever address is typed there.
+     *
+     * @throws HilosException When setup or the handling fails
+     */
+    public function testTheLoserOfTheRaceIsToldByConvergeAlone(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $this->openSession($agent, 'race-winner-only-ak');
+        $this->register($agent, 'race-winner-only-ak', $email);
+        $loserToken = $this->openSession($agent, 'race-loser-early-ak');
+        $this->openSession($agent, 'race-loser-actor-ak', $loserToken);
+        $this->register($agent, 'race-loser-actor-ak', $email);
+        $this->seedKnownCode($email);
+
+        try {
+            $this->confirm($agent, 'race-winner-only-ak', $email, self::CODE);
+            $this->seedKnownCode($email);
+            $this->confirm($agent, 'race-loser-actor-ak', $email, self::CODE);
+            $this->drainConvergeSignals();
+
+            $this->complete($agent, 'race-winner-only-ak');
+            [$converged, $responses] = $this->drainConvergeSignalsAndHandshakeResponses();
+
+            $this->assertArrayNotHasKey('race-loser-early-ak', $responses, 'No state frame carries the lost race');
+            $this->assertArrayNotHasKey('race-loser-actor-ak', $responses, 'Not to the tab that raced either');
+            $converge = $converged['race-loser-actor-ak'] ?? null;
+            $this->assertNotNull($converge, 'The loser is told out loud, not left on a password screen');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $converge->step);
+            $this->assertSame(AuthFlowIntent::LOGIN, $converge->intent);
+            $this->assertSame(AuthFlowOutcome::CODE_IDENTIFIER_TAKEN, $converge->code);
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * Empties the signal queue and returns both the converge signals and the handshake responses it held.
+     *
+     * @return array{0: array<string, AuthConvergeSignalData>, 1: array<string, HandshakeResponseSignalData>} Converge
+     *     payload by its accept key, then handshake payload by target accept key
+     */
+    private function drainConvergeSignalsAndHandshakeResponses(): array
+    {
+        $converged = [];
+        $responses = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) instanceof SignalDTO) {
+            $envelope = $signal->data instanceof WebSocketSignalData ? $signal->data : null;
+            $payload = $envelope?->data;
+            if ($payload instanceof AuthConvergeSignalData) {
+                $converged[$payload->acceptKey] = $payload;
+            }
+            if ($payload instanceof HandshakeResponseSignalData) {
+                $responses[(string)$envelope?->targetAcceptKey] = $payload;
+            }
+        }
+
+        return [$converged, $responses];
+    }
+
+    /**
      * Empties the signal queue and returns the handshake responses it held, by target.
      *
      * @return array<string, HandshakeResponseSignalData> Handshake payload by target accept key

@@ -509,6 +509,126 @@ final class MainPagePasswordResetTest extends IntegrationTestCase
     }
 
     /**
+     * A tab opened before the request is told the recovery code step the moment it is asked for (HIL-2561).
+     *
+     * The early tab never asked and holds no row; the session holder tells every tab of the
+     * session the step a reload would give, so the window it opens later is on the code.
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testATabOpenedBeforeTheRequestIsToldTheCodeStep(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $this->seedUserWithPassword($email);
+
+        $token = $this->openSession($agent, 'early-code-ak');
+        $this->openSession($agent, 'actor-code-ak', $token);
+
+        try {
+            $this->drainHandshakeResponses();
+            $this->requestReset($agent, 'actor-code-ak', $email);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('early-code-ak', $responses, 'The tab that never asked is told the step');
+            $step = $responses['early-code-ak']->pendingAuthStep;
+            $this->assertNotNull($step);
+            $this->assertSame(AuthFlowStep::CODE, $step[HandshakeResponseSignalData::step]);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $step[HandshakeResponseSignalData::intent]);
+            $this->assertSame($email, $step[HandshakeResponseSignalData::identifier]);
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A tab of the second device opened before its request is told it stands on no step once the first saves (HIL-2561).
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testAnEarlyTabOfTheSecondDeviceIsToldNoStepOnceTheFirstSaves(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $this->seedUserWithPassword($email);
+
+        $this->openSession($agent, 'race-first-only-ak');
+        $this->requestReset($agent, 'race-first-only-ak', $email);
+        $secondToken = $this->openSession($agent, 'race-second-early-ak');
+        $this->openSession($agent, 'race-second-actor-ak', $secondToken);
+        $this->requestReset($agent, 'race-second-actor-ak', $email);
+        $this->seedKnownCode($email);
+
+        try {
+            ExecutionContext::setCurrentAcceptKey('race-first-only-ak');
+            $this->confirm($agent, 'race-first-only-ak', $email, self::CODE);
+            ExecutionContext::setCurrentAcceptKey('race-second-actor-ak');
+            $this->confirm($agent, 'race-second-actor-ak', $email, self::CODE);
+
+            ExecutionContext::setCurrentAcceptKey('race-first-only-ak');
+            $this->drainHandshakeResponses();
+            $won = $this->complete($agent, 'race-first-only-ak', self::NEW_PASSWORD);
+            $this->assertTrue($won->ok);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('race-second-early-ak', $responses, 'The early tab of the losing device is told');
+            $this->assertNull($responses['race-second-early-ak']->pendingAuthStep, 'And that its session waits on nothing');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * An early tab told the code step loses it once the step it falls back to carries a reason (HIL-2561).
+     *
+     * The second device lost a race for the address before it asked to reset it: its row still
+     * waits on the address, no hold stands behind the wait, and the address has an account. Once
+     * the first device saves, the recovery is gone and the step the session falls back to is the
+     * lost race, a step with a reason. That step is not sent live, but the early tab that was told
+     * the code step must still lose it, so the frame comes with no step in it.
+     *
+     * @throws HilosException When setup or reset handling fails
+     */
+    public function testAnEarlyTabIsToldNoStepWhenTheSessionFallsBackOnALostRace(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $this->seedUserWithPassword($email);
+
+        $this->openSession($agent, 'lost-first-only-ak');
+        $this->requestReset($agent, 'lost-first-only-ak', $email);
+        $secondToken = $this->openSession($agent, 'lost-second-early-ak');
+        $this->openSession($agent, 'lost-second-actor-ak', $secondToken);
+
+        try {
+            Hilos::$db->sessions->findByToken($secondToken)?->actions->holdPendingRegistration($email);
+            $this->drainHandshakeResponses();
+            $this->requestReset($agent, 'lost-second-actor-ak', $email);
+            $told = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('lost-second-early-ak', $told, 'The early tab is told the recovery first');
+            $codeStep = $told['lost-second-early-ak']->pendingAuthStep;
+            $this->assertNotNull($codeStep);
+            $this->assertSame(AuthFlowStep::CODE, $codeStep[HandshakeResponseSignalData::step]);
+            $this->assertSame(AuthFlowIntent::RECOVERY, $codeStep[HandshakeResponseSignalData::intent]);
+            $this->assertNull($codeStep[HandshakeResponseSignalData::code], 'The recovery step is not the lost race');
+
+            $this->seedKnownCode($email);
+            ExecutionContext::setCurrentAcceptKey('lost-first-only-ak');
+            $this->confirm($agent, 'lost-first-only-ak', $email, self::CODE);
+            $this->drainHandshakeResponses();
+            $won = $this->complete($agent, 'lost-first-only-ak', self::NEW_PASSWORD);
+            $this->assertTrue($won->ok);
+            $responses = $this->drainHandshakeResponses();
+
+            $this->assertArrayHasKey('lost-second-early-ak', $responses, 'The early tab is told the code step is gone');
+            $this->assertNull($responses['lost-second-early-ak']->pendingAuthStep, 'With no step, not the lost race');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
      * The password the account already has is refused, and the code survives the refusal.
      *
      * The defect this list was filed for (HIL-654), seen from the reset door: the screen
