@@ -11,7 +11,6 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\TruthSource\Exception\WriteNotAllowedException;
 use Hilos\Core\TruthSource\WholeCollectionOwner;
 use Hilos\Database\DatabaseException;
-use Hilos\Database\Entity\Item\ChangeLogEntry;
 use Hilos\Database\Exception\DatabaseConnectionException;
 use Hilos\Database\Exception\DatabaseParamsException;
 use Hilos\Database\Exception\DatabaseRuntimeException;
@@ -29,7 +28,7 @@ final class CustomTriggerDelivery
 {
     /**
      * @param CustomTriggerFiredSignalData $fired Committed ORM write and original receipt
-     * @param AbstractAgent $from Journal agent sending one notification per affected table
+     * @param AbstractAgent $from Journal agent sending one notification per portion of an affected table
      * @param Closure(int, ?string): void $recordWriter Journal agent's best-effort attribution for a logged result
      * @param Closure(int): void $trackDelivery Records each send number against its receipt as it is queued
      * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity
@@ -87,19 +86,15 @@ final class CustomTriggerDelivery
                 continue;
             }
 
-            $keys = [];
-            foreach ($rowsByTable[$table] as $touch) {
-                // The journal stores key values in the declared primary-key order.
-                $keys[$touch[ChangeLogEntry::mutation_type]][] = $touch[ChangeLogEntry::record_key];
+            foreach (CustomTriggerRowsPortions::cut($rowsByTable[$table]) as $portion) {
+                $trackDelivery($from->sendToAgent(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new CustomTriggerRowsSignalData(
+                    $collectionKey,
+                    $targets[$table],
+                    $portion[CustomTriggerRowsPortions::CREATE],
+                    $portion[CustomTriggerRowsPortions::UPDATE],
+                    $portion[CustomTriggerRowsPortions::DELETE],
+                )));
             }
-
-            $trackDelivery($from->sendToAgent(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new CustomTriggerRowsSignalData(
-                $collectionKey,
-                $targets[$table],
-                $keys['create'] ?? [],
-                $keys['update'] ?? [],
-                $keys['delete'] ?? [],
-            )));
         }
     }
 }

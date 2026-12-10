@@ -6,16 +6,10 @@ namespace Hilos\Database\Object\Item;
 
 use Closure;
 use Hilos\Auth\AccountOperation\AccountMergeTransfer;
-use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Execution\ExecutionContext;
-use Hilos\Core\Router\AgentSignalData;
-use Hilos\Core\Router\SignalName;
-use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeBus;
@@ -1024,12 +1018,11 @@ abstract class Object_
     }
 
     /**
-     * Queues read-back work on the source write's connection and captures its origin before commit.
+     * Hands the committed write to its receipt frame on the source write's connection and captures its origin before commit.
      *
      * @param CustomTriggerFiredSignalData::INSERT|CustomTriggerFiredSignalData::UPDATE|CustomTriggerFiredSignalData::DELETE $event SQL event
      * @throws NamedDatabaseException When the source binding or its physical identity is invalid
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
-     * @throws InvalidArgumentException When the outgoing signal cannot be named
      */
     private function queueCustomTriggerFired(string $event): void
     {
@@ -1051,12 +1044,7 @@ abstract class Object_
             ExecutionContext::currentAgentId(),
         );
         Database::afterCommit(static function () use ($payload): void {
-            Hilos::$sr?->queueSignal(
-                new SignalSource(SignalSource::WORKER),
-                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
-                new SignalName(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED),
-                new AgentSignalData($payload),
-            );
+            JournalReceiptScope::announceCustomTriggerFired($payload);
         }, index: $binding->connectionIndex);
     }
 

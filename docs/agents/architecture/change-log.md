@@ -1898,10 +1898,15 @@ and announcement timing.
   also confirms the ordered physical primary keys and their column definitions
   from the existing schema reads. The target key verdicts belong to the same
   physical primary database and expire with the verified trigger catalog.
-  `Object_::queueCustomTriggerFired` queues one `CHANGE_LOG_CUSTOM_TRIGGER_FIRED`
-  for the journal agent when the source connection commits. The payload carries
-  the source collection, event, receipt number and writer. The source
-  table can be unjournaled, as with a bot's message in chat.
+  `Object_::queueCustomTriggerFired` hands the committed write to the
+  `JournalReceiptScope` frame of its receipt. That frame sends the journal
+  agent one `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` per source collection, event and
+  writer when it ends — `run`, `join` or `runPart`, also when it ends with an
+  exception. A commit with no open frame of that receipt sends at once. The
+  payload carries the source collection, event, receipt number and writer.
+  The announcement leaves at the end of the handler, so a worker killed
+  between the commit and that moment loses it. The source table can be
+  unjournaled, as with a bot's message in chat.
 - `CustomTriggerDelivery::forward` reads the receipt's rows in the selected
   tables once through `ChangeLogEntries::receiptTouches`. The projection
   reports whether any target entries exist before key filtering and returns
@@ -1939,10 +1944,20 @@ and announcement timing.
   Boolean keys require a validated declaration confirming that the
   stored domain is 0 and 1. The reader logs each skipped entry with its
   table, receipt and reason and continues reading.
-  A table with eligible keys gets one `CHANGE_LOG_CUSTOM_TRIGGER_ROWS`
-  carrying the primary key values in their declared order, as stored in the
-  journal. `WholeCollectionOwner::typeOf` addresses it to the sole owner
-  with `Update` over the whole collection. A creator with only `Add` does
+  `CustomTriggerRowsPortions::cut` sends a table's keys once: an exact repeat —
+  the same key under the same mutation — is dropped, and every mutation of
+  one key travels in the same `CHANGE_LOG_CUSTOM_TRIGGER_ROWS` portion, so a
+  deletion and a recreation of a key arrive together. Portions follow the
+  first touch of each key, and the order between keys is not kept. A portion
+  holds at most `CustomTriggerRowsPortions::MAX_KEYS` (128) keys and
+  `MAX_KEY_BYTES` (256 KiB) of keys, measured as on the worker line: the JSON
+  of each key once per list it stands in. A portion always holds at least one
+  key; an InnoDB primary key is never longer than 3072 bytes, far below the
+  byte limit. Each portion carries the primary key values in their declared
+  order, as stored in the journal, and the journal agent counts every
+  portion's send number, so the receipt's live windows wait for the outcome
+  of each. `WholeCollectionOwner::typeOf` addresses every portion to the sole
+  owner with `Update` over the whole collection. A creator with only `Add` does
   not count. The usual agent route can start the recipient. Both signal
   envelopes leave the receipt empty, so rereading and announcing a change
   do not join the source receipt.
@@ -1989,8 +2004,9 @@ and announcement timing.
   screens can keep a stale value. The remaining usable keys are delivered.
 - Delivery stops for a table without a single updating whole-collection
   owner or when a frame is lost. A technical reread failure is logged and
-  stops the rest of the batch. Earlier announcements remain in effect. The
-  journal keeps the changes, under the active receipt or with a NULL receipt number
+  stops the rest of its portion; the other portions are reread. Earlier
+  announcements remain in effect. The journal keeps the changes, under the
+  active receipt or with a NULL receipt number
   ([What A Trigger Writes](#what-a-trigger-writes)), and cached rows and open
   screens can stay stale. A Bots page in chat reads from its bot owner's View
   copy and remains stale until an update reaches that copy.
@@ -2038,9 +2054,10 @@ and announcement timing.
   receipt. `chat_bot_message_count_reset` on `event` resets nonzero
   `bot.message_count` values to zero, the journal records those updates under
   that receipt, and custom-trigger delivery brings the zeros to the bots owner.
-  Every ORM insert into `event` under a receipt queues its own
-  `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` signal, alongside the `event_message`
-  signal when a message is inserted.
+  ORM inserts into `event` and `event_message` in one receipt frame send one
+  `CHANGE_LOG_CUSTOM_TRIGGER_FIRED` per table and event when the frame ends.
+  Both triggers write `bot`, so a bot message still brings its key in two
+  `CHANGE_LOG_CUSTOM_TRIGGER_ROWS`.
 - Ecommerce-shop migration 139 fills `product.stock_units` with the sum of each
   product's warehouse units, using zero for a product with no stock rows.
   The catalog seed recomputes the totals after inserting its stock rows because
@@ -2067,6 +2084,10 @@ and announcement timing.
 - Keep the admin section to the [trigger's interface](#what-the-section-shows)
   by the owner's decision of 2026-09-29.
 - A live custom trigger in an Angular demo is separate work.
+- Repeats across frames and parts of one receipt (`runPart`, hand-overs) and
+  across different source pairs of one frame remain: each sends its own
+  `CHANGE_LOG_CUSTOM_TRIGGER_FIRED`, and the keys it finds travel again. The
+  journal agent reads a receipt's touches whole, without paging.
 - For journal archiving, see [The Archive](#the-archive).
 
 ## Backup And Restore

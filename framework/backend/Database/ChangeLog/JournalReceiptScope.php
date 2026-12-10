@@ -4,8 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\SignalName;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
@@ -29,6 +36,9 @@ use Hilos\Utils\Logger;
  *
  * Bookkeeping runs as a fresh runner that holds this class's claim only for that call. The business
  * callback keeps the agent, origin and request it was entered with.
+ *
+ * A frame collects the custom trigger announcements of its own receipt, one per collection, event and
+ * writer, and sends them when it closes.
  */
 final class JournalReceiptScope implements TruthSourceOwner
 {
@@ -42,10 +52,16 @@ final class JournalReceiptScope implements TruthSourceOwner
 
     private const string FRAME_RECEIPT = 'receipt';
 
+    private const string FRAME_FIRED = 'fired';
+
     /** Prefix of a process-local runner that holds the receipt claim for one bookkeeping call. */
     private const string RUNNER_PREFIX = 'journal_receipt_scope:';
 
-    /** @var list<array{id: int, handovers: int, receipt: ?DbChangeLogReceipt}> Active receipt scopes, outermost first */
+    /**
+     * Active receipt scopes, outermost first; each frame's announcements are keyed by collection, event and writer.
+     *
+     * @var list<array{id: int, handovers: int, receipt: ?DbChangeLogReceipt, fired: array<string, CustomTriggerFiredSignalData>}>
+     */
     private static array $ids = [];
 
     /** Process-local suffix so nested scopes do not share a runner id. */
@@ -88,6 +104,28 @@ final class JournalReceiptScope implements TruthSourceOwner
     }
 
     /**
+     * Hands a committed write's custom trigger announcement to the open frame of its receipt, which
+     * sends it once per collection, event and writer when it closes. The frame is found by receipt,
+     * not taken from the top: a commit can land after its own frame closed and under another receipt's.
+     * Without an open frame of that receipt the announcement is sent at once.
+     *
+     * @param CustomTriggerFiredSignalData $fired Committed write to announce
+     * @throws InvalidArgumentException When the outgoing signal cannot be named
+     */
+    public static function announceCustomTriggerFired(CustomTriggerFiredSignalData $fired): void
+    {
+        for ($index = count(self::$ids) - 1; $index >= 0; $index--) {
+            if (self::$ids[$index][self::FRAME_ID] === $fired->receiptId) {
+                // serialize() keeps a null writer apart from an empty one.
+                self::$ids[$index][self::FRAME_FIRED][serialize([$fired->collectionKey, $fired->event, $fired->writerAgentId])] ??= $fired;
+                return;
+            }
+        }
+
+        self::sendCustomTriggerFired($fired);
+    }
+
+    /**
      * @param JournalReceiptData $data Attribution for this operation
      * @param callable $callback Work performed under the receipt
      * @return mixed Callback result
@@ -125,6 +163,7 @@ final class JournalReceiptScope implements TruthSourceOwner
                 self::FRAME_ID => $id,
                 self::FRAME_HANDOVERS => 0,
                 self::FRAME_RECEIPT => $opened,
+                self::FRAME_FIRED => [],
             ];
             $pushed = true;
             Database::setJournalReceiptId($id);
@@ -135,6 +174,7 @@ final class JournalReceiptScope implements TruthSourceOwner
             try {
                 if ($pushed) {
                     $frame = array_pop(self::$ids);
+                    self::sendMarkedTriggers($frame);
                     Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
                     try {
                         Database::setJournalReceiptId(self::currentId());
@@ -296,6 +336,7 @@ final class JournalReceiptScope implements TruthSourceOwner
             self::FRAME_ID => $receiptId,
             self::FRAME_HANDOVERS => 0,
             self::FRAME_RECEIPT => $receipt,
+            self::FRAME_FIRED => [],
         ];
 
         try {
@@ -309,6 +350,7 @@ final class JournalReceiptScope implements TruthSourceOwner
             return $callback();
         } finally {
             $frame = array_pop(self::$ids);
+            self::sendMarkedTriggers($frame);
             try {
                 Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
                 try {
@@ -396,6 +438,33 @@ final class JournalReceiptScope implements TruthSourceOwner
             TruthSourceRegistry::unregisterAgent($runnerId);
             SourceInterestRegistry::releaseConsumer(SourceConsumer::agent($runnerId));
         }
+    }
+
+    /**
+     * Sends the announcements a closing frame collected. One failed send is logged and the rest go on.
+     *
+     * @param array{id: int, fired?: array<string, CustomTriggerFiredSignalData>} $frame Frame just taken off the stack
+     */
+    private static function sendMarkedTriggers(array $frame): void
+    {
+        foreach ($frame[self::FRAME_FIRED] ?? [] as $fired) {
+            try {
+                self::sendCustomTriggerFired($fired);
+            } catch (HilosException $failure) {
+                Logger::error("Cannot announce custom trigger delivery for receipt {$frame[self::FRAME_ID]}: {$failure->getMessage()}");
+            }
+        }
+    }
+
+    /** @throws InvalidArgumentException When the outgoing signal cannot be named */
+    private static function sendCustomTriggerFired(CustomTriggerFiredSignalData $fired): void
+    {
+        Hilos::$sr?->queueSignal(
+            new SignalSource(SignalSource::WORKER),
+            new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+            new SignalName(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED),
+            new AgentSignalData($fired),
+        );
     }
 
     private static function clearDeadReceiptLink(): void

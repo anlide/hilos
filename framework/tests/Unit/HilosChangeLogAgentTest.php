@@ -45,6 +45,7 @@ use Hilos\Database\ChangeLog\ChangeLogAgedReceipts;
 use Hilos\Database\ChangeLog\CustomTriggerFile;
 use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerHeader;
+use Hilos\Database\ChangeLog\CustomTriggerRowsPortions;
 use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
@@ -269,6 +270,70 @@ final class HilosChangeLogAgentTest extends TestCase
         self::assertSame([[7, 'floor:2']], $rows->created);
         self::assertSame([[7, 'floor:2'], [8, '002']], $rows->updated);
         self::assertSame([[7, 'floor:2']], $rows->deleted);
+    }
+
+    public function testRepeatedTouchesOfOneRowForwardItsKeyOnce(): void
+    {
+        [$agent] = $this->forwardCustomTriggerRows(ChangeLogReadOwnerApp::class, [
+            [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+            [ChangeLogEntry::record_key => [8, '002'], ChangeLogEntry::mutation_type => 'update'],
+            [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+            [ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update'],
+        ]);
+
+        self::assertSame([], $agent->errors);
+        self::assertEquals([[
+            HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+            new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [[7, '001'], [8, '002']], []),
+        ]], $agent->outgoing);
+    }
+
+    public function testARecountOfMoreRowsThanOnePortionHoldsForwardsTwoPortionsTheWindowWaitsFor(): void
+    {
+        $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer']]);
+        $keys = array_map(static fn (int $unit): array => [$unit, "unit-{$unit}"], range(1, CustomTriggerRowsPortions::MAX_KEYS + 1));
+        [$agent] = $this->forwardCustomTriggerRows(
+            ChangeLogReadOwnerApp::class,
+            array_map(static fn (array $key): array => [
+                ChangeLogEntry::record_key => $key,
+                ChangeLogEntry::mutation_type => 'update',
+            ], $keys),
+            journalFailure: new DatabaseException('journal read failed'),
+        );
+
+        self::assertEquals([
+            [
+                HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+                new CustomTriggerRowsSignalData(
+                    'project_journaled',
+                    ['inventory_recount'],
+                    [],
+                    array_slice($keys, 0, CustomTriggerRowsPortions::MAX_KEYS),
+                    [],
+                ),
+            ],
+            [
+                HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS,
+                new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [end($keys)], []),
+            ],
+        ], $agent->outgoing);
+
+        $agent->resetSentSignals(1);
+        foreach ([1, 2] as $sendId) {
+            $agent->watchSentSignal($sendId);
+        }
+        $agent->publishLiveWindows();
+        $agent->handleSentSignalOutcome(new SentSignalOutcome(
+            1, HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, ChangeLogReadOwnerAgent::AGENT_TYPE, DeliveryOutcome::Done,
+        ));
+        $agent->publishLiveWindows();
+        self::assertSame([], $agent->errors);
+
+        $agent->handleSentSignalOutcome(new SentSignalOutcome(
+            2, HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, ChangeLogReadOwnerAgent::AGENT_TYPE, DeliveryOutcome::Done,
+        ));
+        $agent->publishLiveWindows();
+        self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
     }
 
     public function testAnEmptyReceiptSkipsAttributionAndSendsNoRows(): void
