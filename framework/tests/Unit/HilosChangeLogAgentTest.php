@@ -600,6 +600,29 @@ final class HilosChangeLogAgentTest extends TestCase
         self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
     }
 
+    public function testAJournalReadThatFailsWhileForwardingStillFreezesTheOpenWindows(): void
+    {
+        $windows = $this->openWindows([
+            HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer'],
+            HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
+        ]);
+        [$agent, $objects] = $this->forwardCustomTriggerRows(
+            ChangeLogReadOwnerApp::class,
+            [[ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update']],
+            journalFailure: new DatabaseException('journal read failed'),
+            touchesFailure: new DatabaseException('journal read failed'),
+        );
+        $agent->publishLiveWindows();
+
+        self::assertSame([
+            ['feed-viewer', 'journal read failed'],
+            ['history-viewer', 'journal read failed'],
+        ], $windows->frozen);
+        self::assertSame([], $agent->outgoing);
+        self::assertSame([], $objects->writers);
+        self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
+    }
+
     public function testTriggerDeliveryLeavesTheWorkerBeforeAHistoryReadThatFails(): void
     {
         $this->assertDeliveryPrecedesHistoryRead();
@@ -1040,6 +1063,7 @@ final class HilosChangeLogAgentTest extends TestCase
      * @param ?Closure(): ChangeLogReadCollection $readOnWorker Live read when the delivery uses the worker router
      * @param ?list<array{record_key: list<int|string>, mutation_type: string}> $continuedTouches Rows returned for a later commit
      * @param ?Closure(ChangeLogReceiverAgent, AgentSignalData): void $runOnWorker Runs the worker while the trigger catalog is installed
+     * @param ?DatabaseException $touchesFailure Failure thrown by the forwarding journal read
      * @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Agent and recording ORM door
      */
     private function forwardCustomTriggerRows(
@@ -1051,6 +1075,7 @@ final class HilosChangeLogAgentTest extends TestCase
         ?Closure $readOnWorker = null,
         ?array $continuedTouches = null,
         ?Closure $runOnWorker = null,
+        ?DatabaseException $touchesFailure = null,
     ): array {
         $triggerSource = new TriggerSourceState();
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');
@@ -1070,7 +1095,10 @@ final class HilosChangeLogAgentTest extends TestCase
         $touchReads = $continuedTouches === null ? [$touches] : [$touches, $continuedTouches];
         $entries->expects(self::exactly(count($touchReads)))->method('receiptTouches')
             ->with(41, [ChangeLogReadProjectEntity::_table])
-            ->willReturnCallback(static function () use (&$touchReads): array {
+            ->willReturnCallback(static function () use (&$touchReads, $touchesFailure): array {
+                if ($touchesFailure !== null) {
+                    throw $touchesFailure;
+                }
                 $rows = array_shift($touchReads);
                 return [
                     DbChangeLogEntries::HAS_TARGET_ENTRIES => $rows !== [],
@@ -1116,9 +1144,19 @@ final class HilosChangeLogAgentTest extends TestCase
                 41,
                 $writerAgentId,
             ));
-            ExecutionContext::run(new ExecutionFrame($agent->getId()), static fn () => $agent->onSignalAgent(
+            $forward = static fn () => $agent->onSignalAgent(
                 $source, 'transport-source', HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
-            ));
+            );
+            if ($touchesFailure !== null) {
+                try {
+                    ExecutionContext::run(new ExecutionFrame($agent->getId()), $forward);
+                    self::fail('The forwarding journal read must throw');
+                } catch (DatabaseException $caught) {
+                    self::assertSame($touchesFailure, $caught);
+                }
+            } else {
+                ExecutionContext::run(new ExecutionFrame($agent->getId()), $forward);
+            }
             $runOnWorker?->__invoke($agent, $source);
 
             return [$agent, $objects];

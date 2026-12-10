@@ -118,7 +118,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent implements
     }
 
     /**
-     * Attributes the receipt of a committed trigger write and forwards its journaled effects.
+     * Marks a committed trigger write for the live windows, then attributes its receipt and forwards its journaled effects.
      *
      * @param AgentSignalData $data Wrapped source write
      * @param string $sender Sender as named by the transport
@@ -135,10 +135,11 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent implements
                 if (!$fired instanceof CustomTriggerFiredSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, CustomTriggerFiredSignalData::class, $fired);
                 }
+                // Marked before forwarding: a journal read that fails there must not cost the open windows this receipt.
+                $this->markLiveWindows($fired->receiptId);
                 CustomTriggerDelivery::forward($fired, $this, $this->recordWriter(...), function (int $sendId) use ($fired): void {
                     $this->triggerDeliveryReceipts[$sendId] = $fired->receiptId;
                 });
-                $this->markLiveWindows($fired->receiptId);
                 return;
 
             default:
@@ -281,7 +282,7 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent implements
     }
 
     /**
-     * Hands a journaled write to the live windows after the handler's own work; a failure is only logged.
+     * Marks a journaled write for the live windows, which read it after the handler's work has settled; a failure is only logged.
      *
      * Unlike attribution, a write without its writer still counts: the windows show what was written.
      *
