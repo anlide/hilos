@@ -11,6 +11,12 @@ http {
         '' close;
     }
 
+    # HTML revalidates on every visit; hashed build files stay immutable (docs/agents/frontend/build-and-docker.md).
+    map $sent_http_content_type $html_cache {
+        ~^text/html "no-cache";
+        default     "";
+    }
+
     upstream hilos_ws_m1 { server ${HILOS_CLUSTER_WS_M1}; }
     upstream hilos_ws_m2 { server ${HILOS_CLUSTER_WS_M2}; }
     upstream hilos_ws_m3 { server ${HILOS_CLUSTER_WS_M3}; }
@@ -171,6 +177,7 @@ http {
         }
 
         # Security headers
+        add_header Cache-Control $html_cache;
         add_header X-Frame-Options "SAMEORIGIN" always;
         add_header X-Content-Type-Options "nosniff" always;
         add_header X-XSS-Protection "1; mode=block" always;

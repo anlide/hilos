@@ -167,7 +167,9 @@ Profile, User and Bot views outside the admin migration remain static imports.
 The build-version forced-refresh check ([wire-protocol.md](wire-protocol.md))
 is still separate: a welcome reporting a different build refreshes the whole
 application. It does not guarantee a successful same-URL import retry after a
-chunk failure. This change adds no service worker, prefetch or HTTP-cache policy.
+chunk failure. This change adds no service worker or prefetch; the HTTP cache
+policy of the served build is in
+[HTTP cache of the served build](#http-cache-of-the-served-build).
 
 ## Initial client graph and budget
 
@@ -412,6 +414,54 @@ client App/admin map. Adding lazy admin views does not change footer discovery,
 public HTML content or the guest-view contract. In Angular the budget CLI follows
 the theme pass; in Vite the client plugin writes its report before the separate
 SSR/SSG/theme steps, which retain it.
+
+## HTTP cache of the served build
+
+Each demo nginx serves HTML with `Cache-Control: no-cache` by one rule: a
+map of the content type it sent, and one server-level `add_header`. An empty
+value sets no header. The variable name is `$html_cache`.
+
+```nginx
+    # HTML revalidates on every visit; hashed build files stay immutable (docs/agents/frontend/build-and-docker.md).
+    map $sent_http_content_type $html_cache {
+        ~^text/html "no-cache";
+        default     "";
+    }
+```
+
+The `map` directive belongs in `http` context and sits outside any
+`server` block.
+The server block's security-header group starts with the line below,
+directly before `add_header X-Frame-Options "SAMEORIGIN" always;`.
+
+```nginx
+        add_header Cache-Control $html_cache;
+```
+
+Do not add `always`. A 304 is sent without `Cache-Control`; the browser
+keeps the header from the original response.
+
+Without this policy the browser may heuristically show the previous deploy's
+HTML without requesting it, and that old HTML loads the old bundle. The
+build-version check
+([Build-version check and forced refresh](wire-protocol.md#build-version-check-and-forced-refresh))
+does not catch that page: on a new visit it records the new build's number.
+
+Hashed build files stay `public, immutable` for a year. Vite serves them
+from `/assets/`. Angular's hashed bundles sit at the root of `dist` and are
+served by the extension block, the one that matches on file extension.
+
+nginx copies a server-level `add_header` into a location only when that
+location declares no `add_header` of its own. An HTML location that declares
+one silently drops this `Cache-Control` rule and the security headers. Keep
+HTML locations free of `add_header`. Where a location cannot avoid one,
+repeat `add_header Cache-Control $html_cache;` there together with the three
+security headers, the same way the `/status-data` locations repeat those
+headers.
+
+Files with a stable name and no content hash — the icons shipped from
+`frontend/public/` — are outside this rule. The extension block still marks
+them `immutable` for a year.
 
 ## Building a demo against the vendored SDK
 
