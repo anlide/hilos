@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { connect } from 'node:tls'
 
 import type { Page } from '@playwright/test'
@@ -58,7 +59,7 @@ const CALLBACK_URL = `${STAND_GATEWAY_URL}${CALLBACK_PATH}`
 /** Client the spec asks for access as. */
 const CLIENT_ID = 'stand-oauth-client'
 
-/** Secret the spec exchanges a code with; the emulator checks only that there is one. */
+/** Synthetic client secret used for the spec's exchanges. */
 const CLIENT_SECRET = 'stand-oauth-secret'
 
 /** Access the spec asks for, in GitHub's own words. */
@@ -334,7 +335,11 @@ test('signs a person in as the GitHub account a spec declared', async ({
   const account = await declareOAuthAccount('github', {
     name: 'Ada Lovelace',
     email: 'ada@e2e.stand',
+    expectedClientSecretSha256: createHash('sha256')
+      .update(CLIENT_SECRET)
+      .digest('hex'),
   })
+  expect('expectedClientSecretSha256' in account).toBe(false)
   const state = `state-${account.subject}`
 
   const callback = await grantAccess(page, account, state)
@@ -465,6 +470,18 @@ test('refuses an exchange that does not match the consent it quotes', async ({
   })
   expect(noSecretAtGoogle.status).toBe(401)
   expect(payloadOf(noSecretAtGoogle)).toMatchObject({ error: 'invalid_client' })
+
+  await test.step('GitHub refuses the old test secret after the account is re-declared', async () => {
+    const code = await codeFor(page, atGitHub)
+    await declareOAuthAccount('github', {
+      subject: atGitHub.subject,
+      expectedClientSecretSha256: createHash('sha256')
+        .update('stand-oauth-rotated-secret')
+        .digest('hex'),
+    })
+
+    expect(await exchange('github', { code })).toEqual(noSecret)
+  })
 })
 
 test('demands a User-Agent where the real provider demands one', async ({
@@ -548,6 +565,17 @@ test('stand.oauth-validation refuses invalid consent and test declarations', asy
         error,
       })
     }
+
+    expect(
+      await declare({
+        profile: 'github',
+        subject,
+        expectedClientSecretSha256: createHash('sha256')
+          .update(CLIENT_SECRET)
+          .digest('hex')
+          .slice(0, -1),
+      }),
+    ).toEqual({ status: 400, error: 'EXPECTED_CLIENT_SECRET_SHA256_INVALID' })
   })
 
   await test.step('Invalid expired-code orders return their exact refusal', async () => {

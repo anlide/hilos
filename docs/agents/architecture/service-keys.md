@@ -145,6 +145,12 @@ collector picture updates Overview and the Service keys table through the
 existing browser fan-out, including the table's current window and pending
 changes under Apply.
 
+A committed provider change also refreshes an open Service keys window through
+the existing fan-out. The table and Overview use the existing cluster
+presence picture to show confirmed partial coverage and link to Daemon. This
+path was verified on the concert-tickets cluster with two of five nodes
+reporting the key, without stopping any node.
+
 In cluster mode the Index uses the [same viewer lease client as Daemon](daemon-section.md#the-circulation).
 The two Integrations pages share one viewer set and one presence mirror. A
 complete page response adds its connection. Leaving the section or closing
@@ -155,8 +161,7 @@ A page served on another node follows the [peer session contract](transport.md).
 A link cut that resumes the living session keeps the transport's replay
 guarantees. A delta missed in an ended session is outside the replay of the
 next session. A new window request or ordinary page subscription reads the
-current projection. HIL-2450 covers live updates and a new window on the
-cluster browser without that session break.
+current projection.
 
 ## A Settable Key
 
@@ -180,8 +185,13 @@ makes a change take effect on the next use on every node without a restart.
 Today OAuth reads the stored secret with a fresh query. The provider lookup
 answers hits and misses from memory, and the provider object caches whether
 the secret is set until DB sync. On another node the change takes effect
-when the provider row sync arrives. Verify this behavior live across a
-cluster (not in the code yet — HIL-2450).
+when the provider row sync arrives. The live cluster scenario first verifies
+an OAuth exchange using the initial env value. After a successful Set,
+Replace or Reset acknowledgement, the first new OAuth exchange through another
+ingress node uses the committed value. After Reset, the first new exchange
+uses the original env value. The exchange is initiated separately from the
+table update. An exchange already in progress continues with the configuration
+it selected when it began, under the existing contract. See the [live cluster scenario](../../../demo/concert-tickets/tests/e2e/cluster/live/integrations-service-keys.spec.ts).
 
 When a write changes a consumer's readiness, the owner broadcasts its new
 state. For OAuth, the owner compares the offered sign-in methods before

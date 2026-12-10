@@ -302,9 +302,8 @@ final class OAuthRoutes implements GatewayResident
      * the second exchange of the same code gets the provider's refusal because there is nothing
      * left to find. The right it carried moves onto the token.
      *
-     * The client secret is checked for being there and nothing more. A stand cannot know the real
-     * one, but a daemon that forgot its credentials has to fail HERE rather than in production -
-     * the same reason the Telegram half demands a bearer.
+     * The client must send a secret. If the account declares a digest for the synthetic client
+     * secret, the exchange also checks that the supplied secret matches it.
      *
      * @param OAuthProfile $profile Provider being played
      * @param array<string, mixed> $fields Request fields
@@ -326,7 +325,13 @@ final class OAuthRoutes implements GatewayResident
             return $profile->tokenRefusal(OAuthTokenError::BAD_CODE, $wantsJson);
         }
 
-        if ($grant->clientId !== self::field($fields, self::FIELD_CLIENT_ID) || self::field($fields, self::FIELD_CLIENT_SECRET) === '') {
+        $clientSecret = self::field($fields, self::FIELD_CLIENT_SECRET);
+        if ($grant->clientId !== self::field($fields, self::FIELD_CLIENT_ID) || $clientSecret === '') {
+            return $profile->tokenRefusal(OAuthTokenError::BAD_CLIENT, $wantsJson);
+        }
+
+        $expectedClientSecretSha256 = Store::oauthAccount($grant->profile, $grant->subject)?->expectedClientSecretSha256;
+        if ($expectedClientSecretSha256 !== null && !hash_equals($expectedClientSecretSha256, hash('sha256', $clientSecret))) {
             return $profile->tokenRefusal(OAuthTokenError::BAD_CLIENT, $wantsJson);
         }
 
@@ -403,11 +408,20 @@ final class OAuthRoutes implements GatewayResident
                 throw new InvalidOAuthAccountException(InvalidOAuthAccountException::SUBJECT_REQUIRED);
             }
 
+            $expectedClientSecretSha256 = null;
+            if (array_key_exists(OAuthAccount::FIELD_EXPECTED_CLIENT_SECRET_SHA256, $fields)) {
+                $expectedClientSecretSha256 = $fields[OAuthAccount::FIELD_EXPECTED_CLIENT_SECRET_SHA256];
+                if (!is_string($expectedClientSecretSha256) || preg_match('/\A[0-9a-f]{64}\z/', $expectedClientSecretSha256) !== 1) {
+                    throw new InvalidOAuthAccountException(InvalidOAuthAccountException::EXPECTED_CLIENT_SECRET_SHA256_INVALID);
+                }
+            }
+
             Store::putOAuthAccount($profile->value, new OAuthAccount(
                 subject: $subject,
                 login: self::login($fields, $subject),
                 name: self::optionalField($fields, OAuthAccount::FIELD_NAME),
                 email: self::optionalField($fields, OAuthAccount::FIELD_EMAIL),
+                expectedClientSecretSha256: $expectedClientSecretSha256,
             ));
         } catch (InvalidOAuthAccountException $refusal) {
             return StandGatewayTlsServer::json(['ok' => false, 'error' => $refusal->error], HttpConstants::HTTP_BAD_REQUEST);

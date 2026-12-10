@@ -31,7 +31,7 @@ const LOGIN_PREFIX = 'user'
  */
 
 /**
- * One account of a provider's world, as the emulator holds it.
+ * The account details a spec uses to pick an account on the consent screen.
  *
  * @typedef {object} StandOAuthAccount
  * @property {StandOAuthProfile} profile Provider the account lives at.
@@ -74,10 +74,11 @@ export function uniqueOAuthSubject() {
  *
  * Declaring the same id twice overwrites the account, which is how a spec shows that
  * userinfo is read live rather than replayed from the moment the code was issued.
+ * The optional expected digest belongs to the declaration and stays in the gateway.
  *
  * @param {StandOAuthProfile} profile The provider whose world to declare in.
- * @param {Partial<Omit<StandOAuthAccount, 'profile'>>} [account] What to pin about the account; anything left out is left out.
- * @returns {Promise<StandOAuthAccount>} The account as the provider now holds it, which is what the spec picks on screen.
+ * @param {Partial<Omit<StandOAuthAccount, 'profile'>> & {expectedClientSecretSha256?: string}} [account] Account declaration.
+ * @returns {Promise<StandOAuthAccount>} Account details for the consent screen.
  */
 export async function declareOAuthAccount(profile, account) {
   const subject = account?.subject ?? uniqueOAuthSubject()
@@ -89,6 +90,10 @@ export async function declareOAuthAccount(profile, account) {
     if (value !== undefined && value !== null) {
       declaration[field] = value
     }
+  }
+
+  if (account?.expectedClientSecretSha256 !== undefined) {
+    declaration.expectedClientSecretSha256 = account.expectedClientSecretSha256
   }
 
   await postToGateway(DECLARE_ACCOUNT_PATH, declaration)

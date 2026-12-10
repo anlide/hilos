@@ -32,6 +32,9 @@ final class InvalidOAuthAccountException extends ValidationException
     /** The login, the name or the email is present but is not a string. */
     public const string FIELD_INVALID = 'FIELD_INVALID';
 
+    /** The expected client secret digest is present but is not 64 lowercase hex characters. */
+    public const string EXPECTED_CLIENT_SECRET_SHA256_INVALID = 'EXPECTED_CLIENT_SECRET_SHA256_INVALID';
+
     /**
      * Refuses an account declaration.
      *

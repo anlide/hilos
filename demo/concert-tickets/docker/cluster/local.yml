@@ -136,6 +136,11 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
+      OAUTH_GITHUB_CLIENT_ID: stand-github-client
+      OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
+      OAUTH_REDIRECT_URI: https://concert-tickets-cluster-entry${HILOS_STAND_SUFFIX:-}/auth/callback
+      WATCHDOG_ALERT_SMTP_PASSWORD: stand-watchdog-password
     # Found by role for the same reason the database is (HIL-841), and carried by m1 ALONE: the
     # five nodes share one schema (HIL-712), and the collector takes the first container wearing
     # the label.
@@ -172,6 +177,11 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
+      OAUTH_GITHUB_CLIENT_ID: stand-github-client
+      OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
+      OAUTH_REDIRECT_URI: https://concert-tickets-cluster-entry${HILOS_STAND_SUFFIX:-}/auth/callback
+      WATCHDOG_ALERT_SMTP_PASSWORD: stand-watchdog-password
     volumes:
       - ../../data/logs-cluster:/hilos-test-logs
       - data:/app/data
@@ -203,6 +213,10 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
+      OAUTH_GITHUB_CLIENT_ID: stand-github-client
+      OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
+      OAUTH_REDIRECT_URI: https://concert-tickets-cluster-entry${HILOS_STAND_SUFFIX:-}/auth/callback
     volumes:
       - ../../data/logs-cluster:/hilos-test-logs
       - data:/app/data
@@ -234,6 +248,10 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
+      OAUTH_GITHUB_CLIENT_ID: stand-github-client
+      OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
+      OAUTH_REDIRECT_URI: https://concert-tickets-cluster-entry${HILOS_STAND_SUFFIX:-}/auth/callback
     volumes:
       - ../../data/logs-cluster:/hilos-test-logs
       - data:/app/data
@@ -265,6 +283,10 @@ services:
       SSL_CERT_FILE: /hilos/framework/docker/stand-gateway/tls/ca.pem
       HILOS_MODERATION_TEXT_URL: https://stand-gateway:18000/model
       HILOS_MODERATION_IMAGE_URL: https://stand-gateway:18000/model
+      OAUTH_ENDPOINT_URL: https://stand-gateway:18000/oauth
+      OAUTH_GITHUB_CLIENT_ID: stand-github-client
+      OAUTH_GITHUB_CLIENT_SECRET: stand-github-secret
+      OAUTH_REDIRECT_URI: https://concert-tickets-cluster-entry${HILOS_STAND_SUFFIX:-}/auth/callback
     volumes:
       - ../../data/logs-cluster:/hilos-test-logs
       - data:/app/data

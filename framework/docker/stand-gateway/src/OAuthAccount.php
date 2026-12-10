@@ -36,6 +36,9 @@ final readonly class OAuthAccount
     /** Declaration and stored key of the account's email. */
     public const string FIELD_EMAIL = 'email';
 
+    /** Declaration and stored key of the expected synthetic client secret's SHA-256 digest. */
+    public const string FIELD_EXPECTED_CLIENT_SECRET_SHA256 = 'expectedClientSecretSha256';
+
     /** Every key a declaration may carry. */
     public const array FIELDS = [
         self::FIELD_PROFILE,
@@ -43,6 +46,7 @@ final readonly class OAuthAccount
         self::FIELD_LOGIN,
         self::FIELD_NAME,
         self::FIELD_EMAIL,
+        self::FIELD_EXPECTED_CLIENT_SECRET_SHA256,
     ];
 
     /**
@@ -52,19 +56,21 @@ final readonly class OAuthAccount
      * @param string $login Login handle, never empty
      * @param ?string $name Display name, null when the account has none
      * @param ?string $email Email, null when the account has none
+     * @param ?string $expectedClientSecretSha256 Expected digest for token exchange, null when omitted
      */
     public function __construct(
         public string $subject,
         public string $login,
         public ?string $name,
         public ?string $email,
+        public ?string $expectedClientSecretSha256 = null,
     ) {
     }
 
     /**
      * Rebuilds an account from the form the store keeps it in.
      *
-     * @param array{subject: string, login: string, name: ?string, email: ?string} $stored Account as {@see toArray()} wrote it
+     * @param array{subject: string, login: string, name: ?string, email: ?string, expectedClientSecretSha256?: ?string} $stored Stored account data
      * @return self Stored account
      */
     public static function fromArray(array $stored): self
@@ -74,13 +80,14 @@ final readonly class OAuthAccount
             login: $stored[self::FIELD_LOGIN],
             name: $stored[self::FIELD_NAME],
             email: $stored[self::FIELD_EMAIL],
+            expectedClientSecretSha256: $stored[self::FIELD_EXPECTED_CLIENT_SECRET_SHA256] ?? null,
         );
     }
 
     /**
      * The form the store keeps an account in.
      *
-     * @return array{subject: string, login: string, name: ?string, email: ?string} Stored account
+     * @return array{subject: string, login: string, name: ?string, email: ?string, expectedClientSecretSha256: ?string} Stored account
      */
     public function toArray(): array
     {
@@ -89,6 +96,7 @@ final readonly class OAuthAccount
             self::FIELD_LOGIN => $this->login,
             self::FIELD_NAME => $this->name,
             self::FIELD_EMAIL => $this->email,
+            self::FIELD_EXPECTED_CLIENT_SECRET_SHA256 => $this->expectedClientSecretSha256,
         ];
     }
 }
