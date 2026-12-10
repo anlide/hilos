@@ -6624,7 +6624,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      *
      * @throws LogicException When a restart control payload or its server return address is invalid
      * @throws InvalidArgumentException When a local notification carries an empty signal name
-     * @throws Throwable When a local notification's candidate source or admission callback fails
+     * @throws Throwable When a local notification's candidate source or admission callback, or a consequence of a page answer, fails
      */
     private function dispatchQueuedSignalsToDaemon(): void
     {
@@ -6632,16 +6632,13 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
+        // A page answer's main frame was admitted or refused once, as the router handed it out,
+        // and leaves only with its consequences applied; every other frame is admitted here.
         while (($router = Hilos::$sr) !== null && ($signal = $router->getNextQueuedSignal()) !== null) {
             if (!$router->isSignalApplicable($signal)) {
                 continue;
             }
             $signalType = $signal->signalType->getType();
-            if ($signalType === SignalTypeConstants::WS_USER && $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE
-                && $signal->data instanceof WebSocketSignalData && $signal->data->targetAcceptKey !== null
-                && !$router->isPageAnswerCurrent($signal->data->targetAcceptKey)) {
-                continue;
-            }
 
             $syncSignalData = match ($signalType) {
                 SignalTypeConstants::DB_SYNC_CREATED => self::syncSignalData($signal->data, DbSyncCreatedSignalData::class),

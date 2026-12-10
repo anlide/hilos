@@ -1497,8 +1497,9 @@ final class AccountStandingCardTest extends IntegrationTestCase
         Hilos::$sr->subscribeToPage(UsersPage::PAGE, $subscription);
         $router = new PageSignalRouter(new HilosPageFactory($worker->index(), Hilos::class), new ActionRouteConfig());
         $router->dispatchPageSubscribe($subscription, 'websocket', UsersPage::PAGE);
-        self::assertNotNull(Hilos::$sr->getTableViewports(self::ACCEPT_KEY)[ChatTableContext::hilosUsers] ?? null);
         $this->listDeltas();
+        // The answer's window is held once its frame leaves the worker, in the drain above.
+        self::assertNotNull(Hilos::$sr->getTableViewports(self::ACCEPT_KEY)[ChatTableContext::hilosUsers] ?? null);
         Hilos::$browser->flushToSignalRouter();
         $this->listDeltas();
     }

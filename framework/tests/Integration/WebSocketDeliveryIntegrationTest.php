@@ -196,6 +196,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableRenderedSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLiveness;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessConfig;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
@@ -416,7 +417,6 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             $this->withConfirmedPageAnswer($request, fn () => $this->handle($request));
         }
         self::assertSame([], $table->facetsAtFirstQuery);
-        self::assertSame($descriptor['facets'], Hilos::$sr->getTableFacets($client->acceptKey, 'hilosLogKeys'));
         self::assertNotNull($table->firstQuery);
         self::assertSame('match', $table->firstQuery->search);
         self::assertSame($descriptor['filter'], $table->firstQuery->filter);
@@ -424,6 +424,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         self::assertSame(1, $table->firstQuery->limit);
         self::assertSame(1, $table->firstQuery->pageIndex);
         $signals = $this->takeSignals();
+        // The window's counts are committed as the answer leaves the worker.
+        self::assertSame($descriptor['facets'], Hilos::$sr->getTableFacets($client->acceptKey, 'hilosLogKeys'));
         self::assertSame(['own_state', 'page_response', 'table_facet_counts', 'after_response', 'hilos_delivery_complete'],
             array_map(static fn (SignalDTO $signal): string => $signal->signalName->getName(), $signals));
         foreach (array_slice($signals, 0, -1) as $signal) {
@@ -3791,14 +3793,15 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $second->duringQuery = null;
             }
             self::assertSame(PageResendOutcome::Answered, $worker->resendPage($page, 'target', $params));
+            $answers = array_values(array_filter($this->takeSignals(),
+                static fn (SignalDTO $signal): bool => $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE));
+            // The answer's window is committed as it leaves the worker.
             self::assertSame(['a', 'b'], $target->rowIds());
             self::assertSame(5, $target->totalCount());
             self::assertSame($first->toArray(), $target->firstAnchor()?->toArray());
             self::assertSame($last->toArray(), $target->lastAnchor()?->toArray());
             self::assertFalse($router->isTableWindowOwed('target', $tableKey));
             self::assertFalse($router->isTableWindowOwed('target', $secondKey));
-            $answers = array_values(array_filter($this->takeSignals(),
-                static fn (SignalDTO $signal): bool => $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE));
             self::assertCount(1, $answers);
             self::assertSame('running', $answers[0]->data->data->payload->windows[$tableKey]['progress'][0]['progressKey']);
         } finally {
@@ -3821,6 +3824,17 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         yield 'different router' => ['router', false];
         yield 'same agent bind inside guard' => ['guard', false];
         yield 'same agent bind after a companion but inside assembly' => ['assembly', false];
+        yield 'answer canceled while its facets are counted' => ['facets cancel', false];
+        yield 'answer canceled in its after-hook' => ['after cancel', false];
+        yield 'window the page wrote before assembly of an answer canceled later' => ['page window cancel', false];
+        yield 'page_moved that does not leave' => ['move stays', false];
+        yield 'table_viewport under the debt answers through one nested page' => ['nested viewport', true];
+        yield 'table_viewport under the debt whose nested page is canceled' => ['nested viewport cancel', false];
+        yield 'page debt set while the answer is in flight' => ['debt in flight', true];
+        yield 'table_rendered of the same window while the answer is in flight' => ['rendered in flight', true];
+        yield 'table_rendered of the window the page wrote before assembly while the answer is in flight' => ['page window rendered', true];
+        yield 'table_rendered of a new window the page wrote before assembly while the answer is in flight' => ['page new window rendered', true];
+        yield 'tab viewport while the answer is in flight' => ['viewport in flight', true];
     }
 
     #[DataProvider('ordinaryFanOutContinuations')]
@@ -3868,9 +3882,28 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         [$daemon, $reader] = $this->attachWorkerIpc($worker);
         $page = DeliveryFlowPage::PAGE;
         $key = 'target';
+        $neighbor = 'neighbor';
         $params = ['key' => 'same'];
         $raw = $change === 'raw';
         $refusal = $raw || $change === 'owed refusal';
+        // The rows below the first twelve also carry a second recipient, independent frames and the next fact.
+        $nested = $change === 'nested viewport' || $change === 'nested viewport cancel';
+        $canceled = in_array($change, ['facets cancel', 'after cancel', 'page window cancel', 'nested viewport cancel'], true);
+        $pageWindow = $change === 'page window rendered' || $change === 'page new window rendered';
+        $windowed = $canceled || $nested || $pageWindow || in_array($change, ['rendered in flight', 'viewport in flight'], true);
+        $continued = $windowed || $change === 'move stays' || $change === 'debt in flight';
+        $owedAfter = $refusal || !$delivered || $change === 'debt in flight';
+        $tableKey = 'hilosLogKeys';
+        $browser = $windowed ? new DeliveryRestoredWindowBrowser() : $this->browser;
+        $table = new DeliveryRestoredWindowTable($key);
+        $sort = TableSortOrderDTO::fromWire([['field' => 'id', 'direction' => 'asc']]);
+        $changedRows = [['id' => 'a', 'class' => 'daemon', 'label' => 'changed'], ['id' => 'b', 'class' => 'agent', 'label' => 'changed']];
+        $tabWindow = static fn (int $limit): WebSocketTableViewportSignalDTO
+            => new WebSocketTableViewportSignalDTO($key, $page, $tableKey, sort: $sort, limit: $limit);
+        $queueIndependent = static function (string $name) use ($router, $key): void {
+            $router->queueSignal(new SignalSource(SignalSource::AGENT), new SignalType(SignalTypeConstants::WS_USER),
+                new SignalName($name), new WebSocketSignalData(new SignalData(), targetAcceptKey: $key));
+        };
 
         try {
             if ($change === 'session' || $change === 'opt-in') {
@@ -3889,26 +3922,88 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame($key . ':1', $router->pageSubscription($key)?->deliveryId);
                 self::assertSame(101, $router->pageSubscription($key)?->admittedIdentity?->sessionId);
             }
+            if ($continued) {
+                $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($neighbor, $page, $params));
+                $router->bindPageAgent($neighbor, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            }
+            $heldRows = [];
+            if ($windowed) {
+                // The window the tab holds: served whole once, before the page falls into debt.
+                Hilos::$browser = $browser;
+                $browser->bindHilosFacade(DeliveryRestoredWindowHilos::class);
+                Hilos::$table = new DeliveryRestoredWindowTables($table);
+                Hilos::$table->configure();
+                $router->setTableViewport($key, new TableViewportSubscription($tableKey, sort: $sort, limit: 2));
+                $router->setTableFacets($key, $tableKey, ['class' => ['daemon', 'agent']]);
+                self::assertSame(PageResendOutcome::Answered, $worker->resendPage($page, $key, $params));
+                foreach ($this->drainWorkerSignals($worker, $daemon, $reader) as $signal) {
+                    if ($signal->data->data instanceof PageResponseSignalData) {
+                        $heldRows = $signal->data->data->payload->windows[$tableKey]['rows'];
+                    }
+                }
+                $router->answers = 0;
+                $router->oweTableWindow($key, $tableKey);
+                $table->duringQuery = static fn (): array => $changedRows;
+            }
+            $held = $router->getTableViewport($key, $tableKey);
+            $heldAnchors = [$held?->firstAnchor(), $held?->lastAnchor(), $held?->rowAnchors()];
+            if ($windowed) {
+                self::assertSame(['a', 'b'], $held->rowIds());
+                self::assertCount(2, $heldRows);
+            }
             if (!$raw) {
                 $router->markPageDeliveryFailure($key);
             }
             $resource = PageResource::db('fixture', 'observed');
+            $earlier = PageResource::db('fixture', 'earlier');
             if ($refusal) {
                 $router->bindPageResource($key, $resource);
             } elseif ($change === 'bind') {
                 $this->factory->page()->resource = $resource;
+            } elseif ($change === 'move stays') {
+                $router->bindPageResource($key, $resource->addressedBy('key', 'slug'));
+                $this->browser->reportsMoveOnRecovery = true;
+                $this->factory->page()->projection = static fn () => throw new PageMovedException($page, ['key' => 'moved']);
+            } elseif ($continued) {
+                $router->bindPageResource($key, $earlier);
+                $this->factory->page()->resource = $resource;
             }
+            $bind = static function () use ($router, $key, $page): void {
+                $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            };
             if ($change === 'owed refusal') {
                 $this->browser->duringAccess = static function (): void { throw new PageResourceNotFoundException(); };
-            } elseif ($change === 'guard' || $change === 'assembly') {
-                $bind = static function () use ($router, $key, $page): void {
-                    $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+            } elseif ($change === 'guard') {
+                $this->browser->duringAccess = $bind;
+            } elseif ($change === 'assembly') {
+                $this->factory->page()->projection = $bind;
+            } elseif ($change === 'facets cancel') {
+                // The window query comes first; the queries after it count the options beside the window.
+                $queries = 0;
+                $table->duringQuery = static function () use (&$queries, $bind, $changedRows): array {
+                    if (++$queries === 2) {
+                        $bind();
+                    }
+
+                    return $changedRows;
                 };
-                if ($change === 'guard') {
-                    $this->browser->duringAccess = $bind;
-                } else {
-                    $this->factory->page()->projection = $bind;
+            } elseif ($canceled) {
+                $this->factory->page()->afterResponse = $bind;
+                if ($change === 'page window cancel') {
+                    $this->factory->page()->beforeResponse = static function () use ($router, $key, $tableKey): void {
+                        $router->setTableViewport($key, new TableViewportSubscription($tableKey, limit: 1));
+                    };
                 }
+            } elseif ($change === 'page window rendered') {
+                // The page writes the window the tab holds as its own before the answer is assembled.
+                $this->factory->page()->beforeResponse = static function () use ($router, $key, $held): void {
+                    $router->setTableViewport($key, $held);
+                };
+            } elseif ($change === 'page new window rendered') {
+                // The page writes a new window of the same description before the answer is assembled.
+                $this->factory->page()->beforeResponse = static function () use ($router, $key, $tableKey, $sort): void {
+                    $router->setTableViewport($key, new TableViewportSubscription($tableKey, sort: $sort, limit: 2));
+                };
             }
 
             $resender = $this->createMock(PageResender::class);
@@ -3923,22 +4018,38 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                     },
                 );
             } else {
-                $resender->expects(self::once())->method('resendPage')->willReturnCallback(
+                $resends = 0;
+                $resender->expects($continued && $owedAfter ? self::exactly(2) : self::once())->method('resendPage')->willReturnCallback(
                     function (string $page, string $key, array $params, bool $reportRefusal) use (
-                        $worker, $router, $change, $refusal, $subscribe,
+                        $worker, $router, $change, $refusal, $subscribe, $canceled, $tableKey, $tabWindow, &$resends,
                     ): PageResendOutcome {
                         $outcome = $worker->resendPage($page, $key, $params, $reportRefusal);
-                        if ($change === 'guard' || $change === 'assembly') {
+                        if (++$resends === 2) {
+                            self::assertSame(PageResendOutcome::Answered, $outcome, 'The next fact answers the owed page whole.');
+
+                            return $outcome;
+                        }
+                        if ($change === 'guard' || $change === 'assembly' || $canceled) {
                             self::assertSame(PageResendOutcome::Unserved, $outcome);
 
                             return $outcome;
                         }
-                        self::assertSame($refusal ? PageResendOutcome::Refused : PageResendOutcome::Answered, $outcome);
+                        self::assertSame(match (true) {
+                            $refusal => PageResendOutcome::Refused,
+                            $change === 'move stays' => PageResendOutcome::Moved,
+                            default => PageResendOutcome::Answered,
+                        }, $outcome);
+                        // What reaches the worker between the answer and the drain of its queue.
                         match ($change) {
-                            'subscribe' => $subscribe($router),
+                            'subscribe', 'move stays' => $subscribe($router),
                             'merge' => $router->updatePageSubscription($page, new WebSocketPageUpdateSubscriptionSignalDTO($key, $page, $params)),
                             'owner', 'owner back' => $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, 'new-owner'),
                             'router' => $subscribe(Hilos::$sr = new SignalRouter()),
+                            'debt in flight' => $router->markPageDeliveryFailure($key),
+                            'rendered in flight', 'page window rendered', 'page new window rendered' => $this->pages->dispatchTableRendered(
+                                new WebSocketTableRenderedSignalDTO($key, $page, $tableKey, ['label']), SignalSource::WEBSOCKET, $page,
+                            ),
+                            'viewport in flight' => $this->pages->dispatchTableViewport($tabWindow(1), SignalSource::WEBSOCKET, $page),
                             default => null,
                         };
                         if ($change === 'session') {
@@ -3949,33 +4060,42 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                             $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
                             $router->pageSubscription($key)->admittedIdentity = $proof;
                         }
-                        if (!$refusal && $change !== 'bind') {
-                            Hilos::$sr->markPageDeliveryFailure($key);
-                        }
 
                         return $outcome;
                     },
                 );
             }
-            $this->browser->bindPageResender($resender);
+            $browser->bindPageResender($resender);
+            if ($continued) {
+                $queueIndependent('independent_before');
+                $browser->publishPageData($page, $neighbor, static fn () => new PagePayload(data: ['portion' => 'first']), []);
+            }
             if ($refusal) {
                 $this->browser->record(SourceChange::dbDeleted('fixture', 'observed'));
+            } elseif ($change === 'move stays') {
+                $this->browser->record(SourceChange::dbUpdated('fixture', 'observed', ['slug' => 'moved']));
+            } elseif ($nested) {
+                $this->pages->dispatchTableViewport($tabWindow(2), SignalSource::WEBSOCKET, $page);
             } else {
-                $this->browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['portion' => 'first']), []);
+                $browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['portion' => 'first']), []);
                 if ($change === 'bind' || $change === 'guard') {
-                    $this->browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['portion' => 'second']), []);
+                    $browser->publishPageData($page, $key, static fn () => new PagePayload(data: ['portion' => 'second']), []);
                 }
             }
-            self::assertSame([], $this->browser->flushToSignalRouter());
+            self::assertSame([], $browser->flushToSignalRouter());
+            if ($continued) {
+                $queueIndependent('independent_after');
+            }
             if ($refusal) {
                 self::assertNull($router->pageResource($key));
-            } elseif ($change === 'bind') {
-                self::assertSame($resource, $router->pageResource($key));
             }
             self::assertSame(1, $router->answers, 'The real worker dispatch uses the compatible router override.');
             $replies = [];
             $names = [];
+            $frames = [];
+            $answerRows = [];
             foreach ($this->drainWorkerSignals($worker, $daemon, $reader) as $signal) {
+                $frames[] = [$signal->signalName->getName(), $signal->data->targetAcceptKey];
                 if (!$signal->data instanceof WebSocketSignalData || $signal->data->targetAcceptKey !== $key) {
                     continue;
                 }
@@ -3983,6 +4103,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $names[] = $signal->signalName->getName();
                 if ($reply instanceof PageResponseSignalData) {
                     self::assertSame([], $reply->payload->data);
+                    $answerRows = $reply->payload->windows[$tableKey]['rows'] ?? [];
                     $replies[] = $signal->signalName->getName();
                 } elseif ($reply instanceof PageSubscriptionErrorSignalData) {
                     self::assertSame(HttpConstants::HTTP_NOT_FOUND, $reply->httpCode);
@@ -3991,12 +4112,83 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             }
             self::assertSame($delivered ? [$refusal ? SignalConstants::SUBSCRIPTION_PAGE_ERROR : SignalTypeConstants::PAGE_RESPONSE] : [], $replies);
             if ($change === 'bind') {
+                // The answer binds its resource as it leaves the worker.
+                self::assertSame($resource, $router->pageResource($key));
                 self::assertSame(['own_state', SignalTypeConstants::PAGE_RESPONSE, SignalTypeConstants::TABLE_FACET_COUNTS, 'after_response'],
                     $names);
+            } elseif ($continued) {
+                // The second recipient and the first one's independent frames keep their order around the answer.
+                $expected = [['independent_before', $key], [SignalTypeConstants::PAGE_RESPONSE, $neighbor]];
+                if ($delivered) {
+                    // The counts beside a window the tab replaced in flight go with that window.
+                    $counts = $change === 'viewport in flight' ? [] : [[SignalTypeConstants::TABLE_FACET_COUNTS, $key]];
+                    // A page writing its window before assembly sends no state of its own there.
+                    $ownState = $pageWindow ? [] : [['own_state', $key]];
+                    $expected = [...$expected, ...$ownState, [SignalTypeConstants::PAGE_RESPONSE, $key], ...$counts,
+                        ['after_response', $key]];
+                }
+                if ($change === 'nested viewport' || $change === 'viewport in flight') {
+                    $expected[] = [SignalTypeConstants::TABLE_WINDOW, $key];
+                }
+                $expected[] = ['independent_after', $key];
+                self::assertSame($expected, $frames);
             } elseif (!$delivered) {
                 self::assertSame([], $names);
             }
-            self::assertSame($refusal || !$delivered, Hilos::$sr->hasPageDeliveryFailure($key));
+            // The page debt stands where it stood before the answer when the answer does not leave.
+            self::assertSame($owedAfter, $router->hasPageDeliveryFailure($key));
+            if (!$delivered && $change !== 'router') {
+                // Standing again, not being paid by an answer that never left.
+                self::assertNull($router->pageDeliveryFailurePayer($key));
+            }
+            if ($continued && $change !== 'move stays') {
+                self::assertSame($delivered ? $resource : $earlier, $router->pageResource($key));
+            }
+            if ($windowed) {
+                $window = $router->getTableViewport($key, $tableKey);
+                self::assertSame(!$delivered, $router->isTableWindowOwed($key, $tableKey));
+                if ($canceled && !$nested) {
+                    // Nothing of a canceled answer is written: the window the tab holds stays as it was served.
+                    self::assertSame($held, $window);
+                    self::assertSame(['a', 'b'], $window->rowIds());
+                    self::assertSame(5, $window->totalCount());
+                    self::assertSame($heldAnchors, [$window->firstAnchor(), $window->lastAnchor(), $window->rowAnchors()]);
+                    foreach ($heldRows as $row) {
+                        self::assertTrue($window->matchesRow((string) $row['rowKey'], $row));
+                    }
+                } elseif ($change === 'rendered in flight' || $pageWindow) {
+                    // The window data of the answer, with the fields the tab declared over the same window.
+                    if ($change === 'page new window rendered') {
+                        // The fields the tab declared over the window it held ride over the one the page wrote instead.
+                        self::assertFalse($window->isSameWindow($held));
+                    }
+                    self::assertSame(['label'], $window->rendered);
+                    self::assertSame(2, $window->totalCount());
+                    self::assertCount(2, $answerRows);
+                    foreach ($answerRows as $row) {
+                        self::assertTrue($window->matchesRow((string) $row['rowKey'], $row));
+                    }
+                } elseif ($change === 'viewport in flight') {
+                    // The tab's own newer window wins over the one the answer drafted.
+                    self::assertSame(1, $window->limit);
+                    self::assertSame(['a'], $window->rowIds());
+                }
+            }
+
+            if ($continued) {
+                $table->duringQuery = null;
+                $this->factory->page()->projection = null;
+                $this->factory->page()->beforeResponse = null;
+                $this->factory->page()->afterResponse = null;
+                foreach ([$neighbor, $key] as $acceptKey) {
+                    $browser->publishPageData($page, $acceptKey, static fn () => new PagePayload(data: ['portion' => 'next']), []);
+                }
+                self::assertSame([], $browser->flushToSignalRouter());
+                // An owed page takes the next fact whole; a paid one takes it as data.
+                self::assertSame([[$neighbor, 'next'], [$key, $owedAfter ? null : 'next']],
+                    $this->drainWorkerPageReplies($worker, $daemon, $reader));
+                self::assertFalse($router->hasPageDeliveryFailure($key));
+            }
         } finally {
             $daemon->close();
             socket_close($reader);
@@ -9486,6 +9678,12 @@ abstract class DeliveryFlowLeaderHilos extends Hilos
     ];
 }
 
+/** Binds the restored window table to the fixture page, so the tab's own table_viewport is served too. */
+abstract class DeliveryRestoredWindowHilos extends Hilos
+{
+    public const array PAGE_TABLES = [DeliveryFlowPage::PAGE => ['hilosLogKeys' => []]];
+}
+
 abstract class DeliveryFlowHandoffHilos extends Hilos
 {
     public const array PAGES = [PerInstancePublicIdentityPage::PAGE => DeliveryFlowHandoffPage::class];
@@ -9647,6 +9845,8 @@ class DeliveryFlowPage extends AbstractPage
     public const PageAccessLevel ACCESS_LEVEL = PageAccessLevel::PUBLIC;
     public ?Throwable $failure = null;
     public ?Closure $beforeResponse = null;
+    /** @var ?Closure(string): void Runs once the page_response is queued, before after_response */
+    public ?Closure $afterResponse = null;
     public ?Closure $projection = null;
     public ?PageResource $resource = null;
 
@@ -9681,6 +9881,7 @@ class DeliveryFlowPage extends AbstractPage
 
     protected function onSubscribeAfterResponse(string $acceptKey, PageRouteParams $params): void
     {
+        $this->afterResponse?->__invoke($acceptKey);
         $this->sendToUser('after_response', $acceptKey, new SignalData());
     }
 }

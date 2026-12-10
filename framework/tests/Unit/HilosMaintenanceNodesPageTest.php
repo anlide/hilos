@@ -363,7 +363,9 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
     private function subscribe(string $acceptKey = 'nodes'): void
     {
         $dto = new WebSocketPageSubscribeSignalDTO($acceptKey, AbstractHilosMaintenanceNodesPage::PAGE);
-        $this->pages->dispatchPageSubscribe($dto, 'ws', AbstractHilosMaintenanceNodesPage::PAGE);
+        // Answered under the request's own authority, as the worker answers a socket subscribe: the
+        // registration that follows keeps the answer current, and its frame leaves with its windows.
+        Hilos::$sr->withPageAnswerAuthority($dto, fn () => $this->pages->dispatchPageSubscribe($dto, 'ws', AbstractHilosMaintenanceNodesPage::PAGE));
         Hilos::$sr->subscribeToPage(AbstractHilosMaintenanceNodesPage::PAGE, $dto);
     }
 

@@ -104,8 +104,9 @@ final class PageSignalRouterResendPageTest extends TestCase
         $outcome = $this->router()->resendPage(ResendPageTestPage::PAGE, 'ak-1', ['tab' => 'all']);
 
         $this->assertSame(PageResendOutcome::Answered, $outcome);
-        $this->assertFalse(Hilos::$sr?->hasPageDeliveryFailure('ak-1'));
         $signal = Hilos::$sr?->getNextQueuedSignal();
+        // The whole page pays the debt as it leaves the worker.
+        $this->assertFalse(Hilos::$sr?->hasPageDeliveryFailure('ak-1'));
         $this->assertSame(SignalTypeConstants::PAGE_RESPONSE, $signal?->signalName->getName());
         $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
         $this->assertSame('ak-1', $signal->data->targetAcceptKey);

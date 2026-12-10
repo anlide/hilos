@@ -20,10 +20,15 @@ use Hilos\Core\Browser\Config\BrowserPageBindings;
 use Hilos\Core\Browser\Config\BrowserPageConfig;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageResender;
 use Hilos\Core\Page\PageResendOutcome;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\TableViewportSubscription;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\Definition\ViewportTable;
 use Hilos\Hilos;
@@ -430,9 +435,10 @@ final class DaemonPictureLivePublicationTest extends TestCase
         }
         $resender->outcome = PageResendOutcome::Answered;
         $context->publishPageData('publication', 'ak', $bad, []);
-        self::assertFalse(Hilos::$sr->hasPageDeliveryFailure('ak'));
         self::assertSame(3, $resender->attempts);
-        self::assertSame([], $this->frames());
+        // The whole answer pays the debt as its frame leaves the worker.
+        self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->frames(), 0));
+        self::assertFalse(Hilos::$sr->hasPageDeliveryFailure('ak'));
     }
 
     public function testFocusedWorkerOutsideTheWindowGetsItsFreshBodyWithoutReplacingTheWindow(): void
@@ -938,7 +944,8 @@ final class DaemonPictureLivePublicationTest extends TestCase
         $context->publishPageData('publication', 'ak', $data, []);
         self::assertSame(1, $resender->attempts);
         self::assertSame(0, $called);
-        self::assertSame([], $this->frames());
+        // The one whole answer pays the debt as its frame leaves the worker.
+        self::assertSame([SignalTypeConstants::PAGE_RESPONSE], array_column($this->frames(), 0));
         self::assertFalse(Hilos::$sr->hasPageDeliveryFailure('ak'));
         self::assertSame([], $context->flushToSignalRouter());
         $context->publishPageData('publication', 'ak', $data, ['value' => WireField::notPersonal()]);
@@ -1247,6 +1254,15 @@ final class LivePublicationTestResender implements PageResender
         ++$this->attempts;
         if ($this->rebind) {
             Hilos::$sr->bindPageAgent($acceptKey, $page, 'publication-owner', null);
+        }
+        if ($this->outcome === PageResendOutcome::Answered) {
+            // Answered inside the page's attempt, as the worker answers: its frame pays the debt as it leaves.
+            Hilos::$sr->withPageAnswerFrame($acceptKey, $page, static fn () => Hilos::$sr->queueSignal(
+                signalSource: new SignalSource(SignalSource::WORKER),
+                signalType: new SignalType(SignalTypeConstants::WS_USER),
+                signalName: new SignalName(SignalTypeConstants::PAGE_RESPONSE),
+                signalData: new WebSocketSignalData(data: new PageResponseSignalData($page, new PagePayload()), targetAcceptKey: $acceptKey),
+            ));
         }
         return $this->outcome;
     }

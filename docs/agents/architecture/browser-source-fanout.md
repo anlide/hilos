@@ -257,7 +257,10 @@ subscription mirror names: `PageSignalRouter::resendPage()`, the verdict and
 It is not a re-subscribe: nothing is booked, and an empty report of windows
 hands each table the window the mirror is holding. The worker writes the
 serving agent into its mirror on a subscribe and on a re-decision of rights.
-Only a complete `page_response` (`Answered`) pays the debt. An unsuccessful
+Only a complete `page_response` (`Answered`) pays the debt, and it pays it when
+its frame leaves the worker, not when the answer queues it (see
+[What A Debt Is Paid With](#what-a-debt-is-paid-with)). An answer canceled
+after it was queued applies nothing, and the debt stands. An unsuccessful
 probe of an existing debt (`Refused`, `Failed`, `Unserved`, or a throw) keeps it.
 Ordinary probes repeat neither the first error frame nor its log line. The
 one attempt triggered by a matching raw DB resource deletion may report its
@@ -394,9 +397,45 @@ A page is paid with the same one `page_response` that answers a subscription,
 re-sent on its serving agent (`PageResender` → `PageSignalRouter::resendPage()`;
 see [Page Snapshots](#page-snapshots)). It includes the page's own data,
 `pageLabel`, `pageLead`, `pageBreadcrumb`, `pageChildren`, and its browser part.
-Sending that complete answer pays the page debt, including when an update
-calls `onSubscribe()` directly. A refused or failed probe leaves it standing;
-no partial page or lone requested window may follow that unsuccessful probe.
+That complete answer pays the page debt when its frame leaves the worker,
+including when an update calls `onSubscribe()` directly. An answer canceled
+after it was queued pays nothing, and the debt stands. A refused or failed
+probe leaves it standing; no partial page or lone requested window may follow
+that unsuccessful probe.
+
+A page debt has three states on its connection: none, standing, and being paid
+(HIL-2525). A whole `page_response` or a `page_moved` the answer queues starts
+paying a standing debt. The answer keeps what it changes — the windows and
+counts it drew, the page's resource, the debt, its own bookkeeping and the
+project's `onQueued` — until its frame leaves the worker: the drain of the
+router's queue reaches the frame and admits it with the check every frame of
+the answer passes, its guard and the currency of its address. The consequences
+then run once, in the order they were staged, each as the code that staged it —
+the same agent, connection and request — and the debt is paid. A frame that
+does not leave — the answer was canceled because its address stopped being
+current, or the address changed — applies nothing: the debt stands as it stood
+before the answer, and a canceled first subscribe that had no debt gets none.
+The exit is decided by the router that drains the frame, so a router that lost
+the connection to another decides none: its frames are never drained, nothing
+of them is applied, and its debt stays being paid while the new router serves
+the tab through its own subscription. A debt set again while the answer is in
+flight, by another delivery that failed, stands after the exit.
+
+Only the answer itself tells a debt being paid from a standing one, in three
+places. The facet counts beside its windows go with it, counted over the window
+it is building. A `table_viewport` under the debt starts no second answer while
+one is in flight and otherwise tries the page once; its window is built only
+behind an accepted answer and leaves only after it. The retry bookkeeping lets
+the exit, not the outcome `Answered` or `Moved`, clear the debt. Everybody else
+reads a debt being paid as standing, as before the answer: a publisher sends
+the whole page instead of a delta, and the one try of the flush keeps it to one
+answer, so no second whole page and no partial frame follow; partial work stays
+silent, because the tab has not received the new page and its focus and windows
+belong to the old one; error frames and log lines stay silent, because the tab
+was already told; a project action refused on an owed page and a viewer not
+counted on one stay so until the frame leaves, which is when the page's resource
+is bound; and a recovery after a pause is recorded and left to the flush's one
+try.
 
 Any window pays the window's debt. A refusal never pays it: it changes the
 visible state to the tile, and the debt stands.
@@ -474,8 +513,8 @@ that bar only;
 the page is not failed for it.
 A page tried whole is set aside for the rest of that flush too:
 another row fact sends neither a second full answer nor a partial delta or
-progress frame. Once a full answer pays the debt, the next flush can deliver
-ordinary deltas again. The server starts the try. The tab never asks again
+progress frame. Once the main frame of a full answer leaves the worker, the debt
+is paid and the next flush can deliver ordinary deltas again. The server starts the try. The tab never asks again
 on its own.
 
 ### The Two Cases That Still Wait

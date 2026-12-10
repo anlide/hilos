@@ -676,9 +676,13 @@ final class WorkerManagerResendPageTest extends TestCase
         $viewport = new TableViewportSubscription(tableKey: ResendWorkerTestTable::TABLE, limit: 10);
         foreach ([404, 404, 500, 500] as $httpCode) {
             $page->failureCode = $httpCode;
+            $before = $page->subscribeCount;
             $this->assertFalse(Hilos::$browser->sendTableWindow(ResendWorkerTestPage::PAGE, 'ak-1', $viewport));
+            $this->assertSame($before + 1, $page->subscribeCount, 'Each window request of a new tick tries the page once');
             $this->assertSame([], $this->drainQueue());
             $this->assertTrue(Hilos::$sr->hasPageDeliveryFailure('ak-1'));
+            // The tick ends: the page tried whole in it may be tried again by the next one.
+            $this->assertSame([], Hilos::$browser->flushToSignalRouter());
         }
         $this->assertSame($logged, file_get_contents($this->logFile));
         $page->failureCode = null;

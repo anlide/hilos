@@ -2980,6 +2980,11 @@ class PageSignalRouter
      * A temporary failure can keep the last resource for address moves and recovery facts.
      * A terminal refusal or move drops it. Either cleanup can fail without suppressing the frame.
      *
+     * A failure after the whole answer was queued — the after-response hook — releases what that
+     * answer binds as its frame leaves the worker: the release joins the answer's consequences
+     * behind its row and the page's own bookkeeping, and is dropped with them by a frame that
+     * does not leave.
+     *
      * @param AbstractPage $page Page that was judged
      * @param string $acceptKey Connection the answer is addressed to
      * @param bool $keepRecovery Whether a temporary failure keeps the current subscription's recovery state
@@ -2991,20 +2996,27 @@ class PageSignalRouter
             return;
         }
 
-        try {
-            if ($keepRecovery) {
-                $page->onDeliveryFailure($acceptKey);
-            } else {
-                $page->onUnsubscribe($acceptKey);
+        $release = static function () use ($router, $page, $acceptKey, $keepRecovery): void {
+            try {
+                if ($keepRecovery) {
+                    $page->onDeliveryFailure($acceptKey);
+                } else {
+                    $page->onUnsubscribe($acceptKey);
+                }
+            } catch (Throwable $e) {
+                Logger::error(
+                    "Page release after a refusal failed: page={$page->getPageName()}, acceptKey={$acceptKey}, {$e->getMessage()}",
+                );
             }
-        } catch (Throwable $e) {
-            Logger::error(
-                "Page release after a refusal failed: page={$page->getPageName()}, acceptKey={$acceptKey}, {$e->getMessage()}",
-            );
-        }
 
-        if (!$keepRecovery && $router?->isPageAnswerCurrent($acceptKey) !== false) {
-            $router?->clearPageResource($acceptKey);
+            if (!$keepRecovery && $router?->isPageAnswerCurrent($acceptKey) !== false) {
+                $router?->clearPageResource($acceptKey);
+            }
+        };
+        if ($router?->hasAcceptedPageResponse($acceptKey, $page->getPageName()) === true) {
+            $router->stagePageAnswerEffect($acceptKey, $release);
+        } else {
+            $release();
         }
     }
 

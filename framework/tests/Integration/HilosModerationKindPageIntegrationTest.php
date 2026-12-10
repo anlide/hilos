@@ -383,7 +383,10 @@ final class HilosModerationKindPageIntegrationTest extends FrameworkIntegrationT
         ?PageSignalRouter $router = null,
     ): array {
         $request = new WebSocketPageSubscribeSignalDTO($acceptKey, $page, $params, $reports);
-        ($router ?? $this->createPageRouter())->dispatchPageSubscribe($request, SignalSource::WORKER, $page);
+        $router ??= $this->createPageRouter();
+        // Answered under the request's own authority, as the worker answers a socket subscribe: the
+        // registration that follows keeps the answer current, and its frame leaves with its window.
+        Hilos::$sr->withPageAnswerAuthority($request, static fn () => $router->dispatchPageSubscribe($request, SignalSource::WORKER, $page));
         Hilos::$sr->subscribeToPage($page, $request);
         $frames = $this->takeFrames();
         self::assertCount(1, $frames);

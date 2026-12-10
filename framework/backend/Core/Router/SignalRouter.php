@@ -257,9 +257,6 @@ class SignalRouter
     /** @var ?Closure(): bool Queue guard shared by the frames of that source answer */
     private ?Closure $pageFanOutQueueGuard = null;
 
-    /** @var list<Closure(): void> Window effects owned by the currently assembled whole */
-    private array $pageAnswerEffects = [];
-
     /** @var ?PageHandoffIdentity Certified identity expected by the current handoff */
     private ?PageHandoffIdentity $pageAnswerIdentity = null;
 
@@ -271,6 +268,9 @@ class SignalRouter
 
     /** @var WeakMap<SignalDTO, Closure(): bool> Authority of locally queued effects */
     private WeakMap $signalGuards;
+
+    /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose consequences wait for this queued main frame to leave */
+    private WeakMap $pageAnswerExits;
 
     /** @var WeakMap<AgentAddressedDestination, true> Addresses resolved by placement, eligible for a fresh lookup */
     private WeakMap $placementDestinations;
@@ -325,6 +325,7 @@ class SignalRouter
         $this->workerReceipts = new WeakMap();
         $this->waitingReaders = new WeakMap();
         $this->signalGuards = new WeakMap();
+        $this->pageAnswerExits = new WeakMap();
         $this->placementDestinations = new WeakMap();
         $this->subscriptions = new SubscriptionRegistry();
         $this->emitter = RandomHelper::hex(self::EMITTER_RANDOM_BYTES);
@@ -705,19 +706,41 @@ class SignalRouter
             $meta,
         );
         if ($signalType->getType() === SignalTypeConstants::WS_USER && $signalData instanceof WebSocketSignalData
-            && $signalData->data instanceof PageResponseSignalData && $signalData->targetAcceptKey !== null) {
-            if (!$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
-                return;
-            }
-            $this->commitPageAnswerEffects($signalData->targetAcceptKey);
+            && $signalData->data instanceof PageResponseSignalData && $signalData->targetAcceptKey !== null
+            && !$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
+            return;
         }
         if ($localSender !== null) {
             $localSend = $this->numberAgentSend($signal, $localSender, $localSendId);
         }
-        $this->enqueueEnvelope($signal, $localSend, $current);
+        $queued = $this->enqueueEnvelope($signal, $localSend, $current);
         if ($attempt !== null && $attemptOutcome !== null) {
-            $attempt->acceptMainFrame($attemptOutcome);
+            $this->acceptPageAnswerFrame($attempt, $attemptOutcome, $queued);
         }
+    }
+
+    /**
+     * Records the main frame an attempt put into the FIFO, and hands it a page debt to pay.
+     *
+     * A whole page or a move starts paying the connection's page debt here, and the attempt
+     * finishes paying it only when this frame leaves the worker ({@see self::getNextQueuedSignal()}).
+     * The settlement is staged now, so the consequences the answer stages after its frame — the
+     * page's resource and its own bookkeeping — run after the debt is paid, as before.
+     *
+     * @param PageAnswerAttempt $attempt Attempt that queued the frame
+     * @param PageAnswerOutcome $outcome Kind of the frame
+     * @param SignalDTO $queued Frame as the FIFO holds it
+     */
+    private function acceptPageAnswerFrame(PageAnswerAttempt $attempt, PageAnswerOutcome $outcome, SignalDTO $queued): void
+    {
+        $attempt->acceptMainFrame($outcome);
+        if ($outcome === PageAnswerOutcome::Error || !$attempt->holdsMainFrame($outcome)) {
+            return;
+        }
+
+        $this->pageAnswerExits[$queued] = $attempt;
+        $this->subscriptions->payPageDeliveryFailure($attempt);
+        $attempt->stage(fn () => $this->subscriptions->settlePageDeliveryFailure($attempt));
     }
 
     /**
@@ -791,9 +814,10 @@ class SignalRouter
      * @param SignalDTO $signal Original application envelope
      * @param ?LocalAgentSignalSend $receivedSend Original worker correlation on the master
      * @param ?Closure(): bool $current Local authority of this queue entry
+     * @return SignalDTO Envelope as the FIFO holds it
      * @throws InvalidArgumentException When the signal name is empty
      */
-    private function enqueueEnvelope(SignalDTO $signal, ?LocalAgentSignalSend $receivedSend, ?Closure $current): void
+    private function enqueueEnvelope(SignalDTO $signal, ?LocalAgentSignalSend $receivedSend, ?Closure $current): SignalDTO
     {
         if ($signal->isAgentSend()) {
             if ($receivedSend === null) {
@@ -807,6 +831,8 @@ class SignalRouter
             $this->signalGuards[$signal] = $current;
         }
         $this->enqueueDispatchEntry($signal);
+
+        return $signal;
     }
 
     /**
@@ -855,9 +881,7 @@ class SignalRouter
         $previous = $this->pageAnswerAuthority;
         $previousIdentity = $this->pageAnswerIdentity;
         $previousContext = $this->pageAnswerContext;
-        $previousEffects = $this->pageAnswerEffects;
         $previousAttempt = $this->pageAnswerAttempt;
-        $this->pageAnswerEffects = [];
         $this->pageAnswerAuthority = $authority;
         $this->pageAnswerIdentity = $identity;
         $this->pageAnswerContext = $authority instanceof PageSubscriptionContext
@@ -887,7 +911,6 @@ class SignalRouter
             $this->pageAnswerAuthority = $previous;
             $this->pageAnswerIdentity = $previousIdentity;
             $this->pageAnswerContext = $previousContext;
-            $this->pageAnswerEffects = $previousEffects;
             $this->pageAnswerAttempt = $previousAttempt;
         }
     }
@@ -1054,32 +1077,63 @@ class SignalRouter
     }
 
     /**
-     * @param string $acceptKey Connection whose window would be changed
-     * @param Closure(): void $effect Registry or viewport write without project callbacks
+     * Holds a consequence of the answer being assembled for a connection until its main frame leaves the worker.
+     *
+     * Inside the attempt answering this connection the consequence joins that attempt, after
+     * everything it staged before, and runs once its page_response or page_moved leaves the
+     * worker ({@see self::getNextQueuedSignal()}); a main frame that does not leave throws it
+     * away. A consequence staged after the main frame was accepted joins the same attempt and
+     * waits for the same exit. Outside such an attempt it runs at once.
+     *
+     * @param string $acceptKey Connection whose answer the consequence belongs to
+     * @param Closure(): void $effect Registry, viewport or page bookkeeping write
      */
     public function stagePageAnswerEffect(string $acceptKey, Closure $effect): void
     {
-        if ($this->pageAnswerContext?->acceptKey === $acceptKey) {
-            $this->pageAnswerEffects[] = $effect;
+        $attempt = $this->pageAnswerAttempt;
+        if ($attempt?->acceptKey === $acceptKey) {
+            $attempt->stage($effect);
         } else {
             $effect();
         }
     }
 
     /**
-     * @param string $acceptKey Connection whose whole response has been accepted for queuing
+     * Answers whether the connection's page debt is being paid by the answer now assembled for it.
+     *
+     * True only inside that answer's attempt, once its whole page_response was accepted into the
+     * FIFO: the work that follows the answer — the counts beside its windows — goes with it.
+     * Everybody else still reads the debt as owed until the frame leaves the worker.
+     *
+     * @param string $acceptKey Connection addressed by the answer
+     * @return bool Whether the active attempt accepted a whole page that pays this connection's debt
      */
-    private function commitPageAnswerEffects(string $acceptKey): void
+    public function isPageDebtPaidByActiveAnswer(string $acceptKey): bool
     {
-        if ($this->pageAnswerContext?->acceptKey !== $acceptKey) {
-            return;
-        }
+        $attempt = $this->pageAnswerAttempt;
 
-        $effects = $this->pageAnswerEffects;
-        $this->pageAnswerEffects = [];
-        foreach ($effects as $effect) {
-            $effect();
-        }
+        return $attempt !== null && $attempt->acceptKey === $acceptKey && $attempt->hasAcceptedResponse()
+            && $this->subscriptions->pageDeliveryFailurePayer($acceptKey) === $attempt;
+    }
+
+    /**
+     * @param string $acceptKey Client accept key
+     * @return ?PageAnswerAttempt Attempt whose accepted main frame is paying the page debt, or null when none is in flight
+     */
+    public function pageDeliveryFailurePayer(string $acceptKey): ?PageAnswerAttempt
+    {
+        return $this->subscriptions->pageDeliveryFailurePayer($acceptKey);
+    }
+
+    /**
+     * @param string $acceptKey Connection whose window is written or read
+     * @return ?PageAnswerAttempt Undecided attempt assembling this connection's answer, holding its window draft
+     */
+    private function windowDraft(string $acceptKey): ?PageAnswerAttempt
+    {
+        $attempt = $this->pageAnswerAttempt;
+
+        return $attempt !== null && $attempt->acceptKey === $acceptKey && !$attempt->isDecided() ? $attempt : null;
     }
 
     /**
@@ -1714,16 +1768,26 @@ class SignalRouter
     }
 
     /**
-     * Get next queued signal
+     * Get next queued signal, deciding the exit of a page answer on its main frame
      *
      * Returns one signal from queue and removes it.
      * Returns null if queue is empty.
      * Synchronous consuming compatibility. The master uses consumeDispatchEntry() so a local
      * browser cohort remains one finite obligation and advances only inside guarded portions.
      *
+     * The main frame of a page answer — its page_response or page_moved — is where that answer
+     * leaves the worker, and the decision is taken here, once, with the admission the worker
+     * applies to every frame ({@see self::isSignalApplicable()}) and, for a page_response, the
+     * currency of its address. Admitted, the attempt applies the consequences it staged and its
+     * window draft and pays the page debt before the frame is returned; refused, the attempt
+     * throws them away and the debt stands as before the answer. The verdict stays with the
+     * frame, so whoever asks isSignalApplicable() about it afterwards hears the same answer, and
+     * a consequence that writes more frames queues them behind this one. Whoever drains the queue
+     * this way sees the exits the worker would see.
+     *
      * @return ?SignalDTO Queued signal DTO or null
      * @throws InvalidArgumentException When a local notification carries an empty signal name
-     * @throws Throwable When a local notification's candidate source or admission callback fails
+     * @throws Throwable When a local notification's candidate source or admission callback, or a consequence of a page answer, fails
      */
     public function getNextQueuedSignal(): ?SignalDTO
     {
@@ -1731,6 +1795,7 @@ class SignalRouter
             $entry = $this->queuedSignals->bottom();
             if ($entry instanceof SignalDTO) {
                 $this->consumeDispatchEntry();
+                $this->decidePageAnswerExit($entry);
                 return $entry;
             }
             $signal = $entry->consumeSignal();
@@ -1738,10 +1803,53 @@ class SignalRouter
                 $this->consumeDispatchEntry();
             }
             if ($signal !== null) {
+                $this->decidePageAnswerExit($signal);
                 return $signal;
             }
         }
         return null;
+    }
+
+    /**
+     * Decides once whether a page answer's main frame taken off the queue leaves the worker.
+     *
+     * A frame that is no main frame of an attempt, and no page_response, keeps its admission as
+     * it was queued. The worker drains only the router it holds as Hilos::$sr, so the router
+     * draining its own queue decides and applies the exit as the current one.
+     *
+     * @param SignalDTO $signal Signal just taken off the queue
+     * @throws Throwable When the frame's admission callback or a consequence of the page answer fails
+     */
+    private function decidePageAnswerExit(SignalDTO $signal): void
+    {
+        $data = $signal->data;
+        $attempt = $this->pageAnswerExits[$signal] ?? null;
+        $answered = $signal->signalType->getType() === SignalTypeConstants::WS_USER
+            && $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE
+            && $data instanceof WebSocketSignalData ? $data->targetAcceptKey : null;
+        if ($attempt === null && $answered === null) {
+            return;
+        }
+
+        $current = Hilos::$sr;
+        Hilos::$sr = $this;
+        try {
+            $admitted = $this->isSignalApplicable($signal) && ($answered === null || $this->isPageAnswerCurrent($answered));
+            $this->signalGuards[$signal] = static fn (): bool => $admitted;
+            if ($attempt === null) {
+                return;
+            }
+
+            unset($this->pageAnswerExits[$signal]);
+            if ($admitted) {
+                $attempt->leave();
+            } else {
+                $attempt->stayBehind();
+                $this->subscriptions->restorePageDeliveryFailure($attempt);
+            }
+        } finally {
+            Hilos::$sr = $current;
+        }
     }
 
     /**
@@ -2018,16 +2126,26 @@ class SignalRouter
     /**
      * Stores or replaces a connection's viewport for one table.
      *
+     * Inside the attempt answering this connection the write goes into that attempt's window
+     * draft and reaches the registry only when the answer leaves the worker ({@see self::stagePageAnswerEffect()}).
+     *
      * @param string $acceptKey Client accept key
      * @param TableViewportSubscription $viewport Table viewport descriptor
      */
     public function setTableViewport(string $acceptKey, TableViewportSubscription $viewport): void
     {
-        $this->subscriptions->setTableViewport($acceptKey, $viewport);
+        $draft = $this->windowDraft($acceptKey);
+        if ($draft === null) {
+            $this->subscriptions->setTableViewport($acceptKey, $viewport);
+        } else {
+            $draft->draftTableViewport($this->subscriptions, $viewport);
+        }
     }
 
     /**
      * Returns a connection's viewport for one table, or null when not set.
+     *
+     * Inside the attempt answering this connection the attempt's window draft is read over the registry.
      *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key
@@ -2035,18 +2153,24 @@ class SignalRouter
      */
     public function getTableViewport(string $acceptKey, string $tableKey): ?TableViewportSubscription
     {
-        return $this->subscriptions->getTableViewport($acceptKey, $tableKey);
+        return $this->windowDraft($acceptKey)?->draftedTableViewport($tableKey)
+            ?? $this->subscriptions->getTableViewport($acceptKey, $tableKey);
     }
 
     /**
      * Returns all table viewports held by a connection, keyed by table key.
+     *
+     * Inside the attempt answering this connection the attempt's window draft is read over the registry.
      *
      * @param string $acceptKey Client accept key
      * @return array<string, TableViewportSubscription> Viewports keyed by table key
      */
     public function getTableViewports(string $acceptKey): array
     {
-        return $this->subscriptions->getTableViewports($acceptKey);
+        $held = $this->subscriptions->getTableViewports($acceptKey);
+        $draft = $this->windowDraft($acceptKey);
+
+        return $draft === null ? $held : array_replace($held, $draft->draftedTableViewports());
     }
 
     /**
@@ -2063,17 +2187,27 @@ class SignalRouter
     /**
      * Stores or replaces the options a connection asked counts beside, for one table's filters.
      *
+     * Inside the attempt answering this connection the write goes into that attempt's window
+     * draft and reaches the registry only when the answer leaves the worker ({@see self::stagePageAnswerEffect()}).
+     *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key the options are for
      * @param array<string, list<int|float|string|bool>> $facets Options to count, by filter key
      */
     public function setTableFacets(string $acceptKey, string $tableKey, array $facets): void
     {
-        $this->subscriptions->setTableFacets($acceptKey, $tableKey, $facets);
+        $draft = $this->windowDraft($acceptKey);
+        if ($draft === null) {
+            $this->subscriptions->setTableFacets($acceptKey, $tableKey, $facets);
+        } else {
+            $draft->draftTableFacets($this->subscriptions, $tableKey, $facets);
+        }
     }
 
     /**
      * Returns the options a connection asked counts beside for one table, empty when it asked for none.
+     *
+     * Inside the attempt answering this connection the attempt's window draft is read over the registry.
      *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key
@@ -2081,7 +2215,8 @@ class SignalRouter
      */
     public function getTableFacets(string $acceptKey, string $tableKey): array
     {
-        return $this->subscriptions->getTableFacets($acceptKey, $tableKey);
+        return $this->windowDraft($acceptKey)?->draftedTableFacets($tableKey)
+            ?? $this->subscriptions->getTableFacets($acceptKey, $tableKey);
     }
 
     /**
@@ -2099,24 +2234,36 @@ class SignalRouter
     /**
      * Returns the row a connection holds in focus for one table, or null when it holds none.
      *
+     * Inside the attempt answering this connection the attempt's window draft is read over the registry.
+     *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key
      * @return ?string Row the connection holds in focus, or null when it holds none for this table
      */
     public function getTableFocus(string $acceptKey, string $tableKey): ?string
     {
-        return $this->subscriptions->getTableFocus($acceptKey, $tableKey);
+        return $this->windowDraft($acceptKey)?->releasesTableFocus($tableKey) === true
+            ? null
+            : $this->subscriptions->getTableFocus($acceptKey, $tableKey);
     }
 
     /**
      * Releases the row a connection held in focus for one table.
+     *
+     * Inside the attempt answering this connection the write goes into that attempt's window
+     * draft and reaches the registry only when the answer leaves the worker ({@see self::stagePageAnswerEffect()}).
      *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key
      */
     public function clearTableFocus(string $acceptKey, string $tableKey): void
     {
-        $this->subscriptions->clearTableFocus($acceptKey, $tableKey);
+        $draft = $this->windowDraft($acceptKey);
+        if ($draft === null) {
+            $this->subscriptions->clearTableFocus($acceptKey, $tableKey);
+        } else {
+            $draft->draftTableFocusRelease($this->subscriptions, $tableKey);
+        }
     }
 
     /**
@@ -2134,7 +2281,7 @@ class SignalRouter
      * Reads whether the subscription is owed a whole page, without reserving or paying it.
      *
      * @param string $acceptKey Client accept key
-     * @return bool Whether the page is owed whole
+     * @return bool Whether the page is owed whole, standing or being paid
      */
     public function hasPageDeliveryFailure(string $acceptKey): bool
     {
@@ -2142,10 +2289,10 @@ class SignalRouter
     }
 
     /**
-     * Clears the mark after a delivery succeeds, and answers whether one was standing.
+     * Drops the page debt at once, standing or being paid, and answers whether there was one.
      *
      * @param string $acceptKey Client accept key
-     * @return bool Whether a failure was standing, and the connection is owed a full snapshot
+     * @return bool Whether the page was owed whole, standing or being paid
      */
     public function clearPageDeliveryFailure(string $acceptKey): bool
     {
@@ -2157,7 +2304,8 @@ class SignalRouter
      *
      * A test-and-set: true when this call set the debt, false when it already stood or the accept
      * key is empty. The freeze reads the answer to decide whether to say the window froze and
-     * whether to write the line — nothing else.
+     * whether to write the line — nothing else. Inside the attempt answering this connection the
+     * debt goes into the attempt's window draft, like every window write of that answer.
      *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key of the window
@@ -2165,7 +2313,17 @@ class SignalRouter
      */
     public function oweTableWindow(string $acceptKey, string $tableKey): bool
     {
-        return $this->subscriptions->oweTableWindow($acceptKey, $tableKey);
+        $draft = $this->windowDraft($acceptKey);
+        if ($draft === null || $acceptKey === '') {
+            return $this->subscriptions->oweTableWindow($acceptKey, $tableKey);
+        }
+        if ($this->isTableWindowOwed($acceptKey, $tableKey)) {
+            return false;
+        }
+
+        $draft->draftTableWindowDebt($this->subscriptions, $tableKey, true);
+
+        return true;
     }
 
     /**
@@ -2181,11 +2339,15 @@ class SignalRouter
      */
     public function isTableWindowOwed(string $acceptKey, string $tableKey): bool
     {
-        return $this->subscriptions->isTableWindowOwed($acceptKey, $tableKey);
+        return $this->windowDraft($acceptKey)?->draftedTableWindowDebt($tableKey)
+            ?? $this->subscriptions->isTableWindowOwed($acceptKey, $tableKey);
     }
 
     /**
      * Clears one window's debt once a built window is on its way to the tab, or the window is gone.
+     *
+     * Inside the attempt answering this connection the write goes into that attempt's window
+     * draft and reaches the registry only when the answer leaves the worker ({@see self::stagePageAnswerEffect()}).
      *
      * @param string $acceptKey Client accept key
      * @param string $tableKey Table key of the window
@@ -2193,7 +2355,15 @@ class SignalRouter
      */
     public function clearTableWindowDebt(string $acceptKey, string $tableKey): bool
     {
-        return $this->subscriptions->clearTableWindowDebt($acceptKey, $tableKey);
+        $draft = $this->windowDraft($acceptKey);
+        if ($draft === null) {
+            return $this->subscriptions->clearTableWindowDebt($acceptKey, $tableKey);
+        }
+
+        $owed = $this->isTableWindowOwed($acceptKey, $tableKey);
+        $draft->draftTableWindowDebt($this->subscriptions, $tableKey, false);
+
+        return $owed;
     }
 
     /**

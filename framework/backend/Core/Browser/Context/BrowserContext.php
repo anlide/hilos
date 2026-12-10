@@ -82,6 +82,7 @@ use Hilos\Runtime\State\Item\HilosStatusMaintenance;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\SourceChangeSet;
+use Hilos\Core\Router\PageAnswerAttempt;
 use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
@@ -754,17 +755,26 @@ abstract class BrowserContext
 
         // Passing the guards permits a probe, not a partial answer. Keep the debt while the
         // page is built so a refused or failed probe stays silent and cannot release a window.
+        // One page answer at a time: one already on its way to this connection, or the one try
+        // this flush already spent, starts no second. The debt reads as owed until that answer's
+        // frame leaves the worker, so the window asks the answer, not the debt: it is built only
+        // behind an accepted whole page, and leaves only if that page left.
+        $paying = null;
         if (Hilos::$sr->hasPageDeliveryFailure($acceptKey)) {
-            // Written here rather than handed back: this path answers a bool and has no list for
-            // the worker's tick to write, so a re-send that failed would otherwise leave the
-            // journal with nothing at all - the very silence the frame above exists to end.
-            foreach ($this->resendWholePage($context, fromFanOut: false) as $contained) {
-                Logger::error(
-                    "Browser window could not re-send the page it owed: page={$page}, "
-                    . "acceptKey={$acceptKey}, error={$contained->failure->getMessage()}",
-                );
+            $paying = Hilos::$sr->pageDeliveryFailurePayer($acceptKey);
+            if ($paying === null && !$this->triedWhole($context)) {
+                // Written here rather than handed back: this path answers a bool and has no list for
+                // the worker's tick to write, so a re-send that failed would otherwise leave the
+                // journal with nothing at all - the very silence the frame above exists to end.
+                foreach ($this->resendWholePage($context, fromFanOut: false) as $contained) {
+                    Logger::error(
+                        "Browser window could not re-send the page it owed: page={$page}, "
+                        . "acceptKey={$acceptKey}, error={$contained->failure->getMessage()}",
+                    );
+                }
+                $paying = Hilos::$sr->pageDeliveryFailurePayer($acceptKey);
             }
-            if (Hilos::$sr->hasPageDeliveryFailure($acceptKey)) {
+            if ($paying?->hasAcceptedResponse() !== true) {
                 return false;
             }
         }
@@ -784,7 +794,7 @@ abstract class BrowserContext
             return false;
         }
 
-        $this->queueTableWindow($page, $acceptKey, $viewport->tableKey, $window, $requestId, context: $context);
+        $this->queueTableWindow($page, $acceptKey, $viewport->tableKey, $window, $requestId, context: $context, behind: $paying);
         // Only a window that left for the tab pays. A refusal sets the debt and does not pay it
         // (sendTableWindowRefusal()).
         Hilos::$sr->clearTableWindowDebt($acceptKey, $viewport->tableKey);
@@ -807,6 +817,7 @@ abstract class BrowserContext
      * @param ?string $requestId Request this window answers, absent on catch-up
      * @param ?TableViewportSubscription $viewport Original window during source catch-up
      * @param ?PageSubscriptionContext $context Original registration of a direct reply
+     * @param ?PageAnswerAttempt $behind Page answer whose main frame must leave before this window may
      * @throws InvalidArgumentException When the table-window signal cannot be named
      * @throws InvalidFormatException When the request id is empty
      */
@@ -818,6 +829,7 @@ abstract class BrowserContext
         ?string $requestId = null,
         ?TableViewportSubscription $viewport = null,
         ?PageSubscriptionContext $context = null,
+        ?PageAnswerAttempt $behind = null,
     ): void {
         $snapshot = $window->snapshot;
 
@@ -838,6 +850,7 @@ abstract class BrowserContext
             $acceptKey,
             context: $context,
             window: $viewport,
+            behind: $behind,
         );
     }
 
@@ -913,7 +926,11 @@ abstract class BrowserContext
         ?array $only = null,
     ): void {
         $router = Hilos::$sr;
-        if ($router === null || $router->hasPageDeliveryFailure($acceptKey) || !$this->isFanOutCurrent($acceptKey, $viewport)) {
+        // The answer paying the page debt counts beside its own windows; nobody else counts for an owed page.
+        if ($router === null
+            || ($router->hasPageDeliveryFailure($acceptKey) && !$router->isPageDebtPaidByActiveAnswer($acceptKey))
+            || !$this->isFanOutCurrent($acceptKey, $viewport)
+        ) {
             return;
         }
         $context = $this->activePageFanOut($acceptKey);
@@ -1428,7 +1445,9 @@ abstract class BrowserContext
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return null;
         }
-        $router?->stagePageAnswerEffect($acceptKey, static function () use ($router, $acceptKey, $tableKey, $reported, $viewport, $window): void {
+        // Inside the answer's attempt these writes go into its window draft: the counts that follow
+        // the answer read the window being built, and the registry holds it once the answer leaves.
+        if ($router !== null) {
             if ($reported !== null) {
                 // A reconnecting tab is the only side that still knows which counts it requested.
                 $router->setTableFacets($acceptKey, $tableKey, $reported->facets);
@@ -1439,7 +1458,7 @@ abstract class BrowserContext
             } else {
                 $router->clearTableWindowDebt($acceptKey, $tableKey);
             }
-        });
+        }
         if ($window === null) {
             return null;
         }
@@ -3159,8 +3178,10 @@ abstract class BrowserContext
         }
 
         if ($outcome === PageResendOutcome::Answered || $outcome === PageResendOutcome::Moved) {
-            $router->clearPageDeliveryFailure($acceptKey);
-        } elseif ($owed || $outcome === PageResendOutcome::Failed) {
+            // The answer's main frame pays the debt as it leaves the worker (SignalRouter::getNextQueuedSignal()).
+            return [];
+        }
+        if ($owed || $outcome === PageResendOutcome::Failed) {
             // The debt survives every unsuccessful probe, including a refused verdict.
             $router->markPageDeliveryFailure($acceptKey);
         } elseif ($outcome === PageResendOutcome::Unserved) {
@@ -7409,6 +7430,7 @@ abstract class BrowserContext
      * @param string $acceptKey Target accept key
      * @param ?PageSubscriptionContext $context Original address when the effect was built outside its scope
      * @param ?TableViewportSubscription $window Original held window for this frame
+     * @param ?PageAnswerAttempt $behind Page answer of an addressed reply whose main frame must leave before this frame may
      * @throws InvalidArgumentException When the signal cannot be named
      */
     private function queueAddressedTableSignal(
@@ -7417,6 +7439,7 @@ abstract class BrowserContext
         string $acceptKey,
         ?PageSubscriptionContext $context = null,
         ?TableViewportSubscription $window = null,
+        ?PageAnswerAttempt $behind = null,
     ): void {
         $context ??= $this->activePageFanOut($acceptKey);
         $router = $context?->router ?? Hilos::$sr;
@@ -7441,6 +7464,7 @@ abstract class BrowserContext
                 $name,
                 $addressed,
                 static fn (): bool => ($admitted === null || $admitted())
+                    && ($behind === null || $behind->hasLeft())
                     && ($window === null || ($current = $router->getTableViewport($acceptKey, $window->tableKey)) !== null
                         && $window->isSameWindow($current)),
                 tableRegistration: $context->subscription,

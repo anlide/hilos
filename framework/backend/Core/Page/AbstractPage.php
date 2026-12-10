@@ -452,13 +452,16 @@ abstract class AbstractPage implements ActionHostInterface
      * name of its entity where the catalog holds a static caption.
      * A page that declares SUPPLIES_DATES always answers for its copyright. It carries the object
      * when it has dates and a configured holder, or null to clear an earlier mark in the same scope.
-     * Sending this full answer pays any page debt, including when an update calls this method.
+     * This full answer pays any page debt once its frame leaves the worker, including when an update
+     * calls this method; a frame that does not leave leaves the debt standing.
      *
      * The row the page is about, when it has one, is resolved before that work and bound only
-     * after this one frame is queued, before the after-response hook. Null is a page that names
-     * no row. A refusal before the frame is queued binds nothing. A row that declares the route
-     * param its address is read from ({@see PageResource::addressedBy()}) must find that param in
-     * the subscription: the live move could not name the new address without it.
+     * once this one frame leaves the worker, together with the answer's windows and the page's own
+     * bookkeeping ({@see PageResourceAnswer::$onQueued}); the facet counts and the after-response
+     * hook still run right after the frame is queued. Null is a page that names no row. A refusal
+     * before the frame is queued, and a frame that does not leave, bind nothing. A row that
+     * declares the route param its address is read from ({@see PageResource::addressedBy()}) must
+     * find that param in the subscription: the live move could not name the new address without it.
      *
      * @param string $acceptKey WebSocket accept key
      * @param PageRouteParams $params Route params from page subscription
@@ -521,13 +524,28 @@ abstract class AbstractPage implements ActionHostInterface
             return;
         }
         $subscription = $router?->pageSubscription($acceptKey);
-        if ($subscription?->page === static::PAGE) {
-            $subscription->awaitingFirstAnswer = false;
-        }
-        $router?->bindPageResource($acceptKey, $pageResource);
-        $router?->clearPageDeliveryFailure($acceptKey);
-        if ($answer?->onQueued !== null) {
-            ($answer->onQueued)();
+        $answered = $subscription?->page === static::PAGE ? $subscription : null;
+        $onQueued = $answer?->onQueued;
+        $page = static::PAGE;
+        $leave = static function () use ($router, $acceptKey, $answered, $pageResource, $onQueued, $page): void {
+            if ($answered !== null) {
+                $answered->awaitingFirstAnswer = false;
+            }
+            $router?->bindPageResource($acceptKey, $pageResource);
+            if ($onQueued === null) {
+                return;
+            }
+            try {
+                $onQueued();
+            } catch (Throwable $e) {
+                // The frame is leaving already; the project's bookkeeping cannot call it back.
+                Logger::error("Page bookkeeping failed as its answer left: page={$page}, acceptKey={$acceptKey}, error={$e->getMessage()}");
+            }
+        };
+        if ($router === null) {
+            $leave();
+        } else {
+            $router->stagePageAnswerEffect($acceptKey, $leave);
         }
         if ($router?->isPageAnswerCurrent($acceptKey) === false) {
             return;

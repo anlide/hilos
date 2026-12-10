@@ -367,6 +367,7 @@ final class BrowserContextDeliveryErrorTest extends TestCase
         $this->flushTheDatabaseFact($resender);
 
         $this->assertSame([[self::PAGE_WITHOUT_BROWSER_PART, 'ak-2', []]], $resender->calls);
+        $this->assertSame([SignalTypeConstants::PAGE_RESPONSE], $this->drain());
         $this->assertFalse(Hilos::$sr?->hasPageDeliveryFailure('ak-2'));
     }
 
@@ -613,12 +614,13 @@ final class DeliveryErrorRecordingResender implements PageResender
             PageResendOutcome::Refused, PageResendOutcome::Failed, PageResendOutcome::Unserved => null,
         };
         if ($frame !== null) {
-            Hilos::$sr?->queueSignal(
+            // Answered inside the page's attempt, as the worker answers: its frame pays the debt as it leaves.
+            Hilos::$sr?->withPageAnswerFrame($acceptKey, $page, static fn () => Hilos::$sr->queueSignal(
                 signalSource: new SignalSource(SignalSource::WORKER),
                 signalType: new SignalType(SignalTypeConstants::WS_USER),
                 signalName: new SignalName($frame[0]),
                 signalData: new WebSocketSignalData(data: $frame[1], targetAcceptKey: $acceptKey),
-            );
+            ));
         }
 
         return $this->outcome;

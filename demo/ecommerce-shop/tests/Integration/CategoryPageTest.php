@@ -287,7 +287,12 @@ final class CategoryPageTest extends CategoryPageEnvironment
     {
         $params = $slug === null ? [] : [CategoryPageSubscribeParams::SLUG => $slug];
         $request = new WebSocketPageSubscribeSignalDTO($acceptKey, CategoryPage::PAGE, $params, $reports);
-        $this->router->dispatchPageSubscribe($request, SignalSource::WORKER, CategoryPage::PAGE);
+        // Answered under the request's own authority, as the worker answers a socket subscribe: the
+        // registration that follows keeps the answer current, and its frame leaves with its window.
+        Hilos::$sr->withPageAnswerAuthority(
+            $request,
+            fn () => $this->router->dispatchPageSubscribe($request, SignalSource::WORKER, CategoryPage::PAGE),
+        );
         Hilos::$sr->subscribeToPage(CategoryPage::PAGE, $request);
     }
 

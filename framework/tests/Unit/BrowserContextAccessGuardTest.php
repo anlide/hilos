@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Closure;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Config\BrowserGuardKey;
 use Hilos\Core\Browser\Config\BrowserGuardType;
@@ -15,13 +16,19 @@ use Hilos\Core\Browser\Config\BrowserSourceKey;
 use Hilos\Core\Browser\Config\BrowserSourceType;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\Context\ConnectionIdentity;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\PageForbiddenException;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
 use Hilos\Core\Page\Exception\PageUnauthorizedException;
 use Hilos\Core\Page\PageResendOutcome;
 use Hilos\Core\Page\PageResender;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Collection\RtStates;
@@ -192,10 +199,19 @@ final class BrowserContextAccessGuardTest extends TestCase
             ->willReturnCallback(static function () use ($page, $subscribe, $original, &$attempts): PageResendOutcome {
                 $current = Hilos::$sr->pageSubscription('ak-1');
                 $attempts[] = [$current, Hilos::$sr->hasPageDeliveryFailure('ak-1')];
-                if ($current === $original) {
-                    Hilos::$sr->subscribeToPage($page, $subscribe);
-                    Hilos::$sr->markPageDeliveryFailure('ak-1');
-                }
+                // Answered inside the page's attempt, as the worker answers: its frame pays the debt as it leaves.
+                Hilos::$sr->withPageAnswerFrame('ak-1', $page, static function () use ($page, $subscribe, $original, $current): void {
+                    Hilos::$sr->queueSignal(
+                        signalSource: new SignalSource(SignalSource::WORKER),
+                        signalType: new SignalType(SignalTypeConstants::WS_USER),
+                        signalName: new SignalName(SignalTypeConstants::PAGE_RESPONSE),
+                        signalData: new WebSocketSignalData(data: new PageResponseSignalData($page, new PagePayload()), targetAcceptKey: 'ak-1'),
+                    );
+                    if ($current === $original) {
+                        Hilos::$sr->subscribeToPage($page, $subscribe);
+                        Hilos::$sr->markPageDeliveryFailure('ak-1');
+                    }
+                });
 
                 return PageResendOutcome::Answered;
             });
@@ -208,8 +224,25 @@ final class BrowserContextAccessGuardTest extends TestCase
         $replacement = Hilos::$sr->pageSubscription('ak-1');
         self::assertNotSame($original, $replacement);
         self::assertSame([[$original, false], [$replacement, true]], $attempts);
+        // Only the replacement's answer leaves the worker, and its exit pays the debt.
+        self::assertSame([[SignalTypeConstants::PAGE_RESPONSE, false], [SignalTypeConstants::PAGE_RESPONSE, true]], $this->drainExits());
         self::assertFalse(Hilos::$sr->hasPageDeliveryFailure('ak-1'));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    /**
+     * Drains the queue as the worker does, telling which frame leaves it.
+     *
+     * @return list<array{0: string, 1: bool}> Name of each frame and whether it leaves the worker
+     */
+    private function drainExits(): array
+    {
+        $exits = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $exits[] = [$signal->signalName->getName(), Hilos::$sr->isSignalApplicable($signal)];
+        }
+
+        return $exits;
     }
 
     private function seed(): void

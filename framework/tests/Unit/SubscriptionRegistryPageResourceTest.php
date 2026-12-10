@@ -91,7 +91,8 @@ final class SubscriptionRegistryPageResourceTest extends TestCase
         $page = $this->answer(PageResource::db(self::COLLECTION, 7));
 
         $this->assertSame('7', $this->boundId());
-        $this->assertSame('7', $page->idDuringAfterResponse);
+        // The row is bound as the answer's frame leaves the worker, after the hook ran.
+        $this->assertNull($page->idDuringAfterResponse);
         $this->assertSame([null], $page->boundIdAtResolve);
 
         Hilos::$sr?->subscribeToPage(PageResourceTestPage::PAGE, $this->subscribeFrame());
@@ -103,7 +104,7 @@ final class SubscriptionRegistryPageResourceTest extends TestCase
 
         $this->assertSame([null], $page->boundIdAtResolve);
         $this->assertNull($page->idDuringBeforeResponse);
-        $this->assertSame('row-9', $page->idDuringAfterResponse);
+        $this->assertNull($page->idDuringAfterResponse);
         $this->assertSame('row-9', $this->boundId());
         $this->assertSame(self::COLLECTION, Hilos::$sr?->pageResource(self::ACCEPT_KEY)?->collectionKey);
     }
@@ -126,7 +127,7 @@ final class SubscriptionRegistryPageResourceTest extends TestCase
 
         $this->answer(PageResource::db(self::COLLECTION, 'row-9'));
 
-        $this->assertSame('row-9', $page->idDuringAfterResponse);
+        $this->assertNull($page->idDuringAfterResponse);
         $this->assertNull($this->boundId());
     }
 
@@ -202,10 +203,11 @@ final class SubscriptionRegistryPageResourceTest extends TestCase
     }
 
     /**
-     * Answers one real page subscribe with the named row.
+     * Answers one real page subscribe with the named row, and drains the queue as the worker does.
      *
      * Same page and same params as the previous answer, so the worker does not unsubscribe
-     * the page it is already on. A cleared row was cleared by the subscribe itself.
+     * the page it is already on. A cleared row was cleared by the subscribe itself. The row
+     * the answer names is bound as its frame leaves the worker, so the queue is drained here.
      *
      * @param PageResource $resource Row the answer names
      * @return PageResourceTestPage Page that served the answer
@@ -220,6 +222,9 @@ final class SubscriptionRegistryPageResourceTest extends TestCase
             new SignalName(PageResourceTestPage::PAGE),
             $this->subscribeFrame(),
         ));
+        do {
+            $left = Hilos::$sr?->getNextQueuedSignal();
+        } while ($left !== null);
 
         return $page;
     }

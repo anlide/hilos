@@ -584,9 +584,11 @@ final class AdminProductStockPageTest extends AdminProductsPageEnvironment
             [AdminProductPageSubscribeParams::PRODUCT_ID => (string)$productId],
             $reported,
         );
+        // Answered under the request's own authority, as the worker answers a socket subscribe: the
+        // registration that follows keeps the answer current, and its frame leaves with its window.
         ExecutionContext::run(
             new ExecutionFrame(acceptKey: $acceptKey),
-            fn () => $this->pages->dispatchPageSubscribe($request, 'ws', $page),
+            fn () => Hilos::$sr->withPageAnswerAuthority($request, fn () => $this->pages->dispatchPageSubscribe($request, 'ws', $page)),
         );
         Hilos::$sr->subscribeToPage($page, $request);
 

@@ -69,15 +69,35 @@ final class SubscriptionRegistry
     private array $tableFocus = [];
 
     /**
-     * @var array<string, true> Accept keys already told their page could not be delivered
+     * @var array<string, true> Accept keys already told their page could not be delivered, and owed it whole
      *
      * One bit per subscription, not per failure. A broken declaration or a refused read is
      * present on every flush, and the fan-out reaches it once per subscriber per flush; without
      * this the connection would be handed the same error frame ten times a second for as long
      * as the defect lasted. Kept beside the viewports because it is the same kind of state —
      * what this connection has been served — and is dropped at the same three moments.
+     *
+     * The bit stays while the debt is being paid: a whole page accepted into the queue is not yet
+     * a page the connection has, and only its main frame leaving the worker pays the debt.
      */
     private array $pageDeliveryFailures = [];
+
+    /**
+     * @var array<string, PageAnswerAttempt> Attempt whose main frame is paying the page debt, keyed by accept key
+     *
+     * Set only beside a standing bit in $pageDeliveryFailures. Compared by identity: the exit or
+     * the loss of a frame from any other attempt — one this attempt replaced — leaves the debt as it
+     * is. Worker-local for the same reason as the attempt itself: it lives one queue of one worker.
+     */
+    private array $pageDeliveryFailurePayers = [];
+
+    /**
+     * @var array<string, true> Accept keys whose page failed again while their debt was being paid
+     *
+     * The page in flight was assembled before this failure, so its exit leaves the debt standing
+     * instead of paid. Set only beside a payer, and dropped with it.
+     */
+    private array $pageDeliveryFailureRemarks = [];
 
     /**
      * @var array<string, PageResource> DB row an open page is about, keyed by accept key
@@ -188,15 +208,18 @@ final class SubscriptionRegistry
         // below and unsubscribeFromAll() — which covers every way one page replaces another;
         // what remains is a connection re-subscribing the page it is already on, where the
         // answer overwrites each of its windows with the one it just built.
-        // Window debts are not dropped here. The subscription's answer already settled each of
-        // its tables — a window in `windows` paid, one in `refusedWindows` set the debt
+        // Window debts are not dropped here. The subscription's answer settles each of its
+        // tables — a window in `windows` pays, one in `refusedWindows` sets the debt
         // (BrowserContext::subscribeTableWindow()) — and on the worker this write happens AFTER
-        // the answer (WorkerManager::rememberPageSubscriptionAfterSubscribe(), the PAGE_SUBSCRIBE
-        // case and the method in framework/backend/Core/Daemon/WorkerManager.php), so a reset here
-        // would erase the debt the answer just set. The page debt follows the same ordering:
-        // the worker clears the old debt before dispatch, and this write preserves the new answer's debt.
-        // The page resource follows the page debt. The answer binds it before this write, so
-        // dropping it here would forget the row the frame just named.
+        // the answer was assembled and BEFORE its frame leaves the worker and applies what it
+        // set (WorkerManager::rememberPageSubscriptionAfterSubscribe(), the PAGE_SUBSCRIBE case
+        // and the method in framework/backend/Core/Daemon/WorkerManager.php). The exit does not
+        // overwrite what changed after the answer was staged (PageAnswerAttempt::draftTableWindowDebt()),
+        // so a reset here would erase the debt the answer set. The page debt follows the same
+        // ordering: the worker clears the old debt before dispatch, and this write preserves the
+        // debt the answer pays or sets. The page resource follows the page debt. The answer binds
+        // it as its frame leaves, after this write, and a frame that does not leave binds nothing,
+        // so dropping it here would forget the row of the page the tab still holds.
     }
 
     /**
@@ -547,13 +570,20 @@ final class SubscriptionRegistry
      *
      * A test-and-set rather than a setter with a reader beside it: the answer has to be the
      * state BEFORE this call, and two calls would leave room for the second flush of the same
-     * tick to read the flag this one had not written yet.
+     * tick to read the flag this one had not written yet. A debt being paid was told already, so
+     * the answer is false; the failure is kept for the exit of the paying frame, which then leaves
+     * the debt standing, because that page was assembled before it.
      *
      * @param string $acceptKey Client accept key
      * @return bool Whether this connection has not been told yet, and is owed the error frame
      */
     public function markPageDeliveryFailure(string $acceptKey): bool
     {
+        if (isset($this->pageDeliveryFailurePayers[$acceptKey])) {
+            $this->pageDeliveryFailureRemarks[$acceptKey] = true;
+
+            return false;
+        }
         if ($acceptKey === '' || isset($this->pageDeliveryFailures[$acceptKey])) {
             return false;
         }
@@ -566,8 +596,11 @@ final class SubscriptionRegistry
     /**
      * Reads whether the subscription is owed a whole page, without reserving or paying it.
      *
+     * A debt being paid still reads as owed: until the paying main frame leaves the worker, the
+     * connection does not have its page.
+     *
      * @param string $acceptKey Client accept key
-     * @return bool Whether the page is owed whole
+     * @return bool Whether the page is owed whole, standing or being paid
      */
     public function hasPageDeliveryFailure(string $acceptKey): bool
     {
@@ -575,15 +608,13 @@ final class SubscriptionRegistry
     }
 
     /**
-     * Clears the mark after a delivery succeeds, and answers whether one was standing.
+     * Drops the page debt at once, standing or being paid, and answers whether there was one.
      *
-     * The answer is what the caller owes the connection: a subscription that was told its page
-     * failed had its page scope wiped by the client's own refusal handling, so the delta this
-     * delivery is carrying would land on nothing. It is owed a full snapshot instead, and only
-     * a subscription that was actually told is.
+     * Not a payment but the end of the debt itself — the connection starts its page over. A later
+     * exit or loss of the attempt that was paying it changes nothing.
      *
      * @param string $acceptKey Client accept key
-     * @return bool Whether a failure was standing, and the connection is owed a full snapshot
+     * @return bool Whether the page was owed whole, standing or being paid
      */
     public function clearPageDeliveryFailure(string $acceptKey): bool
     {
@@ -591,9 +622,80 @@ final class SubscriptionRegistry
             return false;
         }
 
-        unset($this->pageDeliveryFailures[$acceptKey]);
+        unset($this->pageDeliveryFailures[$acceptKey], $this->pageDeliveryFailurePayers[$acceptKey],
+            $this->pageDeliveryFailureRemarks[$acceptKey]);
 
         return true;
+    }
+
+    /**
+     * Hands the connection's page debt to the attempt whose whole page or move was accepted into the queue.
+     *
+     * A connection that owes nothing gets no debt from it. A debt another attempt was paying passes
+     * to this one, with any failure seen meanwhile: this page is assembled after it.
+     *
+     * @param PageAnswerAttempt $attempt Attempt whose main frame was accepted
+     */
+    public function payPageDeliveryFailure(PageAnswerAttempt $attempt): void
+    {
+        $acceptKey = $attempt->acceptKey;
+        if (!isset($this->pageDeliveryFailures[$acceptKey])
+            || ($this->pageDeliveryFailurePayers[$acceptKey] ?? null) === $attempt) {
+            return;
+        }
+
+        $this->pageDeliveryFailurePayers[$acceptKey] = $attempt;
+        unset($this->pageDeliveryFailureRemarks[$acceptKey]);
+    }
+
+    /**
+     * Pays the debt once the attempt's main frame has left the worker.
+     *
+     * The debt ends, unless the page failed again while this frame waited — then it stands. A frame
+     * of an attempt that no longer pays the debt changes nothing.
+     *
+     * @param PageAnswerAttempt $attempt Attempt whose main frame left the worker
+     */
+    public function settlePageDeliveryFailure(PageAnswerAttempt $attempt): void
+    {
+        $acceptKey = $attempt->acceptKey;
+        if (($this->pageDeliveryFailurePayers[$acceptKey] ?? null) !== $attempt) {
+            return;
+        }
+
+        unset($this->pageDeliveryFailurePayers[$acceptKey]);
+        if (isset($this->pageDeliveryFailureRemarks[$acceptKey])) {
+            unset($this->pageDeliveryFailureRemarks[$acceptKey]);
+
+            return;
+        }
+        unset($this->pageDeliveryFailures[$acceptKey]);
+    }
+
+    /**
+     * Leaves the debt standing again when the attempt's main frame did not leave the worker.
+     *
+     * A frame of an attempt that no longer pays the debt changes nothing.
+     *
+     * @param PageAnswerAttempt $attempt Attempt whose main frame did not leave
+     */
+    public function restorePageDeliveryFailure(PageAnswerAttempt $attempt): void
+    {
+        $acceptKey = $attempt->acceptKey;
+        if (($this->pageDeliveryFailurePayers[$acceptKey] ?? null) !== $attempt) {
+            return;
+        }
+
+        unset($this->pageDeliveryFailurePayers[$acceptKey], $this->pageDeliveryFailureRemarks[$acceptKey]);
+    }
+
+    /**
+     * @param string $acceptKey Client accept key
+     * @return ?PageAnswerAttempt Attempt whose main frame is paying the page debt, or null when none is in flight
+     */
+    public function pageDeliveryFailurePayer(string $acceptKey): ?PageAnswerAttempt
+    {
+        return $this->pageDeliveryFailurePayers[$acceptKey] ?? null;
     }
 
     /**
@@ -1071,8 +1173,8 @@ final class SubscriptionRegistry
             $this->tableWindowDebts[$acceptKey] ?? [],
         ];
         unset($this->pages[$acceptKey], $this->tableViewports[$acceptKey], $this->tableFacetRequests[$acceptKey],
-            $this->tableFocus[$acceptKey], $this->pageDeliveryFailures[$acceptKey], $this->pageResources[$acceptKey],
-            $this->tableWindowDebts[$acceptKey]);
+            $this->tableFocus[$acceptKey], $this->pageDeliveryFailures[$acceptKey], $this->pageDeliveryFailurePayers[$acceptKey],
+            $this->pageDeliveryFailureRemarks[$acceptKey], $this->pageResources[$acceptKey], $this->tableWindowDebts[$acceptKey]);
         $this->cleanup->retire($retired);
     }
 

@@ -13,7 +13,7 @@ final readonly class PageResourceAnswer
     /**
      * @param PageResource $resource Row the answer describes
      * @param PagePayload $payload Page's own part of the answer
-     * @param (Closure(): void)|null $onQueued Local bookkeeping to run once the full answer has been queued
+     * @param (Closure(): void)|null $onQueued Local bookkeeping to run once the full answer's main frame leaves the worker
      */
     public function __construct(
         public PageResource $resource,
