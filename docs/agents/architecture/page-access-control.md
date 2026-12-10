@@ -532,8 +532,10 @@ worker. So the writing worker announces, the master fans the announcement out to
 every local worker link and broadcasts `peer_page_access_reassess` to every other
 node, slaves included (HIL-1306). A receiving node does not forward it: the
 subscription mirror lives in a worker of the node serving the page's agent. It
-writes the announcement to its workers at once when the master's effect queue is
-empty, and otherwise after the frames that arrived before it. Each worker sweeps
+writes the announcement to its workers through the master's effect queue. The
+native framing, decoding, worker roster walk and physical IPC offers share the
+[freeze dispatch budget](transport.md#freeze-dispatch-budget) for both criteria.
+Each worker receives the announcement after its preceding RT writes and sweeps
 the mirror it owns. The re-decision therefore
 reaches every open page of that person, wherever it is served, and not merely
 the pages of the worker that happened to write the rights.

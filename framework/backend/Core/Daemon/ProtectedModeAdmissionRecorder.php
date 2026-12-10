@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
 
@@ -24,6 +25,18 @@ use Hilos\Socket\Server\WebSocketServer;
 interface ProtectedModeAdmissionRecorder
 {
     /**
+     * @param string $acceptKey Exact upgrade awaiting its 101 and welcome
+     * @param string $sessionHash Session settled from that upgrade
+     * @param ?string $passHash Hash of the submitted code, if any
+     * @param Closure(): bool $isLive Whether the original upgrade is still waiting
+     * @param Closure(Closure(): ?bool): void $ready Cues the upgrade with its live lockout rule
+     * @return ?Closure(): void Cancellation wake when a native window owns the answer
+     */
+    public function prepareProtectedModeWelcome(
+        string $acceptKey, string $sessionHash, ?string $passHash, Closure $isLive, Closure $ready,
+    ): ?Closure;
+
+    /**
      * Records the browser session behind this connection as admitted for the verification in flight.
      *
      * Passes the code hash and session hash to the protected-mode switch on this master. The
@@ -34,6 +47,7 @@ interface ProtectedModeAdmissionRecorder
      *
      * @param string $passHash Hash of the pass that admitted the browser
      * @param string $sessionTokenHash Hash of the admitted browser session
+     * @param ?string $generation The matched window generation, possibly absent in standalone mode
      */
-    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash): void;
+    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash, ?string $generation): void;
 }

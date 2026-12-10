@@ -51,6 +51,7 @@ use Hilos\Socket\WebSocket\DTO\DeliveryCompleteSignalData;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 use RuntimeException;
 
 /** Delivery observations outlive their link and keep the original generation during a redial. */
@@ -172,7 +173,10 @@ final class PeerSessionWaitTest extends TestCase
             $firstCheck($firstDeadline);
             self::assertNull($held->session->endReason());
 
+            $resumed = $held->writer();
+            self::assertNotNull($resumed);
             $second->cut();
+            $this->network->within('a', fn () => $server->dropClient($resumed));
             $this->network->run();
             $deadline = $held->disconnectTimer->getDeadline();
             self::assertGreaterThan($firstDeadline, $deadline);
@@ -627,14 +631,26 @@ final class PeerSessionWaitTest extends TestCase
             self::assertSame([], $frames);
             $this->network->within('a', $loop->tick(...));
             self::assertCount(PeerPayloadSpan::BLOCK_FRAMES, $frames);
+            // Hold the old outcome cursor while the fresh session's freeze reader gets its native portion.
+            $outcomes = new ReflectionProperty(PeerServer::class, 'sessionOutcomes')->getValue($server);
+            $outcomes->bind(null);
             $this->network->link('a', 'b');
             $this->network->run();
             $fresh = $this->session('a', 'b');
             self::assertNotSame($old->id, $fresh->id);
             self::assertTrue($this->network->within('a', fn () => $server->sendToNode('b', $this->fact('fresh'))));
             $this->network->run();
+            for ($dispatch = 0; $dispatch < ScriptedPeerNetwork::MAX_ROUNDS; ++$dispatch) {
+                $this->network->within('a', $loop->tick(...));
+                $this->network->run();
+                if ($fresh->session->counters()->sent > 0 && $fresh->session->counters()->sent === $fresh->session->counters()->acknowledged) {
+                    break;
+                }
+            }
+            self::assertGreaterThan(0, $fresh->session->counters()->sent);
             self::assertSame($fresh->session->counters()->sent, $fresh->session->counters()->acknowledged);
             self::assertCount(PeerPayloadSpan::BLOCK_FRAMES, $frames);
+            $outcomes->bind($loop);
 
             $this->network->within('a', $server->prepareShutdown(...));
             $this->network->run();

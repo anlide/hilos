@@ -4,19 +4,29 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Worker;
 
+use Closure;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
 use Event;
 use EventBase;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\ProcessException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Socket\AbstractSocket;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\SocketOperation;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeWindowRequestDTO;
+use Hilos\Utils\Logger;
+use SplQueue;
 use Throwable;
 
 /**
@@ -45,10 +55,22 @@ class WorkerDaemonClient extends AbstractSocket
     /** @var string Write buffer */
     private string $writeBuffer = '';
 
-    private int $protectedModeRequestSequence = 0;
-    private int $bytesWritten = 0;
+    /** @var ?SplQueue<string|Closure(): void|WorkerCircleOutput> Writes behind the first active photograph */
+    private ?SplQueue $writeTurns = null;
 
-    /** @var array<int, int> Byte offset of each pending protected-mode request's first byte */
+    /** Numbering and byte positions belong to this daemon connection. */
+    private int $windowRequestSequence = 0;
+    private int $writePosition = 0;
+
+    /** @var array<int, ?int> Outstanding requests by first byte offset, null while waiting for their write turn */
+    private array $windowRequestOffsets = [];
+
+    /** @var ?array{int, string} Latest queued photograph until its contribution can be read in local RT */
+    private ?array $circleEvidence = null;
+
+    private int $protectedModeRequestSequence = 0;
+
+    /** @var array<int, ?int> Byte offset of each pending protected-mode request's first byte */
     private array $protectedModeRequestOffsets = [];
 
     /** @var array<WorkerDTO> Message queue for received messages */
@@ -313,8 +335,14 @@ class WorkerDaemonClient extends AbstractSocket
      */
     public function write(): void
     {
-        if (!$this->isConnected() || $this->writeBuffer === '') {
+        if (!$this->isConnected()) {
             return;
+        }
+        if ($this->writeBuffer === '') {
+            $this->advanceWriteTurn();
+            if ($this->writeBuffer === '') {
+                return;
+            }
         }
 
         // warning-suppressed: a false return goes to handleSocketError(), which reads the error code
@@ -326,7 +354,7 @@ class WorkerDaemonClient extends AbstractSocket
             return;
         }
 
-        $this->bytesWritten += $written;
+        $this->writePosition += $written;
         $this->writeBuffer = substr($this->writeBuffer, $written);
     }
 
@@ -337,7 +365,7 @@ class WorkerDaemonClient extends AbstractSocket
      */
     public function hasPendingWrite(): bool
     {
-        return $this->writeBuffer !== '';
+        return $this->writeBuffer !== '' || $this->writeTurns !== null;
     }
 
     /**
@@ -450,8 +478,19 @@ class WorkerDaemonClient extends AbstractSocket
         if ($line === WorkerDTO::JSON_ENCODING_FAILURE) {
             throw new InvalidFormatException('Protected-mode IPC request cannot be encoded');
         }
-        $this->protectedModeRequestOffsets[$request->requestId] = $this->bytesWritten + strlen($this->writeBuffer);
-        $this->sendEncodedLine($line . "\n");
+        $id = $request->requestId;
+        $this->protectedModeRequestOffsets[$id] = null;
+        $append = function () use ($id, $line): void {
+            if (array_key_exists($id, $this->protectedModeRequestOffsets)) {
+                $this->protectedModeRequestOffsets[$id] = $this->writePosition + strlen($this->writeBuffer);
+                $this->writeBuffer .= $line . "\n";
+            }
+        };
+        if ($this->writeTurns === null) {
+            $append();
+        } else {
+            $this->writeTurns->enqueue($append);
+        }
     }
 
     /**
@@ -462,7 +501,7 @@ class WorkerDaemonClient extends AbstractSocket
     {
         $offset = $this->protectedModeRequestOffsets[$requestId] ?? null;
         unset($this->protectedModeRequestOffsets[$requestId]);
-        return $offset !== null && $offset < $this->bytesWritten;
+        return $offset !== null && $offset < $this->writePosition;
     }
 
     /**
@@ -477,7 +516,196 @@ class WorkerDaemonClient extends AbstractSocket
     /** @param string $line Complete IPC line produced by {@see self::encodeLine()} */
     public function sendEncodedLine(string $line): void
     {
-        $this->writeBuffer .= $line;
+        if ($this->writeTurns === null) {
+            $this->writeBuffer .= $line;
+        } else {
+            $this->writeTurns->enqueue($line);
+        }
+    }
+
+    /**
+     * @param ProtectedModeCircleSignalData $photo Captured before the ready hook queues its own signals
+     * @param int $requestId Number assigned on this exact IPC before the RT turn
+     * @return Closure(self): void Opens the photograph's position on the original connection
+     * @throws InvalidArgumentException Never: the part capacity is positive
+     */
+    public function prepareCircle(ProtectedModeCircleSignalData $photo, int $requestId): Closure
+    {
+        $cursor = new WorkerCircleOutput($requestId, $photo);
+        $this->windowRequestOffsets[$requestId] = null;
+        if ($photo->freezeId !== null) {
+            $this->circleEvidence = [$requestId, $photo->freezeId];
+        }
+
+        return function (self $client) use ($cursor): void {
+            if ($client === $this && $this->isConnected() && array_key_exists($cursor->requestId, $this->windowRequestOffsets)) {
+                $this->writeTurns ??= new SplQueue();
+                $this->writeTurns->enqueue($cursor);
+            }
+        };
+    }
+
+    /**
+     * @param string $freezeId Generation the enable has just confirmed
+     * @return bool Whether this IPC has a queued or accepted contribution for that generation
+     */
+    public function hasCircleEvidence(string $freezeId): bool
+    {
+        return ($this->circleEvidence[1] ?? null) === $freezeId;
+    }
+
+    /** @return int Next request number in this connection's submission order */
+    public function nextWindowRequestId(): int
+    {
+        return ++$this->windowRequestSequence;
+    }
+
+    /**
+     * Tracks a request before any RT write turn can hold it.
+     *
+     * @param WorkerProtectedModeWindowRequestDTO $request Numbered window request to serialize
+     * @return ?Closure(self): void Write turn on this IPC, absent when packing or admission failed
+     * @throws InvalidFormatException Never: the request has a positive number and the local outcome has no refusal
+     */
+    public function prepareWindowRequest(WorkerProtectedModeWindowRequestDTO $request): ?Closure
+    {
+        $requestId = $request->requestId;
+        try {
+            $line = self::encodeLine($request);
+        } catch (Throwable) {
+            $line = null;
+        }
+        if (!$this->isConnected() || $line === null || $line === WorkerDTO::JSON_ENCODING_FAILURE . "\n") {
+            self::reportWindowOutcome(new ProtectedModeWindowOutcomeDTO($requestId, DeliveryOutcome::NotDelivered));
+            return null;
+        }
+
+        $this->windowRequestOffsets[$requestId] = null;
+        return function (self $client) use ($requestId, $line): void {
+            if ($client !== $this || !array_key_exists($requestId, $this->windowRequestOffsets)
+                || $this->windowRequestOffsets[$requestId] !== null) {
+                return;
+            }
+
+            $append = function () use ($requestId, $line): void {
+                $this->windowRequestOffsets[$requestId] = $this->writePosition + strlen($this->writeBuffer);
+                $this->writeBuffer .= $line;
+            };
+            if ($this->writeTurns === null) {
+                $append();
+            } else {
+                $this->writeTurns->enqueue($append);
+            }
+        };
+    }
+
+    /**
+     * @param ProtectedModeWindowOutcomeDTO $outcome Terminal outcome settled on this IPC
+     */
+    public static function reportWindowOutcome(ProtectedModeWindowOutcomeDTO $outcome): void
+    {
+        if ($outcome->outcome === DeliveryOutcome::Done) {
+            Logger::debug($outcome->describe());
+        } else {
+            Logger::warning($outcome->describe());
+        }
+    }
+
+    /** Visits one queued turn only after the socket has taken the preceding bytes. */
+    private function advanceWriteTurn(): void
+    {
+        if ($this->writeTurns === null) {
+            return;
+        }
+        $head = $this->writeTurns->bottom();
+        if ($head instanceof WorkerCircleOutput) {
+            $this->advanceCircle($head);
+            return;
+        }
+        if ($head instanceof Closure) {
+            $head();
+        } else {
+            $this->writeBuffer = $head;
+        }
+        $this->finishWriteTurn();
+    }
+
+    /** Releases the writer's head after its last frame is buffered or the turn is canceled. */
+    private function finishWriteTurn(): void
+    {
+        $this->writeTurns->dequeue();
+        if ($this->writeTurns->isEmpty()) {
+            $this->writeTurns = null;
+        }
+    }
+
+    /** @param WorkerCircleOutput $cursor Photograph in the current write turn */
+    private function advanceCircle(WorkerCircleOutput $cursor): void
+    {
+        $id = $cursor->requestId;
+        if (!array_key_exists($id, $this->windowRequestOffsets)) {
+            $this->finishWriteTurn();
+            return;
+        }
+
+        $discard = null;
+        try {
+            if ($cursor->deadlineAtMs <= TimeHelper::nowMs()) {
+                $discard = DeliveryOutcome::Expired;
+            } elseif (($part = $cursor->advance(new RtWorkBudget())) !== null) {
+                $this->writeBuffer = self::encodeLine($part);
+                $this->windowRequestOffsets[$id] ??= $this->writePosition;
+                if ($part->last) {
+                    $this->finishWriteTurn();
+                }
+            }
+        } catch (Throwable) {
+            $discard = DeliveryOutcome::NotDelivered;
+        }
+        if ($discard === null) {
+            return;
+        }
+        if ($this->windowRequestOffsets[$id] === null) {
+            $this->retireWindowRequest($id, $discard);
+            try {
+                self::reportWindowOutcome(new ProtectedModeWindowOutcomeDTO($id, $discard));
+            } catch (InvalidFormatException $failure) {
+                Logger::error($failure->getMessage());
+            }
+        }
+
+        // A started request still belongs to the master, even if its tail can no longer run.
+        $this->finishWriteTurn();
+    }
+
+    /**
+     * @param int $id Settled request on this connection
+     * @param DeliveryOutcome $outcome Terminal result of that exact request
+     */
+    private function retireWindowRequest(int $id, DeliveryOutcome $outcome): void
+    {
+        unset($this->windowRequestOffsets[$id]);
+        if (($this->circleEvidence[0] ?? null) === $id && $outcome !== DeliveryOutcome::Done && $outcome !== DeliveryOutcome::Unknown) {
+            $this->circleEvidence = null;
+        }
+    }
+
+    /** Settles the requests that did not have a complete answer before EOF. */
+    private function finishLostWindowRequests(): void
+    {
+        foreach ($this->windowRequestOffsets as $requestId => $offset) {
+            try {
+                $this->messageQueue[] = new ProtectedModeWindowOutcomeDTO(
+                    $requestId,
+                    $offset !== null && $offset < $this->writePosition ? DeliveryOutcome::Unknown : DeliveryOutcome::NotDelivered,
+                );
+            } catch (InvalidFormatException $failure) {
+                Logger::error($failure->getMessage());
+            }
+        }
+        $this->windowRequestOffsets = [];
+        $this->circleEvidence = null;
+        $this->writeTurns = null;
     }
 
     /**
@@ -496,7 +724,16 @@ class WorkerDaemonClient extends AbstractSocket
                 break;
             }
 
-            $this->messageQueue[] = WorkerDTO::factoryWorkerDTO($message);
+            $frame = WorkerDTO::factoryWorkerDTO($message);
+            if ($frame instanceof ProtectedModeWindowOutcomeDTO) {
+                $offset = $this->windowRequestOffsets[$frame->requestId] ?? null;
+                if ($offset === null || $offset >= $this->writePosition) {
+                    continue;
+                }
+
+                $this->retireWindowRequest($frame->requestId, $frame->outcome);
+            }
+            $this->messageQueue[] = $frame;
         }
     }
 
@@ -532,6 +769,14 @@ class WorkerDaemonClient extends AbstractSocket
         }
         $this->processSignalEvents = [];
         $this->pendingProcessSignals = [];
+        $this->finishLostWindowRequests();
+        foreach ($this->messageQueue as $message) {
+            if ($message instanceof ProtectedModeWindowOutcomeDTO) {
+                self::reportWindowOutcome($message);
+            }
+        }
+        $this->protectedModeRequestOffsets = [];
+        $this->writePosition = 0;
         $this->closeSocket();
         $this->state = DaemonConnectionState::IDLE;
         $this->readBuffer = '';
@@ -555,6 +800,7 @@ class WorkerDaemonClient extends AbstractSocket
      */
     private function loseConnection(): void
     {
+        $this->finishLostWindowRequests();
         $this->closeSocket();
         $this->state = DaemonConnectionState::LOST;
         $this->readBuffer = '';

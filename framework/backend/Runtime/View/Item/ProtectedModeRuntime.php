@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Item;
 
+use Closure;
+use Generator;
 use Hilos\Runtime\Exception\Item\RtItemActionsClassException;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
 use Hilos\Runtime\ProtectedModeAdmission;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\HilosException;
+use LogicException;
 use WeakReference;
 
 /**
@@ -28,6 +32,7 @@ use WeakReference;
  * @property-read ?string $entryMode How the mode was entered; null when inactive
  * @property-read ?string $operation Operation the initiator is running; null when inactive
  * @property-read ?string $freezeId Cluster barrier generation; null for inactive, standalone or legacy freezes
+ * @property-read ?string $progressEpoch Epoch assigned to the local freeze context, if any
  * @property-read ?string $freezeAttemptId Enable attempt recorded for this generation; null when none was recorded
  * @property-read ?string $initiatorAcceptKey Accept key admitted in the verification window; null when none
  * @property-read ?string $initiatorSessionTokenHash Hash of the initiator browser's session token; null when none
@@ -81,6 +86,7 @@ final class ProtectedModeRuntime extends RtItem
             StateProtectedModeRuntime::entryMode => $this->_state->entryMode,
             StateProtectedModeRuntime::operation => $this->_state->operation,
             StateProtectedModeRuntime::freezeId => $this->_state->freezeId,
+            StateProtectedModeRuntime::progressEpoch => $this->_state->progressEpoch,
             StateProtectedModeRuntime::freezeAttemptId => $this->_state->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $this->_state->initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $this->_state->initiatorSessionTokenHash,
@@ -146,10 +152,73 @@ final class ProtectedModeRuntime extends RtItem
         return new self($copy);
     }
 
-    /** @return ProtectedModeAdmission Original rule whose large admission lists are indexed over retained portions */
-    public function admissionPlan(): ProtectedModeAdmission
+    /**
+     * @return ?string Initiator hash usable in a local browser lookup
+     */
+    public function browserInitiatorHash(): ?string
     {
-        return new ProtectedModeAdmission($this->admissionSnapshot());
+        return $this->_state->browserInitiatorHash();
+    }
+
+    /** @return ?RtRowValues Immutable initiator session hash from the installed row */
+    public function initiatorSessionHashValue(): ?RtRowValues
+    {
+        return $this->_state->initiatorSessionHashValue();
+    }
+
+    /** @return ?RtRowValues Immutable operation text from the installed row */
+    public function operationValue(): ?RtRowValues
+    {
+        return $this->_state->operationValue();
+    }
+
+    /**
+     * @internal Reads the two textual parts of the watchdog's initiator label.
+     * @return array{?RtRowValues, ?RtRowValues} Immutable agent type and node id
+     */
+    public function watchdogInitiatorValues(): array
+    {
+        return $this->_state->watchdogInitiatorValues();
+    }
+
+    /** @return ?RtRowValues Immutable generation identity, absent while the row is inactive */
+    public function generationValue(): ?RtRowValues
+    {
+        return $this->_state->generationValue();
+    }
+
+    /** @return ?RtRowValues Immutable photograph list, absent for the empty default */
+    public function circleHashValues(): ?RtRowValues
+    {
+        return $this->_state->circleHashValues();
+    }
+
+    /**
+     * @internal The freeze coordinator reads existing rights without materializing the list.
+     * @param bool $passes Whether to read codes or admitted sessions
+     * @return ?RtRowValues Current immutable list
+     */
+    public function windowHashValues(bool $passes): ?RtRowValues
+    {
+        return $this->_state->windowHashValues($passes);
+    }
+
+    /**
+     * @return bool Whether the installed window has issued a code
+     * @throws LogicException When the installed list's lease is unavailable
+     */
+    public function hasPasses(): bool
+    {
+        return $this->windowHashValues(passes: true)?->isEmptyMap() === false;
+    }
+
+    /**
+     * @param ?Closure(Generator<int, ?int>): void $retire Budget owner for any index that outlives the cursor
+     * @return ProtectedModeAdmission Original rule whose large admission lists are indexed over retained portions
+     */
+    public function admissionPlan(?Closure $retire = null): ProtectedModeAdmission
+    {
+        return new ProtectedModeAdmission($this, $this->_state->circleHashValues(), $retire);
     }
 
     /**
@@ -229,11 +298,29 @@ final class ProtectedModeRuntime extends RtItem
         return [WeakReference::create($this->_state), $this->_state->maintenanceNodesVersion()];
     }
 
+    /** @return array{WeakReference, ?WeakReference} Mounted row and freeze generation identities */
+    public function freezeGenerationBasis(): array
+    {
+        return [WeakReference::create($this->_state), $this->_state->generationValue()?->rootIdentity()];
+    }
+
+    /** @return array{?WeakReference, ?WeakReference, ?int, ?int, ?int, ?WeakReference, ?bool} Current watchdog publication basis */
+    public function watchdogPublicationBasis(): array
+    {
+        return $this->_state->watchdogPublicationBasis();
+    }
+
     /**
      * @return array<string, mixed> Full state row
      */
     public function toArray(): array
     {
         return $this->_state->toArray();
+    }
+
+    /** @return array<string, mixed> Existing freeze-file projection of this row */
+    public function toFreezeFileRow(): array
+    {
+        return $this->_state->toFreezeFileRow();
     }
 }

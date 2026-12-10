@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
+use Closure;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Server\WebSocketServer;
+use WeakReference;
 
 /** Exact local transport and address incarnation found through the server index. */
 final readonly class BrowserDeliveryTarget
@@ -28,5 +30,23 @@ final readonly class BrowserDeliveryTarget
     public function getClient(): ?WebSocketClient
     {
         return $this->server->isCurrentClientTarget($this->slot, $this->client, $this->generation) ? $this->client : null;
+    }
+
+    /**
+     * @param string $sessionTokenHash Original session behind this tab
+     * @return Closure(): bool Exact tab check that can outlive the socket in a parked reassessment
+     */
+    public function sessionGuard(string $sessionTokenHash): Closure
+    {
+        $server = WeakReference::create($this->server);
+        $client = WeakReference::create($this->client);
+        $slot = $this->slot;
+        $generation = $this->generation;
+        return static function () use ($server, $client, $slot, $generation, $sessionTokenHash): bool {
+            $tab = $client->get();
+
+            return $tab !== null && $tab->sessionTokenHash === $sessionTokenHash
+                && $server->get()?->isCurrentClientTarget($slot, $tab, $generation) === true;
+        };
     }
 }

@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\Peer\DTO\PeerWelcomeDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -283,20 +285,21 @@ final class PeerBroadcastEncodingTest extends TestCase
         );
         $toJoining = $this->sentTo($joining);
         $this->assertSame(
-            [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE,
+            [PeerWelcomeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerFreezePartDTO::MESSAGE_TYPE,
                 PeerTopicChangeDTO::MESSAGE_TYPE, PeerTopicSnapshotDTO::MESSAGE_TYPE],
             $this->frameTypesOf($toJoining),
             'The joining peer takes the same membership version after its snapshot',
         );
+        $lines = explode("\n", rtrim($toJoining, "\n"));
+        $frames = array_map(PeerFreezeWireFixture::frame(...), $lines);
         $this->assertSame(
-            [null, PeerTopicName::Membership->value, PeerTopicName::Freeze->value, PeerTopicName::Membership->value,
-                PeerTopicName::SourceInterest->value],
-            array_map(
-                static fn (string $line): ?string => json_decode($line, true)[PeerTopicSnapshotDTO::FIELD_TOPIC] ?? null,
-                explode("\n", rtrim($toJoining, "\n")),
-            ),
+            [PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::Membership, PeerTopicName::SourceInterest],
+            array_column(array_slice($frames, 1), 'topic'),
             'The joining peer receives the freeze snapshot before the new member and the reader interest after it',
         );
+        $this->assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null)), $frames[2]);
+        $this->assertSame($frames[1]->version + 1, $frames[3]->version);
+        $this->assertEquals(PeerDTO::fromWire(trim($toStanding)), $frames[3]);
     }
 
     public function testPortionsSpendUnhandshakedVisitsAndPackOnlyOnceAcrossYields(): void

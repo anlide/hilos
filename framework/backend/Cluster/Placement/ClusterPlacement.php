@@ -9398,6 +9398,16 @@ final class ClusterPlacement implements WorkerPlacement
     }
 
     /**
+     * @internal
+     * @param string $agentId Address named by a frame awaiting admission
+     * @return bool Whether current local placement or removal can affect its next hosted fact
+     */
+    public function hasHostedSnapshotWork(string $agentId): bool
+    {
+        return isset($this->hosted[$agentId]) || isset($this->hostedStops[$agentId]);
+    }
+
+    /**
      * Parks the author's full picture until old worker and local streamed writes have finished.
      *
      * @internal

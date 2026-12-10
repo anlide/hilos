@@ -9,6 +9,7 @@ use Closure;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\Exception\ProtectedModeException;
+use Hilos\Runtime\RtPreparedDraft;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
@@ -39,10 +40,11 @@ interface ProtectedModeExecutor
      * Imports descriptor and rights without starting or replacing a roster walk.
      *
      * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
+     * @param ?RtPreparedDraft $prepared Checked row update and operation, if prepared in portions
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      */
-    public function importLocalFreeze(?LocalFreezeState $target): void;
+    public function importLocalFreeze(?LocalFreezeState $target, ?RtPreparedDraft $prepared = null): void;
 
     /**
      * Runs the numbered daemon/worker DB barrier on this node.
@@ -64,6 +66,7 @@ interface ProtectedModeExecutor
      *                                    freezes itself, recorded for the verification window rather
      *                                    than let through this phase; null on a follower, which has
      *                                    no initiator connection to name
+     * @param ?RtPreparedDraft $prepared Checked row update and operation, if prepared in portions
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -71,6 +74,7 @@ interface ProtectedModeExecutor
     public function enterActivating(
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
+        ?RtPreparedDraft $prepared = null,
     ): void;
 
     /**
@@ -119,10 +123,11 @@ interface ProtectedModeExecutor
      * field. What the operator is told comes once the roster is back, from {@see finishVerifying()},
      * because it takes their tabs onto pages the returning agents answer (HIL-1012).
      *
+     * @param bool $deferCircleAccess Withhold the clustered circle hashes until the roster returns
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterVerifying(): void;
+    public function enterVerifying(bool $deferCircleAccess = false): void;
 
     /**
      * Replays the stopped roster after the caller has installed a phase that permits agent starts.
@@ -137,15 +142,10 @@ interface ProtectedModeExecutor
      * {@see ProtectedModeSwitch::onRosterResumed()} on an ordinary freeze, or immediately after
      * the direct entry's circle photograph: personal frames and page reassessment follow the
      * window frame. The ordinary path waits for resumed agents; the direct path never stops them.
-     */
-    public function finishVerifying(): void;
-
-    /**
-     * Brings newly admitted circle sessions into an already announced full verification window.
      *
-     * @param string $freezeId Generation whose photograph has just been installed
+     * @param ?FreezeWindowNotification $notification One guarded accepted-window notification, or null for legacy delivery
      */
-    public function announceVerifierCircle(string $freezeId): void;
+    public function finishVerifying(?FreezeWindowNotification $notification = null): void;
 
     /**
      * Tells this node's locked-out connections that the verification window now has a code to take.
@@ -191,8 +191,9 @@ interface ProtectedModeExecutor
     /**
      * Relays to the local initiator agent that the cluster has quiesced and its operation may run.
      *
-     * Runs on the initiator's node when the leader's ready frame arrives; the worker bridge that
-     * carries it to the agent lands in a later slice.
+     * Runs on the initiator's node once the ready barrier has closed.
+     *
+     * @param ?string $freezeId Generation certified by the ready barrier
      */
-    public function notifyInitiatorReady(): void;
+    public function notifyInitiatorReady(?string $freezeId = null): void;
 }

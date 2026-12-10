@@ -8,6 +8,7 @@ use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
@@ -15,6 +16,7 @@ use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
@@ -66,17 +68,28 @@ final class PeerConnectionsTopicTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
 
-        $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
+        $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerFreezePartDTO
+                || ($frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Membership)));
+        self::assertCount(5, $frames);
+        self::assertInstanceOf(PeerFreezePartDTO::class, $frames[1]);
+        self::assertSame(0, $frames[1]->part);
+        $frames[1] = PeerFreezeWireFixture::publication($frames[1], $frames[1]->bytes());
         self::assertSame(
-            [PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::BrowserConnections, PeerTopicName::SourceInterest],
-            array_column($snapshots, 'topic'),
+            [PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::Membership,
+                PeerTopicName::BrowserConnections, PeerTopicName::SourceInterest],
+            array_column($frames, 'topic'),
         );
-        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, $version, new ConnectionsPicture($keys)), $snapshots[2]);
-        $delivery = $snapshots[2]->frameDelivery();
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null)), $frames[1]);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
+        self::assertSame($frames[0]->version + 1, $frames[2]->version);
+        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, $version, new ConnectionsPicture($keys)), $frames[3]);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[4]);
+        $delivery = $frames[3]->frameDelivery();
         self::assertSame(DeliveryClass::State, $delivery->deliveryClass);
         self::assertSame(PeerLane::Control, $delivery->lane);
-        self::assertFalse($snapshots[2]->frameDelivery()->carriesAfter());
+        self::assertFalse($delivery->carriesAfter());
         self::assertNull($this->remote->nodeFor('old'));
         self::assertNull($this->remote->nodeFor('pending'));
         foreach ($keys as $key) {
@@ -125,13 +138,22 @@ final class PeerConnectionsTopicTest extends TestCase
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
         $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
-            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerSignalDTO));
-        self::assertCount(5, $frames);
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerFreezePartDTO
+                || $frame instanceof PeerSignalDTO || ($frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Membership)));
+        self::assertCount(6, $frames);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
         self::assertSame(PeerTopicName::Membership, $frames[0]->topic);
-        self::assertSame(PeerTopicName::Freeze, $frames[1]->topic);
-        self::assertSame(PeerTopicName::BrowserConnections, $frames[2]->topic);
-        self::assertSame(PeerTopicName::SourceInterest, $frames[3]->topic);
-        self::assertEquals($subscription, $frames[4]->signal);
+        self::assertInstanceOf(PeerFreezePartDTO::class, $frames[1]);
+        self::assertSame(0, $frames[1]->part);
+        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null)),
+            PeerFreezeWireFixture::publication($frames[1], $frames[1]->bytes()));
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
+        self::assertSame([PeerTopicName::Membership, $frames[0]->version + 1], [$frames[2]->topic, $frames[2]->version]);
+        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsPicture(['open-tab', $acceptKey])),
+            $frames[3]);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[4]);
+        self::assertSame(PeerTopicName::SourceInterest, $frames[4]->topic);
+        self::assertEquals($subscription, $frames[5]->signal);
     }
 
     public function testTheUnreceivedTailAndChangesBetweenWritersReachTheSameSessionInOrder(): void

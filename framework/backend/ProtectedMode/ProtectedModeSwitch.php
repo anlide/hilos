@@ -7,6 +7,7 @@ namespace Hilos\ProtectedMode;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Random\RandomException;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Hilos\Core\Exception\InvalidArgumentException;
 
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Environment\Exception\EnvException;
@@ -47,6 +48,7 @@ interface ProtectedModeSwitch
      * @throws PeerTransportException When the cluster descriptor has no barrier generation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
      * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
      */
     public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void;
 
@@ -64,6 +66,8 @@ interface ProtectedModeSwitch
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     * @throws EventLoopException When the local work deadline cannot be scheduled
      */
     public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void;
 

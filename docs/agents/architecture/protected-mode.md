@@ -92,9 +92,9 @@ would test a path production does not have.
 An initiator owns the open command (`protected-mode:open` or
 `test:protected-mode:open`) as one cluster-wide instance. Startup refuses that
 command's agent with `NODE` scope or `INDEXED` set, on a cluster and on a single
-node alike. The leader authorizes its later frames by agent type and index;
-replicas or multiple indexed instances would hand that right to more than one
-actor.
+node alike. The leader matches later requests and initiator contributions to
+the recorded agent type and index. Replicas or multiple indexed instances would
+hand that right to more than one actor.
 
 What this obliges a test driver to do (HIL-344): give the driver its own
 initiator agent and ask for the mode through it, rather than poking the daemon
@@ -479,34 +479,28 @@ offer for that generation. The requesting master applies the photograph
 before relaying ready to the worker. Ordinary catch-up retains its phase
 and code admission behavior.
 
-The leader publishes the closed target before sending ready. A remote
-initiator's session must have assigned that target a position. The local
-initiator relay checks the current leader, exact session, term and live
-request. The local slot stays occupied while a received ready waits for its
-own applied fact to match the closed target. If a later decision revokes that
-phase or generation, or local application fails, the initiator's node reports
-uncertainty and releases the slot. This check also applies at the original IPC
-link's RT write turn. The worker photographs the exact applied attempt,
-including an empty photograph, before delivering ready. On a standalone node,
-a failed final active write after the roster stopped settles the waiting enable
-as uncertain and leaves the existing freeze in force. A full refreeze closes a
-barrier without owing another ready.
-
-A release by attempt names both the attempt and generation. The leader checks
-the owner and both identities at admission and again before publication.
-Operator releases can cover an already accepted successor according to the
-freeze topic's release evidence. A successful disable outcome confirms the
-publication of the release. A local application failure is logged and the topic
-continues to drive convergence. Each node reopens when its local work allows.
+The leader publishes the closed target before sending ready. A remote initiator's
+session must have assigned the target's final `peer_freeze_part` position; the full
+part and replay contract is [documented with the transport declaration](transport.md#freeze-part-publications). Ready takes its dependent position on that exact
+session only after the target's last part. The local initiator relay checks the current
+leader, exact session, term and live request. The local slot stays occupied while a
+received ready waits for its own applied fact to match the fully accepted closed target
+behind the local barrier. If a later decision revokes that phase or generation, the
+node releases the local slot. The worker's circle photograph follows the relay,
+including an empty photograph. A full refreeze closes a barrier without owing another
+ready.
 
 ### Applying A Freeze Decision
 
-Both masters and slaves follow the fresh intent of the authority for their
-current term. They keep the latest decision while a local stop, database
-catch-up or roster resume runs. The local DB barrier returns to its own
-attempt. Continuing an attempt checks the exact session, term, target and
-instance of work before it can move the phase or publish an applied fact.
-The physical roster walk reports against its existing epoch.
+Both masters and slaves follow the latest fully accepted logical version of the
+current authority's intent for their term. A peer copy is fresh only after its complete
+snapshot or change passes structural and invariant checks; the part and replay rules
+are [defined by the transport contract](transport.md#freeze-part-publications). A fresh
+version establishes the target, not its local application. Each node keeps the latest
+decision while a local stop, database catch-up or roster resume runs. The local DB
+barrier returns to its own attempt. Continuing an attempt checks the exact session,
+term, target and instance of work before it can move the phase or publish the version
+as applied. The physical roster walk reports against its existing epoch.
 
 A full freeze reaches `active` after a local stop. A late node with a different
 generation warns before applying a closed full target. A stop made during
@@ -518,39 +512,59 @@ the node installs the direct phase after database catch-up and finishes
 returning that roster before reporting the direct window applied. Tab
 notifications still follow the accepted circle photograph.
 
-A verifying intent carries the four hashed rights fields of the slave
-snapshot. A slave can import them on catch-up. A master receives rights
-through the existing pass, admission and circle actions. Pass and admission
-follow the verifying publication in the logical session. A full photograph
-can follow the closed active target. A follower waiting for the local effect
-retains the actions in session order. It spends its local work budget on
-applying the actions and on retiring them after a release, a new generation
-or departure of the authority. It applies the already delivered photograph
-before relaying ready or announcing the returned roster to browsers. A
-photograph installed later brings only newly admitted sessions into the
-window and reassesses their pages. A window can open with code admission
-when no photograph has arrived.
+Each node accumulates window facts for its installed `freezeId` in the freeze
+topic's `windowInput`, even while it has no route to a leader. The initiator's
+node retains its verify and refreeze requests, code hashes, circle photograph
+and latest progress position. A node that admits a browser retains the pair of
+code hash and session hash. The leader reads initiator facts from the current
+placement of the recorded agent, using its local input or the fresh copy on
+the exact authenticated peer session. It reads admission pairs from its own
+input and fresh copies on the exact source sessions. An admission waits for
+the matching code hash to be proved for the window. A later pass over the
+inputs can accept the pair once the code arrives.
 
-In a closed direct target, the initiating follower applies a nonempty
-photograph from its own worker after checking the exact generation. Its
-local row can admit those sessions while it waits for the leader's
-publication. The authoritative window notification still uses the
-leader's evidence. A nonempty photograph in the intent is evidence for the
-generation even on a master. A photograph with zero named verifiers requires
-receipt of the circle frame. A successor applies either proof to its installed
-direct window after any roster resume. A follower can finish from a circle accepted
-before a loss of quorum once it has rechecked the same authority and target.
-The local notification runs once for that generation. A full roster's
-verification notification is due only for the full generation that began
-the resume. On a fresh session the leader sends the proven photograph in the
-addressed circle frame after the current closed target takes its position.
-A resumed session can replay the numbered frame already in its tail. A
-successor without proof keeps the guarded window in place.
+The leader publishes the accepted `window` in the target. On a fresh snapshot
+or on replay, a master or slave applies the same target under the same local
+checks.
+
+An accepted-window reassessment distinguishes freshness from local effect. If the same
+authority and round has published a fresh target in the peer copy, but this node has
+not applied it or its local barrier is still open, the decision is `wait`. Keep the same
+exact tab key, socket generation, session and remaining sends; wake on application or
+revocation rather than polling. After the target's local effect and barrier complete,
+`release` only when a bounded number of lookups, independent of list size, in the
+prepared accepted-window index and local state confirms the initiator, code admission
+and current circle rules. Ordinary progress with the same basis does not restart
+preparation of that right.
+
+Before the first IPC byte or a peer-session position, recheck the right against RT. A
+change of round, tab closure or replacement, or loss of the right revokes an unreleased
+reassessment. Loss of the exact authority also revokes it unless a local 101 independently
+remains valid for that same tab, socket session and installed window. The personal
+browser frame is the one original frame and is never reissued. Emit one send for each
+still-needed peer or worker IPC leg, at most once.
+
+A closed target can carry a photograph with zero named verifiers and no session hashes.
+That photograph proves completion. `null` means the target has no photograph.
+A cold runtime row supplies no photograph evidence.
+
+Full verification waits for the local database barrier and the return of the
+ordinary roster before the opening notification. Direct verification requires
+an installed window and the accepted photograph from the closed target before
+that notification. Each node announces the opening once for the generation.
+Installed circle membership and newly earned session admissions drive the
+addressed tab notifications and subscription reassessments. A second proof
+for a session already admitted leaves its original notification in place.
 
 A repeat of the same installed phase preserves its local accept key and avoids
 another roster walk or window announcement. The descriptor and locally earned
 phase still use the existing RT item action and freeze file. Codes in clear, session
 tokens in clear and local accept keys stay outside the topic.
+
+Refreeze from a full verification window begins a new full generation and
+revokes the previous generation's codes, admissions, photograph and progress
+authority. The new barrier waits for the local stops. A direct window refuses
+refreeze.
 
 An occupied generation lifts only on explicit release evidence. New cluster
 IDs are `f1:<issuer>:<ordinal>`, with one random issuer and increasing
@@ -576,26 +590,25 @@ effect. A deferred write checks the same authority and target again. The
 announcement and `inactive` fact follow the write and any required roster
 completion, and the fact carries the ID that was removed.
 
-The leader observes catch-up on both node roles in portions of at most 32
-items. Discovery of working routes and inherited participants, preparation of
-an expanded roster, the leader's own barrier check, peer and generation
-visits, and diagnostic cleanup all spend this allowance. Canceling an open
-roster expansion revokes its authority immediately. Cleanup releases both
-the partial result and, after its last reader is gone, the original roster
-in portions. A local node report holds the same immutable roster for its
-projection. Packing a report copies the participant list for the wire.
-A replacement proof holds the release evidence accepted at its original
-admission boundary. When completion or revocation drops the last reference,
-the historical version retires through the same diagnostic work budget.
-A surviving copy or publication keeps its retirement registration. Replacing
-the coordinator withdraws its registration and hands its accepted retirement
-work to the peer freeze topic. An ordinary loop detach keeps the owner and
-its queue for rebind. A graceful shutdown closes intake for new freeze
-effects and replacement proofs. Revoking leadership during drain wakes the
-same diagnostic queue, including when it was empty. An active portion or
-queued continuation keeps its place. The drain runs until the accepted
-retirement finishes or the shutdown deadline expires. A failed event loop
-uses terminal disposal.
+The leader's accepted-window and node-side work uses the shared [freeze dispatch
+budget](transport.md#freeze-dispatch-budget). Discovery of working routes and inherited
+participants, preparation of an expanded roster, the leader's own barrier check, peer
+and generation visits, local effects and admission indexes, report packing and
+diagnostic cleanup all spend that same allowance. Canceling an open roster expansion
+revokes its authority immediately. Cleanup releases both the partial result and, after
+its last reader is gone, the original roster through cursors. A local node report holds
+the same immutable roster for its projection; packing advances through participants
+under the shared budget. A replacement proof holds the release evidence accepted at
+its original admission boundary. When completion or revocation drops the last
+reference, the historical version retires through the same diagnostic work budget.
+A surviving copy or publication keeps its retirement registration. Replacing the
+coordinator withdraws its registration and hands its accepted retirement work to the
+peer freeze topic. An ordinary loop detach keeps the owner and its queue for rebind.
+A graceful shutdown closes intake for new freeze effects and replacement proofs.
+Revoking leadership during drain wakes the same diagnostic queue, including when it
+was empty. An active portion or queued continuation keeps its place. The drain runs
+until the accepted retirement finishes or the shutdown deadline expires. A failed event
+loop uses terminal disposal.
 
 An authenticated slave joining an open full barrier is recorded by node ID
 when its session becomes ready. It remains selected if
@@ -662,21 +675,25 @@ a writer of freeze state or database data.
 | `QUIESCE_OVERDUE` | phase `activating` past `HILOS_PROTECTED_MODE_QUIESCE_TIMEOUT`, or a direct `verification_window` on `verifying` past that threshold with follower nodes still pending in the leader's roster; the alert names the nodes that never confirmed |
 | `SILENT` | any other non-inactive phase with no progress mark newer than `HILOS_PROTECTED_MODE_SILENCE_TIMEOUT` — except in a manual-maintenance window (operation `manual_maintenance` entered as `verification_window`), where no operation is behind the door to mark progress |
 
-**The progress mark is written by the operation, not by the framework.** What
-proves life is that the *work* moved, not that a process is up: a restore spawns
-a child and waits for it, so a framework-written "the agent still ticks" mark
-would keep a permanently hung restore invisible forever. The initiator calls
-`AbstractAgent::reportProtectedModeProgress()` when something of its own advanced
-— a new restore phase, output read from the child — and that refreshes
-`progressAt` on the freeze row, stamped by the master that owns the row. It is
-not sent to peer nodes; the existing Maintenance subscription projects it to
-the browser as ISO-8601 UTC for display. That display does not feed watchdog
-arithmetic, so a skewed clock elsewhere cannot move the judgment. This is also
-the answer to "fast restore versus long migration": an operation
-that is still running says so, so its *length* stops being a parameter and no
-per-operation timeouts exist. An initiator that marks no progress raises a false
-alarm on an honest long operation — the accepted direction of the error, because
-the alarm is a message and not an action.
+The initiator calls `AbstractAgent::reportProtectedModeProgress()` when the
+operation advances, for example on a new restore phase or output from its
+child. On a single node the master stamps `progressAt` on the freeze row.
+On a cluster the source keeps its latest progress sequence for the generation.
+The leader publishes the highest proved sequence for each source node and
+process start in `progressSeen`. These positions survive catch-up and allow a
+successor to recognize facts it already has proof of.
+
+The watchdog's clock is local to the node judging the freeze. The leader
+assigns a `progressEpoch` to the exact working path for its term, generation
+and current initiator placement. The source worker reads that epoch from RT
+and sends it with the progress report. The RT field is transient and the freeze
+file omits it. A change of authority, placement, session or writer, or loss of
+the working path, revokes the epoch. Replay and snapshot catch-up can establish
+positions without extending the silence deadline. A new fact under the current
+epoch on the still-working path stamps the leader's local `progressAt` once.
+The Maintenance subscription uses that time for display. A successor keeps
+the proven window rights and positions, assigns its own epoch, and has the
+ordinary silence allowance from when its watchdog first observes the freeze.
 
 **The alarm is a condition, not an event.** First mail on detection, a reminder
 every `HILOS_PROTECTED_MODE_ALERT_INTERVAL` while the phase is not inactive, and
@@ -862,9 +879,10 @@ automatically, the human path out has to actually work.
   A stop or window already installed remains a local fact. A stored
   generation and an unreturned callback supply no such fact. A recovered
   closure owes ready only for a live, authorized enable request. The
-  successor republishes explicit releases it previously accepted, under
-  its new term. An occupied node stays closed when that evidence is missing,
-  including after a complete loss of the topic's live memory.
+  successor republishes the proven target under the new term, including its
+  rights and progress positions and the explicit releases accepted earlier.
+  An occupied node stays closed when that evidence is missing, including
+  after a complete loss of the topic's live memory.
 - **Barrier generation.** The descriptor carries the same string as the RT row
   and existing version-2 freeze file. Both cluster entry modes use one
   process issuer and sequence, including refreezes. Moving to verification
@@ -873,12 +891,13 @@ automatically, the human path out has to actually work.
   through its runtime action and persist it, without replaying a physical
   effect. A missing ID on another node cannot be matched to that local ID.
 
-- **Initiator moves.** The leader checks the initiator agent type and index in
-  disable, verify, progress, pass, circle, and refreeze frames, not the sending
-  node. It locates the agent for `ready` through the same placement lookup used
-  by signal routing: local delivery, a peer frame to the current node, or a
-  warning when placement is unknown. There is no retry or fallback to the entry
-  node. A refused enable still answers the requesting node. An agent that moves
+- **Initiator moves.** The leader checks the recorded agent type and index for
+  disable. It uses that identity and current placement to find the source of
+  initiator contributions. It locates the agent for `ready` through the same
+  placement lookup used by signal routing, with local delivery, a peer frame
+  to the current node, or a warning when placement is unknown. There is no
+  retry or fallback to the entry node. A refused enable still answers the
+  requesting node. An agent that moves
   during the verification window may enable again and begin a new quiesce round.
   The row keeps the original node as history, never as the authorization or
   delivery address.
@@ -909,15 +928,15 @@ behind it holds no admitted pass (`admittedSessionTokenHashes`, matched by
 the last three failing serves that connection the real application, and there is
 no fourth way in.
 
-**On a cluster every participating node's row says the same about a browser (HIL-1305).**
-The browser's own master decides its 101 welcome; the node holding its page
-agent decides the subscription, so their rows must agree. The operator session
-hash travels with the freeze descriptor in the intent. A returning slave can
-import that descriptor and the existing rights through its freeze topic copy. A code admission travels from the 101 node to the
-leader and then every linked peer in `peer_protected_mode_admit`; each receiver
-checks that the verification window is open and the code was minted in it. The
-accept key stays on the node of its socket. If no leader is known, an admission
-remains on the 101 node and is logged.
+The browser's own master decides its 101 welcome, and the node holding its page
+agent decides the subscription. Both check their locally applied row. The
+operator session hash travels with the freeze descriptor in the leader's
+intent. The accept key stays on the node of its socket. When the 101 node
+matches a code on its verifying row, it retains the admission for that
+generation and admits the local session. The leader can incorporate that
+pair once the code hash is in the accepted window. Other nodes apply the
+result through the same freeze target on either node role. See
+[Applying A Freeze Decision](#applying-a-freeze-decision).
 
 **The third door opens on a photograph rather than on a presentation
 (HIL-643).** The other two are earned at the door — the initiator by having
@@ -975,17 +994,13 @@ A repeat for the same generation reuses the photograph already queued or
 accepted. The master's live RT row records acceptance together with the
 count and hashes. The version 2 freeze file carries no live acceptance bit.
 
-The initiator's node offers the saved photograph on
-`peer_protected_mode_circle`. The current leader checks the full closed
-target, the initiator's placement and the exact source session. It writes
-its own row and relays the same generation to the current publication
-cohort. Each follower checks the authority on its exact session and applies
-the photograph to its matching local round. During a break the source keeps
-its accepted photograph and nodes without it can admit by code. A live
-source can offer the same saved photograph when the current leader and
-local application confirm that generation again. A continuing session can
-replay its numbered frame. A fresh master that missed the full publication
-can still catch up to the phase and its code window.
+The initiator's node retains the photograph in its freeze topic's window input.
+The current leader checks the full closed target, placement and exact source
+session. The accepted photograph travels with the target in its multipart
+freeze version. A follower applies it after accepting the complete publication
+for its current authority and matching the local generation. A fresh snapshot
+carries the same accepted evidence, including a photograph with no names or
+sessions. The source retains its contribution during a link cut.
 
 `WorkerManager::handleProtectedModeOutcome()` consumes the successful request
 on the original live initiator. For a newly ready attempt it queues the
@@ -1062,11 +1077,11 @@ machine they had not logged in on, anyone at all after a restore whose archive
 does not know them. The code is the emergency entrance, and an emergency entrance
 that answers to a list is not one.
 
-**The record is idempotent, and the frame is not.** `admitSession()` refuses to
-add a hash it already carries, so a browser is one entry however many of its tabs
-present the code. Whether this presentation was a *crossing* is asked separately,
-by the executor, before the write: `DaemonProtectedModeExecutor::admitVerifier()`
-reads `admits()` first, and only a false there earns the announcement below.
+`admitSession()` keeps one entry per session hash however many of its tabs
+present the code. The local admission path checks the row before writing so
+the addressed notification follows the crossing into the window. In a cluster
+the reconciliation also checks whether the initiator or circle already let
+that session in.
 
 **The initiator is recognized by two halves because one of them does not survive
 a reload.** The accept key names the socket that asked for the freeze and dies
@@ -1133,11 +1148,11 @@ its tabs go to the same stub as everyone's. The verification window is the one c
 excludes, and it excludes in order to say the opposite: `enterVerifying()`
 broadcasts the stub to everyone still outside, and `finishVerifying()` then
 addresses the initiator's session on its own (see below). Direct entry writes
-`verifying` and sends ready without a roster walk. Once the worker's circle
-frame arrives, `finishVerifying()` first sends the window frame to connections
-the row still locks out, then sends the personal frames. A repeated direct
-enable may cause another worker photograph, but the master ignores it and does
-not send another set of frames. `announcePassIssued()`
+`verifying` and sends ready without a roster walk. Once the direct window and
+its photograph are installed, `finishVerifying()` first sends the window frame
+to connections the row still locks out, then the personal frames follow. A
+repeat ready can queue another photograph, and the installed generation keeps
+its original opening notification. `announcePassIssued()`
 spares nobody by argument, because its frame is the one whose verdict is meant
 for the held alone: it goes to every connection the row still locks out, and to
 nobody else. An exclusion would have to list everybody the window has let in —
@@ -1156,28 +1171,17 @@ rest of the window. On the crossing each master sends its own connections of the
 admitted session one addressed `WS_USER` frame each: `active: false` with
 `acceptsPass: true`. The second bit is load-bearing — the client calls the mode
 over only when both are false, and a frame without it would reload the tab out
-of the window instead of into it. The same crossing, in
-`DaemonProtectedModeExecutor::admitVerifier()`, then has the session's open
+of the window instead of into it. The same crossing has the session's open
 pages answered again (see below, HIL-912).
 
-**The operator and the circle are carried back in the same way, and by the same
-delivery (HIL-718, HIL-912).** After the ordinary roster is back, or immediately
-after the direct window's photograph, `finishVerifying()` sends a
-frame addressed to the initiator's session and to every session of the circle
-photographed at the freeze: `active: false` with `acceptsPass: true`, `passIssued`
-read off the row because a pass can be minted while the roster comes back. The
-set is keyed by the hash, so an operator who is a member of their own circle is
-told once, and each session is tried alone, so one failure does not cost the
-others their window. Two things about this frame in particular. It is a second
-frame rather than the broadcast sent without its exclusion, because a personal
-frame racing the general one would arrive in either order, and losing that race
-would leave the operator on the stub in a system that is running again. The
-circle is not excluded from that broadcast at all: it went out with the phase,
-before the roster, so the personal frame lands after it and a circle tab holds
-the stub only for the gap between the two. And when the freeze recognized no
-session and photographed no circle — a CLI restore, or a browser whose session
-the agent could not read — no frame is sent at all, there being nothing to
-address it to.
+After the full roster returns or the direct window's photograph is installed,
+`finishVerifying()` addresses the initiator's session. Circle members receive
+their addressed frames when the node installs the accepted photograph and can
+serve that window. These personal frames carry `active: false` and
+`acceptsPass: true`, and read `passIssued` from the row because a code can be
+minted while the roster comes back. The personal frames follow the general
+window frame and use session hashes, so an operator in their own circle is
+told once. Each session is tried independently.
 
 **Leaving the stub is not the whole way back, so the pages are answered again
 (HIL-911, HIL-912).** Those tabs come out onto the pages they already had,
@@ -1512,15 +1516,12 @@ installed their windows. The agent-start gate stays open. While a selected
 peer is pending, the watchdog can report `QUIESCE_OVERDUE` even though the row
 already says `verifying`.
 
-The ready leads to one circle photograph, including when nobody is named.
+The ready relay queues the circle photograph, including when nobody is named.
 A node reports its installed direct window to the barrier as soon as the
-window is in place. It notifies tabs and reassesses their pages once it has
-the photograph. The leader sends the accepted `circle` frame to each session
-after its closed target takes a position, including on fresh sessions. A
-replacement writer continues that session's delivery. A slave can also finish
-from a nonempty photograph already carried in its window snapshot. An empty
-snapshot by itself leaves the node waiting for the frame. The existing pass
-and admission actions still reach linked peers.
+window is in place. It finishes opening for tabs and reassesses their pages
+once the closed target supplies the accepted photograph. Fresh snapshots and
+replay can restore that target and its accepted codes and admissions on
+masters and slaves alike.
 
 A retry of the same direct enable attempt can use its closed barrier in the
 current term or one recovered from the original fixed selection. A new attempt
@@ -1529,7 +1530,6 @@ evidence. A direct window clears its rights and file on lift and has no
 ordinary roster to resume.
 
 A late master or slave catches up from its leader's fresh freeze topic.
-A node opening an occupied window uses the permissions for its role.
 An old freeze file stays in force until the node can match its generation to
 explicit release evidence or reconcile it with a current target from the same
 round. The restart rules above still apply to the stored row.
@@ -1647,8 +1647,10 @@ The read source runs in [PeerServer](../../../framework/backend/Cluster/Peer/Pee
 after that server's link and consensus pass, independently of protected-mode
 agents and page subscribers. Each node, including a slave, reports its own
 actual RT phase; absent local RT state is `null`. The full diagnostic snapshot
-is broadcast with the existing `broadcastToMasters()` path when it changes,
-when the working link set changes, and every five seconds. The
+goes to every working master when it changes, when the working link set changes,
+and every five seconds. The native writer resumes the same unnumbered JSON line
+across dispatches. It shares the prepared roster when only the pending set changes
+and reuses the whole encoded report for heartbeats. The
 `peer_protected_mode_node_report` frame's
 [PeerProtectedModeNodeReportDTO](../../../framework/backend/Cluster/Peer/DTO/PeerProtectedModeNodeReportDTO.php)
 has required nullable `phase`, `term`, `quiesceNodeIds`, `pendingNodeIds`, and

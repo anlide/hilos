@@ -11,6 +11,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Throwable;
 use WeakMap;
@@ -42,11 +43,19 @@ final class PeerRequestReply
      * @param Closure(PeerRequestOutcome, ?Closure(): bool=): void $send Delivers to the original session while it lives
      * @param ?WeakMap<self, Closure(): void> $deferredReplies Withdrawals owned by the admitting session
      * @param ?int $deadlineAtMs UTC deadline of the received request
+     * @param ?Closure(): int $nowMs Recipient's clock when supplied by the admitting transport
      */
     public function __construct(
         Closure $send, private readonly ?WeakMap $deferredReplies = null, public readonly ?int $deadlineAtMs = null,
+        private readonly ?Closure $nowMs = null,
     ) {
         $this->send = $send;
+    }
+
+    /** @return int Current UTC milliseconds on the request recipient */
+    public function nowMs(): int
+    {
+        return $this->nowMs === null ? TimeHelper::nowMs() : ($this->nowMs)();
     }
 
     /**
@@ -159,7 +168,7 @@ final class PeerRequestReply
         $this->answer($outcome);
     }
 
-    /** The request reached its deadline before the handler started. */
+    /** The request reached its deadline before its first effect. */
     public function expired(): void
     {
         $this->answer(new PeerRequestOutcome(DeliveryOutcome::Expired));

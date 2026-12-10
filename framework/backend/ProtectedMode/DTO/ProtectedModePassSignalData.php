@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode\DTO;
 
-use Hilos\BaseDTO;
-use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 
@@ -18,9 +17,9 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
  * ({@see ProtectedModeRuntime::$passHashes}).
  *
  * It carries and authorizes by the same identity as {@see ProtectedModeVerifySignalData}
- * ({@see ClusterProtectedMode::onPass()} for the clustered half).
+ * ({@see ClusterProtectedMode::acceptWindowContribution()} for the clustered half).
  */
-final class ProtectedModePassSignalData extends BaseDTO implements SignalDataInterface
+final class ProtectedModePassSignalData extends ProtectedModeWindowSignalData
 {
     /** Payload key: the agent type minting the pass. */
     public const string initiatorAgentType = 'initiatorAgentType';
@@ -35,12 +34,17 @@ final class ProtectedModePassSignalData extends BaseDTO implements SignalDataInt
      * @param string $initiatorAgentType Agent type minting the pass
      * @param ?int $initiatorAgentIndex Agent index, or null for a singleton agent
      * @param string $passHash SHA-256 of the minted pass
+     * @param ?string $freezeId Observed generation, if present
+     * @param ?int $deadlineAtMs Earlier deadline of the caller, if supplied
      */
     public function __construct(
-        public readonly string $initiatorAgentType,
-        public readonly ?int $initiatorAgentIndex,
+        string $initiatorAgentType,
+        ?int $initiatorAgentIndex,
         public readonly string $passHash,
+        ?string $freezeId = null,
+        ?int $deadlineAtMs = null,
     ) {
+        parent::__construct($initiatorAgentType, $initiatorAgentIndex, $freezeId, $deadlineAtMs);
     }
 
     /**
@@ -52,12 +56,14 @@ final class ProtectedModePassSignalData extends BaseDTO implements SignalDataInt
             self::initiatorAgentType => $this->initiatorAgentType,
             self::initiatorAgentIndex => $this->initiatorAgentIndex,
             self::passHash => $this->passHash,
+            self::freezeId => $this->freezeId,
         ];
     }
 
     /**
      * @param array<string, mixed> $data Source data
      * @return static DTO instance
+     * @throws InvalidFormatException When a generation field is not a string
      */
     public static function fromArray(array $data): static
     {
@@ -67,6 +73,7 @@ final class ProtectedModePassSignalData extends BaseDTO implements SignalDataInt
             initiatorAgentType: (string)$data[self::initiatorAgentType],
             initiatorAgentIndex: $agentIndex === null ? null : (int)$agentIndex,
             passHash: (string)$data[self::passHash],
+            freezeId: self::optionalString($data, self::freezeId),
         );
     }
 }

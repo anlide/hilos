@@ -85,6 +85,22 @@ final class DeliveryFrame
     }
 
     /**
+     * @internal The budgeted protected-mode encoder already owns the same typed payload.
+     * @param string $json Fully prepared application frame
+     * @param array<string, string|bool|null> $state Scalar protected-mode fields from the prepared envelope
+     * @return self Prepared ordinary control frame with its known envelope
+     */
+    public static function fromPreparedProtectedMode(string $json, array $state): self
+    {
+        $envelope = (object)[
+            SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::PROTECTED_MODE,
+            SignalPayloadConstants::FIELD_DATA => (object)$state,
+        ];
+
+        return new self($json, $envelope, false, false, null);
+    }
+
+    /**
      * @param string $scope Socket-local scope of a terminal page answer
      * @param ?PageRerouteRefusalSource $reroute Original registration when a synthetic subscribe is refused
      * @return self Prepared text with the scope admitted by the socket

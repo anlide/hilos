@@ -33,6 +33,15 @@ final class PeerSessionRange
         return $this->frame === null;
     }
 
+    /**
+     * @param ?PeerSession $session Session while this link owns the writer
+     * @return ?int Complete wire size of freeze work at the next position in this reservation
+     */
+    public function nextFreezeWireBytes(?PeerSession $session): ?int
+    {
+        return $this->frame === null ? $session?->nextFreezeWireBytes($this->through, $this->acknowledged) : null;
+    }
+
     /** @param PeerSessionEnvelope $frame Next numbered frame handed to this writer */
     public function begin(PeerSessionEnvelope $frame): void
     {

@@ -13,7 +13,10 @@ use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Socket\Client\AbstractClient;
+use PHPUnit\Framework\Assert;
 use ReflectionMethod;
+use ReflectionProperty;
 use Socket;
 use Hilos\Socket\DeliveryClass;
 
@@ -35,13 +38,29 @@ final class PeerTestSession
         $bytes = '';
         do {
             $link->write();
-            $read = socket_read($far, 65536);
-            if ($read === false || $read === '') {
-                break;
+            $before = strlen($bytes);
+            while (($read = socket_read($far, 65536)) !== false && $read !== '') {
+                $bytes .= $read;
             }
-            $bytes .= $read;
-        } while ($link->hasPendingWrite() || strlen($read) === 65536);
+        } while (strlen($bytes) !== $before && $link->hasPendingWrite());
         return $bytes;
+    }
+
+    /**
+     * Run the same buffered continuations a ready reader would receive from its loop.
+     *
+     * @param PeerLink $link Reader whose socket just received a complete relay batch
+     */
+    public static function readAvailable(PeerLink $link): void
+    {
+        $continuation = new ReflectionProperty(AbstractClient::class, 'readBufferReady');
+        for ($turn = 0; $turn < 64; ++$turn) {
+            $link->read();
+            if (!$continuation->getValue($link)) {
+                return;
+            }
+        }
+        Assert::fail('The relayed input must finish its buffered parser work');
     }
 
     /**

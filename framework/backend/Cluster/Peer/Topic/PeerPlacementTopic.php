@@ -34,6 +34,7 @@ final class PeerPlacementTopic
      * @param ?Closure(): void $beforeFirstSnapshot Captures recovery before reading the session's first version
      * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind local worker writes
      * @param ?Closure(PeerNodeSession): bool $needsStopCover Whether the observer owes exact Stop checks for a new snapshot
+     * @param ?Closure(string): bool $hasHostedWork Address with local work relevant to the next hosted snapshot
      * @throws PeerTransportException When the topic does not support live recovery
      */
     public function __construct(
@@ -46,6 +47,7 @@ final class PeerPlacementTopic
         private readonly ?Closure $beforeFirstSnapshot = null,
         private readonly ?Closure $snapshotBarrier = null,
         public readonly ?Closure $needsStopCover = null,
+        private readonly ?Closure $hasHostedWork = null,
     ) {
         if (!$name->supportsResync()) {
             throw new PeerTransportException("Peer topic {$name->value} does not support resync");
@@ -146,6 +148,20 @@ final class PeerPlacementTopic
     public function pendingVersion(string $key): int
     {
         return $this->pendingVersions[$key] ?? 0;
+    }
+
+    /**
+     * A callback-owned picture has no indexed basis until its snapshot is selected.
+     *
+     * @param string $key Agent address used by the peer order group
+     * @return bool Whether a snapshot yet to be selected may cover that address
+     */
+    public function mayCoverHostedAddress(string $key): bool
+    {
+        $picture = $this->publisher->storedPicture();
+        return !$picture instanceof HostedAgentsPicture || isset($picture->entriesByOrderKey()[$key])
+            || isset($picture->failuresByAddress()[$key]) || isset($this->pendingVersions[$key])
+            || ($this->hasHostedWork?->__invoke($key) ?? false);
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Utils;
 
 use Hilos\Log\AgentLogStream;
+use Hilos\Log\PreparedAgentErrorLine;
 use Hilos\Utils\Helpers\TimeHelper;
 
 /**
@@ -406,6 +407,39 @@ class Logger
     public static function logAgentError(string $agentId, string $message): void
     {
         self::logAgent($agentId, self::LEVEL_ERROR, $message, true);
+    }
+
+    /**
+     * @internal Resolve the ordinary agent-error envelope and output for a portioned caller.
+     * @param string $agentId Agent ID
+     * @return PreparedAgentErrorLine Empty draft for this destination
+     */
+    public static function prepareAgentErrorLine(string $agentId): PreparedAgentErrorLine
+    {
+        if (self::$logFile !== null) {
+            $path = AgentLogStream::pathFor(dirname(self::$logFile), $agentId, errorStream: true);
+            return new PreparedAgentErrorLine(['[', null, '] '], "\n", static function (string $line) use ($path): void {
+                if (!self::isBelowWriteLevel(self::LEVEL_ERROR)) {
+                    AgentLogStream::appendPrepared($path, $line);
+                }
+            });
+        }
+
+        $pipe = [self::AGENT_LOG_MARKER, $agentId, self::AGENT_LOG_FIELD_SEPARATOR, self::LEVEL_ERROR, self::AGENT_LOG_FIELD_SEPARATOR];
+        if (self::$errorLogFile !== null) {
+            $path = self::$errorLogFile;
+            return new PreparedAgentErrorLine(['[', null, '] ', ...$pipe, '[', null, '] '], "\n", static function (string $line) use ($path): void {
+                if (!self::isBelowWriteLevel(self::LEVEL_ERROR)) {
+                    file_put_contents($path, $line, FILE_APPEND | LOCK_EX);
+                }
+            });
+        }
+
+        return new PreparedAgentErrorLine([...$pipe, '[', null, '] '], '', static function (string $line): void {
+            if (!self::isBelowWriteLevel(self::LEVEL_ERROR)) {
+                error_log($line);
+            }
+        });
     }
 
     /**

@@ -138,6 +138,9 @@ final class PeerPlacementTopicSession
     public function subscribe(): void
     {
         if (!$this->subscribed && !$this->closed) {
+            if ($this->topic->name === PeerTopicName::HostedAgents) {
+                $this->owedSnapshot ??= ++$this->lastSnapshot;
+            }
             $this->afterSnapshotBarrier(function (): void {
                 $this->subscribed = true;
                 $this->topic->subscribe($this->held);
@@ -415,20 +418,19 @@ final class PeerPlacementTopicSession
      * @param list<string> $keys Addresses named by the following frame
      * @param array{int, int} $position Fact version and snapshot turn owed before this frame was offered
      * @param Closure(): void $write Completes the control turn at release
-     * @param bool $placementTurn Whether the parked turn also orders subsequent placement frames
-     * @param bool $followsPlacementTurn Whether this frame follows a parked placement turn
+     * @param bool $placement Whether the frame joins the shared placement order
      * @param ?Closure(): void $unwritten Reports an application frame whose session ended before numbering
      * @throws Throwable When an immediately runnable turn fails
      */
     public function writeAfterPublication(
-        array $keys, array $position, Closure $write, bool $placementTurn, bool $followsPlacementTurn, ?Closure $unwritten = null,
+        array $keys, array $position, Closure $write, bool $placement, ?Closure $unwritten = null,
     ): void
     {
         if ($this->closed) {
             return;
         }
         [$through, $snapshot] = $position;
-        $predecessor = $followsPlacementTurn && $this->dependentPlacement !== null;
+        $predecessor = $placement && $this->dependentPlacement !== null;
         if ($predecessor) {
             $through = max($through, $this->dependentPlacement[0]);
             $snapshot = max($snapshot, $this->dependentPlacement[1]);
@@ -439,19 +441,42 @@ final class PeerPlacementTopicSession
             $through = max($through, $preceding[0] ?? 0);
             $snapshot = max($snapshot, $preceding[1] ?? 0);
         }
-        if (!$predecessor && $through <= $this->positionedVersion && $snapshot <= $this->positionedSnapshot) {
-            $write();
-            return;
-        }
         $ordinal = ++$this->lastDependent;
         foreach ($keys as $key) {
             $this->dependentThrough[$key] = [$through, $snapshot, $ordinal];
         }
-        if ($placementTurn) {
+        if ($placement) {
             $this->dependentPlacement = [$through, $snapshot, $ordinal];
+        }
+        if (!$predecessor && $through <= $this->positionedVersion && $snapshot <= $this->positionedSnapshot) {
+            $this->releaseDependent($write, $keys, $ordinal);
+            return;
         }
         $this->dependents->insert([$write, $keys, $ordinal, $unwritten], [-$through, -$snapshot, -$ordinal]);
         $this->wake();
+    }
+
+    /**
+     * @param Closure(): void $write The exact admission owning these keys until it returns
+     * @param list<string> $keys Addresses held by the admission
+     * @param int $ordinal The identity of this offer, including while its callback runs
+     * @throws Throwable When the admission fails
+     */
+    private function releaseDependent(Closure $write, array $keys, int $ordinal): void
+    {
+        try {
+            $write();
+        } finally {
+            foreach ($keys as $key) {
+                if (($this->dependentThrough[$key][2] ?? null) === $ordinal) {
+                    unset($this->dependentThrough[$key]);
+                }
+            }
+            if (($this->dependentPlacement[2] ?? null) === $ordinal) {
+                $this->dependentPlacement = null;
+            }
+            $this->wake();
+        }
     }
 
     /** Cancels both directions before reporting a fresh copy's withdrawal. */
@@ -516,16 +541,21 @@ final class PeerPlacementTopicSession
      */
     private function requiredSnapshot(string $key): int
     {
-        if (!$this->subscribed || $this->topic->name !== PeerTopicName::HostedAgents) {
+        if ($this->topic->name !== PeerTopicName::HostedAgents) {
             return 0;
         }
         $known = isset($this->knownAgents[$key]) || isset($this->knownFailures[$key])
             || isset($this->refusedSnapshotAgents[$key]) || isset($this->refusedSnapshotFailures[$key]);
         $sending = isset($this->snapshotAgents[$key]) || isset($this->snapshotFailures[$key]) || isset($this->sendingKeys[$key]);
-        if ($this->owedSnapshot !== null && ($known || $sending || isset($this->owedKeys[$key]) || isset($this->pendingKeys[$key]))) {
+        if ($this->owedSnapshot !== null && ($known || $sending || isset($this->owedKeys[$key]) || isset($this->pendingKeys[$key])
+            || $this->topic->mayCoverHostedAddress($key))) {
             return $this->owedSnapshot;
         }
-        return $this->preparingSnapshot || $known || $sending ? ($this->sendingSnapshot ?? 0) : 0;
+        if ($this->sendingSnapshot === null) {
+            return 0;
+        }
+        return $known || $sending || ($this->preparingSnapshot && $this->sendingSnapshotVersion === null
+            && $this->topic->mayCoverHostedAddress($key)) ? $this->sendingSnapshot : 0;
     }
 
     /** Reserves the exact session's next snapshot before another caller can offer a control frame. */
@@ -658,15 +688,7 @@ final class PeerPlacementTopicSession
             for ($left = self::DEPENDENT_TURNS_PER_PASS; !$this->closed && $left > 0 && $this->hasReadyDependent(); --$left) {
                 $this->dependents->setExtractFlags(SplPriorityQueue::EXTR_DATA);
                 [$write, $keys, $ordinal] = $this->dependents->extract();
-                foreach ($keys as $key) {
-                    if ($this->dependentThrough[$key][2] === $ordinal) {
-                        unset($this->dependentThrough[$key]);
-                    }
-                }
-                if (($this->dependentPlacement[2] ?? null) === $ordinal) {
-                    $this->dependentPlacement = null;
-                }
-                $write();
+                $this->releaseDependent($write, $keys, $ordinal);
             }
             if (!$this->closed && $this->sendReady) {
                 if (!$this->snapshotOwed) {
@@ -717,8 +739,10 @@ final class PeerPlacementTopicSession
             }
             $frame ??= $this->topic->snapshot();
             $this->sendingSnapshotVersion = $frame->version;
-            $this->snapshotAgents = $this->topic->snapshotKeys($this->held, $frame);
+            // The snapshot binding can reenter admission while choosing its address index.
+            $this->snapshotAgents = $frame->picture instanceof HostedAgentsPicture ? $frame->picture->entriesByOrderKey() : [];
             $this->snapshotFailures = $frame->picture instanceof HostedAgentsPicture ? $frame->picture->failuresByAddress() : [];
+            $this->snapshotAgents = $this->topic->snapshotKeys($this->held, $frame);
             $json ??= $frame->toJson();
         } catch (Throwable $failure) {
             if (!$this->closed) {

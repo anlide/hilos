@@ -16,21 +16,30 @@ final class FreezeApplied extends FreezePayload
     public const string FIELD_PHASE = FreezeTarget::FIELD_PHASE;
     public const string FIELD_BARRIER_READY = 'barrierReady';
 
+    public readonly string $freezeId;
+
     /**
-     * @param string $freezeId Generation installed locally, or lifted when inactive
+     * @param string|FreezeScannedText $freezeId Generation installed locally, or lifted when inactive
      * @param string $phase Phase actually reached locally
      * @param bool $barrierReady Whether the full stop or the direct window has taken effect locally
      * @throws PeerTransportException When the generation or phase is invalid, or inactive is marked ready
      */
     public function __construct(
-        public readonly string $freezeId,
+        string|FreezeScannedText $freezeId,
         public readonly string $phase,
         public readonly bool $barrierReady,
     ) {
         $inactive = $phase === ProtectedModeRuntime::PHASE_INACTIVE;
-        if (trim($freezeId) === '' || (!$inactive && !in_array($phase, FreezeTarget::PHASES, true)) || ($inactive && $barrierReady)) {
+        $generation = FreezeScannedText::nonBlank($freezeId);
+        if ($generation === null || (!$inactive && !in_array($phase, FreezeTarget::PHASES, true)) || ($inactive && $barrierReady)) {
             throw new PeerTransportException('Freeze applied requires a generation and a valid phase and readiness combination');
         }
+        $this->freezeId = $generation;
+    }
+
+    public function __destruct()
+    {
+        FreezePayloadRetirement::releaseLongText($this, $this->freezeId);
     }
 
     /** @return array<string, mixed> Local fact on the wire */

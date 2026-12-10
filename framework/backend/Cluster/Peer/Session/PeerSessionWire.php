@@ -144,6 +144,18 @@ final class PeerSessionWire
      */
     public static function envelopeOf(array $data, string $line): ?PeerSessionEnvelope
     {
+        $positions = self::positionsOf($data);
+        return $positions === null ? null : PeerSessionEnvelope::numbered($positions[0], $positions[1], $line);
+    }
+
+    /**
+     * @internal
+     * @param array<string, mixed> $data Decoded peer frame
+     * @return ?array{int, int} Numbered position and its reverse receipt
+     * @throws PeerTransportException When a numbered frame has a missing or malformed position
+     */
+    public static function positionsOf(array $data): ?array
+    {
         if (!array_key_exists(self::FIELD_SEQUENCE, $data)) {
             return null;
         }
@@ -154,7 +166,7 @@ final class PeerSessionWire
             throw new PeerTransportException('Numbered peer frame requires integer positions seq >= 1 and ack >= 0');
         }
 
-        return PeerSessionEnvelope::numbered($sequence, $acknowledged, $line);
+        return [$sequence, $acknowledged];
     }
 
     /**

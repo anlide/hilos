@@ -13,6 +13,8 @@ use Hilos\Auth\Throttle\ThrottleIdentity;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Peer\Topic\FreezeJsonWriter;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
@@ -35,6 +37,7 @@ use Hilos\Core\Daemon\PageConnectionIdentity;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Core\Daemon\ProtectedModeAdmissionRecorder;
+use Hilos\Core\Daemon\ProtectedModeWelcomeWorkProvider;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -54,6 +57,7 @@ use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
 use Hilos\ProtectedMode\ProtectedModeStubCopy;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Exception\RtBaseException;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\View\Item\HilosSessionRotation;
 use Hilos\Runtime\View\Context\RtContext;
@@ -105,6 +109,8 @@ use Hilos\Utils\Logger;
 use Hilos\Core\Exception\InvalidStateException;
 use Hilos\Core\Exception\UnsupportedOperationException;
 use Hilos\Environment\Exception\EnvException;
+use JsonException;
+use LogicException as NativeLogicException;
 use Random\RandomException;
 use SplQueue;
 use WeakReference;
@@ -251,6 +257,15 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     private ?ProtectedModeAdmissionRecorder $protectedModeAdmissionRecorder = null;
 
+    /** Whether the parsed upgrade is waiting for its local verdict or first frame. */
+    private bool $waitingForWelcome = false;
+
+    /** @var ?Closure(): void Next step authorized for this socket's parsed upgrade */
+    private ?Closure $pendingWelcome = null;
+
+    /** @var ?Closure(): void Cancellation wake for a welcome waiting on local RT room */
+    private ?Closure $cancelPendingWelcome = null;
+
     /**
      * @var list<string> Accept keys a spent rotation left to drop, held until this
      * connection's own outbound buffer empties ({@see spendRotation()}); empty at every
@@ -298,6 +313,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** Exact peer return authority of a synthetic subscribe for the same socket opening. */
     private ?PageReturnAdmission $syntheticPageReturnAdmission = null;
+
+    /** The first Maintenance subscribe from this opening that can still be unnumbered. */
+    private ?PageReturnAdmission $windowSubscribeReturn = null;
 
     /** The accepted control may outlive its retired page token until a new request or leave. */
     private ?string $recoveryPage = null;
@@ -446,6 +464,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     public function detachEventLoop(): void
     {
         ++$this->socketWorkGeneration;
+        $this->waitingForWelcome = false;
+        $this->pendingWelcome = null;
+        $this->cancelPendingWelcome?->__invoke();
+        $this->cancelPendingWelcome = null;
         $this->socketWorkTimer?->close();
         $this->socketWorkTimer = null;
         parent::detachEventLoop();
@@ -456,6 +478,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     {
         $this->requestHeadDeadlineMs = null;
         ++$this->socketWorkGeneration;
+        $this->waitingForWelcome = false;
+        $this->pendingWelcome = null;
+        $this->cancelPendingWelcome?->__invoke();
+        $this->cancelPendingWelcome = null;
         $this->socketWorkTimer?->close();
         $this->socketWorkTimer = null;
         parent::markShouldClose();
@@ -529,7 +555,21 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     protected function processReadBuffer(): void
     {
         if (!$this->handshakeCompleted) {
-            $this->handleHandshake();
+            try {
+                if (!$this->waitingForWelcome) {
+                    $this->handleHandshake();
+                } elseif ($this->pendingWelcome !== null) {
+                    $resume = $this->pendingWelcome;
+                    $this->waitingForWelcome = false;
+                    $this->pendingWelcome = null;
+                    $this->cancelPendingWelcome = null;
+                    $resume();
+                } elseif (strlen($this->readBuffer) > $this->readBufferSize) {
+                    $this->markShouldClose();
+                }
+            } catch (NativeLogicException $failure) {
+                throw new LogicException($failure->getMessage(), previous: $failure);
+            }
             if (!$this->handshakeCompleted || $this->shouldClose) {
                 return;
             }
@@ -656,6 +696,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @throws ClusterDisabledException When the cluster reports itself enabled and then refuses its identity
      * @throws RandomException When the secure random source refuses this connection's secrets
      * @throws EventLoopException When the next protocol deadline cannot be armed
+     * @throws NativeLogicException When an installed code list cannot be read
      */
     private function handleHandshake(): void
     {
@@ -756,17 +797,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             ? null
             : ProtectedModeRuntime::hashSessionToken($sessionToken);
 
-        // Call onHandshake callback before completing handshake
-        $this->handleHandshakeInternal(
-            $headers,
-            $acceptKey,
-            $cookies,
-            $this->resolveClientIp($headers),
-            $queryParams,
-            $sessionToken,
-        );
-
-        // Send handshake response
         $response = HttpConstants::HTTP_VERSION
             . ' ' . HttpConstants::HTTP_STATUS_SWITCHING_PROTOCOLS
             . ' ' . HttpConstants::HTTP_REASON_SWITCHING_PROTOCOLS
@@ -782,18 +812,218 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
         $response .= HttpConstants::HTTP_LINE_SEPARATOR;
 
-        $this->queueWrite($response);
-        $this->handshakeCompleted = true;
-        $this->liveness = new WebSocketLiveness($livenessConfig, $this->deliveryNowMs());
-        $this->rearmSocketWork();
-        // Before the welcome, never after: the welcome tells this connection whether the mode
-        // locks it out, and a verifier that presented a valid pass no longer is locked out.
-        $this->admitProtectedModePass($queryParams);
-        $this->sendHandshakeWelcome($acceptKey, $sessionCookieName);
-
-        if ($rotation !== null) {
-            $this->spendRotation($rotation);
+        $pass = $this->protectedModePhaseIsVerifying() ? $queryParams->getString(ProtectedModeAdmissionConstants::HILOS_PASS_QUERY_PARAM) : null;
+        $passHash = $pass === null || $pass === '' ? null : hash(ProtectedModeAdmissionConstants::PASS_HASH_ALGO, $pass);
+        $spendRotation = function () use (&$rotation): void {
+            if ($rotation !== null) {
+                $this->spendRotation($rotation);
+                $rotation = null;
+            }
+        };
+        $finish = function (?bool $locksOut, bool $admitImmediately, ?string $prepared = null) use (
+            $headers, $acceptKey, $cookies, $queryParams, $sessionToken, $response, $livenessConfig, $sessionCookieName, $spendRotation, $passHash,
+        ): void {
+            if ($prepared !== null) {
+                $this->enforceOutboundCap(strlen($prepared));
+                if ($this->shouldClose) {
+                    return;
+                }
+            }
+            $this->handleHandshakeInternal($headers, $acceptKey, $cookies, $this->resolveClientIp($headers), $queryParams, $sessionToken);
+            $this->queueWrite($prepared ?? $response, replace: $prepared !== null);
+            $this->handshakeCompleted = true;
+            $this->liveness = new WebSocketLiveness($livenessConfig, $this->deliveryNowMs());
+            $this->rearmSocketWork();
+            if ($admitImmediately) {
+                $this->admitProtectedModePass($passHash);
+            }
+            if ($prepared === null) {
+                $this->sendHandshakeWelcome($acceptKey, $sessionCookieName, $locksOut);
+            }
+            $spendRotation();
+        };
+        $complete = fn (?Closure $verdict) => $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, $verdict);
+        if (!$this->holdProtectedModeWelcome($acceptKey, $passHash, $complete)) {
+            $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, null, admitImmediately: true);
         }
+        if ($this->waitingForWelcome) {
+            $spendRotation();
+        }
+    }
+
+    /**
+     * @param string $acceptKey Minted connection key for this upgrade
+     * @param ?string $passHash Code presented on the upgrade
+     * @param Closure(?Closure): void $complete Continues the original upgrade with a live verdict
+     * @return bool Whether the coordinator will release this upgrade on the socket's next turn
+     */
+    private function holdProtectedModeWelcome(string $acceptKey, ?string $passHash, Closure $complete): bool
+    {
+        $session = $this->sessionTokenHash;
+        $recorder = $this->protectedModeAdmissionRecorder;
+        if ($session === null || $recorder === null || !$this->protectedModePhaseIsVerifying()) {
+            return false;
+        }
+        $this->waitingForWelcome = true;
+        $isLive = $this->welcomeSocketGuard();
+        $ready = $this->welcomeSocketReady($isLive);
+        $cancel = $recorder->prepareProtectedModeWelcome($acceptKey, $session, $passHash, $isLive,
+            static fn (Closure $verdict) => $ready(static fn () => $complete($verdict)),
+        );
+        $this->cancelPendingWelcome = $cancel;
+
+        return $this->waitingForWelcome = $cancel !== null;
+    }
+
+    /** @return Closure(): bool Whether the same socket still holds its parsed upgrade */
+    private function welcomeSocketGuard(): Closure
+    {
+        $socket = WeakReference::create($this);
+        $generation = $this->socketWorkGeneration;
+
+        return static function () use ($socket, $generation): bool {
+            $client = $socket->get();
+            return $client !== null && $client->socketWorkGeneration === $generation && !$client->shouldClose && $client->waitingForWelcome;
+        };
+    }
+
+    /**
+     * @param Closure(): bool $isLive Exact upgrade still waiting
+     * @return Closure(Closure(): void): void Cues the original socket's read continuation
+     */
+    private function welcomeSocketReady(Closure $isLive): Closure
+    {
+        $socket = WeakReference::create($this);
+
+        return static function (Closure $resume) use ($socket, $isLive): void {
+            if ($isLive()) {
+                $client = $socket->get();
+                $client->pendingWelcome = $resume;
+                $client->continueReadBuffer(pendingFrame: true);
+            }
+        };
+    }
+
+    /**
+     * @param string $acceptKey This socket's original accept key
+     * @param string $sessionCookieName Configured cookie name
+     * @param string $response Original HTTP upgrade response
+     * @param Closure(?bool, bool, ?string=): void $finish Queues the 101 and completes the worker handshake
+     * @param ?Closure(): ?bool $verdict Current decision of the local verification window
+     * @param bool $admitImmediately Whether the synchronous path can still present its original pass
+     * @throws EnvException When the build timestamp or project time zone cannot be read
+     * @throws NativeLogicException When an installed code list cannot be read
+     */
+    private function completeProtectedModeUpgrade(
+        string $acceptKey, string $sessionCookieName, string $response, Closure $finish, ?Closure $verdict, bool $admitImmediately = false,
+    ): void {
+        $locksOut = $verdict?->__invoke();
+        if ($verdict !== null && $locksOut === null) {
+            if ($this->holdProtectedModeWelcome($acceptKey, null, fn (Closure $next) =>
+                $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, $next))) {
+                return;
+            }
+            $verdict = null;
+        }
+
+        $recorder = $this->protectedModeAdmissionRecorder;
+        $work = $recorder instanceof ProtectedModeWelcomeWorkProvider ? $recorder->protectedModeWelcomeWork() : null;
+        $view = Hilos::$rt?->hilosProtectedModeRuntime;
+        if ($work?->transportLoop() === null || $view === null || $view->phase === ProtectedModeRuntime::PHASE_INACTIVE
+            || ($verdict === null && $admitImmediately && $view->phase === ProtectedModeRuntime::PHASE_VERIFYING)) {
+            $finish($locksOut, $admitImmediately);
+            return;
+        }
+
+        $phase = $view->phase;
+        $generation = $view->generationValue()?->rootIdentity()->get();
+        $operation = $view->operationValue();
+        $operationRoot = $operation?->rootIdentity()->get();
+        $locksOut ??= $this->protectedModeLocksOut($acceptKey);
+        $passIssued = $this->protectedModePassIssued();
+        $isCurrent = static function () use ($view, $phase, $generation, $operationRoot, $locksOut, $passIssued, $verdict): bool {
+            $current = Hilos::$rt?->hilosProtectedModeRuntime;
+            return $current?->getState() === $view->getState() && $current->phase === $phase
+                && $current->generationValue()?->rootIdentity()->get() === $generation
+                && $current->operationValue()?->rootIdentity()->get() === $operationRoot
+                && ($phase !== ProtectedModeRuntime::PHASE_VERIFYING || $current->hasPasses() === $passIssued)
+                && ($verdict === null || $verdict() === $locksOut);
+        };
+
+        $this->waitingForWelcome = true;
+        $isLive = $this->welcomeSocketGuard();
+        $ready = $this->welcomeSocketReady($isLive);
+        $prepared = $this->prepareProtectedModeUpgrade($response, $sessionCookieName, $locksOut, $phase, $passIssued, $operation);
+        $work->enqueue((function () use (
+            $prepared, $isLive, $isCurrent, $ready, $finish, $locksOut, $acceptKey, $sessionCookieName, $response, $admitImmediately,
+        ): Generator {
+            try {
+                foreach ($prepared as $bytes) {
+                    yield $bytes;
+                    if (!$isLive()) {
+                        return;
+                    }
+                    if (!$isCurrent()) {
+                        break;
+                    }
+                }
+            } catch (EnvException|InvalidFormatException|NativeLogicException $failure) {
+                $ready(static function () use ($failure): void {
+                    throw $failure;
+                });
+                return;
+            }
+            $ready(function () use ($prepared, $isCurrent, $finish, $locksOut, $acceptKey, $sessionCookieName, $response, $admitImmediately): void {
+                if ($prepared->valid() || !$isCurrent()) {
+                    $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, static fn (): ?bool => null,
+                        $admitImmediately);
+                    return;
+                }
+                $finish($locksOut, $admitImmediately, $prepared->getReturn());
+            });
+        })());
+    }
+
+    /**
+     * @param string $response Original HTTP 101 bytes
+     * @param string $cookieName Configured session cookie
+     * @param bool $locksOut Current local admission verdict for this browser
+     * @param string $phase Installed protected-mode phase
+     * @param bool $passIssued Whether the current window has a pass
+     * @param ?RtRowValues $operation Installed immutable operation text
+     * @return Generator<int, int, mixed, string> Complete HTTP response and first WebSocket frame
+     * @throws EnvException When the build timestamp or project time zone cannot be read
+     * @throws InvalidFormatException When the installed operation is not text
+     * @throws NativeLogicException When the installed operation lease has closed
+     */
+    private function prepareProtectedModeUpgrade(
+        string $response, string $cookieName, bool $locksOut, string $phase, bool $passIssued, ?RtRowValues $operation,
+    ): Generator {
+        [$name, $copy] = yield from ProtectedModeStubCopy::prepare($operation);
+        $welcome = $this->handshakeWelcome($cookieName, $locksOut, $name, $copy, $phase === ProtectedModeRuntime::PHASE_VERIFYING, $passIssued);
+        $json = '';
+        try {
+            $writer = new FreezeJsonWriter($welcome, FreezePayloadRetirement::BYTES_PER_STEP,
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR, collectDocument: true);
+            yield from $writer->collect(static function (string $part) use (&$json): void {
+                $json .= $part;
+            });
+        } catch (JsonException|InvalidArgumentException $failure) {
+            Logger::error('Failed to encode the handshake welcome frame');
+            return $response;
+        }
+
+        yield 0;
+        $response .= $this->buildFrameHeader(strlen($json), self::OPCODE_TEXT);
+        for ($offset = 0, $length = strlen($json); $offset < $length; $offset += $bytes) {
+            $bytes = min($length - $offset, FreezePayloadRetirement::BYTES_PER_STEP);
+            yield $bytes;
+            $part = substr($json, $offset, $bytes);
+            yield $bytes;
+            $response .= $part;
+        }
+
+        return $response;
     }
 
     /**
@@ -926,7 +1156,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->finishDeliveryDrain();
             parent::write();
 
-            if ($this->pendingRotationDrops !== [] && !$this->hasPendingWrite()) {
+            if ($this->handshakeCompleted && $this->pendingRotationDrops !== [] && !$this->hasPendingWrite()) {
                 $this->onOutboundDrained();
             }
         } finally {
@@ -1418,17 +1648,43 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      *
      * @param string $acceptKey This connection's accept key, compared against the initiator's inside the verification window
      * @param string $sessionCookieName Name of this deployment's session cookie
+     * @param ?bool $locksOut Prepared live verdict when the cluster owned the decision
      * @throws EnvException When the build timestamp or the project time zone cannot be read
+     * @throws NativeLogicException When an installed code list cannot be read
      */
-    private function sendHandshakeWelcome(string $acceptKey, string $sessionCookieName): void
+    private function sendHandshakeWelcome(string $acceptKey, string $sessionCookieName, ?bool $locksOut): void
     {
-        $locksOut = $this->protectedModeLocksOut($acceptKey);
+        $locksOut ??= $this->protectedModeLocksOut($acceptKey);
         // Resolved whenever the mode holds this node AT ALL, rather than only when it holds this
         // connection out: the verification window is the phase where somebody is inside a system
         // the mode still owns, and they are owed words too - the banner's (HIL-736).
         $modeHolds = $locksOut || $this->protectedModePhaseIsVerifying();
         $operation = $modeHolds ? Hilos::$rt?->hilosProtectedModeRuntime?->operation : null;
         $copy = $modeHolds ? ProtectedModeStubCopy::forOperation($operation) : null;
+        $message = $this->handshakeWelcome($sessionCookieName, $locksOut, $operation, $copy, $this->protectedModePhaseIsVerifying(),
+            $this->protectedModePassIssued());
+        $messageJson = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+        if ($messageJson === false) {
+            Logger::error('Failed to encode the handshake welcome frame');
+            return;
+        }
+
+        $this->queueWrite($this->buildFrameHeader(strlen($messageJson), self::OPCODE_TEXT) . $messageJson);
+    }
+
+    /**
+     * @param string $sessionCookieName Configured session cookie
+     * @param bool $locksOut Current lockout verdict
+     * @param ?string $operation Operation holding the node
+     * @param ?ProtectedModeStubCopy $copy Configured copy for that operation
+     * @param bool $verifying Whether the window is open
+     * @param bool $passIssued Whether the window already has a code
+     * @return array<string, mixed> Standard handshake envelope
+     * @throws EnvException When the build timestamp or project time zone cannot be read
+     */
+    private function handshakeWelcome(
+        string $sessionCookieName, bool $locksOut, ?string $operation, ?ProtectedModeStubCopy $copy, bool $verifying, bool $passIssued,
+    ): array {
         $welcome = new HandshakeWelcomeSignalData(
             build: Hilos::$env[EnvConstants::HILOS_BUILD_TIMESTAMP]->string(),
             sessionCookieName: $sessionCookieName,
@@ -1446,24 +1702,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             // to: its welcome says active:false in the very words a lift does, and without this
             // bit the two are one frame. That client would then either reload itself out of the
             // window or, taking the silence for admission, keep a dead key past the lift.
-            protectedModeAcceptsPass: $this->protectedModePhaseIsVerifying(),
+            protectedModeAcceptsPass: $verifying,
             // The second bit of the same row: whether anything has been minted yet. Without it a
             // verifier arriving mid-window would be handed a field before any code exists, which
             // is the lie this pair was added to end.
-            protectedModePassIssued: $this->protectedModePassIssued(),
+            protectedModePassIssued: $passIssued,
             protectedModeBannerMessage: $locksOut ? null : $copy?->bannerMessage,
         );
-        $message = [
+        return [
             SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::HANDSHAKE,
             SignalPayloadConstants::FIELD_DATA => $welcome->toArray(),
         ];
-        $messageJson = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
-        if ($messageJson === false) {
-            Logger::error('Failed to encode the handshake welcome frame');
-            return;
-        }
-
-        $this->queueWrite($this->buildFrameHeader(strlen($messageJson), self::OPCODE_TEXT) . $messageJson);
     }
 
     /**
@@ -1502,19 +1751,14 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /**
      * Whether the verification window has at least one pass standing on its row.
      *
-     * Both halves are stated rather than only the array test: the bit means "a code can be
-     * presented right now", and a row that left the window has already voided its hashes. Saying
-     * so twice costs one comparison and keeps the sentence in the code the sentence in the
-     * contract. Like every read on this path it is an in-memory lookup of the daemon-owned
-     * singleton on this master process - no database, no file, no socket.
-     *
      * @return bool Whether a pass has been issued for the window in flight
+     * @throws NativeLogicException When the installed code list cannot be read
      */
     private function protectedModePassIssued(): bool
     {
         $freeze = Hilos::$rt?->hilosProtectedModeRuntime;
 
-        return $freeze?->phase === ProtectedModeRuntime::PHASE_VERIFYING && $freeze->passHashes !== [];
+        return $freeze?->phase === ProtectedModeRuntime::PHASE_VERIFYING && $freeze->hasPasses();
     }
 
     /**
@@ -1537,12 +1781,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * cookieless visitor - and it is barely reachable anyway, since a token is minted on every
      * handshake.
      *
-     * @param RequestQueryParams $queryParams Query parameters of the upgrade request
+     * @param ?string $passHash Hash of the pass on the upgrade, if any
      */
-    private function admitProtectedModePass(RequestQueryParams $queryParams): void
+    private function admitProtectedModePass(?string $passHash): void
     {
-        $pass = $queryParams->getString(ProtectedModeAdmissionConstants::HILOS_PASS_QUERY_PARAM);
-        if ($pass === null || $pass === '' || $this->sessionTokenHash === null) {
+        if ($passHash === null || $this->sessionTokenHash === null) {
             return;
         }
 
@@ -1551,10 +1794,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             return;
         }
 
-        $presented = hash(ProtectedModeAdmissionConstants::PASS_HASH_ALGO, $pass);
         foreach ($freeze->passHashes as $minted) {
-            if (hash_equals($minted, $presented)) {
-                $this->protectedModeAdmissionRecorder?->admitProtectedModeSession($minted, $this->sessionTokenHash);
+            if (hash_equals($minted, $passHash)) {
+                $this->protectedModeAdmissionRecorder?->admitProtectedModeSession($minted, $this->sessionTokenHash, $freeze->freezeId);
                 return;
             }
         }
@@ -2146,6 +2388,15 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         }
     }
 
+    /** @param PageReturnAdmission $admission Return address of the exact first Maintenance subscribe */
+    public function watchWindowSubscribe(PageReturnAdmission $admission): void
+    {
+        if ($this->windowSubscribeReturn !== $admission) {
+            $this->windowSubscribeReturn?->withdrawWindowSubscribe();
+            $this->windowSubscribeReturn = $admission;
+        }
+    }
+
     /**
      * @param ?string $deliveryId Exact pending request, or null for a return beyond the token boundary
      * @param ?string $admissionId Optional specified admission identifying a synthetic return
@@ -2404,12 +2655,18 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $id = $this->pageReturnIds[$deliveryId] ?? null;
         if ($id !== null) {
             unset($this->pageReturnIds[$deliveryId], $this->pageReturnAdmissions[$id]);
+            if ($this->windowSubscribeReturn?->peer->id === $id) {
+                $this->windowSubscribeReturn->withdrawWindowSubscribe();
+                $this->windowSubscribeReturn = null;
+            }
         }
     }
 
     /** End every peer admission of the original socket opening. */
     private function clearPageReturnAdmissions(): void
     {
+        $this->windowSubscribeReturn?->withdrawWindowSubscribe();
+        $this->windowSubscribeReturn = null;
         $this->deliveryCleanup ??= new DeliveryCleanup();
         $this->deliveryCleanup->retire($this->pageReturnAdmissions);
         $this->deliveryCleanup->retire($this->pageReturnIds);

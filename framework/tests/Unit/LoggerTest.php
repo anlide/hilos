@@ -6,7 +6,9 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
+use Hilos\Log\AgentLogStream;
 use Hilos\Log\LogLineReader;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
 
@@ -359,6 +361,59 @@ final class LoggerTest extends TestCase
             $this->assertSame('', $errorContent);
         } finally {
             $this->removeDirectory($dir);
+        }
+    }
+
+    #[TestWith(['agent'])]
+    #[TestWith(['error file'])]
+    #[TestWith(['pipe'])]
+    public function testPreparedAgentErrorUsesTheOrdinaryEnvelopeAndAppend(string $output): void
+    {
+        $previousErrorLog = ini_get('error_log');
+        $directory = $this->createTempLogFile();
+        unlink($directory);
+        mkdir($directory);
+        $agentId = 'agent-42';
+        $logFile = $directory . DIRECTORY_SEPARATOR . 'daemon.log';
+        try {
+            if ($output === 'agent') {
+                Logger::setLogFile($logFile);
+                $logFile = AgentLogStream::pathFor($directory, $agentId, errorStream: true);
+            } elseif ($output === 'error file') {
+                Logger::setErrorLogFile($logFile);
+            } else {
+                ini_set('error_log', $logFile);
+            }
+
+            $message = 'agent error message';
+            Logger::logAgentError($agentId, $message);
+            $draft = Logger::prepareAgentErrorLine($agentId);
+            $prefixBytes = array_sum(iterator_to_array($draft->start(), preserve_keys: false));
+            self::assertSame(strlen($draft->bytes), $prefixBytes);
+            $draft->bytes .= $message;
+            $finishingBytes = array_sum(iterator_to_array($draft->finish(), preserve_keys: false));
+            $lineEndingBytes = $output === 'pipe' ? 0 : strlen("\n");
+            $stampBytes = strlen('2000-01-01T00:00:00.000Z');
+            $stampCount = $output === 'error file' ? 2 : 1;
+            self::assertSame($lineEndingBytes + 2 * $stampBytes * $stampCount, $finishingBytes);
+            $draft->publish();
+
+            [$ordinary, $prepared] = file($logFile);
+            // The pipe case has PHP's own error_log timestamp before the marker.
+            if ($output === 'pipe') {
+                $ordinary = strstr($ordinary, Logger::AGENT_LOG_MARKER);
+                $prepared = strstr($prepared, Logger::AGENT_LOG_MARKER);
+            }
+            self::assertSame(
+                preg_replace(self::TIMESTAMP_ANYWHERE_PATTERN, '[stamp]', $ordinary),
+                preg_replace(self::TIMESTAMP_ANYWHERE_PATTERN, '[stamp]', $prepared),
+            );
+            self::assertSame($stampCount, preg_match_all(self::TIMESTAMP_ANYWHERE_PATTERN, $prepared));
+            self::assertStringEndsWith("{$message}\n", $prepared);
+            self::assertCount(2, file($logFile));
+        } finally {
+            ini_set('error_log', (string)$previousErrorLog);
+            $this->removeDirectory($directory);
         }
     }
 

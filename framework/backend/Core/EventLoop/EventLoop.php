@@ -60,6 +60,8 @@ final class EventLoop
 
     private int $nextTicket = 0;
 
+    private int $dispatchNumber = 0;
+
     private int $nativeCallbacks = 0;
 
     private bool $nativeRemainder = false;
@@ -257,6 +259,12 @@ final class EventLoop
         return $this->ready !== [] || $this->nativeRemainder;
     }
 
+    /** @return int Current or most recent dispatch, including its guarded owner phases */
+    public function dispatchNumber(): int
+    {
+        return $this->dispatchNumber;
+    }
+
     /**
      * Coalesces native readiness and ends a native batch at its callback budget.
      * Native adapters must call this once per notification, even if already ready.
@@ -336,6 +344,7 @@ final class EventLoop
         }
 
         $this->dispatching = true;
+        ++$this->dispatchNumber;
         try {
             $flags = EventBase::LOOP_ONCE;
             if ($nonblocking || $this->hasReadyWork()) {

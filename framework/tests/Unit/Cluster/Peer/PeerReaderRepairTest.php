@@ -17,6 +17,7 @@ use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
@@ -207,6 +208,7 @@ final class PeerReaderRepairTest extends TestCase
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         [$oldA, $oldB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($oldA, $oldB);
         $held = $oldA[0]->nodeSession();
         $recipient = $oldB[0]->nodeSession();
         $reader = new ReaderRepairManager();
@@ -233,7 +235,8 @@ final class PeerReaderRepairTest extends TestCase
                 }
             });
             PeerSourceInterestFrames::publish($b, [$collection], ['records']);
-            $this->relay($oldB, $oldA);
+            self::assertEquals([PeerSourceInterestFrames::change([$collection], ['records'], 2)], $this->relay($oldB, $oldA));
+            self::assertSame(5, $held->session->receivedThrough());
             new ReflectionMethod(PeerServer::class, 'onNodeLeaving')->invoke($a, $held, null);
             $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($a);
             $busy = false;
@@ -278,6 +281,7 @@ final class PeerReaderRepairTest extends TestCase
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         [$routeA, $routeB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($routeA, $routeB);
         $held = $routeA[0]->nodeSession();
         $owner = new ReaderRepairManager();
         $owner->registerServer($a);
@@ -296,7 +300,11 @@ final class PeerReaderRepairTest extends TestCase
         try {
             PeerSourceInterestFrames::publish($b, [$collection], []);
             $b->sendRtSnapshotQueryToNode($routeB[0]->nodeSession(), [$collection]);
-            $this->relay($routeB, $routeA);
+            self::assertEquals([
+                PeerSourceInterestFrames::change([$collection], [], 2),
+                new PeerRtSnapshotQueryDTO('node-b', [$collection]),
+            ], $this->relay($routeB, $routeA));
+            self::assertSame(6, $held->session->receivedThrough());
             $leave = static fn () => new ReflectionMethod(PeerServer::class, 'onNodeLeaving')->invoke($a, $held, null);
             if ($betweenGroups) {
                 $offered = 0;
@@ -392,6 +400,7 @@ final class PeerReaderRepairTest extends TestCase
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         [$oldA, $oldB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($oldA, $oldB);
         $recipient = $oldB[0]->nodeSession();
         $reader = new ReaderRepairManager();
         $read = $this->readerTurn($b, $reader, $collection);
@@ -407,9 +416,9 @@ final class PeerReaderRepairTest extends TestCase
         Hilos::$cluster->registerRtSyncSink($owner);
         PeerSourceInterestFrames::publish($a, [$collection], []);
         PeerSourceInterestFrames::publish($b, [$collection], []);
-        $this->take($oldA);
-
-        $this->relay($oldB, $oldA);
+        $interest = PeerSourceInterestFrames::change([$collection], [], 2);
+        self::assertEquals([$interest], $this->take($oldA));
+        self::assertEquals([$interest], $this->relay($oldB, $oldA));
         $lines = $this->takeLines($oldA);
         $before = array_values(array_filter(array_map(PeerDTO::fromWire(...), $lines),
             static fn (PeerDTO $frame): bool => !$frame instanceof PeerSessionAckDTO));
@@ -467,8 +476,11 @@ final class PeerReaderRepairTest extends TestCase
         $effects = $this->sourceAnswerEffects($reader, $collection);
         PeerSourceInterestFrames::publish($a, [$collection], []);
         PeerSourceInterestFrames::publish($b, [$collection], []);
-        $this->relay($oldA, $oldB);
-        $this->relay($oldB, $oldA);
+        $interest = PeerSourceInterestFrames::change([$collection], [], 2);
+        self::assertEquals([new PeerSessionAckDTO(4), $interest], $this->relay($oldA, $oldB));
+        self::assertEquals([new PeerSessionAckDTO(5), $interest], $this->relay($oldB, $oldA));
+        $this->assertControlPositions($oldA[0], 5, 5, 5);
+        $this->assertControlPositions($oldB[0], 5, 5, 4);
         $owner = new ReaderRepairManager();
         new ReflectionProperty(DaemonManager::class, 'servers')->setValue($owner, [$a]);
         $agents = $owner->getAgentManagerDaemon();
@@ -482,7 +494,7 @@ final class PeerReaderRepairTest extends TestCase
         }
         RtSnapshot::replace($collection, $rows);
         Hilos::$cluster->registerRtSyncSink($owner);
-        $this->take($oldA);
+        self::assertEquals([new PeerSessionAckDTO(5)], $this->take($oldA), 'The old writer does not deliver this receipt');
         $stream = $oldA[0]->rtSyncStream();
         $answer = PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []);
         $before = [];
@@ -527,8 +539,11 @@ final class PeerReaderRepairTest extends TestCase
             $queue->enqueue($delivery(SignalDispatcherFixture::direct()));
         };
         $a->setSourceInterestDelivery($binding);
-        // The part the reader did not confirm is written again; nothing else of the stream moves.
+        // The unconfirmed RT part replays; the reader also receipts the numbered answer while it waits on RT.
         $new = $this->connect($a, $b, true, $before, readAtB: $read);
+        $positionWithAnswer = $stage === null ? 5 : 6;
+        $this->assertControlPositions($new[0][0], 5, $positionWithAnswer, 5);
+        $this->assertControlPositions($new[1][0], $positionWithAnswer, 5, 5);
         self::assertSame($stream, $new[0][0]->rtSyncStream(), 'The stream belongs to the session, not to its link');
         self::assertSame($recipient, $new[1][0]->nodeSession());
         self::assertCount(0, $effects, 'The original answer waits for the snapshot on the replacement');
@@ -619,6 +634,7 @@ final class PeerReaderRepairTest extends TestCase
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         [$oldA, $oldB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($oldA, $oldB);
         $recipient = $oldB[0]->nodeSession();
         $reader = new ReaderRepairManager();
         $read = $this->readerTurn($b, $reader, $collection);
@@ -633,8 +649,9 @@ final class PeerReaderRepairTest extends TestCase
         Hilos::$cluster->registerRtSyncSink($owner);
         PeerSourceInterestFrames::publish($a, [$collection], []);
         PeerSourceInterestFrames::publish($b, [$collection], []);
-        $this->take($oldA);
-        $this->relay($oldB, $oldA);
+        $interest = PeerSourceInterestFrames::change([$collection], [], 2);
+        self::assertEquals([$interest], $this->take($oldA));
+        self::assertEquals([$interest], $this->relay($oldB, $oldA));
         $firstLines = $this->takeLines($oldA);
         $first = array_values(array_filter(array_map(PeerDTO::fromWire(...), $firstLines),
             static fn (PeerDTO $frame): bool => !$frame instanceof PeerSessionAckDTO));
@@ -697,6 +714,7 @@ final class PeerReaderRepairTest extends TestCase
         $a = $this->server('node-a');
         $b = $this->server('node-b');
         [$oldA, $oldB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($oldA, $oldB);
         $recipient = $oldB[0]->nodeSession();
         $reader = new ReaderRepairManager();
         $read = $this->readerTurn($b, $reader, $collection);
@@ -716,8 +734,9 @@ final class PeerReaderRepairTest extends TestCase
         try {
             PeerSourceInterestFrames::publish($a, [$collection], []);
             PeerSourceInterestFrames::publish($b, [$collection], []);
-            $this->take($oldA);
-            $this->relay($oldB, $oldA);
+            $interest = PeerSourceInterestFrames::change([$collection], [], 2);
+            self::assertEquals([$interest], $this->take($oldA));
+            self::assertEquals([$interest], $this->relay($oldB, $oldA));
             $this->drainManager($owner);
             $answer = PeerSourceInterestAnsweredDTO::forVersion('node-a', 2, []);
             $firstLines = $this->takeLines($oldA);
@@ -2418,6 +2437,7 @@ final class PeerReaderRepairTest extends TestCase
             $woken[] = $channel;
         });
         [$oldA, $oldB] = $this->connect($a, $b, false);
+        $this->acknowledgeBootstrap($oldA, $oldB);
         $runtime = new DaemonManagerRtSyncPeerTestRtContext();
         $runtime->configure();
         Hilos::$rt = $runtime;
@@ -2431,15 +2451,18 @@ final class PeerReaderRepairTest extends TestCase
         $confirmation->addressed(2);
         PeerSourceInterestFrames::publish($a, [$collection], []);
         PeerSourceInterestFrames::publish($b, [$collection], []);
-        $this->take($oldA);
-        $this->take($oldB);
+        $change = PeerSourceInterestFrames::change([$collection], [], 2);
+        self::assertEquals([$change], $this->take($oldA));
+        self::assertEquals([$change], $this->take($oldB));
+        $this->assertControlPositions($oldA[0], 4, 5, 4);
+        $this->assertControlPositions($oldB[0], 4, 5, 4);
         $oldA[0]->rtSyncStream()->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-a');
         $snapshot = $this->relay($oldA, $oldB);
         self::assertCount(1, $snapshot);
         // The reader took the snapshot and has not applied it: its part is written again, and read in silence.
         $new = $this->connect($a, $b, true,
-            [PeerSourceInterestFrames::change([$collection], [], 2), $snapshot[0]],
-            [PeerSourceInterestFrames::change([$collection], [], 2)],
+            [$change, $snapshot[0]],
+            [$change],
         );
         Hilos::$cluster->registerRtSyncSink($reader);
         $session = $new[1][0]->nodeSession();
@@ -2687,9 +2710,15 @@ final class PeerReaderRepairTest extends TestCase
             Hilos::$rt = $remoteRuntime;
             Hilos::$cluster->registerRtSyncSink($owner);
             $first = $this->relay($routeA, $routeB);
+            self::assertEquals([new PeerSessionAckDTO(4), PeerSourceInterestFrames::change(['old'], ['old-db'], 2)], $first,
+                'A collection whose copy waits for the answer is not asked about on the move');
+            $this->assertControlPositions($routeB[0], 5, 5, 4);
             Hilos::$rt = $runtime;
             Hilos::$cluster->registerRtSyncSink($reader);
             $earlyOffers = $this->relay($routeB, $routeA);
+            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 2, [])], $earlyOffers,
+                'The partial owner answers without a future-scope row');
+            $this->assertControlPositions($routeA[0], 5, 5, 5);
             $this->drainManager($reader);
             // Between the two completed announcements, a lawful update owner changes its row.
             Hilos::$rt = $remoteRuntime;
@@ -2706,36 +2735,36 @@ final class PeerReaderRepairTest extends TestCase
             Hilos::$rt = $remoteRuntime;
             Hilos::$cluster->registerRtSyncSink($owner);
             $second = $this->relay($routeA, $routeB);
+            self::assertEquals([
+                new PeerSessionAckDTO(5),
+                new PeerRtSnapshotQueryDTO('node-a', ['old']),
+                PeerSourceInterestFrames::change([$collection], ['future-db'], 3),
+            ], $second);
+            $this->assertControlPositions($routeB[0], 7, 6, 5);
             Hilos::$rt = $runtime;
             Hilos::$cluster->registerRtSyncSink($reader);
             $answers = $this->relay($routeB, $routeA);
+            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 3, [])], $answers,
+                'Its automatic whole hand-over remains empty');
+            $this->assertControlPositions($routeA[0], 6, 7, 7);
             $this->drainManager($reader);
             // The copy waited for the partial owner's answer, and no snapshot came with it: an owner
             // short of an operation hands nothing over, so the holders are asked once it is confirmed.
             Hilos::$rt = $remoteRuntime;
             Hilos::$cluster->registerRtSyncSink($owner);
             $query = $this->relay($routeA, $routeB);
+            self::assertEquals([new PeerSessionAckDTO(6), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
+                'The query waits for its own interest and for the answer to it');
+            $this->assertControlPositions($routeB[0], 8, 7, 6);
             Hilos::$rt = $runtime;
             Hilos::$cluster->registerRtSyncSink($reader);
             $offers = $this->relay($routeB, $routeA);
+            self::assertEquals([new PeerRtReplicaOfferDTO('node-b', $collection, ['x' => ['id' => 'x', 'name' => 'v1']])], $offers,
+                'The partial owner answers the query');
+            $this->assertControlPositions($routeA[0], 7, 8, 8);
             $this->drainManager($reader);
             self::assertSame(['x' => ['id' => 'x', 'name' => 'v1']], RtSnapshot::rows($collection),
                 'The query after the fresh interest must obtain the update that the old interest filtered');
-            self::assertEquals([new PeerSessionAckDTO(4), PeerSourceInterestFrames::change(['old'], ['old-db'], 2)], $first,
-                'A collection whose copy waits for the answer is not asked about on the move');
-            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 2, [])], $earlyOffers,
-                'The partial owner answers without a future-scope row');
-            self::assertEquals([
-                new PeerSessionAckDTO(5),
-                new PeerRtSnapshotQueryDTO('node-a', ['old']),
-                PeerSourceInterestFrames::change([$collection], ['future-db'], 3),
-            ], $second);
-            self::assertEquals([PeerSourceInterestAnsweredDTO::forVersion('node-b', 3, [])], $answers,
-                'Its automatic whole hand-over remains empty');
-            self::assertEquals([new PeerSessionAckDTO(6), new PeerRtSnapshotQueryDTO('node-a', [$collection])], $query,
-                'The query waits for its own interest and for the answer to it');
-            self::assertEquals([new PeerRtReplicaOfferDTO('node-b', $collection, ['x' => ['id' => 'x', 'name' => 'v1']])], $offers,
-                'The partial owner answers the query');
             $map = new ReflectionProperty(PeerServer::class, 'nodeReaderMap')->getValue($b);
             $this->assertReport($map, 'node-a', [$collection], ['future-db']);
             $update = new SignalDTO(
@@ -2912,9 +2941,55 @@ final class PeerReaderRepairTest extends TestCase
             $replayed = $this->relay($dialer, $acceptor, $readAtB);
             $this->assertReplay($beforeRepairA, $replayed, $dialer[0]->nodeSession()->session->receivedThrough());
         } else {
-            $this->relay($dialer, $acceptor);
+            $this->assertBootstrap(array_slice($welcome, 1));
+            $initial = $this->relay($dialer, $acceptor);
+            self::assertEquals(new PeerSessionAckDTO(4), $initial[0]);
+            $this->assertBootstrap(array_slice($initial, 1));
+            // The acceptor's receipt is queued for the first relay in that direction.
+            $this->assertControlPositions($acceptor[0], 4, 4, 4);
+            $this->assertControlPositions($dialer[0], 4, 4, 0);
+            self::assertSame($first[0], $a->activeLinkSnapshot()['node-b']);
+            self::assertSame($second[0], $b->activeLinkSnapshot()['node-a']);
+            self::assertNotNull($a->freezePicture($first[0]->nodeSession()));
+            self::assertNotNull($b->freezePicture($second[0]->nodeSession()));
         }
         return [$first, $second];
+    }
+
+    /**
+     * @param array{PeerLink, Socket} $acceptor Endpoint holding the final bootstrap receipt
+     * @param array{PeerLink, Socket} $dialer Endpoint whose bootstrap is still awaiting that receipt
+     */
+    private function acknowledgeBootstrap(array $acceptor, array $dialer): void
+    {
+        self::assertEquals([new PeerSessionAckDTO(4)], $this->relay($acceptor, $dialer));
+        $this->assertControlPositions($dialer[0], 4, 4, 4);
+    }
+
+    /** @param list<PeerDTO> $frames Numbered initial publication prefix on one writer */
+    private function assertBootstrap(array $frames): void
+    {
+        self::assertCount(4, $frames);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
+        self::assertSame([PeerTopicName::Membership, 1], [$frames[0]->topic, $frames[0]->version]);
+        self::assertInstanceOf(PeerFreezePartDTO::class, $frames[1]);
+        self::assertSame([1, PeerFreezePartDTO::SNAPSHOT, 0, true], [$frames[1]->version, $frames[1]->kind, $frames[1]->part, $frames[1]->last]);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
+        self::assertSame([PeerTopicName::Membership, 2], [$frames[2]->topic, $frames[2]->version]);
+        self::assertEquals(PeerSourceInterestFrames::snapshot([], []), $frames[3]);
+    }
+
+    /**
+     * @param PeerLink $link Endpoint whose three independent prefixes are observed
+     * @param int $received Last accepted inbound position
+     * @param int $written Last outbound position taken by the writer
+     * @param int $acknowledged Last outbound position acknowledged by the peer
+     */
+    private function assertControlPositions(PeerLink $link, int $received, int $written, int $acknowledged): void
+    {
+        $session = $link->nodeSession()->session;
+        self::assertSame([$received, $written, $acknowledged],
+            [$session->receivedThrough(), $session->writtenThrough(), $session->counters()->acknowledged]);
     }
 
     /**
@@ -3022,10 +3097,11 @@ final class PeerReaderRepairTest extends TestCase
         }
         $bytes = implode("\n", $lines) . "\n";
         self::assertSame(strlen($bytes), socket_write($to[1], $bytes));
+        $deliver = static fn () => PeerTestSession::readAvailable($to[0]);
         if ($read === null) {
-            $to[0]->read();
+            $deliver();
         } else {
-            $read($to[0]->read(...));
+            $read($deliver);
         }
     }
 

@@ -11,8 +11,14 @@ use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
+use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\Row\RtRowRole;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\Snapshot\RtWorkDriver;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
@@ -120,6 +126,101 @@ final class ProtectedModeRuntimeViewTest extends TestCase
         $restored->actions->enterInactive();
         $this->assertNull($restored->freezeId);
         $this->assertNull($restored->freezeAttemptId);
+    }
+
+    public function testRefreshingAnInstalledWindowPreservesLocalRightsAndItsLastProgress(): void
+    {
+        RtTruthSourceRegistry::registerDaemon(StateProtectedModeRuntime::RT_ITEM);
+        $state = StateProtectedModeRuntime::create();
+        $view = $this->viewWithActions($state);
+        $freeze = $this->freeze()->withFreezeId('window-a');
+        $view->actions->enterVerificationWindow($freeze, self::INITIATOR_KEY);
+        $view->actions->issuePass('local-pass');
+        $view->actions->admitSession('local-session');
+        $state->applyDiff([StateProtectedModeRuntime::progressAt => 100]);
+
+        $entryMode = StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
+        $phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+        $view->actions->importLocalFreeze(new LocalFreezeState($freeze, $entryMode, $phase));
+        $this->assertSame(['local-pass'], $view->passHashes);
+        $this->assertSame(['local-session'], $view->admittedSessionTokenHashes);
+        $this->assertSame(100, $view->progressAt);
+
+        $view->actions->importLocalFreeze(new LocalFreezeState($freeze->withFreezeId('window-b'), $entryMode, $phase));
+        $this->assertSame([], $view->passHashes);
+        $this->assertSame([], $view->admittedSessionTokenHashes);
+    }
+
+    public function testProgressEpochTracksTheLocalFreezeContext(): void
+    {
+        RtTruthSourceRegistry::registerDaemon(StateProtectedModeRuntime::RT_ITEM);
+        $state = StateProtectedModeRuntime::create();
+        $view = $this->viewWithActions($state);
+        $freeze = $this->freeze()->withFreezeId('generation-a');
+        $view->actions->enterActivating($freeze, self::INITIATOR_KEY);
+        $this->assertNull($view->progressEpoch);
+        Hilos::$sr = $recorder = new WatchdogViewChangeRecorder();
+
+        $view->actions->updateProgressEpoch('epoch-a');
+        $view->actions->updateProgressEpoch('epoch-a');
+        $this->assertCount(1, $recorder->changes);
+        $this->assertSame([StateProtectedModeRuntime::progressEpoch => 'epoch-a'], $recorder->changes[0]->row);
+        $view->actions->enterActive();
+        $view->actions->enterVerifying();
+        $this->assertSame('epoch-a', $view->progressEpoch);
+        $imported = new LocalFreezeState(
+            $freeze, StateProtectedModeRuntime::ENTRY_MODE_FREEZE, StateProtectedModeRuntime::PHASE_ACTIVE,
+        );
+        $view->actions->importLocalFreeze($imported);
+        $this->assertSame('epoch-a', $view->progressEpoch);
+        $view->actions->importLocalFreeze(new LocalFreezeState(
+            $freeze->withFreezeId('generation-b'), $imported->entryMode, $imported->phase,
+        ));
+        $this->assertNull($view->progressEpoch);
+
+        $view->actions->updateProgressEpoch('epoch-b');
+        $view->actions->restoreFromDisk(StateProtectedModeRuntime::fromRow($state->toArray()));
+        $this->assertNull($view->progressEpoch);
+        $view->actions->updateProgressEpoch('epoch-c');
+        $view->actions->enterVerificationWindow($freeze->withFreezeId('generation-c'), self::INITIATOR_KEY);
+        $this->assertNull($view->progressEpoch);
+        $view->actions->updateProgressEpoch('epoch-d');
+        $view->actions->enterDeactivating();
+        $this->assertSame('epoch-d', $view->progressEpoch);
+        $view->actions->enterInactive();
+        $this->assertNull($view->progressEpoch);
+        $this->assertNull($recorder->changes[array_key_last($recorder->changes)]->row[StateProtectedModeRuntime::progressEpoch]);
+    }
+
+    public function testProgressEpochRoundTripsThroughNativeAndSegmentedRowsAndPatches(): void
+    {
+        $row = StateProtectedModeRuntime::create()->toArray();
+        $legacy = $row;
+        unset($legacy[StateProtectedModeRuntime::progressEpoch]);
+        $codec = StateProtectedModeRuntime::create()->rowCodec();
+        $this->assertNull(StateProtectedModeRuntime::fromRow($legacy)->progressEpoch);
+        $this->assertNull(RtWorkDriver::runSynchronously($codec->restore(RtRowValues::fromNative($legacy)->reader()))->progressEpoch);
+
+        $row[StateProtectedModeRuntime::progressEpoch] = 'epoch-a';
+        $native = StateProtectedModeRuntime::fromRow($row);
+        $segmented = RtWorkDriver::runSynchronously($codec->restore(RtRowValues::fromNative($row)->reader()));
+        $this->assertSame('epoch-a', $native->toArray()[StateProtectedModeRuntime::progressEpoch]);
+        $this->assertSame('epoch-a', $segmented->toArray()[StateProtectedModeRuntime::progressEpoch]);
+
+        $unrelated = [StateProtectedModeRuntime::progressAt => 123];
+        $native->applyDiff($unrelated);
+        RtWorkDriver::runSynchronously($codec->patch($segmented, RtRowValues::fromNative($unrelated)->reader()));
+        $this->assertSame('epoch-a', $native->progressEpoch);
+        $this->assertSame('epoch-a', $segmented->progressEpoch);
+        $out = new RtRowWriter(RtRowArena::process(), RtRowRole::Transient);
+        RtWorkDriver::runSynchronously($codec->export($segmented, $out));
+        $this->assertSame('epoch-a', RtWorkDriver::runSynchronously($out->finish())->toNative()[StateProtectedModeRuntime::progressEpoch]);
+
+        $clear = [StateProtectedModeRuntime::progressEpoch => null];
+        $native->applyDiff($clear);
+        RtWorkDriver::runSynchronously($codec->patch($segmented, RtRowValues::fromNative($clear)->reader()));
+        $this->assertNull($native->progressEpoch);
+        $this->assertNull($segmented->progressEpoch);
     }
 
     public function testAnInactiveFreezeLocksNobodyOut(): void

@@ -563,7 +563,7 @@ final class PeerSessionDbReReadTest extends TestCase
         self::assertCount(1, $reReadPositions);
         $pictures = [];
         foreach ($first->deliveredFrames('a') as $wire) {
-            $frame = PeerDTO::fromWire($wire);
+            $frame = PeerFreezeWireFixture::frame($wire);
             if ($frame instanceof PeerTopicSnapshotDTO && $frame->topic !== PeerTopicName::Membership) {
                 self::assertLessThan($reReadPositions[0], json_decode($wire, true)[PeerSessionWire::FIELD_SEQUENCE]);
                 $pictures[] = $frame;
@@ -577,7 +577,7 @@ final class PeerSessionDbReReadTest extends TestCase
         ], $pictures);
         $transfers = [];
         foreach ($replacement->deliveredFrames('a') as $wire) {
-            $frame = PeerDTO::fromWire($wire);
+            $frame = PeerFreezeWireFixture::frame($wire);
             if ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO) {
                 $position = json_decode($wire, true)[PeerSessionWire::FIELD_SEQUENCE];
                 self::assertLessThan($reReadPositions[0], $position);

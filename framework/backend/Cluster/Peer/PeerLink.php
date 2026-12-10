@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer;
 
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
@@ -28,20 +29,15 @@ use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -71,12 +67,19 @@ use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerUploadStream;
+use Generator;
+use Hilos\Cluster\Peer\Topic\FreezeJsonReader;
+use Hilos\Cluster\Peer\Topic\FreezeJsonReaderContainer;
+use Hilos\Cluster\Peer\Topic\FreezeJsonScan;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\Cluster\Peer\Topic\FreezeWireShape;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\PeerPlacementTopicSession;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\JsonFrameCursor;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\EnvConstants;
@@ -248,8 +251,29 @@ final class PeerLink extends AbstractClient
     private bool $preferUpload = false;
 
     private int $ordinaryOutboundBytes = 0;
+    private int $pacedTapeBytes = 0;
+    /** The tape contains only one freeze frame when set. */
+    private bool $freezeTape = false;
+    private bool $nodeReportTape = false;
+    /** A short marked write retains the original tape until its final byte is acknowledged. */
+    private int $tapeOffset = 0;
+    /** A paid suffix can wait for its own socket allowance without being copied again. */
+    private ?string $tapeSlice = null;
+    private ?PeerOutboundSegment $unstartedNodeReport = null;
 
     private JsonFrameCursor $inputCursor;
+    /** One freeze line extracted under the allowance and waiting for envelope decoding. */
+    private ?string $freezeLine = null;
+    /** @var ?Generator<int, int, mixed, string> A bounded line waiting to extract or join its original ranges */
+    private ?Generator $lineExtraction = null;
+    /** @var ?Generator<int, FreezeJsonScan|int> Complete framed report with a suspended diagnostic reader */
+    private ?Generator $nodeReportRead = null;
+    /** @var ?Generator<int, FreezeJsonScan|int> Common reassessment with a suspended native decoder */
+    private ?Generator $reassessmentRead = null;
+    private ?int $nodeReportReadEpoch = null;
+    /** @var ?SplQueue<array{string, int, int}> Scanned ranges of the unfinished line in their original transport buffers */
+    private ?SplQueue $inputPrefixes = null;
+    private int $inputPrefixBytes = 0;
     /** @var SplQueue<string> Read portions parked behind a reader or parser budget */
     private SplQueue $inputChunks;
     private int $queuedInputBytes = 0;
@@ -283,7 +307,16 @@ final class PeerLink extends AbstractClient
         $this->linkTimeoutSec = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
         $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
         $this->lastHeardAt = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
-        $this->inputCursor = new JsonFrameCursor();
+        $link = WeakReference::create($this);
+        $this->inputCursor = new JsonFrameCursor(
+            PeerDTO::TYPE, PeerFreezePartDTO::MESSAGE_TYPE, static fn (int $bytes): ?int => $link->get()?->reserveFreezeScan($bytes),
+            PeerProtectedModeNodeReportDTO::MESSAGE_TYPE,
+            static fn (int $bytes) => $link->get()?->refundFreezeScan($bytes),
+            reserveFromStart: true,
+            additionalValues: [PeerPageAccessReassessDTO::MESSAGE_TYPE],
+            retainUnmarked: true,
+            reserveMarkedOperation: static fn (int $bytes): ?int => $link->get()?->reserveFreezeMarker($bytes),
+        );
         $this->inputChunks = new SplQueue();
         $this->outboundSegments = new SplQueue();
         $this->replay = new SplQueue();
@@ -299,6 +332,10 @@ final class PeerLink extends AbstractClient
      */
     private static function topicOf(PeerDTO $frame): ?PeerTopicName
     {
+        if ($frame instanceof PeerFreezePartDTO) {
+            return PeerTopicName::Freeze;
+        }
+
         return $frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO ? $frame->topic : null;
     }
 
@@ -542,15 +579,22 @@ final class PeerLink extends AbstractClient
         $frames = $last - $first + 1;
         $fits = $size <= $this->maxWriteBufferBytes - strlen($this->writeBuffer);
         if ($eager && $fits && $this->canHandOff($frames)) {
-            while (($frame = $session->takeNext($last, $ack)) !== null) {
-                $this->queueOutbound(PeerSessionWire::line($frame), PeerWriteLane::Control, $paced, $queue, true, $frame->sequence);
+            while ($this->livenessTimer === null || $session->nextFreezeWireBytes($last, $ack) === null) {
+                $frame = $session->takeNext($last, $ack);
+                if ($frame === null) {
+                    return;
+                }
+                $line = PeerSessionWire::line($frame);
+                $size -= strlen($line) + 1;
+                $first = $frame->sequence + 1;
+                $this->queueOutbound($line, PeerWriteLane::Control, $paced, $queue, chargeNow: true, sequence: $frame->sequence);
             }
-            return;
         }
 
         $range = new PeerSessionRange($last, $ack, $size);
         // An oversized frame can be handed once and copied in parts. A later receipt cannot revoke that handoff.
-        if ($eager && $first === $last && $this->canHandOff(1)) {
+        if ($eager && $first === $last && $this->canHandOff(1)
+            && ($this->livenessTimer === null || $range->nextFreezeWireBytes($session) === null)) {
             $range->begin($session->takeNext($last, $ack));
         }
         $this->queueSegment(new PeerOutboundSegment('', $size, PeerWriteLane::Control, $paced, $range), $queue, chargeNow: !$range->needsFrame());
@@ -591,13 +635,24 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * @param ProtectedModeNodeReportWire $report Prepared unnumbered line with the regular diagnostic lane
+     * @param Closure(): bool $current Whether the link and local facts still own the unopened line
+     */
+    public function sendProtectedModeNodeReport(ProtectedModeNodeReportWire $report, Closure $current): void
+    {
+        $this->queueSegment(new PeerOutboundSegment(
+            '', $report->bytes, PeerWriteLane::Unguaranteed, false, nodeReport: $report, reportCurrent: $current,
+        ));
+    }
+
+    /**
      * Reuses the fan-out's JSON, stamping the selected session's RT prefix before admission.
      *
      * @param PeerDTO $frame Frame the fan-out sends
      * @param string $frameJson The same frame packed, without the newline delimiter
      * @param bool $refused Set on a local refusal known before this call returns
      * @param ?Closure(PeerSession, int): void $positionAssigned Reports the numbered position of the frame
-     * @param ?Closure(): bool $mayAdmit Local permission checked after any RT wait, before admission
+     * @param ?Closure(): bool $mayAdmit Local permission checked before admission
      * @param ?PeerPendingRequest $request Local request awaiting session numbering
      * @return PeerSendAdmission Disposition at return, with a pending or withdrawn turn counted as accepted
      */
@@ -626,11 +681,15 @@ final class PeerLink extends AbstractClient
         if ($turn === null) {
             return PeerSendAdmission::Refused;
         }
-        $admission = $held !== null && $turn->slot !== null
-            ? self::queueForSession($this->server, $held, $frame, $turn, $mayAdmit, $positionAssigned)
-            : self::afterHostedPublication(
-                $this->server, $held, $frame, $turn, fn (): PeerSendAdmission => $this->queueLinkLocal($turn, $mayAdmit),
-            );
+        if ($held === null) {
+            $admission = $this->queueLinkLocal($turn, $mayAdmit);
+        } elseif ($turn->slot !== null) {
+            $admission = self::queueForSession($this->server, $held, $frame, $turn, $mayAdmit, $positionAssigned);
+        } else {
+            $link = WeakReference::create($this);
+            $admission = self::afterHostedPublication($this->server, $held, $frame, $turn, static fn (): PeerSendAdmission =>
+                $link->get()?->queueLinkLocal($turn, $mayAdmit) ?? PeerSendAdmission::Refused);
+        }
         $refused = $admission === PeerSendAdmission::Refused;
         return $admission;
     }
@@ -643,6 +702,9 @@ final class PeerLink extends AbstractClient
      */
     public function queueLinkLocal(PeerPackedFrame $frame, ?Closure $mayAdmit): PeerSendAdmission
     {
+        if ($this->shouldClose || $this->replaced || $this->sessionEnded()) {
+            return PeerSendAdmission::Refused;
+        }
         if ($mayAdmit !== null && !$mayAdmit()) {
             return $frame->request === null ? PeerSendAdmission::Accepted : PeerSendAdmission::Refused;
         }
@@ -714,9 +776,9 @@ final class PeerLink extends AbstractClient
         }
         return self::afterHostedPublication(
             $server, $held, $frame, $turn,
-            static fn (): PeerSendAdmission => self::needsPublicationScope($frame)
-                ? $server->membershipWrite($held, $turn, $positionAssigned, $mayAdmit)
-                : $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit),
+            self::needsPublicationScope($frame)
+                ? static fn (): PeerSendAdmission => $server->membershipWrite($held, $turn, $positionAssigned, $mayAdmit)
+                : static fn (): PeerSendAdmission => $server->admitToSession($held, $turn, $positionAssigned, $mayAdmit),
         );
     }
 
@@ -725,43 +787,100 @@ final class PeerLink extends AbstractClient
      * The packed frame keeps the RT mark it took when it was offered.
      *
      * @param PeerServer $server Owner of admission and its failure outcomes
-     * @param ?PeerNodeSession $held Recipient generation
+     * @param PeerNodeSession $held Recipient generation
      * @param PeerDTO $frame Frame supplying the affected addresses and placement order
      * @param PeerPackedFrame $turn Payload whose after mark is already stamped
      * @param Closure(): PeerSendAdmission $write Admits the frame when its publication predecessors are positioned
      * @return PeerSendAdmission Immediate disposition or acceptance into the hosted publication order
      */
     private static function afterHostedPublication(
-        PeerServer $server, ?PeerNodeSession $held, PeerDTO $frame, PeerPackedFrame $turn, Closure $write,
+        PeerServer $server, PeerNodeSession $held, PeerDTO $frame, PeerPackedFrame $turn, Closure $write,
     ): PeerSendAdmission {
-        $hosted = $held?->placementTopic(PeerTopicName::HostedAgents);
-        if ($hosted === null || self::topicOf($frame) !== null) {
+        if (self::topicOf($frame) !== null) {
             return $write();
         }
         $keys = self::agentIdsOf($frame);
-        $placement = $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO;
-        $followsPlacement = $placement || $frame instanceof PeerAgentRestartDTO;
-        if ($keys === [] && !$followsPlacement) {
+        $placement = $frame instanceof PeerPlaceAgentDTO || $frame instanceof PeerStopAgentDTO || $frame instanceof PeerAgentRestartDTO;
+        if ($keys === [] && !$placement) {
             return $write();
         }
 
+        $hosted = $held->placementTopic(PeerTopicName::HostedAgents);
+        $position = $hosted?->requiredPositionFor($keys) ?? [0, 0];
         $admission = null;
         $returned = false;
-        $unwritten = $turn->slot instanceof PeerFrameReply ? $turn->slot->reportUnwritten(...) : null;
-        $hosted->writeAfterPublication(
-            $keys, $hosted->requiredPositionFor($keys),
-            static function () use ($server, $held, $turn, $write, $unwritten, &$admission, &$returned): void {
+        $unwritten = null;
+        if ($turn->slot instanceof PeerFrameReply) {
+            $reply = $turn->slot;
+            $nodeId = $held->nodeId;
+            $unwritten = static function () use ($server, $reply, $nodeId): void {
+                if (!$server->peerOwnersRetired) {
+                    $reply->reportUnwritten($nodeId, null);
+                }
+            };
+        }
+        $actionRefusal = $frame instanceof PeerSignalDTO && $frame->actionRefusalAllowed && $turn->request === null ? $unwritten : null;
+        $windowCurrent = $frame instanceof PeerSignalDTO ? $frame->windowAdmissionCurrent : null;
+        $afterWindowInput = null;
+        if ($windowCurrent !== null) {
+            $return = $frame->windowSubscribeReturn;
+            $report = $return === null ? $unwritten : static function () use ($return, $unwritten): void {
+                if ($return->ownsWindowSubscribeReturn()) {
+                    $unwritten?->__invoke();
+                }
+            };
+            $id = $held->holdWindowSubscribe(strlen($turn->json) + strlen("\n"),
+                static fn (): PeerSendAdmission => $windowCurrent() ? $write() : PeerSendAdmission::Refused, $report,
+            );
+            if ($id === null) {
+                return PeerSendAdmission::Refused;
+            }
+            $session = WeakReference::create($held);
+            $return?->watchWindowSubscribe(static fn () => $session->get()?->withdrawWindowSubscribe($id));
+            $unwritten = $actionRefusal = static function () use ($held, $id): void {
+                $original = $held->takeWindowSubscribe($id);
+                ($original[2] ?? null)?->__invoke();
+            };
+            $admit = static function () use ($held, $id, &$admission, &$returned): void {
+                $original = $held->takeWindowSubscribe($id);
+                if ($original !== null) {
+                    $admission = $original[1]();
+                    if ($returned && $admission === PeerSendAdmission::Refused) {
+                        $original[2]?->__invoke();
+                    }
+                }
+            };
+            $afterWindowInput = $server->pendingFreezeWindowInputVisit($held);
+        } else {
+            $admit = static function () use ($server, $held, $turn, $write, $unwritten, $actionRefusal, &$admission, &$returned): void {
                 $admission = $write();
                 if ($returned && $admission === PeerSendAdmission::Refused) {
                     if ($turn->request !== null) {
                         $server->refuseRequestAdmission($held, $turn->request);
                     }
-                    $unwritten?->__invoke($held->nodeId, null);
+                    if ($actionRefusal !== null) {
+                        $server->discardPeerData(static function () use ($actionRefusal): bool {
+                            $actionRefusal();
+                            return false;
+                        });
+                    } else {
+                        $unwritten?->__invoke();
+                    }
                 }
+            };
+        }
+        $held->writeAfterFreezePublication(
+            static function () use ($hosted, $keys, $position, $admit, $placement, $unwritten): void {
+                if ($hosted === null) {
+                    $admit();
+                    return;
+                }
+                $hosted->writeAfterPublication($keys, $position, $admit, $placement, $unwritten);
             },
+            $placement || $turn->groups !== [] ? $keys : [],
             $placement,
-            $followsPlacement,
-            $unwritten === null ? null : static fn () => $unwritten($held->nodeId, null),
+            $actionRefusal,
+            $afterWindowInput,
         );
         $returned = true;
         return $admission ?? PeerSendAdmission::Accepted;
@@ -796,6 +915,7 @@ final class PeerLink extends AbstractClient
     /**
      * Move staged bytes only as transport room opens; count only actual native removal.
      *
+     * @throws InvalidArgumentException Never: freeze byte counts are nonnegative
      * @throws SocketException When transport writing fails
      * @throws HilosException When a transport callback cannot complete
      */
@@ -815,26 +935,55 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * @throws InvalidArgumentException Never: freeze byte counts are nonnegative
      * @throws SocketException When transport writing fails
      * @throws HilosException When a transport callback cannot complete
      */
     private function writePortion(): void
     {
         $topicSpaceBefore = $this->hasPlacementTopicWriteSpace();
-        $this->fillOutboundBuffer();
-        $beforeBytes = strlen($this->writeBuffer);
+        $revokedBytes = $this->fillOutboundBuffer();
+        $beforeBytes = $this->pendingTransportBytes();
+        if (($this->freezeTape || $this->nodeReportTape) && !$this->reserveTapeOffer($beforeBytes)) {
+            if ($revokedBytes > 0) {
+                $this->notifyTopicWriteProgress(true);
+            }
+            $this->markReady();
+            return;
+        }
+        $unstarted = $this->unstartedNodeReport;
+        if ($unstarted !== null && !($unstarted->reportCurrent)()) {
+            $this->recordOutboundRemoval($beforeBytes);
+            $this->writeBuffer = '';
+            if ($this->continuation?->bottom() === $unstarted) {
+                $this->continuation->dequeue();
+                $this->continuation = null;
+                $this->ordinaryOutboundBytes -= $unstarted->remainingBytes;
+                $this->retireBytes($unstarted->endPosition, $unstarted->remainingBytes);
+            }
+            $this->nodeReportTape = false;
+            $this->unstartedNodeReport = null;
+            $this->notifyTopicWriteProgress(true);
+            $this->markReady();
+            return;
+        }
         $closeWhenDrained = $this->closeWhenOutputDrained;
         $this->closeWhenOutputDrained = false;
         try {
             parent::write();
         } finally {
             if (!$this->shouldClose) {
-                $written = $beforeBytes - strlen($this->writeBuffer);
+                $written = $beforeBytes - $this->pendingTransportBytes();
                 $this->recordOutboundRemoval($written);
-                if (($written > 0 || !$topicSpaceBefore)
-                    && $this->nodeSession?->writer() === $this && $this->hasPlacementTopicWriteSpace()) {
-                    $this->nodeSession->placementTopicProgress();
+                if ($written > 0
+                    || ($this->transport instanceof SocketWriteRetention && $this->transport->pendingWriteBytes() > 0)) {
+                    $this->unstartedNodeReport = null;
                 }
+                if ($this->writeBuffer === '') {
+                    $this->freezeTape = false;
+                    $this->nodeReportTape = false;
+                }
+                $this->notifyTopicWriteProgress($written > 0 || $revokedBytes > 0 || !$topicSpaceBefore);
             } else {
                 $this->discardOutbound();
             }
@@ -855,6 +1004,64 @@ final class PeerLink extends AbstractClient
         }
     }
 
+    /** @param bool $placementProgress Whether a write or the queue accounting may have freed placement capacity */
+    private function notifyTopicWriteProgress(bool $placementProgress): void
+    {
+        if ($this->nodeSession?->writer() === $this) {
+            $this->nodeSession->session->wakeFreezePart();
+            if ($placementProgress && $this->hasPlacementTopicWriteSpace()) {
+                $this->nodeSession->placementTopicProgress();
+            }
+        }
+    }
+
+    /**
+     * @param int $bytes Remaining bytes of the isolated tape
+     * @return bool Whether both the offer and any shifted slice fit the current dispatch
+     * @throws InvalidArgumentException Never: the offers are nonnegative
+     */
+    private function reserveTapeOffer(int $bytes): bool
+    {
+        $budget = $this->server->freezeTransportBudget();
+        if ($budget === null) {
+            return true;
+        }
+        if ($this->tapeOffset !== 0 && $this->tapeSlice === null) {
+            if ($budget->takeExact($bytes) === null) {
+                return false;
+            }
+            $this->tapeSlice = substr($this->writeBuffer, $this->tapeOffset);
+        }
+        return $budget->takeExact($bytes) !== null;
+    }
+
+    /** @return string The reserved suffix of the unchanged original tape */
+    protected function bytesToWrite(): string
+    {
+        return $this->tapeSlice ?? ($this->tapeOffset === 0 ? $this->writeBuffer : substr($this->writeBuffer, $this->tapeOffset));
+    }
+
+    /** @return int Bytes still owed by the physical writer */
+    protected function pendingTransportBytes(): int
+    {
+        return strlen($this->writeBuffer) - $this->tapeOffset;
+    }
+
+    /** @param int $written Bytes acknowledged at the marked or ordinary tape head */
+    protected function consumeWrittenBytes(int $written): void
+    {
+        if (!$this->freezeTape && !$this->nodeReportTape) {
+            parent::consumeWrittenBytes($written);
+            return;
+        }
+        $this->tapeSlice = null;
+        $this->tapeOffset += $written;
+        if ($this->tapeOffset === strlen($this->writeBuffer)) {
+            $this->writeBuffer = '';
+            $this->tapeOffset = 0;
+        }
+    }
+
     /** @return bool Whether native or staged serialized bytes still need transport */
     public function hasPendingWrite(): bool
     {
@@ -868,6 +1075,7 @@ final class PeerLink extends AbstractClient
     {
         if (!$this->shouldClose) {
             parent::markShouldClose();
+            $this->retireNodeReportRead();
             $this->server->onLinkMarkedClosing($this);
         }
     }
@@ -962,6 +1170,7 @@ final class PeerLink extends AbstractClient
             return;
         }
         $this->replaced = true;
+        $this->retireNodeReportRead();
         $this->discardHostedSnapshot();
         $this->stopReading();
         $this->discardOutbound();
@@ -1073,6 +1282,7 @@ final class PeerLink extends AbstractClient
         $this->candidateIdentity = null;
         $this->remoteIdentity = null;
         $this->droppedHere = true;
+        $this->retireNodeReportRead();
         $this->stopReading();
         $this->closeOnceWritten();
         $this->armLiveness();
@@ -1093,15 +1303,35 @@ final class PeerLink extends AbstractClient
         if (!$this->activationHeld && $this->waitingActivation !== null) {
             $this->completeWaitingActivation();
         }
-        if (!$this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->holdsSnapshotReader($this)) {
+        if (!$this->isFreezeReadHeld() && !$this->isHostedSnapshotReadHeld()) {
             parent::read();
         }
+    }
+
+    /** Wakes the original reader once the freeze cursor took the accepted part. */
+    public function resumeFreezeRead(): void
+    {
+        $this->continueReadBuffer();
+        $this->markReady();
+    }
+
+    /** @return bool Whether the exact session holds its next read behind parser work */
+    private function isFreezeReadHeld(): bool
+    {
+        return $this->nodeSession !== null && $this->server->holdsFreezeRead($this->nodeSession);
+    }
+
+    /** @return bool Whether each positive transport read reaches the cursor in its own buffer */
+    protected function keepsReadChunks(): bool
+    {
+        return true;
     }
 
     /** Wakes a released parser at its parked position before the next socket read. */
     public function resumeHostedSnapshot(): void
     {
         $this->continueReadBuffer();
+        $this->markReady();
     }
 
     /** Drops input belonging to a reader that will no longer take positions on this session. */
@@ -1109,6 +1339,12 @@ final class PeerLink extends AbstractClient
     {
         $this->deferredHostedSnapshot = null;
         $this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->forgetSnapshotReader($this);
+    }
+
+    /** @return bool Whether the exact session has parked this reader behind hosted snapshot capacity */
+    private function isHostedSnapshotReadHeld(): bool
+    {
+        return $this->nodeSession?->placementTopic(PeerTopicName::HostedAgents)?->holdsSnapshotReader($this) ?? false;
     }
 
     /** @param string $bytes Next application read, retained whole until this reader gets its turn */
@@ -1121,7 +1357,7 @@ final class PeerLink extends AbstractClient
     /** @return bool Whether the cursor or a later parked portion still holds input */
     protected function hasBufferedInput(): bool
     {
-        return $this->deferredHostedSnapshot !== null
+        return $this->deferredHostedSnapshot !== null || $this->freezeLine !== null
             || $this->queuedInputBytes !== 0 || $this->inputCursor->consumed < strlen($this->readBuffer);
     }
 
@@ -1130,6 +1366,7 @@ final class PeerLink extends AbstractClient
      * more, not even the frames already in its buffer ({@see self::markReplaced()}).
      *
      * @throws SocketException If buffer size or JSON depth exceeds limits
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
      * @throws PeerTransportException When a peer control frame arrives out of sequence
      * @throws InvalidArgumentException When the re-hydrate signal cannot be named
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
@@ -1147,12 +1384,25 @@ final class PeerLink extends AbstractClient
             // parsing the frames that followed in the same read, or a trailing gossip frame
             // would be mis-flagged as arriving before the (now-undone) handshake. A replacement that its
             // own hello or welcome has just held stops before the next frame, which stays in the buffer.
-            if ($this->shouldClose || $this->activationHeld || $this->sessionEnded() || $this->replaced || $this->gaveWay) {
+            if ($this->shouldClose || $this->activationHeld || $this->sessionEnded() || $this->replaced || $this->gaveWay
+                || $this->isFreezeReadHeld() || $this->isHostedSnapshotReadHeld()) {
                 break;
             }
 
-            if ($this->deferredHostedSnapshot === null
-                && !$this->hasCompleteJsonMessage($this->readBuffer, $this->inputCursor, $this->queuedInputBytes)) {
+            $complete = $this->deferredHostedSnapshot !== null || $this->freezeLine !== null
+                || $this->hasCompleteJsonMessage(
+                    $this->readBuffer, $this->inputCursor, $this->queuedInputBytes + $this->inputPrefixBytes,
+                );
+            if ($this->deferredHostedSnapshot === null && $this->nodeReportReadEpoch === null
+                && $this->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE
+                && $this->server->freezeTransportBudget() !== null) {
+                $this->nodeReportReadEpoch = $this->server->protectedModeReportEpoch();
+            }
+            if (!$complete) {
+                if ($this->inputCursor->scanDeferred) {
+                    $this->continueReadBuffer();
+                    break;
+                }
                 if ($this->inputChunks->isEmpty()) {
                     break;
                 }
@@ -1160,31 +1410,77 @@ final class PeerLink extends AbstractClient
                     $this->continueReadBuffer();
                     break;
                 }
-                $this->inputCursor->compact($this->readBuffer);
-                $chunk = $this->inputChunks->dequeue();
-                $this->queuedInputBytes -= strlen($chunk);
-                $bytesLeft -= strlen($chunk);
+                if (!$this->advanceInputChunk()) {
+                    $this->continueReadBuffer();
+                    break;
+                }
+                $bytesLeft -= strlen($this->readBuffer);
                 --$chunksLeft;
-                $this->readBuffer .= $chunk;
-                unset($chunk);
                 continue;
             }
             if ($processed === self::MAX_MESSAGES_PER_READ) {
                 $this->continueReadBuffer();
                 break;
             }
-            $message = $this->deferredHostedSnapshot ?? $this->inputCursor->take($this->readBuffer);
-            $this->deferredHostedSnapshot = null;
+            if ($this->deferredHostedSnapshot !== null) {
+                $message = $this->deferredHostedSnapshot;
+                $this->deferredHostedSnapshot = null;
+            } else {
+                if ($this->inputCursor->markedType() === PeerPageAccessReassessDTO::MESSAGE_TYPE
+                    && ($budget = $this->freezeScanBudget()) !== null) {
+                    if (!$this->advanceReassessmentRead($budget)) {
+                        $this->continueReadBuffer();
+                        break;
+                    }
+                    ++$processed;
+                    continue;
+                }
+                if ($this->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE
+                    && (($budget = $this->server->freezeTransportBudget()) !== null || $this->nodeReportReadEpoch !== null)) {
+                    if (!$this->advanceNodeReportRead($budget ?? new RtWorkBudget())) {
+                        $this->continueReadBuffer();
+                        break;
+                    }
+                    ++$processed;
+                    continue;
+                }
+                if ($this->freezeLine !== null) {
+                    if ($this->takeFreezeTransportBytes(strlen($this->freezeLine)) === null) {
+                        $this->continueReadBuffer();
+                        break;
+                    }
+                    $message = $this->freezeLine;
+                    $this->freezeLine = null;
+                } else {
+                    if ($this->inputCursor->markedType() === PeerFreezePartDTO::MESSAGE_TYPE) {
+                        $this->freezeLine = $this->takeInputLine(metered: true);
+                        if ($this->freezeLine === null) {
+                            $this->continueReadBuffer();
+                            break;
+                        }
+                        continue;
+                    }
+                    $message = $this->takeInputLine(metered: false);
+                }
+            }
             ++$processed;
-
+            $freezePart = false;
             try {
                 $data = json_decode($message, true);
                 if (!is_array($data)) {
                     throw new PeerTransportException('Peer frame is not a JSON object');
                 }
+                $freezePart = ($data[PeerDTO::TYPE] ?? null) === PeerFreezePartDTO::MESSAGE_TYPE;
+                if (($data[PeerTopicSnapshotDTO::FIELD_TOPIC] ?? null) === PeerTopicName::Freeze->value
+                    && in_array($data[PeerDTO::TYPE] ?? null, [PeerTopicSnapshotDTO::MESSAGE_TYPE, PeerTopicChangeDTO::MESSAGE_TYPE], true)) {
+                    throw new PeerTransportException('Freeze publications require peer_freeze_part');
+                }
                 $frame = PeerDTO::fromWireData($data, $message);
                 $after = PeerSessionWire::afterOf($frame, $data);
                 $bytes = strlen($message);
+                if ($freezePart && $this->nodeSession?->writer() !== $this) {
+                    throw new PeerTransportException('Freeze frame arrived outside its active node session');
+                }
                 $request = PeerRequestWire::envelopeOf($data);
                 $envelope = $this->incomingEnvelope($frame, $data, $message);
                 if (($request !== null || $frame instanceof PeerRequestOutcomeDTO || $frame instanceof PeerTopicResyncDTO)
@@ -1208,11 +1504,15 @@ final class PeerLink extends AbstractClient
                 } elseif ($envelope?->isAcknowledgementOnly()) {
                     $this->nodeSession->session->receive($envelope);
                 } elseif ($envelope !== null || $after !== null || $frame->frameDelivery()->orderGroups !== [] || self::topicOf($frame) !== null) {
-                    $this->receiveControl($frame, $envelope, $request, $after, $bytes);
+                    $positions = $envelope === null ? null : [$envelope->sequence, $envelope->acknowledged];
+                    $this->receiveControl($frame, $positions, $request, $after, $bytes);
                 } else {
                     $this->handleFrame($frame);
                 }
             } catch (PeerTransportException $e) {
+                if ($freezePart && $this->nodeSession?->writer() === $this) {
+                    $this->server->rejectFreezeInput($this->nodeSession, $e);
+                }
                 Logger::warning("Peer link dropped: {$e->getMessage()}");
                 $this->droppedHere = true;
                 $this->markShouldClose();
@@ -1226,35 +1526,273 @@ final class PeerLink extends AbstractClient
     }
 
     /**
+     * @return bool Whether the next original input fragment became the active buffer
+     * @throws InvalidArgumentException Never: switching a marked range has only a structural cost
+     */
+    private function advanceInputChunk(): bool
+    {
+        $budget = $this->inputCursor->scanNeedsReservation() && $this->inputCursor->consumed < strlen($this->readBuffer)
+            ? $this->freezeScanBudget() : null;
+        if ($budget !== null && $budget->takeExact() === null) {
+            return false;
+        }
+        $range = $this->inputCursor->retainMarkedPrefix($this->readBuffer);
+        if ($range !== null) {
+            [$offset, $length] = $range;
+            $this->inputPrefixes ??= new SplQueue();
+            $this->inputPrefixes->enqueue([$this->readBuffer, $offset, $length]);
+            $this->inputPrefixBytes += $length;
+        }
+        $this->readBuffer = $this->inputChunks->dequeue();
+        $this->queuedInputBytes -= strlen($this->readBuffer);
+        return true;
+    }
+
+    /**
+     * @param bool $metered Whether this frame's copy and extraction share the freeze allowance
+     * @return ?string One complete line, or null until it can be extracted
+     * @throws InvalidArgumentException Never: the original ranges have nonnegative lengths
+     */
+    private function takeInputLine(bool $metered): ?string
+    {
+        if ($this->inputPrefixes === null) {
+            return !$metered || $this->takeFreezeTransportBytes($this->inputCursor->completedRange()[1]) !== null
+                ? $this->inputCursor->take($this->readBuffer) : null;
+        }
+        $this->lineExtraction ??= $this->extractInputRanges();
+        while ($this->lineExtraction->valid()) {
+            if ($metered && $this->takeFreezeTransportBytes($this->lineExtraction->current()) === null) {
+                return null;
+            }
+            $this->lineExtraction->next();
+        }
+        $message = $this->lineExtraction->getReturn();
+        $this->lineExtraction = null;
+        if ($metered) {
+            $this->retireInputPrefixes();
+        } else {
+            $this->inputPrefixes = null;
+            $this->inputPrefixBytes = 0;
+        }
+        $this->inputCursor->skip();
+        return $message;
+    }
+
+    /** @return Generator<int, int, mixed, string> Paid extraction of just this completed frame */
+    private function extractInputRanges(): Generator
+    {
+        $parts = [];
+        [$offset, $length] = $this->inputCursor->completedRange();
+        $width = $length + $this->inputPrefixBytes;
+        foreach ($this->inputPrefixes as [$buffer, $start, $size]) {
+            yield $size;
+            $parts[] = substr($buffer, $start, $size);
+        }
+        if ($length !== 0) {
+            yield $length;
+            $parts[] = substr($this->readBuffer, $offset, $length);
+        }
+        if (count($parts) === 1) {
+            return $parts[0];
+        }
+        yield $width;
+        return implode($parts);
+    }
+
+    /**
+     * @param RtWorkBudget $budget Shared allowance for extracting, decoding and accepting one line
+     * @return bool Whether the original input can move on from this line
+     * @throws InvalidArgumentException Never: scan reservations and validated positions are nonnegative
+     * @throws HilosException When the accepted frame's callback cannot complete
+     */
+    private function advanceReassessmentRead(RtWorkBudget $budget): bool
+    {
+        try {
+            $this->reassessmentRead ??= $this->readReassessment();
+            if (!self::advanceInputReader($this->reassessmentRead, $budget)) {
+                return false;
+            }
+            $this->retireInputPrefixes();
+            $this->server->retireFreezeTransportBytes($this->readBuffer, $this->inputCursor->completedRange()[1]);
+            $this->inputCursor->skip();
+        } catch (PeerTransportException $failure) {
+            Logger::warning("Peer link dropped: {$failure->getMessage()}");
+            $this->droppedHere = true;
+            $this->markShouldClose();
+        }
+        $this->reassessmentRead = null;
+        return true;
+    }
+
+    /**
+     * @return Generator<int, FreezeJsonScan|int> Native intake of the common DTO without assembling a long line
+     * @throws HilosException When the received announcement or session position is invalid
+     */
+    private function readReassessment(): Generator
+    {
+        yield 0;
+        $this->requireHandshaked(PeerPageAccessReassessDTO::MESSAGE_TYPE);
+        $retire = $this->server->protectedModeReportRetirement();
+        $reader = new FreezeJsonReader(new FreezeJsonReaderContainer(FreezeWireShape::ReassessmentObject, true, $retire));
+        FreezePayloadRetirement::bind($reader, $retire);
+        $fields = [];
+        try {
+            yield from $this->feedInputRanges($reader);
+            $fields = $reader->finish();
+            if (!is_array($fields) || ($fields[PeerDTO::TYPE] ?? null) !== PeerPageAccessReassessDTO::MESSAGE_TYPE) {
+                throw new PeerTransportException('Invalid native page access reassessment');
+            }
+            $frame = yield from PeerPageAccessReassessDTO::fromStreamedFields($fields, $reader);
+            $after = PeerSessionWire::afterOf($frame, $fields);
+            $request = PeerRequestWire::envelopeOf($fields);
+            if (array_key_exists(PeerUploadStream::FIELD_SEQUENCE, $fields) || array_key_exists(PeerUploadStream::FIELD_ACKNOWLEDGED, $fields)) {
+                throw new PeerTransportException('Only upload frames may carry upload positions');
+            }
+            $positions = PeerSessionWire::positionsOf($fields);
+            if ($positions === null || $this->nodeSession === null) {
+                throw new PeerTransportException('Page access reassessment arrived without peer session positions');
+            }
+            yield 0;
+            if ($this->shouldClose || $this->nodeSession?->writer() !== $this) {
+                return;
+            }
+            [, $length] = $this->inputCursor->completedRange();
+            $this->receiveControl($frame, $positions, $request, $after, $length + $this->inputPrefixBytes, metered: true);
+        } finally {
+            $retire($reader->retireString());
+            if (is_array($fields)) {
+                FreezePayloadRetirement::release($reader, $fields);
+            }
+        }
+    }
+
+    /**
      * @param PeerDTO $frame Frame parsed from this link's input
-     * @param ?PeerSessionEnvelope $envelope Numbered control, absent for unconfirmed control
+     * @param ?array{int, int} $positions Numbered control positions, absent for unconfirmed control
      * @param ?PeerRequestWire $request Sender's request coordinates
      * @param ?int $after Required terminal RT prefix of this session
      * @param int $bytes Original line size for the bounded receive hold
-     * @throws PeerTransportException When ordered control has no authenticated session
-     * @throws InvalidArgumentException When a numbered admission cannot form its envelope
-     * @throws HilosException When an admitted frame cannot apply its cluster fact
-     * @throws RandomException When dispatch cannot obtain entropy
+     * @param bool $metered Whether this native reassessment also spends a release step on the freeze budget
+     * @throws Throwable When the session cannot accept or dispatch the frame
      */
     private function receiveControl(
-        PeerDTO $frame, ?PeerSessionEnvelope $envelope, ?PeerRequestWire $request, ?int $after, int $bytes,
+        PeerDTO $frame, ?array $positions, ?PeerRequestWire $request, ?int $after, int $bytes, bool $metered = false,
     ): void {
         $held = $this->nodeSession;
         if ($held === null || $this->remoteIdentity?->nodeId !== $held->nodeId) {
             throw new PeerTransportException('Control arrived outside its authenticated node session');
         }
         $topic = self::topicOf($frame instanceof PeerRequestOutcomeDTO && $frame->reply !== null ? $frame->reply : $frame);
-        $requiresWriter = $topic === PeerTopicName::Freeze || $frame instanceof PeerProtectedModeCircleDTO;
-        $ignore = ($requiresWriter && $held->writer() !== $this)
-            || ($frame instanceof PeerSourceInterestAnsweredDTO && $frame->nodeId !== $held->nodeId);
-        $admit = $ignore
-            ? static fn (?Closure $accepted) => $accepted?->__invoke()
-            : fn (?Closure $accepted) => $this->admitControl($held, $frame, $topic, $request, $after, $bytes, $accepted);
-
-        if ($envelope === null) {
+        $admit = fn (?Closure $accepted) => $this->admitControl($held, $frame, $topic, $request, $after, $bytes, $accepted, $metered);
+        if ($positions === null) {
             $admit(null);
         } else {
-            $held->receive($envelope, $admit);
+            $held->session->receivePosition($positions[0], $positions[1], $admit);
+        }
+    }
+
+    /**
+     * @param Generator<int, FreezeJsonScan|int> $read Suspended native parser
+     * @param RtWorkBudget $budget Same dispatch as the framing cursor
+     * @return bool Whether the parser completed this line
+     * @throws InvalidArgumentException Never: scan reservations are nonnegative
+     */
+    private static function advanceInputReader(Generator $read, RtWorkBudget $budget): bool
+    {
+        while ($read->valid()) {
+            $step = $read->current();
+            $granted = FreezeJsonScan::reserve($budget, $step);
+            if ($granted === null) {
+                return false;
+            }
+            FreezeJsonScan::resume($read, $budget, $step, $granted);
+        }
+        return true;
+    }
+
+    /**
+     * @param RtWorkBudget $budget Shared freeze read and verification allowance
+     * @return bool Whether the full line may leave the input buffer
+     * @throws EnvException When recognized authority cannot be read
+     * @throws InvalidArgumentException Never: scan reservations are nonnegative
+     */
+    private function advanceNodeReportRead(RtWorkBudget $budget): bool
+    {
+        try {
+            $epoch = $this->server->protectedModeReportEpoch();
+            if ($this->nodeReportReadEpoch !== null && $this->nodeReportReadEpoch !== $epoch) {
+                $this->retireNodeReportRead(framed: true);
+                return true;
+            }
+            if ($this->nodeReportRead === null) {
+                $this->nodeReportRead = $this->readNodeReport($epoch);
+                $this->nodeReportReadEpoch = $epoch;
+            }
+            if (!self::advanceInputReader($this->nodeReportRead, $budget)) {
+                return false;
+            }
+            $this->retireNodeReportRead();
+        } catch (PeerTransportException $failure) {
+            Logger::warning("Peer link dropped: {$failure->getMessage()}");
+            $this->droppedHere = true;
+            $this->markShouldClose();
+        }
+        $this->nodeReportRead = null;
+        return true;
+    }
+
+    /** @param bool $framed Whether a complete line has reached the reader without starting its payload cursor */
+    private function retireNodeReportRead(bool $framed = false): void
+    {
+        $this->nodeReportReadEpoch = null;
+        if ($this->nodeReportRead === null && !$framed) {
+            return;
+        }
+        $this->retireInputPrefixes();
+        $this->nodeReportRead = null;
+        $this->server->retireFreezeTransportBytes($this->readBuffer, $this->inputCursor->markedBytes($this->readBuffer));
+        $this->inputCursor->skip();
+    }
+
+    /** Transfers scanned input to the budget owner without copying or walking its buffers. */
+    private function retireInputPrefixes(): void
+    {
+        $prefixes = $this->inputPrefixes;
+        if ($prefixes === null) {
+            return;
+        }
+        $this->inputPrefixes = null;
+        $this->inputPrefixBytes = 0;
+        ($this->server->protectedModeReportRetirement())((static function () use ($prefixes): Generator {
+            while (!$prefixes->isEmpty()) {
+                yield from FreezePayloadRetirement::portions($prefixes->bottom()[2]);
+                $prefixes->dequeue();
+            }
+        })());
+    }
+
+    /**
+     * @param int $epoch Authority held while the original report was received
+     * @return Generator<int, FreezeJsonScan|int> Paid decoding, validation and admission of the complete report
+     * @throws PeerTransportException When the link or diagnostic report is invalid
+     * @throws EnvException When recognized authority cannot be read
+     */
+    private function readNodeReport(int $epoch): Generator
+    {
+        yield 0;
+        $this->requireHandshaked(PeerProtectedModeNodeReportDTO::MESSAGE_TYPE);
+        $retire = $this->server->protectedModeReportRetirement();
+        $reader = new FreezeJsonReader(new FreezeJsonReaderContainer(FreezeWireShape::NodeReport, true, $retire));
+        try {
+            yield from $this->feedInputRanges($reader);
+            $report = $reader->finish();
+            if (!$report instanceof PeerProtectedModeNodeReportDTO) {
+                throw new PeerTransportException('Invalid diagnostic node report');
+            }
+            yield from $report->checkPendingSubset();
+            yield from $this->server->acceptProtectedModeNodeReport($this, $report, $epoch);
+        } finally {
+            $retire($reader->retireString());
         }
     }
 
@@ -1266,12 +1804,26 @@ final class PeerLink extends AbstractClient
      * @param ?int $after Required terminal RT prefix
      * @param int $bytes Original line size
      * @param ?Closure(): void $accepted Publishes the numbered receipt
+     * @param bool $metered Whether this native reassessment also spends a release step on the freeze budget
      * @throws Throwable When the session cannot accept or dispatch the frame
      */
     private function admitControl(
         PeerNodeSession $held, PeerDTO $frame, ?PeerTopicName $topic, ?PeerRequestWire $request, ?int $after, int $bytes,
-        ?Closure $accepted,
+        ?Closure $accepted, bool $metered,
     ): void {
+        if ($frame instanceof PeerFreezePartDTO) {
+            if ($held->writer() === $this) {
+                // The native reader finishes each part before admitting the next position.
+                $accepted?->__invoke();
+                $this->handleFrame($frame);
+            }
+            return;
+        }
+        if ($frame instanceof PeerSourceInterestAnsweredDTO && $frame->nodeId !== $held->nodeId) {
+            $accepted?->__invoke();
+            return;
+        }
+
         $groups = self::incomingOrderGroups($frame, $topic, $held->nodeId);
         $hosted = $frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof HostedAgentsPicture
             ? $held->placementTopic(PeerTopicName::HostedAgents) : null;
@@ -1309,7 +1861,7 @@ final class PeerLink extends AbstractClient
                     $picture->prepareStopCover($hosted->prepareStopCover($bytes));
                 }
                 try {
-                    $server->dispatchSessionControl($held, $frame, $reply, $signal);
+                    $server->dispatchSessionControl($held, $frame, $reply, $signal, $bytes);
                 } finally {
                     if ($picture instanceof HostedAgentsPicture) {
                         $picture->discardPreparedStopCover();
@@ -1321,8 +1873,11 @@ final class PeerLink extends AbstractClient
                 && ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
                 ? static fn (): bool => $server->placementReleaseTerm($held, $frame) !== null
                 : null,
-            awaitCapacity: $hosted === null ? null : static function (Closure $wake) use ($hosted, $frame, $bytes): bool {
-                return $hosted->needsStopCover($frame->version) && $hosted->awaitStopCoverCapacity($bytes, $wake);
+            awaitCapacity: match (true) {
+                $metered => $server->awaitReassessmentCapacity(...),
+                $hosted !== null => static fn (Closure $wake): bool =>
+                    $hosted->needsStopCover($frame->version) && $hosted->awaitStopCoverCapacity($bytes, $wake),
+                default => null,
             },
         ), $accepted);
     }
@@ -1370,6 +1925,104 @@ final class PeerLink extends AbstractClient
         foreach (self::agentIdsOf($frame) as $agentId) {
             $groups[PeerOrderGroup::Agent->value . ':' . $agentId] = true;
         }
+    }
+
+    /**
+     * @param FreezeJsonReader $reader Parser retaining the current grammar state
+     * @return Generator<int, FreezeJsonScan|int> Decode the original ranges without moving the unread suffix
+     * @throws PeerTransportException When the logical value cannot be decoded
+     */
+    private function feedInputRanges(FreezeJsonReader $reader): Generator
+    {
+        foreach ($this->inputPrefixes ?? [] as [$buffer, $start, $bytes]) {
+            yield from $this->feedInputRange($reader, $buffer, $start, $bytes);
+        }
+        [$offset, $length] = $this->inputCursor->completedRange();
+        yield from $this->feedInputRange($reader, $this->readBuffer, $offset, $length);
+    }
+
+    /**
+     * @param FreezeJsonReader $reader Parser retaining the report's current grammar state
+     * @param string $buffer Original transport buffer
+     * @param int $offset Start of the report's range in this buffer
+     * @param int $length Bytes of the report held in this buffer
+     * @return Generator<int, FreezeJsonScan|int> Physical extraction followed by parsing of each slice
+     * @throws PeerTransportException When the diagnostic value cannot be decoded
+     */
+    private function feedInputRange(FreezeJsonReader $reader, string $buffer, int $offset, int $length): Generator
+    {
+        while ($length > 0) {
+            $size = min($length, PeerFreezePartDTO::MAX_PART_BYTES);
+            yield $size;
+            yield from $reader->feed(substr($buffer, $offset, $size));
+            $offset += $size;
+            $length -= $size;
+        }
+    }
+
+    /**
+     * @param int $remaining Bytes available after the marked type on the input cursor
+     * @return ?int Next scan portion or null when the native dispatch has no room
+     * @throws InvalidArgumentException Never: the scan has a nonnegative byte count
+     */
+    private function reserveFreezeScan(int $remaining): ?int
+    {
+        $bytes = min($remaining, PeerFreezePartDTO::MAX_PART_BYTES);
+        $budget = $this->freezeScanBudget();
+        return $budget === null ? $bytes : $budget->take($bytes);
+    }
+
+    /**
+     * @param int $bytes Complete width of one marker operation on its original range
+     * @return ?int Reserved width or null until another dispatch can fund it
+     * @throws InvalidArgumentException Never: candidate token widths are nonnegative
+     */
+    private function reserveFreezeMarker(int $bytes): ?int
+    {
+        $budget = $this->freezeScanBudget();
+        return $budget === null ? $bytes : $budget->takeExact($bytes);
+    }
+
+    /**
+     * @param int $bytes Unvisited suffix after reaching the frame delimiter
+     * @throws InvalidArgumentException Never: the refund stays within the last reservation
+     */
+    private function refundFreezeScan(int $bytes): void
+    {
+        $this->freezeScanBudget()?->refundUnusedBytes($bytes);
+    }
+
+    /**
+     * @return ?RtWorkBudget Shared allowance when the scanner is on the native master
+     * @throws InvalidArgumentException Never: the fixed allowances are nonnegative
+     */
+    private function freezeScanBudget(): ?RtWorkBudget
+    {
+        return ($this->remoteIdentity !== null && $this->livenessTimer !== null)
+            || $this->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE
+            ? $this->server->freezeTransportBudget() : null;
+    }
+
+    /**
+     * @param int $bytes Size of one indivisible physical freeze operation
+     * @return ?int Full reserved size or null when the native dispatch has no room
+     * @throws InvalidArgumentException Never: wire sizes are nonnegative
+     */
+    private function takeFreezeTransportBytes(int $bytes): ?int
+    {
+        $budget = $this->livenessTimer === null ? null : $this->server->freezeTransportBudget();
+        return $budget === null ? $bytes : $budget->takeExact($bytes);
+    }
+
+    /**
+     * @param int $bytes Size of one diagnostic piece, or zero to transfer its buffer reference
+     * @return bool Whether the physical operation fits this dispatch
+     * @throws InvalidArgumentException Never: wire sizes are nonnegative
+     */
+    private function takeNodeReportBytes(int $bytes): bool
+    {
+        $budget = $this->server->freezeTransportBudget();
+        return $budget === null || $budget->takeExact($bytes) !== null;
     }
 
     /**
@@ -1499,6 +2152,19 @@ final class PeerLink extends AbstractClient
             $this->server->onLinkMarkedClosing($this);
         }
         $this->waitingActivation = null;
+        $this->nodeReportRead = null;
+        $this->reassessmentRead = null;
+        $this->lineExtraction = null;
+        $this->inputCursor->discardMarker();
+        $this->retireInputPrefixes();
+        if ($this->freezeLine !== null) {
+            $this->server->retireFreezeTransportBytes($this->freezeLine);
+            $this->freezeLine = null;
+        }
+        $parked = $this->inputCursor->markedBytes($this->readBuffer);
+        if ($parked !== null) {
+            $this->server->retireFreezeTransportBytes($this->readBuffer, $parked);
+        }
         $this->discardHostedSnapshot();
         $this->readBuffer = '';
         if (!$this->inputChunks->isEmpty()) {
@@ -1543,6 +2209,16 @@ final class PeerLink extends AbstractClient
     protected function outboundBackpressureBytes(): int
     {
         return $this->ordinaryOutboundBytes;
+    }
+
+    /**
+     * @param int $bytes Complete numbered line, including its delimiter
+     * @return bool Whether the writer can reserve the freeze line under its ordinary cap
+     */
+    public function hasFreezeWriteRoom(int $bytes): bool
+    {
+        return !$this->replaced && !$this->shouldClose && $this->replay->isEmpty()
+            && $bytes <= $this->maxWriteBufferBytes - $this->outboundBackpressureBytes() - $this->pacedTapeBytes;
     }
 
     /**
@@ -1774,13 +2450,15 @@ final class PeerLink extends AbstractClient
     /**
      * Refill only an empty native buffer. An ordered turn stays at its place in its queue.
      *
+     * @return int Reserved bytes freed by discarding unopened diagnostic reports
      * @throws InvalidArgumentException If a retained position cannot form a numbered envelope
      */
-    private function fillOutboundBuffer(): void
+    private function fillOutboundBuffer(): int
     {
         if ($this->writeBuffer !== '' || $this->shouldClose) {
-            return;
+            return 0;
         }
+        $revokedBytes = 0;
         while (strlen($this->writeBuffer) < $this->maxWriteBufferBytes) {
             // A continuation can finish under a smaller boundary. A new line can reuse
             // its queue until a write portion removes the empty entry at the top.
@@ -1806,6 +2484,24 @@ final class PeerLink extends AbstractClient
                     && !$segment->range->needsFrame()))) {
                 break;
             }
+            $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
+            $reportBytes = $segment?->nextReportBytes();
+            $freezeBytes = $reportBytes ?? ($this->livenessTimer === null ? null : $segment?->range?->nextFreezeWireBytes($session));
+            $reserved = $freezeBytes === null || ($this->writeBuffer === '' && ($reportBytes === null
+                ? $this->takeFreezeTransportBytes($freezeBytes) !== null : $this->takeNodeReportBytes($reportBytes)));
+            if (!$reserved) {
+                break;
+            }
+            if ($reportBytes !== null && !$segment->isPartialFrame() && !($segment->reportCurrent)()) {
+                $queue->dequeue();
+                $revokedBytes += $segment->remainingBytes;
+                $this->ordinaryOutboundBytes -= $segment->remainingBytes;
+                $this->retireBytes($segment->endPosition, $segment->remainingBytes);
+                continue;
+            }
+            if ($reportBytes !== null && !$segment->isPartialFrame()) {
+                $this->unstartedNodeReport = $segment;
+            }
             if ($charged) {
                 unset($this->chargedSegments[$segment->endPosition]);
             } else {
@@ -1816,7 +2512,6 @@ final class PeerLink extends AbstractClient
                 $segment = $queue->bottom();
             }
             $room = $this->maxWriteBufferBytes - strlen($this->writeBuffer);
-            $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
             $bytes = $segment->takeBytes($session, $room);
             $this->appendSpan($segment, $bytes, $segment->range?->skippedBytes ?? 0);
             $this->continuation = $segment->isPartialFrame() ? $queue : null;
@@ -1832,6 +2527,11 @@ final class PeerLink extends AbstractClient
                     unset($this->unconfirmedFences[$this->unconfirmedBoundaries->extract()]);
                 }
             }
+            if ($freezeBytes !== null) {
+                $this->freezeTape = $reportBytes === null;
+                $this->nodeReportTape = $reportBytes !== null;
+                break;
+            }
             if ($segment->lane === PeerWriteLane::Data) {
                 if ($queue === $this->uploads) {
                     $this->preferUpload = false;
@@ -1839,6 +2539,8 @@ final class PeerLink extends AbstractClient
                 break;
             }
         }
+
+        return $revokedBytes;
     }
 
     /**
@@ -1850,6 +2552,9 @@ final class PeerLink extends AbstractClient
     {
         $size = strlen($bytes);
         $this->writeBuffer .= $bytes;
+        if ($segment->budgeted) {
+            $this->pacedTapeBytes += $size;
+        }
         $segment->remainingBytes -= $size + $skipped;
         $this->outboundSegments->enqueue(new PeerWriteSpan($segment->endPosition, $size, $skipped, $segment->budgeted));
     }
@@ -1860,6 +2565,9 @@ final class PeerLink extends AbstractClient
         while (!$this->outboundSegments->isEmpty()) {
             $span = $this->outboundSegments->bottom();
             $removed = min($bytes, $span->remainingBytes);
+            if ($span->budgeted) {
+                $this->pacedTapeBytes -= $removed;
+            }
             $bytes -= $removed;
             $span->remainingBytes -= $removed;
             if ($span->remainingBytes === 0) {
@@ -1899,7 +2607,19 @@ final class PeerLink extends AbstractClient
         if ($this->transport instanceof SocketWriteRetention && $this->transport->pendingWriteBytes() > 0) {
             return;
         }
+        if ($this->freezeTape || $this->nodeReportTape) {
+            $this->server->retireFreezeTransportBytes($this->writeBuffer);
+            if ($this->tapeSlice !== null) {
+                $this->server->retireFreezeTransportBytes($this->tapeSlice);
+                $this->tapeSlice = null;
+            }
+            $this->freezeTape = false;
+            $this->nodeReportTape = false;
+        }
+        $this->unstartedNodeReport = null;
         $this->writeBuffer = '';
+        $this->tapeOffset = 0;
+        $this->pacedTapeBytes = 0;
         if (!$this->hasPendingWrite() && $this->unconfirmedFences === []) {
             return;
         }
@@ -1954,6 +2674,7 @@ final class PeerLink extends AbstractClient
         match (true) {
             $frame instanceof PeerHelloDTO => $this->onHello($frame),
             $frame instanceof PeerWelcomeDTO => $this->onWelcome($frame),
+            $frame instanceof PeerFreezePartDTO => $this->onFreezePart($frame),
             $frame instanceof PeerRequestVoteDTO => $this->onRequestVote($frame),
             $frame instanceof PeerVoteReplyDTO => $this->onVoteReply($frame),
             $frame instanceof PeerHeartbeatDTO => $this->onHeartbeat($frame),
@@ -1972,9 +2693,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerProtectedModeNodeReportDTO => $this->onProtectedModeNodeReport($frame),
             $frame instanceof PeerDbReHydrateDTO => $this->onDbReHydrate($frame),
             $frame instanceof PeerDbReHydratedDTO => $this->onDbReHydrated($frame),
-            $frame instanceof PeerProtectedModeVerifyDTO => $this->onProtectedModeVerify($frame),
-            $frame instanceof PeerProtectedModeProgressDTO => $this->onProtectedModeProgress($frame),
-            $frame instanceof PeerProtectedModeRefreezeDTO => $this->onProtectedModeRefreeze($frame),
             $frame instanceof PeerPingDTO => $this->onPing($frame),
             $frame instanceof PeerPongDTO => $this->onPong(),
             $frame instanceof PeerClockProbeDTO => $this->onClockProbe($frame),
@@ -2109,8 +2827,21 @@ final class PeerLink extends AbstractClient
     private function giveWay(): void
     {
         $this->gaveWay = true;
+        $this->retireNodeReportRead();
         $this->stopReading();
         $this->armLiveness();
+    }
+
+    /**
+     * @param PeerFreezePartDTO $frame One numbered part from the authenticated peer
+     * @throws PeerTransportException When the peer is not active
+     * @throws HilosException When the session cannot accept or refuse the part
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    private function onFreezePart(PeerFreezePartDTO $frame): void
+    {
+        $this->requireHandshaked(PeerFreezePartDTO::MESSAGE_TYPE);
+        $this->server->onFreezePartReceived($this, $frame);
     }
 
     /**
@@ -2324,47 +3055,6 @@ final class PeerLink extends AbstractClient
     {
         $this->requireHandshaked('db re-hydrated');
         $this->server->onDbReHydratedReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode verify frame to the server for this node to act on.
-     *
-     * @param PeerProtectedModeVerifyDTO $frame Incoming protected-mode verify frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    private function onProtectedModeVerify(PeerProtectedModeVerifyDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode verify');
-        $this->server->onProtectedModeVerifyReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode progress frame to the server for the leader to stamp.
-     *
-     * @param PeerProtectedModeProgressDTO $frame Incoming protected-mode progress frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EnvException When current leadership cannot be read
-     */
-    private function onProtectedModeProgress(PeerProtectedModeProgressDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode progress');
-        $this->server->onProtectedModeProgressReceived($this, $frame);
-    }
-
-    /**
-     * Hands a received protected-mode refreeze frame to the server for this node to act on.
-     *
-     * @param PeerProtectedModeRefreezeDTO $frame Incoming protected-mode refreeze frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws EnvException When current leadership cannot be read
-     */
-    private function onProtectedModeRefreeze(PeerProtectedModeRefreezeDTO $frame): void
-    {
-        $this->requireHandshaked('protected-mode refreeze');
-        $this->server->onProtectedModeRefreezeReceived($this, $frame);
     }
 
     /**

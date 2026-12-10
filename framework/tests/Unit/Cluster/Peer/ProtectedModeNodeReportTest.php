@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Closure;
+use Generator;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Consensus\ConsensusInspection;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -12,16 +13,22 @@ use Hilos\Cluster\Leadership;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezeJsonReader;
+use Hilos\Cluster\Peer\Topic\FreezeJsonReaderContainer;
+use Hilos\Cluster\Peer\Topic\FreezeJsonScan;
 use Hilos\Cluster\Peer\Topic\FreezeTopic;
+use Hilos\Cluster\Peer\Topic\FreezeWireShape;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
 use Hilos\Cluster\PendingLeadership;
 use Hilos\Core\EventLoop\EventLoop;
@@ -31,17 +38,26 @@ use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
 use Hilos\ProtectedMode\ProtectedModeQuiesceRoster;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
+use Hilos\Socket\Client\AbstractClient;
+use Hilos\Socket\JsonFrameCursor;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionGenerator;
 use ReflectionMethod;
 use ReflectionProperty;
 use Socket;
@@ -510,6 +526,495 @@ final class ProtectedModeNodeReportTest extends TestCase
             $topic->retireDelivery();
             $loop->close();
         }
+    }
+
+    public function testTheNativeReportMovesOnePendingChangeThroughEveryMasterAndTheRtProjection(): void
+    {
+        $this->leader = 'node-a';
+        $server = $this->server();
+        $links = [$this->link($server, 'node-b'), $this->link($server, 'node-c')];
+        foreach ($links as [$link, $far]) {
+            self::assertSame([], $this->sentReports($link, $far));
+        }
+        $participants = $this->largeRoster();
+        $pending = array_slice($participants, 0, 40);
+        $revision = 0;
+        $roster = FreezeBarrierRoster::fromNodes($participants);
+        $port = $this->createMockForIntersectionOfInterfaces([ProtectedModeCoordinator::class, ProtectedModeQuiesceRoster::class]);
+        $port->method('quiesceRoster')->willReturn($roster);
+        $outstanding = FreezeBarrierRoster::fromNodes($pending);
+        $port->method('pendingRoster')->willReturnCallback(static function () use (&$outstanding): ?FreezeBarrierRoster { return $outstanding; });
+        $port->method('pendingNodesRevision')->willReturnCallback(static function () use (&$revision): int { return $revision; });
+        $port->expects(self::never())->method('pendingNodeIds');
+        $server->registerProtectedMode($port);
+        Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow(
+            new ProtectedModeQuiesceData('manual_maintenance', 'index', null, 'node-b', null), null,
+        );
+        $loop = new EventLoop();
+        $server->attachEventLoop($loop);
+        try {
+            $sent = $this->advanceLargeLocalReport($server, $loop, $links, 100.0);
+            $localWire = new ReflectionProperty(PeerServer::class, 'nodeReportWire');
+            $packedRoster = new ReflectionProperty($localWire->getValue($server), 'roster');
+            $encodedRoster = $packedRoster->getValue($localWire->getValue($server));
+            self::assertNotNull($encodedRoster);
+            foreach ($sent as $report) {
+                self::assertSame($participants, $report->quiesceNodeIds);
+                self::assertSame($pending, $report->pendingNodeIds);
+                self::assertGreaterThan(FreezeDispatchBudget::BYTES, strlen($report->toJson()));
+            }
+            self::assertCount(count($participants) + 3, $this->rows());
+            $rows = array_column($this->rows(), 'quiesced', 'nodeId');
+            $settled = array_pop($pending);
+            self::assertFalse($rows[$settled]);
+            $outstanding = FreezeBarrierRoster::fromNodes($pending);
+            ++$revision;
+            foreach ($this->advanceLargeLocalReport($server, $loop, $links, 101.0) as $report) {
+                self::assertSame($participants, $report->quiesceNodeIds);
+                self::assertSame($pending, $report->pendingNodeIds);
+            }
+            self::assertSame($encodedRoster, $packedRoster->getValue($localWire->getValue($server)));
+            $updated = array_column($this->rows(), 'quiesced', 'nodeId');
+            $rows[$settled] = true;
+            self::assertSame($rows, $updated);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testNativeProjectionWaitsForCapacityAndRevokesTheOldMembershipAttempt(): void
+    {
+        $server = $this->server();
+        $loop = new EventLoop();
+        $shares = new FreezeDispatchBudget();
+        $work = new WorkerCircleWork($shares);
+        $work->bind($loop);
+        $server->shareFreezeWorkBudget($shares);
+        $server->shareFreezeRtWork($work);
+        $server->attachEventLoop($loop);
+        $room = false;
+        RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+        RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool { return $room; });
+        try {
+            $row = Hilos::$rt->hilosProtectedModeRuntime;
+            $row->actions->updateProgressEpoch('pending');
+            $drain = function () use ($server, $loop): void {
+                for ($turn = 0; $turn < 96; ++$turn) {
+                    $loop->tick();
+                    $this->tick($server, 100.0);
+                }
+            };
+            $drain();
+            $projection = new ReflectionProperty($server, 'nodeReportProjection');
+            $original = $projection->getValue($server);
+            self::assertTrue($original->isWaiting());
+            self::assertFalse($loop->hasReadyWork());
+            self::assertNull($row->maintenanceNodes);
+            $drain();
+            self::assertSame($original, $projection->getValue($server));
+            self::assertFalse($loop->hasReadyWork());
+
+            Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('new-node', 'Offline node', NodeRole::Slave, []), 100.0);
+            $drain();
+            self::assertFalse($original->isWaiting());
+            self::assertTrue($projection->getValue($server)->isWaiting());
+            self::assertFalse($loop->hasReadyWork());
+            self::assertNull($row->maintenanceNodes);
+            $room = true;
+            RtOrdinaryAdmission::handOnCommitted();
+            $drain();
+            self::assertNull($projection->getValue($server));
+            self::assertSame(['new-node', 'node-a'], array_column($this->rows(), 'nodeId'));
+            $published = $row->maintenanceNodesBasis();
+            $drain();
+            self::assertSame($published, $row->maintenanceNodesBasis());
+            self::assertFalse($loop->hasReadyWork());
+        } finally {
+            RtOrdinaryAdmission::reset();
+            $server->detachEventLoop();
+            $work->bind(null);
+            $loop->close();
+        }
+    }
+
+    /** @param bool $revoked Whether a later authority withdraws the original lift */
+    #[TestWith([false], 'original release')]
+    #[TestWith([true], 'revoked release')]
+    public function testDirectLiftNoticeWaitsForCurrentReportsAndTheirRtPublication(bool $revoked): void
+    {
+        $server = $this->server();
+        [$link, $far] = $this->link($server, 'node-b');
+        $this->feed($link, $far, $this->leaderReport());
+        $this->tick($server, 100.0);
+        $loop = new EventLoop();
+        $shares = new FreezeDispatchBudget();
+        $work = new WorkerCircleWork($shares);
+        $work->bind($loop);
+        $server->shareFreezeWorkBudget($shares);
+        $server->shareFreezeRtWork($work);
+        $server->attachEventLoop($loop);
+        $recorder = new NodeReportSyncRecorder();
+        Hilos::$sr = $recorder;
+        try {
+            $drain = function () use ($server, $loop): void {
+                for ($turn = 0; $turn < 96; ++$turn) {
+                    $loop->tick();
+                    $this->tick($server, 100.0);
+                }
+            };
+            $drain();
+            $notices = [];
+            $defer = new ReflectionMethod($server, 'deferDirectLift');
+            $defer->invoke($server, static fn (): bool => true, function (Closure $isCurrent) use (&$notices, $recorder): Closure {
+                return function () use (&$notices, $recorder, $isCurrent): void {
+                    self::assertTrue($isCurrent());
+                    $notices[] = [array_column($this->rows(), 'phase'), array_column($this->rows(), 'quiesced'), count($recorder->updates)];
+                };
+            });
+            $drain();
+            self::assertSame(['inactive', 'verifying'], array_column($this->rows(), 'phase'));
+            self::assertSame([], $notices);
+            self::assertFalse($loop->hasReadyWork());
+
+            $room = false;
+            RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+            RtOrdinaryAdmission::consumeBy(static function () use (&$room): bool { return $room; });
+            Hilos::$rt->hilosProtectedModeRuntime->actions->updateProgressEpoch('pending');
+            $updatesBeforeProjection = count($recorder->updates);
+            $server->onProtectedModeNodeReportReceived($link, new PeerProtectedModeNodeReportDTO('inactive', $this->term, null, null, null));
+            $drain();
+            self::assertSame(['inactive', 'verifying'], array_column($this->rows(), 'phase'));
+            self::assertSame([], $notices);
+            self::assertFalse($loop->hasReadyWork());
+
+            if ($revoked) {
+                ++$this->term;
+                $server->protectedModeReportEpoch();
+            }
+            $room = true;
+            RtOrdinaryAdmission::handOnCommitted();
+            $drain();
+            self::assertSame(['inactive', 'inactive'], array_column($this->rows(), 'phase'));
+            self::assertSame($revoked ? [] : [[['inactive', 'inactive'], [null, null], $updatesBeforeProjection + 1]], $notices);
+            self::assertFalse($loop->hasReadyWork());
+        } finally {
+            RtOrdinaryAdmission::reset();
+            $server->detachEventLoop();
+            $work->bind(null);
+            $loop->close();
+        }
+    }
+
+    public function testAReplacedReportReaderPaysForReleaseAndTheSuccessorPublishesTheCompleteRound(): void
+    {
+        $server = $this->server();
+        [$old, $far] = $this->link($server, 'node-b');
+        $topic = new ReflectionProperty(PeerServer::class, 'freezeTopic')->getValue($server);
+        $inbox = new ReflectionProperty(PeerServer::class, 'protectedModeNodeReports');
+        $reader = new ReflectionProperty(PeerLink::class, 'nodeReportRead');
+        $participants = $this->largeRoster();
+        $pending = array_slice($participants, 0, 40);
+        $frame = new PeerProtectedModeNodeReportDTO('verifying', $this->term, $participants, $pending, 'node-b');
+        $loop = new EventLoop();
+        $server->attachEventLoop($loop);
+        try {
+            $this->feed($old, $far, $frame);
+            for ($turn = 0; $turn < 16 && $reader->getValue($old) === null; ++$turn) {
+                $loop->tick();
+                $old->read();
+            }
+            self::assertNotNull($reader->getValue($old));
+            self::assertSame([], $inbox->getValue($server));
+            [$new, $newFar] = $this->link($server, 'node-b');
+            self::assertNull($reader->getValue($old));
+            self::assertSame([], $inbox->getValue($server));
+            $server->onLinkClosed($old);
+            $server->removeClient($old);
+            self::assertTrue($topic->hasDelivery());
+            $retiredBytes = 0;
+            for ($turn = 0; $turn < 256 && $topic->hasDelivery(); ++$turn) {
+                $loop->tick();
+                $budget = $server->freezeTransportBudget();
+                self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $budget->usedSteps());
+                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $budget->usedBytes());
+                $retiredBytes += $budget->usedBytes();
+            }
+            self::assertFalse($topic->hasDelivery());
+            self::assertGreaterThan(FreezeDispatchBudget::BYTES, $retiredBytes);
+
+            array_pop($pending);
+            $newFrame = new PeerProtectedModeNodeReportDTO('active', $this->term, $participants, $pending, 'node-b');
+            $this->feed($new, $newFar, $newFrame);
+            $receivedBytes = 0;
+            for ($turn = 0; $turn < 4096 && $inbox->getValue($server) === []; ++$turn) {
+                $loop->tick();
+                $new->read();
+                $budget = $server->freezeTransportBudget();
+                self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $budget->usedSteps());
+                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $budget->usedBytes());
+                $receivedBytes += $budget->usedBytes();
+            }
+            self::assertGreaterThan(FreezeDispatchBudget::BYTES, $receivedBytes);
+            $report = $inbox->getValue($server)['node-b'];
+            self::assertSame($newFrame->toArray(), $report->toArray());
+            for ($turn = 0; $turn < 8192 && Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodesBasis()[1] === null; ++$turn) {
+                $loop->tick();
+                $this->tick($server, 100.0);
+            }
+            $projected = array_column($this->rows(), 'quiesced', 'nodeId');
+            self::assertFalse($projected[$participants[0]]);
+            self::assertTrue($projected[$participants[count($pending)]]);
+
+            $epoch = new ReflectionProperty(PeerLink::class, 'nodeReportReadEpoch');
+            $line = $frame->toJson() . "\n";
+            $prefixBytes = 1024;
+            $loop->tick();
+            self::assertSame($prefixBytes, socket_write($newFar, substr($line, 0, $prefixBytes)));
+            $new->read();
+            self::assertNotNull($epoch->getValue($new));
+            self::assertNull($reader->getValue($new));
+            $this->leader = null;
+            $server->protectedModeReportEpoch();
+            $this->leader = 'node-b';
+            $server->protectedModeReportEpoch();
+            self::assertSame(strlen($line) - $prefixBytes, socket_write($newFar, substr($line, $prefixBytes)));
+            for ($turn = 0; $turn < 128 && $epoch->getValue($new) !== null; ++$turn) {
+                $loop->tick();
+                $new->read();
+            }
+            self::assertNull($epoch->getValue($new));
+            $kept = $inbox->getValue($server)['node-b'];
+            self::assertSame('active', $kept->phase);
+            self::assertNull($kept->pendingNodeIds);
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    /** @param bool $delimiterOnly Whether continuation starts at the completed report's LF */
+    #[TestWith([false], 'continuation inside the report')]
+    #[TestWith([true], 'continuation at the LF')]
+    public function testMixedReadKeepsTheScannedReportPrefixInItsOriginalBuffer(bool $delimiterOnly): void
+    {
+        $server = $this->server();
+        [$link, $far] = $this->link($server, 'node-b');
+        $buffer = new ReflectionProperty(AbstractClient::class, 'readBuffer');
+        $cursor = new ReflectionProperty(PeerLink::class, 'inputCursor')->getValue($link);
+        $scan = new ReflectionProperty(JsonFrameCursor::class, 'scan');
+        $inbox = new ReflectionProperty(PeerServer::class, 'protectedModeNodeReports');
+        $report = new PeerProtectedModeNodeReportDTO('active', $this->term, $this->largeRoster(), [], 'node-b');
+        $line = $report->toJson() . "\n";
+        $prefixBytes = $delimiterOnly ? strlen($line) - 1 : FreezeDispatchBudget::BYTES + 1024;
+        $ordinary = (new PeerPingDTO('mixed-read'))->toJson() . "\n";
+        $first = $ordinary . substr($line, 0, $prefixBytes);
+        $tail = substr($line, $prefixBytes);
+        $loop = new EventLoop();
+        $server->attachEventLoop($loop);
+        try {
+            self::assertSame(strlen($first), socket_write($far, $first));
+            for ($dispatch = 0; $dispatch < 16 && $scan->getValue($cursor) < strlen($first); ++$dispatch) {
+                $before = $scan->getValue($cursor);
+                $loop->tick();
+                $link->read();
+                if ($before >= strlen($ordinary)) {
+                    self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $scan->getValue($cursor) - $before);
+                }
+            }
+            self::assertSame(strlen($first), $scan->getValue($cursor));
+            self::assertSame(strlen($ordinary), $cursor->consumed);
+            self::assertSame($first, $buffer->getValue($link));
+            self::assertSame([], $inbox->getValue($server));
+
+            self::assertSame(strlen($tail), socket_write($far, $tail));
+            $loop->tick();
+            $link->read();
+            self::assertSame($tail, $buffer->getValue($link), 'No byte of the scanned prefix moves into the continuation buffer');
+            $ranges = new ReflectionProperty(PeerLink::class, 'inputPrefixes')->getValue($link);
+            self::assertSame([$first, strlen($ordinary), $prefixBytes], $ranges->bottom());
+            unset($ranges);
+            self::assertSame(strlen($tail) - 1, $scan->getValue($cursor));
+            self::assertSame([], $inbox->getValue($server));
+            $read = new ReflectionProperty(PeerLink::class, 'nodeReportRead')->getValue($link);
+            $feed = array_find(new ReflectionGenerator($read)->getTrace(), static fn (array $frame): bool =>
+                ($frame['class'] ?? null) === FreezeJsonReader::class && $frame['function'] === 'feed');
+            self::assertSame(substr($line, 0, PeerFreezePartDTO::MAX_PART_BYTES), $feed['args'][0]);
+            unset($read, $feed);
+
+            for ($dispatch = 0; $dispatch < 256 && $inbox->getValue($server) === []; ++$dispatch) {
+                $loop->tick();
+                $link->read();
+                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $server->freezeTransportBudget()->usedBytes());
+            }
+            self::assertSame($report->toArray(), $inbox->getValue($server)['node-b']->toArray());
+            self::assertSame('', $buffer->getValue($link));
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testOneGatherKeepsTheNativeReadsAroundAnOrdinaryLineAndAReport(): void
+    {
+        $server = $this->server();
+        $loop = new EventLoop();
+        $shared = new FreezeDispatchBudget();
+        $server->shareFreezeWorkBudget($shared);
+        $server->attachEventLoop($loop);
+        try {
+            [$link, $far] = $this->link($server, 'node-b');
+            $transport = new ReflectionProperty(AbstractClient::class, 'transport')->getValue($link);
+            $active = new ReflectionProperty(AbstractClient::class, 'readBuffer');
+            $prefixes = new ReflectionProperty(PeerLink::class, 'inputPrefixes');
+            $inbox = new ReflectionProperty(PeerServer::class, 'protectedModeNodeReports');
+            $ordinary = (new PeerPingDTO('mixed-read'))->toJson() . "\n";
+            $participants = $this->largeRoster();
+            $participants[0] .= 'ė';
+            $report = new PeerProtectedModeNodeReportDTO('active', $this->term, $participants, [], 'node-b');
+            $line = $report->toJson() . "\n";
+            $markerSplit = strpos($line, PeerProtectedModeNodeReportDTO::MESSAGE_TYPE) + 5;
+            $stringSplit = strpos($line, 'ė') + 1;
+            $first = substr($ordinary, 0, -1);
+            $second = "\n" . substr($line, 0, $markerSplit);
+            $third = substr($line, $markerSplit, $stringSplit - $markerSplit);
+            $fourth = substr($line, $stringSplit);
+            $transport->readLimits = [strlen($first), strlen($second), strlen($third), strlen($fourth)];
+
+            self::assertSame(strlen($ordinary . $line), socket_write($far, $ordinary . $line));
+            $link->read();
+            self::assertSame([], $transport->readLimits, 'One client read gathered all four positive native reads');
+            self::assertSame($fourth, $active->getValue($link));
+            self::assertSame([[$second, 1, $markerSplit], [$third, 0, strlen($third)]], iterator_to_array($prefixes->getValue($link)));
+            self::assertSame([], $inbox->getValue($server));
+
+            $remaining = FreezeDispatchBudget::STEPS;
+            $shared->workerDemand = static function () use (&$remaining): bool {
+                return $remaining > 0;
+            };
+            $competing = $loop->createReadyWork(static function () use ($shared, $loop, &$remaining): void {
+                if ($remaining > 0 && $shared->worker($loop)->takeExact(PeerFreezePartDTO::MAX_PART_BYTES) !== null) {
+                    --$remaining;
+                }
+            });
+            for ($dispatch = 0; $dispatch < 256 && $inbox->getValue($server) === []; ++$dispatch) {
+                $competing->markReady();
+                $loop->tick();
+                $link->read();
+                $peer = $shared->peer($loop);
+                $worker = $shared->worker($loop);
+                self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $peer->usedSteps() + $worker->usedSteps());
+                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $peer->usedBytes() + $worker->usedBytes());
+            }
+            self::assertSame(0, $remaining);
+            self::assertArrayHasKey('node-b', $inbox->getValue($server));
+            self::assertSame($report->toArray(), $inbox->getValue($server)['node-b']->toArray());
+        } finally {
+            $server->detachEventLoop();
+            $loop->close();
+        }
+    }
+
+    public function testReportStringWaitsForExtractionUtf8AndAppendAtTheOriginalPosition(): void
+    {
+        $first = 'participant-';
+        $text = 'é' . str_repeat('r', 64);
+        $report = new PeerProtectedModeNodeReportDTO('active', $this->term, [$first . $text], [], 'node-b');
+        $line = $report->toJson();
+        $position = strpos($line, $text);
+        $reader = new FreezeJsonReader(new FreezeJsonReaderContainer(FreezeWireShape::NodeReport, true, static function (Generator $release): void {
+        }));
+        $this->advanceReportCodec($reader->feed(substr($line, 0, $position)), new RtWorkBudget());
+        $held = new ReflectionProperty(FreezeJsonReader::class, 'text');
+        self::assertSame($first, $held->getValue($reader));
+
+        $fragment = $reader->feed(substr($line, $position, strlen($text)));
+        $width = strlen($text);
+        $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, $width);
+        $this->advanceReportCodec($fragment, $budget);
+        self::assertSame($width, $budget->usedBytes());
+        self::assertSame(1, $budget->usedSteps());
+        self::assertSame($width, $fragment->current(), 'The unique scan was paid while extraction still waits');
+        self::assertSame($first, $held->getValue($reader));
+
+        foreach ([$width, 1, $width, $width] as $spent) {
+            $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, $spent);
+            $this->advanceReportCodec($fragment, $budget);
+            self::assertSame($spent, $budget->usedBytes());
+            self::assertSame(1, $budget->usedSteps());
+            if ($fragment->valid()) {
+                self::assertSame($first, $held->getValue($reader));
+            }
+        }
+        self::assertFalse($fragment->valid());
+        self::assertSame($first . $text, $held->getValue($reader));
+        $this->advanceReportCodec($reader->feed(substr($line, $position + $width)), new RtWorkBudget());
+        self::assertSame($report->toArray(), $reader->finish()->toArray());
+    }
+
+    /**
+     * @param Generator<int, FreezeJsonScan|int, int> $read Decoder over one original fragment
+     * @param RtWorkBudget $budget Allowance available before the next operation
+     */
+    private function advanceReportCodec(Generator $read, RtWorkBudget $budget): void
+    {
+        while ($read->valid()) {
+            $step = $read->current();
+            $granted = FreezeJsonScan::reserve($budget, $step);
+            if ($granted === null) {
+                return;
+            }
+            FreezeJsonScan::resume($read, $budget, $step, $granted);
+        }
+    }
+
+    /** @return list<string> Valid report ids that make a diagnostic line exceed a whole dispatch */
+    private function largeRoster(): array
+    {
+        return array_map(static fn (int $number): string => 'participant-' . $number . '-' . str_repeat('x', 90), range(1, 352));
+    }
+
+    /**
+     * @param PeerServer $server Server preparing the original report
+     * @param EventLoop $loop Shared dispatch through packing, sending and projection
+     * @param list<array{PeerLink, Socket}> $recipients Real recipient sockets
+     * @param float $now Fixed tick time for this version
+     * @return list<PeerProtectedModeNodeReportDTO> Complete lines actually emitted by each writer
+     */
+    private function advanceLargeLocalReport(PeerServer $server, EventLoop $loop, array $recipients, float $now): array
+    {
+        $previousProjection = Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodesBasis()[1];
+        $buffers = array_fill(0, count($recipients), '');
+        $positioned = [];
+        for ($turn = 0; $turn < 8192; ++$turn) {
+            $loop->tick();
+            $this->tick($server, $now);
+            $emitted = 0;
+            foreach ($recipients as $index => [$link, $far]) {
+                $link->write();
+                $piece = socket_read($far, 65536);
+                if ($piece === false || $piece === '') {
+                    continue;
+                }
+                $emitted += strlen($piece);
+                $buffers[$index] .= $piece;
+                if (str_ends_with($buffers[$index], "\n")) {
+                    self::assertArrayNotHasKey($index, $positioned);
+                    $frame = PeerDTO::fromWire(rtrim($buffers[$index], "\n"));
+                    self::assertInstanceOf(PeerProtectedModeNodeReportDTO::class, $frame);
+                    $positioned[$index] = $frame;
+                }
+            }
+            $budget = $server->freezeTransportBudget();
+            self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $budget->usedSteps());
+            self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $budget->usedBytes());
+            self::assertLessThanOrEqual($budget->usedBytes(), $emitted);
+            $projection = Hilos::$rt->hilosProtectedModeRuntime->maintenanceNodesBasis()[1];
+            if (count($positioned) === count($recipients) && $projection !== $previousProjection) {
+                return array_values($positioned);
+            }
+        }
+        self::fail('The paid diagnostic report or its complete RT projection did not finish');
     }
 
     public function testSlaveSendsEvenWithoutRuntimeAndNeverPublishesAMasterProjection(): void

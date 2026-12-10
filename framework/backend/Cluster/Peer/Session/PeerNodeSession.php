@@ -6,6 +6,7 @@ namespace Hilos\Cluster\Peer\Session;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
@@ -34,6 +35,7 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use LogicException;
 use Random\RandomException;
+use SplQueue;
 use stdClass;
 use Throwable;
 use WeakMap;
@@ -147,6 +149,33 @@ final class PeerNodeSession
     /** @var array<string, PeerPlacementTopicSession> Opted-in topics keyed by name, owned by this exact session */
     private array $placementTopics = [];
 
+    /** Freeze publications that have a turn but no final numbered part yet. */
+    private int $waitingFreezeTurns = 0;
+    /** A single idle turn does not need to construct the RT channel. */
+    private ?FreezePeerTurn $unboundFreezeTurn = null;
+    private bool $awaitingBootstrapReservation = false;
+    private ?FreezePeerTurn $bootstrapFreeze = null;
+    /** @var ?SplQueue<array{Closure(): void, ?Closure(): void}> Membership and hand-over at the initial freeze boundary */
+    private ?SplQueue $bootstrapMembership = null;
+    private bool $bootstrapMembershipReady = false;
+    private ?stdClass $workingActivation = null;
+
+    private int $lastFreezeFollower = 0;
+    /** @var ?array{int, SplQueue<array{Closure(): void, ?Closure(): void}>, int} Root and current offer holding the placement order */
+    private ?array $freezePlacementTail = null;
+    /** @var array<string, array{int, SplQueue<array{Closure(): void, ?Closure(): void}>, int}> Root and offer for each contending agent */
+    private array $freezeAgentTails = [];
+
+    /** @var array<int, array{int, Closure(): PeerSendAdmission, ?Closure(): void}> Unnumbered Maintenance subscriptions */
+    private array $windowSubscribes = [];
+    private int $windowSubscribeBytes = 0;
+    /** @var array<int, true> Publication and physical continuations, including canceled turns until their visit */
+    private array $windowSubscribeTurns = [];
+    private int $lastWindowSubscribe = 0;
+
+    /** Window reassessments awaiting their paid sender visit. */
+    private int $waitingWindowTurns = 0;
+
     /** @var array<string, stdClass> Exact hold periods reported by the stream */
     private array $rtRowHolds = [];
 
@@ -188,6 +217,7 @@ final class PeerNodeSession
             },
             resendLimitBytes: $resendLimitBytes,
             cleanup: $cleanup,
+            freezeWriterRoom: fn (int $bytes): bool => $this->writer()?->hasFreezeWriteRoom($bytes) === true,
             onReceipt: $this->placementTopicProgress(...),
         );
     }
@@ -262,6 +292,10 @@ final class PeerNodeSession
         $this->closeUploadStream();
         $this->releaseDisconnectTimer();
         try {
+            $unsent = $this->takeUnsentTurns();
+            if ($unsent !== null) {
+                $this->server->discardPeerData($unsent);
+            }
             $this->closeRtSyncStream();
         } finally {
             $this->session->retire();
@@ -509,7 +543,84 @@ final class PeerNodeSession
      */
     public function rtSyncStream(): RtSyncStreamChannel
     {
-        return $this->rtSyncStream ??= $this->openRtSyncStream();
+        if ($this->rtSyncStream === null) {
+            $this->rtSyncStream = $this->openRtSyncStream();
+            if ($this->unboundFreezeTurn !== null) {
+                $turn = $this->unboundFreezeTurn;
+                $this->unboundFreezeTurn = null;
+                $this->installPeerFreezeTurn($turn);
+            }
+        }
+
+        return $this->rtSyncStream;
+    }
+
+    /** The next reservation is the first snapshot subscribed by this exact session. */
+    public function expectBootstrapFreeze(): void
+    {
+        $this->awaitingBootstrapReservation = true;
+    }
+
+    /**
+     * @param FreezePeerTurn $turn Publication placed behind earlier RT writes on the exact session
+     * @throws Throwable When opening the turn wakes synchronous sender work
+     */
+    public function reservePeerFreezeTurn(FreezePeerTurn $turn): void
+    {
+        ++$this->waitingFreezeTurns;
+        if ($this->awaitingBootstrapReservation) {
+            $this->awaitingBootstrapReservation = false;
+            $this->bootstrapFreeze = $turn;
+        }
+        if ($this->rtSyncStream === null && $this->unboundFreezeTurn === null) {
+            $this->unboundFreezeTurn = $turn;
+            $turn->open();
+            return;
+        }
+        $this->rtSyncStream();
+        $this->installPeerFreezeTurn($turn);
+    }
+
+    /**
+     * @param FreezePeerTurn $turn Publication whose final part has a position
+     * @throws Throwable When the stream cannot release the first subsequent write
+     */
+    public function releasePeerFreezeTurn(FreezePeerTurn $turn): void
+    {
+        --$this->waitingFreezeTurns;
+        $followers = null;
+        if ($this->bootstrapFreeze === $turn) {
+            $this->bootstrapFreeze = null;
+            $followers = $this->bootstrapMembership;
+            $this->bootstrapMembershipReady = $followers?->isEmpty() === false;
+        }
+        if ($this->unboundFreezeTurn === $turn) {
+            $this->unboundFreezeTurn = null;
+            if ($this->bootstrapMembershipReady && $followers !== null) {
+                $this->rtSyncStream()->readyPeerFreezeFollowers($followers);
+            }
+            return;
+        }
+        $this->rtSyncStream?->releasePeerFreezeTurn($turn, $followers);
+    }
+
+    /**
+     * @param FreezePeerTurn $turn Peer turn presented to the stream when it exists
+     * @throws Throwable When opening the turn wakes synchronous sender work
+     */
+    private function installPeerFreezeTurn(FreezePeerTurn $turn): void
+    {
+        $this->rtSyncStream->reservePeerFreezeTurn(
+            $turn,
+            $turn->canVisit(...),
+            static function () use ($turn): bool {
+                if ($turn->isClosed()) {
+                    return true;
+                }
+                $turn->open();
+                return false;
+            },
+        );
     }
 
     /**
@@ -526,6 +637,238 @@ final class PeerNodeSession
     public function outgoingRtRevision(): int
     {
         return $this->rtSyncStream?->outgoingRevision() ?? 0;
+    }
+
+    /**
+     * @param int $bytes Size of the packed line with its original RT mark
+     * @param Closure(): PeerSendAdmission $write Admits the original packed line to this session
+     * @param ?Closure(): void $unwritten Correlated refusal while the original socket address stands
+     * @return ?int A bounded continuation's identity, or null when the reserve cannot admit it
+     */
+    public function holdWindowSubscribe(int $bytes, Closure $write, ?Closure $unwritten): ?int
+    {
+        if ($this->session->endReason() !== null || !$this->session->canRetainPayload($bytes)
+            || $bytes > $this->session->resendWindowBytes() - $this->windowSubscribeBytes
+            || count($this->windowSubscribeTurns) >= PeerAfterHold::FRAME_LIMIT) {
+            return null;
+        }
+        $id = ++$this->lastWindowSubscribe;
+        $this->windowSubscribes[$id] = [$bytes, $write, $unwritten];
+        $this->windowSubscribeBytes += $bytes;
+        $this->windowSubscribeTurns[$id] = true;
+
+        return $id;
+    }
+
+    /**
+     * @param int $id Addressed continuation reaching its admission or abandonment
+     * @return ?array{int, Closure(): PeerSendAdmission, ?Closure(): void} Original payload owner, if it survived
+     */
+    public function takeWindowSubscribe(int $id): ?array
+    {
+        unset($this->windowSubscribeTurns[$id]);
+
+        return $this->releaseWindowSubscribe($id);
+    }
+
+    /** @param int $id Turn canceled by replacement of the exact socket return */
+    public function withdrawWindowSubscribe(int $id): void
+    {
+        $this->releaseWindowSubscribe($id);
+    }
+
+    /**
+     * @param int $id Original unnumbered send
+     * @return ?array{int, Closure(): PeerSendAdmission, ?Closure(): void} Released write and its original outcome
+     */
+    private function releaseWindowSubscribe(int $id): ?array
+    {
+        $original = $this->windowSubscribes[$id] ?? null;
+        if ($original !== null) {
+            unset($this->windowSubscribes[$id]);
+            $this->windowSubscribeBytes -= $original[0];
+        }
+
+        return $original;
+    }
+
+    /**
+     * @param Closure(): void $write Work ordered after this session's pending freeze publications
+     * @param list<string> $keys Agent addresses named by the original offer
+     * @param bool $placement Whether the frame also follows and holds the shared placement order
+     * @param ?Closure(): void $unwritten Refusal if this accepted follower ends before its admission runs
+     * @param ?Closure(Closure(): void, ?Closure(): void=): void $afterWindowInput Attaches the physical turn at its exact visit
+     */
+    public function writeAfterFreezePublication(
+        Closure $write, array $keys, bool $placement, ?Closure $unwritten = null, ?Closure $afterWindowInput = null,
+    ): void
+    {
+        // Physical roots are ordered by the RT FIFO. The latest matching root follows every earlier one.
+        $preceding = $placement ? $this->freezePlacementTail : null;
+        foreach ($keys as $key) {
+            $tail = $this->freezeAgentTails[$key] ?? null;
+            if ($tail !== null && ($preceding === null || $tail[0] > $preceding[0])) {
+                $preceding = $tail;
+            }
+        }
+        $physical = $afterWindowInput !== null || ($placement && $this->waitingFreezeTurns > 0);
+        if (!$physical && $preceding === null) {
+            $write();
+            return;
+        }
+
+        $ordinal = ++$this->lastFreezeFollower;
+        $followers = $physical ? new SplQueue() : $preceding[1];
+        $tail = [$physical ? $ordinal : $preceding[0], $followers, $ordinal];
+        foreach ($keys as $key) {
+            $this->freezeAgentTails[$key] = $tail;
+        }
+        if ($placement) {
+            $this->freezePlacementTail = $tail;
+        }
+        $followers->enqueue([function () use ($write, $keys, $ordinal): void {
+            try {
+                // The next admission stage can claim these keys while this entry still owns them.
+                $write();
+            } finally {
+                foreach ($keys as $key) {
+                    if (($this->freezeAgentTails[$key][2] ?? null) === $ordinal) {
+                        unset($this->freezeAgentTails[$key]);
+                    }
+                }
+                if (($this->freezePlacementTail[2] ?? null) === $ordinal) {
+                    $this->freezePlacementTail = null;
+                }
+            }
+        }, $unwritten]);
+        if ($afterWindowInput !== null) {
+            $attach = function () use ($followers): void {
+                $stream = $this->rtSyncStream();
+                if ($this->waitingFreezeTurns === 0 && !$stream->hasPeerFreezeFollowers()) {
+                    $stream->readyPeerFreezeFollowers($followers);
+                } else {
+                    $stream->writePeerFreezeFollower($followers);
+                }
+            };
+            $afterWindowInput($attach, function () use ($attach, $unwritten): void {
+                $unwritten?->__invoke();
+                if ($this->session->endReason() === null) {
+                    $attach();
+                }
+            });
+        } elseif ($physical) {
+            $this->rtSyncStream()->writePeerFreezeFollower($followers);
+        }
+    }
+
+    /**
+     * @internal
+     * @param Closure(): void $write Admit a Membership delta following bootstrap
+     */
+    public function writeBootstrapMembership(Closure $write): void
+    {
+        $followers = $this->bootstrapMembership ??= new SplQueue();
+        $first = $followers->isEmpty();
+        $followers->enqueue([$write, null]);
+        if ($first) {
+            $this->bootstrapMembershipReady = false;
+            $this->wakeBootstrapMembership();
+        }
+    }
+
+    /**
+     * @internal
+     * @return bool Whether a Membership delta following bootstrap still awaits or is taking admission
+     */
+    public function hasPendingBootstrapMembership(): bool
+    {
+        return $this->workingActivation !== null || $this->bootstrapMembership?->isEmpty() === false;
+    }
+
+    /**
+     * @internal
+     * @param Closure(): void $activate The full hand-over of the current writer
+     * @param bool $native Whether the writer is on the master's native dispatch
+     * @throws Throwable When activation or ordered Membership admission fails
+     */
+    public function duringWorkingActivation(Closure $activate, bool $native): void
+    {
+        $previous = $this->workingActivation;
+        $this->workingActivation = $activation = new stdClass();
+        try {
+            $activate();
+        } finally {
+            if ($this->workingActivation === $activation) {
+                $this->workingActivation = $previous;
+                $this->wakeBootstrapMembership($native);
+            }
+        }
+    }
+
+    /** @param bool $native Whether released work uses the master's Ordinary pass */
+    private function wakeBootstrapMembership(bool $native = true): void
+    {
+        if (!$this->bootstrapMembershipReady && !$this->awaitingBootstrapReservation && $this->bootstrapFreeze === null
+            && $this->workingActivation === null && $this->bootstrapMembership?->isEmpty() === false) {
+            $this->bootstrapMembershipReady = true;
+            if ($native) {
+                $this->rtSyncStream()->readyPeerFreezeFollowers($this->bootstrapMembership);
+            } else {
+                $this->releaseUnboundBootstrapMembership($this->bootstrapMembership);
+            }
+        }
+    }
+
+    /**
+     * @param SplQueue<array{Closure(): void, ?Closure(): void}> $followers Membership admitted on the synchronous hand-over stack
+     * @throws Throwable When a Membership admission fails
+     */
+    private function releaseUnboundBootstrapMembership(SplQueue $followers): void
+    {
+        $failure = null;
+        while ($this->bootstrapMembership === $followers && !$followers->isEmpty()) {
+            try {
+                $followers->bottom()[0]();
+            } catch (Throwable $raised) {
+                if ($failure === null || $raised instanceof RandomException) {
+                    $failure = $raised;
+                }
+            } finally {
+                $followers->dequeue();
+            }
+        }
+        if ($failure !== null) {
+            throw $failure;
+        }
+    }
+
+    /**
+     * @param Closure(): void $write Check exact authority and admit the numbered reassessment
+     * @param ?EventLoop $loop Master dispatch owning the native budget, null on the unbound path
+     * @param Closure(): bool $reserve Reserve the complete reassessment before releasing its native RT turn
+     * @param int $bytes Wire bytes kept in this turn until dispatch or retirement
+     */
+    public function writeWindowInTurn(Closure $write, ?EventLoop $loop, Closure $reserve, int $bytes): void
+    {
+        ++$this->waitingWindowTurns;
+        $release = function () use ($write): void {
+            --$this->waitingWindowTurns;
+            $write();
+        };
+        if ($loop !== null) {
+            $this->rtSyncStream()->writeWindowInTurn($release, $loop, $reserve, $bytes);
+        } elseif ($this->rtSyncStream !== null || $this->unboundFreezeTurn !== null) {
+            $this->rtSyncStream()->writeInTurn($release);
+        } else {
+            $release();
+        }
+    }
+
+    /** @return bool Whether RT or pending freeze work still owns the outgoing stream */
+    public function hasUnsentTurns(): bool
+    {
+        return $this->waitingFreezeTurns > 0 || $this->waitingWindowTurns > 0
+            || ($this->rtSyncStream?->isWriting() ?? false) || ($this->rtSyncStream?->hasPeerFreezeFollowers() ?? false);
     }
 
     /**
@@ -846,6 +1189,58 @@ final class PeerNodeSession
         $this->rtReplicasFrozen = true;
     }
 
+    /**
+     * Takes the frames still waiting for their turn behind the stream's writes, for the owner to
+     * surrender once the session is over or the master leaves ({@see RtSyncStreamChannel::takeUnsentWrites()}):
+     * no writer will carry them.
+     *
+     * @param ?Closure(Generator<int, int>): void $retireWindows Owner of the abandoned freeze reassessments
+     * @return ?Closure(): bool Discards one waiting frame per call until empty, or null when none waits
+     */
+    public function takeUnsentTurns(?Closure $retireWindows = null): ?Closure
+    {
+        $this->waitingFreezeTurns = 0;
+        $this->waitingWindowTurns = 0;
+        $this->unboundFreezeTurn = null;
+        $this->awaitingBootstrapReservation = false;
+        $this->bootstrapFreeze = null;
+        $this->workingActivation = null;
+        $membership = $this->bootstrapMembership;
+        $this->bootstrapMembership = null;
+        if (!$this->bootstrapMembershipReady && $membership?->isEmpty() === false) {
+            $this->server->discardPeerData(static function () use ($membership): bool {
+                $membership->dequeue();
+                return !$membership->isEmpty();
+            });
+        }
+        $this->bootstrapMembershipReady = false;
+        $this->freezePlacementTail = null;
+        if ($this->freezeAgentTails !== []) {
+            $tails = $this->freezeAgentTails;
+            $this->freezeAgentTails = [];
+            $this->server->discardPeerData(static function () use (&$tails): bool {
+                array_pop($tails);
+                return $tails !== [];
+            });
+        }
+
+        $unsent = $this->rtSyncStream?->takeUnsentWrites($retireWindows);
+        $this->windowSubscribeTurns = [];
+        if ($this->windowSubscribes === []) {
+            return $unsent;
+        }
+        return function () use ($unsent): bool {
+            $id = array_key_first($this->windowSubscribes);
+            if ($id === null) {
+                return $unsent?->__invoke() ?? false;
+            }
+            $original = $this->releaseWindowSubscribe($id);
+            $original[2]?->__invoke();
+
+            return $this->windowSubscribes !== [] || $unsent !== null;
+        };
+    }
+
 
     /**
      * Takes the waits for the stream's answers out of the stream, for the server to end on its own pass
@@ -1006,10 +1401,14 @@ final class PeerNodeSession
             return false;
         }
         $this->releaseDisconnectTimer();
+        if ($this->link !== null && $this->link !== $link) {
+            $this->server->onWorkingFreezeWriterLost($this);
+        }
         $this->link = $link;
         $this->identity = $link->remoteIdentity();
         $link->bindSession($this);
         $this->uploadStream?->resume();
+        $this->session->wakeFreezePart();
         $this->placementTopicProgress();
         return true;
     }

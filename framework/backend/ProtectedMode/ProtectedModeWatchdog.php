@@ -6,7 +6,12 @@ namespace Hilos\ProtectedMode;
 
 use Closure;
 use DateTimeImmutable;
+use Generator;
+use Hilos\Cluster\Consensus\ClusterCoordinator;
+use Hilos\Cluster\LeadershipTerm;
 use Hilos\Cluster\NodeName;
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
@@ -18,17 +23,28 @@ use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\ReadyWork;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
+use Hilos\Log\PreparedAgentErrorLine;
 use Hilos\Mail\Template\ProtectedModeClearedMailTemplate;
 use Hilos\Mail\Template\ProtectedModeStuckMailTemplate;
 use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
+use LogicException;
+use SplQueue;
 use Throwable;
 use WeakReference;
 
@@ -58,9 +74,9 @@ use WeakReference;
  * from the row later: that the initiator agent stopped, and that the freeze came back from disk
  * with the daemon. Both are held against the fingerprint they belong to rather than as bare flags,
  * so a fact learned before the first tick is not lost when that tick adopts the freeze, and one
- * left over from a previous freeze can never be read as this one's. A phase of inactive drops
- * everything about that freeze. The latest setting told by a worker remains in memory between
- * freezes; the master never reads the settings database.
+ * left over from a previous freeze can never be read as this one's. An inactive observation
+ * ends the current judgment; an all-clear owed to the observers keeps the original alarm
+ * history until it is sent. The master keeps the worker's latest setting between freezes.
  *
  * **A cluster caveat worth knowing.** Only the leader watches, and the stop of an initiator agent
  * is reported to the master of the node hosting it. When the initiator sits on a follower the
@@ -101,7 +117,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
     private const string UNNAMED_NODE = '(unnamed node)';
 
     /** @var string What an operation with no name on the row is called in a log line */
-    private const string UNNAMED_OPERATION = '(unnamed)';
+    private const string UNNAMED_OPERATION = ProtectedModeWatchdogFreeze::UNNAMED_OPERATION;
 
     /**
      * @var string What an initiator the row does not name is called in a log line
@@ -111,23 +127,31 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      */
     private const string UNNAMED_INITIATOR = '(unnamed)';
 
+    private const string QUIESCE_WITHOUT_NAMES = 'at least one node never confirmed the freeze';
+    private const string QUIESCE_WITH_NAMES = 'these nodes never confirmed the freeze: ';
+    private const string QUIESCE_NODE_SEPARATOR = ', ';
+    private const string STUCK_LOG_PHASE_PREFIX = "' on phase '";
+    private const string STUCK_LOG_PROBLEM_PREFIX = "' is stuck: ";
+    private const string STUCK_LOG_SUFFIX = '. It will not be lifted automatically - the '
+        . 'data here may be half-written, and that decision belongs to a person';
+
     /** @var ?string Fingerprint of the freeze being watched, or null when no freeze stands */
-    private ?string $freeze = null;
+    private ?ProtectedModeWatchdogFreeze $freeze = null;
 
     /** @var int Epoch seconds this process began or inherited the round it is watching */
     private int $freezeSeenAt = 0;
 
     /** @var ?string Fingerprint of the freeze whose initiator agent was reported stopped */
-    private ?string $initiatorLostFor = null;
+    private ?ProtectedModeWatchdogFreeze $initiatorLostFor = null;
 
     /** @var ?string Fingerprint of the freeze this process came up holding, restored from disk */
-    private ?string $restoredFromDiskFor = null;
+    private ?ProtectedModeWatchdogFreeze $restoredFromDiskFor = null;
 
     /** @var ?bool Last manual-restart setting told by a worker; null until the first report */
     private ?bool $manualRestartIsNormal = null;
 
     /** @var ?string Fingerprint whose routine restart was already logged */
-    private ?string $quietRestartNotedFor = null;
+    private ?ProtectedModeWatchdogFreeze $quietRestartNotedFor = null;
 
     /** @var ?ProtectedModeStuckVerdict Verdict already reported for this freeze, or null when none */
     private ?ProtectedModeStuckVerdict $reported = null;
@@ -143,9 +167,6 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
 
     /** @var ?int Epoch seconds the alarm about this freeze was first raised, or null when none was */
     private ?int $alarmRaisedAt = null;
-
-    /** @var ?int Epoch seconds the alarm was last sent out, or null when none was */
-    private ?int $alertedAt = null;
 
     /** @var ?string Operation the freeze protects, kept for the all-clear the lift clears the row before */
     private ?string $alarmOperation = null;
@@ -172,6 +193,46 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
 
     private ?Closure $publish = null;
 
+    /** @var ?Closure(ProtectedModeRuntime, ProtectedModeWatchdogSnapshot, RtRowValues): Generator<int, int> */
+    private ?Closure $publishPrepared = null;
+
+    /** @var ?array<mixed> Current row, generation, decision and pending revision for parked work */
+    private ?array $diagnosticBasis = null;
+
+    /** @var ?Generator<int, int, mixed, array{RtRowValues, ?string}> Pending RT list and notice text */
+    private ?Generator $diagnosticPreparation = null;
+
+    /** @var ?array{RtRowValues, ?string} Ready RT list and problem for this basis */
+    private ?array $diagnostic = null;
+
+    private ?ProtectedModeDiagnosticWrite $diagnosticPublication = null;
+
+    private ?WorkerCircleWork $rtWork = null;
+
+    /** @var ?array{ProtectedModeWatchdogFreeze, ?ProtectedModeWatchdogFreeze, ?ProtectedModeWatchdogFreeze} Checked fingerprint sources */
+    private ?array $observationBasis = null;
+
+    /** @var ?Generator<int, int> Retained exact fingerprint comparison */
+    private ?Generator $observation = null;
+
+    /** @var ?Generator<int, int, mixed, array{?PreparedAgentErrorLine, array<string, mixed>}> Notice under the current judgment */
+    private ?Generator $notice = null;
+
+    /** @var ?Generator<int, ?int> Reminder waiting for its first handoff under the current judgment */
+    private ?Generator $reminder = null;
+
+    /** @var ?Generator<int, ?int> Delivery already owed to its original recipients */
+    private ?Generator $delivery = null;
+
+    /** @var ?Generator<int, ?int> Lift already observed, ordered after any earlier delivery */
+    private ?Generator $liftedNotice = null;
+
+    /** @var SplQueue<Generator<int, int>> Detached long strings awaiting paid release */
+    private readonly SplQueue $retirement;
+
+    /** @var ?array<mixed> Watchdog fields installed by the completed ordinary update */
+    private ?array $diagnosticPublishedBasis = null;
+
     private int $bindingGeneration = 0;
 
     private bool $checkReady = true;
@@ -182,6 +243,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
     public function __construct(
         private readonly ProtectedModeAlertNotifier $notifier = new ProtectedModeAlertNotifier(),
     ) {
+        $this->retirement = new SplQueue();
     }
 
     /**
@@ -190,13 +252,19 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      *
      * @param EventLoop $loop Existing master loop
      * @param Closure(): bool $eligible Current leader or standalone verdict
-     * @param Closure(ProtectedModeWatchdogSnapshot): void $publish Existing item-action publisher
+     * @param Closure(ProtectedModeWatchdogSnapshot): void $publish Synchronous item-action publisher
+     * @param ?Closure(ProtectedModeRuntime, ProtectedModeWatchdogSnapshot, RtRowValues): Generator<int, int|RtPreparedDraft> $publishPrepared
+     *     Portioned item-action publisher on the master
+     * @param ?WorkerCircleWork $rtWork Existing owner of the ordinary RT capacity wake
      */
-    public function attachEventLoop(EventLoop $loop, Closure $eligible, Closure $publish): void
-    {
+    public function attachEventLoop(
+        EventLoop $loop, Closure $eligible, Closure $publish, ?Closure $publishPrepared = null, ?WorkerCircleWork $rtWork = null,
+    ): void {
         $this->detachEventLoop();
         $this->eligible = $eligible;
         $this->publish = $publish;
+        $this->publishPrepared = $publishPrepared;
+        $this->rtWork = $rtWork;
         $owner = WeakReference::create($this);
         $generation = $this->bindingGeneration;
         $this->work = $loop->createReadyWork(static function () use ($owner, $generation): void {
@@ -224,6 +292,11 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
         $this->work = null;
         $this->eligible = null;
         $this->publish = null;
+        $this->clearDiagnostic();
+        $this->publishPrepared = null;
+        $this->observation = null;
+        $this->observationBasis = null;
+        $this->rtWork = null;
     }
 
     /** @return bool Whether a fact or native deadline still owes its guarded phase */
@@ -244,23 +317,40 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      *
      * @param ?float $wallNow Paired epoch observation, current clock by default
      * @param ?float $monotonicNow Paired process observation, current clock by default
+     * @param ?RtWorkBudget $budget Current shared freeze dispatch, absent for synchronous observation
+     * @throws InvalidArgumentException Never: diagnostic step costs are nonnegative
+     * @throws InvalidFormatException When a prepared RT value has the wrong shape
+     * @throws LogicException When the RT writer lifetime is violated
+     * @throws EnvException When the cluster flag is unreadable
      * @throws EventLoopException When the next original deadline cannot be armed or canceled
      * @throws HilosException When the text policy or item-action publisher refuses
      */
-    public function dispatchReady(?float $wallNow = null, ?float $monotonicNow = null): void
+    public function dispatchReady(?float $wallNow = null, ?float $monotonicNow = null, ?RtWorkBudget $budget = null): void
     {
         if (!$this->checkReady || $this->eligible === null) {
             return;
         }
         $this->checkReady = false;
         $this->work?->cancel();
+        if ($budget !== null) {
+            $this->advanceRetirement($budget, 1);
+        }
         if (!(($this->eligible)())) {
+            $this->clearDiagnostic();
             $this->timer?->armAt(null);
+            if ($budget !== null) {
+                $this->advanceIssuedNotices($budget);
+                $this->finishRetirementPass($budget);
+            }
             return;
         }
 
         $wallNow ??= microtime(true);
         $monotonicNow ??= hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
+        if ($budget !== null && $this->publishPrepared !== null) {
+            $this->dispatchNative($budget, $monotonicNow, $wallNow);
+            return;
+        }
         $snapshot = $this->tick((int)$wallNow, $monotonicNow, $wallNow);
         if ($snapshot !== null && $this->publish !== null && ($this->eligible)()) {
             ($this->publish)($snapshot);
@@ -283,7 +373,9 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * @param ?float $wallNow Paired fractional epoch observation; integer observation by default
      * @return ?ProtectedModeWatchdogSnapshot Current judgment and configuration, or null without runtime state
      * @throws HilosException When the server text policy cannot be resolved
+     * @throws InvalidFormatException When stored operation pages are malformed
      * @throws EventLoopException When the nearest native deadline cannot be armed or canceled
+     * @throws LogicException When a retained row lease has closed
      */
     public function tick(int $now, ?float $monotonicNow = null, ?float $wallNow = null): ?ProtectedModeWatchdogSnapshot
     {
@@ -301,6 +393,8 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * @param float $monotonicNow Process observation for private waits
      * @param float $wallNow Fractional epoch paired with the process observation
      * @return ?ProtectedModeWatchdogSnapshot Current judgment, absent with no row
+     * @throws InvalidFormatException When stored operation pages are malformed
+     * @throws LogicException When a retained row lease has closed
      */
     private function observe(int $now, float $monotonicNow, float $wallNow): ?ProtectedModeWatchdogSnapshot
     {
@@ -308,11 +402,28 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
         if ($view === null || $view->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
             $this->reportLifted($now);
             $this->forgetFreeze();
-
-            return $view === null ? null : $this->snapshot(null);
+            $verdict = null;
+        } else {
+            foreach ($this->prepareObservation(self::fingerprintOf($view), $now) as $_) {
+            }
+            $verdict = $this->observeVerdict($view, $now, $monotonicNow, $wallNow);
         }
+        if ($view === null) {
+            return null;
+        }
+        $this->announceVerdict($view, $verdict, $now, $monotonicNow, $wallNow);
+        return $this->snapshot($verdict, $this->pendingRosterFor($verdict)?->nodeIds ?? []);
+    }
 
-        $this->adoptFreeze(self::fingerprintOf($view), $now);
+    /**
+     * @param ProtectedModeRuntime $view Currently occupied row with a checked fingerprint
+     * @param int $now Epoch seconds for existing text and alarm history
+     * @param float $monotonicNow Process observation for private waits
+     * @param float $wallNow Fractional epoch paired with the process observation
+     * @return ?ProtectedModeStuckVerdict Current judgment
+     */
+    private function observeVerdict(ProtectedModeRuntime $view, int $now, float $monotonicNow, float $wallNow): ?ProtectedModeStuckVerdict
+    {
         $this->quiesceDeadline ??= $monotonicNow
             + ($this->freezeSeenAt + $this->quiesceTimeoutSeconds() + self::STRICT_TIMEOUT_STEP_SECONDS - $wallNow);
         $silenceBasis = $this->lastSignOfLife($view);
@@ -324,19 +435,10 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
         $this->noteQuietRestart($view);
 
         $verdict = $this->judge($view, $monotonicNow);
-        $snapshot = $this->snapshot($verdict);
-        if ($verdict === null) {
-            if (
-                $this->restoredFromDiskFor === $this->freeze
-                && $view->isManualMaintenanceWindow()
-                && $this->manualRestartIsNormal === true
-            ) {
-                // Re-arm the verdict for a later switch back to "not normal". Keep the alarm
-                // history: a person already mailed about this freeze still gets its all-clear.
-                $this->reported = null;
-            }
-
-            return $snapshot;
+        if ($verdict === null && $this->restoredFromDiskFor === $this->freeze
+            && $view->isManualMaintenanceWindow() && $this->manualRestartIsNormal === true) {
+            // Keep the all-clear history when re-arming a routine manual restart.
+            $this->reported = null;
         }
 
         if ($verdict === ProtectedModeStuckVerdict::INITIATOR_LOST && $this->initiatorLostAt === null) {
@@ -345,18 +447,28 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
             // reasons with arriving through one door.
             $this->initiatorLostAt = $now;
         }
+        return $verdict;
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Row still authorizing the current judgment
+     * @param ?ProtectedModeStuckVerdict $verdict Current cause, or null while clear
+     * @param int $now Epoch seconds at actual delivery
+     * @param float $monotonicNow Process observation for reminder deadlines
+     * @param float $wallNow Fractional epoch paired with the process observation
+     */
+    private function announceVerdict(
+        ProtectedModeRuntime $view, ?ProtectedModeStuckVerdict $verdict, int $now, float $monotonicNow, float $wallNow,
+    ): void {
+        if ($verdict === null) {
+            return;
+        }
         $isNews = $verdict !== $this->reported;
         if (!$isNews && !$this->reminderIsDue($monotonicNow)) {
-            return $snapshot;
+            return;
         }
 
-        $this->reported = $verdict;
-        $this->alarmRaisedAt ??= $now;
-        $this->alarmOperation = $view->operation;
-        $this->alarmFrozenSince = self::startedSeconds($view) ?? $this->freezeSeenAt;
-        $this->alertedAt = $now;
-        $this->reminderDeadline = $monotonicNow + ($now + $this->alertIntervalSeconds() - $wallNow);
-
+        $this->rememberAlarm($view, $verdict, $view->operation, $now, $monotonicNow, $wallNow);
         $problem = $this->problem($verdict, $view, $now);
         if ($isNews) {
             // Written before the mail and independently of it: it is the one report that cannot
@@ -366,8 +478,557 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
         }
 
         $this->notifier->notifyStuck($this->stuckParams($view, $problem, $now, still: !$isNews));
+    }
 
-        return $snapshot;
+    /**
+     * @param ProtectedModeRuntime $view Occupied row
+     * @param ProtectedModeStuckVerdict $verdict Notice being issued
+     * @param ?string $operation Prepared operation text
+     * @param int $now Epoch seconds at issue
+     * @param float $monotonicNow Paired monotonic observation
+     * @param float $wallNow Paired fractional epoch observation
+     */
+    private function rememberAlarm(
+        ProtectedModeRuntime $view, ProtectedModeStuckVerdict $verdict, ?string $operation, int $now, float $monotonicNow, float $wallNow,
+    ): void {
+        $this->reported = $verdict;
+        $this->alarmRaisedAt ??= $now;
+        $this->retireText($this->alarmOperation);
+        $this->alarmOperation = $operation;
+        $this->alarmFrozenSince = self::startedSeconds($view) ?? $this->freezeSeenAt;
+        $this->scheduleReminder($now, $monotonicNow, $wallNow);
+    }
+
+    /**
+     * @param int $now Epoch seconds at issue
+     * @param float $monotonicNow Paired monotonic observation
+     * @param float $wallNow Paired fractional epoch observation
+     */
+    private function scheduleReminder(int $now, float $monotonicNow, float $wallNow): void
+    {
+        $this->reminderDeadline = $monotonicNow + ($now + $this->alertIntervalSeconds() - $wallNow);
+    }
+
+    /**
+     * @param RtWorkBudget $budget Shared freeze allowance for this dispatch
+     * @param float $monotonicNow Process observation for private waits
+     * @param float $wallNow Fractional epoch paired with the process observation
+     * @throws InvalidArgumentException Never: diagnostic step costs are nonnegative
+     * @throws InvalidFormatException When a prepared RT value has the wrong shape
+     * @throws LogicException When the RT writer lifetime is violated
+     * @throws EnvException When the cluster flag is unreadable
+     * @throws EventLoopException When the next original deadline cannot be armed or canceled
+     * @throws HilosException When the text policy or the item-action publisher refuses
+     */
+    private function dispatchNative(RtWorkBudget $budget, float $monotonicNow, float $wallNow): void
+    {
+        try {
+            $now = (int)$wallNow;
+            $view = $this->freezeRow();
+            $verdict = null;
+            $observed = true;
+            if ($view === null) {
+                $this->observation = null;
+                $this->observationBasis = null;
+            } elseif ($view->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+                if ($this->alarmRaisedAt !== null) {
+                    $this->liftedNotice = $this->prepareLiftedNotice(
+                        $now,
+                        $this->alarmOperation ?? self::UNNAMED_OPERATION,
+                        $this->alarmFrozenSince ?? $now,
+                        $this->alarmRaisedAt,
+                        self::nodeIdentity(),
+                    );
+                }
+                $this->forgetFreeze();
+            } else {
+                $observed = $this->observeNativeFreeze($view, $budget, $now);
+                if ($observed) {
+                    $verdict = $this->observeVerdict($view, $now, $monotonicNow, $wallNow);
+                }
+            }
+
+            $issued = $this->delivery !== null || $this->liftedNotice !== null;
+            $this->advanceIssuedNotices($budget);
+            if (!$observed) {
+                $this->noteChanged();
+                return;
+            }
+
+            $basis = $view === null ? [] : $this->diagnosticBasis($view, $verdict);
+            if ($basis !== $this->diagnosticBasis) {
+                $this->clearDiagnostic();
+                $this->diagnosticBasis = $basis;
+            }
+            if ($issued) {
+                $this->noteChanged();
+                return;
+            }
+            if ($view === null) {
+                return;
+            }
+
+            if ($this->diagnostic === null) {
+                $this->diagnosticPreparation ??= $this->prepareDiagnostic($this->pendingRosterFor($verdict), $verdict);
+                self::advanceDiagnostic($this->diagnosticPreparation, $budget);
+                if ($this->diagnosticPreparation->valid()) {
+                    $this->noteChanged();
+                    return;
+                }
+                $this->diagnostic = $this->diagnosticPreparation->getReturn();
+                $this->diagnosticPreparation = null;
+            }
+
+            [$pending, $problem] = $this->diagnostic;
+            if ($verdict !== null && ($verdict !== $this->reported || $this->reminderIsDue($monotonicNow))) {
+                if ($this->reminder === null) {
+                    $this->notice ??= $this->prepareStuckNotice($view, $verdict, $problem, $now, $verdict !== $this->reported);
+                    self::advanceDiagnostic($this->notice, $budget);
+                    if ($this->notice->valid()) {
+                        $this->noteChanged();
+                        return;
+                    }
+                    [$log, $params] = $this->notice->getReturn();
+                    $this->notice = null;
+                    if ($log !== null) {
+                        $log->publish();
+                        $this->retireText($log->bytes);
+                        $this->rememberAlarm(
+                            $view, $verdict, $params[ProtectedModeStuckMailTemplate::PARAM_OPERATION], $now, $monotonicNow, $wallNow,
+                        );
+                        $this->delivery = $this->deliverNotice($params, cleared: false);
+                        $this->noteChanged();
+                        return;
+                    }
+                    $this->reminder = $this->deliverNotice($params, cleared: false);
+                }
+
+                $reminder = $this->reminder;
+                self::advanceDiagnostic($reminder, $budget, function () use ($reminder, $now, $monotonicNow, $wallNow): void {
+                    $this->scheduleReminder($now, $monotonicNow, $wallNow);
+                    $this->delivery = $reminder;
+                    $this->reminder = null;
+                });
+                if (!$reminder->valid()) {
+                    $this->delivery = null;
+                }
+                $this->noteChanged();
+                return;
+            }
+
+            $recipients = $this->notifier->prepareRecipients();
+            self::advanceDiagnostic($recipients, $budget);
+            if ($recipients->valid()) {
+                $this->noteChanged();
+                return;
+            }
+            if ($this->diagnosticPublishedBasis === $view->watchdogPublicationBasis()) {
+                return;
+            }
+            if ($this->diagnosticPublication === null) {
+                $owner = WeakReference::create($this);
+                $this->diagnosticPublication = new ProtectedModeDiagnosticWrite(
+                    ($this->publishPrepared)($view, $this->snapshot($verdict), $pending),
+                    $this->rtWork,
+                    static fn () => $owner->get()?->noteChanged(),
+                );
+            }
+            $this->diagnosticPublication->advance($budget);
+            if (!$this->diagnosticPublication->isComplete()) {
+                if (!$this->diagnosticPublication->isWaiting()) {
+                    $this->noteChanged();
+                }
+                return;
+            }
+            $this->diagnosticPublication = null;
+            $this->diagnosticPublishedBasis = $view->watchdogPublicationBasis();
+        } finally {
+            $this->finishRetirementPass($budget);
+            $this->armNextDeadline($monotonicNow);
+        }
+    }
+
+    /**
+     * @param RtWorkBudget $budget Shared freeze allowance for previously issued notices
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     */
+    private function advanceIssuedNotices(RtWorkBudget $budget): void
+    {
+        while (($this->delivery ??= $this->liftedNotice) !== null) {
+            if ($this->delivery === $this->liftedNotice) {
+                $this->liftedNotice = null;
+            }
+            self::advanceDiagnostic($this->delivery, $budget);
+            if ($this->delivery->valid()) {
+                $this->noteChanged();
+                return;
+            }
+            $this->delivery = null;
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $params Prepared params keyed by the raw template's PARAM_* constants
+     * @param bool $cleared Whether this is the all-clear
+     * @return Generator<int, ?int> Paid work with null at a handoff
+     */
+    private function deliverNotice(array $params, bool $cleared): Generator
+    {
+        // Establish the lifetime before parking even the first step of a prepared reminder.
+        try {
+            yield 0;
+            yield from $this->notifier->preparedDelivery($params, $cleared);
+        } finally {
+            if ($cleared) {
+                $this->retireText($params[ProtectedModeClearedMailTemplate::PARAM_OPERATION]);
+            } else {
+                $this->retireText(
+                    $params[ProtectedModeStuckMailTemplate::PARAM_OPERATION],
+                    $params[ProtectedModeStuckMailTemplate::PARAM_INITIATOR],
+                    $params[ProtectedModeStuckMailTemplate::PARAM_PROBLEM],
+                );
+            }
+        }
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Occupied source row
+     * @param RtWorkBudget $budget Current watchdog share
+     * @param int $now Epoch of this observation
+     * @return bool Whether exact freeze and scoped fact comparison is complete
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     * @throws InvalidFormatException When stored operation pages are malformed
+     * @throws LogicException When a retained row lease has closed
+     */
+    private function observeNativeFreeze(ProtectedModeRuntime $view, RtWorkBudget $budget, int $now): bool
+    {
+        $current = self::fingerprintOf($view);
+        if ($current->sharesSource($this->observationBasis[0] ?? null)
+            && $this->initiatorLostFor === $this->observationBasis[1] && $this->restoredFromDiskFor === $this->observationBasis[2]) {
+            if ($this->observation === null) {
+                return true;
+            }
+        } else {
+            $this->observationBasis = [$current, $this->initiatorLostFor, $this->restoredFromDiskFor];
+            $this->observation = $this->prepareObservation($current, $now);
+        }
+
+        self::advanceDiagnostic($this->observation, $budget);
+        if ($this->observation->valid()) {
+            return false;
+        }
+        $this->observation = null;
+        $this->observationBasis = [$current, $this->initiatorLostFor, $this->restoredFromDiskFor];
+        return true;
+    }
+
+    /**
+     * @param ProtectedModeWatchdogFreeze $current Exact operation and start source
+     * @param int $now Epoch when observation began
+     * @return Generator<int, int> Work before adopting the fingerprint or matching its sticky facts
+     * @throws InvalidFormatException When stored operation pages are malformed
+     * @throws LogicException When a retained row lease has closed
+     */
+    private function prepareObservation(ProtectedModeWatchdogFreeze $current, int $now): Generator
+    {
+        $same = yield from WorkerCircleWork::paidRtSteps($current->matches($this->freeze));
+        $lost = yield from WorkerCircleWork::paidRtSteps($current->matches($this->initiatorLostFor));
+        $restored = yield from WorkerCircleWork::paidRtSteps($current->matches($this->restoredFromDiskFor));
+        $this->adoptFreeze($same ? $this->freeze : $current, $now);
+        if ($lost) {
+            $this->initiatorLostFor = $this->freeze;
+        }
+        if ($restored) {
+            $this->restoredFromDiskFor = $this->freeze;
+        }
+    }
+
+    /**
+     * @param ProtectedModeRuntime $row Exact mounted freeze row at observation
+     * @param ?ProtectedModeStuckVerdict $verdict Current judgment
+     * @return array<mixed> Scalar and identity facts governing the parked work
+     * @throws EnvException When the cluster flag is unreadable
+     */
+    private function diagnosticBasis(ProtectedModeRuntime $row, ?ProtectedModeStuckVerdict $verdict): array
+    {
+        $cluster = Hilos::$cluster;
+        $switch = $cluster?->protectedMode();
+        $leadership = $cluster?->leadership();
+        [$initiatorType, $initiatorNode] = $row->watchdogInitiatorValues();
+        return [
+            $row->freezeGenerationBasis(), $row->operationValue()?->rootIdentity(), $this->freeze, $row->phase, $row->entryMode,
+            $initiatorType?->rootIdentity(), $row->initiatorAgentIndex, $initiatorNode?->rootIdentity(), $verdict,
+            $verdict === ProtectedModeStuckVerdict::SILENT ? $this->silenceBasis : null,
+            $cluster === null ? null : WeakReference::create($cluster),
+            $leadership === null ? null : WeakReference::create($leadership),
+            $leadership instanceof LeadershipTerm ? $leadership->term() : null,
+            $leadership instanceof ClusterCoordinator ? $leadership->epochRevision() : null,
+            $switch === null ? null : WeakReference::create($switch),
+            $switch instanceof ProtectedModeQuiesceRoster ? $switch->pendingNodesRevision() : null,
+            $switch instanceof ClusterProtectedMode ? $switch->watchdogLinkBasis() : null,
+            $this->manualRestartIsNormal,
+        ];
+    }
+
+    /** Abandons a judgment as soon as the observed source or authority changes. */
+    private function clearDiagnostic(): void
+    {
+        $this->diagnosticBasis = null;
+        $this->diagnosticPreparation = null;
+        $this->retireText($this->diagnostic[1] ?? null);
+        $this->diagnostic = null;
+        $this->notice = null;
+        $this->reminder = null;
+        $this->diagnosticPublication?->cancelWait();
+        $this->diagnosticPublication = null;
+        $this->diagnosticPublishedBasis = null;
+    }
+
+    /**
+     * @param Generator<int, ?int> $cursor Work paused immediately before each paid operation, null before a raw handoff
+     * @param RtWorkBudget $budget Current shared allowance
+     * @param ?Closure(): void $beforeHandoff Commit a revocable notice immediately before the first handoff
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     */
+    private static function advanceDiagnostic(Generator $cursor, RtWorkBudget $budget, ?Closure $beforeHandoff = null): void
+    {
+        while ($cursor->valid() && $budget->takeExact($cursor->current() ?? 0) !== null) {
+            if ($cursor->current() === null) {
+                $beforeHandoff?->__invoke();
+                $beforeHandoff = null;
+            }
+            $cursor->next();
+        }
+    }
+
+    /** @param ?string ...$texts Plain strings leaving the watchdog's preparation or delivery work */
+    private function retireText(?string ...$texts): void
+    {
+        if ($this->publishPrepared === null) {
+            return;
+        }
+        foreach ($texts as $text) {
+            if ($text !== null && strlen($text) > FreezePayloadRetirement::BYTES_PER_STEP) {
+                $this->retirement->enqueue(self::releaseText($text));
+            }
+        }
+    }
+
+    /**
+     * @param string $text Detached string held until its byte portions are paid
+     * @return Generator<int, int> Logical bytes held by the release cursor
+     */
+    private static function releaseText(string $text): Generator
+    {
+        yield from FreezePayloadRetirement::portions(strlen($text));
+    }
+
+    /**
+     * Gives abandoned drafts a turn even while the next notice can spend the rest of the share.
+     *
+     * @param RtWorkBudget $budget Remaining share in the current dispatch
+     * @param int $steps Steps available to retirement in this part of the pass
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     */
+    private function advanceRetirement(RtWorkBudget $budget, int $steps): void
+    {
+        while ($steps > 0 && !$this->retirement->isEmpty()) {
+            $release = $this->retirement->bottom();
+            if ($budget->takeExact($release->current()) === null) {
+                return;
+            }
+            --$steps;
+            $release->next();
+            if (!$release->valid()) {
+                $this->retirement->dequeue();
+            }
+        }
+    }
+
+    /**
+     * @param RtWorkBudget $budget Remaining share in the current dispatch
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     */
+    private function finishRetirementPass(RtWorkBudget $budget): void
+    {
+        $this->advanceRetirement($budget, $budget->availableSteps());
+        if (!$this->retirement->isEmpty()) {
+            $this->noteChanged();
+        }
+    }
+
+    /**
+     * @param ?FreezeBarrierRoster $roster Published pending subset at this revision
+     * @param ?ProtectedModeStuckVerdict $verdict Current judgment
+     * @return Generator<int, int, mixed, array{RtRowValues, ?string}> Segmented RT list and overdue clause
+     * @throws InvalidFormatException Never: node ids are strings
+     * @throws LogicException When the segmented writer lifetime is violated
+     */
+    private function prepareDiagnostic(?FreezeBarrierRoster $roster, ?ProtectedModeStuckVerdict $verdict): Generator
+    {
+        yield 0;
+        $arena = RtRowArena::process();
+        if ($roster === null) {
+            $empty = yield from WorkerCircleWork::paidRtSteps(RtRowWriter::encode([], $arena));
+            return [$empty, $verdict === ProtectedModeStuckVerdict::QUIESCE_OVERDUE ? self::QUIESCE_WITHOUT_NAMES : null];
+        }
+
+        $writer = new RtRowWriter($arena);
+        $position = 0;
+        $problem = self::QUIESCE_WITH_NAMES;
+        try {
+            foreach ($roster->participants() as $id) {
+                $encoded = yield from WorkerCircleWork::paidRtSteps(RtRowWriter::encode($id, $arena));
+                yield from WorkerCircleWork::paidRtSteps($writer->write($position, $encoded));
+                if ($position !== 0) {
+                    yield from self::appendDiagnosticText($problem, self::QUIESCE_NODE_SEPARATOR);
+                }
+                yield from self::appendDiagnosticText($problem, $id);
+                ++$position;
+            }
+            $pending = yield from WorkerCircleWork::paidRtSteps($writer->finish());
+            $prepared = [$pending, $problem];
+            unset($problem);
+            return $prepared;
+        } finally {
+            $this->retireText($problem ?? null);
+        }
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Original occupied row
+     * @param ProtectedModeStuckVerdict $verdict Reason for the alarm
+     * @param ?string $problem Prepared overdue clause, when applicable
+     * @param int $now Epoch when the notice was requested
+     * @param bool $first Whether to prepare the first log line
+     * @return Generator<int, int, mixed, array{?PreparedAgentErrorLine, array<string, mixed>}> Complete log and raw mail params
+     * @throws InvalidFormatException When the operation pages are malformed
+     */
+    private function prepareStuckNotice(
+        ProtectedModeRuntime $view, ProtectedModeStuckVerdict $verdict, ?string $problem, int $now, bool $first,
+    ): Generator {
+        yield 0;
+        $log = null;
+        $name = '';
+        $initiator = '';
+        $initiatorNodeId = '';
+        try {
+            $operation = $view->operationValue();
+            if ($operation === null) {
+                $name = self::UNNAMED_OPERATION;
+            } else {
+                yield from self::readDiagnosticText($operation, $name);
+            }
+            $problem ??= $this->problem($verdict, $view, $now);
+            $node = self::nodeIdentity();
+            [$initiatorType, $initiatorNode] = $view->watchdogInitiatorValues();
+            if ($initiatorType === null) {
+                $initiator = self::UNNAMED_INITIATOR;
+            } else {
+                yield from self::readDiagnosticText($initiatorType, $initiator);
+                if ($view->initiatorAgentIndex !== null) {
+                    yield from self::appendDiagnosticText($initiator, AgentConstants::ID_SEPARATOR);
+                    yield from self::appendDiagnosticText($initiator, (string) $view->initiatorAgentIndex);
+                }
+            }
+            yield from self::appendDiagnosticText($initiator, ' agent on ');
+            $nodeId = $node[ProtectedModeStuckMailTemplate::PARAM_NODE_ID];
+            $nodeName = $node[ProtectedModeStuckMailTemplate::PARAM_NODE_NAME];
+            if ($initiatorNode !== null) {
+                yield from self::readDiagnosticText($initiatorNode, $initiatorNodeId);
+                yield from self::appendDiagnosticText($initiator, $initiatorNodeId);
+            } elseif ($nodeName === null) {
+                yield from self::appendDiagnosticText($initiator, $nodeId);
+            } else {
+                yield from self::appendDiagnosticText($initiator, $nodeName);
+                yield from self::appendDiagnosticText($initiator, ' (');
+                yield from self::appendDiagnosticText($initiator, $nodeId);
+                yield from self::appendDiagnosticText($initiator, ')');
+            }
+
+            yield 0;
+            $params = $this->stuckParams($view, $problem, $now, !$first, $name, $node, $initiator);
+            if ($first) {
+                $log = Logger::prepareAgentErrorLine(self::LOG_AGENT_ID);
+                yield from $log->start();
+                yield from self::appendDiagnosticText($log->bytes, "Freeze for '");
+                yield from self::appendDiagnosticText($log->bytes, $name);
+                yield from self::appendDiagnosticText($log->bytes, self::STUCK_LOG_PHASE_PREFIX);
+                yield from self::appendDiagnosticText($log->bytes, $view->phase);
+                yield from self::appendDiagnosticText($log->bytes, self::STUCK_LOG_PROBLEM_PREFIX);
+                yield from self::appendDiagnosticText($log->bytes, $problem);
+                yield from self::appendDiagnosticText($log->bytes, self::STUCK_LOG_SUFFIX);
+                yield from $log->finish();
+            }
+
+            $prepared = [$log, $params];
+            unset($log, $name, $initiator);
+            return $prepared;
+        } finally {
+            $this->retireText($name ?? null, $initiator ?? null, $initiatorNodeId, $log->bytes ?? null);
+        }
+    }
+
+    /**
+     * @param int $now Epoch of the observed lift
+     * @param string $operation Original operation
+     * @param int $frozenSince Epoch when the original freeze began
+     * @param int $raisedAt Epoch when the original alarm was raised
+     * @param array{nodeId: string, nodeName: ?string} $node Node identity at the observation
+     * @return Generator<int, ?int> Prepare and publish the all-clear, then hand off each original recipient
+     */
+    private function prepareLiftedNotice(int $now, string $operation, int $frozenSince, int $raisedAt, array $node): Generator
+    {
+        yield 0;
+        $params = self::clearedParams($now, $operation, $frozenSince, $raisedAt, $node);
+        $log = Logger::prepareAgentErrorLine(self::LOG_AGENT_ID);
+        yield from $log->start();
+        yield from self::appendDiagnosticText($log->bytes, "The freeze for '");
+        yield from self::appendDiagnosticText($log->bytes, $operation);
+        yield from self::appendDiagnosticText($log->bytes, "' that was reported stuck has been lifted after ");
+        yield from self::appendDiagnosticText($log->bytes, $params[ProtectedModeClearedMailTemplate::PARAM_HELD_FOR]);
+        yield from $log->finish();
+        $log->publish();
+        $this->retireText($log->bytes);
+        unset($log);
+        yield from $this->deliverNotice($params, cleared: true);
+    }
+
+    /**
+     * @param RtRowValues $value Immutable installed text
+     * @param string $target Owned result, available for retirement if the read is superseded
+     * @return Generator<int, int> Paid page visits and copies into the text
+     * @throws InvalidFormatException When the value is not text
+     */
+    private static function readDiagnosticText(RtRowValues $value, string &$target): Generator
+    {
+        $cursor = $value->reader()->text();
+        while (($part = yield from WorkerCircleWork::paidRtSteps($cursor->advance())) !== null) {
+            yield from self::appendDiagnosticText($target, $part);
+        }
+    }
+
+    /**
+     * @param string $target Exclusively held output under construction
+     * @param string $source Source text, held by reference counting across dispatches
+     * @return Generator<int, int> Pays for extracting and appending each actual slice
+     */
+    private static function appendDiagnosticText(string &$target, string $source): Generator
+    {
+        $length = strlen($source);
+        $limit = intdiv(FreezePayloadRetirement::BYTES_PER_STEP, 2);
+        if ($length <= $limit) {
+            if ($length > 0) {
+                yield $length;
+                $target .= $source;
+            }
+            return;
+        }
+        for ($offset = 0; $offset < $length; $offset += $bytes) {
+            $bytes = min($limit, $length - $offset);
+            yield 2 * $bytes;
+            $target .= substr($source, $offset, $bytes);
+        }
     }
 
     /**
@@ -434,16 +1095,14 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * Captures the current judgment independently of the notification history.
      *
      * @param ?ProtectedModeStuckVerdict $verdict Current cause, or null while clear
+     * @param list<string> $pending Native pending list for the synchronous observer
      * @return ProtectedModeWatchdogSnapshot Judgment and effective process configuration
      */
-    private function snapshot(?ProtectedModeStuckVerdict $verdict): ProtectedModeWatchdogSnapshot
+    private function snapshot(?ProtectedModeStuckVerdict $verdict, array $pending = []): ProtectedModeWatchdogSnapshot
     {
-        $switch = Hilos::$cluster?->protectedMode();
-
         return new ProtectedModeWatchdogSnapshot(
             watchdogVerdict: $verdict?->value,
-            watchdogPendingNodeIds: $verdict === ProtectedModeStuckVerdict::QUIESCE_OVERDUE
-                && $switch instanceof ProtectedModeQuiesceRoster ? $switch->pendingNodeIds() : [],
+            watchdogPendingNodeIds: $pending,
             watchdogQuiesceTimeoutSeconds: $this->quiesceTimeoutSeconds(),
             watchdogSilenceTimeoutSeconds: $this->silenceTimeoutSeconds(),
             watchdogAlertIntervalSeconds: $this->alertIntervalSeconds(),
@@ -484,7 +1143,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
             && $now >= $this->quiesceDeadline
         ) {
             $switch = Hilos::$cluster?->protectedMode();
-            if ($switch instanceof ProtectedModeQuiesceRoster && $switch->pendingNodeIds() !== []) {
+            if ($switch instanceof ProtectedModeQuiesceRoster && $switch->pendingRoster() !== null) {
                 return ProtectedModeStuckVerdict::QUIESCE_OVERDUE;
             }
         }
@@ -565,10 +1224,10 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * the fingerprint it belongs to, which is what lets one arrive before the tick that adopts the
      * freeze - the initiator can stop, and a restored freeze does stand, before this ever runs.
      *
-     * @param string $fingerprint Fingerprint of the freeze on the row
+     * @param ProtectedModeWatchdogFreeze $fingerprint Canonical fingerprint of the freeze on the row
      * @param int $now Epoch seconds this freeze was first seen by this process
      */
-    private function adoptFreeze(string $fingerprint, int $now): void
+    private function adoptFreeze(ProtectedModeWatchdogFreeze $fingerprint, int $now): void
     {
         if ($fingerprint === $this->freeze) {
             return;
@@ -576,7 +1235,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
 
         $this->freeze = $fingerprint;
         $this->freezeSeenAt = $now;
-        $this->reported = null;
+        $this->clearAlarm();
         $this->quiesceDeadline = null;
         $this->silenceBasis = null;
         $this->silenceDeadline = null;
@@ -592,19 +1251,27 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
     private function forgetFreeze(): void
     {
         $this->freeze = null;
+        $this->observation = null;
+        $this->observationBasis = null;
         $this->freezeSeenAt = 0;
         $this->initiatorLostFor = null;
         $this->initiatorLostAt = null;
         $this->restoredFromDiskFor = null;
         $this->quietRestartNotedFor = null;
-        $this->reported = null;
-        $this->alarmRaisedAt = null;
-        $this->alertedAt = null;
-        $this->alarmOperation = null;
-        $this->alarmFrozenSince = null;
+        $this->clearAlarm();
         $this->quiesceDeadline = null;
         $this->silenceBasis = null;
         $this->silenceDeadline = null;
+    }
+
+    /** Clears the alarm and reminder history owned by the current freeze. */
+    private function clearAlarm(): void
+    {
+        $this->reported = null;
+        $this->alarmRaisedAt = null;
+        $this->retireText($this->alarmOperation);
+        $this->alarmOperation = null;
+        $this->alarmFrozenSince = null;
         $this->reminderDeadline = null;
     }
 
@@ -632,16 +1299,33 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
             ),
         );
 
-        $node = self::nodeIdentity();
-        $this->notifier->notifyCleared([
+        $this->notifier->notifyCleared(self::clearedParams(
+            $now,
+            $this->alarmOperation ?? self::UNNAMED_OPERATION,
+            $this->alarmFrozenSince ?? $now,
+            $this->alarmRaisedAt,
+            self::nodeIdentity(),
+        ));
+    }
+
+    /**
+     * @param int $now Epoch of the lift observation
+     * @param string $operation Original operation
+     * @param int $frozenSince Epoch when the original freeze began
+     * @param int $raisedAt Epoch when the original alarm was raised
+     * @param array{nodeId: string, nodeName: ?string} $node Node identity at the observation
+     * @return array<string, mixed> Params for the original all-clear template
+     */
+    private static function clearedParams(int $now, string $operation, int $frozenSince, int $raisedAt, array $node): array
+    {
+        return [
             ProtectedModeClearedMailTemplate::PARAM_NODE_ID => $node[ProtectedModeClearedMailTemplate::PARAM_NODE_ID],
             ProtectedModeClearedMailTemplate::PARAM_NODE_NAME => $node[ProtectedModeClearedMailTemplate::PARAM_NODE_NAME],
-            ProtectedModeClearedMailTemplate::PARAM_OPERATION => $this->alarmOperation ?? self::UNNAMED_OPERATION,
+            ProtectedModeClearedMailTemplate::PARAM_OPERATION => $operation,
             ProtectedModeClearedMailTemplate::PARAM_LIFTED_AT => self::timestampText($now),
-            ProtectedModeClearedMailTemplate::PARAM_HELD_FOR
-                => self::elapsedText($now - ($this->alarmFrozenSince ?? $now)),
-            ProtectedModeClearedMailTemplate::PARAM_STUCK_FOR => self::elapsedText($now - $this->alarmRaisedAt),
-        ]);
+            ProtectedModeClearedMailTemplate::PARAM_HELD_FOR => self::elapsedText($now - $frozenSince),
+            ProtectedModeClearedMailTemplate::PARAM_STUCK_FOR => self::elapsedText($now - $raisedAt),
+        ];
     }
 
     /**
@@ -684,7 +1368,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
                 if ($view->phase === StateProtectedModeRuntime::PHASE_ACTIVATING
                     || ($view->phase === StateProtectedModeRuntime::PHASE_VERIFYING
                         && $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
-                        && $switch instanceof ProtectedModeQuiesceRoster && $switch->pendingNodeIds() !== [])) {
+                        && $switch instanceof ProtectedModeQuiesceRoster && $switch->pendingRoster() !== null)) {
                     $deadline = $deadline === null ? $this->quiesceDeadline : min($deadline, $this->quiesceDeadline);
                 }
                 if ($verdict === null && !$view->isManualMaintenanceWindow()) {
@@ -692,7 +1376,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
                 }
             }
         }
-        $this->timer->armAt($deadline);
+        $this->timer->armAt($this->checkReady ? null : $deadline);
     }
 
     /**
@@ -707,13 +1391,25 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      */
     private static function stuckLogLine(ProtectedModeRuntime $view, string $problem): string
     {
-        return sprintf(
-            "Freeze for '%s' on phase '%s' is stuck: %s. It will not be lifted automatically - the "
-            . 'data here may be half-written, and that decision belongs to a person',
-            $view->operation ?? self::UNNAMED_OPERATION,
-            $view->phase,
-            $problem,
-        );
+        return self::stuckLogPrefix($view) . $problem . self::STUCK_LOG_SUFFIX;
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Row of the freeze being reported
+     * @return string Prefix shared by the synchronous and portioned log messages
+     */
+    private static function stuckLogPrefix(ProtectedModeRuntime $view): string
+    {
+        return "Freeze for '" . ($view->operation ?? self::UNNAMED_OPERATION) . self::stuckLogPhase($view);
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Row being reported
+     * @return string Bounded remainder of the prefix
+     */
+    private static function stuckLogPhase(ProtectedModeRuntime $view): string
+    {
+        return self::STUCK_LOG_PHASE_PREFIX . $view->phase . self::STUCK_LOG_PROBLEM_PREFIX;
     }
 
     /**
@@ -727,19 +1423,24 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * @param string $problem What is wrong, in one clause
      * @param int $now Epoch seconds the alert is being sent at
      * @param bool $still Whether this is a reminder rather than the first alert
+     * @param ?string $operation Operation already read in portions
+     * @param ?array{nodeId: string, nodeName: ?string} $node Resolved node identity
+     * @param ?string $initiator Initiator wording already prepared in portions
      * @return array<string, mixed> Params for {@see ProtectedModeStuckMailTemplate}
      */
-    private function stuckParams(ProtectedModeRuntime $view, string $problem, int $now, bool $still): array
-    {
+    private function stuckParams(
+        ProtectedModeRuntime $view, string $problem, int $now, bool $still,
+        ?string $operation = null, ?array $node = null, ?string $initiator = null,
+    ): array {
         $frozenSince = self::startedSeconds($view) ?? $this->freezeSeenAt;
-        $node = self::nodeIdentity();
+        $node ??= self::nodeIdentity();
 
         return [
             ProtectedModeStuckMailTemplate::PARAM_NODE_ID => $node[ProtectedModeStuckMailTemplate::PARAM_NODE_ID],
             ProtectedModeStuckMailTemplate::PARAM_NODE_NAME => $node[ProtectedModeStuckMailTemplate::PARAM_NODE_NAME],
-            ProtectedModeStuckMailTemplate::PARAM_OPERATION => $view->operation ?? self::UNNAMED_OPERATION,
+            ProtectedModeStuckMailTemplate::PARAM_OPERATION => $operation ?? $view->operation ?? self::UNNAMED_OPERATION,
             ProtectedModeStuckMailTemplate::PARAM_PHASE => $view->phase,
-            ProtectedModeStuckMailTemplate::PARAM_INITIATOR => self::initiatorText($view),
+            ProtectedModeStuckMailTemplate::PARAM_INITIATOR => $initiator ?? self::initiatorText($view),
             ProtectedModeStuckMailTemplate::PARAM_PROBLEM => $problem,
             ProtectedModeStuckMailTemplate::PARAM_FROZEN_SINCE => self::timestampText($frozenSince),
             ProtectedModeStuckMailTemplate::PARAM_FROZEN_FOR => self::elapsedText($now - $frozenSince),
@@ -775,7 +1476,7 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
                 )
                 : 'the daemon restarted while the node was frozen; the freeze was restored from '
                     . 'disk and no operation is running behind it',
-            ProtectedModeStuckVerdict::QUIESCE_OVERDUE => self::quiesceProblem(),
+            ProtectedModeStuckVerdict::QUIESCE_OVERDUE => $this->quiesceProblem(),
             ProtectedModeStuckVerdict::SILENT => 'the initiator has reported no progress for '
                 . self::elapsedText($now - $this->lastSignOfLife($view)),
         };
@@ -790,14 +1491,23 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      *
      * @return string Problem clause for a round that never closed
      */
-    private static function quiesceProblem(): string
+    private function quiesceProblem(): string
+    {
+        $pending = $this->pendingRosterFor(ProtectedModeStuckVerdict::QUIESCE_OVERDUE);
+        return $pending === null
+            ? self::QUIESCE_WITHOUT_NAMES
+            : self::QUIESCE_WITH_NAMES . implode(self::QUIESCE_NODE_SEPARATOR, $pending->nodeIds);
+    }
+
+    /**
+     * @param ?ProtectedModeStuckVerdict $verdict Current judgment
+     * @return ?FreezeBarrierRoster Published pending list for an overdue round
+     */
+    private function pendingRosterFor(?ProtectedModeStuckVerdict $verdict): ?FreezeBarrierRoster
     {
         $switch = Hilos::$cluster?->protectedMode();
-        $pending = $switch instanceof ProtectedModeQuiesceRoster ? $switch->pendingNodeIds() : [];
-
-        return $pending === []
-            ? 'at least one node never confirmed the freeze'
-            : 'these nodes never confirmed the freeze: ' . implode(', ', $pending);
+        return $verdict === ProtectedModeStuckVerdict::QUIESCE_OVERDUE && $switch instanceof ProtectedModeQuiesceRoster
+            ? $switch->pendingRoster() : null;
     }
 
     /** @return string Node label, with hostname only when the identity cannot be read */
@@ -995,11 +1705,11 @@ final class ProtectedModeWatchdog implements ProtectedModeAgentStopSink, Protect
      * the watchdog keeps.
      *
      * @param ProtectedModeRuntime $view Freeze row this node carries
-     * @return string Fingerprint of the freeze on the row
+     * @return ProtectedModeWatchdogFreeze Fingerprint source of the freeze on the row
      */
-    private static function fingerprintOf(ProtectedModeRuntime $view): string
+    private static function fingerprintOf(ProtectedModeRuntime $view): ProtectedModeWatchdogFreeze
     {
-        return ($view->operation ?? self::UNNAMED_OPERATION) . '@' . ($view->startedAt ?? 0);
+        return new ProtectedModeWatchdogFreeze($view->operationValue(), $view->startedAt ?? 0);
     }
 
     /**

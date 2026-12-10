@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Generator;
+use Hilos\Cluster\Peer\Topic\FreezeJsonWriter;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\DockerManager;
@@ -69,6 +72,9 @@ final class ProtectedModeFreezeStore
     /** @var string File key carrying the freeze row */
     private const string KEY_ROW = 'row';
 
+    /** Leaves room in a reserved share for collecting a piece and retaining the encoder's remainder. */
+    private const int PREPARED_PART_BYTES = 2048;
+
     /**
      * Writes the freeze standing on this node over whatever was there before.
      *
@@ -81,6 +87,7 @@ final class ProtectedModeFreezeStore
     public function save(array $row): void
     {
         unset(
+            $row[ProtectedModeRuntime::progressEpoch],
             $row[ProtectedModeRuntime::circlePhotographed],
             $row[ProtectedModeRuntime::diagnosticsNodeId],
             $row[ProtectedModeRuntime::stoppedAgentCount],
@@ -100,7 +107,56 @@ final class ProtectedModeFreezeStore
             self::KEY_VERSION => self::FORMAT_VERSION,
             self::KEY_ROW => $row,
         ], JSON_THROW_ON_ERROR);
+        self::publish($path, $payload);
+    }
 
+    /**
+     * @param ProtectedModeRuntime $draft Exact result of the unpublished transition
+     * @return Generator<int, int, mixed, string|JsonException> Original v2 payload or its encoding failure
+     */
+    public static function prepare(ProtectedModeRuntime $draft): Generator
+    {
+        try {
+            $writer = new FreezeJsonWriter([
+                self::KEY_VERSION => self::FORMAT_VERSION,
+                self::KEY_ROW => $draft->freezeFileValues(),
+            ], self::PREPARED_PART_BYTES, JSON_THROW_ON_ERROR, collectDocument: true);
+            $payload = '';
+            yield from $writer->collect(static function (string $part) use (&$payload): void {
+                $payload .= $part;
+            });
+            return $payload;
+        } catch (JsonException $failure) {
+            return $failure;
+        } catch (InvalidArgumentException $failure) {
+            return new JsonException($failure->getMessage(), previous: $failure);
+        }
+    }
+
+    /**
+     * @param string|JsonException $payload Prepared v2 encoding or its original encoding failure
+     * @throws EnvException When the daemon log path cannot be read
+     * @throws FileMoveException When the finished file cannot be moved into place
+     * @throws FileWriteException When the file cannot be written
+     * @throws JsonException When preparation could not encode the row
+     */
+    public function savePrepared(string|JsonException $payload): void
+    {
+        $path = self::path();
+        if ($payload instanceof JsonException) {
+            throw $payload;
+        }
+        self::publish($path, $payload);
+    }
+
+    /**
+     * @param string $path Existing freeze file destination
+     * @param string $payload Complete encoded v2 descriptor
+     * @throws FileWriteException When the temporary file cannot be written
+     * @throws FileMoveException When the finished file cannot be moved into place
+     */
+    private static function publish(string $path, string $payload): void
+    {
         $tempPath = $path . self::TEMP_SUFFIX;
         FsPath::write($tempPath, $payload);
         FsPath::publish($tempPath, $path);
@@ -161,7 +217,7 @@ final class ProtectedModeFreezeStore
             );
         }
 
-        unset($row[ProtectedModeRuntime::maintenanceNodes]);
+        unset($row[ProtectedModeRuntime::maintenanceNodes], $row[ProtectedModeRuntime::progressEpoch]);
         $row[ProtectedModeRuntime::circlePhotographed] = false;
 
         try {

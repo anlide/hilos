@@ -11,9 +11,13 @@ use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
 use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
 use ReflectionMethod;
 use Hilos\Socket\Exception\Base\BrokenPipeException;
@@ -170,6 +174,45 @@ final class WorkerDaemonClientConnectionLossTest extends TestCase
         } finally {
             Hilos::$sr = $previousRouter;
         }
+    }
+
+    public function testALateExpiryLeavesTheNewGenerationPhotographInItsOwnTurn(): void
+    {
+        $client = $this->connectedClient($daemonEnd);
+        socket_set_nonblock($daemonEnd);
+        $old = new ProtectedModeCircleSignalData('backup', null, 0, [], 'earlier-generation');
+        $new = new ProtectedModeCircleSignalData('backup', null, 0, [], 'current-generation');
+        $firstId = $client->nextWindowRequestId();
+        $client->prepareCircle($old, $firstId)($client);
+        $client->write();
+        $first = WorkerDTO::factoryWorkerDTO(socket_read($daemonEnd, 4096));
+        self::assertInstanceOf(WorkerProtectedModeCircleDTO::class, $first);
+        self::assertSame($firstId, $first->requestId);
+
+        $secondId = $client->nextWindowRequestId();
+        $client->prepareCircle($new, $secondId)($client);
+        $expired = new ProtectedModeWindowOutcomeDTO($firstId, DeliveryOutcome::Expired);
+        socket_write($daemonEnd, $expired->toJson() . "\n");
+        $client->read();
+        $answer = $client->getNextMessage();
+        self::assertInstanceOf(ProtectedModeWindowOutcomeDTO::class, $answer);
+        self::assertSame($firstId, $answer->requestId);
+        self::assertSame(DeliveryOutcome::Expired, $answer->outcome);
+        self::assertTrue($client->hasCircleEvidence($new->freezeId));
+        self::assertFalse($client->hasCircleEvidence($old->freezeId));
+
+        $client->write();
+        $second = WorkerDTO::factoryWorkerDTO(socket_read($daemonEnd, 4096));
+        self::assertInstanceOf(WorkerProtectedModeCircleDTO::class, $second);
+        self::assertSame($secondId, $second->requestId);
+        $done = new ProtectedModeWindowOutcomeDTO($secondId, DeliveryOutcome::Done);
+        socket_write($daemonEnd, $done->toJson() . "\n");
+        $client->read();
+        $answer = $client->getNextMessage();
+        self::assertInstanceOf(ProtectedModeWindowOutcomeDTO::class, $answer);
+        self::assertSame($secondId, $answer->requestId);
+        self::assertSame(DeliveryOutcome::Done, $answer->outcome);
+        self::assertTrue($client->hasCircleEvidence($new->freezeId));
     }
 
     public function testWriteAfterLossIsNoOp(): void

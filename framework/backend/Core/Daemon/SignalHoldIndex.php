@@ -66,6 +66,31 @@ final class SignalHoldIndex
     }
 
     /**
+     * @param int $identity Exact indexed slot
+     * @return ?int Current position of the slot, absent after removal
+     */
+    public function positionOf(int $identity): ?int
+    {
+        $node = $this->root;
+        while ($node !== null && $node->identity !== $identity) {
+            $node = $identity < $node->identity ? $node->left : $node->right;
+        }
+
+        return $node?->position;
+    }
+
+    /**
+     * @param ?int $after Last visited identity, absent before the first visit
+     * @param int $watermark Last admitted identity
+     * @param int $tail Last contributing position
+     * @return ?int First eligible live slot after the cursor
+     */
+    public function candidateAfter(?int $after, int $watermark, int $tail): ?int
+    {
+        return self::nextCandidate($this->root, $after, $watermark, $tail);
+    }
+
+    /**
      * @param ?int $after Previously visited identity, absent before the first visit
      * @return ?int First current identity strictly after the cursor, absent at the live end
      */
@@ -117,7 +142,7 @@ final class SignalHoldIndex
             return;
         }
         $after = null;
-        while (($id = self::nextCandidate($this->root, $after, $watermark, $tail)) !== null) {
+        while (($id = $this->candidateAfter($after, $watermark, $tail)) !== null) {
             $after = $id;
             yield $id;
         }

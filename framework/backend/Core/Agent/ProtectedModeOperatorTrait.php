@@ -7,6 +7,7 @@ namespace Hilos\Core\Agent;
 use Closure;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Action\ActionRefusal;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\CLI\Commands\CommandChannelClientTrait;
@@ -592,7 +593,7 @@ trait ProtectedModeOperatorTrait
         $this->protectedModeOperatorPass = $pass;
 
         try {
-            $this->requestProtectedModePass($passHash);
+            $this->queueProtectedModePass($passHash, $this->protectedModeOperatorDeadlineAtMs());
         } catch (InvalidArgumentException $e) {
             $this->clearProtectedModeOperator();
             $this->replyProtectedModeRefusal($correlationId, $ask, 'pass request failed: ' . $e->getMessage());
@@ -690,7 +691,7 @@ trait ProtectedModeOperatorTrait
         $this->armProtectedModeOperator($correlationId, $ask, StateProtectedModeRuntime::PHASE_ACTIVE);
 
         try {
-            $this->requestProtectedModeRefreeze();
+            $this->queueProtectedModeRefreeze($this->protectedModeOperatorDeadlineAtMs());
             $this->withdrawProtectedModeRelease();
         } catch (InvalidArgumentException $e) {
             $this->clearProtectedModeOperator();
@@ -738,6 +739,12 @@ trait ProtectedModeOperatorTrait
         $this->protectedModeOperatorAwaitedPhase = $awaitedPhase;
         $this->protectedModeOperatorPassHash = '';
         $this->protectedModeOperatorPass = null;
+    }
+
+    /** @return int Absolute deadline of the armed operator wait in epoch milliseconds */
+    private function protectedModeOperatorDeadlineAtMs(): int
+    {
+        return (int)(($this->protectedModeOperatorSince + CommandChannelWindows::AGENT_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND);
     }
 
     /**

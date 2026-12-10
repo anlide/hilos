@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
@@ -11,6 +12,7 @@ use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Core\Daemon\PageDeliveryRefusal;
 use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDelivery;
@@ -74,6 +76,8 @@ final class PeerSignalDTO extends PeerDTO
      * @param ?PeerFrameReply $localReply Application outcome owned by the sending session
      * @param ?string $pageAdmissionId Socket admission of this original page request
      * @param bool $actionRefusalAllowed Original route's permission for a synthetic action refusal
+     * @param ?Closure(): bool $windowAdmissionCurrent Local window and authority of a Maintenance request, omitted from the wire
+     * @param ?PageReturnAdmission $windowSubscribeReturn Original local return address of that subscription, omitted from the wire
      */
     public function __construct(
         public readonly string $originNodeId,
@@ -86,6 +90,8 @@ final class PeerSignalDTO extends PeerDTO
         public readonly ?PeerFrameReply $localReply = null,
         public readonly ?string $pageAdmissionId = null,
         public readonly bool $actionRefusalAllowed = false,
+        public readonly ?Closure $windowAdmissionCurrent = null,
+        public readonly ?PageReturnAdmission $windowSubscribeReturn = null,
     ) {
     }
 

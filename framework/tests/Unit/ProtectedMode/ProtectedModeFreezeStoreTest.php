@@ -6,22 +6,43 @@ namespace Hilos\Tests\Unit\ProtectedMode;
 
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\EnvConstants;
+use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
+use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\Exception\ProtectedModeFreezeUnreadableException;
+use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
+use Hilos\ProtectedMode\ProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeFreezeStore;
+use Hilos\ProtectedMode\ProtectedModeInitiatorRelay;
+use Hilos\ProtectedMode\StandaloneProtectedMode;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtSnapshot;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
  * The freeze a node leaves on disk so a restart does not quietly reopen it (HIL-482).
@@ -136,12 +157,17 @@ final class ProtectedModeFreezeStoreTest extends TestCase
     public function testLegacyVersionTwoFileRestoresAnUnknownGeneration(): void
     {
         $row = $this->row(StateProtectedModeRuntime::PHASE_ACTIVE);
-        unset($row[StateProtectedModeRuntime::freezeId], $row[StateProtectedModeRuntime::freezeAttemptId]);
+        unset(
+            $row[StateProtectedModeRuntime::freezeId],
+            $row[StateProtectedModeRuntime::progressEpoch],
+            $row[StateProtectedModeRuntime::freezeAttemptId],
+        );
         file_put_contents($this->freezeFile(), (string)json_encode(['version' => 2, 'row' => $row]));
 
         $restored = new ProtectedModeFreezeStore()->load();
         $this->assertNotNull($restored);
         $this->assertNull($restored->freezeId);
+        $this->assertNull($restored->progressEpoch);
         $this->assertNull($restored->freezeAttemptId);
         $this->mountNode();
         Hilos::$rt?->hilosProtectedModeRuntime?->actions->restoreFromDisk($restored);
@@ -290,6 +316,253 @@ final class ProtectedModeFreezeStoreTest extends TestCase
 
         $executor->enterDeactivating();
         $this->assertSame(StateProtectedModeRuntime::PHASE_DEACTIVATING, $this->persistedPhase());
+    }
+
+    public function testPreparedDeactivationPersistsTheExactLargeV2RowBeforeLift(): void
+    {
+        $executor = $this->executorOnAMountedNode();
+        $operation = str_repeat('Restore / d’écran "été" ', intdiv(FreezeDispatchBudget::BYTES, 16));
+        $executor->enterActivating(new ProtectedModeQuiesceData($operation, self::INITIATOR_TYPE, null, null, null, 'large-freeze'), null);
+        $executor->enterActive();
+        $executor->enterVerifying();
+        $row = Hilos::$rt->hilosProtectedModeRuntime;
+        $passes = [];
+        $admitted = [];
+        $circle = [];
+        foreach (range(1, 620) as $position) {
+            $passes[] = hash('sha256', "code-{$position}");
+            $admitted[] = hash('sha256', "browser-{$position}");
+            $circle[] = hash('sha256', "verifier-{$position}");
+        }
+        $row->actions->applyPreparedWindowHashes(true, RtRowValues::fromNative($passes));
+        $row->actions->applyPreparedWindowHashes(false, RtRowValues::fromNative($admitted));
+        $row->actions->admitPreparedCircle(count($circle), RtRowValues::fromNative($circle));
+
+        $original = file_get_contents($this->freezeFile());
+        $work = DaemonProtectedModeExecutor::prepareFreezeWrite($row->actions->prepareDeactivating());
+        $steps = $bytes = 0;
+        while ($work->valid()) {
+            $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, FreezeDispatchBudget::BYTES);
+            while ($work->valid() && $budget->takeExact($work->current()) !== null) {
+                $work->next();
+            }
+            $steps += $budget->usedSteps();
+            $bytes += $budget->usedBytes();
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $row->phase);
+            self::assertSame($original, file_get_contents($this->freezeFile()));
+        }
+        self::assertGreaterThan(FreezeDispatchBudget::STEPS, $steps);
+        self::assertGreaterThan(strlen($operation) + 64 * (count($passes) + count($admitted) + count($circle)), $bytes);
+        $prepared = $work->getReturn();
+        self::assertTrue($prepared->isCurrent($row));
+        $executor->enterDeactivating($prepared);
+        $expected = json_encode(['version' => 2, 'row' => $row->toFreezeFileRow()], JSON_THROW_ON_ERROR);
+        self::assertSame($expected, file_get_contents($this->freezeFile()));
+        $loaded = new ProtectedModeFreezeStore()->load();
+        self::assertSame(StateProtectedModeRuntime::PHASE_DEACTIVATING, $loaded->phase);
+        self::assertSame($operation, $loaded->operation);
+        self::assertSame($passes, $loaded->passHashes);
+        self::assertSame($admitted, $loaded->admittedSessionTokenHashes);
+        self::assertSame($circle, $loaded->circleSessionTokenHashes);
+        $executor->enterInactive();
+        self::assertFileDoesNotExist($this->freezeFile());
+    }
+
+    public function testNativeStandalonePublishesTheFileBeforeStopReadyResumeAndLift(): void
+    {
+        $executor = $this->executorOnAMountedNode();
+        $row = Hilos::$rt->hilosProtectedModeRuntime;
+        $loop = new EventLoop();
+        $shares = new FreezeDispatchBudget();
+        $worker = new WorkerCircleWork($shares);
+        $worker->bind($loop);
+        $mode = new StandaloneProtectedMode($executor, $worker);
+        Hilos::$cluster->registerProtectedMode($mode);
+        $events = [];
+        $freezer = $this->createMock(ProtectedModeAgentFreezer::class);
+        $freezer->expects(self::once())->method('stopAgentsForProtectedMode')->willReturnCallback(function () use ($row, &$events): void {
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $row->phase);
+            self::assertSame($row->phase, $this->persistedPhase());
+            $events[] = 'stop';
+        });
+        $freezer->expects(self::exactly(2))->method('resumeAgentsForProtectedMode')->willReturnCallback(function () use ($row, &$events): void {
+            self::assertSame(
+                $row->phase === StateProtectedModeRuntime::PHASE_INACTIVE ? null : $row->phase,
+                $this->persistedPhase(),
+            );
+            $events[] = 'resume';
+        });
+        Hilos::$cluster->registerProtectedModeAgentFreezer($freezer);
+        $relay = $this->createMock(ProtectedModeInitiatorRelay::class);
+        $relay->expects(self::once())->method('deliverProtectedModeReady')->willReturnCallback(function () use ($row, &$events): void {
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $row->phase);
+            self::assertSame($row->phase, $this->persistedPhase());
+            $events[] = 'ready';
+        });
+        Hilos::$cluster->registerProtectedModeInitiatorRelay($relay);
+
+        $operation = str_repeat('restore from backup / ', intdiv(FreezeDispatchBudget::BYTES, 16));
+        $shares->peerDemand = static fn (): bool => true;
+        $peerTurns = 0;
+        $peerReady = $loop->createReadyWork(static function () use ($loop, $shares, &$peerTurns, &$peerReady): void {
+            if ($shares->peer($loop)->takeExact(4096) !== null) {
+                ++$peerTurns;
+            }
+            $peerReady->markReady();
+        });
+        $peerReady->markReady();
+        $drain = static function () use ($worker, $loop, $shares): int {
+            $bytes = 0;
+            for ($turn = 0; $turn < 4096 && $worker->hasWork(); ++$turn) {
+                $loop->tick();
+                $other = $shares->peer($loop);
+                $budget = $shares->worker($loop);
+                self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $budget->usedSteps() + $other->usedSteps());
+                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $budget->usedBytes() + $other->usedBytes());
+                $bytes += $budget->usedBytes();
+            }
+            self::assertFalse($worker->hasWork());
+            return $bytes;
+        };
+        try {
+            $mode->requestEnable(new ProtectedModeEnableSignalData($operation, null, null, self::INITIATOR_TYPE, null, null));
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $row->phase);
+            self::assertFileDoesNotExist($this->freezeFile());
+            self::assertGreaterThan(strlen($operation), $drain());
+            self::assertSame(['stop'], $events);
+            $mode->onRosterStopped();
+            self::assertGreaterThan(strlen($operation), $drain());
+            $mode->requestVerify(new ProtectedModeVerifySignalData(self::INITIATOR_TYPE, null));
+            self::assertGreaterThan(strlen($operation), $drain());
+            self::assertSame(['stop', 'ready', 'resume'], $events);
+            $mode->requestDisable(new ProtectedModeDisableSignalData(self::INITIATOR_TYPE, null));
+            self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $row->phase);
+            self::assertGreaterThan(strlen($operation), $drain());
+            self::assertSame(StateProtectedModeRuntime::PHASE_INACTIVE, $row->phase);
+            self::assertSame(['stop', 'ready', 'resume', 'resume'], $events);
+            self::assertGreaterThan(0, $peerTurns);
+        } finally {
+            $peerReady->close();
+            $worker->bind(null);
+            $loop->close();
+        }
+    }
+
+    /** @param ?bool $parked Where accepted disable waits, or null for a stop without disable */
+    #[TestWith([false], 'preparing the occupied phase')]
+    #[TestWith([true], 'waiting for RT room')]
+    #[TestWith([null], 'ordinary stop')]
+    public function testTheRosterCompletesWithoutDisplacingAnAcceptedDisable(?bool $parked): void
+    {
+        $executor = $this->executorOnAMountedNode();
+        $row = Hilos::$rt->hilosProtectedModeRuntime;
+        $loop = new EventLoop();
+        $work = new WorkerCircleWork();
+        $work->bind($loop);
+        $mode = new StandaloneProtectedMode($executor, $work);
+        Hilos::$cluster->registerProtectedMode($mode);
+
+        $resumes = [];
+        $server = new class extends WorkerServer {
+            public function __construct()
+            {
+            }
+
+            public function stepRoster(): void
+            {
+                $this->advanceProtectedModeRoster();
+            }
+
+            protected function onStart(): void
+            {
+            }
+
+            protected function onProtectedModeLifted(): void
+            {
+            }
+        };
+        $agents = $this->createStub(AgentManagerDaemon::class);
+        $agents->method('getAgents')->willReturn([]);
+        new ReflectionProperty(WorkerServer::class, 'agentManager')->setValue($server, $agents);
+        $freezer = $this->createMock(ProtectedModeAgentFreezer::class);
+        $freezer->expects(self::once())->method('stopAgentsForProtectedMode')->willReturnCallback($server->stopAgentsForProtectedMode(...));
+        $freezer->expects(self::exactly($parked === null ? 0 : 1))->method('resumeAgentsForProtectedMode')->willReturnCallback(
+            function () use ($row, $server, &$resumes): void {
+                $resumes[] = [$row->phase, $this->persistedPhase()];
+                $server->resumeAgentsForProtectedMode();
+            },
+        );
+        Hilos::$cluster->registerProtectedModeAgentFreezer($freezer);
+        $relay = $this->createMock(ProtectedModeInitiatorRelay::class);
+        $relay->expects(self::exactly($parked === null ? 1 : 0))->method('deliverProtectedModeReady');
+        Hilos::$cluster->registerProtectedModeInitiatorRelay($relay);
+
+        $notices = [];
+        $notifier = $this->createStub(ProtectedModeClientNotifier::class);
+        $notifier->method('notifyProtectedModeState')->willReturnCallback(static function (ProtectedModeStateSignalData $state) use (
+            &$notices,
+        ): void {
+            $notices[] = $state->active;
+        });
+        Hilos::$cluster->registerProtectedModeClientNotifier($notifier);
+
+        $drain = static function () use ($loop, $work): void {
+            for ($turn = 0; $turn < 4096 && $work->hasWork(); ++$turn) {
+                $loop->tick();
+            }
+            self::assertFalse($work->hasWork());
+        };
+        try {
+            $operation = str_repeat('restore from backup / ', intdiv(FreezeDispatchBudget::BYTES, 16));
+            $mode->requestEnable(new ProtectedModeEnableSignalData($operation, null, null, self::INITIATOR_TYPE, null, null));
+            $drain();
+            self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $row->phase);
+            self::assertSame($row->phase, $this->persistedPhase());
+            if ($parked !== null) {
+                if ($parked) {
+                    $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1);
+                    RtOrdinaryAdmission::bindSourceQueue($queue);
+                    RtOrdinaryAdmission::consumeBy(static fn (): bool => false);
+                    $row->actions->updateProgressEpoch('pending');
+                    self::assertSame(1, $queue->pendingOperations());
+                }
+                $mode->requestDisable(new ProtectedModeDisableSignalData(self::INITIATOR_TYPE, null));
+                if ($parked) {
+                    $drain();
+                    self::assertCount(1, new ReflectionProperty($work, 'windowWritesWaitingForRt')->getValue($work));
+                } else {
+                    $loop->tick();
+                    self::assertTrue($work->hasWork());
+                }
+                self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, $row->phase);
+                self::assertSame($row->phase, $this->persistedPhase());
+            }
+
+            $server->stepRoster();
+            $beforeDeletion = [];
+            RtOrdinaryAdmission::consumeBy(function () use ($row, &$beforeDeletion): bool {
+                if ($row->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+                    $beforeDeletion[] = $this->persistedPhase();
+                }
+                return true;
+            });
+            if ($parked) {
+                RtOrdinaryAdmission::handOnCommitted();
+            }
+            $drain();
+            $server->stepRoster();
+            self::assertSame(
+                $parked === null ? StateProtectedModeRuntime::PHASE_ACTIVE : StateProtectedModeRuntime::PHASE_INACTIVE,
+                $row->phase,
+            );
+            self::assertSame($parked === null ? null : StateProtectedModeRuntime::PHASE_DEACTIVATING, $beforeDeletion[0] ?? null);
+            self::assertSame($parked === null ? [] : [[StateProtectedModeRuntime::PHASE_INACTIVE, null]], $resumes);
+            self::assertSame($parked === null ? [true] : [true, false], $notices);
+        } finally {
+            RtOrdinaryAdmission::reset();
+            $work->bind(null);
+            $loop->close();
+        }
     }
 
     public function testTheLiftTakesTheFreezeOffDisk(): void
@@ -491,9 +764,66 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertStringNotContainsString(StateProtectedModeRuntime::maintenanceNodes, $json);
     }
 
+    public function testEntryAndImportPersistVersionTwoWithLargeLiveDiagnostics(): void
+    {
+        $executor = $this->executorOnAMountedNode();
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        $nodes = [];
+        for ($position = 0; $position < 180; ++$position) {
+            $nodes[] = [
+                'nodeId' => 'node-' . $position . str_repeat('r', 192),
+                'nodeName' => null,
+                'phase' => null,
+                'quiesced' => false,
+                'isLeader' => false,
+                'isInitiator' => false,
+                'reportState' => 'silent',
+            ];
+        }
+        $view->actions->updateMaintenanceNodes($nodes);
+        $maintenanceBasis = $view->maintenanceNodesBasis();
+        $oldSnapshot = $this->watchdogSnapshot()->toArray();
+        $view->actions->updateWatchdog(new ProtectedModeWatchdogSnapshot(...[
+            ...$oldSnapshot,
+            ProtectedModeWatchdogSnapshot::watchdogPendingNodeIds => array_column($nodes, 'nodeId'),
+        ]));
+
+        $freeze = $this->freeze()->withFreezeId('f1:diagnostics:1');
+        $executor->enterVerificationWindow($freeze, 'accept-7');
+        $store = new ProtectedModeFreezeStore();
+        self::assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, $store->load()?->phase);
+        $direct = file_get_contents($this->freezeFile());
+        $store->save($view->toArray());
+        self::assertSame($direct, file_get_contents($this->freezeFile()));
+
+        $view->actions->updateWatchdog(new ProtectedModeWatchdogSnapshot(...[
+            ...$oldSnapshot,
+            ProtectedModeWatchdogSnapshot::watchdogPendingNodeIds => array_column($nodes, 'nodeId'),
+        ]));
+        $pendingBasis = $view->watchdogPublicationBasis()[1];
+        $next = $freeze->withFreezeId('f1:diagnostics:2');
+        $executor->importLocalFreeze(new LocalFreezeState(
+            $next, StateProtectedModeRuntime::ENTRY_MODE_FREEZE, StateProtectedModeRuntime::PHASE_ACTIVE,
+        ));
+        self::assertSame($maintenanceBasis, $view->maintenanceNodesBasis());
+        self::assertSame($pendingBasis, $view->watchdogPublicationBasis()[1]);
+        self::assertCount(180, $view->toArray()[StateProtectedModeRuntime::maintenanceNodes]);
+        self::assertCount(180, $view->toArray()[StateProtectedModeRuntime::watchdogPendingNodeIds]);
+
+        $active = file_get_contents($this->freezeFile());
+        $loaded = $store->load();
+        self::assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $loaded?->phase);
+        self::assertSame($next->freezeId, $loaded?->freezeId);
+        self::assertNull($loaded?->maintenanceNodes);
+        self::assertSame([], $loaded?->watchdogPendingNodeIds);
+        $store->save($view->toArray());
+        self::assertSame($active, file_get_contents($this->freezeFile()));
+    }
+
     public function testFreezeSaveExcludesLiveCircleEvidenceWatchdogPresentationAndNodeReports(): void
     {
         $row = $this->row(StateProtectedModeRuntime::PHASE_ACTIVE);
+        $row[StateProtectedModeRuntime::progressEpoch] = 'epoch-a';
         $row[StateProtectedModeRuntime::circlePhotographed] = true;
         $row[StateProtectedModeRuntime::diagnosticsNodeId] = 'node-a';
         $row[StateProtectedModeRuntime::stoppedAgentCount] = 4;
@@ -505,6 +835,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertIsString($json);
         $this->assertSame(['version' => 2, 'row' => array_diff_key($row, [
             ...$snapshot->toArray(), StateProtectedModeRuntime::maintenanceNodes => null,
+            StateProtectedModeRuntime::progressEpoch => null,
             StateProtectedModeRuntime::circlePhotographed => null,
             StateProtectedModeRuntime::diagnosticsNodeId => null,
             StateProtectedModeRuntime::stoppedAgentCount => null,
@@ -517,6 +848,7 @@ final class ProtectedModeFreezeStoreTest extends TestCase
         $this->assertStringNotContainsString('ops@example.test', $json);
         $this->assertStringNotContainsString('quiesce-overdue', $json);
         $this->assertStringNotContainsString('node-pending', $json);
+        $this->assertNull(new ProtectedModeFreezeStore()->load()?->progressEpoch);
         $this->assertFalse(new ProtectedModeFreezeStore()->load()->circlePhotographed);
     }
 

@@ -24,6 +24,9 @@ final class PageReturnAdmission
     /** Exact request completion that arrived while its refusal still owed socket admission. */
     public ?SignalDTO $completionAfterRefusal = null;
 
+    /** @var ?Closure(): void Cancels the original Maintenance subscribe before peer numbering */
+    private ?Closure $withdrawWindowSubscribe = null;
+
     /**
      * @param PeerPageAdmission $peer Original peer transport admission
      * @param string $page Original open page
@@ -57,5 +60,27 @@ final class PageReturnAdmission
         $socket = $this->socket->get();
         return $socket?->acceptKey === $acceptKey && $this->identity->browser?->pending !== true
             && ($this->freshness?->isCurrent() ?? true) && $this->identity === $socket->pageConnectionIdentity();
+    }
+
+    /** @return bool Whether the socket still stores this exact return address */
+    public function ownsWindowSubscribeReturn(): bool
+    {
+        return $this->deliveryId !== null && $this->socket->get()?->pageReturnAdmission($this->deliveryId) === $this;
+    }
+
+    /** @param Closure(): void $withdraw Removes the unnumbered send without issuing a reply */
+    public function watchWindowSubscribe(Closure $withdraw): void
+    {
+        $this->withdrawWindowSubscribe();
+        $this->withdrawWindowSubscribe = $withdraw;
+        $this->socket->get()?->watchWindowSubscribe($this);
+    }
+
+    /** Release the old address before a replacement is installed. */
+    public function withdrawWindowSubscribe(): void
+    {
+        $withdraw = $this->withdrawWindowSubscribe;
+        $this->withdrawWindowSubscribe = null;
+        $withdraw?->__invoke();
     }
 }

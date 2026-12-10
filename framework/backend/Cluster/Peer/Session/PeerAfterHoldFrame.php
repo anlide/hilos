@@ -17,7 +17,7 @@ final readonly class PeerAfterHoldFrame
      * @param Closure(?PeerRequestReply): void $dispatch Handler bound to the session, independent of the source link
      * @param ?PeerRequestReply $reply Original session reply, if the frame is a request
      * @param ?Closure(): bool $isPlacementRelease Whether this membership frame can pass the placement group when first on its topic
-     * @param ?Closure(Closure(): void): bool $awaitCapacity Parks a ready snapshot until its Stop cover fits
+     * @param ?Closure(Closure(): void): bool $awaitCapacity Parks an eligible frame until its dispatch capacity is available
      */
     public function __construct(
         public int $bytes,

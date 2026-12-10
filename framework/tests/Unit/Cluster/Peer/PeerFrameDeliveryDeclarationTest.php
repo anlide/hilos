@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
@@ -77,7 +78,16 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(50, $count, 'Concrete peer frame count changed');
+        self::assertSame(45, $count, 'Concrete peer frame count changed');
+    }
+
+    /** A freeze part has its own numbered state declaration. */
+    public function testFreezePartDeclaresProtectedModeOrder(): void
+    {
+        self::assertEquals(
+            new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::ProtectedMode]),
+            PeerFreezePartDTO::delivery(),
+        );
     }
 
     /**

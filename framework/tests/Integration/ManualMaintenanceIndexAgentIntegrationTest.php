@@ -10,11 +10,14 @@ use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\CommandChannelWindows;
+use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Daemon\DaemonManager;
@@ -34,6 +37,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeWindowSignalData;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\Exception\ProtectedModeFreezeUnreadableException;
 use Hilos\ProtectedMode\ManualMaintenanceOutcome;
@@ -49,17 +53,30 @@ use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Collection\HilosSessionConnections;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeWindowRequestDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
+use ReflectionClass;
+use ReflectionMethod;
+use ReflectionProperty;
 
 /**
  * Drives the index agent's queued requests through the real single-node switch and RT actions.
@@ -352,6 +369,91 @@ final class ManualMaintenanceIndexAgentIntegrationTest extends TestCase
         $this->assertSame(['phase' => 'inactive'], $reply3->payload);
     }
 
+    /**
+     * @param string $command CLI request issued under the freeze
+     * @param string $signalType Queued window contribution
+     * @param string $phase Phase before dispatch
+     * @param string $waitProperty Agent timestamp for the armed command wait
+     */
+    #[TestWith([
+        CliCommands::MAINTENANCE_PASS,
+        SignalTypeConstants::PROTECTED_MODE_PASS,
+        ProtectedModeRuntime::PHASE_VERIFYING,
+        'manualMaintenanceSince',
+    ])]
+    #[TestWith([
+        CliCommands::PROTECTED_MODE_TEST_LEAVE,
+        SignalTypeConstants::PROTECTED_MODE_VERIFY,
+        ProtectedModeRuntime::PHASE_ACTIVE,
+        'protectedModeTestSince',
+    ])]
+    public function testIndexCommandExpiresWhileWaitingForRt(string $command, string $signalType, string $phase, string $waitProperty): void
+    {
+        Hilos::$cluster->registerProtectedMode($this->mode);
+        $entry = $command === CliCommands::MAINTENANCE_PASS
+            ? new CommandRequestDTO('cli-enter', CliCommands::MAINTENANCE_ENABLE, [])
+            : new CommandRequestDTO('cli-enter', CliCommands::PROTECTED_MODE_TEST_ENTER, [
+                ProtectedModeCommandConstants::FIELD_OPERATION => 'acceptance_probe',
+            ]);
+        $this->agent->onSignalCommand($entry, '', '');
+        $enable = $this->nextRequest(SignalTypeConstants::PROTECTED_MODE_ENABLE);
+        $this->assertInstanceOf(ProtectedModeEnableSignalData::class, $enable);
+        $this->driveModeRequest($enable);
+        if ($phase === ProtectedModeRuntime::PHASE_ACTIVE) {
+            $this->mode->onRosterStopped();
+        }
+        $entered = $this->nextRequest(SignalTypeConstants::COMMAND_REPLY);
+        $this->assertInstanceOf(CommandReplyDTO::class, $entered);
+        $this->assertTrue($entered->isOk());
+
+        $this->agent->onSignalCommand(new CommandRequestDTO('cli-window', $command, []), '', '');
+        $contribution = $this->nextRequest($signalType);
+        $this->assertInstanceOf(ProtectedModeWindowSignalData::class, $contribution);
+        $wait = new ReflectionProperty(AbstractHilosIndexAgent::class, $waitProperty);
+        $since = $wait->getValue($this->agent);
+        $deadline = (int)(($since + CommandChannelWindows::AGENT_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND);
+        $request = WorkerProtectedModeWindowRequestDTO::forSignal($contribution, 1);
+        $line = rtrim(WorkerDaemonClient::encodeLine($request), "\n");
+
+        $client = new ReflectionClass(IntegrationManualDeadlineWorkerClient::class)->newInstanceWithoutConstructor();
+        $client->nowMs = $deadline - 1;
+        $client->setRtSyncStreamWake(static function (): void {});
+        $receive = new ReflectionMethod(WorkerClient::class, 'processMessage');
+        $stream = new WorkerRtSyncStreamDTO(RtSyncStreamFrame::skip(str_repeat('a', 32), 1));
+        $receive->invoke($client, $stream->toJson());
+        $receive->invoke($client, $line);
+        $this->assertTrue($client->rtSyncStream()->isReading());
+        $this->assertSame($line . "\n", new ReflectionProperty(WorkerClient::class, 'heldForRtSyncStream')->getValue($client));
+
+        $wait->setValue($this->agent, $since - CommandChannelWindows::AGENT_WAIT_SECONDS - 1);
+        $this->agent->onTick();
+        $reply = $this->nextRequest(SignalTypeConstants::COMMAND_REPLY);
+        $this->assertInstanceOf(CommandReplyDTO::class, $reply);
+        $this->assertSame('cli-window', $reply->correlationId);
+        $this->assertFalse($reply->isOk());
+        $this->assertStringContainsString(
+            'within ' . CommandChannelWindows::AGENT_WAIT_SECONDS . 's',
+            $reply->payload[CommandConstants::FIELD_MESSAGE],
+        );
+
+        $client->nowMs = $deadline;
+        $client->rtSyncStream()->pump(new RtWorkBudget());
+        new ReflectionMethod(WorkerClient::class, 'processReadBuffer')->invoke($client);
+
+        $outcomes = [];
+        $bytes = new ReflectionProperty(WorkerClient::class, 'writeBuffer')->getValue($client);
+        foreach (explode("\n", trim($bytes)) as $answer) {
+            $frame = WorkerDTO::factoryWorkerDTO($answer);
+            if ($frame instanceof ProtectedModeWindowOutcomeDTO) {
+                $outcomes[] = [$frame->requestId, $frame->outcome];
+            }
+        }
+        $this->assertSame([[1, DeliveryOutcome::Expired]], $outcomes);
+        $this->assertSame($phase, Hilos::$rt->hilosProtectedModeRuntime->phase);
+        $this->assertSame([], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
+        $this->assertSame($deadline, $request->deadlineAtMs);
+    }
+
     public function testATestFreezeOutlivesARestartAndIsOpenedByItsInitiator(): void
     {
         // The scenario reproduced live on 07.10.2026 (HIL-1510): enter, the master dies, and the open
@@ -621,5 +723,17 @@ final class IntegrationManualConnection extends HilosSessionConnection
     protected function applyOwnDiff(RtRowReader $diff): Generator
     {
         yield new RtWork();
+    }
+}
+
+/** Lets the test advance the master's window dispatch time while RT holds the request. */
+final class IntegrationManualDeadlineWorkerClient extends WorkerClient
+{
+    public int $nowMs;
+
+    /** @return int Epoch milliseconds at this test's dispatch boundary */
+    protected function protectedModeWindowNowMs(): int
+    {
+        return $this->nowMs;
     }
 }

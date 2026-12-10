@@ -27,7 +27,7 @@ final class PeerTopicPublisher
     /** @var WeakMap<PeerNodeSession, true> Snapshot admissions currently on the stack */
     private readonly WeakMap $subscribing;
     /** @var SplQueue<Generator<int, void, mixed, ?Throwable>> Recipient walks in version order */
-    private readonly SplQueue $pending;
+    private SplQueue $pending;
     /** A snapshot admission or change fan-out on the stack keeps newer changes waiting. */
     private int $sending = 0;
 
@@ -35,11 +35,12 @@ final class PeerTopicPublisher
      * @param PeerTopicName $topic Topic published by this node
      * @param PeerTopicPicture|Closure(): PeerTopicPicture $picture Initial picture, or the owner's current picture
      *        when the same source already maintains it before publishing each change
-     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string): (bool|Generator<int, void, mixed, bool>) $send
+     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, ?string): (bool|Generator<int, void, mixed, bool>) $send
      *        Admits to the exact session and reports whether to keep it as a recipient. An initial snapshot must be admitted
      *        to start the subscription.
      * @param ?Closure(): iterable<?PeerNodeSession> $candidates Captures a finite roster when the version is assigned
      * @param ?Closure(Generator<int, void>): void $continueDelivery Runs or retains the walk in the master's broadcast FIFO
+     * @param bool $packWhole Whether the sender uses these DTOs as whole-frame envelopes
      */
     public function __construct(
         public readonly PeerTopicName $topic,
@@ -47,6 +48,7 @@ final class PeerTopicPublisher
         private readonly Closure $send,
         private readonly ?Closure $candidates = null,
         private readonly ?Closure $continueDelivery = null,
+        private readonly bool $packWhole = true,
     ) {
         $this->recipients = new WeakMap();
         $this->subscribing = new WeakMap();
@@ -66,8 +68,26 @@ final class PeerTopicPublisher
     public function snapshot(): PeerTopicSnapshotDTO
     {
         $version = $this->topic->supportsResync() ? $this->version : null;
-        $picture = $this->picture instanceof Closure ? ($this->picture)() : $this->picture;
+        $picture = $this->currentPicture();
         return new PeerTopicSnapshotDTO($this->topic, $version ?? $this->version, $picture);
+    }
+
+    /** @return PeerTopicPicture The owner's latest picture, before any pending delivery */
+    public function currentPicture(): PeerTopicPicture
+    {
+        return $this->picture instanceof Closure ? ($this->picture)() : $this->picture;
+    }
+
+    /** @return ?PeerTopicPicture Indexed author picture when maintained directly by this publisher */
+    public function storedPicture(): ?PeerTopicPicture
+    {
+        return $this->picture instanceof PeerTopicPicture ? $this->picture : null;
+    }
+
+    /** Drops queued recipient walks when the publisher's transport has ended. */
+    public function discardPendingDelivery(): void
+    {
+        $this->pending = new SplQueue();
     }
 
     /**
@@ -99,7 +119,7 @@ final class PeerTopicPublisher
         try {
             $snapshot ??= $this->snapshot();
             if (isset($this->subscribing[$session])) {
-                $accepted = yield from $this->sendDelivery($session, $snapshot, $snapshot->toJson());
+                $accepted = yield from $this->sendDelivery($session, $snapshot, $this->packWhole ? $snapshot->toJson() : null);
                 if ($accepted && isset($this->subscribing[$session])) {
                     $this->recipients[$session] = $snapshot->version;
                 }
@@ -123,11 +143,11 @@ final class PeerTopicPublisher
     /**
      * @param PeerNodeSession $session Exact recipient of the publication
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Publication being admitted
-     * @param string $encoded Encoded publication, shared by recipients of a change
+     * @param ?string $encoded Whole wire publication if the sender uses one
      * @return Generator<int, void, mixed, bool> Admission work and whether the recipient remains subscribed
      * @throws Throwable When the sender fails
      */
-    private function sendDelivery(PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $encoded): Generator
+    private function sendDelivery(PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, ?string $encoded): Generator
     {
         $result = ($this->send)($session, $frame, $encoded);
         return $result instanceof Generator ? yield from $result : $result;
@@ -186,12 +206,15 @@ final class PeerTopicPublisher
      * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
      * @param ?Closure(): void $complete Notifies the owner after the original cohort has been visited
      * @param ?Closure(int): void $begin Registers the captured publication version before the first visit
+     * @param ?PeerNodeSession $recipient Limits the visit to the original addressed session
      * @throws Throwable When the sender fails
      */
-    public function afterCurrent(Closure $send, ?Closure $complete = null, ?Closure $begin = null): void
+    public function afterCurrent(
+        Closure $send, ?Closure $complete = null, ?Closure $begin = null, ?PeerNodeSession $recipient = null,
+    ): void
     {
         $version = $this->version;
-        $candidates = $this->candidates === null ? null : ($this->candidates)();
+        $candidates = $recipient !== null ? [$recipient] : $this->candidates?->__invoke();
         $this->pending->enqueue($this->deliverAfterCurrent($version, $candidates, $send, $complete));
         ++$this->sending;
         try {
@@ -274,7 +297,9 @@ final class PeerTopicPublisher
             $floor = $session === null ? null : ($this->recipients[$session] ?? null);
             if ($floor !== null && $floor < $frame->version) {
                 try {
-                    $encoded ??= $frame->toJson();
+                    if ($this->packWhole) {
+                        $encoded ??= $frame->toJson();
+                    }
                     $accepted = yield from $this->sendDelivery($session, $frame, $encoded);
                     if (!$accepted && ($this->recipients[$session] ?? null) === $floor) {
                         $this->unsubscribe($session);

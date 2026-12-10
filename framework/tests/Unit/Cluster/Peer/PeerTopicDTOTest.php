@@ -25,11 +25,17 @@ use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
+use Hilos\Cluster\Peer\Topic\FreezeCircle;
 use Hilos\Cluster\Peer\Topic\FreezeGeneration;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeProgress;
+use Hilos\Cluster\Peer\Topic\FreezeProgressSeen;
 use Hilos\Cluster\Peer\Topic\FreezeTarget;
-use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
+use Hilos\Cluster\Peer\Topic\FreezeWindow;
+use Hilos\Cluster\Peer\Topic\FreezeWindowAdmission;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInitiator;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailure;
 use Hilos\Cluster\Peer\Topic\HostedAgentFailureKey;
 use Hilos\Cluster\Peer\Topic\HostedAgentRemoval;
@@ -54,6 +60,7 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -122,10 +129,183 @@ final class PeerTopicDTOTest extends TestCase
         }
     }
 
-    public function testFreezeSnapshotCarriesTheTargetBarrierAndSlaveWindow(): void
+    public function testWindowInputReplacesOnlyItsOwnFact(): void
+    {
+        $intent = new FreezeIntent(3, null, [], []);
+        $applied = new FreezeApplied('f1:issuer:2', ProtectedModeRuntime::PHASE_VERIFYING, true);
+        $before = new FreezePicture($intent, $applied);
+        $input = new FreezeWindowInput(
+            'f1:issuer:2',
+            new FreezeWindowInitiator('backup', null, true, false, ['pass-a', 'pass-b'], new FreezeCircle(0, []), new FreezeProgress(4, null)),
+            [new FreezeWindowAdmission('pass-a', 'session-a'), new FreezeWindowAdmission('pass-a', 'session-b')],
+        );
+        $change = new FreezeChange('windowInput', $input);
+        self::assertSame([
+            'kind' => 'windowInput',
+            'value' => [
+                'freezeId' => 'f1:issuer:2',
+                'initiator' => [
+                    'agentType' => 'backup',
+                    'agentIndex' => null,
+                    'verify' => true,
+                    'refreeze' => false,
+                    'passHashes' => ['pass-a', 'pass-b'],
+                    'circle' => ['namedCount' => 0, 'sessionTokenHashes' => []],
+                    'progress' => ['seq' => 4, 'epoch' => null],
+                ],
+                'admissions' => [
+                    ['passHash' => 'pass-a', 'sessionTokenHash' => 'session-a'],
+                    ['passHash' => 'pass-a', 'sessionTokenHash' => 'session-b'],
+                ],
+            ],
+        ], $change->toArray());
+        $withInput = $before->withChange(FreezeChange::fromJson($change->toJson()));
+        self::assertSame($intent, $withInput->intent);
+        self::assertSame($applied, $withInput->applied);
+        self::assertEquals($input, $withInput->windowInput);
+        $withoutIntent = $withInput->withChange(new FreezeChange(FreezeChange::KIND_INTENT, null));
+        self::assertSame($withInput->windowInput, $withoutIntent->windowInput);
+        self::assertSame($applied, $withoutIntent->applied);
+        $withoutApplied = $withInput->withChange(new FreezeChange(FreezeChange::KIND_APPLIED, null));
+        self::assertSame($withInput->windowInput, $withoutApplied->windowInput);
+        self::assertSame($intent, $withoutApplied->intent);
+        $clear = FreezeChange::fromArray(['kind' => 'windowInput', 'value' => null]);
+        self::assertEquals($before, $withInput->withChange($clear));
+    }
+
+    public function testWindowInputKeepsAbsentFactsNull(): void
+    {
+        $input = new FreezeWindowInput('f1:issuer:2', null, []);
+        self::assertSame(['freezeId' => 'f1:issuer:2', 'initiator' => null, 'admissions' => []], $input->toArray());
+        self::assertEquals($input, FreezeWindowInput::fromJson($input->toJson()));
+
+        $initiator = new FreezeWindowInitiator('backup', 7, false, true, [], null, null);
+        self::assertEquals($initiator, FreezeWindowInitiator::fromJson($initiator->toJson()));
+    }
+
+    public function testFreezeWindowInputTravelsInTheNumberedChangeAndSnapshot(): void
+    {
+        $input = new FreezeWindowInput('f1:issuer:2', null, [new FreezeWindowAdmission('pass', 'session')]);
+        $picture = new FreezePicture(null, null, $input);
+        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 3, $picture);
+        $change = new PeerTopicChangeDTO(PeerTopicName::Freeze, 3, new FreezeChange(FreezeChange::KIND_WINDOW_INPUT, $input));
+
+        self::assertEquals($snapshot, PeerDTO::fromWire($snapshot->toJson()));
+        self::assertEquals($change, PeerDTO::fromWire($change->toJson()));
+        self::assertEquals($snapshot->frameDelivery(), $change->frameDelivery());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testWindowInputRefusesARepeatedAdmission(bool $fromArray): void
+    {
+        $admission = new FreezeWindowAdmission('pass-a', 'session-a');
+        $input = new FreezeWindowInput('f1:issuer:2', null, [$admission]);
+        $this->expectException(PeerTransportException::class);
+        if ($fromArray) {
+            FreezeWindowInput::fromArray([...$input->toArray(), 'admissions' => [$admission->toArray(), $admission->toArray()]]);
+            return;
+        }
+        new FreezeWindowInput($input->freezeId, null, [$admission, $admission]);
+    }
+
+    public function testWindowInputRequiresAValueThatMatchesTheReplacementKind(): void
+    {
+        $this->expectException(PeerTransportException::class);
+        new FreezeChange(FreezeChange::KIND_WINDOW_INPUT, new FreezeIntent(3, null, [], []));
+    }
+
+    #[TestWith([[1], 1])]
+    #[TestWith([['session-a', 'session-a'], 1])]
+    #[TestWith([[], -1])]
+    public function testCircleRefusesInvalidCountOrSessionSet(array $hashes, int $count): void
+    {
+        $this->expectException(PeerTransportException::class);
+        new FreezeCircle($count, $hashes);
+    }
+
+    #[TestWith([['seq' => 0, 'epoch' => null]])]
+    #[TestWith([['seq' => '1', 'epoch' => null]])]
+    #[TestWith([['seq' => 1, 'epoch' => false]])]
+    #[TestWith([['seq' => 1]])]
+    public function testWindowProgressRequiresAnExplicitEpochAndAPositiveIntegerSequence(array $payload): void
+    {
+        $this->expectException(PeerTransportException::class);
+        FreezeProgress::fromArray($payload);
+    }
+
+    #[TestWith(['activating', false, null])]
+    #[TestWith(['active', true, [
+        'passHashes' => [], 'admittedSessionTokenHashes' => [], 'circle' => ['namedCount' => 0, 'sessionTokenHashes' => []],
+    ]])]
+    #[TestWith(['verifying', true, ['passHashes' => [], 'admittedSessionTokenHashes' => [], 'circle' => null]])]
+    public function testTargetRoundTripsAcceptedWindowAndProgress(string $phase, bool $barrierClosed, ?array $window): void
+    {
+        $data = [
+            'phase' => $phase,
+            'entryMode' => ProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            'barrierClosed' => $barrierClosed,
+            'barrierNodeIds' => ['leader'],
+            'descriptor' => self::freezeDescriptor()->toArray(),
+            'window' => $window,
+            'progressEpoch' => 'epoch-a',
+            'progressSeen' => [
+                ['nodeId' => 'source-a', 'start' => 'run-a', 'seq' => 3],
+                ['nodeId' => 'source-a', 'start' => 'run-b', 'seq' => 1],
+                ['nodeId' => 'source-b', 'start' => 'run-a', 'seq' => 2],
+            ],
+        ];
+        $target = FreezeTarget::fromArray($data);
+        self::assertSame($data, $target->toArray());
+        self::assertSame($window['circle'] ?? null, $target->window?->circle?->toArray());
+    }
+
+    #[TestWith([false])]
+    #[TestWith([true])]
+    public function testTargetRefusesTwoPositionsForOneSourceRun(bool $fromArray): void
+    {
+        $position = new FreezeProgressSeen('node-a', 'run-a', 1);
+        $later = new FreezeProgressSeen('node-a', 'run-a', 2);
+        $window = new FreezeWindow([], [], null);
+        $target = new FreezeTarget('verifying', ProtectedModeRuntime::ENTRY_MODE_FREEZE, true, ['node-a'], self::freezeDescriptor(), $window);
+        $this->expectException(PeerTransportException::class);
+        if ($fromArray) {
+            FreezeTarget::fromArray([...$target->toArray(), 'progressSeen' => [$position->toArray(), $later->toArray()]]);
+            return;
+        }
+        new FreezeTarget(
+            'verifying', ProtectedModeRuntime::ENTRY_MODE_FREEZE, true, ['node-a'], self::freezeDescriptor(),
+            $window, progressSeen: [$position, $later],
+        );
+    }
+
+    public function testActivatingTargetRefusesAnAcceptedWindow(): void
+    {
+        $target = new FreezeTarget('activating', ProtectedModeRuntime::ENTRY_MODE_FREEZE, false, ['node-a'], self::freezeDescriptor(), null);
+        $this->expectException(PeerTransportException::class);
+        FreezeTarget::fromArray([...$target->toArray(), 'window' => new FreezeWindow([], [], null)->toArray()]);
+    }
+
+    public function testVerifyingTargetRequiresAnExplicitAcceptedWindow(): void
+    {
+        $target = new FreezeTarget(
+            'verifying', ProtectedModeRuntime::ENTRY_MODE_FREEZE, true, ['node-a'], self::freezeDescriptor(), new FreezeWindow([], [], null),
+        );
+        $data = $target->toArray();
+        $this->expectException(PeerTransportException::class);
+        FreezeTarget::fromArray([...$data, 'window' => null, 'progressEpoch' => null, 'progressSeen' => []]);
+    }
+
+    public function testAcceptedWindowRefusesRepeatedPasses(): void
+    {
+        $this->expectException(PeerTransportException::class);
+        FreezeWindow::fromArray(['passHashes' => ['pass-a', 'pass-a'], 'admittedSessionTokenHashes' => [], 'circle' => null]);
+    }
+
+    public function testFreezeSnapshotCarriesTheTargetBarrierAndWindow(): void
     {
         $descriptor = self::freezeDescriptor()->withFreezeAttemptId('attempt-a');
-        $window = new FreezeWindowSnapshot(['pass-hash'], ['admitted-hash'], 1, ['circle-hash']);
+        $window = new FreezeWindow(['pass-hash'], ['admitted-hash'], new FreezeCircle(1, ['circle-hash']));
         $target = new FreezeTarget('verifying', 'freeze', true, ['leader', 'follower'], $descriptor, $window);
         $intent = new FreezeIntent(3, $target, ['issuer' => 1], ['legacy-round']);
         $applied = new FreezeApplied('f1:issuer:2', 'verifying', false);
@@ -151,17 +331,19 @@ final class PeerTopicDTOTest extends TestCase
                             'freezeId' => 'f1:issuer:2',
                             'freezeAttemptId' => 'attempt-a',
                         ],
-                        'slaveWindow' => [
+                        'window' => [
                             'passHashes' => ['pass-hash'],
                             'admittedSessionTokenHashes' => ['admitted-hash'],
-                            'circleNamedCount' => 1,
-                            'circleSessionTokenHashes' => ['circle-hash'],
+                            'circle' => ['namedCount' => 1, 'sessionTokenHashes' => ['circle-hash']],
                         ],
+                        'progressEpoch' => null,
+                        'progressSeen' => [],
                     ],
                     'releasedThrough' => ['issuer' => 1],
                     'releasedLegacyIds' => ['legacy-round'],
                 ],
                 'applied' => ['freezeId' => 'f1:issuer:2', 'phase' => 'verifying', 'barrierReady' => false],
+                'windowInput' => null,
             ],
         ], json_decode($frame->toJson(), true, flags: JSON_THROW_ON_ERROR));
         self::assertEquals($frame, PeerDTO::fromWire($frame->toJson()));
@@ -179,7 +361,7 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testFreezeChangesCarryOneTypedFactOrItsExplicitRemoval(): void
     {
-        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), new FreezeWindow([], [], null));
         $intent = new FreezeIntent(3, $target, [], []);
         $applied = new FreezeApplied('f1:issuer:2', 'verifying', true);
         $inactive = new FreezeApplied('f1:issuer:2', 'inactive', false);
@@ -488,28 +670,28 @@ final class PeerTopicDTOTest extends TestCase
     #[TestWith([['barrierNodeIds' => null]])]
     public function testFreezeTargetRejectsAnInvalidPhaseOrBarrier(array $fields): void
     {
-        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), new FreezeWindow([], [], null));
         $this->expectException(PeerTransportException::class);
         FreezeTarget::fromArray([...$target->toArray(), ...$fields]);
     }
 
     public function testFreezeTargetRequiresAnExplicitBarrierListEvenWithoutPeers(): void
     {
-        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), null);
+        $target = new FreezeTarget('verifying', 'verification_window', false, [], self::freezeDescriptor(), new FreezeWindow([], [], null));
         $payload = $target->toArray();
         unset($payload['barrierNodeIds']);
         $this->expectException(PeerTransportException::class);
         FreezeTarget::fromArray($payload);
     }
 
-    #[TestWith([['circleNamedCount' => -1]])]
+    #[TestWith([['circle' => ['namedCount' => -1, 'sessionTokenHashes' => []]]])]
     #[TestWith([['admittedSessionTokenHashes' => ['']]])]
-    #[TestWith([['circleSessionTokenHashes' => ['first' => 'circle-hash']]])]
+    #[TestWith([['circle' => ['namedCount' => 1, 'sessionTokenHashes' => ['first' => 'circle-hash']]]])]
     public function testFreezeWindowRequiresAValidCountAndHashLists(array $fields): void
     {
-        $window = new FreezeWindowSnapshot([], [], 0, []);
+        $window = new FreezeWindow([], [], null);
         $this->expectException(PeerTransportException::class);
-        FreezeWindowSnapshot::fromArray([...$window->toArray(), ...$fields]);
+        FreezeWindow::fromArray([...$window->toArray(), ...$fields]);
     }
 
     #[TestWith([['kind' => 'applied', 'value' => ['term' => 1, 'target' => null, 'releasedThrough' => [], 'releasedLegacyIds' => []]]])]

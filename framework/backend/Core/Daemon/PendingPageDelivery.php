@@ -17,6 +17,12 @@ final class PendingPageDelivery
     /** @var ?Closure(): void Transfers the original peer refusal to the socket owner after relay admission */
     public ?Closure $releasePeerRefusal = null;
 
+    /** The correlated refusal is the only remaining effect of this Maintenance subscribe. */
+    public private(set) bool $maintenanceSubscribeRefused = false;
+
+    /** @var array<string, mixed> Original subscription parameters while recovery remains possible */
+    public private(set) array $params;
+
     /**
      * @param string $acceptKey Browser connection, local or addressed over the mesh
      * @param string $page Requested page
@@ -33,7 +39,7 @@ final class PendingPageDelivery
         public readonly string $acceptKey,
         public readonly string $page,
         public readonly string $deliveryId,
-        public readonly array $params,
+        array $params,
         public readonly string $agentId,
         public readonly ?string $nodeId,
         public readonly bool $handoff = false,
@@ -41,5 +47,19 @@ final class PendingPageDelivery
         public ?PlacementId $placementOrder = null,
         public readonly ?PeerPageAdmission $pageAdmission = null,
     ) {
+        $this->params = $params;
+    }
+
+    /** Keep only the address needed to return the terminal refusal. */
+    public function refuseMaintenanceSubscribe(): void
+    {
+        $this->discardMaintenanceSubscribeParams();
+        $this->maintenanceSubscribeRefused = true;
+    }
+
+    /** Releases obsolete parameters before the pending ledger's physical cleanup. */
+    public function discardMaintenanceSubscribeParams(): void
+    {
+        $this->params = [];
     }
 }

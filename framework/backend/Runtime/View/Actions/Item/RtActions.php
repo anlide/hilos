@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\View\Actions\Item;
 
+use Generator;
 use Closure;
 use Hilos\Core\Source\Exception\SourceChangeSubscriberException;
 use Hilos\Core\Table\Mutation\TableMutationType;
@@ -17,13 +18,17 @@ use Hilos\Runtime\Exception\State\RtRowCodecNotSupportedException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\RtMutation;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\HilosException;
+use LogicException;
 
 /**
  * Base class for Rt item actions (write operations for a single RtItem).
@@ -235,9 +240,47 @@ abstract class RtActions
         } else {
             RtRowValues::completed($state->rowCodec()->patch($draft, $diff->reader()));
         }
+        $this->publishPreparedDraftWithSync($draft);
+    }
+
+    /**
+     * @param RtState $draft Unpublished draft built from the current bound row
+     * @return Generator<int, RtWork, int, RtPreparedDraft> Ordinary operation and sync changes
+     * @throws HilosException When the row or its mutation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    final protected function prepareDraftWithSync(RtState $draft): Generator
+    {
+        $state = $this->state;
+        $hasBasis = $state->draftBasisGuard();
+        $mutation = yield from RtOrdinaryAdmission::prepareUpdate($this->getRtCollectionKey(), $state, $draft);
+        $changes = yield from $draft->freezeRow()->changes(RtRowArena::process());
+
+        return new RtPreparedDraft($state, $draft, $mutation, $changes, $hasBasis);
+    }
+
+    /**
+     * @internal Publishes a draft whose field values its owning action has already validated.
+     * @param RtState|RtPreparedDraft $draft Unpublished draft, optionally prepared in portions
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source of the row or of its edited set
+     * @throws RtWriteBackpressureException When the source's ordinary FIFO has no room; nothing was written
+     * @throws HilosException When the draft or its sync cannot be published
+     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
+     */
+    final protected function publishPreparedDraftWithSync(RtState|RtPreparedDraft $draft): void
+    {
+        $state = $this->state;
+        $prepared = $draft instanceof RtPreparedDraft ? $draft : null;
+        if ($prepared !== null) {
+            if ($prepared->owner !== $state || !$prepared->isCurrent()) {
+                throw new InvalidArgumentException('Prepared draft no longer belongs to the current row version');
+            }
+            $draft = $prepared->draft;
+        }
         $collectionKey = $this->getRtCollectionKey();
         RtTruthSourceRegistry::checkCanWriteState($collectionKey, $state->getId(), $draft->touchedSetKeys(), TruthSourceOperation::Update);
-        $mutation = RtOrdinaryAdmission::operation(TableMutationType::Update, $collectionKey, $state, $draft);
+        $mutation = $prepared?->mutation ?? RtOrdinaryAdmission::operation(TableMutationType::Update, $collectionKey, $state, $draft);
         if ($mutation instanceof RtMutation && $mutation->values()->isEmptyMap()) {
             return;
         }
@@ -245,8 +288,12 @@ abstract class RtActions
         $admission->seal([$mutation]);
         try {
             $state->publishDraft($draft);
-            $this->sync();
-            // Settling can retry the FIFO's cleanup debt. This write has already replaced it.
+            if ($prepared === null) {
+                $this->sync();
+            } else {
+                $state->syncPreparedChanges($prepared->changes);
+                $this->item->getCollection()?->clearCache();
+            }
             RtOrdinaryAdmission::supersedeOwed($collectionKey, $state->getId());
         } finally {
             $admission->settle();

@@ -27,6 +27,7 @@ use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsSink;
 use Hilos\Socket\Worker\DTO\WorkerDeliverySettingsDTO;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -35,6 +36,8 @@ use Socket;
 /** Same-process native loops expose parser yields and releases without waiting on a clock. */
 final class ClientParserContinuationTest extends TestCase
 {
+    private const int WORKER_BURST_FRAMES = 150;
+
     private EventLoop $loop;
     private ?EnvAccessor $previousEnv;
     private ?SignalRouter $previousRouter;
@@ -274,10 +277,10 @@ final class ClientParserContinuationTest extends TestCase
         }
         $this->assertNotEmpty($sink->windows);
         $this->assertLessThan(150, count($sink->windows));
-        for ($pass = 0; $pass < 12; ++$pass) {
-            if ($attached) {
-                $this->loop->tick();
-            } else {
+        if ($attached) {
+            $this->drainWorkerBurst();
+        } else {
+            for ($pass = 0; $pass < 12; ++$pass) {
                 $client->read();
             }
         }
@@ -313,7 +316,7 @@ final class ClientParserContinuationTest extends TestCase
         $this->assertLessThan(150, count($sink->windows));
         $failure = null;
         try {
-            $this->poll();
+            $this->drainWorkerBurst();
         } catch (ConnectionResetException $caught) {
             $failure = $caught;
         }
@@ -337,7 +340,7 @@ final class ClientParserContinuationTest extends TestCase
         unset($this->sockets[spl_object_id($peer)]);
         $failure = null;
         try {
-            $this->poll();
+            $this->drainWorkerBurst();
         } catch (SocketException $caught) {
             $failure = $caught;
         }
@@ -478,10 +481,14 @@ final class ClientParserContinuationTest extends TestCase
     private function worker(): array
     {
         [$near, $peer] = $this->pair();
+        $work = new WorkerCircleWork();
+        $work->bind($this->loop);
+        $server = $this->createStub(WorkerServer::class);
+        $server->method('circleWork')->willReturn($work);
         $client = new WorkerClient(
             $near,
             $this->createMock(AgentManagerDaemon::class),
-            $this->createMock(WorkerServer::class),
+            $server,
         );
         new ReflectionProperty(WorkerClient::class, 'isRegistered')->setValue($client, true);
         $sink = new ParserContinuationDeliverySink();
@@ -493,10 +500,19 @@ final class ClientParserContinuationTest extends TestCase
     private function workerBurst(): string
     {
         $wire = '';
-        foreach (range(1, 150) as $window) {
+        foreach (range(1, self::WORKER_BURST_FRAMES) as $window) {
             $wire .= new WorkerDeliverySettingsDTO($window)->toJson() . "\n";
         }
         return $wire;
+    }
+
+    /** Poll the socket once, then dispatch runnable continuations for the already written reports. */
+    private function drainWorkerBurst(): void
+    {
+        $this->loop->tick();
+        for ($portion = 0; $portion < self::WORKER_BURST_FRAMES && $this->loop->hasReadyWork(); ++$portion) {
+            $this->loop->tick();
+        }
     }
 }
 

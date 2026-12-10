@@ -39,6 +39,10 @@ final class SignalDispatch
 
     public bool $framePrepared = false;
 
+    public bool $waitingForFreezeBatch = false;
+
+    public ?Throwable $freezeBatchFailure = null;
+
     public bool $skip = false;
 
     public ?int $heldId = null;
@@ -121,6 +125,9 @@ final class SignalDispatch
 
     /** @var list<AgentAddressedDestination> Agents already addressed, including refused attempts */
     public array $agentsDelivered = [];
+
+    /** @var ?Closure(): bool Verification authority retained while the original socket awaited identity */
+    public ?Closure $windowSubscribeCurrent = null;
 
     private ?SignalDTO $signal;
 

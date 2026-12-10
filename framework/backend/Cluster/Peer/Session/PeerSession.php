@@ -62,11 +62,16 @@ final class PeerSession
     private bool $overflowing = false;
     private bool $retired = false;
 
+    private int $freezeBytesNeeded = 0;
+    /** @var ?Closure(): void Exact freeze publication waiting for replay or writer capacity */
+    private ?Closure $wakeFreeze = null;
+
     /**
      * @param ?Closure(string): void $deliver Default handler when the owner supplies no separate admission
      * @param Closure(PeerSessionEndReason, PeerSessionRemainder): void $ended Reports the cause and outstanding payloads in sequence order
      * @param int $resendLimitBytes Maximum admitted payload bytes, also the upper bound on waiting payload bytes
      * @param PeerCleanup $cleanup Owner of retired payload blocks
+     * @param ?Closure(int): bool $freezeWriterRoom Whether the current writer has room for a numbered freeze line
      * @param ?Closure(): void $onReceipt Cues exact-session work when the acknowledged prefix advances
      */
     public function __construct(
@@ -74,6 +79,7 @@ final class PeerSession
         private readonly Closure $ended,
         private readonly int $resendLimitBytes = self::RESEND_LIMIT_BYTES,
         private readonly PeerCleanup $cleanup = new PeerCleanup(),
+        private readonly ?Closure $freezeWriterRoom = null,
         private readonly ?Closure $onReceipt = null,
     ) {
     }
@@ -141,6 +147,7 @@ final class PeerSession
         $this->outstanding = null;
         $this->resendBytes = 0;
         $this->waitingBytes = 0;
+        $this->wakeFreeze = null;
         $this->cleanup->retire($span);
         $this->retireOrderGroups();
     }
@@ -150,6 +157,40 @@ final class PeerSession
     {
         $this->write = null;
         $this->offer = null;
+    }
+
+    /** @return int Largest numbered payload this session can transmit through its resend window */
+    public function resendWindowBytes(): int
+    {
+        return $this->resendLimitBytes;
+    }
+
+    /**
+     * @param int $bytes Packed part's payload bytes
+     * @return bool Whether a freeze part fits both the resend window and the current writer
+     */
+    public function canAdmitFreezePart(int $bytes): bool
+    {
+        if ($this->retired || $this->endReason !== null || $this->overflowing || $this->admittedThrough !== $this->lastSequence
+            || $bytes > $this->resendLimitBytes - $this->resendBytes) {
+            return false;
+        }
+        return $this->freezeWriterRoom === null
+            || ($this->freezeWriterRoom)($bytes + strlen(PeerSessionWire::prefix($this->nextPosition(), $this->receivedThrough)));
+    }
+
+    /**
+     * @param int $bytes Size of the one prepared part
+     * @param Closure(): void $wake Makes this exact publication runnable when the part fits
+     */
+    public function waitForFreezeCapacity(int $bytes, Closure $wake): void
+    {
+        if ($this->canAdmitFreezePart($bytes)) {
+            $wake();
+            return;
+        }
+        $this->freezeBytesNeeded = $bytes;
+        $this->wakeFreeze = $wake;
     }
 
     /**
@@ -171,15 +212,17 @@ final class PeerSession
      * @param array<string, true> $groups Local order keys shared with link-local control
      * @param ?Closure(int, PeerSendAdmission): void $committed Records the disposition before the writer is notified
      * @param ?Closure(Throwable, bool): void $offerFailed Handles an admission notification failure before session-end callbacks run
+     * @param bool $freezeTransport Whether to charge physical writer and retirement work on this position
      * @return PeerSendAdmission Disposition of this position
      * @throws LogicException If the session already ended
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
     public function send(
-        string $payload, string|PeerFrameReply|null $slot = null, array $groups = [], ?Closure $committed = null, ?Closure $offerFailed = null,
+        string $payload, string|PeerFrameReply|null $slot = null, array $groups = [], ?Closure $committed = null,
+        ?Closure $offerFailed = null, bool $freezeTransport = false,
     ): PeerSendAdmission {
         return $this->sendSpan(
-            PeerPayloadSpan::single($payload, $slot), groups: array_fill_keys(array_keys($groups), 0),
+            PeerPayloadSpan::single($payload, $slot, $freezeTransport), groups: array_fill_keys(array_keys($groups), 0),
             committed: $committed, offerFailed: $offerFailed,
         );
     }
@@ -285,25 +328,41 @@ final class PeerSession
      */
     public function receive(PeerSessionEnvelope $envelope, ?Closure $admit = null): void
     {
+        $this->receivePosition(
+            $envelope->sequence, $envelope->acknowledged, $admit, fn () => ($this->deliver)?->__invoke($envelope->payload),
+        );
+    }
+
+    /**
+     * @internal
+     * @param ?int $sequence Sender's position, null for a standalone acknowledgment
+     * @param int $acknowledged Reverse receipt of a previously written position
+     * @param ?Closure(Closure(): void): void $admit Accepts the decoded frame and publishes its receipt
+     * @param ?Closure(): void $deliver Deliver the already accepted frame when there is no separate admission
+     * @throws PeerTransportException If a receipt or sequence falls outside this session's prefix
+     * @throws InvalidArgumentException If a newly admitted position cannot form a numbered envelope
+     */
+    public function receivePosition(?int $sequence, int $acknowledged, ?Closure $admit, ?Closure $deliver = null): void
+    {
         if ($this->retired || $this->endReason !== null || $this->overflowing) {
             return;
         }
-        $sequence = $envelope->sequence;
         if ($sequence !== null && $sequence > $this->receivedThrough + 1) {
             throw new PeerTransportException("Peer sequence {$sequence} skips a position after {$this->receivedThrough}");
         }
         $first = $this->admittedThrough + 1;
         $previousReceipt = $this->acknowledgedThrough;
-        $admittedBytes = $this->acknowledge($envelope->acknowledged);
+        $admittedBytes = $this->acknowledge($acknowledged);
         $receiptAdvanced = $this->acknowledgedThrough > $previousReceipt;
         if ($sequence !== $this->receivedThrough + 1 || $this->receivingSequence !== null) {
-            if (!$envelope->isAcknowledgementOnly()) {
+            if ($sequence !== null) {
                 ++$this->duplicatesDropped;
             }
             $this->offerThrough($first, $admittedBytes, true);
             if ($receiptAdvanced) {
                 ($this->onReceipt)?->__invoke();
             }
+            $this->wakeFreezePart();
             return;
         }
 
@@ -313,7 +372,8 @@ final class PeerSession
             if ($receiptAdvanced) {
                 ($this->onReceipt)?->__invoke();
             }
-            ($this->deliver)?->__invoke($envelope->payload);
+            $deliver?->__invoke();
+            $this->wakeFreezePart();
             return;
         }
 
@@ -337,6 +397,7 @@ final class PeerSession
             if ($receiptAdvanced) {
                 ($this->onReceipt)?->__invoke();
             }
+            $this->wakeFreezePart();
         }
     }
 
@@ -472,6 +533,7 @@ final class PeerSession
         $this->outstanding = null;
         $this->resendBytes = 0;
         $this->waitingBytes = 0;
+        $this->wakeFreeze = null;
         $this->retireOrderGroups();
         ($this->ended)($this->endReason, $leftover);
     }
@@ -526,6 +588,16 @@ final class PeerSession
         return $this->resendBytes - $previous;
     }
 
+    /** Rechecks the exact session after a receipt, physical release or writer attachment. */
+    public function wakeFreezePart(): void
+    {
+        if ($this->wakeFreeze !== null && $this->canAdmitFreezePart($this->freezeBytesNeeded)) {
+            $wake = $this->wakeFreeze;
+            $this->wakeFreeze = null;
+            $wake();
+        }
+    }
+
     /**
      * @param int $first First position newly eligible on this writer
      * @param int $bytes Payload bytes of the newly eligible range
@@ -537,6 +609,20 @@ final class PeerSession
         if ($this->offer !== null && $first <= $this->admittedThrough) {
             ($this->offer)($this, $first, $this->admittedThrough, $bytes, $paced, $span);
         }
+    }
+
+    /**
+     * @param int $through End of the current writer's reservation
+     * @param int $acknowledged Reverse receipt reserved with the range
+     * @return ?int Wire bytes of the next handoff if it carries freeze work
+     */
+    public function nextFreezeWireBytes(int $through, int $acknowledged): ?int
+    {
+        if ($this->write === null || $this->nextToWrite > min($through, $this->admittedThrough)) {
+            return null;
+        }
+        $bytes = $this->outstanding->freezePayloadBytes($this->nextToWrite - $this->acknowledgedThrough - 1);
+        return $bytes === null ? null : $bytes + strlen(PeerSessionWire::prefix($this->nextToWrite, $acknowledged));
     }
 
     /**

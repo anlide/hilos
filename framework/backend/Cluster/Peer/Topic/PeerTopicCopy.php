@@ -11,7 +11,7 @@ use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Utils\Logger;
 
-/** The last complete version received from one topic owner, retained when its session ends. */
+/** The last complete version received from one topic owner, with session-scoped freeze facts. */
 final class PeerTopicCopy
 {
     public private(set) int $version = 0;
@@ -23,7 +23,7 @@ final class PeerTopicCopy
     /**
      * @param PeerTopicName $topic Topic of the copy
      * @param string $nodeId Node that owns the picture
-     * @param ?Closure(FreezeIntent): void $retainFreeze Binds accepted freeze data to its local retirement owner
+     * @param ?Closure(FreezeIntent|FreezeWindowInput): void $retainFreeze Binds accepted freeze data to its local retirement owner
      * @param ?PeerNodeSession $recoverySession Exact source of a copy that can heal within its session
      */
     public function __construct(
@@ -50,8 +50,13 @@ final class PeerTopicCopy
             }
             $this->seenVersion = $snapshot->version;
         }
-        if ($snapshot->picture instanceof FreezePicture && $snapshot->picture->intent !== null) {
-            ($this->retainFreeze)?->__invoke($snapshot->picture->intent);
+        if ($snapshot->picture instanceof FreezePicture) {
+            if ($snapshot->picture->intent !== null) {
+                ($this->retainFreeze)?->__invoke($snapshot->picture->intent);
+            }
+            if ($snapshot->picture->windowInput !== null) {
+                ($this->retainFreeze)?->__invoke($snapshot->picture->windowInput);
+            }
         }
         $this->session = $session;
         $this->picture = $snapshot->picture;
@@ -93,12 +98,13 @@ final class PeerTopicCopy
             return null;
         }
         if ($frame->version !== $this->version + 1) {
-            $this->fresh = false;
+            $this->markStale($session);
             Logger::warning("Peer topic {$this->topic->value} from {$this->nodeId}: version {$frame->version} after {$this->version}, "
                 . 'copy is stale until the next session');
             return null;
         }
-        if ($frame->change instanceof FreezeChange && $frame->change->value instanceof FreezeIntent) {
+        if ($frame->change instanceof FreezeChange
+            && ($frame->change->value instanceof FreezeIntent || $frame->change->value instanceof FreezeWindowInput)) {
             ($this->retainFreeze)?->__invoke($frame->change->value);
         }
         $this->picture = $this->picture->withChange($frame->change);
@@ -121,13 +127,15 @@ final class PeerTopicCopy
         return $this->recoverySession !== null && !$this->fresh && $this->seenVersion > $this->version;
     }
 
-    /** @param PeerNodeSession $session Session that ended */
+    /** @param PeerNodeSession $session Session that ended or lost its contiguous copy */
     public function markStale(PeerNodeSession $session): void
     {
         if ($this->session === $session) {
             $this->session = null;
             $this->fresh = false;
-            if ($this->recoverySession !== null) {
+            if ($this->picture instanceof FreezePicture) {
+                $this->picture = new FreezePicture(null, $this->picture->applied);
+            } elseif ($this->recoverySession !== null) {
                 $this->picture = null;
             }
         }

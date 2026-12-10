@@ -4,10 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Core\Daemon;
 
-/** Scalar identity obligation; the manager's original parked or ready array owns the payload. */
+use Closure;
+
+/** An identity obligation whose payload belongs to the original parked or ready array. */
 final class IdentitySignalEntry
 {
     public ?int $releaseId = null;
+
+    /** @var ?Closure(): bool Original verification authority of a code-admitted Maintenance subscribe */
+    public ?Closure $windowCurrent = null;
+
+    /** @var ?Closure(): void Removes the original verification authority watch */
+    public ?Closure $stopWindowWatch = null;
 
     /**
      * @param int $id Original monotonic parked identity

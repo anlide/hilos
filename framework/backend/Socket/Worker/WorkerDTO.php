@@ -20,6 +20,7 @@ use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
@@ -154,6 +155,7 @@ abstract class WorkerDTO extends BaseDTO
             AgentStartDTO::MESSAGE_TYPE => AgentStartDTO::fromArray($data),
             AgentStopDTO::MESSAGE_TYPE => AgentStopDTO::fromArray($data),
             ProtectedModeRequestOutcomeDTO::MESSAGE_TYPE => ProtectedModeRequestOutcomeDTO::fromArray($data),
+            WorkerConstants::MESSAGE_PROTECTED_MODE_WINDOW_OUTCOME => ProtectedModeWindowOutcomeDTO::fromArray($data),
             WorkerDbSyncCreatedMessageDTO::MESSAGE_TYPE => WorkerDbSyncCreatedMessageDTO::fromArray($data),
             WorkerDbSyncUpdatedMessageDTO::MESSAGE_TYPE => WorkerDbSyncUpdatedMessageDTO::fromArray($data),
             WorkerDbSyncDeletedMessageDTO::MESSAGE_TYPE => WorkerDbSyncDeletedMessageDTO::fromArray($data),

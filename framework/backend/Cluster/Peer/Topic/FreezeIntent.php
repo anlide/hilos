@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\Topic;
 
+use Closure;
+use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Core\Exception\InvalidFormatException;
 use stdClass;
@@ -84,21 +86,29 @@ final class FreezeIntent extends FreezePayload
     }
 
     /**
+     * @param string $freezeId Occupied generation being explicitly released
+     * @param Closure(Generator<int, ?int>): void $retire Owner of prepared collections
+     * @return Generator<int, int, mixed, self> Paid preparation of this decision with the release
+     * @throws PeerTransportException When the prepared collections are invalid
+     */
+    public function withPreparedRelease(string $freezeId, Closure $retire): Generator
+    {
+        $releases = yield from $this->releases->withRelease($freezeId, $retire);
+
+        return $releases === $this->releases ? $this : new self($this->term, $this->target, $releases);
+    }
+
+    /**
      * @param self $previous Previously accepted evidence, including releases from older terms
-     * @return self This decision with both sets of explicit releases
+     * @param Closure(Generator<int, ?int>): void $retire Owner of prepared evidence
+     * @return Generator<int, int, mixed, self> Paid comparisons followed by this decision with both sets of explicit releases
      * @throws PeerTransportException When the combined evidence is invalid
      */
-    public function withKnownReleases(self $previous): self
+    public function withKnownReleases(self $previous, Closure $retire): Generator
     {
-        if ($this->releases == $previous->releases) {
-            return $this;
-        }
-        $through = $this->releasedThrough;
-        foreach ($previous->releasedThrough as $issuer => $ordinal) {
-            $through[$issuer] = max($through[$issuer] ?? 0, $ordinal);
-        }
-        $legacy = array_values(array_unique([...$this->releasedLegacyIds, ...$previous->releasedLegacyIds]));
-        return new self($this->term, $this->target, $through, $legacy);
+        $releases = yield from $this->releases->withKnownReleases($previous->releases, $retire);
+
+        return $releases === $this->releases ? $this : new self($this->term, $this->target, $releases);
     }
 
     /** @return array<string, mixed> Target and release evidence on the wire */

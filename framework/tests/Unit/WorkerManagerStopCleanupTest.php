@@ -27,14 +27,18 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
+use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Exception\Base\BrokenPipeException;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeVerifyDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
@@ -45,10 +49,12 @@ use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
+use Hilos\Utils\LogLevel;
 use ErrorException;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
+use ReflectionMethod;
 use ReflectionProperty;
 use RuntimeException;
 use Socket;
@@ -258,6 +264,51 @@ final class WorkerManagerStopCleanupTest extends TestCase
         $this->assertIsInt($stopped, 'The stop report reached the master');
         $this->assertGreaterThan(min($parts), $goodbye, 'The signal follows the part that left');
         $this->assertGreaterThan($goodbye, $stopped, 'The stop report follows the stop hook\'s signal');
+    }
+
+    public function testShutdownLeavesAWindowRequestBehindAnUnwrittenRtOperation(): void
+    {
+        $manager = new WorkerManagerStopCleanupTestManager();
+        $client = $this->connectedClient($daemonEnd);
+        $manager->attachClient($client);
+        $send = new ReflectionMethod(WorkerManager::class, 'sendWindowRequest');
+        $data = new ProtectedModeVerifySignalData(WorkerManagerStopCleanupTestAgent::AGENT_TYPE, null);
+        $send->invoke($manager, $data);
+        $client->write();
+        $this->assertSame([WorkerProtectedModeVerifyDTO::MESSAGE_TYPE], array_column($this->framesAt($daemonEnd), WorkerDTO::TYPE));
+
+        $stream = new RtSyncStreamChannel(
+            static fn (RtSyncStreamFrame $part) => $client->send(new WorkerRtSyncStreamDTO($part)),
+            static function (): void {},
+            static function (): void {},
+        );
+        new ReflectionProperty(WorkerManager::class, 'rtSyncStream')->setValue($manager, $stream);
+        $stream->send(new RtSyncCreatedSignalData('unit_stop_stream', 'row-1', ['blob' => 'reloaded']));
+        $send->invoke($manager, $data);
+        $this->assertTrue($stream->isWriting());
+        $this->assertFalse($client->hasPendingWrite());
+
+        $previousLogFile = new ReflectionProperty(Logger::class, 'logFile')->getValue();
+        $previousLevel = Logger::writeLevel();
+        Logger::resetLogFile();
+        Logger::setWriteLevel(LogLevel::Warning);
+        ob_start();
+        try {
+            $manager->handleShutdown();
+            $manager->runCleanup();
+        } finally {
+            $log = ob_get_clean();
+            if ($previousLogFile !== null) {
+                Logger::setLogFile($previousLogFile);
+            }
+            Logger::setWriteLevel($previousLevel);
+            RtOrdinaryAdmission::reset();
+        }
+
+        $this->assertSame([], $this->framesAt($daemonEnd), 'The master received neither the RT write nor the held verify.');
+        foreach ([1 => DeliveryOutcome::Unknown, 2 => DeliveryOutcome::NotDelivered] as $id => $outcome) {
+            $this->assertSame(1, substr_count($log, new ProtectedModeWindowOutcomeDTO($id, $outcome)->describe()));
+        }
     }
 
     /**

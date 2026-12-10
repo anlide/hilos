@@ -6,8 +6,12 @@ namespace Hilos\ProtectedMode;
 
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Closure;
+use Generator;
+use LogicException;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Fs\Exception\FileDeleteException;
 use Hilos\Fs\Exception\FileMoveException;
@@ -16,13 +20,18 @@ use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\ProtectedMode\Exception\ProtectedModeException;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\RtBaseException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Utils\Logger;
 use JsonException;
+use Throwable;
 
 /**
  * Daemon-master implementation of {@see ProtectedModeExecutor}: applies the freeze transitions the
@@ -65,9 +74,13 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
 {
     /**
      * @param ProtectedModeFreezeStore $store Where the freeze is left for a daemon that restarts under it
+     * @param ?WorkerCircleWork $circleWork The standalone master's owner of photograph effects
+     * @param ?Closure(Closure, Closure): void $afterLiftProjection Peer owner of the deferred direct-window notice
      */
     public function __construct(
         private readonly ProtectedModeFreezeStore $store = new ProtectedModeFreezeStore(),
+        private readonly ?WorkerCircleWork $circleWork = null,
+        private readonly ?Closure $afterLiftProjection = null,
     ) {
     }
 
@@ -92,7 +105,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         // Retry persistence even for an already assigned id: a previous publication attempt may
         // have failed. Nothing can publish a snapshot until this save has completed.
         try {
-            $this->store->save($view->toArray());
+            $this->store->save($view->toFreezeFileRow());
         } catch (EnvException|FileMoveException|FileWriteException|JsonException $exception) {
             throw new ProtectedModeException('Protected mode: the legacy generation could not be persisted', previous: $exception);
         }
@@ -102,18 +115,19 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
      * Imports descriptor and rights without starting or replacing a roster walk.
      *
      * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
+     * @param RtPreparedDraft|PreparedFreezeWrite|null $prepared Checked RT transition and optional prepared v2 payload
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      */
-    public function importLocalFreeze(?LocalFreezeState $target): void
+    public function importLocalFreeze(?LocalFreezeState $target, RtPreparedDraft|PreparedFreezeWrite|null $prepared = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
-        $view->actions->importLocalFreeze($target);
+        $view->actions->importLocalFreeze($target, $prepared instanceof PreparedFreezeWrite ? $prepared->draft : $prepared);
         if ($target !== null) {
-            $this->persistFreeze($view);
+            $this->persistFreeze($view, $prepared instanceof PreparedFreezeWrite ? $prepared : null);
         }
     }
 
@@ -136,6 +150,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
      * @param ProtectedModeQuiesceData $freeze Operation and initiator identity the freeze protects
      * @param ?string $initiatorAcceptKey Accept key recorded when the leader freezes itself, admitted once the
      *                                    verification window opens and not before; null on a follower
+     * @param RtPreparedDraft|PreparedFreezeWrite|null $prepared Checked RT transition and optional prepared v2 payload
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
@@ -143,14 +158,15 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     public function enterActivating(
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
+        RtPreparedDraft|PreparedFreezeWrite|null $prepared = null,
     ): void {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
 
-        $view->actions->enterActivating($freeze, $initiatorAcceptKey);
-        $this->persistFreeze($view);
+        $view->actions->enterActivating($freeze, $initiatorAcceptKey, $prepared instanceof PreparedFreezeWrite ? $prepared->draft : $prepared);
+        $this->persistFreeze($view, $prepared instanceof PreparedFreezeWrite ? $prepared : null);
 
         // Stop this node's own agents so no application work runs against the destructive
         // operation, leaving the initiator agent running to carry it out (HIL-267 slice 7a).
@@ -166,14 +182,9 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         // keep it in, the line above just stopped the agents behind every page. Its tabs go to the
         // same stub as everyone's, and the one the operation was asked from goes with them: what it
         // gets there is the restore panel, which is the only screen still being fed (HIL-718).
-        $copy = ProtectedModeStubCopy::forOperation($freeze->operation);
-        Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeState(
-            new ProtectedModeStateSignalData(
-                active: true,
-                operation: $freeze->operation,
-                title: $copy->title,
-                message: $copy->message,
-            ),
+        $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+        $notifier?->notifyProtectedModeState(
+            $this->browserState($notifier, $view->operationValue(), active: true),
             null,
             null,
         );
@@ -182,42 +193,47 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     /**
      * @param ProtectedModeQuiesceData $freeze Operation and initiator identity
      * @param ?string $initiatorAcceptKey Initiating connection, or null for CLI entry
+     * @param ?PreparedFreezeWrite $prepared Checked transition with its v2 bytes
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
     public function enterVerificationWindow(
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
+        ?PreparedFreezeWrite $prepared = null,
     ): void {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
 
-        $view->actions->enterVerificationWindow($freeze, $initiatorAcceptKey);
-        $this->persistFreeze($view);
+        $view->actions->enterVerificationWindow($freeze, $initiatorAcceptKey, $prepared?->draft);
+        $this->persistFreeze($view, $prepared);
     }
 
     /**
+     * @param ?PreparedFreezeWrite $prepared Checked transition with its v2 bytes
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterActive(): void
+    public function enterActive(?PreparedFreezeWrite $prepared = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
 
-        $view->actions->enterActive();
-        $this->persistFreeze($view);
+        $view->actions->enterActive($prepared?->draft);
+        $this->persistFreeze($view, $prepared);
     }
 
     /**
+     * @param bool $deferCircleAccess Withhold the clustered circle hashes until the roster returns
+     * @param ?PreparedFreezeWrite $prepared Checked transition with its v2 bytes
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterVerifying(): void
+    public function enterVerifying(bool $deferCircleAccess = false, ?PreparedFreezeWrite $prepared = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
@@ -227,8 +243,8 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         // The phase moves before the resume, and the order is load-bearing: WorkerServer refuses
         // every agent start while the phase is not inactive, and learns to allow them on verifying.
         // Resuming first would be refused start by start and hand the verifier an empty system.
-        $view->actions->enterVerifying();
-        $this->persistFreeze($view);
+        $view->actions->enterVerifying($deferCircleAccess, $prepared?->draft);
+        $this->persistFreeze($view, $prepared);
 
         $this->resumeStoppedRoster();
 
@@ -244,18 +260,11 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         // announcement of the first pass minted meanwhile, which it would reset to "nothing
         // minted", and a circle member already let in on a reload, whom it would put back on
         // the stub (HIL-1012).
-        $copy = ProtectedModeStubCopy::forOperation($view->operation);
-        Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeState(
-            new ProtectedModeStateSignalData(
-                active: true,
-                operation: $view->operation,
-                title: $copy->title,
-                message: $copy->message,
-                acceptsPass: true,
-                passIssued: $view->passHashes !== [],
-            ),
+        $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+        $notifier?->notifyProtectedModeState(
+            $this->browserState($notifier, $view->operationValue(), active: true, acceptsPass: true, passIssued: $view->hasPasses()),
             $view->initiatorAcceptKey,
-            $view->initiatorSessionTokenHash,
+            $view->browserInitiatorHash(),
         );
     }
 
@@ -268,106 +277,148 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     /**
      * Completes the window after the ordinary roster resumes or the direct circle photo arrives.
      *
-     * Direct entry first tells the locked-out connections about the stub. Both entry modes then
-     * tell the initiating browser and photographed circle personally, followed by page reassessment.
+     * Direct entry first tells the locked-out connections about the stub. Clustered callers
+     * schedule each admitted session separately. The standalone opening also tells its
+     * initiating browser and photographed circle personally, followed by page reassessment.
+     *
+     * @param ?FreezeWindowNotification $notification One guarded clustered notification, or null for the standalone window
      */
-    public function finishVerifying(): void
+    public function finishVerifying(?FreezeWindowNotification $notification = null): void
     {
         $view = $this->runtimeView();
-        if ($view === null) {
+        $addressed = $notification?->sessionTokenHash !== null;
+        if ($view === null || (!$addressed && $notification?->isCurrent->__invoke() === false)) {
+            return;
+        }
+        if ($notification === null) {
+            $mode = Hilos::$cluster?->protectedMode();
+            $freeze = $mode instanceof StandaloneProtectedMode ? $mode->workerCircleGeneration() : null;
+            $startedAt = $view->startedAt;
+            $isCurrent = function () use ($view, $mode, $freeze, $startedAt): bool {
+                $current = $this->runtimeView();
+                return $current?->getState() === $view->getState()
+                    && $current->phase === StateProtectedModeRuntime::PHASE_VERIFYING
+                    && $current->startedAt === $startedAt
+                    && Hilos::$cluster?->protectedMode() === $mode
+                    && (!$mode instanceof StandaloneProtectedMode || $mode->workerCircleGeneration() === $freeze);
+            };
+            $work = $this->notifyStandaloneWindow($view, $isCurrent);
+            if ($this->circleWork === null) {
+                foreach ($work as $_) {
+                }
+            } else {
+                $this->circleWork->enqueue($work);
+            }
+            return;
+        }
+        try {
+            $passIssued = $view->hasPasses();
+        } catch (LogicException $failure) {
+            Logger::error('Protected mode: cannot read the installed pass list: ' . $failure->getMessage());
             return;
         }
 
-        if ($view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            $copy = ProtectedModeStubCopy::forOperation($view->operation);
-            Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeLockedOutState(
-                new ProtectedModeStateSignalData(
-                    active: true,
-                    operation: $view->operation,
-                    title: $copy->title,
-                    message: $copy->message,
-                    acceptsPass: true,
-                    passIssued: $view->passHashes !== [],
-                ),
+        $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+        if ($notification->sessionTokenHash === null && $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
+            $notifier?->notifyProtectedModeLockedOutState(
+                $this->browserState($notifier, $view->operationValue(), active: true, acceptsPass: true, passIssued: $passIssued),
             );
         }
-
-        // The window's own people need a personal verdict for every open tab, followed by a fresh
-        // answer for its pages. In an ordinary freeze their tabs stand on the stub until the
-        // roster resumes; in a direct window they may still be on a live page. Either way an
-        // addressed active:false frame follows the general window frame, so neither a late
-        // broadcast nor a reload can put an admitted browser back on the stub (HIL-912).
-        // acceptsPass stays true: it carries the row's own bit, and a client reading active: false
-        // without it takes the frame for a lift and reloads itself back out of the window.
-        // passIssued is read off the row as well: a pass may have been minted before the roster
-        // returned or before the direct circle photograph arrived.
-        // The stub copy stays null for the reason the frame exists - these tabs are leaving the
-        // stub - and the banner sentence rides instead: it is what they render once they are out,
-        // and it is the same $copy, read from the other side (HIL-736).
-        //
-        // The set is keyed by the hash, because the operator can be a member of their own circle
-        // and is owed one frame, not two. Plain keys and not hash_equals: nothing is admitted by
-        // this comparison - the row already decided that - and all that is at stake is a duplicate.
-        $admitted = [];
-        if ($view->initiatorSessionTokenHash !== null) {
-            $admitted[$view->initiatorSessionTokenHash] = true;
-        }
-        foreach ($view->circleSessionTokenHashes as $circleSessionTokenHash) {
-            $admitted[$circleSessionTokenHash] = true;
-        }
-
-        $this->notifyVerifyingSessions($view, array_keys($admitted));
-    }
-
-    /**
-     * @param string $freezeId Generation whose first full photograph just reached this open window
-     */
-    public function announceVerifierCircle(string $freezeId): void
-    {
-        $view = $this->runtimeView();
-        if ($view?->freezeId !== $freezeId || $view->phase !== StateProtectedModeRuntime::PHASE_VERIFYING
-            || $view->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_FREEZE || !$view->circlePhotographed) {
+        if ($notification->sessionTokenHash === null) {
             return;
         }
-        $alreadyInside = array_fill_keys($view->admittedSessionTokenHashes, true);
-        if ($view->initiatorSessionTokenHash !== null) {
-            $alreadyInside[$view->initiatorSessionTokenHash] = true;
+
+        try {
+            $notifier?->queueProtectedModeWindowSession(
+                $this->browserState($notifier, $view->operationValue(), active: false, acceptsPass: true, passIssued: $passIssued),
+                $notification->sessionTokenHash,
+                $notification->isCurrent,
+                $notification->sessionNotice,
+            );
+        } catch (InvalidArgumentException $exception) {
+            Logger::error('Protected mode: failed to let a verifier into the window: ' . $exception->getMessage());
         }
-        $newSessions = array_diff_key(array_fill_keys($view->circleSessionTokenHashes, true), $alreadyInside);
-        $this->notifyVerifyingSessions($view, array_keys($newSessions));
     }
 
     /**
-     * @param ProtectedModeRuntime $view Local verification window
-     * @param list<string> $sessionTokenHashes Admitted sessions owed a personal verdict
+     * @param ProtectedModeRuntime $view Installed runtime window
+     * @param Closure(): bool $isCurrent Authority of the installed window
+     * @return Generator<int, int> Admission preparation and one paid recipient at a time
      */
-    private function notifyVerifyingSessions(ProtectedModeRuntime $view, array $sessionTokenHashes): void
+    private function notifyStandaloneWindow(ProtectedModeRuntime $view, Closure $isCurrent): Generator
     {
-        $copy = ProtectedModeStubCopy::forOperation($view->operation);
-        foreach ($sessionTokenHashes as $sessionTokenHash) {
-            // One session failing must not cost the others their window, so each is tried alone.
-            try {
-                Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeSessionState(
-                    new ProtectedModeStateSignalData(
-                        active: false,
-                        operation: $view->operation,
-                        title: null,
-                        message: null,
-                        acceptsPass: true,
-                        passIssued: $view->passHashes !== [],
-                        bannerMessage: $copy->bannerMessage,
-                    ),
-                    $sessionTokenHash,
-                );
+        yield 0;
+        if (!$isCurrent() || ($notifier = Hilos::$cluster?->protectedModeClientNotifier()) === null) {
+            return;
+        }
+        $direct = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
+        try {
+            do {
+                $plan = $view->admissionPlan($this->circleWork?->deferRelease);
+                foreach (WorkerCircleWork::paidRtSteps($plan->build()) as $bytes) {
+                    yield $bytes;
+                    if (!$isCurrent()) {
+                        return;
+                    }
+                }
+                yield 0;
+                if (!$isCurrent()) {
+                    return;
+                }
+                // Admission can change while the initial stub notice is preparing its recipients.
+            } while ($direct && !$plan->hasCurrentPassAdmissions($view));
 
-                // Leaving the stub is not enough: every tab comes out onto the page it already had,
-                // answered while the phase was still inactive, so the backup page would lack the
-                // reopen block the banner tells the operator to use. Its pages are answered again.
-                // After the resume and not before it, because a page is answered by the agent that
-                // serves it, and while the agents stand nobody would (HIL-911). A tab opened under
-                // the freeze is not reached by this: its subscribe never left the client, and the
-                // tab sends it itself on the frame above (HIL-912).
-                Hilos::$cluster?->protectedModeClientNotifier()?->reassessPagesOfSession($sessionTokenHash);
+            $operation = $view->operationValue();
+            $passIssued = $view->hasPasses();
+            if ($direct) {
+                $notifier->notifyProtectedModeLockedOutState(
+                    $this->browserState($notifier, $operation, active: true, acceptsPass: true, passIssued: $passIssued),
+                    $plan,
+                );
+            }
+            // These tabs leave the stub and then have their pages answered again by the resumed
+            // roster. The pass flag distinguishes entry into the window from a full lift.
+            $state = $this->browserState($notifier, $operation, active: false, acceptsPass: true, passIssued: $passIssued);
+            $operator = $view->browserInitiatorHash();
+            if ($operator !== null) {
+                yield from $this->notifyStandaloneSession($view, $notifier, $state, $operator, $isCurrent);
+            }
+            foreach ($plan->circleRecipients() as $hash) {
+                if (!$isCurrent()) {
+                    return;
+                }
+                yield 0;
+                if ($hash !== $operator) {
+                    yield from $this->notifyStandaloneSession($view, $notifier, $state, $hash, $isCurrent);
+                }
+            }
+        } catch (Throwable $failure) {
+            Logger::error('Protected mode: cannot release the standalone window: ' . $failure->getMessage());
+        }
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Installed runtime window
+     * @param ProtectedModeClientNotifier $notifier Current local notifier
+     * @param ProtectedModeBrowserState|ProtectedModeStateSignalData $state Personal window notice
+     * @param string $hash Session to notify and reassess
+     * @param Closure(): bool $isCurrent Authority checked at the original tab and its reassessment
+     * @return Generator<int, int> Work before scheduling both effects for this session
+     * @throws LogicException When an installed list lease has closed
+     */
+    private function notifyStandaloneSession(
+        ProtectedModeRuntime $view, ProtectedModeClientNotifier $notifier, ProtectedModeBrowserState|ProtectedModeStateSignalData $state,
+        string $hash, Closure $isCurrent,
+    ): Generator {
+        yield from FreezePayloadRetirement::portions(strlen($hash));
+        if ($isCurrent()) {
+            $mode = Hilos::$cluster?->protectedMode();
+            if ($mode instanceof StandaloneProtectedMode && $this->circleWork?->transportLoop() !== null
+                && !(yield from $mode->claimOpeningSessionNotice($view, $this->circleWork, $hash, $isCurrent))) {
+                return;
+            }
+            try {
+                $notifier->queueProtectedModeWindowSession($state, $hash, $isCurrent);
             } catch (InvalidArgumentException $exception) {
                 Logger::error('Protected mode: failed to let a verifier into the window: ' . $exception->getMessage());
             }
@@ -396,16 +447,9 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
             return;
         }
 
-        $copy = ProtectedModeStubCopy::forOperation($view->operation);
-        Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeLockedOutState(
-            new ProtectedModeStateSignalData(
-                active: true,
-                operation: $view->operation,
-                title: $copy->title,
-                message: $copy->message,
-                acceptsPass: true,
-                passIssued: true,
-            ),
+        $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+        $notifier?->notifyProtectedModeLockedOutState(
+            $this->browserState($notifier, $view->operationValue(), active: true, acceptsPass: true, passIssued: true),
         );
     }
 
@@ -447,14 +491,9 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         // running application, and that one sentence it gets (HIL-736). `passIssued` is true by the
         // fact that got us here.
         try {
-            Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeSessionState(
-                new ProtectedModeStateSignalData(
-                    active: false,
-                    operation: $view->operation,
-                    acceptsPass: true,
-                    passIssued: true,
-                    bannerMessage: ProtectedModeStubCopy::forOperation($view->operation)->bannerMessage,
-                ),
+            $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+            $notifier?->notifyProtectedModeSessionState(
+                $this->browserState($notifier, $view->operationValue(), active: false, acceptsPass: true, passIssued: true),
                 $sessionTokenHash,
             );
 
@@ -471,29 +510,35 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
     }
 
     /**
+     * @param ?PreparedFreezeWrite $prepared Checked transition with its v2 bytes
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterDeactivating(): void
+    public function enterDeactivating(?PreparedFreezeWrite $prepared = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
             return;
         }
 
-        $view->actions->enterDeactivating();
-        $this->persistFreeze($view);
+        $view->actions->enterDeactivating($prepared?->draft);
+        $this->persistFreeze($view, $prepared);
     }
 
     /**
      * @param ?Closure(): bool $canLift Whether this exact local lift still holds authority
      * @param ?Closure(): void $onApplied Continuation after the inactive phase is installed
      * @param ?Closure(): void $onRejected Local continuation when a deferred cleanup lost its authority
+     * @param ?Closure(Closure): void $onDeferred Receives cancellation of an unstarted cleanup
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
      */
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void
-    {
+    public function enterInactive(
+        ?Closure $canLift = null,
+        ?Closure $onApplied = null,
+        ?Closure $onRejected = null,
+        ?Closure $onDeferred = null,
+    ): void {
         $view = $this->runtimeView();
         if ($view === null) {
             $onRejected?->__invoke();
@@ -509,7 +554,7 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
             if (!$directWindow) {
                 $this->resumeStoppedRoster();
             }
-        }, $onRejected);
+        }, $onRejected, $onDeferred);
     }
 
     /**
@@ -525,7 +570,23 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         Hilos::$cluster?->protectedModeClientNotifier()?->notifyProtectedModeState($lifted, null, null);
     }
 
-    public function notifyInitiatorReady(): void
+    /**
+     * Captures the original tabs now and queues their reload after the Nodes projection.
+     *
+     * @param Closure(): bool $isCurrent Authority of the completed local lift
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    public function finishDirectLift(Closure $isCurrent): void
+    {
+        $notifier = Hilos::$cluster?->protectedModeClientNotifier();
+        if ($this->afterLiftProjection === null || !$notifier instanceof PreparedProtectedModeClientNotifier) {
+            $this->finishLift();
+            return;
+        }
+        ($this->afterLiftProjection)($isCurrent, $notifier->prepareProtectedModeLift(...));
+    }
+
+    public function notifyInitiatorReady(?string $freezeId = null): void
     {
         $view = $this->runtimeView();
         if ($view === null) {
@@ -540,7 +601,23 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
         Hilos::$cluster?->protectedModeInitiatorRelay()?->deliverProtectedModeReady(
             $view->initiatorAgentType,
             $view->initiatorAgentIndex === null ? null : (string)$view->initiatorAgentIndex,
+            $freezeId,
         );
+    }
+
+    /**
+     * @param Generator<int, RtWork, int, ?RtPreparedDraft> $transition Original item action's RT preparation
+     * @return Generator<int, int, mixed, ?PreparedFreezeWrite> Same transition and its prepared v2 bytes
+     */
+    public static function prepareFreezeWrite(Generator $transition): Generator
+    {
+        $draft = yield from WorkerCircleWork::paidRtSteps($transition);
+        if ($draft === null || !$draft->draft instanceof StateProtectedModeRuntime || !$draft->isCurrent()) {
+            return null;
+        }
+        $payload = yield from ProtectedModeFreezeStore::prepare($draft->draft);
+
+        return new PreparedFreezeWrite($draft, $payload);
     }
 
     /**
@@ -557,11 +634,16 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
      * whose log directory has a problem.
      *
      * @param ProtectedModeRuntime $view Runtime singleton carrying the row just written
+     * @param ?PreparedFreezeWrite $prepared Bytes prepared against this exact transition
      */
-    private function persistFreeze(ProtectedModeRuntime $view): void
+    private function persistFreeze(ProtectedModeRuntime $view, ?PreparedFreezeWrite $prepared): void
     {
         try {
-            $this->store->save($view->toArray());
+            if ($prepared === null) {
+                $this->store->save($view->toFreezeFileRow());
+            } else {
+                $this->store->savePrepared($prepared->payload);
+            }
         } catch (EnvException|FileMoveException|FileWriteException|JsonException $e) {
             Logger::error(
                 'Protected mode: the freeze could not be left on disk, a restart would reopen this '
@@ -586,6 +668,29 @@ final class DaemonProtectedModeExecutor implements ProtectedModeExecutor
                 'Protected mode: the lifted freeze could not be removed from disk, a restart would '
                 . "bring it back: {$e->getMessage()}",
             );
+        }
+    }
+
+    /**
+     * @param ProtectedModeClientNotifier $notifier Local browser delivery port
+     * @param ?RtRowValues $operation Original immutable operation
+     * @param bool $active Whether this audience sees the lockout surface
+     * @param bool $acceptsPass Whether the verification window is open
+     * @param bool $passIssued Whether the open window has a code
+     * @return ProtectedModeStateSignalData|ProtectedModeBrowserState Portable DTO or retained native presentation
+     */
+    private function browserState(
+        ProtectedModeClientNotifier $notifier, ?RtRowValues $operation, bool $active, bool $acceptsPass = false, bool $passIssued = false,
+    ): ProtectedModeStateSignalData|ProtectedModeBrowserState {
+        $state = ProtectedModeBrowserState::forOperation($operation, $active, $acceptsPass, $passIssued);
+        if ($state instanceof ProtectedModeStateSignalData || $notifier instanceof PreparedProtectedModeClientNotifier) {
+            return $state;
+        }
+        try {
+            return $state->materialize();
+        } catch (InvalidFormatException|LogicException $failure) {
+            Logger::error('Protected mode: the installed operation could not be presented: ' . $failure->getMessage());
+            return $state->status;
         }
     }
 

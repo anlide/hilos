@@ -46,6 +46,7 @@ final readonly class RtMutation
      * @param ?RtPreparedRow $after Validated next record, absent only for delete
      * @param RtRowValues $context Segmented source, origin and request context
      * @param SourceChangeProvenance $provenance Captured authorship, independent of browser origin
+     * @param bool $sameFieldOrder Whether both update records were carried by the same fixed-schema codec
      * @return Generator<int, RtWork, int, self> Complete immutable operation
      * @throws InvalidFormatException When record fields or identities are malformed
      * @throws LogicException When the operation or its record leases are inconsistent
@@ -56,6 +57,7 @@ final readonly class RtMutation
         ?RtPreparedRow $after,
         RtRowValues $context,
         SourceChangeProvenance $provenance = SourceChangeProvenance::LocalWrite,
+        bool $sameFieldOrder = false,
     ): Generator {
         yield new RtWork();
         if (!in_array($type, [TableMutationType::Create, TableMutationType::Update, TableMutationType::Delete], true)
@@ -77,10 +79,17 @@ final readonly class RtMutation
         if ($type === TableMutationType::Update) {
             $values = new RtRowWriter($arena);
             $baseline = $before->baseline();
+            $orderedBaseline = $sameFieldOrder ? $baseline->reader()->entries() : null;
             $cursor = $after->values()->reader()->entries();
             while (($entry = yield from $cursor->advance()) !== null) {
                 $key = yield from $entry->key->reader()->boundedText(self::MAX_FIELD_NAME_BYTES);
-                $old = yield from $baseline->reader()->field($key);
+                $prior = $orderedBaseline === null ? null : yield from $orderedBaseline->advance();
+                if ($prior !== null && (yield from $prior->key->reader()->equals($key))) {
+                    $old = $prior->value;
+                } else {
+                    $orderedBaseline = null;
+                    $old = yield from $baseline->reader()->field($key);
+                }
                 $same = $old === null
                     ? $entry->value->reader()->kind() === RtRowKind::Scalar && (yield from $entry->value->reader()->scalar()) === null
                     : yield from RtRowComparison::equal($entry->value->reader(), $old->reader());

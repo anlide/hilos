@@ -9,6 +9,7 @@ use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Daemon\AgentSignalHoldSlot;
+use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Router\LocalAgentSignalSend;
@@ -52,6 +53,8 @@ class DaemonAgentMessageDTO extends WorkerDTO
      * @param ?LocalAgentSignalSend $localSend Original IPC number, subscription and return link retained only on the master
      * @param ?int $addressPosition Local admission order, also for a signal without a worker report
      * @param ?WorkerAgentDeliveries $boundChannel Exact IPC lifetime of an unconfirmed admission
+     * @param ?Closure(): void $writeRevoked Settles a verification-window subscribe refused before its first IPC byte
+     * @param ?MaintenanceSubscribeHold $maintenanceSubscribe Addressed cancellation before the physical IPC queue
      * @throws InvalidFormatException When the delivery identifier and deadline are incomplete or nonpositive
      */
     public function __construct(
@@ -67,6 +70,8 @@ class DaemonAgentMessageDTO extends WorkerDTO
         public readonly ?LocalAgentSignalSend $localSend = null,
         ?int $addressPosition = null,
         public readonly ?WorkerAgentDeliveries $boundChannel = null,
+        public readonly ?Closure $writeRevoked = null,
+        public readonly ?MaintenanceSubscribeHold $maintenanceSubscribe = null,
     ) {
         $this->addressPosition = $addressPosition ?? $deliveryId;
         if ($deliveryId === null && $deadlineAtMs === null) {

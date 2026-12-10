@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer\DTO;
 
+use Closure;
+use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezeJsonContainer;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\Cluster\Peer\Topic\FreezeScannedText;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\DeliveryClass;
@@ -27,14 +32,21 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
         get => $this->participants instanceof FreezeBarrierRoster ? $this->participants->nodeIds : $this->participants;
     }
 
+    /** @var ?list<string> Wire list exposed to synchronous readers */
+    public ?array $pendingNodeIds {
+        get => $this->pending instanceof FreezeBarrierRoster ? $this->pending->nodeIds : $this->pending;
+    }
+
     /** @var FreezeBarrierRoster|list<string>|null Validated local selection or incoming diagnostic list */
     private readonly FreezeBarrierRoster|array|null $participants;
+    /** @var FreezeBarrierRoster|list<string>|null Validated outstanding selection */
+    private readonly FreezeBarrierRoster|array|null $pending;
 
     /**
      * @param ?string $phase Sender's own phase, null when it holds no runtime state
      * @param ?int $term Sender's consensus term, null without consensus inspection
      * @param FreezeBarrierRoster|list<string>|null $quiesceNodeIds Full current leader round, null outside a round
-     * @param ?list<string> $pendingNodeIds Outstanding participants, null outside a round
+     * @param FreezeBarrierRoster|list<string>|null $pendingNodeIds Outstanding participants, prepared after a subset check or given as a native list
      * @param ?string $initiatorNodeId Initiator named by the current leader, null outside a round
      * @throws PeerTransportException When the phase or participant lists are malformed
      */
@@ -42,7 +54,7 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
         public readonly ?string $phase,
         public readonly ?int $term,
         FreezeBarrierRoster|array|null $quiesceNodeIds,
-        public readonly ?array $pendingNodeIds,
+        FreezeBarrierRoster|array|null $pendingNodeIds,
         public readonly ?string $initiatorNodeId,
     ) {
         if ($phase !== null && !in_array($phase, [
@@ -55,11 +67,12 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
             throw new PeerTransportException('Peer protected-mode node report carries an unknown phase');
         }
         $this->participants = $quiesceNodeIds;
+        $this->pending = $pendingNodeIds;
         if (!$quiesceNodeIds instanceof FreezeBarrierRoster) {
             self::validateNodeIds($quiesceNodeIds);
         }
-        self::validateNodeIds($pendingNodeIds);
-        if ($pendingNodeIds !== null) {
+        if (is_array($pendingNodeIds)) {
+            self::validateNodeIds($pendingNodeIds);
             $outsideRound = $quiesceNodeIds instanceof FreezeBarrierRoster
                 ? array_any($pendingNodeIds, static fn (string $nodeId): bool => !$quiesceNodeIds->contains($nodeId))
                 : $quiesceNodeIds === null || array_diff($pendingNodeIds, $quiesceNodeIds) !== [];
@@ -72,6 +85,18 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
         }
     }
 
+    /** Releases long scalar storage on the same budget as the prepared lists. */
+    public function __destruct()
+    {
+        FreezePayloadRetirement::releaseLongText($this, $this->initiatorNodeId);
+    }
+
+    /** @param Closure(Generator<int, ?int>): void $retire Stable owner of diagnostic storage */
+    public function deferRelease(Closure $retire): void
+    {
+        FreezePayloadRetirement::bind($this, $retire);
+    }
+
     /** @return string Diagnostic message type */
     public function getType(): string
     {
@@ -82,6 +107,123 @@ final class PeerProtectedModeNodeReportDTO extends PeerDTO
     public function participants(): iterable
     {
         return $this->participants instanceof FreezeBarrierRoster ? $this->participants->participants() : $this->participants ?? [];
+    }
+
+    /** @return bool Whether both lists can describe the complete recognized round */
+    public function hasPendingList(): bool
+    {
+        return $this->pending !== null;
+    }
+
+    /** @return iterable<string> Outstanding participants in wire order without materialization */
+    public function pending(): iterable
+    {
+        return $this->pending instanceof FreezeBarrierRoster ? $this->pending->participants() : $this->pending ?? [];
+    }
+
+    /**
+     * @param string $nodeId Node in the outgoing diagnostic projection
+     * @return Generator<int, int, mixed, array{bool, bool}> Membership and pending status
+     */
+    public function inspectNode(string $nodeId): Generator
+    {
+        $inRound = yield from self::findNode($this->participants, $nodeId);
+        return [$inRound, $inRound && (yield from self::findNode($this->pending, $nodeId))];
+    }
+
+    /** @return array<string, mixed> Same diagnostic wire fields, with lazy participant lists for the native writer */
+    public function wireFields(): array
+    {
+        return [
+            self::TYPE => self::MESSAGE_TYPE,
+            self::phase => $this->phase,
+            self::term => $this->term,
+            self::quiesceNodeIds => $this->participants === null ? null : new FreezeJsonContainer($this->participants(), false),
+            self::pendingNodeIds => $this->pending === null ? null : new FreezeJsonContainer($this->pending(), false),
+            self::initiatorNodeId => $this->initiatorNodeId,
+        ];
+    }
+
+    /**
+     * @param self $previous Last complete report on this exact link
+     * @return Generator<int, int, mixed, bool> Ordered list comparison without copying either report
+     */
+    public function sameFacts(self $previous): Generator
+    {
+        yield 0;
+        if ($previous->phase !== $this->phase || $previous->term !== $this->term) {
+            return false;
+        }
+        $oldInitiator = $previous->initiatorNodeId;
+        $newInitiator = $this->initiatorNodeId;
+        if ($oldInitiator === null || $newInitiator === null ? $oldInitiator !== $newInitiator
+            : !(yield from FreezeScannedText::equal($oldInitiator, $newInitiator))) {
+            return false;
+        }
+        return (yield from self::sameList($this->participants, $previous->participants))
+            && (yield from self::sameList($this->pending, $previous->pending));
+    }
+
+    /**
+     * @param FreezeBarrierRoster|list<string>|null $left New list or absent round
+     * @param FreezeBarrierRoster|list<string>|null $right Previously accepted list or absent round
+     * @return Generator<int, int, mixed, bool> Exact ordered equality, spending work on entries that are compared
+     */
+    private static function sameList(FreezeBarrierRoster|array|null $left, FreezeBarrierRoster|array|null $right): Generator
+    {
+        if ($left === null || $right === null || (is_object($left) && $left === $right)) {
+            return $left === $right;
+        }
+        $length = $left instanceof FreezeBarrierRoster ? $left->count() : count($left);
+        if ($length !== ($right instanceof FreezeBarrierRoster ? $right->count() : count($right))) {
+            return false;
+        }
+        $first = $left instanceof FreezeBarrierRoster ? $left->participants() : (static function () use ($left): Generator {
+            yield from $left;
+        })();
+        $second = $right instanceof FreezeBarrierRoster ? $right->participants() : $right;
+        foreach ($second as $nodeId) {
+            yield 0;
+            if (!(yield from FreezeScannedText::equal($first->current(), $nodeId))) {
+                return false;
+            }
+            $first->next();
+        }
+        return true;
+    }
+
+    /**
+     * @return Generator<int, int> Checks that every prepared pending node belongs to the prepared roster
+     * @throws PeerTransportException When the pending list cannot belong to this round
+     */
+    public function checkPendingSubset(): Generator
+    {
+        if ($this->pending !== null && $this->participants === null) {
+            throw new PeerTransportException('Peer protected-mode pending nodes are not a subset of the participants');
+        }
+        foreach ($this->pending() as $nodeId) {
+            if (!(yield from self::findNode($this->participants, $nodeId))) {
+                throw new PeerTransportException('Peer protected-mode pending nodes are not a subset of the participants');
+            }
+        }
+    }
+
+    /**
+     * @param FreezeBarrierRoster|list<string>|null $nodes List being examined
+     * @param string $nodeId Exact node to find
+     * @return Generator<int, int, mixed, bool> Paid comparisons or indexed membership
+     */
+    private static function findNode(FreezeBarrierRoster|array|null $nodes, string $nodeId): Generator
+    {
+        if ($nodes instanceof FreezeBarrierRoster) {
+            return yield from $nodes->lookup($nodeId);
+        }
+        foreach ($nodes ?? [] as $candidate) {
+            if (yield from FreezeScannedText::equal($candidate, $nodeId)) {
+                return true;
+            }
+        }
+        return false;
     }
 
     /**

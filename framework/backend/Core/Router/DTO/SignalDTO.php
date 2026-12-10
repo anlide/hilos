@@ -33,6 +33,8 @@ class SignalDTO extends BaseDTO
 {
     /** Master-issued parking identity on commands and their explicit continuations. */
     public const string COMMAND_ATTEMPT_ID = 'commandAttemptId';
+    public const string FIELD_DATA = 'data';
+    public const string FIELD_DATA_TYPE = 'dataType';
 
     /**
      * Creates signal DTO with source, type, name and data.
@@ -115,8 +117,8 @@ class SignalDTO extends BaseDTO
             'signalSource' => $signalSourceArray,
             'signalType' => $this->signalType->getType(),
             'signalName' => $this->signalName->getName(),
-            'data' => $dataArray,
-            'dataType' => $dataType,
+            self::FIELD_DATA => $dataArray,
+            self::FIELD_DATA_TYPE => $dataType,
             'meta' => $this->meta,
         ];
     }
@@ -135,20 +137,21 @@ class SignalDTO extends BaseDTO
      * holds the line for every reader of a signal name.
      *
      * @param array<string, mixed> $data Source data (signalSource, signalType, signalName, data required)
+     * @param ?SignalDataInterface $preparedData Payload already validated by a native reader
      * @return static DTO instance
      * @throws InvalidFormatException When a required field is missing, or a field holds another type
      * @throws InvalidArgumentException When the signal name is empty
      * @throws HilosException When the inner payload refuses to be restored
      */
-    public static function fromArray(array $data): static
+    public static function fromArray(array $data, ?SignalDataInterface $preparedData = null): static
     {
         return new static(
             signalSource: self::readSignalSource($data),
             signalType: self::readSignalType($data),
             signalName: self::readSignalName($data),
-            data: self::deserializeSignalData(
-                self::optionalArray($data, 'data') ?? [],
-                self::optionalString($data, 'dataType'),
+            data: $preparedData ?? self::deserializeSignalData(
+                self::optionalArray($data, self::FIELD_DATA) ?? [],
+                self::optionalString($data, self::FIELD_DATA_TYPE),
             ),
             meta: self::optionalArray($data, 'meta') ?? [],
         );

@@ -11,6 +11,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
+use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\HilosException;
 use Hilos\Socket\AbstractSocket;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
@@ -167,10 +168,12 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
         }
 
         $data = '';
+        $bytesRead = 0;
+        $keepChunks = !$this->readingStopped && $this->keepsReadChunks();
         $readFailure = null;
         do {
             try {
-                $chunk = $this->transport->read($this->readBufferSize - strlen($data));
+                $chunk = $this->transport->read($this->readBufferSize - $bytesRead);
             } catch (SocketException $failure) {
                 $readFailure = $failure;
                 $chunk = false;
@@ -178,11 +181,18 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
             if ($chunk === '' || $chunk === false) {
                 break;
             }
-            $data .= $chunk;
-        } while (strlen($data) < $this->readBufferSize);
+            $bytesRead += strlen($chunk);
+            if ($keepChunks) {
+                $this->appendReadBytes($chunk);
+            } else {
+                $data .= $chunk;
+            }
+        } while ($bytesRead < $this->readBufferSize);
 
-        if ($data !== '' && !$this->readingStopped) {
-            $this->appendReadBytes($data);
+        if ($bytesRead > 0 && !$this->readingStopped) {
+            if (!$keepChunks) {
+                $this->appendReadBytes($data);
+            }
             $this->onReadData();
             $this->processReadPortion();
         }
@@ -230,7 +240,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
             return;
         }
 
-        if ($this->writeBuffer === '') {
+        if ($this->pendingTransportBytes() === 0) {
             return;
         }
 
@@ -267,7 +277,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
             } finally {
                 // Hooks see the original offsets. Even a failed hook cannot offer acknowledged bytes again.
                 if ($written > 0) {
-                    $this->writeBuffer = substr($this->writeBuffer, $written);
+                    $this->consumeWrittenBytes($written);
                 }
                 if ($watchFailure !== null) {
                     throw $watchFailure;
@@ -281,12 +291,12 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
             if ($written < $offered) {
                 Logger::debug("Partial write: {$written}/{$offered} bytes written");
             }
-            if ($written === $offered && $this->writeBuffer !== '') {
+            if ($written === $offered && $this->pendingTransportBytes() !== 0) {
                 $this->markReady();
             }
         }
 
-        if ($this->writeBuffer === '') {
+        if ($this->pendingTransportBytes() === 0) {
             if ($this->closeWhenOutputDrained) {
                 $this->closeWhenOutputDrained = false;
                 $this->markShouldClose();
@@ -300,10 +310,23 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      * The protocol may admit only a prefix of its currently queued bytes.
      *
      * @return string Bytes to offer in this write, preserving any prefix retained by the transport
+     * @throws InvalidArgumentException When a protocol requests an invalid reservation for its next prefix
      */
     protected function bytesToWrite(): string
     {
         return $this->writeBuffer;
+    }
+
+    /** @return int Bytes owned by the physical writer */
+    protected function pendingTransportBytes(): int
+    {
+        return strlen($this->writeBuffer);
+    }
+
+    /** @param int $written Prefix acknowledged by the physical writer */
+    protected function consumeWrittenBytes(int $written): void
+    {
+        $this->writeBuffer = substr($this->writeBuffer, $written);
     }
 
     /**
@@ -339,11 +362,13 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      * Exactly at the cap the client stays, and an uncapped one is never dropped here. write()
      * checks before handing the buffer to the transport; a subclass whose bytes can grow while
      * write() returns before that check calls it where they grow.
+     *
+     * @param int $additionalBytes Prepared output still outside the ordinary queues
      */
-    protected function enforceOutboundCap(): void
+    protected function enforceOutboundCap(int $additionalBytes = 0): void
     {
         if ($this->maxWriteBufferBytes <= 0 || $this->shouldClose
-            || $this->outboundBackpressureBytes() <= $this->maxWriteBufferBytes
+            || $this->outboundBackpressureBytes() + $additionalBytes <= $this->maxWriteBufferBytes
         ) {
             return;
         }
@@ -398,7 +423,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      */
     public function closeOnceWritten(): void
     {
-        if ($this->writeBuffer === '') {
+        if ($this->pendingTransportBytes() === 0) {
             $this->markShouldClose();
             return;
         }
@@ -412,7 +437,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      */
     public function hasPendingWrite(): bool
     {
-        return $this->writeBuffer !== '';
+        return $this->pendingTransportBytes() !== 0;
     }
 
     /**
@@ -490,6 +515,12 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
         $this->readyWork?->markReady();
     }
 
+    /** @return bool Whether the protocol retains each native read in its original fragment */
+    protected function keepsReadChunks(): bool
+    {
+        return false;
+    }
+
     /** @param string $bytes Application bytes accepted in this read portion */
     protected function appendReadBytes(string $bytes): void
     {
@@ -505,13 +536,22 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
     /**
      * Defer complete input, or one probe after a real unblock, to read().
      * An incomplete/held parser does not call this again until new input or another release.
+     *
+     * @param bool $pendingFrame Whether a complete frame is already retained in a protocol cursor
      */
-    protected function continueReadBuffer(): void
+    protected function continueReadBuffer(bool $pendingFrame = false): void
     {
-        if ($this->readingStopped || $this->shouldClose || !$this->hasBufferedInput()) {
+        if ($this->readingStopped || $this->shouldClose || (!$pendingFrame && !$this->hasBufferedInput())) {
             return;
         }
         $this->readBufferReady = true;
+        $this->markReady();
+    }
+
+    /** A retained frame has finished. Probe transport readiness even when its buffer has no tail. */
+    protected function resumeRetainedRead(): void
+    {
+        $this->readBufferReady = $this->hasBufferedInput();
         $this->markReady();
     }
 

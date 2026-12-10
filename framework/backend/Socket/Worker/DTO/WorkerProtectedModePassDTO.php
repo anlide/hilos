@@ -7,78 +7,52 @@ namespace Hilos\Socket\Worker\DTO;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
-use Hilos\ProtectedMode\ProtectedModeSwitch;
-use Hilos\Socket\DeliveryClass;
-use Hilos\Socket\Worker\WorkerDTO;
 
 /**
  * WorkerProtectedModePassDTO - worker -> daemon request to record one more verifier's pass.
- *
- * The initiator agent mints the key, prints it back to the operator and sends only its hash on
- * this frame; the daemon hands the payload to {@see ProtectedModeSwitch::requestPass()}. The
- * frame is a thin transport envelope; the contract-gated field shape lives in the wrapped payload.
- */
-class WorkerProtectedModePassDTO extends WorkerDTO
-{
-    /** @var string Envelope key carrying the pass payload */
-    public const string FIELD_PAYLOAD = 'payload';
 
-    // Message type
+ */
+final class WorkerProtectedModePassDTO extends WorkerProtectedModeWindowRequestDTO
+{
     public const string MESSAGE_TYPE = WorkerConstants::MESSAGE_PROTECTED_MODE_PASS;
 
     /**
-     * @param ProtectedModePassSignalData $data Minting agent identity and the hash of the pass
+     * @param ProtectedModePassSignalData $data Window contribution
+     * @param int $requestId Number on this IPC
+     * @param int $deadlineAtMs Original deadline in UTC epoch milliseconds
+     * @throws InvalidFormatException When the correlation fields are inconsistent
      */
     public function __construct(
         public readonly ProtectedModePassSignalData $data,
+        int $requestId,
+        int $deadlineAtMs,
     ) {
+        parent::__construct($requestId, $deadlineAtMs);
     }
 
-    /**
-     * @return DeliveryClass Verification pass request
-     */
-    public static function delivery(): DeliveryClass
-    {
-        return DeliveryClass::Request;
-    }
-
-    /**
-     * Get message type.
-     *
-     * @return string Message type
-     */
+    /** @return string Worker-to-master message type */
     public function getType(): string
     {
         return self::MESSAGE_TYPE;
     }
 
-    /**
-     * Converts DTO to array for transport.
-     *
-     * @return array<string, mixed> DTO data as array
-     */
-    public function toArray(): array
+    /** @return ProtectedModePassSignalData The captured window contribution */
+    public function payload(): ProtectedModePassSignalData
     {
-        return [
-            self::TYPE => self::MESSAGE_TYPE,
-            self::FIELD_PAYLOAD => $this->data->toArray(),
-        ];
+        return $this->data;
     }
 
     /**
-     * Creates DTO from array.
-     *
-     * @param array<string, mixed> $data Source data (payload)
-     * @return static DTO instance
-     * @throws InvalidFormatException When the pass payload is not an object
+     * @param array<string, mixed> $data Incoming window request
+     * @return static Parsed request
+     * @throws InvalidFormatException When a field is missing, mistyped or inconsistent with the envelope
      */
     public static function fromArray(array $data): static
     {
-        $payload = $data[self::FIELD_PAYLOAD] ?? [];
-        if (!is_array($payload)) {
-            throw new InvalidFormatException('Worker protected-mode pass frame carries a non-object payload');
-        }
-
-        return new static(ProtectedModePassSignalData::fromArray($payload));
+        return new static(
+            ProtectedModePassSignalData::fromArray(self::requireArray($data, self::FIELD_PAYLOAD)),
+            self::requireInt($data, self::REQUEST_ID),
+            self::requireInt($data, self::DEADLINE_AT_MS),
+        );
     }
 }

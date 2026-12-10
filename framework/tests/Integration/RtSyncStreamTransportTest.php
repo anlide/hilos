@@ -21,6 +21,7 @@ use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
@@ -3835,7 +3836,7 @@ final class RtSyncStreamTransportTest extends TestCase
             new PeerNodeEntry($peer, $peer, NodeRole::Master, [], null),
         ));
 
-        $freeze = new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null));
+        $freeze = new PeerFreezePartDTO(1, PeerFreezePartDTO::SNAPSHOT, 0, true, base64_encode((new FreezePicture(null, null))->toJson()));
         return [
             PeerSessionEnvelope::numbered(1, 0, $snapshot->toJson()),
             PeerSessionEnvelope::numbered(2, 0, $freeze->toJson()),
@@ -3922,7 +3923,7 @@ final class RtSyncStreamTransportTest extends TestCase
         if ($bytes !== '') {
             $this->assertSame(strlen($bytes), socket_write($to[1], $bytes));
         }
-        $to[0]->read();
+        PeerTestSession::readAvailable($to[0]);
 
         $lines = $this->wireLines($bytes);
         if ($expected !== null) {

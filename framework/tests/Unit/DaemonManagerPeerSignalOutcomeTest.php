@@ -23,12 +23,14 @@ use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
 use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementId;
@@ -89,6 +91,7 @@ use Hilos\Socket\Worker\DTO\WorkerPongDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Tests\Fixtures\TimerRegistrationFixture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerPipe;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerTransport;
@@ -256,40 +259,80 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         $this->bindPolicyPlacement($mesh);
         $server = $this->network->server('b');
         $this->network->within('b', fn () => $server->attachEventLoop($this->loop));
+        $sender = $this->network->server('a');
+        $writer = $server->activeLinkSnapshot()['a'];
+        $reader = $sender->activeLinkSnapshot()['b'];
+        $session = $writer->nodeSession();
+        $senderSession = $reader->nodeSession();
+        $prefix = $session->session->admittedThrough();
+        $wireStart = count($this->pipe->deliveredFrames('b'));
+
+        $holds = $this->master->agentSignalHolds();
+        $deadlines = new ReflectionProperty(PeerServer::class, 'signalDeadlines')->getValue($server);
+        $armedAt = new ReflectionProperty(PeerSignalDeadlines::class, 'armedAt');
         $this->request(80, 'policy', deadline: 109_000);
+        $laterHold = $holds->get($holds->getWatermark());
+        self::assertNotNull($laterHold);
         $timer = $this->peerSignalTimer();
         $later = $timer->getDeadline();
         self::assertNotNull($later);
+        self::assertSame(109_000, $armedAt->getValue($deadlines));
         $this->request(81, 'policy', deadline: 101_000);
+        $earlierHold = $holds->getWatermark();
+        $earlier = $timer->getDeadline();
         self::assertSame($timer, $this->peerSignalTimer());
-        self::assertLessThan($later, $timer->getDeadline());
+        self::assertLessThan($later, $earlier);
+        self::assertSame(101_000, $armedAt->getValue($deadlines));
         self::assertCount(1, $mesh->sent);
-        $holds = $this->master->agentSignalHolds();
         self::assertSame(2, $holds->getParkedCount());
+
         if ($cut) {
-            $sessions = new ReflectionProperty(PeerServer::class, 'sessions');
-            $original = $sessions->getValue($server)['a'];
             $this->pipe->cut();
             $this->network->run();
             $this->pipe = $this->network->link('a', 'b');
             $this->network->run();
-            self::assertSame($original, $sessions->getValue($server)['a']);
+            self::assertNotSame($writer, $server->activeLinkSnapshot()['a']);
+            $writer = $server->activeLinkSnapshot()['a'];
+            $reader = $sender->activeLinkSnapshot()['b'];
+            self::assertSame($session, $writer->nodeSession());
+            self::assertSame($senderSession, $reader->nodeSession());
+            $wireStart = 0;
         }
+        self::assertSame($writer, $session->writer());
+        self::assertSame($this->pipe->endFor('b'), $writer->getSocket());
+        self::assertSame($this->pipe->endFor('a'), $reader->getSocket());
+        self::assertSame($timer, $this->peerSignalTimer());
+        self::assertSame($earlier, $timer->getDeadline());
 
+        self::assertSame($prefix, $session->session->admittedThrough());
+        self::assertSame($prefix, $senderSession->session->receivedThrough());
         $this->workers->signalTimeMs = 101_000;
         $timer->armAt(0.0);
         $this->network->within('b', $this->loop->tick(...));
         $expired = new PeerRequestOutcomeDTO(81, DeliveryOutcome::Expired);
-        self::assertEquals([$expired], $this->outcomes());
         self::assertSame(1, $holds->getParkedCount());
+        self::assertNull($holds->get($earlierHold));
+        self::assertSame($laterHold, $holds->get($laterHold->id));
+        self::assertSame($timer, $this->peerSignalTimer());
         self::assertNotNull($timer->getDeadline());
+        self::assertSame(109_000, $armedAt->getValue($deadlines));
+        self::assertSame($prefix + 1, $session->session->admittedThrough());
+        self::assertSame($prefix, $senderSession->session->receivedThrough());
+        self::assertEquals([[$prefix + 1, $expired]], $this->drainPlacementDeadlineWire($writer, $reader, $wireStart));
+        self::assertSame($prefix + 1, $senderSession->session->receivedThrough());
 
         $this->network->within('b', static fn () => $mesh->answerRequest($mesh->sent[0][1],
             PeerPlacementVerdictDTO::notPlaced('policy', null, PlacementState::Unplaced, 'no host')));
         $this->dispatch();
         self::assertSame(0, $holds->getParkedCount());
         self::assertNull($timer->getDeadline());
-        self::assertEquals([$expired, new PeerRequestOutcomeDTO(80, DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)], $this->outcomes());
+        self::assertNull($armedAt->getValue($deadlines));
+        self::assertSame($prefix + 2, $session->session->admittedThrough());
+        self::assertEquals([
+            [$prefix + 1, $expired],
+            [$prefix + 2, new PeerRequestOutcomeDTO(80, DeliveryOutcome::Refused, DeliveryRefusalReason::NoAgent)],
+        ], $this->drainPlacementDeadlineWire($writer, $reader, $wireStart));
+        self::assertSame($prefix + 2, $senderSession->session->receivedThrough());
         self::assertSame([], $this->agentMessages());
     }
 
@@ -4119,6 +4162,37 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
     private function dispatch(): void
     {
         $this->network->within('b', $this->master->dispatch(...));
+    }
+
+    /**
+     * @param PeerLink $writer Receiver's current reply writer, including after resume
+     * @param PeerLink $reader Sender's reader on that same pipe
+     * @param int $wireStart Number of lines already delivered before expiry
+     * @return list<array{int, PeerRequestOutcomeDTO}> Numbered wire suffix received by the sender
+     */
+    private function drainPlacementDeadlineWire(PeerLink $writer, PeerLink $reader, int $wireStart): array
+    {
+        for ($turn = 0; $turn < 64 && $writer->hasPendingWrite(); ++$turn) {
+            $this->network->within('b', function () use ($writer): void {
+                $this->loop->tick();
+                // A buffered report on the resumed link must finish before the writer may release bytes.
+                $writer->read();
+                $writer->write();
+            });
+            $this->network->within('a', static fn () => PeerTestSession::readAvailable($reader));
+        }
+        self::assertFalse($writer->hasPendingWrite());
+        $outcomes = [];
+        foreach (array_slice($this->pipe->deliveredFrames('b'), $wireStart) as $line) {
+            $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+            if (isset($wire[PeerSessionWire::FIELD_SEQUENCE]) || $wire[PeerDTO::TYPE] === PeerRequestOutcomeDTO::MESSAGE_TYPE) {
+                $outcome = PeerDTO::fromWire($line);
+                self::assertInstanceOf(PeerRequestOutcomeDTO::class, $outcome);
+                self::assertArrayHasKey(PeerSessionWire::FIELD_SEQUENCE, $wire);
+                $outcomes[] = [$wire[PeerSessionWire::FIELD_SEQUENCE], $outcome];
+            }
+        }
+        return $outcomes;
     }
 
     /** @return list<PeerRequestOutcomeDTO> Outcomes actually received by the remote peer */

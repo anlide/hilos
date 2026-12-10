@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Runtime\Ordinary;
 
 use Closure;
+use Generator;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -27,6 +28,7 @@ use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtPersistentIndex;
 use Hilos\Runtime\Snapshot\RtPreparedIdentity;
 use Hilos\Runtime\Snapshot\RtPreparedRow;
+use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\RtState;
@@ -398,6 +400,33 @@ final class RtOrdinaryAdmission
     }
 
     /**
+     * @internal Prepares the ordinary record of a bound update before attempting publication.
+     * @param string $collection Registered collection key
+     * @param RtState $before Live row captured before the first yield
+     * @param RtState $after Patched draft of that row
+     * @return Generator<int, RtWork, int, RtMutation> The ordinary operation ready to seal
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws LogicException When the operation or a backing lease is inconsistent
+     * @throws RtRowCodecNotSupportedException Never for a bound row
+     */
+    public static function prepareUpdate(string $collection, RtState $before, RtState $after): Generator
+    {
+        $original = $before->freezeRow();
+        $draft = $after->freezeRow();
+        $arena = RtRowArena::process();
+        $context = self::operationContext($collection, $after);
+        $identity = yield from RtPreparedIdentity::prepare(yield from RtRowWriter::encode($after->getId(), $arena));
+
+        return yield from RtMutation::prepare(
+            TableMutationType::Update,
+            yield from $original->prepareCarried($identity),
+            yield from $draft->prepareCarried($identity),
+            yield from RtRowWriter::encode($context, $arena),
+            sameFieldOrder: true,
+        );
+    }
+
+    /**
      * @internal A test binds a FIFO of its own bounds to the current source.
      *
      * @param RtOrdinaryQueue $queue FIFO made under the current execution source
@@ -422,6 +451,15 @@ final class RtOrdinaryAdmission
     public static function consumeBy(?Closure $hasRoom): void
     {
         self::$consumer = $hasRoom;
+    }
+
+    /**
+     * @internal Wake the master owner that just received a pre-write refusal on its unattended FIFO.
+     * @param Closure(): void $wake Request deferred work when the FIFO physically frees capacity
+     */
+    public static function wakeOnUnattendedCapacityRelease(Closure $wake): void
+    {
+        self::$unattendedQueue?->wakeOnCapacityRelease($wake);
     }
 
     /**
@@ -685,19 +723,27 @@ final class RtOrdinaryAdmission
         $identity = RtRowValues::completed(RtPreparedIdentity::prepare(
             RtRowValues::completed(RtRowWriter::encode($row->getId(), $arena)),
         ));
-        $context = RtRowValues::carried([
-            SourceChange::FIELD_SOURCE_KEY => $collection,
-            SourceChange::FIELD_SOURCE_ID => $row->getId(),
-            SourceChange::FIELD_ORIGIN => ExecutionContext::currentAcceptKey(),
-            SourceChange::FIELD_ORIGIN_REQUEST_ID => ExecutionContext::currentRequestId(),
-        ]);
-
         return RtRowValues::completed(RtMutation::prepare(
             $type,
             $before === null ? null : self::preparedRow($identity, $before),
             $after === null ? null : self::preparedRow($identity, $after),
-            $context,
+            RtRowValues::carried(self::operationContext($collection, $row)),
         ));
+    }
+
+    /**
+     * @param string $collection Registered collection key
+     * @param RtState $row Row named by the operation
+     * @return array<string, mixed> Captured operation context in the source-change vocabulary
+     */
+    private static function operationContext(string $collection, RtState $row): array
+    {
+        return [
+            SourceChange::FIELD_SOURCE_KEY => $collection,
+            SourceChange::FIELD_SOURCE_ID => $row->getId(),
+            SourceChange::FIELD_ORIGIN => ExecutionContext::currentAcceptKey(),
+            SourceChange::FIELD_ORIGIN_REQUEST_ID => ExecutionContext::currentRequestId(),
+        ];
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Page\DTO;
 
 use Hilos\BaseDTO;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageAccessReassessment;
 use Hilos\Core\Router\SignalDataInterface;
@@ -30,6 +31,12 @@ final class PageAccessReassessConnectionsSignalData extends BaseDTO implements S
     public function __construct(
         public readonly array $acceptKeys,
     ) {
+    }
+
+    /** Returns a streamed list to its native owner after the original effect and its last reader leave. */
+    public function __destruct()
+    {
+        FreezePayloadRetirement::release($this, $this->acceptKeys);
     }
 
     /**

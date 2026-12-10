@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\Ordinary;
 
+use Closure;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Runtime\Exception\RtWriteBackpressureException;
 use Hilos\Runtime\Row\RtRowArena;
@@ -39,6 +40,8 @@ final class RtOrdinaryQueue
     private int $cleanupOperations = 0;
     private int $cleanupBytes = 0;
     private ?RtOrdinaryReservation $large = null;
+    /** @var ?Closure(): void One process owner waiting for ordinary capacity to change */
+    private ?Closure $capacityWake = null;
 
     /**
      * @param RtRowArena $arena Existing source storage, shared by its version stores
@@ -76,6 +79,15 @@ final class RtOrdinaryQueue
     public function isIdle(): bool
     {
         return $this->preparing === null && $this->pending->isEmpty() && $this->retiring->isEmpty();
+    }
+
+    /**
+     * @internal Register the master owner once for the next physical release of ordinary room.
+     * @param Closure(): void $wake Marks the existing owner ready without retrying a write here
+     */
+    public function wakeOnCapacityRelease(Closure $wake): void
+    {
+        $this->capacityWake = $wake;
     }
 
     /**
@@ -231,6 +243,11 @@ final class RtOrdinaryQueue
                 $this->cleanupBytes -= $slot->bytes;
             } else {
                 $this->bytes -= $slot->bytes;
+            }
+            if ($slot->prefix !== null && (!$slot->cleanup || $slot->large) && $this->capacityWake !== null) {
+                $wake = $this->capacityWake;
+                $this->capacityWake = null;
+                $wake();
             }
         }
     }

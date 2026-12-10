@@ -117,6 +117,15 @@ final class HilosClusterNode extends RtState
         }
     }
 
+    /**
+     * @internal Reads the applied name without materializing its pages.
+     * @return RtRowValues|string Installed name or the existing empty property default
+     */
+    public function nameValue(): RtRowValues|string
+    {
+        return $this->rowValues()[self::name] ?? self::FIELD_DEFAULTS[self::name];
+    }
+
     /** Self-declared role of the node, a {@see NodeRole} value. */
     public string $role {
         get => isset($this->rowValues()[self::role])

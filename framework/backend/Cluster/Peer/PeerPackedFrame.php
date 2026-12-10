@@ -26,13 +26,15 @@ final readonly class PeerPackedFrame
      * @param string|PeerFrameReply|null $slot Numbered type or compact refusal of the main frame, or null for a link-local line
      * @param ?PeerPendingRequest $request Sender request to stamp at admission
      * @param array<string, true> $groups Local order keys of the packed control
+     * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
      */
     private function __construct(
         public string $json,
         public PeerWriteLane $lane,
         public string|PeerFrameReply|null $slot,
-        public ?PeerPendingRequest $request = null,
-        public array $groups = [],
+        public ?PeerPendingRequest $request,
+        public array $groups,
+        private bool $freezeTransport,
     ) {
     }
 
@@ -42,10 +44,12 @@ final readonly class PeerPackedFrame
      * @param PeerDTO $frame Original frame determining delivery
      * @param string $json Serialized payload or prepared request line
      * @param ?PeerPendingRequest $request Request waiting for its session position
+     * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
      * @return ?self Frame with its original RT mark, or null after a packing refusal
      */
     public static function pack(
         PeerServer $server, ?PeerNodeSession $destination, PeerDTO $frame, string $json, ?PeerPendingRequest $request,
+        bool $freezeTransport = false,
     ): ?self {
         if ($json === PeerDTO::JSON_ENCODING_FAILURE) {
             Logger::warning("Peer send refused: JSON encoding failed for {$frame->getType()}");
@@ -61,7 +65,9 @@ final readonly class PeerPackedFrame
             }
         }
         $lane = $delivery->writeLane();
-        return new self($json, $lane, $server->frameSlot($frame, $lane), $request, PeerLink::outgoingAgentGroups($frame));
+        return new self(
+            $json, $lane, $server->frameSlot($frame, $lane), $request, PeerLink::outgoingAgentGroups($frame), $freezeTransport,
+        );
     }
 
     /**
@@ -84,6 +90,6 @@ final readonly class PeerPackedFrame
             }
             $committed?->__invoke($first, $admission);
         };
-        return $session->send($this->json, $this->slot, $this->groups, $record, $offerFailed);
+        return $session->send($this->json, $this->slot, $this->groups, $record, $offerFailed, $this->freezeTransport);
     }
 }

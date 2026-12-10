@@ -29,18 +29,21 @@ final class ProtectedModeCatchUpPeer
     /**
      * @param string $id Generation established by selection, a position, or occupancy
      * @param ?string $operation Operation supplied by an intent, if known
+     * @return ProtectedModeCatchUpGeneration Tracked identity for this visit
      */
-    public function remember(string $id, ?string $operation): void
+    public function remember(string $id, ?string $operation): ProtectedModeCatchUpGeneration
     {
         $generation = $this->generation($id);
         if ($generation !== null) {
             $generation->operation = $operation ?? $generation->operation;
-            return;
+            return $generation;
         }
         $position = pack('J', ++$this->admitted);
         $generation = new ProtectedModeCatchUpGeneration($id, $position, $operation);
         $this->byPosition->set($position, $generation);
         $this->byGeneration->set($id, $generation);
+
+        return $generation;
     }
 
     /** @return ?ProtectedModeCatchUpGeneration Outstanding evidence for this generation */

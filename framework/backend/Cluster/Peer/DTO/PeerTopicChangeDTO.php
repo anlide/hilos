@@ -29,7 +29,7 @@ final class PeerTopicChangeDTO extends PeerDTO
      * @param PeerTopicName $topic Topic the owner publishes
      * @param int $version Version after applying this change
      * @param PeerTopicChange $change One change to the owner's picture
-     * @throws PeerTransportException When the version does not follow a snapshot or the change belongs to another topic
+     * @throws PeerTransportException When the version or change is unsupported by this topic's wire format
      */
     public function __construct(
         public readonly PeerTopicName $topic,

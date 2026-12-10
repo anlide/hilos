@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestSession;
 use Hilos\Tests\Unit\Cluster\Peer\PeerWaiterScenario;
 use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use Hilos\Tests\Unit\Fixtures\PageAgentRestartTestManager;
@@ -35,6 +36,7 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\Cluster\Placement\PlacementMesh;
@@ -1165,6 +1167,12 @@ final class AgentRestartsTest extends TestCase
                     true, ['self' => [], 'remote' => [], 'target' => ['slots=10'], 'origin' => []], $master, $observer,
                 );
                 $peer = $network->server('self');
+                $originWriter = $peer->activeLinkSnapshot()['origin'];
+                $originReader = $network->server('origin')->activeLinkSnapshot()['self'];
+                $originSession = $originWriter->nodeSession();
+                $originPrefix = $originReader->nodeSession()->session->receivedThrough();
+                $originWireStart = count($origin->deliveredFrames('self'));
+                self::assertSame($originPrefix, $originSession->session->admittedThrough());
                 new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($peer, $master);
                 new ReflectionProperty(PeerServer::class, 'placement')->setValue($peer, $placement);
                 $peer->setClientSocketAttacher(static function (): void {});
@@ -1413,6 +1421,7 @@ final class AgentRestartsTest extends TestCase
                         self::assertSame($entry === 'grace' ? CommandConstants::STATUS_ERROR : CommandConstants::STATUS_OK, $reply->status);
                     }
                     self::assertNull(Hilos::$sr->getNextQueuedSignal());
+                    self::assertSame($originPrefix, $originSession->session->admittedThrough());
                     return;
                 }
                 self::assertNotSame(DaemonDeparture::Failed, $departure);
@@ -1458,23 +1467,34 @@ final class AgentRestartsTest extends TestCase
                     self::assertSame(PlacementState::Placing, $replacement?->state);
                     self::assertTrue($order->precedes($replacement->placementId));
                 }
-                foreach ($peer->getClients() as $client) {
-                    $client->write();
-                }
-                $network->within('origin', $network->server('origin')->onTick(...));
-                $replies = [];
-                foreach ($origin->deliveredFrames('self') as $line) {
-                    $reply = PeerDTO::fromWire($line);
-                    if ($reply instanceof PeerCommandReplyDTO) {
-                        $replies[] = $reply->signal->data;
-                    }
-                }
                 if ($scenario === 'ready') {
                     $replyIds[] = 'expired';
                 }
+                $lastReplyPosition = $originPrefix + count($replyIds);
+                self::assertSame($lastReplyPosition, $originSession->session->admittedThrough());
+                self::assertSame($originPrefix, $originReader->nodeSession()->session->receivedThrough());
+                $this->drainRestartPeerOutput($loop, $originWriter, static function () use ($network, $originReader): void {
+                    $network->within('origin', static fn () => PeerTestSession::readAvailable($originReader));
+                });
+                self::assertSame($originWriter, $originSession->writer());
+                self::assertSame($lastReplyPosition, $originReader->nodeSession()->session->receivedThrough());
+                $positions = [];
+                $replies = [];
+                foreach (array_slice($origin->deliveredFrames('self'), $originWireStart) as $line) {
+                    $wire = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+                    if (isset($wire[PeerSessionWire::FIELD_SEQUENCE]) || $wire[PeerDTO::TYPE] === PeerCommandReplyDTO::MESSAGE_TYPE) {
+                        $reply = PeerDTO::fromWire($line);
+                        self::assertInstanceOf(PeerCommandReplyDTO::class, $reply);
+                        self::assertArrayHasKey(PeerSessionWire::FIELD_SEQUENCE, $wire);
+                        $positions[] = $wire[PeerSessionWire::FIELD_SEQUENCE];
+                        $replies[] = $reply->signal->data;
+                    }
+                }
+                self::assertSame(range($originPrefix + 1, $lastReplyPosition), $positions);
                 self::assertSame($replyIds, array_column($replies, 'correlationId'));
                 foreach ($replies as $reply) {
                     if ($reply->correlationId === 'expired') {
+                        self::assertSame(CommandConstants::STATUS_ERROR, $reply->status);
                         self::assertStringContainsString('is not up yet after 13s', $reply->payload[CommandConstants::FIELD_MESSAGE]);
                     } else {
                         self::assertSame(
@@ -1488,7 +1508,8 @@ final class AgentRestartsTest extends TestCase
                 }
 
                 $sender = $network->server('target');
-                $network->within('target', $sender->onTick(...));
+                $readTarget = static fn () => $network->within('target', $sender->onTick(...));
+                $this->drainRestartPeerOutput($loop, $targetLink, $readTarget);
                 $requestIds = [];
                 $returned = [];
                 foreach ($target->deliveredFrames('target') as $line) {
@@ -1516,8 +1537,7 @@ final class AgentRestartsTest extends TestCase
                     $correlation = $admission === 'refuse-join' ? 'numbered' : 'retry';
                     $sendRestart($correlation);
                     $master->readPeer($peer, $targetLink);
-                    $targetLink->write();
-                    $network->within('target', $sender->onTick(...));
+                    $this->drainRestartPeerOutput($loop, $targetLink, $readTarget);
                     self::assertEquals([$expected, new PeerRequestOutcome(DeliveryOutcome::Done)], $outcomes);
                     self::assertSame(
                         $admission === 'refuse-join' ? $handoffs : [...$handoffs, ['replica', false]],
@@ -1850,6 +1870,24 @@ final class AgentRestartsTest extends TestCase
             self::assertSame('Agent replica did not start again: its worker was lost', $replies[0]->payload['message']);
         }
         self::assertSame([], $this->restarts->restartingAgents());
+    }
+
+    /**
+     * @param EventLoop $loop Native loop supplying successive write allowances
+     * @param PeerLink $writer Reply route selected during the guarded iteration
+     * @param Closure(): void $read Recipient's normal read and dispatch
+     */
+    private function drainRestartPeerOutput(EventLoop $loop, PeerLink $writer, Closure $read): void
+    {
+        for ($turn = 0; $turn < 64; ++$turn) {
+            $loop->tick();
+            $writer->write();
+            $read();
+            if (!$writer->hasPendingWrite()) {
+                return;
+            }
+        }
+        self::fail('The restart reply writer must finish its queued output');
     }
 
     /** @return EventLoopTimer This owner's current caller deadline handle */

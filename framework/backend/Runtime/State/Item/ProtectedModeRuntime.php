@@ -7,6 +7,7 @@ namespace Hilos\Runtime\State\Item;
 use Generator;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\ProtectedMode\DTO\ProtectedModeWatchdogSnapshot;
 use Hilos\ProtectedMode\ProtectedModeStuckVerdict;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Row\ProtectedModeRuntimeRowCodec;
@@ -71,6 +72,7 @@ final class ProtectedModeRuntime extends RtState
     public const string entryMode = 'entryMode';
     public const string operation = 'operation';
     public const string freezeId = 'freezeId';
+    public const string progressEpoch = 'progressEpoch';
     public const string freezeAttemptId = 'freezeAttemptId';
     public const string initiatorAcceptKey = 'initiatorAcceptKey';
     public const string initiatorSessionTokenHash = 'initiatorSessionTokenHash';
@@ -102,6 +104,9 @@ final class ProtectedModeRuntime extends RtState
     /** Hash algorithm the initiator's session token is stored and compared under. */
     private const string SESSION_TOKEN_HASH_ALGO = 'sha256';
 
+    /** Width of the hex digest this node derives from a browser session token. */
+    public const int BROWSER_SESSION_HASH_LENGTH = 64;
+
     /** The existing diagnostic record boundary; nullable fields must still be present. */
     private const array MAINTENANCE_NODE_TYPES = [
         'nodeId' => 'text',
@@ -119,6 +124,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => '?text',
         self::operation => '?text',
         self::freezeId => '?text',
+        self::progressEpoch => '?text',
         self::freezeAttemptId => '?text',
         self::initiatorAcceptKey => '?text',
         self::initiatorSessionTokenHash => '?text',
@@ -154,6 +160,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => null,
         self::operation => null,
         self::freezeId => null,
+        self::progressEpoch => null,
         self::freezeAttemptId => null,
         self::initiatorAcceptKey => null,
         self::initiatorSessionTokenHash => null,
@@ -189,6 +196,7 @@ final class ProtectedModeRuntime extends RtState
         self::entryMode => true,
         self::operation => true,
         self::freezeId => true,
+        self::progressEpoch => true,
         self::freezeAttemptId => true,
         self::initiatorAcceptKey => true,
         self::initiatorSessionTokenHash => true,
@@ -249,6 +257,14 @@ final class ProtectedModeRuntime extends RtState
         get => ($this->rowValues()[self::freezeId] ?? null)?->toNative();
         set {
             $this->setRowValue(self::freezeId, $value === null ? null : RtRowValues::fromNative($value));
+        }
+    }
+
+    /** Progress epoch assigned to this node's current freeze context. */
+    public ?string $progressEpoch {
+        get => ($this->rowValues()[self::progressEpoch] ?? null)?->toNative();
+        set {
+            $this->setRowValue(self::progressEpoch, $value === null ? null : RtRowValues::fromNative($value));
         }
     }
 
@@ -590,6 +606,7 @@ final class ProtectedModeRuntime extends RtState
         );
         $instance->operation = self::optionalString($row, self::operation);
         $instance->freezeId = self::optionalString($row, self::freezeId);
+        $instance->progressEpoch = self::optionalString($row, self::progressEpoch);
         $instance->freezeAttemptId = self::optionalString($row, self::freezeAttemptId);
         $instance->initiatorAcceptKey = self::optionalString($row, self::initiatorAcceptKey);
         $instance->initiatorSessionTokenHash = self::optionalString($row, self::initiatorSessionTokenHash);
@@ -603,7 +620,7 @@ final class ProtectedModeRuntime extends RtState
         $instance->admittedSessionTokenHashes = self::requireStringList($row, self::admittedSessionTokenHashes);
         $instance->circleSessionTokenHashes = self::requireStringList($row, self::circleSessionTokenHashes);
         $instance->circleNamedCount = self::requireInt($row, self::circleNamedCount);
-        $instance->circlePhotographed = self::requireBool($row, self::circlePhotographed);
+        $instance->circlePhotographed = self::optionalBool($row, self::circlePhotographed) ?? self::FIELD_DEFAULTS[self::circlePhotographed];
         $instance->enteredFromBrowser = self::requireBool($row, self::enteredFromBrowser);
         $instance->diagnosticsNodeId = self::optionalString($row, self::diagnosticsNodeId);
         $instance->stoppedAgentCount = self::optionalInt($row, self::stoppedAgentCount);
@@ -638,8 +655,11 @@ final class ProtectedModeRuntime extends RtState
         // Validate the whole presentation before changing any of its fields.
         $updatesMaintenanceNodes = array_key_exists(self::maintenanceNodes, $diff);
         $maintenanceNodes = $updatesMaintenanceNodes ? self::readMaintenanceNodes($diff) : null;
-        $watchdogVerdict = self::validateWatchdogVerdict(self::patchOptionalString($diff, self::watchdogVerdict, $this->watchdogVerdict));
-        $watchdogPendingNodeIds = self::patchStringList($diff, self::watchdogPendingNodeIds, $this->watchdogPendingNodeIds);
+        $updatesWatchdogVerdict = array_key_exists(self::watchdogVerdict, $diff);
+        $watchdogVerdict = $updatesWatchdogVerdict
+            ? self::validateWatchdogVerdict(self::patchOptionalString($diff, self::watchdogVerdict, null)) : null;
+        $updatesWatchdogPending = array_key_exists(self::watchdogPendingNodeIds, $diff);
+        $watchdogPendingNodeIds = $updatesWatchdogPending ? self::patchStringList($diff, self::watchdogPendingNodeIds, []) : [];
         $watchdogQuiesceTimeoutSeconds = self::patchOptionalInt(
             $diff, self::watchdogQuiesceTimeoutSeconds, $this->watchdogQuiesceTimeoutSeconds,
         );
@@ -649,16 +669,23 @@ final class ProtectedModeRuntime extends RtState
         $watchdogAlertIntervalSeconds = self::patchOptionalInt(
             $diff, self::watchdogAlertIntervalSeconds, $this->watchdogAlertIntervalSeconds,
         );
-        $watchdogAlertEmails = self::patchOptionalStringList($diff, self::watchdogAlertEmails, $this->watchdogAlertEmails);
+        $updatesWatchdogEmails = array_key_exists(self::watchdogAlertEmails, $diff);
+        $watchdogAlertEmails = $updatesWatchdogEmails ? self::patchOptionalStringList($diff, self::watchdogAlertEmails, null) : null;
         $watchdogManualRestartIsNormal = self::patchOptionalBool(
             $diff, self::watchdogManualRestartIsNormal, $this->watchdogManualRestartIsNormal,
         );
+        $progressEpoch = self::patchOptionalString($diff, self::progressEpoch, $this->progressEpoch);
 
         $this->phase = self::patchString($diff, self::phase, $this->phase);
         $this->entryMode = self::validateEntryMode(self::patchOptionalString($diff, self::entryMode, $this->entryMode));
         $this->operation = self::patchOptionalString($diff, self::operation, $this->operation);
-        $this->freezeId = self::patchOptionalString($diff, self::freezeId, $this->freezeId);
-        $this->freezeAttemptId = self::patchOptionalString($diff, self::freezeAttemptId, $this->freezeAttemptId);
+        if (array_key_exists(self::freezeId, $diff)) {
+            $this->freezeId = self::patchOptionalString($diff, self::freezeId, null);
+        }
+        $this->progressEpoch = $progressEpoch;
+        if (array_key_exists(self::freezeAttemptId, $diff)) {
+            $this->freezeAttemptId = self::patchOptionalString($diff, self::freezeAttemptId, null);
+        }
         $this->initiatorAcceptKey = self::patchOptionalString($diff, self::initiatorAcceptKey, $this->initiatorAcceptKey);
         $this->initiatorSessionTokenHash = self::patchOptionalString($diff, self::initiatorSessionTokenHash, $this->initiatorSessionTokenHash);
         $this->initiatorAgentType = self::patchOptionalString($diff, self::initiatorAgentType, $this->initiatorAgentType);
@@ -675,17 +702,25 @@ final class ProtectedModeRuntime extends RtState
         $this->enteredFromBrowser = self::patchBool($diff, self::enteredFromBrowser, $this->enteredFromBrowser);
         $this->diagnosticsNodeId = self::patchOptionalString($diff, self::diagnosticsNodeId, $this->diagnosticsNodeId);
         $this->stoppedAgentCount = self::patchOptionalInt($diff, self::stoppedAgentCount, $this->stoppedAgentCount);
-        $this->preservedAgentTypes = self::patchOptionalStringList($diff, self::preservedAgentTypes, $this->preservedAgentTypes);
+        if (array_key_exists(self::preservedAgentTypes, $diff)) {
+            $this->preservedAgentTypes = self::patchOptionalStringList($diff, self::preservedAgentTypes, null);
+        }
         $this->agentStartGateClosed = self::patchOptionalBool($diff, self::agentStartGateClosed, $this->agentStartGateClosed);
         if ($updatesMaintenanceNodes) {
             $this->maintenanceNodes = $maintenanceNodes;
         }
-        $this->watchdogVerdict = $watchdogVerdict;
-        $this->watchdogPendingNodeIds = $watchdogPendingNodeIds;
+        if ($updatesWatchdogVerdict) {
+            $this->watchdogVerdict = $watchdogVerdict;
+        }
+        if ($updatesWatchdogPending) {
+            $this->watchdogPendingNodeIds = $watchdogPendingNodeIds;
+        }
         $this->watchdogQuiesceTimeoutSeconds = $watchdogQuiesceTimeoutSeconds;
         $this->watchdogSilenceTimeoutSeconds = $watchdogSilenceTimeoutSeconds;
         $this->watchdogAlertIntervalSeconds = $watchdogAlertIntervalSeconds;
-        $this->watchdogAlertEmails = $watchdogAlertEmails;
+        if ($updatesWatchdogEmails) {
+            $this->watchdogAlertEmails = $watchdogAlertEmails;
+        }
         $this->watchdogManualRestartIsNormal = $watchdogManualRestartIsNormal;
     }
 
@@ -696,6 +731,24 @@ final class ProtectedModeRuntime extends RtState
     public function maintenanceNodesVersion(): ?WeakReference
     {
         return ($this->rowValues()[self::maintenanceNodes] ?? null)?->rootIdentity();
+    }
+
+    /**
+     * @internal Identifies the watchdog fields without materializing either ordered list.
+     * @return array{?WeakReference, ?WeakReference, ?int, ?int, ?int, ?WeakReference, ?bool} Current publication basis
+     */
+    public function watchdogPublicationBasis(): array
+    {
+        $fields = $this->rowValues();
+        return [
+            ($fields[self::watchdogVerdict] ?? null)?->rootIdentity(),
+            ($fields[self::watchdogPendingNodeIds] ?? null)?->rootIdentity(),
+            $this->watchdogQuiesceTimeoutSeconds,
+            $this->watchdogSilenceTimeoutSeconds,
+            $this->watchdogAlertIntervalSeconds,
+            ($fields[self::watchdogAlertEmails] ?? null)?->rootIdentity(),
+            $this->watchdogManualRestartIsNormal,
+        ];
     }
 
     /**
@@ -744,8 +797,8 @@ final class ProtectedModeRuntime extends RtState
      */
     public function isManualMaintenanceWindow(): bool
     {
-        return $this->operation === self::OPERATION_MANUAL_MAINTENANCE
-            && $this->entryMode === self::ENTRY_MODE_VERIFICATION_WINDOW;
+        return $this->entryMode === self::ENTRY_MODE_VERIFICATION_WINDOW
+            && $this->operationValue()?->shortText(strlen(self::OPERATION_MANUAL_MAINTENANCE)) === self::OPERATION_MANUAL_MAINTENANCE;
     }
 
     /**
@@ -900,11 +953,47 @@ final class ProtectedModeRuntime extends RtState
      */
     public function toArray(): array
     {
-        return [
+        return $this->exportRow(true);
+    }
+
+    /** @return array<string, mixed> Fields of the current freeze file, read without expanding live diagnostics */
+    public function toFreezeFileRow(): array
+    {
+        return $this->exportRow(false);
+    }
+
+    /**
+     * @internal Reads exactly the retained fields, in the v2 descriptor's order.
+     * @return array<string, RtRowValues|array|int|bool|null|string> Fixed scalars and immutable segmented fields
+     */
+    public function freezeFileValues(): array
+    {
+        $fields = $this->rowValues();
+        $row = [];
+        foreach (self::FIELD_DEFAULTS as $field => $default) {
+            if ($field === self::diagnosticsNodeId) {
+                break;
+            }
+            if ($field !== self::progressEpoch && $field !== self::circlePhotographed) {
+                $row[$field] = $fields[$field] ?? $default;
+            }
+        }
+
+        return $row;
+    }
+
+    /**
+     * @param bool $includeLive Whether to read process-local and diagnostic fields for RT
+     * @return array<string, mixed> Existing ordered row fields for the selected destination
+     */
+    private function exportRow(bool $includeLive): array
+    {
+        $row = [
             self::phase => $this->phase,
             self::entryMode => $this->entryMode,
             self::operation => $this->operation,
             self::freezeId => $this->freezeId,
+            ...($includeLive ? [self::progressEpoch => $this->progressEpoch] : []),
             self::freezeAttemptId => $this->freezeAttemptId,
             self::initiatorAcceptKey => $this->initiatorAcceptKey,
             self::initiatorSessionTokenHash => $this->initiatorSessionTokenHash,
@@ -918,8 +1007,14 @@ final class ProtectedModeRuntime extends RtState
             self::admittedSessionTokenHashes => $this->admittedSessionTokenHashes,
             self::circleSessionTokenHashes => $this->circleSessionTokenHashes,
             self::circleNamedCount => $this->circleNamedCount,
-            self::circlePhotographed => $this->circlePhotographed,
+            ...($includeLive ? [self::circlePhotographed => $this->circlePhotographed] : []),
             self::enteredFromBrowser => $this->enteredFromBrowser,
+        ];
+        if (!$includeLive) {
+            return $row;
+        }
+
+        return $row + [
             self::diagnosticsNodeId => $this->diagnosticsNodeId,
             self::stoppedAgentCount => $this->stoppedAgentCount,
             self::preservedAgentTypes => $this->preservedAgentTypes,
@@ -933,6 +1028,105 @@ final class ProtectedModeRuntime extends RtState
             self::watchdogAlertEmails => $this->watchdogAlertEmails,
             self::watchdogManualRestartIsNormal => $this->watchdogManualRestartIsNormal,
         ];
+    }
+
+    /** @return ?string Initiator hash usable in a local browser lookup */
+    public function browserInitiatorHash(): ?string
+    {
+        return ($this->rowValues()[self::initiatorSessionTokenHash] ?? null)?->shortText(self::BROWSER_SESSION_HASH_LENGTH);
+    }
+
+    /** @return ?RtRowValues Immutable initiator session hash from the installed row */
+    public function initiatorSessionHashValue(): ?RtRowValues
+    {
+        return $this->rowValues()[self::initiatorSessionTokenHash] ?? null;
+    }
+
+    /** @return ?RtRowValues Immutable operation text from the installed row */
+    public function operationValue(): ?RtRowValues
+    {
+        return $this->rowValues()[self::operation] ?? null;
+    }
+
+    /**
+     * @internal Reads the two textual parts of the watchdog's initiator label.
+     * @return array{?RtRowValues, ?RtRowValues} Immutable agent type and node id
+     */
+    public function watchdogInitiatorValues(): array
+    {
+        $fields = $this->rowValues();
+
+        return [$fields[self::initiatorAgentType] ?? null, $fields[self::initiatorNodeId] ?? null];
+    }
+
+    /** @return ?RtRowValues Immutable generation identity, absent while the row is inactive */
+    public function generationValue(): ?RtRowValues
+    {
+        return $this->rowValues()[self::freezeId] ?? null;
+    }
+
+    /**
+     * @internal The freeze coordinator advances a reader over the immutable list.
+     * @param bool $passes Whether to read codes or admitted sessions
+     * @return ?RtRowValues Current list lease, absent for the empty default
+     */
+    public function windowHashValues(bool $passes): ?RtRowValues
+    {
+        return $this->rowValues()[$passes ? self::passHashes : self::admittedSessionTokenHashes] ?? null;
+    }
+
+    /** @return ?RtRowValues Immutable photograph list, absent while the row holds the empty default */
+    public function circleHashValues(): ?RtRowValues
+    {
+        return $this->rowValues()[self::circleSessionTokenHashes] ?? null;
+    }
+
+    /**
+     * @internal The protected-mode action uses this on its unpublished draft.
+     * @param bool $passes Whether this is the code list or the session admission list
+     * @param RtRowValues $hashes Immutable list extended by the accepted hash
+     */
+    public function patchPreparedWindowHashes(bool $passes, RtRowValues $hashes): void
+    {
+        $this->setRowValue($passes ? self::passHashes : self::admittedSessionTokenHashes, $hashes);
+    }
+
+    /**
+     * @internal The diagnostic writer uses this on its unpublished draft.
+     * @param RtRowValues $nodes Prepared rows of the existing maintenance projection
+     */
+    public function patchPreparedMaintenanceNodes(RtRowValues $nodes): void
+    {
+        $this->setRowValue(self::maintenanceNodes, $nodes);
+    }
+
+    /**
+     * @internal The diagnostic writer uses this on its unpublished draft.
+     * @param ProtectedModeWatchdogSnapshot $snapshot Judgment and effective configuration
+     * @param RtRowValues $pending Prepared list of ids from the same observation
+     * @param RtRowValues $recipients Prepared list of configured alert recipients
+     */
+    public function patchPreparedWatchdog(ProtectedModeWatchdogSnapshot $snapshot, RtRowValues $pending, RtRowValues $recipients): void
+    {
+        $this->watchdogVerdict = $snapshot->watchdogVerdict;
+        $this->setRowValue(self::watchdogPendingNodeIds, $pending);
+        $this->watchdogQuiesceTimeoutSeconds = $snapshot->watchdogQuiesceTimeoutSeconds;
+        $this->watchdogSilenceTimeoutSeconds = $snapshot->watchdogSilenceTimeoutSeconds;
+        $this->watchdogAlertIntervalSeconds = $snapshot->watchdogAlertIntervalSeconds;
+        $this->setRowValue(self::watchdogAlertEmails, $recipients);
+        $this->watchdogManualRestartIsNormal = $snapshot->watchdogManualRestartIsNormal;
+    }
+
+    /**
+     * @internal The protected-mode action uses this on its unpublished draft.
+     * @param int $namedCount Number of named verifiers already checked by the photograph reader
+     * @param RtRowValues $hashes Immutable list prepared from the same validated photograph
+     */
+    public function patchPreparedCircle(int $namedCount, RtRowValues $hashes): void
+    {
+        $this->setRowValue(self::circleSessionTokenHashes, $hashes);
+        $this->setRowValue(self::circleNamedCount, $namedCount);
+        $this->setRowValue(self::circlePhotographed, $this->freezeId !== null && $this->entryMode === self::ENTRY_MODE_FREEZE);
     }
 
     /** @return RtRowCodec Segmented codec preserving this row's nested-value contract */

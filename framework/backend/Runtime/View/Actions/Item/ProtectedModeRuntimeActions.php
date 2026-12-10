@@ -5,6 +5,9 @@ declare(strict_types=1);
 namespace Hilos\Runtime\View\Actions\Item;
 
 use Closure;
+use Generator;
+use Hilos\Cluster\Peer\Topic\FreezeCircle;
+use Hilos\Cluster\Peer\Topic\FreezeScannedText;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
@@ -15,12 +18,19 @@ use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\Exception\State\RtRowCodecNotSupportedException;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime as ViewProtectedModeRuntime;
 use Hilos\HilosException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Runtime\Exception\RtWriteBackpressureException;
 use Hilos\Utils\Helpers\TimeHelper;
+use LogicException;
 
 /**
  * Write operations for the protected-mode runtime singleton.
@@ -85,6 +95,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::entryMode => $row->entryMode,
             StateProtectedModeRuntime::operation => $row->operation,
             StateProtectedModeRuntime::freezeId => $row->freezeId,
+            StateProtectedModeRuntime::progressEpoch => null,
             StateProtectedModeRuntime::freezeAttemptId => $row->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => null,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $row->isManualMaintenanceWindow()
@@ -135,6 +146,7 @@ final class ProtectedModeRuntimeActions extends RtActions
         }
         $this->applyDiffWithSync([
             StateProtectedModeRuntime::freezeId => $freezeId,
+            StateProtectedModeRuntime::progressEpoch => null,
         ]);
     }
 
@@ -142,27 +154,57 @@ final class ProtectedModeRuntimeActions extends RtActions
      * Imports the descriptor and existing rights in one write at the locally earned phase.
      *
      * @param ?LocalFreezeState $target Locally earned freeze state, or null to leave it untouched
+     * @param ?RtPreparedDraft $prepared Checked row update and operation, if prepared in portions
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function importLocalFreeze(?LocalFreezeState $target): void
+    public function importLocalFreeze(?LocalFreezeState $target, ?RtPreparedDraft $prepared = null): void
     {
         $this->ensureCanWrite();
         if ($target === null) {
             return;
         }
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->importDiff($target, $this->state->freezeId === $target->descriptor->freezeId));
+    }
+
+    /**
+     * @param LocalFreezeState $target Locally earned freeze state
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Prepared import, absent if its live row changed
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareFreezeImport(LocalFreezeState $target): Generator
+    {
+        yield new RtWork();
+        $hasBasis = $this->state->draftBasisGuard();
+        $installed = $this->state->generationValue();
+        $expected = $target->descriptor->freezeId;
+        $sameGeneration = $installed === null || $expected === null
+            ? $installed === null && $expected === null
+            : (yield from FreezeScannedText::matchesRow($installed->reader(), $expected));
+
+        return $hasBasis() ? yield from $this->prepareFreezeDiff($this->importDiff($target, $sameGeneration)) : null;
+    }
+
+    /**
+     * @param LocalFreezeState $target Locally earned freeze state
+     * @param bool $sameGeneration Whether the live generation carries the same exact identity
+     * @return array<string, mixed> Fields the accepted transition writes through its ordinary action
+     */
+    private function importDiff(LocalFreezeState $target, bool $sameGeneration): array
+    {
         $freeze = $target->descriptor;
-        $window = $target->window;
-        $sameGeneration = $this->state->freezeId === $freeze->freezeId;
-        $fullClusterFreeze = $freeze->freezeId !== null && $target->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
         $diff = [
             StateProtectedModeRuntime::phase => $target->phase,
             StateProtectedModeRuntime::entryMode => $target->entryMode,
             StateProtectedModeRuntime::operation => $freeze->operation,
-            StateProtectedModeRuntime::freezeId => $freeze->freezeId,
             StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
             StateProtectedModeRuntime::enteredFromBrowser => $freeze->initiatorSessionTokenHash !== null
@@ -170,15 +212,15 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::initiatorAgentType => $freeze->initiatorAgentType,
             StateProtectedModeRuntime::initiatorAgentIndex => $freeze->initiatorAgentIndex,
             StateProtectedModeRuntime::initiatorNodeId => $freeze->initiatorNodeId,
-            StateProtectedModeRuntime::passHashes => $window->passHashes,
-            StateProtectedModeRuntime::admittedSessionTokenHashes => $window->admittedSessionTokenHashes,
         ];
-        if (!$sameGeneration || !$fullClusterFreeze || !$this->state->circlePhotographed) {
-            $diff[StateProtectedModeRuntime::circleNamedCount] = $window->circleNamedCount;
-            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = $window->circleSessionTokenHashes;
-            $diff[StateProtectedModeRuntime::circlePhotographed] = $fullClusterFreeze && $window->hasCircleEvidence();
-        }
         if (!$sameGeneration) {
+            $diff[StateProtectedModeRuntime::freezeId] = $freeze->freezeId;
+            $diff[StateProtectedModeRuntime::passHashes] = [];
+            $diff[StateProtectedModeRuntime::admittedSessionTokenHashes] = [];
+            $diff[StateProtectedModeRuntime::circleNamedCount] = 0;
+            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
+            $diff[StateProtectedModeRuntime::circlePhotographed] = false;
+            $diff[StateProtectedModeRuntime::progressEpoch] = null;
             $diff[StateProtectedModeRuntime::initiatorAcceptKey] = null;
             $diff[StateProtectedModeRuntime::startedAt] = TimeHelper::nowMs();
             $diff[StateProtectedModeRuntime::activatedAt] = null;
@@ -191,7 +233,27 @@ final class ProtectedModeRuntimeActions extends RtActions
                 $diff[StateProtectedModeRuntime::progressAt] = time();
             }
         }
-        $this->applyDiffWithSync($diff);
+        return $diff;
+    }
+
+    /**
+     * Publishes the local master's progress epoch to this node's workers.
+     * Protected-mode orchestration calls this when it assigns or revokes the source path's epoch.
+     *
+     * @param ?string $epoch Epoch for the current source path, or null when it is cleared
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
+     * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
+     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
+     */
+    public function updateProgressEpoch(?string $epoch): void
+    {
+        $this->ensureCanWrite();
+
+        $this->applyDiffWithSync([
+            StateProtectedModeRuntime::progressEpoch => $epoch,
+        ]);
     }
 
     /**
@@ -213,6 +275,39 @@ final class ProtectedModeRuntimeActions extends RtActions
         $this->applyDiffWithSync([
             StateProtectedModeRuntime::maintenanceNodes => $nodes,
         ]);
+    }
+
+    /**
+     * @internal Prepares the usual RT write on the diagnostic owner's budget.
+     * @param RtRowValues $nodes Checked immutable projection with its existing row layout
+     * @return Generator<int, RtWork, int, RtPreparedDraft> Prepared ordinary update owning the exact row basis
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws LogicException When a backing lease is inconsistent
+     * @throws HilosException When the ordinary update cannot be prepared
+     */
+    public function prepareMaintenanceNodes(RtRowValues $nodes): Generator
+    {
+        $this->ensureCanWrite();
+        $draft = $this->state->draftRow();
+        $draft->patchPreparedMaintenanceNodes($nodes);
+        return yield from $this->prepareDraftWithSync($draft);
+    }
+
+    /**
+     * @internal The diagnostic owner rechecks its source basis before publishing.
+     * @param RtPreparedDraft $draft Complete existing RT update to the current runtime row
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtWriteBackpressureException When the ordinary RT FIFO has no room
+     * @throws HilosException When the draft or its sync cannot be published
+     * @throws InvalidArgumentException When the prepared row basis has changed
+     */
+    public function publishDiagnostics(RtPreparedDraft $draft): void
+    {
+        $this->publishPreparedDraftWithSync($draft);
     }
 
     /**
@@ -241,6 +336,27 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::watchdogAlertEmails => $validated->watchdogAlertEmails,
             StateProtectedModeRuntime::watchdogManualRestartIsNormal => $validated->watchdogManualRestartIsNormal,
         ]);
+    }
+
+    /**
+     * @internal Prepares the usual watchdog update without expanding the pending list.
+     * @param ProtectedModeWatchdogSnapshot $snapshot Judgment and effective configuration
+     * @param RtRowValues $pending Prepared list of ids from the same observation
+     * @return Generator<int, RtWork, int, RtPreparedDraft> Ordinary update owning the exact row basis
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws LogicException When a backing lease is inconsistent
+     * @throws HilosException When the ordinary update cannot be prepared
+     */
+    public function prepareWatchdog(ProtectedModeWatchdogSnapshot $snapshot, RtRowValues $pending): Generator
+    {
+        $this->ensureCanWrite();
+        $recipients = yield from RtRowWriter::encode($snapshot->watchdogAlertEmails, RtRowArena::process());
+        $draft = $this->state->draftRow();
+        $draft->patchPreparedWatchdog($snapshot, $pending, $recipients);
+        return yield from $this->prepareDraftWithSync($draft);
     }
 
     /**
@@ -295,19 +411,50 @@ final class ProtectedModeRuntimeActions extends RtActions
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
+     * @param ?RtPreparedDraft $prepared Checked row update and operation, if prepared in portions
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
     public function enterActivating(
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
+        ?RtPreparedDraft $prepared = null,
     ): void {
         $this->ensureCanWrite();
 
-        $diff = [
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->activatingDiff($freeze, $initiatorAcceptKey));
+    }
+
+    /**
+     * @param ProtectedModeQuiesceData $freeze Accepted generation and initiator
+     * @param ?string $initiatorAcceptKey Local accept key carried into the stop
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Prepared activation, absent if its live row changed
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareFreezeActivation(ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey): Generator
+    {
+        yield new RtWork();
+
+        return yield from $this->prepareFreezeDiff($this->activatingDiff($freeze, $initiatorAcceptKey));
+    }
+
+    /**
+     * @param ProtectedModeQuiesceData $freeze Accepted generation and initiator
+     * @param ?string $initiatorAcceptKey Local accept key carried into the stop
+     * @return array<string, mixed> Fields written before the roster stop
+     */
+    private function activatingDiff(ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey): array
+    {
+        return [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVATING,
             StateProtectedModeRuntime::entryMode => StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
+            StateProtectedModeRuntime::progressEpoch => null,
             StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
@@ -322,13 +469,26 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
+            StateProtectedModeRuntime::circleSessionTokenHashes => [],
+            StateProtectedModeRuntime::circleNamedCount => 0,
+            StateProtectedModeRuntime::circlePhotographed => false,
         ];
-        if ($freeze->freezeId !== $this->state->freezeId || !$this->state->circlePhotographed) {
-            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
-            $diff[StateProtectedModeRuntime::circleNamedCount] = 0;
-            $diff[StateProtectedModeRuntime::circlePhotographed] = false;
-        }
-        $this->applyDiffWithSync($diff);
+    }
+
+    /**
+     * @param array<string, mixed> Changed fields supplied by this row's action
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Ordinary mutation and diff against the original row version
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    private function prepareFreezeDiff(array $diff): Generator
+    {
+        $draft = $this->state->draftRow();
+        $hasBasis = $this->state->draftBasisGuard();
+        $values = yield from RtRowWriter::encode($diff, RtRowArena::process());
+        yield from $this->state->rowCodec()->patch($draft, $values->reader());
+
+        return $hasBasis() ? yield from $this->prepareDraftWithSync($draft) : null;
     }
 
     /**
@@ -336,6 +496,7 @@ final class ProtectedModeRuntimeActions extends RtActions
      *
      * @param ProtectedModeQuiesceData $freeze Operation and initiator identity
      * @param ?string $initiatorAcceptKey Initiating connection, or null for CLI entry
+     * @param ?RtPreparedDraft $prepared Existing update with prepared sync
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
@@ -345,15 +506,44 @@ final class ProtectedModeRuntimeActions extends RtActions
     public function enterVerificationWindow(
         ProtectedModeQuiesceData $freeze,
         ?string $initiatorAcceptKey,
+        ?RtPreparedDraft $prepared = null,
     ): void {
         $this->ensureCanWrite();
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->verificationWindowDiff($freeze, $initiatorAcceptKey));
+    }
 
+    /**
+     * @param ProtectedModeQuiesceData $freeze Accepted generation and initiator
+     * @param ?string $initiatorAcceptKey Initiating connection, if present
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Phase update prepared against the original row version
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareVerificationWindow(ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey): Generator
+    {
+        yield new RtWork();
+
+        return yield from $this->prepareFreezeDiff($this->verificationWindowDiff($freeze, $initiatorAcceptKey));
+    }
+
+    /**
+     * @param ProtectedModeQuiesceData $freeze Accepted generation and initiator
+     * @param ?string $initiatorAcceptKey Initiating connection, if present
+     * @return array<string, mixed> Exact phase update fields
+     */
+    private function verificationWindowDiff(ProtectedModeQuiesceData $freeze, ?string $initiatorAcceptKey): array
+    {
         $nowMs = TimeHelper::nowMs();
-        $this->applyDiffWithSync([
+        return [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_VERIFYING,
             StateProtectedModeRuntime::entryMode => StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
             StateProtectedModeRuntime::operation => $freeze->operation,
             StateProtectedModeRuntime::freezeId => $freeze->freezeId,
+            StateProtectedModeRuntime::progressEpoch => null,
             StateProtectedModeRuntime::freezeAttemptId => $freeze->freezeAttemptId,
             StateProtectedModeRuntime::initiatorAcceptKey => $initiatorAcceptKey,
             StateProtectedModeRuntime::initiatorSessionTokenHash => $freeze->initiatorSessionTokenHash,
@@ -371,7 +561,7 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::circlePhotographed => false,
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
-        ]);
+        ];
     }
 
     /**
@@ -380,27 +570,53 @@ final class ProtectedModeRuntimeActions extends RtActions
      * Every new generation clears the verification rights in {@see enterActivating()}.
      * The photograph of a reinstalled full cluster generation can already be present.
      *
+     * @param ?RtPreparedDraft $prepared Existing update with prepared sync
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterActive(): void
+    public function enterActive(?RtPreparedDraft $prepared = null): void
     {
         $this->ensureCanWrite();
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->activeDiff());
+    }
 
+    /**
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Phase update prepared against the original row version
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareActive(): Generator
+    {
+        yield new RtWork();
+
+        return yield from $this->prepareFreezeDiff($this->activeDiff());
+    }
+
+    /**
+     * @return array<string, mixed> Exact phase update fields
+     */
+    private function activeDiff(): array
+    {
         $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_ACTIVE,
             StateProtectedModeRuntime::activatedAt => time(),
             StateProtectedModeRuntime::passHashes => [],
             StateProtectedModeRuntime::admittedSessionTokenHashes => [],
         ];
-        if (!$this->state->circlePhotographed) {
+        if (!$this->state->circlePhotographed || $this->state->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
             $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
             $diff[StateProtectedModeRuntime::circleNamedCount] = 0;
+            $diff[StateProtectedModeRuntime::circlePhotographed] = false;
         }
-        $this->applyDiffWithSync($diff);
+
+        return $diff;
     }
 
     /**
@@ -415,20 +631,51 @@ final class ProtectedModeRuntimeActions extends RtActions
      * step before it. What it is instead given is a full threshold of its own - a window nobody
      * ever ends is a real condition, and it has to be reported on its own account.
      *
+     * @param bool $deferCircleAccess Withhold the installed circle hashes until the clustered roster returns
+     * @param ?RtPreparedDraft $prepared Existing update with prepared sync
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterVerifying(): void
+    public function enterVerifying(bool $deferCircleAccess = false, ?RtPreparedDraft $prepared = null): void
     {
         $this->ensureCanWrite();
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->verifyingDiff($deferCircleAccess));
+    }
 
-        $this->applyDiffWithSync([
+    /**
+     * @param bool $deferCircleAccess Withhold the installed circle hashes until the clustered roster returns
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Phase update prepared against the original row version
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareVerifying(bool $deferCircleAccess): Generator
+    {
+        yield new RtWork();
+
+        return yield from $this->prepareFreezeDiff($this->verifyingDiff($deferCircleAccess));
+    }
+
+    /**
+     * @param bool $deferCircleAccess Withhold the installed circle hashes until the clustered roster returns
+     * @return array<string, mixed> Exact phase update fields
+     */
+    private function verifyingDiff(bool $deferCircleAccess): array
+    {
+        $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_VERIFYING,
             StateProtectedModeRuntime::progressAt => time(),
-        ]);
+        ];
+        if ($deferCircleAccess) {
+            $diff[StateProtectedModeRuntime::circleSessionTokenHashes] = [];
+        }
+        return $diff;
     }
 
     /**
@@ -512,6 +759,46 @@ final class ProtectedModeRuntimeActions extends RtActions
     }
 
     /**
+     * Publishes the validated list through the same RT admission as a single code or session.
+     *
+     * @internal The coordinator checks the window and list basis again before calling.
+     * @param bool $passes Whether this list holds minted codes or admitted sessions
+     * @param RtRowValues|RtPreparedDraft $hashes Segmented list or complete prepared update
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtWriteBackpressureException When the source's ordinary FIFO has no room
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws HilosException When the draft cannot be published
+     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
+     */
+    public function applyPreparedWindowHashes(bool $passes, RtRowValues|RtPreparedDraft $hashes): void
+    {
+        $this->ensureCanWrite();
+        if ($hashes instanceof RtRowValues) {
+            $draft = $this->state->draftRow();
+            $draft->patchPreparedWindowHashes($passes, $hashes);
+            $hashes = $draft;
+        }
+        $this->publishPreparedDraftWithSync($hashes);
+    }
+
+    /**
+     * @param bool $passes Whether this list holds minted codes or admitted sessions
+     * @param RtRowValues $hashes Immutable list with the new accepted prefix
+     * @return Generator<int, RtWork, int, RtPreparedDraft> Prepared installation against the current row
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareWindowHashesDraft(bool $passes, RtRowValues $hashes): Generator
+    {
+        yield new RtWork();
+        $draft = $this->state->draftRow();
+        $draft->patchPreparedWindowHashes($passes, $hashes);
+
+        return yield from $this->prepareDraftWithSync($draft);
+    }
+
+    /**
      * Writes the verifier circle photographed on the initiator's ready relay, whole.
      *
      * Whole rather than one hash at a time, which is what tells it apart from
@@ -523,51 +810,114 @@ final class ProtectedModeRuntimeActions extends RtActions
      * empty one. The worker needs this proof when it relays a repeat ready. Standalone and
      * direct entries keep their existing empty-row behavior.
      *
-     * @param VerifierCircleSnapshot $snapshot Circle photographed on the initiator's ready relay
+     * @param VerifierCircleSnapshot|FreezeCircle $snapshot Circle photographed on the initiator's ready relay
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function admitCircle(VerifierCircleSnapshot $snapshot): void
+    public function admitCircle(VerifierCircleSnapshot|FreezeCircle $snapshot): void
     {
         $this->ensureCanWrite();
 
-        $fullClusterFreeze = $this->state->freezeId !== null && $this->state->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE;
-        if ($fullClusterFreeze || $snapshot->freezeId !== null) {
-            if (!$fullClusterFreeze || $snapshot->freezeId !== $this->state->freezeId || $this->state->circlePhotographed
-                || !in_array($this->state->phase, [StateProtectedModeRuntime::PHASE_ACTIVE, StateProtectedModeRuntime::PHASE_VERIFYING], true)
-            ) {
-                return;
-            }
-        } elseif ($snapshot->namedCount === 0) {
+        if ($snapshot instanceof VerifierCircleSnapshot && $snapshot->freezeId !== null
+            && ($snapshot->freezeId !== $this->state->freezeId || $this->state->circlePhotographed)) {
             return;
         }
 
         $this->applyDiffWithSync([
             StateProtectedModeRuntime::circleSessionTokenHashes => $snapshot->sessionTokenHashes,
             StateProtectedModeRuntime::circleNamedCount => $snapshot->namedCount,
-            StateProtectedModeRuntime::circlePhotographed => $fullClusterFreeze,
+            StateProtectedModeRuntime::circlePhotographed => $this->state->freezeId !== null
+                && $this->state->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
         ]);
+    }
+
+    /**
+     * @param int $namedCount Number of named verifiers already checked on the IPC
+     * @param RtRowValues $hashes Immutable list segmented from the original IPC input
+     * @return Generator<int, RtWork, int, RtPreparedDraft> Prepared installation against the current row
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareCircleDraft(int $namedCount, RtRowValues $hashes): Generator
+    {
+        yield new RtWork();
+        $draft = $this->state->draftRow();
+        $draft->patchPreparedCircle($namedCount, $hashes);
+
+        return yield from $this->prepareDraftWithSync($draft);
+    }
+
+    /**
+     * @param int $namedCount Number of named verifiers already checked on the IPC
+     * @param RtRowValues|RtPreparedDraft|null $prepared Segmented peer list or complete draft, absent for an empty standalone or direct window
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtWriteBackpressureException When the source's ordinary FIFO has no room
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws HilosException When the draft cannot be published
+     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
+     */
+    public function admitPreparedCircle(int $namedCount, RtRowValues|RtPreparedDraft|null $prepared): void
+    {
+        $this->ensureCanWrite();
+        if ($prepared === null) {
+            if ($namedCount === 0) {
+                return;
+            }
+            throw new InvalidArgumentException('A named circle requires a prepared row update');
+        }
+        if ($prepared instanceof RtRowValues) {
+            $draft = $this->state->draftRow();
+            $draft->patchPreparedCircle($namedCount, $prepared);
+            $prepared = $draft;
+        }
+
+        $this->publishPreparedDraftWithSync($prepared);
     }
 
     /**
      * Marks the freeze as lifting; the lockdown stays up until it is inactive.
      *
+     * @param ?RtPreparedDraft $prepared Existing update with prepared sync
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterDeactivating(): void
+    public function enterDeactivating(?RtPreparedDraft $prepared = null): void
     {
         $this->ensureCanWrite();
+        if ($prepared !== null) {
+            $this->publishPreparedDraftWithSync($prepared);
+            return;
+        }
+        $this->applyDiffWithSync($this->deactivatingDiff());
+    }
 
-        $this->applyDiffWithSync([
+    /**
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Phase update prepared against the original row version
+     * @throws HilosException When the draft or ordinary operation cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareDeactivating(): Generator
+    {
+        yield new RtWork();
+
+        return yield from $this->prepareFreezeDiff($this->deactivatingDiff());
+    }
+
+    /**
+     * @return array<string, mixed> Exact phase update fields
+     */
+    private function deactivatingDiff(): array
+    {
+        return [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_DEACTIVATING,
-        ]);
+        ];
     }
 
     /**
@@ -584,20 +934,26 @@ final class ProtectedModeRuntimeActions extends RtActions
      * @param ?Closure(): bool $canLift Authority check on each attempt, including a reserve retry
      * @param ?Closure(): void $onApplied Local continuation once this row has reached inactive
      * @param ?Closure(): void $onRejected Local continuation when a deferred cleanup lost its authority
+     * @param ?Closure(Closure): void $onDeferred Receives cancellation of this exact owed transition
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
      */
-    public function enterInactive(?Closure $canLift = null, ?Closure $onApplied = null, ?Closure $onRejected = null): void
-    {
+    public function enterInactive(
+        ?Closure $canLift = null,
+        ?Closure $onApplied = null,
+        ?Closure $onRejected = null,
+        ?Closure $onDeferred = null,
+    ): void {
         $this->ensureCanWrite();
-        $generation = $this->state->freezeId;
+        $basis = $this->state->generationValue();
         $diff = [
             StateProtectedModeRuntime::phase => StateProtectedModeRuntime::PHASE_INACTIVE,
             StateProtectedModeRuntime::entryMode => null,
             StateProtectedModeRuntime::operation => null,
             StateProtectedModeRuntime::freezeId => null,
+            StateProtectedModeRuntime::progressEpoch => null,
             StateProtectedModeRuntime::freezeAttemptId => null,
             StateProtectedModeRuntime::initiatorAcceptKey => null,
             StateProtectedModeRuntime::initiatorSessionTokenHash => null,
@@ -616,26 +972,52 @@ final class ProtectedModeRuntimeActions extends RtActions
             StateProtectedModeRuntime::watchdogVerdict => null,
             StateProtectedModeRuntime::watchdogPendingNodeIds => [],
         ];
-        if ($canLift === null && $onApplied === null && $onRejected === null) {
+        if ($canLift === null && $onApplied === null && $onRejected === null && $onDeferred === null) {
             $this->applyDiffAsCleanup($diff);
             return;
         }
+        $generation = $basis?->rootIdentity();
+        $pending = true;
+        $reject = static function () use (&$pending, $onRejected): void {
+            if ($pending) {
+                $pending = false;
+                $onRejected?->__invoke();
+            }
+        };
         RtOrdinaryAdmission::updateAsCleanup(StateProtectedModeRuntime::RT_ITEM, $this->state,
-            function () use ($generation, $diff, $canLift, $onApplied, $onRejected): void {
-                if ($this->state->freezeId !== $generation || $this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE
+            function () use ($generation, $diff, $canLift, $onApplied, $reject, &$pending): void {
+                $current = $this->state->generationValue();
+                if ($this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE
+                    || ($generation === null ? $current !== null : $generation->get() === null
+                        || $generation->get() !== $current?->rootIdentity()->get())
                     || ($canLift !== null && !$canLift())) {
-                    $onRejected?->__invoke();
+                    $reject();
                     return;
                 }
                 $this->applyDiffWithSync($diff);
                 if ($this->state->phase === StateProtectedModeRuntime::PHASE_INACTIVE && ($canLift === null || $canLift())) {
+                    $pending = false;
                     $onApplied?->__invoke();
                 } else {
-                    $onRejected?->__invoke();
+                    $reject();
                 }
             },
-            $onRejected,
+            $onRejected === null && $onDeferred === null ? null : $reject,
         );
+        if ($pending && $onDeferred !== null) {
+            // The singleton's transition calls reject on displacement. Also check the row
+            // identity before acting on the queue's key, since a remount can replace the row.
+            $onDeferred(function () use (&$pending, $reject): void {
+                if (!$pending) {
+                    return;
+                }
+                if (RtOrdinaryAdmission::owesUpdate(StateProtectedModeRuntime::RT_ITEM, $this->state)) {
+                    RtOrdinaryAdmission::supersedeOwed(StateProtectedModeRuntime::RT_ITEM, $this->state->getId());
+                } else {
+                    $reject();
+                }
+            });
+        }
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Cluster\Peer;
 
 use Closure;
+use Generator;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\ReadyWork;
@@ -31,7 +32,8 @@ final class PeerCleanup
     /** @var ?Closure(): void Last receipt settlement after terminal release */
     private ?Closure $settle = null;
 
-    public function __construct()
+    /** @param ?Closure(Generator<int, int>): void $retireFreeze Retirement on the master's shared freeze allowance */
+    public function __construct(private readonly ?Closure $retireFreeze = null)
     {
         $this->work = new SplQueue();
     }
@@ -82,6 +84,29 @@ final class PeerCleanup
                 $this->ready?->markReady();
             }
         }
+    }
+
+    /**
+     * @param PeerPayloadSpan $span Acknowledged or abandoned leaf containing freeze positions
+     * @return Generator<int, int> Each freeze position surrendered after its payload cost is reserved
+     */
+    private function releaseFreezeSpan(PeerPayloadSpan $span): Generator
+    {
+        while ($span->frames > 1) {
+            yield 0;
+            [$first, $span] = $span->split(1);
+            if ($first->frameIndex->hasFreezeWork) {
+                yield $first->bytes;
+            } else {
+                $this->retire($first);
+            }
+            unset($first);
+            if (!$span->frameIndex->hasFreezeWork) {
+                $this->retire($span);
+                return;
+            }
+        }
+        yield $span->bytes;
     }
 
     /** @param Closure(): bool $step Start a close with the unspent portion of this owner */
@@ -190,6 +215,9 @@ final class PeerCleanup
                 $this->enqueueSpan($span->left);
                 $span = $span->right;
             }
+        }
+        if ($span->frameIndex->hasFreezeWork && $this->retireFreeze !== null && !$this->terminal) {
+            ($this->retireFreeze)($this->releaseFreezeSpan($span));
         }
         $this->retiredBytes -= $span->bytes;
         $this->reusedBytes = max(0, $this->reusedBytes - $span->bytes);

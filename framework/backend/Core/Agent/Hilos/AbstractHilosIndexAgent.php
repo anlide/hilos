@@ -362,7 +362,10 @@ abstract class AbstractHilosIndexAgent extends AbstractHilosAgent
         $this->manualMaintenancePassHash = $this->hashProtectedModePass($pass);
 
         try {
-            $this->requestProtectedModePass($this->manualMaintenancePassHash);
+            $this->queueProtectedModePass(
+                $this->manualMaintenancePassHash,
+                (int)(($this->manualMaintenanceSince + CommandChannelWindows::AGENT_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND),
+            );
         } catch (Throwable $e) {
             $this->finishManualMaintenance(ManualMaintenanceOutcome::refused('pass request failed: ' . $e->getMessage()));
         }

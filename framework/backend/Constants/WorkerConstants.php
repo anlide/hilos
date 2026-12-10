@@ -98,6 +98,9 @@ final class WorkerConstants
     /** Terminal outcome of a protected-mode enable or disable on its original worker connection. */
     public const string MESSAGE_PROTECTED_MODE_REQUEST_OUTCOME = 'protected_mode_request_outcome';
 
+    /** Terminal outcome of a protected-mode window request. */
+    public const string MESSAGE_PROTECTED_MODE_WINDOW_OUTCOME = 'protected_mode_window_outcome';
+
     /** @var string Agent message signal (worker -> daemon) */
     public const string MESSAGE_AGENT_MESSAGE = 'agent_message';
 

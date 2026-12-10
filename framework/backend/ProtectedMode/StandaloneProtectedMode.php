@@ -4,10 +4,22 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Closure;
+use Generator;
+use Hilos\Constants\TimeConstants;
+use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\HilosException;
+use Hilos\Runtime\Exception\RtWriteBackpressureException;
+use Hilos\Runtime\Exception\State\RtRowCodecNotSupportedException;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Worker\WorkerCircleWork;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
-use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
@@ -21,6 +33,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeWindowSignalData;
 use Hilos\ProtectedMode\ProtectedModeRefusalCopy;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
@@ -28,7 +41,10 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Utils\Logger;
+use LogicException;
+use stdClass;
 use Throwable;
+use WeakReference;
 
 /**
  * The single-node protected mode: ordinary freeze and direct verification window.
@@ -91,10 +107,26 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
     /** Whether the direct window has accepted its one verifier-circle photograph. */
     private bool $directCircleReceived = false;
 
+    private ?StandaloneWindowAccess $windowAccess = null;
+
+    private ?WorkerCircleWork $windowWork = null;
+
+    private ?object $freezeWriteAttempt = null;
+
+    /** The current transition is an accepted release waiting to leave the occupied phase. */
+    private bool $freezeWriteDisabling = false;
+
+    /** A completed stop may still owe its active write if a prepared disable is withdrawn. */
+    private bool $rosterStopped = false;
+
+    /** @var ?Closure(): void Marks a superseded transition runnable to release its own held draft */
+    private ?Closure $wakeFreezeWrite = null;
+
     /**
      * @param ProtectedModeExecutor $executor Local-node port that writes the phase and stops agents
+     * @param ?WorkerCircleWork $freezeWork Existing owner of native local freeze writes
      */
-    public function __construct(ProtectedModeExecutor $executor)
+    public function __construct(ProtectedModeExecutor $executor, private readonly ?WorkerCircleWork $freezeWork = null)
     {
         $this->executor = $executor;
     }
@@ -148,6 +180,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             $view->initiatorAgentIndex,
             $view->initiatorNodeId,
             $view->initiatorSessionTokenHash,
+            $view->freezeId,
         );
         $this->readyOwed = false;
         $this->directCircleReceived = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
@@ -173,7 +206,8 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestEnable(ProtectedModeEnableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
-        if ($deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs()) {
+        $deadlineAtMs ??= $reply?->deadlineAtMs;
+        if (self::requestExpired($deadlineAtMs, $reply)) {
             $reply?->expired();
             return;
         }
@@ -182,7 +216,7 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             return;
         }
         if ($this->activeFreeze !== null) {
-            $this->answerFreezeAlreadyHeld($this->activeFreeze, $data, $reply);
+            $this->answerFreezeAlreadyHeld($this->activeFreeze, $data, $reply, $deadlineAtMs);
             return;
         }
         $view = $this->runtimeView();
@@ -208,17 +242,34 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             freezeAttemptId: $data->freezeAttemptId,
         );
 
+        $freeze = $this->activeFreeze;
+        $this->readyReply = $reply;
+        $key = $data->initiatorAcceptKey;
         if ($data->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
-            $this->directCircleReceived = false;
-            $this->executor->enterVerificationWindow($this->activeFreeze, $data->initiatorAcceptKey);
-            $this->answerReady($reply, StateProtectedModeRuntime::PHASE_VERIFYING);
-
+            $this->queueFreezeWrite(
+                static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareVerificationWindow($freeze, $key),
+                function (?PreparedFreezeWrite $prepared) use ($freeze, $key): void {
+                    $this->directCircleReceived = false;
+                    $this->executor->enterVerificationWindow($freeze, $key, $prepared);
+                    $reply = $this->readyReply;
+                    $this->readyReply = null;
+                    $this->answerReady($reply, StateProtectedModeRuntime::PHASE_VERIFYING);
+                },
+                isExpired: static fn (): bool => self::requestExpired($deadlineAtMs, $reply),
+                reply: $reply,
+            );
             return;
         }
 
-        $this->readyOwed = true;
-        $this->readyReply = $reply;
-        $this->executor->enterActivating($this->activeFreeze, $data->initiatorAcceptKey);
+        $this->queueFreezeWrite(
+            static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareFreezeActivation($freeze, $key),
+            function (?PreparedFreezeWrite $prepared) use ($freeze, $key): void {
+                $this->readyOwed = true;
+                $this->executor->enterActivating($freeze, $key, $prepared);
+            },
+            isExpired: static fn (): bool => self::requestExpired($deadlineAtMs, $reply),
+            reply: $reply,
+        );
     }
 
     /**
@@ -229,59 +280,212 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      * @param ?PeerRequestReply $reply Exact originating request's response
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws EventLoopException When the pending release deadline cannot be armed
      */
     public function requestDisable(ProtectedModeDisableSignalData $data, ?int $deadlineAtMs = null, ?PeerRequestReply $reply = null): void
     {
-        if ($deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs()) {
+        $deadlineAtMs ??= $reply?->deadlineAtMs;
+        if (self::requestExpired($deadlineAtMs, $reply)) {
             $reply?->expired();
             return;
         }
         $view = $this->runtimeView();
+        if ($this->freezeWriteAttempt !== null && $view?->phase === StateProtectedModeRuntime::PHASE_INACTIVE
+            && $data->hasReleaseCondition(clustered: false)
+            && $this->activeFreeze?->initiatorAgentType === $data->initiatorAgentType
+            && $this->activeFreeze->initiatorAgentIndex === $data->initiatorAgentIndex
+            && ($data->expectedFreezeAttemptId === null || $data->expectedFreezeAttemptId === $this->activeFreeze->freezeAttemptId)
+            && ($data->expectedFreezeId === null || $data->expectedFreezeId === $this->activeFreeze->freezeId)) {
+            $this->freezeWriteAttempt = null;
+            $this->freezeWriteDisabling = false;
+            $this->wakeFreezeWrite?->__invoke();
+            $this->wakeFreezeWrite = null;
+            $this->activeFreeze = null;
+            $this->cancelReady(DeliveryRefusalReason::FreezeCanceledByDisable);
+            $reply?->relay(new PeerRequestOutcome(DeliveryOutcome::Done));
+            return;
+        }
         if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'disable')
-            || !$this->matchesRelease($data, $view)) {
+            || !$this->matchesRelease($data, $view) || $this->freezeWriteDisabling) {
             $reply?->refuse(DeliveryRefusalReason::FreezeMismatch);
             return;
         }
 
-        $freeze = $this->activeFreeze;
-        $directWindow = $view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
-        if (!$directWindow) {
-            $this->executor->enterDeactivating();
+        if ($view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
+            $this->finishDisable($data, true, $reply, $deadlineAtMs);
+            return;
         }
-        $expired = false;
-        $this->executor->enterInactive(
-            canLift: function () use ($freeze, $data, $directWindow, $deadlineAtMs, &$expired): bool {
-                if ($this->activeFreeze !== $freeze) {
-                    return false;
-                }
-                $current = $this->runtimeView();
-                if ($current?->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
-                    // The runtime has already applied this cleanup and is about to report it.
-                    return true;
-                }
-                $expired = $directWindow && $deadlineAtMs !== null && $deadlineAtMs <= TimeHelper::nowMs();
-                return !$expired && $this->matchesRelease($data, $current);
+
+        $wake = null;
+        $current = null;
+        $isExpired = self::disableExpiry($deadlineAtMs, $reply);
+        $timer = $deadlineAtMs === null || !$this->executor instanceof DaemonProtectedModeExecutor
+            ? null
+            : $this->armDisableDeadline(
+                $deadlineAtMs,
+                $reply,
+                $isExpired,
+                static function () use (&$wake): void {
+                    $wake?->__invoke();
+                },
+                static function () use (&$current): bool {
+                    return $current !== null && $current();
+                },
+            );
+        $wake = $this->queueFreezeWrite(
+            static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareDeactivating(),
+            function (?PreparedFreezeWrite $prepared) use ($data, $reply): void {
+                $this->executor->enterDeactivating($prepared);
+                $this->rosterStopped = false;
+                $this->finishDisable($data, false, $reply, null);
             },
-            onApplied: function () use ($directWindow, $reply): void {
-                $ready = $this->readyReply;
-                $this->activeFreeze = null;
-                $this->readyOwed = false;
-                $this->readyReply = null;
-                $this->directCircleReceived = false;
-                $ready?->refuse(DeliveryRefusalReason::FreezeCanceledByDisable);
-                if ($directWindow) {
-                    $this->executor->finishLift();
-                }
-                $reply?->relay(new PeerRequestOutcome(DeliveryOutcome::Done));
-            },
-            onRejected: static function () use ($reply, &$expired): void {
-                if ($expired) {
+            disabling: true,
+            onRejected: static function () use ($reply, $isExpired): void {
+                if ($isExpired(checkClock: false)) {
                     $reply?->expired();
                 } else {
                     $reply?->refuse(DeliveryRefusalReason::FreezeMismatch);
                 }
             },
+            isExpired: $isExpired,
+            reply: $reply,
+            timer: $timer,
+            current: $current,
         );
+    }
+
+    /**
+     * @param ?int $deadlineAtMs Original deadline in recipient UTC milliseconds
+     * @param ?PeerRequestReply $reply Transport that admitted the request
+     * @return bool Whether an unstarted request has exhausted its time
+     */
+    private static function requestExpired(?int $deadlineAtMs, ?PeerRequestReply $reply): bool
+    {
+        return $deadlineAtMs !== null && $deadlineAtMs <= ($reply?->nowMs() ?? TimeHelper::nowMs());
+    }
+
+    /**
+     * @param ?int $deadlineAtMs Deadline before this disable's first effect
+     * @param ?PeerRequestReply $reply Original request carrying the recipient clock
+     * @return Closure(bool=): bool The retained expiry, with an optional fresh clock check
+     */
+    private static function disableExpiry(?int $deadlineAtMs, ?PeerRequestReply $reply): Closure
+    {
+        $expired = false;
+        return static function (bool $checkClock = true) use ($deadlineAtMs, $reply, &$expired): bool {
+            if ($checkClock) {
+                $expired = $expired || self::requestExpired($deadlineAtMs, $reply);
+            }
+            return $expired;
+        };
+    }
+
+    /**
+     * @param int $deadlineAtMs Original deadline in recipient UTC milliseconds
+     * @param ?PeerRequestReply $reply Reply supplying the recipient's clock
+     * @param Closure(): bool $isExpired Records whether this disable is already due
+     * @param Closure(): void $wake Exact unstarted operation to revisit when due
+     * @param ?Closure(): bool $current Whether the full disable still owns its write
+     * @return ?EventLoopTimer The operation's one-shot wake, closed when it settles
+     * @throws EventLoopException When the original deadline cannot be armed
+     */
+    private function armDisableDeadline(
+        int $deadlineAtMs, ?PeerRequestReply $reply, Closure $isExpired, Closure $wake, ?Closure $current = null,
+    ): ?EventLoopTimer {
+        $loop = $this->freezeWork?->transportLoop();
+        if ($loop === null) {
+            return null;
+        }
+        $arm = static function (EventLoopTimer $timer) use ($deadlineAtMs, $reply): void {
+            $remaining = max(0, $deadlineAtMs - ($reply?->nowMs() ?? TimeHelper::nowMs()));
+            $timer->armAt(hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND
+                + $remaining / TimeConstants::MS_PER_SECOND);
+        };
+        $timer = $loop->createTimer(static function () use ($isExpired, $wake, $current, $arm, &$timer): void {
+            if (($current !== null && !$current()) || $isExpired()) {
+                $timer->close();
+                $wake();
+            } else {
+                $arm($timer);
+            }
+        });
+        try {
+            $arm($timer);
+        } catch (Throwable $failure) {
+            $timer->close();
+            throw $failure;
+        }
+        return $timer;
+    }
+
+    /**
+     * @param ProtectedModeDisableSignalData $data Original release condition
+     * @param bool $directWindow Whether the release owes a direct window's immediate opening
+     * @param ?PeerRequestReply $reply Original IPC for the release result
+     * @param ?int $deadlineAtMs Deadline before an unstarted direct release
+     * @throws EventLoopException When the pending cleanup deadline cannot be armed
+     */
+    private function finishDisable(
+        ProtectedModeDisableSignalData $data, bool $directWindow, ?PeerRequestReply $reply, ?int $deadlineAtMs,
+    ): void {
+        $freeze = $this->activeFreeze;
+        $cancel = null;
+        $isExpired = self::disableExpiry($deadlineAtMs, $reply);
+        $timer = $deadlineAtMs === null
+            ? null
+            : $this->armDisableDeadline($deadlineAtMs, $reply, $isExpired, static function () use (&$cancel): void {
+                $cancel?->__invoke();
+            });
+        $canLift = function () use ($freeze, $data, $isExpired): bool {
+            if ($this->activeFreeze !== $freeze) {
+                return false;
+            }
+            $current = $this->runtimeView();
+            if ($current?->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+                return true;
+            }
+            return !$isExpired() && $this->matchesRelease($data, $current);
+        };
+        $onApplied = function () use ($directWindow, $reply, $timer): void {
+            $timer?->close();
+            $this->activeFreeze = null;
+            $this->retireWindowAccess();
+            $this->directCircleReceived = false;
+            $this->cancelReady(DeliveryRefusalReason::FreezeCanceledByDisable);
+            if ($directWindow) {
+                $this->executor->finishLift();
+            }
+            $reply?->relay(new PeerRequestOutcome(DeliveryOutcome::Done));
+        };
+        $onRejected = static function () use ($reply, $isExpired, $timer): void {
+            $timer?->close();
+            if ($isExpired()) {
+                $reply?->expired();
+            } else {
+                $reply?->refuse(DeliveryRefusalReason::FreezeMismatch);
+            }
+        };
+        try {
+            if ($timer !== null && $this->executor instanceof DaemonProtectedModeExecutor) {
+                $this->executor->enterInactive($canLift, $onApplied, $onRejected, static function (Closure $withdraw) use (&$cancel): void {
+                    $cancel = $withdraw;
+                });
+            } else {
+                $this->executor->enterInactive($canLift, $onApplied, $onRejected);
+            }
+        } catch (Throwable $failure) {
+            $timer?->close();
+            throw $failure;
+        }
+    }
+
+    /** @param DeliveryRefusalReason $reason Why the old ready can no longer be delivered */
+    private function cancelReady(DeliveryRefusalReason $reason): void
+    {
+        $reply = $this->readyReply;
+        $this->readyReply = null;
+        $this->readyOwed = false;
+        $reply?->refuse($reason);
     }
 
     /**
@@ -302,6 +506,32 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             && ($data->expectedFreezeId === null || $data->expectedFreezeId === $view->freezeId);
     }
 
+
+    /**
+     * Accepts a generation-bound contribution on the master's local request path.
+     *
+     * @param ProtectedModeWindowSignalData $data Window contribution captured on the initiator's worker
+     * @return bool Whether the requested local operation ran
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     */
+    public function acceptWindowContribution(ProtectedModeWindowSignalData $data): bool
+    {
+        if ($data->freezeId !== $this->activeFreeze?->freezeId) {
+            return false;
+        }
+
+        return match (true) {
+            $data instanceof ProtectedModeVerifySignalData => $this->applyVerify($data),
+            $data instanceof ProtectedModeProgressSignalData => $this->applyProgress($data),
+            $data instanceof ProtectedModePassSignalData => $this->applyPass($data),
+            $data instanceof ProtectedModeCircleSignalData => $this->applyCircle($data),
+            $data instanceof ProtectedModeRefreezeSignalData => $this->applyRefreeze($data),
+            default => false,
+        };
+    }
+
     /**
      * Opens the verification window once the initiator that froze this node says its operation is over.
      *
@@ -311,14 +541,30 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestVerify(ProtectedModeVerifySignalData $data): void
     {
+        $this->applyVerify($data);
+    }
+
+    /**
+     * @param ProtectedModeVerifySignalData $data Identity of the agent asking for the window
+     * @return bool Whether the local handler accepted the contribution
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     */
+    private function applyVerify(ProtectedModeVerifySignalData $data): bool
+    {
         if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'verify')) {
-            return;
+            return false;
         }
         if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_ACTIVE, 'verify')) {
-            return;
+            return false;
         }
 
-        $this->executor->enterVerifying();
+        $this->queueFreezeWrite(
+            static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareVerifying(deferCircleAccess: false),
+            fn (?PreparedFreezeWrite $prepared) => $this->executor->enterVerifying(false, $prepared),
+        );
+
+        return true;
     }
 
     /**
@@ -343,14 +589,31 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestProgress(ProtectedModeProgressSignalData $data): void
     {
+        $this->applyProgress($data);
+    }
+
+    /**
+     * @param ProtectedModeProgressSignalData $data Identity of the agent reporting the progress
+     * @return bool Whether the local handler accepted the contribution
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     */
+    private function applyProgress(ProtectedModeProgressSignalData $data): bool
+    {
         if ($this->activeFreeze === null) {
-            return;
+            return false;
         }
         if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'progress')) {
-            return;
+            return false;
         }
 
-        $this->runtimeView()?->actions->markProgress();
+        $view = $this->runtimeView();
+        if ($view === null) {
+            return false;
+        }
+        $view->actions->markProgress();
+
+        return true;
     }
 
     /**
@@ -360,25 +623,35 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestPass(ProtectedModePassSignalData $data): void
     {
+        $this->applyPass($data);
+    }
+
+    /**
+     * @param ProtectedModePassSignalData $data Minting agent identity and the hash of the pass
+     * @return bool Whether the local handler accepted the contribution
+     */
+    private function applyPass(ProtectedModePassSignalData $data): bool
+    {
         if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'pass')) {
-            return;
+            return false;
         }
         if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING, 'pass')) {
-            return;
+            return false;
         }
 
         $view = $this->runtimeView();
         if ($view === null) {
-            return;
+            return false;
         }
 
+        $first = !$view->hasPasses();
         $view->actions->issuePass($data->passHash);
 
-        // Zero-to-one and no other mint: the announcement says a code is standing, which the second
-        // one would say again to browsers already showing the field.
-        if (count($view->passHashes) === 1) {
+        if ($first) {
             $this->executor->announcePassIssued();
         }
+
+        return true;
     }
 
     /**
@@ -388,6 +661,232 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
     public function requestAdmit(string $passHash, string $sessionTokenHash): void
     {
         $this->executor->admitVerifier($sessionTokenHash);
+    }
+
+    /**
+     * @return ?Closure(?string, ?string): bool Original rule for the first-code or opening announcement
+     * @throws LogicException When an installed list lease has closed
+     */
+    public function captureWindowLockoutRule(): ?Closure
+    {
+        $window = $this->windowAccess;
+        return $window !== null && $this->isInstalledWindow($window) ? $window->captureLockoutRule() : null;
+    }
+
+    /**
+     * @param WorkerCircleWork $work Shared native allowance
+     * @param string $acceptKey Minted key of the waiting socket
+     * @param string $sessionHash Session resolved from the upgrade
+     * @param ?string $passHash Hash presented in this window
+     * @param Closure(): bool $isLive Whether the original upgrade is still waiting
+     * @param Closure(Closure(): ?bool): void $ready Releases the socket with a live verdict
+     * @return ?Closure(): void Cancellation wake for the original upgrade, or null without a native window
+     * @throws LogicException When an installed code list cannot be prepared
+     */
+    public function prepareWindowWelcome(
+        WorkerCircleWork $work, string $acceptKey, string $sessionHash, ?string $passHash, Closure $isLive, Closure $ready,
+    ): ?Closure {
+        $view = $this->runtimeView();
+        if ($work->transportLoop() === null || $view?->phase !== StateProtectedModeRuntime::PHASE_VERIFYING) {
+            return null;
+        }
+        $access = $this->installedWindowAccess($view, $work);
+        $current = fn (): bool => $this->isInstalledWindow($access);
+
+        return $work->startWindowWrite($this->walkWindowWelcome(
+            $access, $acceptKey, $sessionHash, $passHash, $current, $isLive, $ready,
+        ));
+    }
+
+    /**
+     * @internal Captures the local period when IPC first accepts the request, before any RT hold.
+     * @param ProtectedModePassSignalData $data Pass accepted on the original worker
+     * @param WorkerCircleWork $work Shared native allowance
+     * @return ?StandaloneWindowAccess Exact installed window, if the request describes one
+     */
+    public function captureWindowPass(ProtectedModePassSignalData $data, WorkerCircleWork $work): ?StandaloneWindowAccess
+    {
+        $view = $this->runtimeView();
+        if ($this->activeFreeze === null || $view?->phase !== StateProtectedModeRuntime::PHASE_VERIFYING
+            || $data->freezeId !== $this->activeFreeze->freezeId) {
+            return null;
+        }
+
+        try {
+            return $this->installedWindowAccess($view, $work);
+        } catch (LogicException $failure) {
+            Logger::error('Protected mode: failed to capture the local verifier window: ' . $failure->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * @param ?StandaloneWindowAccess $window Original window before the IPC waited for RT
+     * @param ProtectedModePassSignalData $data Exact pass request taken from the worker FIFO
+     * @param WorkerCircleWork $work Shared native allowance
+     * @param Closure(): bool $isLive Original worker request and its deadline
+     * @param Closure(DeliveryOutcome): void $finish Completes the original IPC request
+     * @return Closure(): void Cancellation wake for this pass request
+     */
+    public function queueWindowPass(
+        ?StandaloneWindowAccess $window, ProtectedModePassSignalData $data, WorkerCircleWork $work, Closure $isLive, Closure $finish,
+    ): Closure {
+        return $work->startWindowWrite($this->walkWindowPass($window, $data, $isLive, $finish));
+    }
+
+    /**
+     * @param ?StandaloneWindowAccess $window Exact window at worker ingress
+     * @param ProtectedModePassSignalData $data Exact pass request taken from the worker FIFO
+     * @param Closure(): bool $isLive Original worker request and its deadline
+     * @param Closure(DeliveryOutcome): void $finish Completes the original IPC request
+     * @return Generator<int, int|FreezeWindowWritePause> Paid steps through the local RT publication
+     */
+    private function walkWindowPass(
+        ?StandaloneWindowAccess $window, ProtectedModePassSignalData $data, Closure $isLive, Closure $finish,
+    ): Generator {
+        yield 0;
+        $outcome = DeliveryOutcome::Refused;
+        try {
+            $current = fn (): bool => $window !== null && $isLive() && $this->isInstalledWindow($window);
+            if ($current() && $this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'pass')) {
+                $count = yield from $this->writeWindowHash($window, true, $data->passHash, $current);
+                if ($count !== null || $current()) {
+                    $outcome = DeliveryOutcome::Done;
+                    if ($count === 1 && $current()) {
+                        $this->executor->announcePassIssued();
+                    }
+                }
+            }
+        } catch (Throwable $failure) {
+            Logger::error('Protected mode: failed to issue a local verifier code: ' . $failure->getMessage());
+        }
+        $finish($outcome);
+    }
+
+    /**
+     * @param StandaloneWindowAccess $window Original window and its prepared membership
+     * @param string $acceptKey Original accept key
+     * @param string $sessionHash Session resolved once at upgrade
+     * @param ?string $passHash Code presented for this window
+     * @param Closure(): bool $current Whether the same window is installed
+     * @param Closure(): bool $isLive Whether the exact socket still waits
+     * @param Closure(Closure(): ?bool): void $ready Releases the socket with a live verdict
+     * @return Generator<int, int|FreezeWindowWritePause> Paid membership, publication and verdict preparation
+     */
+    private function walkWindowWelcome(
+        StandaloneWindowAccess $window, string $acceptKey, string $sessionHash, ?string $passHash,
+        Closure $current, Closure $isLive, Closure $ready,
+    ): Generator {
+        yield strlen($sessionHash) + ($passHash === null ? 0 : strlen($passHash));
+        $mayWrite = static fn (): bool => $isLive() && $current();
+        try {
+            if ($mayWrite()) {
+                yield from $window->admissions->seedFor($mayWrite);
+                if ($passHash !== null) {
+                    yield from $window->passes->seedFor($mayWrite);
+                    if ($mayWrite() && $window->passes->contains($passHash)
+                        && (yield from $this->writeWindowHash($window, false, $sessionHash, $mayWrite)) !== null) {
+                        if (yield from $window->claimNotice($sessionHash, $current)) {
+                            $this->notifyNativeAdmission($window, $sessionHash, $current);
+                        }
+                    }
+                }
+                if ($mayWrite() && $window->locksOut($acceptKey, $sessionHash) === null) {
+                    yield from $window->prepareCircle($mayWrite);
+                }
+            }
+        } catch (Throwable $failure) {
+            Logger::error('Protected mode: failed to prepare a local verifier welcome: ' . $failure->getMessage());
+        }
+        $ready(static fn (): ?bool => $current() ? $window->locksOut($acceptKey, $sessionHash) : null);
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Window whose opening admits the operator and photographed circle
+     * @param WorkerCircleWork $work Shared allowance of the opening notice
+     * @param string $hash Session receiving the original personalized frame
+     * @param Closure(): bool $isCurrent Whether that window still owes its opening
+     * @return Generator<int, int, mixed, bool> First notice ownership, shared with the code admission path
+     * @throws LogicException When an installed list lease has closed
+     */
+    public function claimOpeningSessionNotice(ProtectedModeRuntime $view, WorkerCircleWork $work, string $hash, Closure $isCurrent): Generator
+    {
+        return yield from $this->installedWindowAccess($view, $work)->claimNotice($hash, $isCurrent);
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Local verification row
+     * @param WorkerCircleWork $work Owner of the current native preparation
+     * @return StandaloneWindowAccess Reusable index for the installed window
+     * @throws LogicException When an installed list lease has closed
+     */
+    private function installedWindowAccess(ProtectedModeRuntime $view, WorkerCircleWork $work): StandaloneWindowAccess
+    {
+        if ($this->windowAccess?->describes($view) !== true) {
+            $this->retireWindowAccess();
+            $this->windowAccess = new StandaloneWindowAccess($view, $work->deferRelease);
+            $this->windowWork = $work;
+        }
+
+        return $this->windowAccess;
+    }
+
+    /** Touches held writes only on the next paid step after the installed window ends. */
+    private function retireWindowAccess(): void
+    {
+        $this->windowAccess = null;
+        $this->windowWork?->wakeWindowWrites();
+        $this->windowWork = null;
+    }
+
+    /**
+     * @param StandaloneWindowAccess $window Exact window as captured for a deferred effect
+     * @return bool Whether that window still owns the installed row
+     * @throws LogicException When an installed list lease has closed
+     */
+    private function isInstalledWindow(StandaloneWindowAccess $window): bool
+    {
+        return $this->windowAccess === $window && Hilos::$cluster?->protectedMode() === $this && $window->describes($this->runtimeView());
+    }
+
+    /**
+     * @param StandaloneWindowAccess $window Original writer's index
+     * @param bool $passes Whether the hash is a code or an admitted session
+     * @param string $hash Validated local fact
+     * @param Closure(): bool $current Whether publication is still owed to this caller
+     * @return Generator<int, int|FreezeWindowWritePause, mixed, ?int> Paid append and the count after a new right
+     */
+    private function writeWindowHash(StandaloneWindowAccess $window, bool $passes, string $hash, Closure $current): Generator
+    {
+        $index = $passes ? $window->passes : $window->admissions;
+        yield from $index->seedFor($current);
+        if (!$current()) {
+            return null;
+        }
+        $writer = new stdClass();
+        try {
+            return yield from $index->install($window->view, $passes, $hash, $writer, $current, retainOnBackpressure: true);
+        } finally {
+            $index->cancelAppend($writer);
+        }
+    }
+
+    /**
+     * @param StandaloneWindowAccess $window Window that installed the new local right
+     * @param string $sessionHash Newly admitted session
+     * @param Closure(): bool $current Whether the installed right is from the same window
+     */
+    private function notifyNativeAdmission(StandaloneWindowAccess $window, string $sessionHash, Closure $current): void
+    {
+        $authority = new FreezeWindowSessionAuthority(
+            $current,
+            static fn (): bool => $window->admissions->contains($sessionHash),
+            static function (): void {},
+        );
+        $authority->local = $current;
+        $notice = new FreezeWindowSessionNotice();
+        $notice->authority = WeakReference::create($authority);
+        $this->executor->finishVerifying(new FreezeWindowNotification($current, $sessionHash, $notice));
     }
 
     /**
@@ -407,30 +906,128 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestCircle(ProtectedModeCircleSignalData $data): void
     {
-        if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'circle')) {
-            return;
+        $this->applyCircle($data);
+    }
+
+    /**
+     * @param ProtectedModeCircleSignalData $data Initiator identity and the circle photographed for it
+     * @return bool Whether the local handler accepted the contribution
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     */
+    private function applyCircle(ProtectedModeCircleSignalData $data): bool
+    {
+        $view = $this->circleReceiver($data->initiatorAgentType, $data->initiatorAgentIndex);
+        if ($view === null) {
+            return false;
+        }
+        $view->actions->admitCircle(
+            new VerifierCircleSnapshot($data->namedCount, $data->sessionTokenHashes),
+        );
+        $this->finishCircle($view);
+        return true;
+    }
+
+    /** @return ?ProtectedModeQuiesceData Current local freeze, even when its wire generation is null */
+    public function workerCircleGeneration(): ?ProtectedModeQuiesceData
+    {
+        return $this->activeFreeze;
+    }
+
+    /**
+     * @param WorkerCirclePhoto $photo Photograph checked on the original IPC
+     * @param RtRowValues $hashes Prepared segmented session list
+     * @param ?ProtectedModeQuiesceData $freeze Exact local freeze at the first IPC part
+     * @return Generator<int, RtWork, int, ?RtPreparedDraft> Preparation for the still-current receiver, if any
+     * @throws HilosException When the draft cannot be prepared
+     * @throws LogicException When an internal backing lease has closed
+     */
+    public function prepareWorkerCircle(WorkerCirclePhoto $photo, RtRowValues $hashes, ?ProtectedModeQuiesceData $freeze): Generator
+    {
+        $view = $this->workerCircleReceiver($photo, $freeze);
+
+        return $view === null ? null : yield from $view->actions->prepareCircleDraft($photo->circle->namedCount, $hashes);
+    }
+
+    /**
+     * @param WorkerCirclePhoto $photo Photograph checked on the initiator's IPC
+     * @param ?RtPreparedDraft $draft Prepared update of the current row, absent for an empty circle
+     * @param ?ProtectedModeQuiesceData $freeze Exact local freeze at the first IPC part
+     * @return ?DeliveryOutcome Local result, or null when the ordinary FIFO refused before publication
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws HilosException When the draft cannot be published
+     * @throws InvalidArgumentException When the queued RT-sync signal cannot be named
+     */
+    public function acceptWorkerCircle(
+        WorkerCirclePhoto $photo,
+        ?RtPreparedDraft $draft,
+        ?ProtectedModeQuiesceData $freeze,
+    ): ?DeliveryOutcome {
+        $view = $this->workerCircleReceiver($photo, $freeze);
+        if ($view === null || ($photo->circle->namedCount > 0 && $draft === null)) {
+            return DeliveryOutcome::Refused;
+        }
+
+        try {
+            $view->actions->admitPreparedCircle($photo->circle->namedCount, $draft);
+        } catch (RtWriteBackpressureException) {
+            return null;
+        }
+        $this->finishCircle($view);
+        return DeliveryOutcome::Done;
+    }
+
+    /**
+     * @param WorkerCirclePhoto $photo Identity and generation checked on the IPC
+     * @param ?ProtectedModeQuiesceData $freeze Exact local freeze at the first IPC part
+     * @return ?ProtectedModeRuntime Receiver of a contribution to that freeze, if it still accepts one
+     */
+    private function workerCircleReceiver(WorkerCirclePhoto $photo, ?ProtectedModeQuiesceData $freeze): ?ProtectedModeRuntime
+    {
+        if ($freeze === null || $freeze !== $this->activeFreeze || $photo->freezeId !== $freeze->freezeId) {
+            return null;
+        }
+        $view = $this->circleReceiver($photo->initiatorAgentType, $photo->initiatorAgentIndex);
+
+        return $view?->freezeId === $photo->freezeId ? $view : null;
+    }
+
+    /**
+     * @param string $agentType Declared initiator type
+     * @param ?int $agentIndex Declared instance, if any
+     * @return ?ProtectedModeRuntime Current row if this initiator can submit a photograph
+     */
+    private function circleReceiver(string $agentType, ?int $agentIndex): ?ProtectedModeRuntime
+    {
+        if (!$this->initiatorMayDrive($agentType, $agentIndex, 'circle')) {
+            return null;
         }
         $view = $this->runtimeView();
-        if ($data->freezeId !== null || $view === null || !in_array($view->phase, [
+        if ($view === null || !in_array($view->phase, [
             StateProtectedModeRuntime::PHASE_ACTIVE,
             StateProtectedModeRuntime::PHASE_VERIFYING,
         ], true)) {
             Logger::warning("Protected mode: dropping circle — the mode is '{$view?->phase}', not active or a direct window");
-            return;
+            return null;
         }
         if (
             $view->phase === StateProtectedModeRuntime::PHASE_VERIFYING
             && $view->entryMode !== StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW
         ) {
-            return;
+            return null;
         }
         if ($view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW && $this->directCircleReceived) {
-            return;
+            return null;
         }
 
-        $view->actions->admitCircle(
-            new VerifierCircleSnapshot($data->namedCount, $data->sessionTokenHashes),
-        );
+        return $view;
+    }
+
+    /** @param ProtectedModeRuntime $view Exact row that received the photograph */
+    private function finishCircle(ProtectedModeRuntime $view): void
+    {
         if ($view->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
             $this->directCircleReceived = true;
             $this->executor->finishVerifying();
@@ -451,30 +1048,42 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function requestRefreeze(ProtectedModeRefreezeSignalData $data): void
     {
+        $this->applyRefreeze($data);
+    }
+
+    /**
+     * @param ProtectedModeRefreezeSignalData $data Identity of the agent asking to close back
+     * @return bool Whether the local handler accepted the contribution
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
+     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     */
+    private function applyRefreeze(ProtectedModeRefreezeSignalData $data): bool
+    {
         if (!$this->initiatorMayDrive($data->initiatorAgentType, $data->initiatorAgentIndex, 'refreeze')) {
-            return;
+            return false;
         }
         if (!$this->phaseIs(StateProtectedModeRuntime::PHASE_VERIFYING, 'refreeze')) {
-            return;
+            return false;
         }
         if ($this->runtimeView()?->entryMode === StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW) {
             Logger::warning('Protected mode: dropping refreeze — a direct verification window cannot be frozen');
-            return;
+            return false;
         }
 
         // Both are already vouched for by the two guards above; the check is for the type system.
         $view = $this->runtimeView();
         if ($view === null || $this->activeFreeze === null) {
-            return;
+            return false;
         }
 
-        $reply = $this->readyReply;
-        $this->readyOwed = false;
-        $this->readyReply = null;
-        $reply?->refuse(DeliveryRefusalReason::FreezeCanceledByRefreeze);
-        $this->activeFreeze = $this->activeFreeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash)
-            ->withFreezeAttemptId(null);
-        $this->executor->enterActivating($this->activeFreeze, $view->initiatorAcceptKey);
+        $this->queueRosterStop(
+            $this->activeFreeze->withInitiatorSessionTokenHash($view->initiatorSessionTokenHash)->withFreezeAttemptId(null),
+            $view->initiatorAcceptKey,
+            false,
+        );
+
+        return true;
     }
 
     /**
@@ -484,8 +1093,8 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      * Every walk that enters the freeze sits on activating - the first entry, a repeat from the
      * verification window (HIL-1057) and the close back from it (HIL-1128) - and each writes active
      * at its end. Only an entry owes the initiator a ready; the close is answered by the row reaching
-     * active. A walk that a lift overtook never gets here at all
-     * ({@see ProtectedModeAgentFreezer::resumeAgentsForProtectedMode()}).
+     * active. An accepted disable owns the transition while its draft is prepared or waits for RT
+     * capacity. Its lift then resumes the agents stopped by this walk.
      *
      * @throws RtActionsCollectionNameNullException When collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
@@ -493,30 +1102,37 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      */
     public function onRosterStopped(): void
     {
-        $freeze = $this->activeFreeze;
-        if ($freeze === null || $this->runtimeView()?->phase !== StateProtectedModeRuntime::PHASE_ACTIVATING) {
+        if ($this->activeFreeze === null || $this->runtimeView()?->phase !== StateProtectedModeRuntime::PHASE_ACTIVATING) {
+            return;
+        }
+        $this->rosterStopped = true;
+        if ($this->freezeWriteDisabling) {
             return;
         }
 
-        $reply = $this->readyReply;
-        try {
-            $this->executor->enterActive();
-        } catch (Throwable $failure) {
-            if ($this->activeFreeze === $freeze && $this->readyReply === $reply) {
-                $this->readyOwed = false;
-                $this->readyReply = null;
-                // The physical stop already ran. Its completion will not be called again.
-                $reply?->unknown();
-            }
-            throw $failure;
-        }
-
-        if ($this->activeFreeze !== $freeze || !$this->readyOwed || $this->readyReply !== $reply) {
-            return;
-        }
-        $this->readyOwed = false;
-        $this->readyReply = null;
-        $this->answerReady($reply, StateProtectedModeRuntime::PHASE_ACTIVE);
+        $this->queueFreezeWrite(
+            static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareActive(),
+            function (?PreparedFreezeWrite $prepared): void {
+                try {
+                    $this->executor->enterActive($prepared);
+                } catch (RtWriteBackpressureException $failure) {
+                    throw $failure;
+                } catch (Throwable $failure) {
+                    $reply = $this->readyReply;
+                    $this->readyReply = null;
+                    $this->readyOwed = false;
+                    $reply?->unknown();
+                    throw $failure;
+                }
+                $this->rosterStopped = false;
+                if ($this->readyOwed) {
+                    $reply = $this->readyReply;
+                    $this->readyReply = null;
+                    $this->readyOwed = false;
+                    $this->answerReady($reply, StateProtectedModeRuntime::PHASE_ACTIVE);
+                }
+            },
+        );
     }
 
     /**
@@ -561,12 +1177,14 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
      * @param ProtectedModeQuiesceData $freeze Freeze this node is holding
      * @param ProtectedModeEnableSignalData $data Initiator identity and the operation the enable names
      * @param ?PeerRequestReply $reply Exact originating IPC reply
+     * @param ?int $deadlineAtMs Deadline before another stop can start
      * @throws PeerTransportException When the ready reply declares an invalid delivery class
      */
     private function answerFreezeAlreadyHeld(
         ProtectedModeQuiesceData $freeze,
         ProtectedModeEnableSignalData $data,
         ?PeerRequestReply $reply,
+        ?int $deadlineAtMs,
     ): void {
         $view = $this->runtimeView();
         if ($view === null) {
@@ -602,6 +1220,8 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
             return;
         }
 
+        // The worker matches typed recipients to their own attempt after the ordered RT read.
+        // The legacy hook can use the standing full round without changing its attempt.
         if ($view->phase === StateProtectedModeRuntime::PHASE_ACTIVE) {
             if ($data->operation !== $freeze->operation) {
                 Logger::warning(
@@ -620,16 +1240,200 @@ final class StandaloneProtectedMode implements ProtectedModeSwitch
                     . "'{$freeze->operation}' freeze — the stub keeps naming the operation it was entered for"
                 );
             }
-            $this->readyOwed = true;
-            $this->readyReply = $reply;
-            $this->activeFreeze = $freeze->withInitiatorSessionTokenHash($data->initiatorSessionTokenHash)
-                ->withFreezeAttemptId($data->freezeAttemptId);
-            $this->executor->enterActivating($this->activeFreeze, $data->initiatorAcceptKey);
+            $this->queueRosterStop(
+                $freeze->withInitiatorSessionTokenHash($data->initiatorSessionTokenHash)->withFreezeAttemptId($data->freezeAttemptId),
+                $data->initiatorAcceptKey,
+                true,
+                $reply,
+                $deadlineAtMs,
+            );
             return;
         }
 
         Logger::warning("Protected mode: dropping enable — a '{$freeze->operation}' freeze is already in flight");
         $this->deliverRefusal($data, ProtectedModeRefusalCopy::ANOTHER_OPERATION, $reply);
+    }
+
+    /**
+     * @param ProtectedModeQuiesceData $freeze Descriptor authorized by the current operator
+     * @param ?string $key Local initiating connection, if carried into this freeze
+     * @param bool $readyOwed Whether this stop owes an initiator ready
+     * @param ?PeerRequestReply $reply Original response for a new enable
+     * @param ?int $deadlineAtMs Deadline before this stop's first write
+     */
+    private function queueRosterStop(
+        ProtectedModeQuiesceData $freeze, ?string $key, bool $readyOwed, ?PeerRequestReply $reply = null, ?int $deadlineAtMs = null,
+    ): void {
+        $this->queueFreezeWrite(
+            static fn (ProtectedModeRuntime $row): Generator => $row->actions->prepareFreezeActivation($freeze, $key),
+            function (?PreparedFreezeWrite $prepared) use ($freeze, $key, $readyOwed, $reply): void {
+                $previous = $this->activeFreeze;
+                $previousReady = $this->readyOwed;
+                $this->readyOwed = $readyOwed;
+                $this->activeFreeze = $freeze;
+                try {
+                    $this->executor->enterActivating($freeze, $key, $prepared);
+                } catch (RtWriteBackpressureException $failure) {
+                    $this->activeFreeze = $previous;
+                    $this->readyOwed = $previousReady;
+                    throw $failure;
+                }
+                $this->readyReply = $reply;
+                $this->retireWindowAccess();
+            },
+            onRejected: static fn () => $reply?->refuse(DeliveryRefusalReason::FreezeConflict),
+            isExpired: static fn (): bool => self::requestExpired($deadlineAtMs, $reply),
+            reply: $reply,
+        );
+    }
+
+    /**
+     * @param Closure(ProtectedModeRuntime): Generator<int, RtWork, int, ?RtPreparedDraft> $prepare Original item action
+     * @param Closure(?PreparedFreezeWrite): void $apply Transition and its dependent effects
+     * @param bool $disabling Whether the transition takes precedence over completing the stop
+     * @param ?Closure(): void $onRejected Original response when this transition loses its basis
+     * @param ?Closure(): bool $isExpired Whether this transition has run out of time
+     * @param ?PeerRequestReply $reply Original response, also used to settle expiry
+     * @param ?EventLoopTimer $timer Timer bound to this transition's own work
+     * @param ?Closure(): bool $current Receives the native cursor's ownership check for its timer
+     * @return ?Closure(): void Exact wake while a native cursor may wait for RT
+     */
+    private function queueFreezeWrite(
+        Closure $prepare,
+        Closure $apply,
+        bool $disabling = false,
+        ?Closure $onRejected = null,
+        ?Closure $isExpired = null,
+        ?PeerRequestReply $reply = null,
+        ?EventLoopTimer $timer = null,
+        ?Closure &$current = null,
+    ): ?Closure {
+        $isExpired ??= static fn (): bool => false;
+        if ($this->freezeWork?->transportLoop() === null || !$this->executor instanceof DaemonProtectedModeExecutor) {
+            $timer?->close();
+            if ($isExpired()) {
+                if ($this->runtimeView()?->phase === StateProtectedModeRuntime::PHASE_INACTIVE && $this->readyReply === $reply) {
+                    $this->activeFreeze = null;
+                    $this->readyReply = null;
+                    $this->readyOwed = false;
+                }
+                $reply?->expired();
+                return null;
+            }
+            $apply(null);
+            return null;
+        }
+        $view = $this->runtimeView();
+        if ($view === null) {
+            $timer?->close();
+            $onRejected?->__invoke();
+            return null;
+        }
+        $attempt = new stdClass();
+        $this->freezeWriteAttempt = $attempt;
+        $this->freezeWriteDisabling = $disabling;
+        $this->wakeFreezeWrite?->__invoke();
+        $basis = $view->freezeGenerationBasis();
+        $phase = $view->phase;
+        $freeze = $this->activeFreeze;
+        $current = function () use ($attempt, $basis, $phase, $freeze): bool {
+            $view = $this->runtimeView();
+            return $this->freezeWriteAttempt === $attempt && $this->activeFreeze === $freeze
+                && Hilos::$cluster?->protectedMode() === $this && $view?->phase === $phase && $view->freezeGenerationBasis() === $basis;
+        };
+        $wake = $this->freezeWork->startWindowWrite(
+            $this->walkFreezeWrite($view, $attempt, $current, $prepare, $apply, $onRejected, $isExpired, $reply, $timer),
+        );
+        $this->wakeFreezeWrite = $wake;
+
+        return $wake;
+    }
+
+    /**
+     * @param ProtectedModeRuntime $view Exact mounted row at request
+     * @param object $attempt Identity of this local transition
+     * @param Closure(): bool $current Whether the request still owns its operation, generation and phase
+     * @param Closure(ProtectedModeRuntime): Generator<int, RtWork, int, ?RtPreparedDraft> $prepare Scoped RT action
+     * @param Closure(?PreparedFreezeWrite): void $apply Same transition and its dependent effects
+     * @param ?Closure(): void $onRejected Original response when this transition loses its basis
+     * @param Closure(): bool $isExpired Whether this transition has run out of time
+     * @param ?PeerRequestReply $reply Original response, also used to settle expiry
+     * @param ?EventLoopTimer $timer Timer waking this exact unstarted release
+     * @return Generator<int, int|FreezeWindowWritePause> Work on the local owner's native share
+     */
+    private function walkFreezeWrite(
+        ProtectedModeRuntime $view,
+        object $attempt,
+        Closure $current,
+        Closure $prepare,
+        Closure $apply,
+        ?Closure $onRejected,
+        Closure $isExpired,
+        ?PeerRequestReply $reply,
+        ?EventLoopTimer $timer,
+    ): Generator {
+        $applied = false;
+        $expired = false;
+        $entering = $view->phase === StateProtectedModeRuntime::PHASE_INACTIVE;
+        yield 0;
+        try {
+            while ($current() && !($expired = $isExpired())) {
+                $work = DaemonProtectedModeExecutor::prepareFreezeWrite($prepare($view));
+                while ($work->valid()) {
+                    yield $work->current();
+                    if (!$current() || ($expired = $isExpired())) {
+                        return;
+                    }
+                    $work->next();
+                }
+                $prepared = $work->getReturn();
+                while ($prepared?->isCurrent($view)) {
+                    yield 0;
+                    if (!$current() || ($expired = $isExpired())) {
+                        return;
+                    }
+                    if (!$prepared->isCurrent($view)) {
+                        break;
+                    }
+                    try {
+                        $apply($prepared);
+                        $applied = true;
+                        return;
+                    } catch (RtWriteBackpressureException) {
+                        yield FreezeWindowWritePause::RtCapacity;
+                    }
+                }
+            }
+        } finally {
+            $timer?->close();
+            if ($this->freezeWriteAttempt === $attempt) {
+                $continueStop = !$applied && $this->freezeWriteDisabling && $this->rosterStopped && $current();
+                $this->freezeWriteAttempt = null;
+                $this->freezeWriteDisabling = false;
+                $this->wakeFreezeWrite = null;
+                if ($entering && $view->phase === StateProtectedModeRuntime::PHASE_INACTIVE) {
+                    $this->activeFreeze = null;
+                    if ($expired) {
+                        $this->readyReply = null;
+                        $this->readyOwed = false;
+                    } else {
+                        $this->cancelReady(DeliveryRefusalReason::FreezeConflict);
+                    }
+                }
+                if ($continueStop) {
+                    try {
+                        $this->onRosterStopped();
+                    } catch (Throwable $failure) {
+                        Logger::warning("Protected mode: the stopped roster's active write could not resume: {$failure->getMessage()}");
+                    }
+                }
+            }
+            if ($expired) {
+                $reply?->expired();
+            } elseif (!$applied) {
+                $onRejected?->__invoke();
+            }
+        }
     }
 
     /**

@@ -184,6 +184,27 @@ final class RtRowValues
     }
 
     /**
+     * @internal Reads a small identity without materializing an arbitrarily long text value.
+     * @param int $maxBytes Maximum useful identity bytes
+     * @return ?string Exact bounded text, or null when the lease or text is unsuitable
+     */
+    public function shortText(int $maxBytes): ?string
+    {
+        if ($this->closed || $this->root->kind !== RtRowKind::Text) {
+            return null;
+        }
+        $text = '';
+        for ($leaf = $this->root->first; $leaf !== null; $leaf = $leaf->next) {
+            if ($leaf->payloadBytes > $maxBytes - strlen($text)) {
+                return null;
+            }
+            $text .= $leaf->scalar;
+        }
+
+        return $text;
+    }
+
+    /**
      * Explicit application materialization; replication uses reader() instead.
      *
      * @return mixed Native value

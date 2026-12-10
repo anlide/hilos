@@ -11,14 +11,17 @@ use WeakMap;
 /** Pays for the storage of a freeze value after the last reader releases it. */
 final class FreezePayloadRetirement
 {
-    /** @var ?WeakMap<object, WeakMap<Closure(Generator<int, void>): void, bool>> Live process-local owners in registration order */
+    /** A cursor can always earn one reservation even when it shares the dispatch. */
+    public const int BYTES_PER_STEP = 4096;
+
+    /** @var ?WeakMap<object, WeakMap<Closure(Generator<int, ?int>): void, bool>> Live process-local owners in registration order */
     private static ?WeakMap $owners = null;
 
-    /** @var ?WeakMap<Closure(Generator<int, void>): void, true> Registrations without an owning budget */
+    /** @var ?WeakMap<Closure(Generator<int, ?int>): void, true> Registrations without an owning budget */
     private static ?WeakMap $unavailableOwners = null;
 
     /**
-     * @param Closure(Generator<int, void>): void $owner Existing receiver for freeze storage
+     * @param Closure(Generator<int, ?int>): void $owner Existing receiver for freeze storage
      * @param bool $available Whether it can continue accepted work now or on an ordinary rebind
      */
     public static function setOwnerAvailable(Closure $owner, bool $available): void
@@ -32,7 +35,7 @@ final class FreezePayloadRetirement
     }
 
     /**
-     * @param Closure(Generator<int, void>): void $owner Registered retirement receiver
+     * @param Closure(Generator<int, ?int>): void $owner Registered retirement receiver
      * @return bool Whether the receiver still owns a budget for retirement
      */
     public static function isOwnerAvailable(Closure $owner): bool
@@ -42,7 +45,7 @@ final class FreezePayloadRetirement
 
     /**
      * @param object $value Freeze data with exclusively owned component arrays
-     * @param Closure(Generator<int, void>): void $owner Callback retained by the live owner
+     * @param Closure(Generator<int, ?int>): void $owner Callback retained by the live owner
      * @param bool $prefer Whether this owner is relinquishing a diagnostic proof
      */
     public static function bind(object $value, Closure $owner, bool $prefer = false): void
@@ -54,7 +57,7 @@ final class FreezePayloadRetirement
 
     /**
      * @param object $value Freeze data with exclusively owned component arrays
-     * @return ?Closure(Generator<int, void>): void Last proof's owner, or the first live ordinary owner
+     * @return ?Closure(Generator<int, ?int>): void Last proof's owner, or the first live ordinary owner
      */
     public static function owner(object $value): ?Closure
     {
@@ -73,13 +76,24 @@ final class FreezePayloadRetirement
 
     /**
      * @param object $value Value whose last reader left
-     * @param array<array-key, scalar> ...$fields Independent component arrays owned by this value
+     * @param array<array-key, mixed> ...$fields Independent component arrays owned by this value
      */
     public static function release(object $value, array ...$fields): void
     {
         $owner = self::owner($value);
         if ($owner !== null && array_any($fields, static fn (array $field): bool => $field !== [])) {
             $owner(self::walk($fields));
+        }
+    }
+
+    /**
+     * @param object $value Last reader of a scalar field
+     * @param ?string $text Scalar whose storage needs a separate cursor only beyond one portion
+     */
+    public static function releaseLongText(object $value, ?string $text): void
+    {
+        if ($text !== null && strlen($text) > self::BYTES_PER_STEP) {
+            self::release($value, [$text]);
         }
     }
 
@@ -99,16 +113,45 @@ final class FreezePayloadRetirement
     }
 
     /**
-     * @param list<array<array-key, scalar>> $fields Arrays handed over by the departing value
-     * @return Generator<int, void> One array entry per step after the destructor has returned
+     * @param int $bytes Logical byte cost of the next item
+     * @return Generator<int, int> One reservation per portion, even for an item with no payload bytes
+     */
+    public static function portions(int $bytes): Generator
+    {
+        do {
+            $portion = min(self::BYTES_PER_STEP, $bytes);
+            yield $portion;
+            $bytes -= $portion;
+        } while ($bytes > 0);
+    }
+
+    /**
+     * @param list<array<array-key, mixed>> $fields Arrays handed over by the departing value
+     * @return Generator<int, int> Pay for each array entry before releasing it
      */
     private static function walk(array $fields): Generator
     {
-        yield;
+        yield 0;
         while (($field = array_pop($fields)) !== null) {
             while ($field !== []) {
+                $key = array_key_last($field);
+                $value = $field[$key];
+                $bytes = match (true) {
+                    is_string($value) => strlen($value),
+                    $value instanceof FreezeScannedText => strlen($value->value),
+                    $value instanceof FreezeWindowAdmission => strlen($value->passHash) + strlen($value->sessionTokenHash),
+                    $value instanceof FreezeProgressSeen => strlen($value->nodeId) + strlen($value->start),
+                    default => 0,
+                };
+                foreach (self::portions($bytes + (is_string($key) ? strlen($key) : 0)) as $portion) {
+                    yield $portion;
+                }
                 array_pop($field);
-                yield;
+                if (is_array($value) && $value !== []) {
+                    $fields[] = $field;
+                    $field = $value;
+                }
+                unset($value);
             }
         }
     }

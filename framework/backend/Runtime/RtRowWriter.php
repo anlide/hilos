@@ -141,6 +141,7 @@ final class RtRowWriter
         $value->attach($this->arena, $entry, false);
         ++$entry->references;
         $this->appendPage($entry);
+        ++$this->root->entryCount;
         $this->arena->grow($this->root, $entry->logicalBytes);
     }
 

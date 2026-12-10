@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Server;
 
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Closure;
 use Generator;
 use Hilos\Core\Daemon\BrowserDeliveryTarget;
@@ -254,8 +255,10 @@ abstract class WebSocketServer extends AbstractServer
         ?string $sessionTokenHash = null,
         ?Generator $preparation = null,
     ): LocalClientSignalBatch {
+        $session = $sessionTokenHash !== null && strlen($sessionTokenHash) <= ProtectedModeRuntime::BROWSER_SESSION_HASH_LENGTH
+            ? ($this->sessionClients[$sessionTokenHash] ?? null) : null;
         $slots = $sessionTokenHash === null ? ($this->keyedClients ?? new SignalHoldIndex())->candidates()
-            : ($this->sessionClients[$sessionTokenHash] ?? new SignalHoldIndex())->candidates();
+            : ($session ?? new SignalHoldIndex())->candidates();
         $server = WeakReference::create($this);
         $keyCutoff = $this->clientKeySequence;
         return new LocalClientSignalBatch($name, $data, $slots,
@@ -446,7 +449,7 @@ abstract class WebSocketServer extends AbstractServer
      */
     private function sessionClientSlots(string $sessionTokenHash, ?int $tail): Generator
     {
-        if ($tail === null) {
+        if ($tail === null || strlen($sessionTokenHash) > ProtectedModeRuntime::BROWSER_SESSION_HASH_LENGTH) {
             return;
         }
         $after = null;

@@ -24,6 +24,7 @@ use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerVoteReplyDTO;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\EventLoop\ReadyWork;
 use ReflectionMethod;
 use ReflectionProperty;
 use Hilos\Cluster\Exception\PeerTransportException;
@@ -856,10 +857,30 @@ final class PeerServerMembershipTest extends TestCase
         $this->assertCount(1, array_filter($frames, static fn(PeerDTO $frame): bool => $frame instanceof PeerHeartbeatDTO));
         $this->assertTrue($server->isReadyToShutdown());
         $this->closeLink($server, $link);
+        $this->assertFalse($this->nativeLoop->hasReadyWork(), 'closing the route during shutdown must not wake diagnostics');
         $server->stop();
         $this->assertNull($timer->getDeadline());
         $this->assertFalse($coordinator->hasReadyWork());
         $this->assertNull(new ReflectionProperty($server, 'dialLoop')->getValue($server));
+        $this->assertFalse($this->nativeLoop->hasReadyWork());
+    }
+
+    /** Direct stop closes the diagnostic handle even while its ticket is pending. */
+    public function testStopRetiresQueuedNodeReportWakeWithoutPreparation(): void
+    {
+        $server = $this->makeServer();
+        $this->nativeLoop = new EventLoop();
+        $this->nativeServers[] = $server;
+        $server->attachEventLoop($this->nativeLoop);
+
+        $wake = new ReflectionProperty($server, 'nodeReportWake')->getValue($server);
+        $this->assertInstanceOf(ReadyWork::class, $wake);
+        $wake->markReady();
+        $this->assertTrue($this->nativeLoop->hasReadyWork());
+
+        $server->stop();
+
+        $this->assertTrue($wake->isClosed());
         $this->assertFalse($this->nativeLoop->hasReadyWork());
     }
 

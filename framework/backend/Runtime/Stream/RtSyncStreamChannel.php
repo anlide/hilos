@@ -12,6 +12,8 @@ use Hilos\Core\Daemon\RtStalenessBacking;
 use Hilos\Core\Daemon\RtStalenessRead;
 use Closure;
 use Generator;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Sync\DTO\RtSyncSignalDataInterface;
@@ -129,11 +131,7 @@ final class RtSyncStreamChannel
     public const int WINDOW_OPERATIONS = 64;
     /** @var int Operations taken but not begun, beyond which the channel has no room for more */
     public const int OUTBOX_OPERATIONS = 128;
-    /**
-     * @var int Positions behind the expected one whose closing answer the receiving direction remembers for a
-     *      repeat: the sender's window, as every position a sender still waits for lies within it of the last
-     *      one it wrote, however many changes of writer lost its answer
-     */
+    /** Positions the receiving direction remembers for repeats from the sender's window. */
     private const int CLOSED_POSITIONS = self::WINDOW_OPERATIONS;
 
     /** @var int A single detached thaw-ledger visit under process retirement */
@@ -181,10 +179,21 @@ final class RtSyncStreamChannel
     /** Revision of the operation the encoder cuts: the position its parts, or the skip in its place, go out under */
     private int $sendingRevision = 0;
     /**
-     * @var SplQueue<array{0: int, 1: Closure, 2?: ?Closure(): bool, 3?: bool}> Host writes still waiting in turn order.
-     *      Prepared freezes have an admission predicate, and worker notices may spend the outgoing budget.
+     * @var SplQueue<array{0: int, 1: Closure, 2?: ?Closure(): bool, 3?: bool, 4?: SplQueue<array{Closure(): void, ?Closure(): void}>}>
+     *      Ordinary host writes in turn order, including the physical boundary of a peer continuation.
      */
     private SplQueue $behind;
+    /** Number of ordinary host writes already taken, used to merge the two queues at release. */
+    private int $behindTaken = 0;
+    /** Peer continuations still behind a physical boundary in $behind. */
+    private int $waitingPeerFollowers = 0;
+    /** @var ?SplQueue<SplQueue<array{Closure(): void, ?Closure(): void}>> Logical continuations past their physical boundary */
+    private ?SplQueue $readyPeerFollowers = null;
+    /** @var ?SplQueue<RtWindowTurn> Reassessments and publications ordered by RT revision and preceding ordinary writes */
+    private ?SplQueue $windowTurns = null;
+    private ?ReadyWork $windowTurnWake = null;
+    private ?EventLoop $windowTurnLoop = null;
+    private ?int $windowTurnBlockedAt = null;
     private int $sentPart = -1;
     private bool $awaitingNext = false;
     /** Refused worker freeze notices owed before the current snapshot can send another part. */
@@ -497,6 +506,44 @@ final class RtSyncStreamChannel
     }
 
     /**
+     * Records the peer publication in the same FIFO, opening it immediately on an idle stream.
+     *
+     * @param object $owner Exact turn receipt kept by the peer cursor
+     * @param Closure(): bool $ready Whether the visit can release or open the turn
+     * @param Closure(): bool $write Visits the turn after the preceding writes
+     */
+    public function reservePeerFreezeTurn(object $owner, Closure $ready, Closure $write): void
+    {
+        $idle = !$this->emitting && !$this->hasBehindWrites() && !$this->hasPeerFreezeFollowers()
+            && $this->encoder === null && $this->outbox->isEmpty();
+        ($this->windowTurns ??= new SplQueue())->enqueue(new RtWindowTurn(
+            $this->revision, $this->behindTaken + $this->behind->count(), $write, $ready, 0, $owner,
+        ));
+        if ($idle) {
+            $write();
+        }
+    }
+
+    /**
+     * @param object $owner Exact peer turn whose final part took a position
+     * @param ?SplQueue<array{Closure(): void, ?Closure(): void}> $followers Logical work tied to this exact publication
+     * @throws LogicException When a segmented lease closed or a work protocol broke
+     * @throws InvalidFormatException When an RT preparation cannot be packed
+     * @throws InvalidArgumentException Never: a fresh allowance is valid
+     */
+    public function releasePeerFreezeTurn(object $owner, ?SplQueue $followers = null): void
+    {
+        if ($this->firstWindowTurn()?->peerOwner === $owner) {
+            $this->windowTurns->dequeue();
+            if ($followers !== null && !$followers->isEmpty()) {
+                $this->readyPeerFreezeFollowers($followers);
+            } elseif ($this->hasBehindWrites() || $this->hasWritableFrame()) {
+                $this->wakeUp();
+            }
+        }
+    }
+
+    /**
      * The ordinary worker notice takes its turn before preparation yields. Incoming parts and
      * answers can still advance. The outgoing encoder waits for the bounded metadata visits.
      *
@@ -555,19 +602,24 @@ final class RtSyncStreamChannel
         }
     }
 
-    /** Ends outgoing work on the original worker link and transfers its cuts and positions to the process. */
-    public function retireWorkerOutgoing(): void
+    /**
+     * Ends outgoing work on the original worker link and transfers its cuts and positions to the process.
+     *
+     * @param ?Closure(Generator<int, int>): void $retireWindows Owner of the original window turns
+     */
+    public function retireWorkerOutgoing(?Closure $retireWindows = null): void
     {
         if ($this->workerOutgoingRetired) {
             return;
         }
         $this->workerOutgoingRetired = true;
         $this->replicaFreezePreparation = null;
-        $this->cancelFreezePreparations();
+        $discard = $this->takeUnsentWrites($retireWindows);
         RtNativeRetirement::retireQueue($this->outbox);
         $this->outbox = new SplQueue();
-        RtNativeRetirement::retireQueue($this->behind);
-        $this->behind = new SplQueue();
+        if ($discard !== null) {
+            RtNativeRetirement::schedule($discard);
+        }
         RtNativeRetirement::retireQueue($this->answerWaits);
         $this->answerWaits = new SplQueue();
         RtNativeRetirement::detach($this->unstartedSnapshots);
@@ -729,12 +781,96 @@ final class RtSyncStreamChannel
             }
             $this->observeReplicaFreezePreparation();
         }
-        if ($this->emitting || (!$budgeted && $this->behind->isEmpty() && $this->encoder === null && $this->outbox->isEmpty())) {
+        if ($this->emitting || (!$budgeted && !$this->hasBehindWrites() && $this->encoder === null && $this->outbox->isEmpty())) {
             $write();
 
             return;
         }
         $this->behind->enqueue($budgeted ? [$this->revision, $write, null, true] : [$this->revision, $write]);
+    }
+
+    /**
+     * @internal
+     * @param SplQueue<array{Closure(): void, ?Closure(): void}> $followers Logical writes anchored at this physical position
+     */
+    public function writePeerFreezeFollower(SplQueue $followers): void
+    {
+        if (!$this->closed) {
+            ++$this->waitingPeerFollowers;
+            $this->behind->enqueue([$this->revision, function () use ($followers): void {
+                --$this->waitingPeerFollowers;
+                ($this->readyPeerFollowers ??= new SplQueue())->enqueue($followers);
+            }, null, false, $followers]);
+        }
+    }
+
+    /**
+     * @internal
+     * @param SplQueue<array{Closure(): void, ?Closure(): void}> $followers Writes whose own predecessor has finished
+     * @throws LogicException When a segmented lease closed or a work protocol broke
+     * @throws InvalidFormatException When an RT preparation cannot be packed
+     * @throws InvalidArgumentException Never: a fresh allowance is valid
+     */
+    public function readyPeerFreezeFollowers(SplQueue $followers): void
+    {
+        if (!$this->closed) {
+            ($this->readyPeerFollowers ??= new SplQueue())->enqueue($followers);
+            $this->wakeUp();
+        }
+    }
+
+    /** @return bool Whether a peer continuation still awaits or is taking admission */
+    public function hasPeerFreezeFollowers(): bool
+    {
+        return $this->waitingPeerFollowers > 0 || $this->readyPeerFollowers?->isEmpty() === false;
+    }
+
+    /**
+     * Keeps a window reassessment at its original RT revision until the shared freeze allowance can release it.
+     *
+     * @param Closure(): void $write Check exact authority and release the turn
+     * @param EventLoop $loop Master dispatch owning this link
+     * @param Closure(): bool $reserve Reserve the complete physical step before checking authority
+     * @param int $bytes Wire bytes held until the turn is written or retired
+     */
+    public function writeWindowInTurn(Closure $write, EventLoop $loop, Closure $reserve, int $bytes): void
+    {
+        if ($this->closed || $this->workerOutgoingRetired) {
+            return;
+        }
+        $this->observeReplicaFreezePreparation();
+        $reservation = fn (): bool => $this->reserveWindowTurn($loop, $reserve);
+        if (!$this->hasBehindWrites() && $this->encoder === null && $this->outbox->isEmpty() && $reservation()) {
+            $write();
+            return;
+        }
+        ($this->windowTurns ??= new SplQueue())->enqueue(new RtWindowTurn(
+            $this->revision, $this->behindTaken + $this->behind->count(), $write, $reservation, $bytes,
+        ));
+    }
+
+    /**
+     * @param EventLoop $loop Exact master dispatch owning the pending turn
+     * @param Closure(): bool $reserve Reservation of the pending turn
+     * @return bool Whether the turn can proceed in this dispatch
+     */
+    private function reserveWindowTurn(EventLoop $loop, Closure $reserve): bool
+    {
+        if ($this->windowTurnLoop === $loop && $this->windowTurnBlockedAt === $loop->dispatchNumber()) {
+            return false;
+        }
+        if ($reserve()) {
+            return true;
+        }
+        if ($this->windowTurnLoop !== $loop || $this->windowTurnWake?->isClosed() !== false) {
+            $this->windowTurnWake?->close();
+            $channel = WeakReference::create($this);
+            $this->windowTurnWake = $loop->createReadyWork(static fn () => $channel->get()?->wakeUp());
+            $this->windowTurnLoop = $loop;
+        }
+        $this->windowTurnBlockedAt = $loop->dispatchNumber();
+        $this->windowTurnWake->markReady();
+        return false;
     }
 
     /**
@@ -746,8 +882,13 @@ final class RtSyncStreamChannel
     public function releaseWaiting(): void
     {
         $this->cancelFreezePreparations();
-        while (!$this->behind->isEmpty()) {
+        while ($this->hasBehindWrites()) {
+            if ($this->firstWindowTurn() !== null) {
+                $this->windowTurns->dequeue();
+                continue;
+            }
             $entry = $this->behind->dequeue();
+            ++$this->behindTaken;
             if (!isset($entry[2])) {
                 $entry[1]();
             }
@@ -760,20 +901,84 @@ final class RtSyncStreamChannel
      * calls this before anything can pump the channel again, and discards what it took in portions.
      *
      * @internal
+     * @param ?Closure(Generator<int, int>): void $retireWindows Optional owner of the finished channel's freeze turns
      * @return ?Closure(): bool Discards one unsent host write per call until empty
      */
-    public function takeUnsentWrites(): ?Closure
+    public function takeUnsentWrites(?Closure $retireWindows = null): ?Closure
     {
         $this->cancelFreezePreparations();
-        if ($this->behind->isEmpty()) {
+        $this->waitingPeerFollowers = 0;
+        $ready = $this->readyPeerFollowers;
+        $this->readyPeerFollowers = null;
+        if (!$this->hasBehindWrites() && ($ready?->isEmpty() ?? true)) {
             return null;
         }
         $writes = $this->behind;
+        $taken = $this->behindTaken;
+        $windows = $this->windowTurns;
         $this->behind = new SplQueue();
-        return static function () use ($writes): bool {
-            $writes->dequeue();
-            return !$writes->isEmpty();
+        $this->behindTaken = 0;
+        $this->windowTurns = null;
+        if ($retireWindows !== null && $windows !== null && !$windows->isEmpty()) {
+            $retireWindows(self::releaseWindowTurns($windows));
+            $windows = null;
+        }
+        if ($writes->isEmpty() && ($windows?->isEmpty() ?? true) && ($ready?->isEmpty() ?? true)) {
+            return null;
+        }
+        return static function () use ($writes, $windows, $ready, &$taken): bool {
+            $unwritten = null;
+            if ($ready !== null && !$ready->isEmpty()) {
+                $followers = $ready->bottom();
+                if (!$followers->isEmpty()) {
+                    [, $unwritten] = $followers->dequeue();
+                }
+                if ($followers->isEmpty()) {
+                    $ready->dequeue();
+                }
+            } elseif ($windows !== null && !$windows->isEmpty() && $windows->bottom()->afterWrites <= $taken) {
+                $windows->dequeue();
+            } else {
+                $followers = $writes->bottom()[4] ?? null;
+                if ($followers !== null && !$followers->isEmpty()) {
+                    [, $unwritten] = $followers->dequeue();
+                }
+                if ($followers?->isEmpty() ?? true) {
+                    $writes->dequeue();
+                    ++$taken;
+                }
+            }
+            $unwritten?->__invoke();
+            return !$writes->isEmpty() || $windows?->isEmpty() === false || $ready?->isEmpty() === false;
         };
+    }
+
+    /**
+     * @param SplQueue<RtWindowTurn> $windows Detached freeze turns with no callable route
+     * @return Generator<int, int> Byte cost before each turn is physically released
+     */
+    private static function releaseWindowTurns(SplQueue $windows): Generator
+    {
+        while (!$windows->isEmpty()) {
+            yield $windows->bottom()->bytes;
+            $windows->dequeue();
+        }
+    }
+
+    /** @return bool Whether a host write of either kind awaits its RT turn */
+    private function hasBehindWrites(): bool
+    {
+        return !$this->behind->isEmpty() || $this->windowTurns?->isEmpty() === false;
+    }
+
+    /** @return ?RtWindowTurn Freeze turn at the head of the original combined order */
+    private function firstWindowTurn(): ?RtWindowTurn
+    {
+        if ($this->windowTurns === null || $this->windowTurns->isEmpty()) {
+            return null;
+        }
+        $turn = $this->windowTurns->bottom();
+        return $turn->afterWrites <= $this->behindTaken ? $turn : null;
     }
 
     /**
@@ -812,6 +1017,7 @@ final class RtSyncStreamChannel
     public function close(): void
     {
         $this->closed = true;
+        $this->windowTurnWake?->close();
         $this->retireWorkerThawTurns();
         if ($this->workerThawTurns === null && $this->readsSnapshot() && $this->wake !== null) {
             ($this->wake)($this, null);
@@ -994,7 +1200,7 @@ final class RtSyncStreamChannel
     /** @return bool Whether an empty writer can advance an answer or a sending position with credit */
     public function hasWritableFrame(): bool
     {
-        return $this->hasPendingAnswer() || (!$this->awaitingNext && ($this->encoder !== null
+        return $this->hasPendingAnswer() || (!$this->peerFreezeBlocksWrite() && !$this->awaitingNext && ($this->encoder !== null
             || (!$this->outbox->isEmpty() && $this->windowAdmits($this->outbox->bottom()->revision))));
     }
 
@@ -1231,6 +1437,12 @@ final class RtSyncStreamChannel
             if ($this->replicaFreezeAdmitted < $this->replicaFreezeAdmissionTail) {
                 return true;
             }
+            // Reverse answers have their own slot even when a peer continuation waits for credit or budget.
+            if (($this->hasPeerFreezeFollowers() || $this->peerFreezeBlocksWrite()) && $this->hasPendingAnswer() && $this->canWrite()
+                && ($this->hasWriteSlot === null || ($this->hasWriteSlot)())) {
+                $this->writeFrame($this->pendingAnswers->dequeue());
+                continue;
+            }
             $behind = $this->writeBehind($budget);
             if ($behind !== null) {
                 return $behind;
@@ -1380,6 +1592,18 @@ final class RtSyncStreamChannel
         return $this->hasWriter === null || ($this->hasWriter)();
     }
 
+    /** @return bool Whether a peer turn is holding subsequent outgoing writes */
+    private function peerFreezeBlocksWrite(): bool
+    {
+        if ($this->encoder !== null) {
+            return false;
+        }
+        $turn = $this->firstWindowTurn();
+        return $turn?->peerOwner !== null
+            && ($this->outbox->isEmpty() || $turn->revision < $this->outbox->bottom()->revision)
+            && !($turn->reserve)();
+    }
+
     /**
      * Writes ready callbacks in order. A prepared freeze packs its notices before entering this half of the pass.
      *
@@ -1397,9 +1621,29 @@ final class RtSyncStreamChannel
         $failure = null;
         $randomFailure = null;
         $wait = null;
-        while (!$this->behind->isEmpty() && $this->behind->bottom()[0] < $unsent) {
-            $entry = $this->behind->bottom();
-            $ready = $entry[2] ?? null;
+        while ($this->hasBehindWrites() || $this->readyPeerFollowers?->isEmpty() === false) {
+            $logical = $this->readyPeerFollowers?->isEmpty() === false ? $this->readyPeerFollowers->bottom() : null;
+            if ($logical?->isEmpty() === true) {
+                $this->readyPeerFollowers->dequeue();
+                continue;
+            }
+            $window = $this->firstWindowTurn();
+            // A logical follower keeps the already passed revision of its own predecessor.
+            $entry = match (true) {
+                $logical !== null => [0, $logical->bottom()[0], null, true],
+                $window !== null => [$window->revision, $window->write],
+                default => $this->behind->bottom(),
+            };
+            if ($logical === null && $entry[0] >= $unsent) {
+                break;
+            }
+            $window = $logical === null ? $window : null;
+            $peerTurn = $window?->peerOwner !== null;
+            $ready = $peerTurn ? $window->reserve : ($entry[2] ?? null);
+            if ($window !== null && !$peerTurn && !($window->reserve)()) {
+                $wait = false;
+                break;
+            }
             if ($ready !== null && !$ready()) {
                 $wait = false;
                 break;
@@ -1408,17 +1652,35 @@ final class RtSyncStreamChannel
                 $wait = true;
                 break;
             }
+            if ($logical !== null && $logical->bottom()[1] !== null) {
+                // A reentrant session end can discard this queue while the admission is on the stack.
+                $logical->offsetSet(0, [$entry[1], null]);
+            }
             if ($ready === null) {
-                $this->behind->dequeue();
+                if ($window !== null) {
+                    $this->windowTurns->dequeue();
+                } elseif ($logical === null) {
+                    $this->behind->dequeue();
+                    ++$this->behindTaken;
+                }
             }
             try {
                 if ($entry[1]() === true && $ready !== null) {
-                    $this->behind->dequeue();
+                    if ($peerTurn) {
+                        $this->windowTurns->dequeue();
+                    } else {
+                        $this->behind->dequeue();
+                        ++$this->behindTaken;
+                    }
                 }
             } catch (RandomException $raised) {
                 $randomFailure ??= $raised;
             } catch (Throwable $raised) {
                 $failure ??= $raised;
+            } finally {
+                if ($logical !== null && $this->readyPeerFollowers !== null && !$logical->isEmpty()) {
+                    $logical->dequeue();
+                }
             }
         }
         $failure = $randomFailure ?? $failure;

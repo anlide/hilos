@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Closure;
 use Hilos\Core\Daemon\ProtectedModeAdmissionRecorder;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
@@ -76,6 +77,18 @@ final class ProtectedModeAdmissionTest extends TestCase
             [StateProtectedModeRuntime::hashSessionToken(self::VERIFIER_SESSION_TOKEN)],
             $this->recorder->admitted,
         );
+    }
+
+    public function testTheMatchedWindowGenerationTravelsWithTheAdmission(): void
+    {
+        $passHash = hash('sha256', self::PASS);
+        $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, [$passHash], generation: 'window-7');
+
+        $this->handshake(self::PASS, sessionToken: self::VERIFIER_SESSION_TOKEN);
+
+        $this->assertSame([$passHash], $this->recorder->presentedPassHashes);
+        $this->assertSame([StateProtectedModeRuntime::hashSessionToken(self::VERIFIER_SESSION_TOKEN)], $this->recorder->admitted);
+        $this->assertSame(['window-7'], $this->recorder->generations);
     }
 
     public function testTheSecondTabOfAnAdmittedBrowserIsLetInWithoutPresentingTheCode(): void
@@ -354,16 +367,19 @@ final class ProtectedModeAdmissionTest extends TestCase
      * @param list<string> $passHashes Hashes of the passes the window has outstanding
      * @param ?string $initiatorSessionToken Session token of the browser that asked, or null when nothing with one did
      * @param list<string> $circleSessionTokens Session tokens the verifier circle was photographed with
+     * @param ?string $generation Generation present on the local row
      */
     private function freeze(
         string $phase,
         array $passHashes,
         ?string $initiatorSessionToken = null,
         array $circleSessionTokens = [],
+        ?string $generation = null,
     ): void {
         Hilos::$rt = new AdmissionTestRtContext();
         Hilos::$rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, StateProtectedModeRuntime::fromRow([
             StateProtectedModeRuntime::phase => $phase,
+            StateProtectedModeRuntime::freezeId => $generation,
             StateProtectedModeRuntime::operation => 'restore',
             StateProtectedModeRuntime::initiatorAcceptKey => 'accept-initiator',
             StateProtectedModeRuntime::initiatorSessionTokenHash => $initiatorSessionToken === null
@@ -476,12 +492,22 @@ final class RecordingAdmissionRecorder implements ProtectedModeAdmissionRecorder
     /** @var list<string> Pass hashes accepted on the connection path */
     public array $presentedPassHashes = [];
 
+    /** @var list<?string> Generation matched by each upgrade */
+    public array $generations = [];
+
     /** @var bool Whether to record the admission on the freeze row as well */
     public bool $writeThrough = false;
 
-    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash): void
+    public function prepareProtectedModeWelcome(
+        string $acceptKey, string $sessionHash, ?string $passHash, Closure $isLive, Closure $ready,
+    ): ?Closure {
+        return null;
+    }
+
+    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash, ?string $generation): void
     {
         $this->presentedPassHashes[] = $passHash;
+        $this->generations[] = $generation;
         $this->admitted[] = $sessionTokenHash;
         if (!$this->writeThrough) {
             return;

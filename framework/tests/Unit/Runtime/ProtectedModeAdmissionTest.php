@@ -41,8 +41,10 @@ final class ProtectedModeAdmissionTest extends TestCase
         $state->initiatorSessionTokenHash = 'changed-session';
         $state->admittedSessionTokenHashes = ['later-pass'];
         $state->circleSessionTokenHashes = ['later-circle'];
-        foreach ($plan->build() as $_) {
+        $work = $plan->build();
+        while ($work->valid()) {
             self::assertFalse($plan->ready);
+            $work->send($work->current()->bytes);
         }
         self::assertTrue($plan->ready);
         $policy = new ReflectionProperty($plan, 'policy')->getValue($plan);
@@ -73,14 +75,17 @@ final class ProtectedModeAdmissionTest extends TestCase
         $plan = new ProtectedModeRuntime($state)->admissionPlan();
         $admitted = new ReflectionProperty($plan, 'admittedByHash');
         $circle = new ReflectionProperty($plan, 'circleByHash');
+        $short = new ReflectionProperty($admitted->getValue($plan), 'short');
         $previous = 0;
         $steps = 0;
-        foreach ($plan->build() as $_) {
-            $count = count($admitted->getValue($plan)) + count($circle->getValue($plan));
+        $work = $plan->build();
+        while ($work->valid()) {
+            $count = count($short->getValue($admitted->getValue($plan))) + count($short->getValue($circle->getValue($plan)));
             self::assertLessThanOrEqual(1, $count - $previous);
             self::assertFalse($plan->ready);
             $previous = $count;
             $steps++;
+            $work->send($work->current()->bytes);
         }
         self::assertSame(8192, $previous);
         self::assertGreaterThanOrEqual(8192, $steps);
@@ -104,7 +109,7 @@ final class ProtectedModeAdmissionTest extends TestCase
         self::assertNull($weakView->get());
         self::assertNull($weakState->get());
         while ($work->valid()) {
-            $work->next();
+            $work->send($work->current()->bytes);
         }
         self::assertFalse($plan->locksOut(null, 'pass'));
     }

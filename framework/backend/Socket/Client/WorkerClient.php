@@ -5,6 +5,8 @@ declare(strict_types=1);
 namespace Hilos\Socket\Client;
 
 use Hilos\Cluster\Placement\PlacementId;
+use Hilos\Cluster\Peer\Session\PeerAfterHold;
+use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Daemon\RtReplicaFreezeVisit;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\MasterHeartbeat;
@@ -13,14 +15,27 @@ use Hilos\Socket\Worker\DTO\WorkerPongDTO;
 use Hilos\Socket\Worker\DTO\WorkerLongOperationDTO;
 use Hilos\Socket\Worker\WorkerBusy;
 use Hilos\Socket\Worker\WorkerSilenceWatch;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\Topic\FreezeCircle;
+use Hilos\Cluster\Peer\Topic\FreezeJsonScan;
+use Hilos\ProtectedMode\FreezeWindowReassessment;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
+use Hilos\Socket\Worker\WorkerCircleInput;
 use Closure;
 use Generator;
+use Hilos\Constants\AgentConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
+use Hilos\Socket\Exception\Base\MessageTooLongException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Constants\WorkerConstants;
@@ -36,7 +51,6 @@ use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
-use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\LocalAgentSignalSend;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -50,8 +64,8 @@ use Hilos\Files\Upload\UploadMemoryPoolSink;
 use Hilos\Files\Upload\UploadMemoryDeliverySink;
 use Hilos\Files\Upload\UploadWorkerWrite;
 use Hilos\Log\LogWriteLevelApplier;
+use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\Database\Database;
-use Hilos\ProtectedMode\ProtectedModeEntryGate;
 use Hilos\ProtectedMode\ProtectedModeWorkerDispatch;
 use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
@@ -61,12 +75,16 @@ use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtWorkerThawCapture;
 use Hilos\Socket\Client\Interface\WorkerClientInterface;
+use Hilos\ProtectedMode\ClusterProtectedMode;
+use Hilos\ProtectedMode\StandaloneProtectedMode;
+use Hilos\ProtectedMode\StandaloneWindowAccess;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\SocketException;
@@ -77,6 +95,7 @@ use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
@@ -98,12 +117,9 @@ use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeDisableDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeEnableDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModePassDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeProgressDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeRefreezeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeSettingsDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeVerifyDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeWindowRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
@@ -115,6 +131,7 @@ use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\DTO\WorkerUploadConsumedDTO;
 use Hilos\Socket\Worker\DTO\WorkerUploadSettingsDTO;
 use Hilos\Socket\Worker\DTO\WorkerDeliverySettingsDTO;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsSink;
 use Hilos\Utils\LogLevel;
@@ -125,6 +142,8 @@ use Hilos\Socket\Worker\DTO\WorkerTestCronScheduleResultDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestOrmForgottenDTO;
 use LogicException as NativeLogicException;
 use SplQueue;
+use SplStack;
+use Random\RandomException;
 use Throwable;
 use WeakMap;
 use WeakReference;
@@ -145,6 +164,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
     /** Worst-case JSON escaping cost per byte of an identity. */
     private const int RT_FREEZE_ESCAPED_BYTES_PER_ID_BYTE = 6;
+
+    private const string CIRCLE_SENDER_PENDING = 'an unread circle initiator';
 
     /** Prefix of an agent among the names held frames keep their order under ({@see self::orderKeyOf()}). */
     private const string ORDER_OF_AGENT = 'agent ';
@@ -188,6 +209,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
 
     /** Bytes prepended from the RT hold whose frames have already been counted as received. */
     private int $replayedBytes = 0;
+    /** @var ?array{string, ?WorkerProtectedModeCircleDTO} Fresh part ordered behind the returned RT prefix */
+    private ?array $deferredCirclePart = null;
 
     /**
      * Whether this link has closed: from then on its stream hands the dispatch nothing, and an operation whose parts it
@@ -254,6 +277,28 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      */
     private array $heldAgentSends = [];
 
+    /** Largest window request number admitted on this connection, including requests waiting for RT. */
+    private int $lastWindowRequestId = 0;
+
+    /** Last enable or disable admitted on this connection. */
+    private int $lastProtectedModeRequestId = 0;
+
+    /** @var array<int, string> Pending window request numbers and sender identities */
+    private array $activeWindowRequests = [];
+
+    /** @var array<int, Closure(): void> Wakeups and deadline handles owned by local pass requests */
+    private array $standalonePassDepartures = [];
+
+    /** @var array<int, WorkerCircleInput> Accepted photographs, including those still behind RT */
+    private array $circleInputs = [];
+
+    private ?EventLoop $circleLoop = null;
+    private bool $circlePartPending = false;
+
+
+    /** @var array<int, array{ProtectedModeWindowOutcomeDTO, string}> Outcomes and senders by the byte ending each line */
+    private array $windowOutcomeWrites = [];
+
     /** @var ?Closure(): void A decoded send interrupted by a read failure, until the reader closes or resumes this IPC. */
     private ?Closure $interruptedAgentSend = null;
 
@@ -273,6 +318,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** @var array<int, Closure(): void> Browser replies for actions this link has yet to hand to its byte writer */
     private array $unwrittenActionTurns = [];
 
+    /** @var array<int, array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold}> Charged Maintenance lines behind RT */
+    private array $windowSubscribeTurns = [];
+    private int $windowSubscribeBytes = 0;
+    private int $lastWindowSubscribe = 0;
+
     /** @var ?SplQueue<WorkerWritePermission> Unstarted IPC lines that still need admission at write */
     private ?SplQueue $writePermissions = null;
 
@@ -282,7 +332,21 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** Framework-first: only this master and this physical link observe the transport's first byte. */
     private ?WorkerAgentDeliveries $agentDeliveries = null;
 
-    /** Logical offset of the buffered head, adjusted when an unstarted line is removed or replaced. */
+    /** Original output fragments after the first native window line enters the writer. */
+    private ?WorkerWindowOutput $windowOutput = null;
+
+    /** This IPC used the live master allowance, including when it later detaches. */
+    private bool $nativeWindowIpc = false;
+
+    private ?WorkerWindowInput $windowInput = null;
+    /** @var ?SplQueue<array{string, WorkerDTO, ?StandaloneWindowAccess}> Decoded frames and their original window, if any */
+    private ?SplQueue $nativeRtHold = null;
+    /** @var ?SplStack<SplQueue<array{string, WorkerDTO, ?StandaloneWindowAccess}>> Original cohorts released by the RT reader */
+    private ?SplStack $nativeRtReleases = null;
+    /** Window frames still retained across the incoming RT hold and its released cohorts. */
+    private int $nativeRtWindowFrames = 0;
+
+    /** Bytes written or logically discarded since the buffer last emptied. */
     private int $writePosition = 0;
 
     /** @var ?Closure(RtSyncStreamChannel): void Original worker slot's outstanding replica loss preparations */
@@ -321,6 +385,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return;
         }
 
+        $this->circleLoop = $loop;
+        $this->nativeWindowIpc = $this->nativeWindowIpc || $this->workerServer->circleWork()->transportLoop() === $loop;
+        if ($this->nativeWindowIpc && $this->windowInput === null) {
+            $this->windowInput = new WorkerWindowInput($this->workerServer->circleWork());
+            if ($this->readBuffer !== '') {
+                $this->windowInput->append($this->readBuffer);
+                $this->readBuffer = '';
+            }
+        }
         $this->pulseTimer = $loop->createTimer(function (): void {
             $this->pulseDue = true;
             $this->markReady();
@@ -340,6 +413,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** Cancels native and already queued expiry before releasing the client binding. */
     public function detachEventLoop(): void
     {
+        $this->circleLoop = null;
         $this->registrationTimer?->close();
         $this->registrationTimer = null;
         $this->registrationDue = false;
@@ -431,15 +505,45 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * Release this channel's raw IPC buffers and transfer its decoded sends to the master's loss walk.
      *
      * @throws InvalidFormatException When an interrupted send cannot form its outcome
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     public function discardUploadBuffers(): void
     {
         $this->linkClosed = true;
         $this->readBuffer = '';
         $this->replayedBytes = 0;
+        if ($this->nativeWindowIpc && $this->deferredCirclePart !== null) {
+            $this->workerServer->circleWork()->enqueue(self::retireDeferredCirclePart($this->deferredCirclePart));
+        }
+        $this->deferredCirclePart = null;
         $this->heldForRtSyncStream = '';
         $this->heldOrderKeys = [];
         $this->writeBuffer = '';
+        if ($this->windowInput !== null) {
+            if ($this->windowInput->hasBytes()) {
+                $this->workerServer->circleWork()->enqueue($this->windowInput->retire());
+            }
+            $this->windowInput = null;
+        }
+        if ($this->nativeRtHold !== null) {
+            $this->nativeRtReleases ??= new SplStack();
+            $this->nativeRtReleases->push($this->nativeRtHold);
+            $this->nativeRtHold = null;
+        }
+        if ($this->nativeRtReleases !== null) {
+            if ($this->nativeRtWindowFrames > 0) {
+                $this->workerServer->circleWork()->enqueue(self::retireRtPrefix($this->nativeRtReleases));
+            }
+            $this->nativeRtReleases = null;
+            $this->nativeRtWindowFrames = 0;
+        }
+        if ($this->windowOutput !== null) {
+            $this->workerServer->circleWork()->enqueue($this->windowOutput->retire());
+            $this->windowOutput = null;
+        }
+        if ($this->writePermissions !== null && $this->nativeWindowIpc) {
+            $this->workerServer->circleWork()->enqueue(self::retireWritePermissions($this->writePermissions));
+        }
         $this->writePermissions = null;
         $this->writePosition = 0;
         $this->retireIpcReplies();
@@ -449,20 +553,27 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * Ends this IPC's right to answer a decoded send, even when its native watch refused to detach.
      *
      * @throws InvalidFormatException When standalone cleanup cannot form an outcome
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     public function retireIncomingAgentSends(): void
     {
         $this->linkClosed = true;
-        if ($this->heldAgentSends !== [] || $this->interruptedAgentSend !== null) {
-            $interrupted = $this->interruptedAgentSend;
-            $this->interruptedAgentSend = null;
-            $this->workerServer->finishLostIpcReplies($this->heldAgentSends, $interrupted);
+        try {
+            $this->retireWindowRequests();
+        } finally {
+            if ($this->heldAgentSends !== [] || $this->interruptedAgentSend !== null) {
+                $interrupted = $this->interruptedAgentSend;
+                $this->interruptedAgentSend = null;
+                $this->workerServer->finishLostIpcReplies($this->heldAgentSends, $interrupted);
+            }
         }
     }
 
     /**
-     * Transfers unwritten application replies in both directions after this IPC stops writing.
+     * Transfers window outcomes and ordinary replies in both directions after this IPC stops writing.
+     *
      * @throws InvalidFormatException When standalone cleanup cannot form an outcome
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     private function retireIpcReplies(): void
     {
@@ -488,10 +599,48 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             return;
         }
         try {
+            $this->rtSyncStream?->retireWorkerOutgoing(
+                $this->nativeWindowIpc ? $this->workerServer->circleWork()->deferRelease : null,
+            );
             $this->retireIpcReplies();
         } finally {
             $this->takeLostAgentDeliveries()?->__invoke();
         }
+    }
+
+    /**
+     * @throws SocketException When the transport refuses input
+     * @throws HilosException When buffered wire input refuses to become a DTO
+     * @throws RandomException When the transport cannot obtain a handshake secret
+     */
+    public function read(): void
+    {
+        if (!$this->circlePartPending) {
+            parent::read();
+        }
+    }
+
+    /** @return bool Whether every native read keeps its original storage */
+    protected function keepsReadChunks(): bool
+    {
+        return $this->windowInput !== null;
+    }
+
+    /** @param string $bytes Bytes read from this original worker socket */
+    protected function appendReadBytes(string $bytes): void
+    {
+        if ($this->windowInput === null) {
+            parent::appendReadBytes($bytes);
+        } else {
+            $this->windowInput->append($bytes);
+        }
+    }
+
+    /** @return bool Whether a returned prefix, detached part or unread tail can be inspected */
+    protected function hasBufferedInput(): bool
+    {
+        return $this->deferredCirclePart !== null || $this->nativeRtReleases?->isEmpty() === false
+            || $this->windowInput?->hasBytes() === true || parent::hasBufferedInput();
     }
 
     /**
@@ -508,6 +657,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * ({@see WorkerManager::sendToDaemon()}).
      *
      * @throws SocketException When read buffer or JSON depth exceeds limits
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
      * @throws InvalidFormatException When a frame does not decode, names no known type,
      *     or lacks a field its DTO needs
      * @throws AgentDaemonCreationFailedException When agent creation fails during message handling
@@ -517,7 +667,21 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     protected function processReadBuffer(): void
     {
         $this->finishInterruptedAgentSend();
-        for ($processed = 0; $this->readBuffer !== ''; ++$processed) {
+        if ($this->windowInput !== null) {
+            $this->processWindowRead($this->windowInput);
+            return;
+        }
+        for ($processed = 0; !$this->circlePartPending && $this->hasBufferedInput(); ++$processed) {
+            if ($this->replayedBytes === 0 && $this->deferredCirclePart !== null) {
+                if ($processed >= self::MAX_MESSAGES_PER_READ) {
+                    $this->continueReadBuffer();
+                    break;
+                }
+                [$message, $frame] = $this->deferredCirclePart;
+                $this->deferredCirclePart = null;
+                $this->queueCirclePart($message, false, $frame);
+                break;
+            }
             $message = $this->extractReadBufferJsonMessage($processed);
             if ($message === null) {
                 // Incomplete input waits for bytes; a complete remainder already owes a portion.
@@ -529,10 +693,72 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     }
 
     /**
+     * @param WorkerWindowInput $input Original native parser and input fragments
+     * @throws MessageTooLongException When IPC framing exceeds its limits
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
+     * @throws HilosException When an accepted frame cannot be decoded or dispatched
+     */
+    private function processWindowRead(WorkerWindowInput $input): void
+    {
+        for ($processed = 0; !$this->circlePartPending && !$this->shouldClose && $this->hasBufferedInput(); ++$processed) {
+            if ($processed >= self::MAX_MESSAGES_PER_READ) {
+                $this->continueReadBuffer();
+                return;
+            }
+            if ($this->nativeRtReleases?->isEmpty() === false) {
+                $prefix = $this->nativeRtReleases->top();
+                [$message, $frame, $window] = $prefix->bottom();
+                if (!$this->workerServer->circleWork()->reserveTransport(self::windowInputCost(strlen($message)))) {
+                    $this->continueReadBuffer();
+                    return;
+                }
+                $prefix->dequeue();
+                if ($frame instanceof WorkerProtectedModeWindowRequestDTO || $frame instanceof WorkerProtectedModeCircleDTO) {
+                    --$this->nativeRtWindowFrames;
+                }
+                if ($prefix->isEmpty()) {
+                    $this->nativeRtReleases->pop();
+                }
+                $this->processMessage($message, $frame, true, $window);
+            } elseif ($this->deferredCirclePart !== null) {
+                [$message, $frame] = $this->deferredCirclePart;
+                $this->deferredCirclePart = null;
+                $this->queueCirclePart($message, false, $frame);
+            } else {
+                try {
+                    $message = $input->next($this->jsonFrameMaxBytes());
+                } catch (MessageTooLongException $failure) {
+                    $this->markShouldClose();
+                    throw $failure;
+                }
+                if ($message === null) {
+                    if ($input->deferred) {
+                        $this->continueReadBuffer();
+                    }
+                    return;
+                }
+                $this->processMessage($message, WorkerDTO::factoryWorkerDTO($message), false);
+            }
+        }
+    }
+
+    /**
+     * @param int $bytes Complete envelope width
+     * @return int Additional processing cost for short frames; larger ordinary frames paid during framing
+     */
+    private static function windowInputCost(int $bytes): int
+    {
+        return $bytes <= WorkerProtectedModeCircleDTO::MAX_ENVELOPE_BYTES ? $bytes : 0;
+    }
+
+    /**
      * Process message from worker. A frame that waits for the parts the RT stream took is set aside
      * unhandled ({@see self::waitsForRtSyncStream()}); the parsing goes on behind it.
      *
      * @param string $message Complete JSON message payload
+     * @param ?WorkerDTO $decoded Prepared native DTO, when already decoded on the shared allowance
+     * @param ?bool $fromRt Exact native RT-prefix membership, or null for the synchronous reader
+     * @param ?StandaloneWindowAccess $passWindow Local pass basis retained by the released RT prefix
      * @throws InvalidFormatException When a frame does not decode, names no known type,
      *     or lacks a field its DTO needs
      * @throws InvalidArgumentException When a frame the master re-queues carries an empty signal name
@@ -543,12 +769,51 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws ClusterDisabledException When an enabled cluster refuses its identity
      * @throws HilosException When the master upload owner cannot apply a control report
      */
-    private function processMessage(string $message): void
-    {
-        // Parse JSON message and create appropriate DTO
-        $workerDTO = WorkerDTO::factoryWorkerDTO($message);
+    private function processMessage(
+        string $message, ?WorkerDTO $decoded = null, ?bool $fromRt = null, ?StandaloneWindowAccess $passWindow = null,
+    ): void {
+        $replayed = $fromRt ?? $this->replayedBytes > 0;
+        if ($replayed && $fromRt === null) {
+            $this->replayedBytes -= strlen($message) + 1;
+        }
+        if ($decoded === null && str_starts_with($message, '{"' . WorkerDTO::TYPE . '":"' . WorkerProtectedModeCircleDTO::MESSAGE_TYPE . '"')) {
+            $this->queueCirclePart($message, $replayed);
+            return;
+        }
+
+        $workerDTO = $decoded ?? WorkerDTO::factoryWorkerDTO($message);
+        if ($workerDTO instanceof WorkerProtectedModeCircleDTO) {
+            $this->queueCirclePart($message, $replayed, $workerDTO);
+            return;
+        }
+
+        $windowRequestId = $workerDTO instanceof WorkerProtectedModeWindowRequestDTO ? $workerDTO->requestId : null;
         try {
-            if (!$this->prepareWorkerMessage($workerDTO, $message)) {
+            if ($workerDTO instanceof WorkerProtectedModeRequestDTO && !$replayed) {
+                if ($workerDTO->requestId <= $this->lastProtectedModeRequestId) {
+                    return;
+                }
+                $this->lastProtectedModeRequestId = $workerDTO->requestId;
+            }
+            if ($windowRequestId !== null && !$replayed) {
+                if ($windowRequestId <= $this->lastWindowRequestId) {
+                    return;
+                }
+                $this->lastWindowRequestId = $windowRequestId;
+                $payload = $workerDTO->payload();
+                $this->activeWindowRequests[$windowRequestId] = $payload->initiatorAgentIndex === null
+                    ? $payload->initiatorAgentType
+                    : $payload->initiatorAgentType . AgentConstants::ID_SEPARATOR . $payload->initiatorAgentIndex;
+
+                if ($this->nativeWindowIpc && $payload instanceof ProtectedModePassSignalData
+                    && $this->ownsStandaloneWindowPass($windowRequestId) && $workerDTO->deadlineAtMs > $this->protectedModeWindowNowMs()) {
+                    $mode = Hilos::$cluster?->protectedMode();
+                    if ($mode instanceof StandaloneProtectedMode) {
+                        $passWindow = $mode->captureWindowPass($payload, $this->workerServer->circleWork());
+                    }
+                }
+            }
+            if (!$this->prepareWorkerMessage($workerDTO, $message, $replayed, $passWindow)) {
                 return;
             }
         } catch (Throwable $failure) {
@@ -556,6 +821,13 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->interruptedAgentSend = $this->heldAgentSends[$workerDTO->sendId] ?? $this->earlyAgentOutcome($workerDTO);
                 unset($this->heldAgentSends[$workerDTO->sendId]);
                 // A reader that keeps the link can resume the tail already read in this portion.
+                $this->continueReadBuffer();
+            }
+            if ($windowRequestId !== null) {
+                $sender = $this->takeWindowRequestSender($windowRequestId);
+                if ($sender !== null) {
+                    $this->finishWindowRequest($windowRequestId, $sender, DeliveryOutcome::NotDelivered);
+                }
                 $this->continueReadBuffer();
             }
             throw $failure;
@@ -603,11 +875,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $workerDTO instanceof WorkerAgentRestartRequestDTO => $this->handleAgentRestartRequestMessage($workerDTO),
             $workerDTO instanceof WorkerProtectedModeEnableDTO => $this->handleProtectedModeEnableMessage($workerDTO),
             $workerDTO instanceof WorkerProtectedModeDisableDTO => $this->handleProtectedModeDisableMessage($workerDTO),
-            $workerDTO instanceof WorkerProtectedModeVerifyDTO => $this->handleProtectedModeVerifyMessage($workerDTO),
-            $workerDTO instanceof WorkerProtectedModeProgressDTO => $this->handleProtectedModeProgressMessage($workerDTO),
-            $workerDTO instanceof WorkerProtectedModePassDTO => $this->handleProtectedModePassMessage($workerDTO),
-            $workerDTO instanceof WorkerProtectedModeCircleDTO => $this->handleProtectedModeCircleMessage($workerDTO),
-            $workerDTO instanceof WorkerProtectedModeRefreezeDTO => $this->handleProtectedModeRefreezeMessage($workerDTO),
+            $workerDTO instanceof WorkerProtectedModeWindowRequestDTO => $this->handleProtectedModeWindowRequest($workerDTO, $passWindow),
             default => Logger::error("Unknown message type received from worker: " . get_class($workerDTO)),
         };
     }
@@ -615,14 +883,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /**
      * @param WorkerDTO $workerDTO Decoded frame on this IPC
      * @param string $message Original bytes retained when the frame waits for RT
+     * @param bool $replayed Whether this frame came from the released RT prefix
+     * @param ?StandaloneWindowAccess $passWindow Original local window captured at pass ingress
      * @return bool Whether the frame can now enter its handler
      * @throws EventLoopException When the worker pulse cannot be armed
      */
-    private function prepareWorkerMessage(WorkerDTO $workerDTO, string $message): bool
-    {
-        if ($this->replayedBytes > 0) {
-            $this->replayedBytes -= strlen($message) + 1;
-        } elseif ($this->isRegistered && !$this->silenceWatch()->isStopping()) {
+    private function prepareWorkerMessage(
+        WorkerDTO $workerDTO, string $message, bool $replayed, ?StandaloneWindowAccess $passWindow = null,
+    ): bool {
+        if (!$replayed && $this->isRegistered && !$this->silenceWatch()->isStopping()) {
             $now = $this->pulseNow();
             $wasBusy = $this->busy() !== null;
             if ($workerDTO instanceof WorkerLongOperationDTO) {
@@ -636,8 +905,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             }
         }
         if ($this->waitsForRtSyncStream($workerDTO)) {
-            // With the newline that ends every frame, so it reads again from the head of the buffer.
-            $this->heldForRtSyncStream .= $message . "\n";
+            if ($this->windowInput === null) {
+                $this->heldForRtSyncStream .= $message . "\n";
+            } else {
+                $this->nativeRtHold ??= new SplQueue();
+                $this->nativeRtHold->enqueue([$message, $workerDTO, $passWindow]);
+                if ($workerDTO instanceof WorkerProtectedModeWindowRequestDTO || $workerDTO instanceof WorkerProtectedModeCircleDTO) {
+                    ++$this->nativeRtWindowFrames;
+                }
+            }
             if ($workerDTO instanceof WorkerAgentMessageDTO && $workerDTO->sendId !== null) {
                 $finish = $this->heldAgentSends[$workerDTO->sendId] ?? $this->earlyAgentOutcome($workerDTO);
                 if ($finish !== null) {
@@ -721,7 +997,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     private function waitsForRtSyncStream(WorkerDTO $workerDTO): bool
     {
         if ($workerDTO instanceof WorkerRtSyncStreamDTO) {
-            return $this->heldForRtSyncStream !== '' && !$workerDTO->frame->isAnswer();
+            return $this->hasRtHeldInput() && !$workerDTO->frame->isAnswer();
         }
         $orderKey = self::orderKeyOf($workerDTO);
         if ($orderKey !== null && isset($this->heldOrderKeys[$orderKey])) {
@@ -736,9 +1012,17 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 && $answer->data instanceof HandshakeResponseSignalData)
             || $workerDTO instanceof WorkerAgentStoppedDTO || $workerDTO instanceof WorkerRtSourceReleasedDTO
             || $workerDTO instanceof WorkerPageAccessReassessMessageDTO
-            || $workerDTO instanceof WorkerPageAccessReassessConnectionsMessageDTO || $workerDTO instanceof WorkerTestCronFiredDTO;
+            || $workerDTO instanceof WorkerPageAccessReassessConnectionsMessageDTO || $workerDTO instanceof WorkerTestCronFiredDTO
+            || $workerDTO instanceof WorkerProtectedModeWindowRequestDTO || $workerDTO instanceof WorkerProtectedModeRequestDTO
+            || ($workerDTO instanceof WorkerProtectedModeCircleDTO && $workerDTO->last);
 
-        return $inTurn && ($this->heldForRtSyncStream !== '' || $this->rtSyncStream?->isReading() === true);
+        return $inTurn && ($this->hasRtHeldInput() || $this->rtSyncStream?->isReading() === true);
+    }
+
+    /** @return bool Whether an earlier frame is being held behind the incoming RT stream */
+    private function hasRtHeldInput(): bool
+    {
+        return $this->nativeRtHold !== null || $this->heldForRtSyncStream !== '';
     }
 
     /**
@@ -1291,7 +1575,15 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->rtSyncStreamWake,
                 static function () use ($link): void {
                     $client = $link->get();
-                    if ($client === null || $client->heldForRtSyncStream === '') {
+                    if ($client === null || !$client->hasRtHeldInput() || $client->linkClosed) {
+                        return;
+                    }
+                    if ($client->nativeRtHold !== null) {
+                        $client->nativeRtReleases ??= new SplStack();
+                        $client->nativeRtReleases->push($client->nativeRtHold);
+                        $client->nativeRtHold = null;
+                        $client->heldOrderKeys = [];
+                        $client->continueReadBuffer();
                         return;
                     }
                     // A real release is one new parsing opportunity, even without another worker write.
@@ -1665,73 +1957,591 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     }
 
     /**
-     * Handle protected-mode verify request from an initiator worker.
-     *
-     * The frame an initiator sends when its destructive operation ends: the freeze moves to its
-     * verification window rather than lifting, so the system opens to pass holders only. Routed
-     * and authorized exactly like the disable above.
-     *
-     * @param WorkerProtectedModeVerifyDTO $dto DTO with the identity of the agent asking for the window
+     * @param string $message Original envelope, retained for RT replay when necessary
+     * @param bool $replayed Whether this exact line was taken from the released RT prefix
+     * @param ?WorkerProtectedModeCircleDTO $frame Part already read by the generic factory, if any
      */
-    private function handleProtectedModeVerifyMessage(WorkerProtectedModeVerifyDTO $dto): void
+    private function queueCirclePart(string $message, bool $replayed, ?WorkerProtectedModeCircleDTO $frame = null): void
     {
-        Hilos::$cluster?->protectedMode()?->requestVerify($dto->data);
+        $this->circlePartPending = true;
+        $this->continueReadBuffer(pendingFrame: true);
+        $this->workerServer->circleWork()->enqueue($this->consumeCirclePart($message, $replayed, $frame));
     }
 
     /**
-     * Handle a protected-mode progress mark from an initiator worker.
-     *
-     * The one frame of the set that asks for nothing: it stamps the freeze row so a watchdog can
-     * tell an operation that is legitimately long from one that hung. Routed and authorized
-     * exactly like the requests around it, and dropped just as quietly when this node holds no
-     * freeze - a mark under no freeze is a report to nobody, not an error.
-     *
-     * @param WorkerProtectedModeProgressDTO $dto DTO with the identity of the agent reporting the progress
+     * @param string $message Original bounded envelope
+     * @param bool $replayed Whether this exact line was taken from the released RT prefix
+     * @param ?WorkerProtectedModeCircleDTO $frame Part already read by the generic factory, if any
+     * @return Generator<int, FreezeJsonScan|int, int> Work before touching the envelope, receiving the part or starting application
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
      */
-    private function handleProtectedModeProgressMessage(WorkerProtectedModeProgressDTO $dto): void
+    private function consumeCirclePart(string $message, bool $replayed, ?WorkerProtectedModeCircleDTO $frame): Generator
     {
-        Hilos::$cluster?->protectedMode()?->requestProgress($dto->data);
+        yield min(strlen($message), WorkerProtectedModeCircleDTO::MAX_ENVELOPE_BYTES);
+        $request = null;
+        try {
+            if ($this->linkClosed || $this->shouldClose || $this->readEnded) {
+                return;
+            }
+            if (strlen($message) > WorkerProtectedModeCircleDTO::MAX_ENVELOPE_BYTES) {
+                $this->markShouldClose();
+                return;
+            }
+            if (!$replayed && ($this->replayedBytes > 0 || $this->nativeRtReleases?->isEmpty() === false)) {
+                // The RT release prepended older frames while this fresh part waited for its turn.
+                $this->deferredCirclePart = [$message, $frame];
+                return;
+            }
+            $frame ??= WorkerProtectedModeCircleDTO::fromJson($message);
+            $id = $frame->requestId;
+            $request = $this->circleInputs[$id] ?? null;
+            if ($replayed) {
+                if ($request === null || $request->photo === null || $frame->part !== $request->nextPart - 1
+                    || $frame->deadlineAtMs !== $request->deadlineAtMs) {
+                    return;
+                }
+                if (!$this->prepareWorkerMessage($frame, $message, true)) {
+                    return;
+                }
+            } else {
+                if ($request === null) {
+                    if ($id <= $this->lastWindowRequestId) {
+                        return;
+                    }
+                    $this->lastWindowRequestId = $id;
+                    $work = $this->workerServer->circleWork();
+                    $switch = Hilos::$cluster?->protectedMode();
+                    $request = $this->circleInputs[$id] = new WorkerCircleInput(
+                        $frame->deadlineAtMs, $work->deferRelease,
+                        $switch instanceof StandaloneProtectedMode ? $switch->workerCircleGeneration() : null,
+                    );
+                    if ($request->deadlineAtMs > $this->protectedModeWindowNowMs()) {
+                        $this->armCircleDeadline($id, $request);
+                    }
+                }
+                if ($frame->part < $request->nextPart) {
+                    return;
+                }
+                if ($request->deadlineAtMs <= $this->protectedModeWindowNowMs()) {
+                    $this->finishCircle($id, DeliveryOutcome::Expired);
+                    return;
+                }
+                if ($frame->part !== $request->nextPart || $frame->deadlineAtMs !== $request->deadlineAtMs || $request->photo !== null) {
+                    $this->finishCircle($id, DeliveryOutcome::Refused);
+                    return;
+                }
+                $runnable = $this->prepareWorkerMessage($frame, $message, false);
+                $receive = $request->receive($frame);
+                while ($receive->valid()) {
+                    $granted = yield $receive->current();
+                    if (!$this->ownsCircle($id, $request)) {
+                        return;
+                    }
+                    $receive->send($granted);
+                }
+                if (!$runnable || $request->photo === null) {
+                    return;
+                }
+            }
+
+            yield from $this->applyCirclePhoto($id, $request);
+        } catch (PeerTransportException) {
+            if ($request !== null && $this->ownsCircle($frame->requestId, $request)) {
+                $this->finishCircle($frame->requestId, DeliveryOutcome::Refused);
+            }
+        } catch (Throwable $failure) {
+            if ($request !== null && $this->ownsCircle($frame->requestId, $request)) {
+                $this->finishCircle($frame->requestId, DeliveryOutcome::NotDelivered);
+            } else {
+                $this->markShouldClose();
+            }
+            Logger::warning('Worker circle could not advance: ' . get_class($failure));
+        } finally {
+            $this->circlePartPending = false;
+            $this->resumeRetainedRead();
+        }
     }
 
     /**
-     * Handle protected-mode pass request from an initiator worker.
-     *
-     * Records one more minted pass on the freeze row. Only its hash travels here; the clear key
-     * never leaves the operator's terminal.
-     *
-     * @param WorkerProtectedModePassDTO $dto DTO with the minting agent identity and the pass hash
+     * @param int $id Number claimed by this photograph
+     * @param WorkerCircleInput $request Exact IPC assembly
+     * @return bool Whether a retained request still owns this position
      */
-    private function handleProtectedModePassMessage(WorkerProtectedModePassDTO $dto): void
+    private function ownsCircle(int $id, WorkerCircleInput $request): bool
     {
-        Hilos::$cluster?->protectedMode()?->requestPass($dto->data);
+        return !$this->linkClosed && !$this->shouldClose && !$this->readEnded && ($this->circleInputs[$id] ?? null) === $request;
     }
 
     /**
-     * Handle the verifier circle an initiator worker photographed under the freeze.
-     *
-     * Writes the photograph on the freeze row, whole: the circle is read once, in the worker that
-     * may reach the database, and the row that decides admission belongs to this master. What
-     * arrives is already hashes and a count - no address of anybody named ever reaches this side.
-     *
-     * @param WorkerProtectedModeCircleDTO $dto DTO with the photographing agent identity and the circle it saw
-     * @throws HilosException When the photograph cannot be committed to local runtime
+     * @param int $id Number on the original connection
+     * @param WorkerCircleInput $request Exact photo whose deadline is armed
+     * @throws EventLoopException When the original deadline cannot be armed
      */
-    private function handleProtectedModeCircleMessage(WorkerProtectedModeCircleDTO $dto): void
+    private function armCircleDeadline(int $id, WorkerCircleInput $request): void
     {
-        Hilos::$cluster?->protectedMode()?->requestCircle($dto->data);
+        $request->timer = $this->circleLoop?->createTimer(function () use ($id, $request): void {
+            $this->workerServer->circleWork()->enqueue($this->expireCircle($id, $request));
+        });
+        $remaining = max(0, $request->deadlineAtMs - $this->protectedModeWindowNowMs());
+        $request->timer?->armAt($this->pulseNow() + $remaining / TimeConstants::MS_PER_SECOND);
     }
 
     /**
-     * Handle protected-mode refreeze request from an initiator worker.
-     *
-     * The other exit from the verification window: the system closes back to a full freeze, every
-     * pass is void, and another destructive operation may run.
-     *
-     * @param WorkerProtectedModeRefreezeDTO $dto DTO with the identity of the agent asking to close back
+     * @param int $id Number on the original connection
+     * @param WorkerCircleInput $request Exact photograph waiting for data or RT release
+     * @return Generator<int, int> Paid deadline outcome on that connection
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
      */
-    private function handleProtectedModeRefreezeMessage(WorkerProtectedModeRefreezeDTO $dto): void
+    private function expireCircle(int $id, WorkerCircleInput $request): Generator
     {
-        Hilos::$cluster?->protectedMode()?->requestRefreeze($dto->data);
+        yield 0;
+        if (!$this->ownsCircle($id, $request)) {
+            return;
+        }
+        if ($request->deadlineAtMs <= $this->protectedModeWindowNowMs()) {
+            $this->finishCircle($id, DeliveryOutcome::Expired);
+            return;
+        }
+        try {
+            $request->timer?->armAt($this->pulseNow()
+                + ($request->deadlineAtMs - $this->protectedModeWindowNowMs()) / TimeConstants::MS_PER_SECOND);
+        } catch (EventLoopException $failure) {
+            $this->finishCircle($id, DeliveryOutcome::NotDelivered);
+            Logger::warning('Cannot rearm worker circle deadline: ' . $failure->getMessage());
+        }
+    }
+
+    /**
+     * @param int $id Number on the original connection
+     * @param WorkerCircleInput $request Completed photograph ready in its RT turn
+     * @return Generator<int, int> Preparation followed by the start of local application
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
+     * @throws Throwable When validated RT values cannot be prepared
+     */
+    private function applyCirclePhoto(int $id, WorkerCircleInput $request): Generator
+    {
+        $photo = $request->photo;
+        $switch = Hilos::$cluster?->protectedMode();
+        $previous = null;
+        $equal = false;
+        if ($switch instanceof StandaloneProtectedMode) {
+            $hashes = null;
+            if ($photo->circle->namedCount > 0) {
+                $packing = WorkerCircleWork::paidRtSteps(RtRowWriter::encode($photo->circle->sessionTokenHashes, RtRowArena::process()));
+                foreach ($packing as $bytes) {
+                    yield $bytes;
+                    if (!$this->ownsCircle($id, $request)) {
+                        return;
+                    }
+                }
+                $hashes = $packing->getReturn();
+            }
+            yield from $this->publishStandaloneCircle($id, $request, $switch, $hashes);
+            return;
+        }
+        if ($switch instanceof ClusterProtectedMode && $photo->freezeId !== null) {
+            do {
+                yield 0;
+                if (!$this->ownsCircle($id, $request)) {
+                    return;
+                }
+                $previous = $switch->localWindowInputFor($photo->freezeId)?->initiator?->circle;
+                $equal = $previous === null ? false : yield from $this->compareCircle($id, $request, $photo->circle, $previous);
+                yield 0;
+            } while ($this->ownsCircle($id, $request) && $previous !== $switch->localWindowInputFor($photo->freezeId)?->initiator?->circle);
+        } else {
+            yield 0;
+        }
+
+        if (!$this->ownsCircle($id, $request)) {
+            return;
+        }
+        if ($request->deadlineAtMs <= $this->protectedModeWindowNowMs()) {
+            $this->finishCircle($id, DeliveryOutcome::Expired);
+            return;
+        }
+        $outcome = DeliveryOutcome::Refused;
+        if ($switch !== Hilos::$cluster?->protectedMode()) {
+            $this->finishCircle($id, $outcome);
+            return;
+        }
+        try {
+            if ($switch instanceof ClusterProtectedMode) {
+                $outcome = $switch->acceptWorkerCircle($photo, $previous, $equal);
+            }
+        } catch (Throwable $failure) {
+            Logger::warning('Worker circle application failed: ' . get_class($failure));
+        }
+        $this->finishCircle($id, $outcome);
+    }
+
+    /**
+     * @param int $id Number on the original connection
+     * @param WorkerCircleInput $request Exact IPC assembly and original deadline
+     * @param StandaloneProtectedMode $switch Local freeze owner at preparation
+     * @param ?RtRowValues $hashes Packed photograph, absent for an empty circle
+     * @param ?RtPreparedDraft $draft Prepared write retained across a pre-publication refusal
+     * @return Generator<int, int> Paid work until publication, refusal or a capacity wait
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
+     */
+    private function publishStandaloneCircle(
+        int $id, WorkerCircleInput $request, StandaloneProtectedMode $switch, ?RtRowValues $hashes, ?RtPreparedDraft $draft = null,
+    ): Generator {
+        do {
+            yield 0;
+            if (!$this->ownsCircle($id, $request)) {
+                return;
+            }
+            if ($request->deadlineAtMs <= $this->protectedModeWindowNowMs()) {
+                $this->finishCircle($id, DeliveryOutcome::Expired);
+                return;
+            }
+            if ($switch !== Hilos::$cluster?->protectedMode() || $switch->workerCircleGeneration() !== $request->standaloneFreeze) {
+                $this->finishCircle($id, DeliveryOutcome::Refused);
+                return;
+            }
+            try {
+                if ($hashes !== null && ($draft === null || !$draft->isCurrent())) {
+                    $preparing = WorkerCircleWork::paidRtSteps(
+                        $switch->prepareWorkerCircle($request->photo, $hashes, $request->standaloneFreeze),
+                    );
+                    foreach ($preparing as $bytes) {
+                        yield $bytes;
+                        if (!$this->ownsCircle($id, $request)) {
+                            return;
+                        }
+                    }
+                    $draft = $preparing->getReturn();
+                    if ($draft !== null) {
+                        continue;
+                    }
+                    $outcome = DeliveryOutcome::Refused;
+                } else {
+                    $outcome = $switch->acceptWorkerCircle($request->photo, $draft, $request->standaloneFreeze);
+                }
+            } catch (Throwable $failure) {
+                Logger::warning('Worker circle application failed: ' . get_class($failure));
+                $outcome = DeliveryOutcome::Refused;
+            }
+            if ($outcome === null && $this->workerServer->circleWork()->transportLoop() !== null) {
+                $this->workerServer->circleWork()->waitForRt($request, $this->publishStandaloneCircle($id, $request, $switch, $hashes, $draft));
+                return;
+            }
+            $this->finishCircle($id, $outcome ?? DeliveryOutcome::Refused);
+            return;
+        } while (true);
+    }
+
+    /**
+     * @param int $id Number on the original connection
+     * @param WorkerCircleInput $request Completed photograph ready in its RT turn
+     * @param FreezeCircle $photo New photograph
+     * @param FreezeCircle $previous Existing photograph from that generation
+     * @return Generator<int, int, mixed, bool> Work before comparing each fragment, then whether both photographs match
+     */
+    private function compareCircle(int $id, WorkerCircleInput $request, FreezeCircle $photo, FreezeCircle $previous): Generator
+    {
+        if ($photo->namedCount !== $previous->namedCount || count($photo->sessionTokenHashes) !== count($previous->sessionTokenHashes)) {
+            return false;
+        }
+        foreach ($photo->sessionTokenHashes as $position => $hash) {
+            yield 0;
+            if (!$this->ownsCircle($id, $request)) {
+                return false;
+            }
+            $before = $previous->sessionTokenHashes[$position];
+            $size = strlen($hash);
+            if ($size !== strlen($before)) {
+                return false;
+            }
+            for ($offset = 0; $offset < $size; $offset += $bytes) {
+                $bytes = min($size - $offset, FreezePayloadRetirement::BYTES_PER_STEP);
+                yield $bytes;
+                if (!$this->ownsCircle($id, $request) || substr_compare($before, substr($hash, $offset, $bytes), $offset, $bytes) !== 0) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
+
+    /**
+     * @param int $id Number on the original connection
+     * @param DeliveryOutcome $outcome Logical request's sole outcome
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
+     */
+    private function finishCircle(int $id, DeliveryOutcome $outcome): void
+    {
+        $request = $this->circleInputs[$id];
+        unset($this->circleInputs[$id]);
+        $request->timer?->close();
+        $work = $this->workerServer->circleWork();
+        $work->cancelRtWait($request);
+        $work->enqueue($request->retire());
+        $this->finishWindowRequest(
+            $id, $request->sender() ?? self::CIRCLE_SENDER_PENDING,
+            $outcome, $outcome === DeliveryOutcome::Refused ? new DeliveryRefusal(DeliveryRefusalReason::HandlerFailed) : null,
+        );
+    }
+
+    /**
+     * @param int $workerIndex Address of the departed worker
+     * @param array<int, WorkerCircleInput> $inputs Closed connection's incomplete or RT-held photographs
+     * @param WorkerCircleWork $work Owner of the queued RT publication attempts
+     * @return Generator<int, int> Diagnostics and release after the IPC loses permission to apply
+     */
+    private static function retireCircleInputs(int $workerIndex, array $inputs, WorkerCircleWork $work): Generator
+    {
+        while ($inputs !== []) {
+            yield 0;
+            $id = array_key_last($inputs);
+            $input = array_pop($inputs);
+            $work->cancelRtWait($input);
+            try {
+                self::logLostWindowOutcome(
+                    $workerIndex, $input->sender() ?? self::CIRCLE_SENDER_PENDING,
+                    new ProtectedModeWindowOutcomeDTO($id, DeliveryOutcome::NotDelivered),
+                );
+            } catch (Throwable $failure) {
+                Logger::error('Cannot report lost circle outcome: ' . get_class($failure));
+            }
+            yield from $input->retire();
+        }
+    }
+
+    /**
+     * Runs the request once, after any RT hold, and returns its outcome on this connection.
+     *
+     * @param WorkerProtectedModeWindowRequestDTO $request Window request decoded on this IPC
+     * @param ?StandaloneWindowAccess $passWindow Original local window held by this request
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
+     */
+    private function handleProtectedModeWindowRequest(WorkerProtectedModeWindowRequestDTO $request, ?StandaloneWindowAccess $passWindow): void
+    {
+        $id = $request->requestId;
+        if (!isset($this->activeWindowRequests[$id])) {
+            return;
+        }
+
+        $outcome = DeliveryOutcome::Refused;
+        try {
+            if ($request->deadlineAtMs <= $this->protectedModeWindowNowMs()) {
+                $outcome = DeliveryOutcome::Expired;
+            } else {
+                $switch = Hilos::$cluster?->protectedMode();
+                $payload = $request->payload();
+                if ($switch instanceof ClusterProtectedMode) {
+                    $outcome = $switch->acceptWindowContribution($payload);
+                } elseif ($switch instanceof StandaloneProtectedMode) {
+                    if ($this->nativeWindowIpc && $payload instanceof ProtectedModePassSignalData) {
+                        $this->queueStandaloneWindowPass($switch, $request, $payload, $passWindow);
+                        return;
+                    }
+                    if ($switch->acceptWindowContribution($payload)) {
+                        $outcome = DeliveryOutcome::Done;
+                    }
+                }
+            }
+        } catch (Throwable $failure) {
+            Logger::error("Protected-mode window request {$id} failed on worker {$this->workerIndex}: " . get_class($failure));
+        }
+
+        $this->finishActiveWindowRequest($id, $outcome);
+    }
+
+    /**
+     * @param StandaloneProtectedMode $mode Original local coordinator
+     * @param WorkerProtectedModeWindowRequestDTO $request Exact IPC request and expiry
+     * @param ProtectedModePassSignalData $payload Validated local contribution
+     * @param ?StandaloneWindowAccess $passWindow Original local window held by this request
+     * @throws EventLoopException When the original request deadline cannot be armed
+     */
+    private function queueStandaloneWindowPass(
+        StandaloneProtectedMode $mode,
+        WorkerProtectedModeWindowRequestDTO $request,
+        ProtectedModePassSignalData $payload,
+        ?StandaloneWindowAccess $passWindow,
+    ): void {
+        $id = $request->requestId;
+        if (!$this->ownsStandaloneWindowPass($id)) {
+            return;
+        }
+        $owner = WeakReference::create($this);
+        $deadline = $request->deadlineAtMs;
+        $work = $this->workerServer->circleWork();
+        $wake = $mode->queueWindowPass(
+            $passWindow,
+            $payload,
+            $work,
+            static function () use ($owner, $mode, $deadline, $id): bool {
+                $worker = $owner->get();
+                return $worker?->ownsStandaloneWindowPass($id) === true
+                    && Hilos::$cluster?->protectedMode() === $mode && $deadline > $worker->protectedModeWindowNowMs();
+            },
+            static function (DeliveryOutcome $outcome) use ($owner, $deadline, $id): void {
+                $worker = $owner->get();
+                if ($worker !== null && ($outcome === DeliveryOutcome::Done || $worker->ownsStandaloneWindowPass($id))) {
+                    if ($outcome !== DeliveryOutcome::Done && $deadline <= $worker->protectedModeWindowNowMs()) {
+                        $outcome = DeliveryOutcome::Expired;
+                    }
+                    $worker->finishActiveWindowRequest($id, $outcome);
+                }
+            },
+        );
+        $timer = $work->transportLoop()?->createTimer(static function () use ($owner, $wake, $deadline, &$timer): void {
+            $worker = $owner->get();
+            if ($worker !== null) {
+                $remaining = $deadline - $worker->protectedModeWindowNowMs();
+                if ($remaining <= 0) {
+                    $wake();
+                } else {
+                    $timer->armAt($worker->pulseNow() + $remaining / TimeConstants::MS_PER_SECOND);
+                }
+            }
+        });
+        $this->standalonePassDepartures[$id] = static function () use ($timer, $wake): void {
+            $timer?->close();
+            $wake();
+        };
+        $timer?->armAt($this->pulseNow() + max(0, $deadline - $this->protectedModeWindowNowMs()) / TimeConstants::MS_PER_SECOND);
+    }
+
+    /**
+     * @param int $id Correlation retained on the original IPC
+     * @return bool Whether the original worker can still contribute a pass
+     */
+    private function ownsStandaloneWindowPass(int $id): bool
+    {
+        return !$this->linkClosed && !$this->shouldClose && !$this->readEnded && isset($this->activeWindowRequests[$id]);
+    }
+
+    /**
+     * @param int $id Correlation retained on this worker until publication or refusal
+     * @param DeliveryOutcome $outcome Sole terminal outcome of the request
+     * @throws InvalidFormatException When an internally produced outcome is inconsistent
+     */
+    private function finishActiveWindowRequest(int $id, DeliveryOutcome $outcome): void
+    {
+        $sender = $this->takeWindowRequestSender($id);
+        if ($sender !== null) {
+            $this->finishWindowRequest($id, $sender, $outcome,
+                $outcome === DeliveryOutcome::Refused ? new DeliveryRefusal(DeliveryRefusalReason::HandlerFailed) : null);
+        }
+    }
+
+    /** @return int Current epoch milliseconds for the deadline checked at window dispatch */
+    protected function protectedModeWindowNowMs(): int
+    {
+        return TimeHelper::nowMs();
+    }
+
+    /**
+     * @param int $requestId Number owned by this connection
+     * @return ?string Sender of the request taken for handling, or null when already settled
+     */
+    private function takeWindowRequestSender(int $requestId): ?string
+    {
+        $sender = $this->activeWindowRequests[$requestId] ?? null;
+        unset($this->activeWindowRequests[$requestId]);
+        $depart = $this->standalonePassDepartures[$requestId] ?? null;
+        unset($this->standalonePassDepartures[$requestId]);
+        $depart?->__invoke();
+
+        return $sender;
+    }
+
+    /**
+     * @param int $requestId Number owned by this connection
+     * @param string $sender Initiator identity from the request
+     * @param DeliveryOutcome $outcome Terminal outcome
+     * @param ?DeliveryRefusal $refusal Details when the handler refused
+     * @throws InvalidFormatException When the outcome is inconsistent
+     */
+    private function finishWindowRequest(int $requestId, string $sender, DeliveryOutcome $outcome, ?DeliveryRefusal $refusal = null): void
+    {
+        $frame = new ProtectedModeWindowOutcomeDTO($requestId, $outcome, $refusal);
+        if ($this->shouldClose || $this->linkClosed) {
+            self::logLostWindowOutcome($this->workerIndex, $sender, $frame);
+            return;
+        }
+
+        $this->queueWindowWrite($frame->toJson() . "\n");
+        $this->windowOutcomeWrites[$this->writePosition + $this->pendingTransportBytes()] = [$frame, $sender];
+    }
+
+    /**
+     * @param int $workerIndex Address of the departed worker
+     * @param string $sender Initiator identity from the request
+     * @param ProtectedModeWindowOutcomeDTO $outcome Result the departed worker cannot receive
+     */
+    private static function logLostWindowOutcome(int $workerIndex, string $sender, ProtectedModeWindowOutcomeDTO $outcome): void
+    {
+        Logger::warning("Worker {$workerIndex} disconnected before receiving the outcome for {$sender}. " . $outcome->describe());
+    }
+
+    /**
+     * Detaches held requests and unfinished outcomes from this connection before any diagnostic runs.
+     *
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
+     */
+    private function retireWindowRequests(): void
+    {
+        if ($this->circleInputs !== []) {
+            $work = $this->workerServer->circleWork();
+            $work->enqueue(self::retireCircleInputs($this->workerIndex, $this->circleInputs, $work));
+            $this->circleInputs = [];
+        }
+        if ($this->activeWindowRequests === [] && $this->windowOutcomeWrites === []) {
+            return;
+        }
+        $walk = self::walkLostWindowRequests(
+            $this->workerIndex, $this->activeWindowRequests, $this->windowOutcomeWrites, $this->standalonePassDepartures,
+        );
+        $this->activeWindowRequests = [];
+        $this->windowOutcomeWrites = [];
+        $this->standalonePassDepartures = [];
+        if ($this->nativeWindowIpc) {
+            $this->workerServer->circleWork()->enqueue($walk);
+        } else {
+            $this->workerServer->finishLostWindowRequests($walk);
+        }
+    }
+
+    /**
+     * @param int $workerIndex Address of the departed worker
+     * @param array<int, string> $waiting Detached request numbers and sender identities
+     * @param array<int, array{ProtectedModeWindowOutcomeDTO, string}> $writes Outcomes whose lines were not fully written
+     * @param array<int, Closure(): void> $departures Cancellation wakes and deadlines owned by pending local passes
+     * @return Generator<int, int> One lost correlation and its sender identity per turn
+     * @throws SocketException When any diagnostic failed after all detached correlations had their turn
+     */
+    private static function walkLostWindowRequests(int $workerIndex, array $waiting, array $writes, array $departures): Generator
+    {
+        $failure = null;
+        while ($waiting !== [] || $writes !== []) {
+            try {
+                if ($waiting !== []) {
+                    $requestId = array_key_first($waiting);
+                    $sender = $waiting[$requestId];
+                    yield from FreezePayloadRetirement::portions(strlen($sender));
+                    unset($waiting[$requestId]);
+                    ($departures[$requestId] ?? null)?->__invoke();
+                    unset($departures[$requestId]);
+                    $outcome = new ProtectedModeWindowOutcomeDTO($requestId, DeliveryOutcome::NotDelivered);
+                } else {
+                    $offset = array_key_first($writes);
+                    [$outcome, $sender] = $writes[$offset];
+                    yield from FreezePayloadRetirement::portions(strlen($sender));
+                    unset($writes[$offset]);
+                }
+                self::logLostWindowOutcome($workerIndex, $sender, $outcome);
+            } catch (Throwable $reportFailure) {
+                $failure ??= $reportFailure;
+            }
+        }
+        if ($failure !== null) {
+            throw new SocketException("Worker {$workerIndex}: cannot report lost protected-mode window outcomes", previous: $failure);
+        }
     }
 
     /**
@@ -1755,11 +2565,14 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @param string $message Serialized IPC line without its delimiter
      * @param ?Closure(): bool $permitted Admission at the stream turn and before its first transport byte
      * @param bool $batchable Whether adjacent direct signal permissions can share one write
+     * @param bool $checkAtOffset Whether to check permission at the first transport byte
      * @param ?string $revokedMessage Replacement IPC line without its delimiter, or null to discard
-     * @param ?Closure(): void $onStarted Observation of the first accepted byte of the admitted line
+     * @param ?Closure(): void $onStarted Observation of the first accepted byte
+     * @param ?Closure(): void $onRevoked Outcome of an unwritten line that lost its permission
      */
     private function queueInTurnWrite(
-        string $message, ?Closure $permitted, bool $batchable = false, ?string $revokedMessage = null, ?Closure $onStarted = null,
+        string $message, ?Closure $permitted, bool $batchable = false, bool $checkAtOffset = false,
+        ?string $revokedMessage = null, ?Closure $onStarted = null, ?Closure $onRevoked = null,
     ): void {
         if ($this->shouldClose || $this->linkClosed) {
             return;
@@ -1770,12 +2583,83 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             $bytes = $message . "\n";
             $this->writePermissions ??= new SplQueue();
             $this->writePermissions->enqueue(new WorkerWritePermission(
-                $this->writePosition + strlen($this->writeBuffer), strlen($bytes), $permitted, $batchable,
-                $revokedMessage === null ? '' : $revokedMessage . "\n", $onStarted,
+                $this->writePosition + $this->pendingTransportBytes(), strlen($bytes), $permitted, $batchable,
+                $checkAtOffset || $revokedMessage !== null, $revokedMessage === null ? null : $revokedMessage . "\n",
+                $onStarted, $onRevoked,
             ));
+            if ($checkAtOffset) {
+                $this->queueWindowWrite($bytes);
+            } else {
+                $this->queueWrite($bytes);
+            }
+        } else {
+            if ($revokedMessage !== null) {
+                $this->send($revokedMessage);
+            }
+            $onRevoked?->__invoke();
+        }
+    }
+
+    /** @param string $bytes Complete, serialized freeze IPC line */
+    private function queueWindowWrite(string $bytes): void
+    {
+        if ($this->windowOutput === null && $this->nativeWindowIpc) {
+            $this->openWindowOutput();
+        }
+        if ($this->windowOutput === null) {
             $this->queueWrite($bytes);
-        } elseif ($revokedMessage !== null) {
-            $this->send($revokedMessage);
+            return;
+        }
+        $this->windowOutput->append($bytes, true);
+        $this->markReady();
+    }
+
+    /** @return WorkerWindowOutput Existing fragment queue, or the ordinary writer handed over without a copy */
+    private function openWindowOutput(): WorkerWindowOutput
+    {
+        if ($this->windowOutput === null) {
+            $this->windowOutput = new WorkerWindowOutput($this->writeBuffer);
+            $this->writeBuffer = '';
+        }
+        return $this->windowOutput;
+    }
+
+    /**
+     * @param string $bytes Newly serialized output
+     * @param bool $replace Whether to replace the buffer, used only by the generic HTTP writer
+     */
+    protected function queueWrite(string $bytes, bool $replace = false): void
+    {
+        if ($this->windowOutput === null) {
+            parent::queueWrite($bytes, $replace);
+            return;
+        }
+        $this->windowOutput->append($bytes, false);
+        $this->markReady();
+    }
+
+    /** @return int Bytes still owned by this physical writer */
+    protected function pendingTransportBytes(): int
+    {
+        return $this->windowOutput?->bytes() ?? parent::pendingTransportBytes();
+    }
+
+    /** @return int Bytes limited by the worker IPC's ordinary outbound cap */
+    protected function outboundBackpressureBytes(): int
+    {
+        return $this->pendingTransportBytes() + $this->windowSubscribeBytes;
+    }
+
+    /** @param int $written Bytes accepted from the original output head */
+    protected function consumeWrittenBytes(int $written): void
+    {
+        if ($this->windowOutput === null) {
+            parent::consumeWrittenBytes($written);
+            return;
+        }
+        $this->windowOutput->consume($written);
+        if ($this->windowOutput->bytes() === 0) {
+            $this->windowOutput = null;
         }
     }
 
@@ -1784,31 +2668,45 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * or {@see RtCollectionNotReadableException} for an unreadable declaration. Both reach the caller of {@see AbstractClient::write()}.
      *
      * @return string Runnable IPC prefix ending before the next independently guarded line
+     * @throws InvalidArgumentException Never: the window writer uses nonnegative lengths
      */
     protected function bytesToWrite(): string
     {
+        if ($this->windowOutput !== null) {
+            return $this->windowBytesToWrite($this->windowOutput);
+        }
         if ($this->writePermissions === null) {
             return parent::bytesToWrite();
         }
 
         $line = $this->writePermissions->bottom();
+        $prefix = $line->offset - $this->writePosition;
+        if ($line->checkAtOffset && $prefix > 0) {
+            return substr($this->writeBuffer, 0, $prefix);
+        }
+        if ($line->checkAtOffset && !$this->workerServer->circleWork()->reserveTransport($line->length)) {
+            $this->markReady();
+            return '';
+        }
         if (($line->permitted)()) {
             foreach ($this->writePermissions as $next) {
-                if ($next !== $line && (!$line->batchable || !$next->batchable || !($next->permitted)())) {
+                if ($next !== $line && ($next->checkAtOffset || !$line->batchable || !$next->batchable || !($next->permitted)())) {
                     return substr($this->writeBuffer, 0, $next->offset - $this->writePosition);
                 }
             }
             return parent::bytesToWrite();
         }
-        $prefix = $line->offset - $this->writePosition;
         if ($prefix > 0) {
             return substr($this->writeBuffer, 0, $prefix);
         }
 
-        $this->writeBuffer = $line->replacement . substr($this->writeBuffer, $line->length);
+        // The empty string is the byte-buffer identity for a discarded line.
+        $replacement = (string)$line->replacement;
+        $this->writeBuffer = $replacement . substr($this->writeBuffer, $line->length);
         // Keep the logical offsets of every subsequent line across a removal or replacement.
-        $this->writePosition = $this->writeBuffer === '' ? 0 : $line->offset + $line->length - strlen($line->replacement);
+        $this->writePosition = $this->writeBuffer === '' ? 0 : $line->offset + $line->length - strlen($replacement);
         $this->forgetWritePermission();
+        $line->onRevoked?->__invoke();
         if ($this->writePermissions !== null) {
             // Resolve at most one revoked line per ready portion.
             $this->markReady();
@@ -1816,6 +2714,114 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
 
         return parent::bytesToWrite();
+    }
+
+    /**
+     * @param WorkerWindowOutput $output Original fragments of the physical writer
+     * @return string A paid freeze prefix, or the ordinary prefix ahead of the first guard
+     * @throws InvalidArgumentException Never: the byte request is a positive head length
+     */
+    private function windowBytesToWrite(WorkerWindowOutput $output): string
+    {
+        $line = $this->writePermissions?->isEmpty() === false ? $this->writePermissions->bottom() : null;
+        $maximum = $output->headBytes();
+        $budget = $output->isWindow() ? $this->workerServer->circleWork()->transportBudget() : null;
+        if ($budget !== null) {
+            // Reserve the first-byte decision separately. A short write keeps its original head.
+            if ($line?->checkAtOffset === true && $line->offset === $this->writePosition && $budget->takeExact() === null) {
+                $this->markReady();
+                return '';
+            }
+            if ($line?->checkAtOffset === true && $line->offset === $this->writePosition && !($line->permitted)()) {
+                $this->writePosition += $maximum;
+                $this->forgetWritePermission();
+                $this->workerServer->circleWork()->enqueue($output->detachHead());
+                if ($output->bytes() === 0) {
+                    $this->windowOutput = null;
+                    $this->writePosition = 0;
+                } else {
+                    $this->markReady();
+                }
+                $line->onRevoked?->__invoke();
+                return '';
+            }
+            $granted = $this->reserveWindowOffer($output, $budget, $maximum);
+            if ($granted === 0) {
+                $this->markReady();
+                return '';
+            }
+            return $output->prefix($granted);
+        }
+
+        if ($line === null || $line->offset >= $this->writePosition + $maximum) {
+            return $output->prefix($maximum);
+        }
+        $prefix = $line->offset - $this->writePosition;
+        if ($prefix > 0 && $line->checkAtOffset) {
+            return $output->prefix($prefix);
+        }
+        if (!($line->permitted)()) {
+            if ($prefix > 0) {
+                return $output->prefix($prefix);
+            }
+            $this->writePosition += $line->length;
+            $this->forgetWritePermission();
+            $this->consumeWrittenBytes($line->length);
+            if ($line->replacement !== null) {
+                if ($this->windowOutput === null) {
+                    $this->queueWrite($line->replacement);
+                } else {
+                    $output->prepend($line->replacement);
+                    $this->writePosition -= strlen($line->replacement);
+                }
+            }
+            $line->onRevoked?->__invoke();
+            $this->markReady();
+            return '';
+        }
+        foreach ($this->writePermissions as $next) {
+            if ($next !== $line && $next->offset < $this->writePosition + $maximum
+                && ($next->checkAtOffset || !$line->batchable || !$next->batchable || !($next->permitted)())) {
+                return $output->prefix($next->offset - $this->writePosition);
+            }
+        }
+        return $output->prefix($maximum);
+    }
+
+    /**
+     * @param WorkerWindowOutput $output Original fragments of the physical writer
+     * @param RtWorkBudget $budget Shared copy and socket allowance
+     * @param int $headBytes Remaining bytes of the original fragment
+     * @return int Bytes reserved for the socket, including a separate reservation before any slice is copied
+     * @throws InvalidArgumentException Never: the byte requests are nonnegative
+     */
+    private function reserveWindowOffer(WorkerWindowOutput $output, RtWorkBudget $budget, int $headBytes): int
+    {
+        $retirement = isset($this->windowOutcomeWrites[$this->writePosition + $headBytes]) ? 1 : 0;
+        $operations = $output->hasWholeHead() ? 1 : 2;
+        if ($budget->availableSteps() >= $operations + $retirement
+            && $budget->availableBytes() >= $operations * $headBytes) {
+            $size = $headBytes;
+        } elseif ($budget->availableSteps() >= 2) {
+            // A shorter offer needs a copy and leaves the correlation on the writer.
+            $size = min($headBytes - 1, intdiv($budget->availableBytes(), 2));
+            $operations = 2;
+            $retirement = 0;
+        } else {
+            return 0;
+        }
+        if ($size === 0) {
+            return 0;
+        }
+        if ($retirement !== 0) {
+            // The final offer may consume the byte allowance, so reserve the callback first.
+            $budget->takeExact();
+        }
+        $budget->takeExact($size);
+        if ($operations === 2) {
+            $budget->takeExact($size);
+        }
+        return $size;
     }
 
     /**
@@ -1831,8 +2837,11 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->agentDeliveries?->startBefore($end);
             }
         } finally {
+            while (($offset = array_key_first($this->windowOutcomeWrites)) !== null && $offset <= $end) {
+                unset($this->windowOutcomeWrites[$offset]);
+            }
             $startedThrough = $this->writePosition + max($written, $retained);
-            $this->writePosition = $written === strlen($this->writeBuffer) ? 0 : $end;
+            $this->writePosition = $written === $this->pendingTransportBytes() ? 0 : $end;
             while ($this->writePermissions !== null && $this->writePermissions->bottom()->offset < $startedThrough) {
                 $line = $this->writePermissions->bottom();
                 $started = $this->uploadStarts[$line->permitted] ?? null;
@@ -1852,6 +2861,43 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         $this->writePermissions->dequeue();
         if ($this->writePermissions->isEmpty()) {
             $this->writePermissions = null;
+        }
+    }
+
+    /**
+     * @param array{string, ?WorkerProtectedModeCircleDTO} $part Exact part set aside for an earlier RT cohort
+     * @return Generator<int, int> Paid release of the original envelope and DTO
+     */
+    private static function retireDeferredCirclePart(array $part): Generator
+    {
+        yield from FreezePayloadRetirement::portions(strlen($part[0]));
+    }
+
+    /**
+     * @param SplStack<SplQueue<array{string, WorkerDTO, ?StandaloneWindowAccess}>> $prefixes Decoded RT hold and release cohorts
+     * @return Generator<int, int> Work before each retained frame is freed
+     */
+    private static function retireRtPrefix(SplStack $prefixes): Generator
+    {
+        while (!$prefixes->isEmpty()) {
+            $prefix = $prefixes->top();
+            yield from FreezePayloadRetirement::portions(strlen($prefix->bottom()[0]));
+            $prefix->dequeue();
+            if ($prefix->isEmpty()) {
+                $prefixes->pop();
+            }
+        }
+    }
+
+    /**
+     * @param SplQueue<WorkerWritePermission> $permissions Detached first-byte admissions
+     * @return Generator<int, int> One independent admission retired per paid step
+     */
+    private static function retireWritePermissions(SplQueue $permissions): Generator
+    {
+        while (!$permissions->isEmpty()) {
+            yield 0;
+            $permissions->dequeue()->onRevoked?->__invoke();
         }
     }
 
@@ -1891,7 +2937,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             if ($permitted !== null && !$permitted()) {
                 return;
             }
-            $line = $client->agentDeliveries?->lineAt($id, $client->writePosition + strlen($client->writeBuffer));
+            $line = $client->agentDeliveries?->lineAt($id, $client->writePosition + $client->pendingTransportBytes());
             if ($line !== null) {
                 $client->queueInTurnWrite($line, $permitted, $batchable);
             }
@@ -1933,6 +2979,126 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     public function sendInTurn(string $message, ?string $agentId = null, ?Closure $permitted = null): void
     {
         $this->writeInAgentTurn($agentId, static fn (self $client) => $client->queueInTurnWrite($message, $permitted));
+    }
+
+    /**
+     * @internal
+     * @param string $message Original Maintenance subscribe line
+     * @param string $agentId Address whose subsequent frames follow this turn
+     * @param Closure(): bool $permitted Original socket registration and window authority
+     * @param Closure(): void $revoked Refusal owned by the unstarted line
+     * @param ?MaintenanceSubscribeHold $hold Exact original registration that can release this turn
+     */
+    public function sendWindowSubscribeInTurn(
+        string $message, string $agentId, Closure $permitted, Closure $revoked, ?MaintenanceSubscribeHold $hold = null,
+    ): void {
+        if ($hold?->isActive() === false) {
+            return;
+        }
+        $bytes = strlen($message) + strlen("\n");
+        if ($this->shouldClose || $this->linkClosed || $message === DaemonAgentMessageDTO::JSON_ENCODING_FAILURE
+            || count($this->unwrittenActionTurns) >= PeerAfterHold::FRAME_LIMIT
+            || $bytes > PeerAfterHold::LIMIT_BYTES - $this->outboundBackpressureBytes()) {
+            $hold?->finish();
+            $revoked();
+            return;
+        }
+        $this->nativeWindowIpc = $this->nativeWindowIpc || $this->workerServer->circleWork()->transportLoop() !== null;
+        $id = ++$this->lastWindowSubscribe;
+        $this->windowSubscribeTurns[$id] = [$message, $permitted, $revoked, $hold];
+        $this->windowSubscribeBytes += $bytes;
+        $link = WeakReference::create($this);
+        $hold?->watchWorkerTurn(static fn () => $link->get()?->takeWindowSubscribe($id));
+        $this->writeInAgentTurn($agentId, static function (self $client) use ($id): void {
+            $turn = $client->takeWindowSubscribe($id);
+            if ($turn === null) {
+                return;
+            }
+            [$line, $permitted, $revoked, $hold] = $turn;
+            $hold?->finish();
+            if (strlen($line) + strlen("\n") > PeerAfterHold::LIMIT_BYTES - $client->outboundBackpressureBytes()) {
+                $revoked();
+                return;
+            }
+            $client->queueInTurnWrite($line, $permitted, checkAtOffset: true, onRevoked: $revoked);
+        }, static function (bool $unwritten) use ($link, $id): void {
+            if (!$unwritten) {
+                return;
+            }
+            $turn = $link->get()?->takeWindowSubscribe($id);
+            if ($turn !== null) {
+                $turn[3]?->finish();
+                $turn[2]();
+            }
+        });
+    }
+
+    /**
+     * @param int $id Addressed pre-IPC turn
+     * @return ?array{string, Closure(): bool, Closure(): void, ?MaintenanceSubscribeHold} Original line and terminal, once
+     */
+    private function takeWindowSubscribe(int $id): ?array
+    {
+        $turn = $this->windowSubscribeTurns[$id] ?? null;
+        if ($turn !== null) {
+            unset($this->windowSubscribeTurns[$id]);
+            $this->windowSubscribeBytes -= strlen($turn[0]) + strlen("\n");
+        }
+
+        return $turn;
+    }
+
+    /**
+     * @param string $message Serialized window reassessment for one original tab
+     * @param FreezeWindowReassessment $permission Authority checked in the RT turn and at the first byte
+     */
+    public function sendWindowReassessmentInTurn(string $message, FreezeWindowReassessment $permission): void
+    {
+        if ($this->shouldClose || $this->linkClosed) {
+            return;
+        }
+        $this->nativeWindowIpc = $this->nativeWindowIpc || $this->workerServer->circleWork()->transportLoop() !== null;
+        $link = WeakReference::create($this);
+        $resume = static fn () => $link->get()?->sendWindowReassessmentInTurn($message, $permission);
+        $bytes = strlen($message) + strlen("\n");
+        $admit = static fn (): bool => $permission->allows($resume, $bytes);
+        $write = static function () use ($link, $message, $admit): void {
+            $client = $link->get();
+            if ($client !== null && !$client->shouldClose && !$client->linkClosed) {
+                $client->queueInTurnWrite($message, $admit, checkAtOffset: true);
+            }
+        };
+        $work = $this->workerServer->circleWork();
+        $loop = $work->transportLoop();
+        if ($loop !== null) {
+            $this->rtSyncStream()->writeWindowInTurn($write, $loop, static fn (): bool => $work->reserveTransport($bytes), $bytes);
+        } else {
+            $this->writeInAgentTurn(null, $write);
+        }
+    }
+
+    /** @param WorkerWindowFrame $line Accepted peer announcement to deliver after this worker's preceding writes */
+    public function sendReceivedReassessmentInTurn(WorkerWindowFrame $line): void
+    {
+        $work = $this->workerServer->circleWork();
+        $loop = $work->transportLoop();
+        if ($loop === null || $this->shouldClose || $this->linkClosed) {
+            return;
+        }
+        $this->nativeWindowIpc = true;
+        $link = WeakReference::create($this);
+        $this->rtSyncStream()->writeWindowInTurn(
+            static function () use ($link, $line): void {
+                $client = $link->get();
+                if ($client !== null && !$client->shouldClose && !$client->linkClosed) {
+                    $client->openWindowOutput()->appendFrame($line);
+                    $client->markReady();
+                }
+            },
+            $loop,
+            static fn (): bool => $work->reserveTransport(0),
+            0,
+        );
     }
 
     /**
@@ -2537,6 +3703,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     protected function onClose(): void
     {
@@ -2549,6 +3716,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     private function releaseWorkerDeliveriesAndRoster(): void
     {
@@ -2557,7 +3725,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->rosterClosed = true;
         $this->linkClosed = true;
-        $this->rtSyncStream?->retireWorkerOutgoing();
+        $this->rtSyncStream?->retireWorkerOutgoing(
+            $this->nativeWindowIpc ? $this->workerServer->circleWork()->deferRelease : null,
+        );
         $releaseLosses = $this->takeLostAgentDeliveries();
         try {
             $this->closeWorkerRoster();
@@ -2584,6 +3754,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * @throws InvalidFormatException When a tracked delivery has an invalid completion address
      * @throws LogicException When an internal reader-union comparison precedes complete preparation
      * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     private function closeWorkerRoster(): void
     {

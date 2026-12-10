@@ -4,9 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode\DTO;
 
-use Hilos\BaseDTO;
 use Hilos\Core\Exception\InvalidFormatException;
-use Hilos\Core\Router\SignalDataInterface;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 
@@ -26,7 +24,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
  * Unlike the pass this one is a whole list rather than one more entry, and it is authorized by the
  * same recorded agent identity every other request on this channel is.
  */
-final class ProtectedModeCircleSignalData extends BaseDTO implements SignalDataInterface
+final class ProtectedModeCircleSignalData extends ProtectedModeWindowSignalData
 {
     /** Payload key: the type of the initiator the circle was photographed for. */
     public const string initiatorAgentType = 'initiatorAgentType';
@@ -47,15 +45,18 @@ final class ProtectedModeCircleSignalData extends BaseDTO implements SignalDataI
      * @param ?int $initiatorAgentIndex Agent index, or null for a singleton agent
      * @param int $namedCount How many people the circle named at the freeze
      * @param list<string> $sessionTokenHashes Session token hashes of the named people who were online
-     * @param ?string $freezeId Exact generation from the clustered enable outcome
+     * @param ?string $freezeId Observed generation, if present
+     * @param ?int $deadlineAtMs Earlier deadline of the caller, if supplied
      */
     public function __construct(
-        public readonly string $initiatorAgentType,
-        public readonly ?int $initiatorAgentIndex,
+        string $initiatorAgentType,
+        ?int $initiatorAgentIndex,
         public readonly int $namedCount,
         public readonly array $sessionTokenHashes,
-        public readonly ?string $freezeId = null,
+        ?string $freezeId = null,
+        ?int $deadlineAtMs = null,
     ) {
+        parent::__construct($initiatorAgentType, $initiatorAgentIndex, $freezeId, $deadlineAtMs);
     }
 
     /**

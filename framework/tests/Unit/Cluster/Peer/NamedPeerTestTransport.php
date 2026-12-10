@@ -19,6 +19,12 @@ use Hilos\Socket\Transport\SocketTransportInterface;
  */
 final class NamedPeerTestTransport implements SocketTransportInterface
 {
+    public ?int $writeLimitBytes = null;
+    /** @var list<int> Limits for the next positive native reads */
+    public array $readLimits = [];
+    /** @var ?Closure(string): void Records the proposed bytes before the socket's cut */
+    public ?Closure $onWriteOffer = null;
+
     /** @var PlainSocketTransport Bare socket every byte goes through */
     private PlainSocketTransport $bare;
 
@@ -56,7 +62,11 @@ final class NamedPeerTestTransport implements SocketTransportInterface
      */
     public function read(int $length): string|false
     {
-        return $this->bare->read($length);
+        $bytes = $this->bare->read(min($length, $this->readLimits[0] ?? $length));
+        if (is_string($bytes) && $bytes !== '' && $this->readLimits !== []) {
+            array_shift($this->readLimits);
+        }
+        return $bytes;
     }
 
     /**
@@ -65,7 +75,8 @@ final class NamedPeerTestTransport implements SocketTransportInterface
      */
     public function write(string $data): int|false
     {
-        return $this->bare->write($data);
+        ($this->onWriteOffer)?->__invoke($data);
+        return $this->bare->write($this->writeLimitBytes === null ? $data : substr($data, 0, $this->writeLimitBytes));
     }
 
     /**

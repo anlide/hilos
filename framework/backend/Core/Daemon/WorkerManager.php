@@ -145,6 +145,7 @@ use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
 use Hilos\Core\Sync\DTO\DbReHydrateSignalData;
 use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
@@ -189,11 +190,7 @@ use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentRestartRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeEnableDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModePassDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeProgressDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeRefreezeDTO;
-use Hilos\Socket\Worker\DTO\WorkerProtectedModeVerifyDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeWindowRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
@@ -205,6 +202,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModePassSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeRefreezeSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeVerifySignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeWindowSignalData;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
@@ -419,8 +417,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     /** @var array<int, array{WeakReference<AbstractAgent>, ProtectedModeAgentRequest, WorkerDaemonClient, ?string}> */
     private array $protectedModeRequests = [];
 
-    /** Generation queued by the ready relay while this worker awaits the master's RT echo. */
-    private ?string $queuedCircleFreezeId = null;
+    /** Generation queued in the signal router before the IPC takes its numbered turn. */
+    private ?string $circleAwaitingDispatch = null;
 
     /** One bounded capture, private to this worker and lost with it. */
     private readonly AccountOperationProbe $accountOperationProbe;
@@ -1107,6 +1105,12 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     break;
                 }
                 $this->handleProtectedModeOutcome($data);
+                break;
+
+            case WorkerConstants::MESSAGE_PROTECTED_MODE_WINDOW_OUTCOME:
+                if ($data instanceof ProtectedModeWindowOutcomeDTO) {
+                    WorkerDaemonClient::reportWindowOutcome($data);
+                }
                 break;
 
             case WorkerConstants::MESSAGE_DAEMON_AGENT_MESSAGE:
@@ -1908,12 +1912,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             ): void {
                 if ($outcome->outcome === DeliveryOutcome::Done && $request->entryMode !== null) {
                     $view = $inRtOrder ? $this->readProtectedModeReadyTarget($agent, $request, $outcome->freezeId, $expectedFreezeId) : null;
-                    $legacyRepeat = $this->usesLegacyFullReadyHook($request) && ($expectedFreezeId !== null || $outcome->freezeId === null);
+                    $legacyRepeat = $this->usesLegacyFullReadyHook($request)
+                        && ($expectedFreezeId !== null || $outcome->freezeId === null);
                     $matchingAttempt = $expectedFreezeId === null && $view?->freezeAttemptId === $request->freezeAttemptId;
                     if ($view === null || (!$matchingAttempt && !$legacyRepeat)) {
                         $outcome = new ProtectedModeRequestOutcome(DeliveryOutcome::Unknown);
                     } elseif ($outcome->freezeId !== null && $request->entryMode === StateProtectedModeRuntime::ENTRY_MODE_FREEZE
-                        ? !$view->circlePhotographed && $this->queuedCircleFreezeId !== $outcome->freezeId
+                        ? !$view->circlePhotographed && $this->circleAwaitingDispatch !== $outcome->freezeId
+                            && !$this->daemonClient?->hasCircleEvidence($outcome->freezeId)
                         : $matchingAttempt) {
                         $this->photographVerifierCircle($agent, $outcome->freezeId);
                     }
@@ -1957,15 +1963,19 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private function settleProtectedModeConnectionLoss(): void
     {
-        $this->queuedCircleFreezeId = null;
+        $this->circleAwaitingDispatch = null;
         foreach ($this->heldForRtSyncStream as $frame) {
             if ($frame instanceof ProtectedModeRequestOutcomeDTO) {
                 $this->handleProtectedModeOutcome($frame, inRtOrder: false);
+            } elseif ($frame instanceof ProtectedModeWindowOutcomeDTO) {
+                WorkerDaemonClient::reportWindowOutcome($frame);
             }
         }
         while ($this->protectedModeRequests !== [] && ($frame = $this->daemonClient?->getNextMessage()) !== null) {
             if ($frame instanceof ProtectedModeRequestOutcomeDTO) {
                 $this->handleProtectedModeOutcome($frame, inRtOrder: false);
+            } elseif ($frame instanceof ProtectedModeWindowOutcomeDTO) {
+                WorkerDaemonClient::reportWindowOutcome($frame);
             }
         }
         foreach ($this->protectedModeRequests as $requestId => [$origin, $request, $client]) {
@@ -2005,7 +2015,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * circle from a read that failed.
      *
      * @param AgentInterface $initiator Agent the ready is addressed to
-     * @param ?string $freezeId Generation from the outcome, absent on a standalone node
+     * @param ?string $freezeId Generation whose circle is photographed
      * @throws InvalidArgumentException When the circle frame to this node's master cannot be named
      */
     private function photographVerifierCircle(AgentInterface $initiator, ?string $freezeId): void
@@ -2041,7 +2051,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 freezeId: $freezeId,
             ),
         );
-        $this->queuedCircleFreezeId = $freezeId;
+        $this->circleAwaitingDispatch = $freezeId;
 
         if ($snapshot->sessionTokenHashes === []) {
             Logger::logAgentWarning(
@@ -2374,7 +2384,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * Behind a tail of one agent's writes they waited for seconds, and a node's protected-mode entry
      * with them (HIL-2056). The stream's own frames do not come here. A worker leaving writes the
      * frames still waiting behind a stream operation before it writes its buffer out
-     * ({@see self::cleanup()}). Only handler outcomes require the preceding writes to have actually left.
+     * ({@see self::cleanup()}). Handler outcomes and window requests require the preceding writes to have actually left.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
      * @throws InvalidFormatException Never: a numbered local failure has a reason only for TooLarge
@@ -2400,6 +2410,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 return;
             }
             $write = static fn (WorkerDaemonClient $client) => $client->sendEncodedLine($line);
+        } elseif ($message instanceof WorkerProtectedModeWindowRequestDTO) {
+            $write = $this->daemonClient?->prepareWindowRequest($message);
+            if ($write === null) {
+                return;
+            }
         } else {
             $write = static fn (WorkerDaemonClient $client) => $client->send($message);
         }
@@ -2414,10 +2429,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $this->waitingInTurn[$orderKey] = ($this->waitingInTurn[$orderKey] ?? 0) + 1;
         }
         $client = $this->daemonClient;
-        $requiresStream = $message instanceof WorkerAgentSignalOutcomeDTO;
+        $requiresStream = $message instanceof WorkerAgentSignalOutcomeDTO || $message instanceof WorkerProtectedModeWindowRequestDTO;
         $this->rtSyncStream->writeInTurn(function () use ($client, $write, $requiresStream, $orderKey): void {
             if ($requiresStream && $this->rtSyncStream === null) {
-                return; // Cleanup detached the stream with unwritten parts ahead of this report.
+                return; // Cleanup detached the stream with unwritten parts ahead of this frame.
             }
             if ($orderKey !== null && isset($this->waitingInTurn[$orderKey]) && --$this->waitingInTurn[$orderKey] === 0) {
                 unset($this->waitingInTurn[$orderKey]);
@@ -2468,7 +2483,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
         return $message instanceof WorkerRtSourceReleasedDTO || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof WorkerTestCronFiredDTO
-            || $message instanceof WorkerAgentSignalOutcomeDTO;
+            || $message instanceof WorkerAgentSignalOutcomeDTO
+            || ($message instanceof WorkerProtectedModeWindowRequestDTO);
     }
 
     /**
@@ -5740,6 +5756,11 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->dispatchProcessSignals();
         if ($this->daemonClient !== null) {
             try {
+                $this->retireQueuedWindowRequests($this->daemonClient);
+            } catch (EnvException | InvalidFormatException $failure) {
+                $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_DISPATCH_SIGNALS, $failure);
+            }
+            try {
                 $this->daemonClient->close();
             } catch (SocketException $e) {
                 // Ignore errors during cleanup
@@ -6485,6 +6506,56 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
+     * Settles window requests that never reached the connection's write path before shutdown.
+     *
+     * @param WorkerDaemonClient $client The daemon connection this worker is leaving
+     * @throws InvalidFormatException Never: locally assigned request numbers are positive
+     */
+    private function retireQueuedWindowRequests(WorkerDaemonClient $client): void
+    {
+        while (($entry = Hilos::$sr?->consumeDispatchEntry()) !== null) {
+            if ($entry instanceof SignalDTO && $entry->data instanceof ProtectedModeWindowSignalData) {
+                WorkerDaemonClient::reportWindowOutcome(new ProtectedModeWindowOutcomeDTO(
+                    $client->nextWindowRequestId(),
+                    DeliveryOutcome::NotDelivered,
+                ));
+            }
+        }
+    }
+
+    /**
+     * @param ProtectedModeWindowSignalData $data Contribution with its original placement deadline
+     * @throws InvalidFormatException When an internal request cannot form its envelope
+     * @throws InvalidArgumentException Never: the part capacity is positive
+     */
+    private function sendWindowRequest(ProtectedModeWindowSignalData $data): void
+    {
+        $client = $this->daemonClient;
+        if ($client === null) {
+            return;
+        }
+        $requestId = $client->nextWindowRequestId();
+        if (!$data instanceof ProtectedModeCircleSignalData) {
+            $this->sendToDaemon(WorkerProtectedModeWindowRequestDTO::forSignal($data, $requestId));
+            return;
+        }
+
+        $write = $client->prepareCircle($data, $requestId);
+        if ($this->circleAwaitingDispatch === $data->freezeId) {
+            $this->circleAwaitingDispatch = null;
+        }
+        if ($this->rtSyncStream === null) {
+            $write($client);
+        } else {
+            $this->rtSyncStream->writeInTurn(function () use ($client, $write): void {
+                if ($this->rtSyncStream !== null) {
+                    $write($client);
+                }
+            });
+        }
+    }
+
+    /**
      * @param ProtectedModeEnableSignalData|ProtectedModeDisableSignalData $data Exact queued payload
      * @throws InvalidFormatException When the worker builds an invalid request address
      */
@@ -6512,13 +6583,27 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $frame = $data instanceof ProtectedModeEnableSignalData
             ? new WorkerProtectedModeEnableDTO($data, $requestId, $request->deadlineAtMs)
             : new WorkerProtectedModeDisableDTO($data, $requestId, $request->deadlineAtMs);
-        $this->protectedModeRequests[$requestId] = [WeakReference::create($agent), $request, $client, $expectedFreezeId];
-        try {
-            $client->sendProtectedModeRequest($frame);
-        } catch (InvalidFormatException $failure) {
-            unset($this->protectedModeRequests[$requestId]);
-            Logger::logAgentWarning($agent->getId(), $failure->getMessage());
-            $this->deliverProtectedModeOutcome($agent, $request, new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+        $origin = WeakReference::create($agent);
+        $this->protectedModeRequests[$requestId] = [$origin, $request, $client, $expectedFreezeId];
+        $send = function () use ($client, $frame, $requestId, $origin, $request): void {
+            if ($this->daemonClient !== $client || ($this->protectedModeRequests[$requestId][2] ?? null) !== $client) {
+                return;
+            }
+            try {
+                $client->sendProtectedModeRequest($frame);
+            } catch (InvalidFormatException $failure) {
+                unset($this->protectedModeRequests[$requestId]);
+                $agent = $origin->get();
+                if ($agent !== null && $this->agentManager->getAgent($agent->getId()) === $agent) {
+                    Logger::logAgentWarning($agent->getId(), $failure->getMessage());
+                    $this->deliverProtectedModeOutcome($agent, $request, new ProtectedModeRequestOutcome(DeliveryOutcome::NotDelivered));
+                }
+            }
+        };
+        if ($this->rtSyncStream === null) {
+            $send();
+        } else {
+            $this->rtSyncStream->writeInTurn($send);
         }
     }
 
@@ -6690,7 +6775,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             if ($signalType === SignalTypeConstants::PROTECTED_MODE_VERIFY) {
                 if ($signal->data instanceof ProtectedModeVerifySignalData) {
-                    $this->sendToDaemon(new WorkerProtectedModeVerifyDTO($signal->data));
+                    $this->sendWindowRequest($signal->data);
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - protected-mode verify carries invalid data: ' . get_class($signal->data));
                 }
@@ -6698,7 +6783,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             if ($signalType === SignalTypeConstants::PROTECTED_MODE_PROGRESS) {
                 if ($signal->data instanceof ProtectedModeProgressSignalData) {
-                    $this->sendToDaemon(new WorkerProtectedModeProgressDTO($signal->data));
+                    $this->sendWindowRequest($signal->data);
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - protected-mode progress carries invalid data: ' . get_class($signal->data));
                 }
@@ -6706,7 +6791,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             if ($signalType === SignalTypeConstants::PROTECTED_MODE_PASS) {
                 if ($signal->data instanceof ProtectedModePassSignalData) {
-                    $this->sendToDaemon(new WorkerProtectedModePassDTO($signal->data));
+                    $this->sendWindowRequest($signal->data);
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - protected-mode pass carries invalid data: ' . get_class($signal->data));
                 }
@@ -6714,7 +6799,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             if ($signalType === SignalTypeConstants::PROTECTED_MODE_CIRCLE) {
                 if ($signal->data instanceof ProtectedModeCircleSignalData) {
-                    $this->sendToDaemon(new WorkerProtectedModeCircleDTO($signal->data));
+                    $this->sendWindowRequest($signal->data);
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - protected-mode circle carries invalid data: ' . get_class($signal->data));
                 }
@@ -6722,7 +6807,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             }
             if ($signalType === SignalTypeConstants::PROTECTED_MODE_REFREEZE) {
                 if ($signal->data instanceof ProtectedModeRefreezeSignalData) {
-                    $this->sendToDaemon(new WorkerProtectedModeRefreezeDTO($signal->data));
+                    $this->sendWindowRequest($signal->data);
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - protected-mode refreeze carries invalid data: ' . get_class($signal->data));
                 }

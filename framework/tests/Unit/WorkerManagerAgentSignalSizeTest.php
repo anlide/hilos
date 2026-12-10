@@ -17,13 +17,17 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeProgressDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -124,6 +128,53 @@ final class WorkerManagerAgentSignalSizeTest extends TestCase
             Hilos::$sr = $previousRouter;
             $client->close();
             fclose($peer);
+        }
+    }
+
+    public function testTheWorkerQueuesAWindowRequestWithItsOriginalDeadline(): void
+    {
+        $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
+        $this->assertTrue(socket_set_nonblock($sockets[0]));
+        $this->assertTrue(socket_set_nonblock($sockets[1]));
+        $client = new class ($sockets[0]) extends WorkerDaemonClient {
+            public function __construct(Socket $socket)
+            {
+                $this->socket = $socket;
+                $this->state = DaemonConnectionState::CONNECTED;
+            }
+        };
+        $previousRouter = Hilos::$sr;
+        $previousCluster = Hilos::$cluster;
+        Hilos::$cluster = null;
+        try {
+            $worker = $this->worker($client);
+            $deadline = TimeHelper::nowMs() - 1;
+            $signal = new ProtectedModeProgressSignalData('sender', null, 'freeze-1', 'epoch-2', $deadline);
+            Hilos::$sr->queueSignal(
+                new SignalSource(SignalSource::AGENT, 'sender'),
+                new SignalType(SignalTypeConstants::PROTECTED_MODE_PROGRESS),
+                new SignalName(SignalTypeConstants::PROTECTED_MODE_PROGRESS),
+                $signal,
+            );
+
+            new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($worker);
+            $client->write();
+
+            $line = socket_read($sockets[1], 4096, PHP_BINARY_READ);
+            $this->assertIsString($line);
+            $frame = WorkerDTO::factoryWorkerDTO($line);
+            $this->assertInstanceOf(WorkerProtectedModeProgressDTO::class, $frame);
+            $this->assertSame(1, $frame->requestId);
+            $this->assertSame($deadline, $frame->deadlineAtMs);
+            $this->assertSame('freeze-1', $frame->data->freezeId);
+            $this->assertSame('epoch-2', $frame->data->progressEpoch);
+        } finally {
+            $client->markShouldClose();
+            $client->getNextMessage();
+            $client->close();
+            socket_close($sockets[1]);
+            Hilos::$cluster = $previousCluster;
+            Hilos::$sr = $previousRouter;
         }
     }
 

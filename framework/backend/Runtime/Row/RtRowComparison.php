@@ -26,7 +26,11 @@ final class RtRowComparison
         while ($stack->head !== null) {
             yield new RtWork();
             $frame = $stack->head;
-            if ($frame->left->kind() !== $frame->right->kind()) {
+            if ($frame->left->sharesValueWith($frame->right)) {
+                $stack->pop();
+                continue;
+            }
+            if ($frame->left->kind() !== $frame->right->kind() || $frame->left->entryCount() !== $frame->right->entryCount()) {
                 return false;
             }
             if ($frame->left->kind() === RtRowKind::Scalar) {

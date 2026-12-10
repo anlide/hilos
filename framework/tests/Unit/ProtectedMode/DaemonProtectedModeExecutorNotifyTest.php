@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\ProtectedMode;
 
+use Closure;
+use Generator;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
@@ -12,6 +14,9 @@ use Hilos\Hilos;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\ProtectedMode\FreezeWindowNotification;
+use Hilos\ProtectedMode\FreezeWindowSessionNotice;
 use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
 use Hilos\ProtectedMode\ProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeInitiatorRelay;
@@ -19,9 +24,13 @@ use Hilos\ProtectedMode\ProtectedModeStubCopy;
 use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\ProtectedModeAdmission;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -264,6 +273,60 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
         $this->assertNotNull($state->bannerMessage);
     }
 
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testALongStandaloneWindowReleasesItsEffectsInSharedPortions(bool $direct): void
+    {
+        $work = new WorkerCircleWork();
+        $this->executor = new DaemonProtectedModeExecutor(circleWork: $work);
+        $operator = StateProtectedModeRuntime::hashSessionToken('operator');
+        $hashes = array_map(StateProtectedModeRuntime::hashSessionToken(...), array_map(strval(...), range(1, 80)));
+        $freeze = $this->freeze()->withInitiatorSessionTokenHash($operator);
+        if ($direct) {
+            $this->executor->enterVerificationWindow($freeze, 'accept-7');
+        } else {
+            $this->executor->enterActivating($freeze, 'accept-7');
+            $this->executor->enterActive();
+        }
+        $this->photographCircle([$operator, ...$hashes]);
+        if (!$direct) {
+            $this->executor->enterVerifying();
+        }
+        $competingSteps = 0;
+        $work->enqueue((static function () use (&$competingSteps): Generator {
+            for ($step = 0; $step < 48; ++$step) {
+                yield 1024;
+                ++$competingSteps;
+            }
+        })());
+
+        $this->executor->finishVerifying();
+        $this->assertSame([], $this->notifier->sessionFrames);
+
+        $bytes = 0;
+        $passesWithAdmissions = 0;
+        for ($turn = 0; $turn < 256 && $work->hasWork(); ++$turn) {
+            $before = count($this->notifier->sessionFrames);
+            $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, FreezeDispatchBudget::BYTES);
+            $work->advance($budget);
+            $bytes += $budget->usedBytes();
+            $released = count($this->notifier->sessionFrames) - $before;
+            $this->assertLessThanOrEqual($budget->usedSteps(), $released);
+            $passesWithAdmissions += (int)($released > 0);
+        }
+
+        $this->assertFalse($work->hasWork());
+        $this->assertSame(48, $competingSteps);
+        $this->assertGreaterThan(48 * 1024, $bytes);
+        $this->assertGreaterThan(1, $passesWithAdmissions);
+        $events = $direct ? ['locked'] : [];
+        foreach ([$operator, ...$hashes] as $hash) {
+            $events[] = 'state:' . $hash;
+            $events[] = 'reassess:' . $hash;
+        }
+        $this->assertSame($events, $this->notifier->windowEvents);
+    }
+
     public function testTheWindowAnswersTheOperatorsOpenPagesAgain(): void
     {
         // Out of the stub is not far enough: each tab lands on the page it had, answered while the
@@ -324,7 +387,7 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
         $this->assertSame(['session-hash-7', 'circle-hash-1'], $this->notifier->reassessedSessions);
     }
 
-    public function testTheLateFullPhotographOnlyReassessesNewCircleSessions(): void
+    public function testAnAcceptedCircleNoticeReassessesItsAddressedSession(): void
     {
         $generation = 'f1:issuer:1';
         $freeze = $this->freeze()->withFreezeId($generation)->withInitiatorSessionTokenHash('session-hash-7');
@@ -341,7 +404,10 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
             ['session-hash-7', 'admitted-hash', 'new-circle-hash'],
             $generation,
         ));
-        $this->executor->announceVerifierCircle($generation);
+        $this->executor->finishVerifying(new FreezeWindowNotification(
+            static fn (): bool => true,
+            sessionTokenHash: 'new-circle-hash',
+        ));
 
         $this->assertSame(
             ['session-hash-7', 'admitted-hash', 'new-circle-hash'],
@@ -512,6 +578,25 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
         $this->assertSame(['hash-a'], Hilos::$rt?->hilosProtectedModeRuntime?->passHashes);
     }
 
+    public function testAcceptedWindowReassessesEachNewSessionWhileItsDecisionIsCurrent(): void
+    {
+        $this->executor->enterActivating($this->freeze()->withInitiatorSessionTokenHash('operator'), 'accept-7');
+        $this->executor->enterActive();
+        $this->photographCircle(['circle-member']);
+        $this->executor->enterVerifying();
+        $this->executor->finishVerifying(new FreezeWindowNotification(static fn (): bool => true));
+        $this->executor->finishVerifying(new FreezeWindowNotification(static fn (): bool => true, 'operator'));
+        $this->executor->finishVerifying(new FreezeWindowNotification(static fn (): bool => true, 'circle-member'));
+
+        $this->assertSame(
+            ['state:operator', 'reassess:operator', 'state:circle-member', 'reassess:circle-member'],
+            $this->notifier->admissionEvents,
+        );
+        $this->executor->finishVerifying(new FreezeWindowNotification(static fn (): bool => false, 'circle-member'));
+        $this->assertSame(['operator', 'circle-member'], $this->notifier->reassessedSessions);
+        $this->assertCount(2, $this->notifier->sessionFrames);
+    }
+
     public function testClosingBackFromTheWindowIsAnEntryThatTakesTheCodeFieldAway(): void
     {
         $this->executor->enterActivating($this->freeze(), 'accept-7');
@@ -595,10 +680,10 @@ final class DaemonProtectedModeExecutorNotifyTest extends TestCase
         $this->executor->enterActivating($this->freeze()->withInitiatorSessionTokenHash('session-hash-7'), 'accept-7');
         $this->executor->enterActive();
 
-        $this->executor->notifyInitiatorReady();
+        $this->executor->notifyInitiatorReady('ready-freeze');
 
         $this->assertSame([
-            ['agentType' => 'backup', 'agentIndex' => '2'],
+            ['agentType' => 'backup', 'agentIndex' => '2', 'freezeId' => 'ready-freeze'],
         ], $relay->readyCalls);
     }
 
@@ -724,9 +809,25 @@ final class RecordingClientNotifier implements ProtectedModeClientNotifier
     }
 
     /**
+     * @param ProtectedModeStateSignalData $state State to announce
+     * @param string $sessionTokenHash Hash of the session receiving the notice
+     * @param Closure(): bool $isCurrent Checks the decision at the addressed effect
+     * @param ?FreezeWindowSessionNotice $notice Retained progress for the original cohort
+     */
+    public function queueProtectedModeWindowSession(
+        ProtectedModeStateSignalData $state, string $sessionTokenHash, Closure $isCurrent, ?FreezeWindowSessionNotice $notice = null,
+    ): void {
+        if ($isCurrent()) {
+            $this->notifyProtectedModeSessionState($state, $sessionTokenHash);
+            $this->reassessPagesOfSession($sessionTokenHash);
+            $notice?->finish();
+        }
+    }
+
+    /**
      * @param ProtectedModeStateSignalData $state Frame announced to the connections the freeze still holds
      */
-    public function notifyProtectedModeLockedOutState(ProtectedModeStateSignalData $state): void
+    public function notifyProtectedModeLockedOutState(ProtectedModeStateSignalData $state, ?ProtectedModeAdmission $prepared = null): void
     {
         $this->lockedOutFrames[] = $state;
         $this->windowEvents[] = 'locked';
@@ -769,17 +870,18 @@ final class RecordingDirectWindowFreezer implements ProtectedModeAgentFreezer
  */
 final class RecordingInitiatorRelay implements ProtectedModeInitiatorRelay
 {
-    /** @var list<array{agentType: string, agentIndex: ?string}> */
+    /** @var list<array{agentType: string, agentIndex: ?string, freezeId: ?string}> */
     public array $readyCalls = [];
 
     /** @var list<array{agentType: string, agentIndex: ?string, reason: string}> */
     public array $refusedCalls = [];
 
-    public function deliverProtectedModeReady(string $agentType, ?string $agentIndex): void
+    public function deliverProtectedModeReady(string $agentType, ?string $agentIndex, ?string $freezeId): void
     {
         $this->readyCalls[] = [
             'agentType' => $agentType,
             'agentIndex' => $agentIndex,
+            'freezeId' => $freezeId,
         ];
     }
 

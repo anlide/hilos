@@ -7,6 +7,7 @@ namespace Hilos\Core\Agent;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\CLI\Commands\CommandChannelClientTrait;
 use Hilos\Core\CLI\Commands\TestOnlyCommand;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -350,7 +351,9 @@ trait ProtectedModeTestDriverTrait
         $this->armProtectedModeTest($data->correlationId, StateProtectedModeRuntime::PHASE_VERIFYING);
 
         try {
-            $this->requestProtectedModeVerify();
+            $this->queueProtectedModeVerify(
+                (int)(($this->protectedModeTestSince + CommandChannelWindows::AGENT_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND),
+            );
         } catch (InvalidArgumentException $e) {
             $this->clearProtectedModeTest();
             $this->refuseProtectedModeTest($data->correlationId, 'verify request failed: ' . $e->getMessage());

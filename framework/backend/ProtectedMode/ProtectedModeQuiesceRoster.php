@@ -33,6 +33,9 @@ interface ProtectedModeQuiesceRoster
     /** @return int Revision of the published pending set, independent of in-progress scans */
     public function pendingNodesRevision(): int;
 
+    /** @return ?FreezeBarrierRoster Outstanding participants at the published revision, or null when empty or unavailable */
+    public function pendingRoster(): ?FreezeBarrierRoster;
+
     /**
      * Names the nodes whose quiesced report the leader is still waiting for.
      *

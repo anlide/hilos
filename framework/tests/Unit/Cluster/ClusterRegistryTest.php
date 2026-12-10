@@ -93,6 +93,35 @@ final class ClusterRegistryTest extends TestCase
         $this->assertSame(2, $registry->version());
     }
 
+    public function testWritersKeepTheirStorageWhileARegistryVisitIsParked(): void
+    {
+        $registry = new ClusterRegistry();
+        for ($index = 0; $index < 4080; ++$index) {
+            $id = 'member-' . $index;
+            $registry->recordPeer(NodeIdentity::of($id, $id, NodeRole::Master, []), 100.0);
+        }
+        $old = $registry->visitNodes();
+        $old->rewind();
+        self::assertSame('member-0', $old->current()->nodeId);
+        $before = memory_get_usage();
+        $registry->mergeMembership(NodeIdentity::of('member-1', 'Renamed', NodeRole::Master, []), 101.0);
+        $registry->markOffline('member-2', 101.0);
+        $registry->merge(NodeIdentity::of('new-member', 'New member', NodeRole::Master, []), true, 101.0);
+        $writerBytes = memory_get_usage() - $before;
+        self::assertLessThan(16 * 1024, $writerBytes);
+        $old->next();
+        self::assertFalse($old->valid());
+
+        $visits = 0;
+        foreach ($registry->visitNodes() as $node) {
+            ++$visits;
+        }
+        self::assertSame(4081, $visits);
+        self::assertSame('new-member', $node->nodeId);
+        self::assertSame('Renamed', $registry->node('member-1')?->name);
+        self::assertFalse($registry->isOnline('member-2'));
+    }
+
     public function testMarkOfflineIsNoOpForUnknownOrAlreadyOffline(): void
     {
         $registry = new ClusterRegistry();

@@ -18,7 +18,9 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
+use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
@@ -117,7 +119,7 @@ final class PeerMembershipTopicTest extends TestCase
         foreach (['a' => 'b', 'b' => 'a'] as $owner => $receiver) {
             $numbered = array_filter($pipe->deliveredFrames($owner), static fn (string $line): bool =>
                 isset(json_decode($line, true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE]));
-            $frames = array_map(PeerDTO::fromWire(...), array_values($numbered));
+            $frames = array_map(PeerFreezeWireFixture::frame(...), array_values($numbered));
             self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
             self::assertSame(1, $frames[0]->version);
             self::assertSame([$owner], array_column($frames[0]->picture->nodes, 'nodeId'));
@@ -173,10 +175,10 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertEquals(new MembershipLeadershipClaim(2, false), $frames[1]->change->value);
         self::assertSame(4, $copy->version);
         self::assertEquals($frames[1]->change->value, $copy->picture->leadership);
-        $freezeFrames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $next->deliveredFrames('a')),
+        $freezeFrames = array_values(array_filter(array_map(PeerFreezeWireFixture::frame(...), $next->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Freeze));
         self::assertSame([2, 3], array_column($freezeFrames, 'version'));
-        $snapshots = array_filter(array_map(PeerDTO::fromWire(...), $next->deliveredFrames('a')),
+        $snapshots = array_filter(array_map(PeerFreezeWireFixture::frame(...), $next->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::Freeze);
         self::assertSame([], $snapshots);
 
@@ -457,7 +459,7 @@ final class PeerMembershipTopicTest extends TestCase
                 ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'a');
             $server->publishLeadership($intent->term, true);
             $server->publishFreezeIntent($intent);
-            self::assertTrue($server->hasPositionedFreezeIntent($held, $intent));
+            self::assertFalse($server->hasPositionedFreezeIntent($held, $intent));
         });
         $this->network->run();
         self::assertSame('a', $this->network->within('s', $slave->leaderNodeId(...)));
@@ -491,7 +493,7 @@ final class PeerMembershipTopicTest extends TestCase
         $this->network->run();
         self::assertSame($held, $this->session('s', 'a'));
         self::assertEquals($released, $slave->freezePicture($held)?->intent);
-        $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $second->deliveredFrames('a')),
+        $frames = array_values(array_filter(array_map(PeerFreezeWireFixture::frame(...), $second->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicChangeDTO && $frame->topic === PeerTopicName::Freeze));
         self::assertSame([2, 3], array_column($frames, 'version'));
         self::assertEquals([$intent, $released], [$frames[0]->change->value, $frames[1]->change->value]);
@@ -553,6 +555,72 @@ final class PeerMembershipTopicTest extends TestCase
             $placement->detachEventLoop();
             $loop->close();
         }
+    }
+
+    /** A hosting master can take the election heartbeat before the numbered change from the campaign. */
+    public function testACampaignPublicationBehindTheWinningHeartbeatKeepsPlacementAvailable(): void
+    {
+        $this->network->addNode('c', NodeRole::Master, [ResourceProfile::RESOURCE_SLOTS . NodeCapacities::CAPACITY_SEPARATOR . '1']);
+        $executor = new NativePlacementExecutor();
+        $coordinator = $this->coordinator('c', ['a', 'c'], 2, $this->createStub(LeadershipObserver::class));
+        $placement = $this->network->within('c', function () use ($coordinator, $executor): ClusterPlacement {
+            $server = $this->network->server('c');
+            Hilos::$cluster->registerLeadership($coordinator);
+            $placement = new ClusterPlacement('c', $server, $executor);
+            new ReflectionProperty($server, 'placement')->setValue($server, $placement);
+            Hilos::$cluster->registerPlacement($placement);
+            $server->registerHostedAgentsTopic($placement, rejoinStops: true);
+            return $placement;
+        });
+        $pipe = $this->network->link('a', 'c');
+        $this->network->run();
+        $receiver = $this->network->server('c');
+        $held = $this->session('c', 'a');
+        self::assertTrue($receiver->hasActiveLinkToNode('a'));
+        self::assertEquals(new FreezePicture(null, null), $receiver->freezePicture($held));
+
+        $leader = $this->network->server('a');
+        $prior = count($pipe->deliveredFrames('a'));
+        $outcomes = [];
+        $this->network->within('a', static function () use ($leader, &$outcomes): void {
+            $leader->publishLeadership(1, false);
+            $leader->publishLeadership(1, true);
+            $leader->broadcastToMasters(new PeerHeartbeatDTO(1, 'a', true));
+            $order = new PeerPlaceAgentDTO('render', '9', new PlacementId('a', 1, 1));
+            $leader->request('c', $order, static function (PeerRequestOutcome $outcome) use (&$outcomes): void {
+                $outcomes[] = $outcome->outcome;
+            });
+        });
+        $this->network->run();
+
+        $authority = [];
+        foreach (array_slice($pipe->deliveredFrames('a'), $prior) as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerHeartbeatDTO) {
+                $authority[] = $frame;
+            } elseif ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof MembershipChange
+                && $frame->change->value instanceof MembershipLeadershipClaim) {
+                $authority[] = $frame->change->value;
+            }
+        }
+        self::assertEquals([
+            new PeerHeartbeatDTO(1, 'a', true),
+            new MembershipLeadershipClaim(1, false),
+            new MembershipLeadershipClaim(1, true),
+        ], $authority);
+        self::assertSame('a', $coordinator->leaderId());
+        self::assertSame([['render', '9']], $executor->executed);
+        self::assertSame([DeliveryOutcome::Done], $outcomes);
+        $this->network->within('c', static fn () => $placement->requirePlacement('render', '8'));
+        $this->network->run();
+        $asks = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('c')),
+            static fn (PeerDTO $frame): bool => $frame instanceof PeerPlacementRequestDTO));
+        self::assertCount(1, $asks);
+        self::assertSame(1, $asks[0]->authorityTerm);
+
+        $this->network->within('a', static fn () => $leader->publishLeadership(1, false));
+        $this->network->run();
+        self::assertFalse($this->network->within('c', static fn () => $placement->acceptsLeaderCommand('a', 1)));
     }
 
     /** @param bool $snapshot Whether the first picture already releases the placing master */

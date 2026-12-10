@@ -20,11 +20,15 @@ use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
+use Hilos\Cluster\Peer\Topic\FreezeCircle;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTarget;
 use Hilos\Cluster\Peer\Topic\FreezeTopic;
-use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
+use Hilos\Cluster\Peer\Topic\FreezeWindowAdmission;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
+use Hilos\Cluster\Peer\Topic\FreezeWindow;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
@@ -38,6 +42,7 @@ use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
@@ -425,7 +430,7 @@ final class PeerTopicCopyTest extends TestCase
                 true,
                 $roster,
                 $descriptor,
-                new FreezeWindowSnapshot($hashes, [], 0, []),
+                new FreezeWindow($hashes, [], null),
             ), []);
             for ($version = 1; $version <= 40; ++$version) {
                 $hashes[] = hash('sha256', "code-{$version}");
@@ -441,7 +446,7 @@ final class PeerTopicCopyTest extends TestCase
             $sessions[2] = $next;
             $topic->subscribe($next);
             self::assertSame(41, $frames[$next->id][0]->version);
-            self::assertSame($hashes, $frames[$next->id][0]->picture->intent->target->slaveWindow->passHashes);
+            self::assertSame($hashes, $frames[$next->id][0]->picture->intent->target->window->passHashes);
             self::assertSame(0, $examined);
 
             $atOtherOwner = null;
@@ -471,10 +476,12 @@ final class PeerTopicCopyTest extends TestCase
         }
     }
 
+    /** @param string $recipient Publication or copy path that releases the historical window */
     #[TestWith(['live'])]
     #[TestWith(['refused'])]
     #[TestWith(['empty'])]
     #[TestWith(['copy'])]
+    #[TestWith(['ended copy'])]
     public function testHistoricalWindowRetiresAcrossNativePortions(string $recipient): void
     {
         $sent = [];
@@ -496,16 +503,27 @@ final class PeerTopicCopyTest extends TestCase
                 true,
                 ['leader'],
                 $descriptor,
-                new FreezeWindowSnapshot($hashes, [], 0, []),
+                new FreezeWindow($hashes, [], null),
             ), []);
             $release = $first->withRelease($descriptor->freezeId, null);
-            if ($recipient === 'copy') {
+            if ($recipient === 'copy' || $recipient === 'ended copy') {
                 $copy = $topic->copyFor($this->owner);
                 $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture($first, null)));
-                $copy->applyChange($this->owner, new PeerTopicChangeDTO(
-                    PeerTopicName::Freeze, 2, new FreezeChange(FreezeChange::KIND_INTENT, $release),
-                ));
-                self::assertSame($release, $topic->freshPictureFor($this->owner)->intent);
+                if ($recipient === 'ended copy') {
+                    $successor = $this->session('successor', 'successor-session');
+                    $topic->copyFor($successor)->applySnapshot($successor, new PeerTopicSnapshotDTO(
+                        PeerTopicName::Freeze, 1, new FreezePicture($release, null),
+                    ));
+                    $topic->markStale($this->owner);
+                    self::assertNull($topic->freshPictureFor($this->owner));
+                    self::assertNull($copy->picture?->intent);
+                    self::assertSame($release, $topic->freshPictureFor($successor)->intent);
+                } else {
+                    $copy->applyChange($this->owner, new PeerTopicChangeDTO(
+                        PeerTopicName::Freeze, 2, new FreezeChange(FreezeChange::KIND_INTENT, $release),
+                    ));
+                    self::assertSame($release, $topic->freshPictureFor($this->owner)->intent);
+                }
             } else {
                 if ($recipient !== 'empty') {
                     $topic->subscribe($this->owner);
@@ -522,10 +540,9 @@ final class PeerTopicCopyTest extends TestCase
             })->markReady();
             $loop->tick();
             self::assertTrue($readyAtOtherOwner);
-            $loop->tick();
-            self::assertTrue($topic->hasDelivery());
-            $loop->tick();
-            self::assertFalse($topic->hasDelivery());
+            // Pay for the pass list and membership index, their cursor start, and two steps for the one-member roster.
+            // The publisher can spend one initial step, two recipient visits and two version completions.
+            self::assertRetirementFinishesAcrossNativePortions($loop, $topic, 2 * count($hashes) + 1 + 2 + 5);
             self::assertCount(match ($recipient) { 'live' => 3, 'refused' => 2, default => 0 }, $sent);
             if ($sent !== []) {
                 self::assertStringContainsString($hashes[69], $sent[1]);
@@ -591,6 +608,40 @@ final class PeerTopicCopyTest extends TestCase
             $topic->retireDelivery();
             $oldLoop->close();
             $newLoop->close();
+        }
+    }
+
+    /** Long rights exhaust the byte limit before the step limit and leave the coordinator its share. */
+    public function testRetirementSharesDispatchBytesWithWindowReduction(): void
+    {
+        $topic = new FreezeTopic(static fn (): bool => true, static fn (): bool => true, hasSyncDemand: static fn (): bool => true);
+        $loop = new EventLoop();
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $hashes = array_map(static fn (string $letter): string => str_repeat($letter, 4096), range('a', 'i'));
+            $circle = new FreezeCircle(count($hashes), $hashes);
+            unset($hashes);
+            $retirement = $topic->queueRetirement(...);
+            FreezePayloadRetirement::bind($circle, $retirement);
+            unset($circle);
+
+            $loop->tick();
+            $budget = $topic->syncBudget();
+            self::assertNotNull($budget);
+            self::assertTrue($topic->hasDelivery());
+            self::assertSame(8192, $budget->takeExact(8192));
+            self::assertNull($budget->takeExact());
+            self::assertSame($budget, $topic->syncBudget());
+
+            $loop->tick();
+            // Both the photographed hashes and their membership keys consume the peer share.
+            self::assertTrue($topic->hasDelivery());
+            self::assertNotSame($budget, $topic->syncBudget());
+            $loop->tick();
+            self::assertFalse($topic->hasDelivery());
+        } finally {
+            $topic->retireDelivery();
+            $loop->close();
         }
     }
 
@@ -664,6 +715,73 @@ final class PeerTopicCopyTest extends TestCase
         self::assertNull($topic->freshPictureFor($current));
         self::assertSame(2, $copy->version);
         self::assertSame($applied, $copy->picture->applied);
+    }
+
+    /** A cleared local window and a stale peer copy both retire their admission list and pair index. */
+    public function testFreezeWindowLocalInputAndStaleCopyRetireTheirStorageInPortions(): void
+    {
+        $held = $this->owner;
+        $topic = new FreezeTopic(static fn (PeerNodeSession $session): bool => $session === $held, static fn (): bool => true);
+        $loop = new EventLoop();
+        $topic->bindDeliveryLoop($loop);
+        try {
+            $admissions = array_map(
+                static fn (int $number): FreezeWindowAdmission => new FreezeWindowAdmission('pass', "session-{$number}"),
+                range(1, 70),
+            );
+            // Each admission has a list entry and an index leaf. The index has one shared pass key and each cursor starts once.
+            $retirementSteps = 2 * count($admissions) + 1 + 2;
+            $generation = 'f1:issuer:1';
+            $topic->retainLocalWindowInput(new FreezeWindowInput($generation, null, $admissions));
+            self::assertSame($generation, $topic->localWindowInput()->freezeId);
+            $topic->retainLocalWindowInput(null);
+            self::assertNull($topic->localWindowInput());
+            $loop->tick();
+            // The publisher starts once and completes two versions with no subscribers.
+            self::assertRetirementFinishesAcrossNativePortions($loop, $topic, $retirementSteps + 3);
+
+            $copy = $topic->copyFor($held);
+            $input = new FreezeWindowInput($generation, null, $admissions);
+            $copy->applySnapshot($held, new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 3, new FreezePicture(null, null, $input)));
+            $applied = new FreezeChange(FreezeChange::KIND_APPLIED, new FreezeApplied($generation, ProtectedModeRuntime::PHASE_ACTIVE, true));
+            $change = new PeerTopicChangeDTO(PeerTopicName::Freeze, 4, $applied);
+            self::assertSame($change->change, $copy->applyChange($held, $change));
+            self::assertNull($copy->applyChange($held, $change));
+            self::assertSame($input, $topic->freshPictureFor($held)->windowInput);
+            unset($input, $change);
+            $gap = new PeerTopicChangeDTO(PeerTopicName::Freeze, 6, $applied);
+            self::assertNull($copy->applyChange($held, $gap));
+            self::assertNull($topic->freshPictureFor($held));
+            self::assertNull($copy->picture->windowInput);
+            $loop->tick();
+            self::assertRetirementFinishesAcrossNativePortions($loop, $topic, $retirementSteps);
+        } finally {
+            $topic->retireDelivery();
+            $loop->close();
+        }
+    }
+
+    /**
+     * Checks the pending work after the first dispatch and bounds the rest of the retirement.
+     *
+     * @param EventLoop $loop Native loop that dispatches the topic owner
+     * @param FreezeTopic $topic Owner of the retired storage
+     * @param int $steps Upper bound for the fixture's entries, cursor starts and publisher visits
+     */
+    private static function assertRetirementFinishesAcrossNativePortions(EventLoop $loop, FreezeTopic $topic, int $steps): void
+    {
+        self::assertTrue($topic->hasDelivery(), 'Expected retirement work after dispatch 1');
+        for ($portion = 2; $portion <= 3; ++$portion) {
+            $loop->tick();
+            self::assertTrue($topic->hasDelivery(), "Expected retirement work after dispatch {$portion}");
+        }
+
+        // The short keys and values in these fixtures fit the byte allowance for a full dispatch of steps.
+        $maxPortions = (int)ceil($steps / FreezeDispatchBudget::STEPS);
+        for ($portion = 3; $portion < $maxPortions && $topic->hasDelivery(); ++$portion) {
+            $loop->tick();
+        }
+        self::assertFalse($topic->hasDelivery(), "Retirement exceeded {$maxPortions} dispatches");
     }
 
     private function session(string $nodeId, string $id): PeerNodeSession

@@ -11,6 +11,7 @@ use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\WorkerConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -23,6 +24,7 @@ use Hilos\Core\Agent\Daemon\AgentStartSink;
 use Hilos\Core\Agent\DTO\AgentMessageDTOInterface;
 use Hilos\Core\Analytics\AnalyticsCollector;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Daemon\SignalDispatcher;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
@@ -36,6 +38,7 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Hilos;
@@ -45,10 +48,13 @@ use Hilos\ProtectedMode\ProtectedModeEntryGate;
 use Hilos\ProtectedMode\ProtectedModeSettingsSink;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\AwaitingWorkerAgent;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
@@ -56,6 +62,7 @@ use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeSettingsDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisteredDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
@@ -88,10 +95,100 @@ final class WorkerServerQueueEventLoopTest extends TestCase
     /** @var list<Socket> Same-process worker ends */
     private array $peers = [];
 
+    /**
+     * @param string $transition Original window or browser change after the request takes its IPC turn
+     */
+    #[TestWith(['current'])]
+    #[TestWith(['window revoked'])]
+    #[TestWith(['registration replaced'])]
+    #[TestWith(['registration replaced in the RT turn'])]
+    #[TestWith(['IPC closes in the RT turn'])]
+    public function testUnstartedMaintenanceSubscribeSettlesAtItsOwnIpcOffset(string $transition): void
+    {
+        [$worker, $peer] = $this->worker(1);
+        $this->server->request('regular');
+        $this->send($peer, new WorkerAgentStartedDTO('regular', 'regular'));
+        $this->pump();
+        $worker->write();
+        self::assertSame([AgentStartDTO::MESSAGE_TYPE], array_column($this->peerFrames($peer), WorkerDTO::TYPE));
+        $worker->setRtSyncStreamWake(static function (): void {});
+        $rt = $worker->rtSyncStream();
+        $rt->send(new RtSyncCreatedSignalData('connections', 'maintenance-tab', ['sessionToken' => 'browser session']));
+        $page = HilosPageConstants::HILOS_MAINTENANCE;
+        $request = new WebSocketPageSubscribeSignalDTO('maintenance-tab', $page, deliveryId: 'maintenance-tab:1');
+        $signal = new SignalDTO(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
+            new SignalName($page), $request,
+        );
+        $window = $original = true;
+        $refusals = [];
+        $hold = new MaintenanceSubscribeHold($signal, static function (): void {}, static function (): void {});
+        self::assertSame($signal, $hold->takeSignal());
+        $message = new DaemonAgentMessageDTO('regular', $signal,
+            writePermitted: static function () use (&$window, &$original): bool {
+                return $window && $original;
+            },
+            writeRevoked: static function () use (&$refusals, &$original, $request): void {
+                if ($original) {
+                    $refusals[] = $request->deliveryId;
+                }
+            },
+            maintenanceSubscribe: $hold,
+        );
+        $this->server->sendSignalToAgent('regular', null, $message);
+        $tail = new AgentStopDTO('regular');
+        $worker->sendInTurn($tail->toJson(), 'regular', static fn (): bool => true);
+        self::assertSame([], $this->peerFrames($peer));
+        $charge = new ReflectionProperty(WorkerClient::class, 'windowSubscribeBytes');
+        self::assertGreaterThan(0, $charge->getValue($worker));
+        if ($transition === 'registration replaced in the RT turn') {
+            $original = false;
+            $hold->cancel();
+            self::assertSame(0, $charge->getValue($worker));
+        }
+        if ($transition === 'IPC closes in the RT turn') {
+            SignalDispatcherFixture::owner($this->daemon)->attachEventLoop($this->loop, $this->server, $this->agents, null);
+            $worker->retireAgentSendsAfterFailedDrop();
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            for ($turn = 0; $turn < 16 && $refusals === []; ++$turn) {
+                $this->loop->tick();
+                $dispatch->invoke($this->daemon);
+            }
+            self::assertSame([$request->deliveryId], $refusals);
+            self::assertSame(0, $charge->getValue($worker));
+            self::assertTrue($worker->shouldClose());
+            return;
+        }
+        while ($rt->pump(new RtWorkBudget())) {
+        }
+        $window = $transition === 'current';
+        $original = $original && $transition !== 'registration replaced';
+        self::assertSame(0, $charge->getValue($worker));
+        $worker->write();
+        $prefix = $this->peerFrames($peer);
+        if ($transition === 'registration replaced in the RT turn') {
+            self::assertSame([WorkerRtSyncStreamDTO::MESSAGE_TYPE, AgentStopDTO::MESSAGE_TYPE], array_column($prefix, WorkerDTO::TYPE));
+            self::assertSame($tail->toArray(), $prefix[1]);
+            self::assertSame([], $refusals);
+            return;
+        }
+        self::assertSame([WorkerRtSyncStreamDTO::MESSAGE_TYPE], array_column($prefix, WorkerDTO::TYPE));
+        self::assertSame([], $refusals);
+
+        $frames = [];
+        for ($turn = 0; $turn < 16 && $worker->hasPendingWrite(); ++$turn) {
+            $this->loop->tick();
+            $worker->write();
+            array_push($frames, ...$this->peerFrames($peer));
+        }
+        $expected = $window ? [$message->toArray(), $tail->toArray()] : [$tail->toArray()];
+        self::assertSame($expected, $frames);
+        self::assertSame($transition === 'window revoked' ? [$request->deliveryId] : [], $refusals);
+    }
+
     /** Start reports release the hold inside a bounded parser portion, ahead of its next frame. */
     public function testEntryGateReleasesInsideActualWorkerBurstWithoutScanningOtherFrames(): void
     {
-        [$client, $peer] = $this->worker(1);
+        [, $peer] = $this->worker(1);
         $this->server->request('regular');
         $enteredAfter = null;
         $settingsSeen = 0;
@@ -114,10 +211,15 @@ final class WorkerServerQueueEventLoopTest extends TestCase
             . new WorkerAgentStartedDTO('regular', 'regular')->toJson() . "\n"
             . str_repeat($settingsWire, 130);
         self::assertSame(strlen($wire), socket_write($peer, $wire));
-        $client->read();
+        $this->loop->tick();
+        for ($portion = 0; $portion < 10 && $enteredAfter === null && $this->loop->hasReadyWork(); ++$portion) {
+            $this->loop->tick();
+        }
         self::assertSame(10, $enteredAfter);
         self::assertLessThan(140, $settingsSeen, 'the parser keeps its bounded tail');
-        $this->pump();
+        for ($portion = 0; $portion < 140 && $this->loop->hasReadyWork(); ++$portion) {
+            $this->loop->tick();
+        }
         self::assertSame(140, $settingsSeen);
         self::assertSame(2, $this->server->startingReads, 'only admission and the actual report scan the roster');
         self::assertFalse($this->loop->hasReadyWork());

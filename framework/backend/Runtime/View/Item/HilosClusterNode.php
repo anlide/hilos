@@ -6,6 +6,7 @@ namespace Hilos\Runtime\View\Item;
 
 use Hilos\Runtime\Exception\Item\RtItemActionsClassException;
 use Hilos\Runtime\Exception\Item\RtItemPropertyNotFoundException;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
 use Hilos\Runtime\View\Actions\Collection\HilosClusterNodesActions;
 use Hilos\HilosException;
@@ -58,6 +59,15 @@ final class HilosClusterNode extends RtItem
             StateHilosClusterNode::lastSeen => $this->_state->lastSeen,
             default => parent::__get($name),
         };
+    }
+
+    /**
+     * @internal
+     * @return RtRowValues|string Applied name pages or the existing empty property default
+     */
+    public function nameValue(): RtRowValues|string
+    {
+        return $this->_state->nameValue();
     }
 
     /**

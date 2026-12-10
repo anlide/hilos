@@ -4,9 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Closure;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
+use Hilos\Runtime\ProtectedModeAdmission;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 
 /**
@@ -66,6 +68,19 @@ interface ProtectedModeClientNotifier
     ): void;
 
     /**
+     * Queues an addressed clustered notice with its subscription reassessment.
+     *
+     * @param ProtectedModeStateSignalData $state State to announce
+     * @param string $sessionTokenHash Hash of the session whose connections receive the notice
+     * @param Closure(): bool $isCurrent Checks the decision at the deferred effect
+     * @param ?FreezeWindowSessionNotice $notice Retained progress for the original cohort
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    public function queueProtectedModeWindowSession(
+        ProtectedModeStateSignalData $state, string $sessionTokenHash, Closure $isCurrent, ?FreezeWindowSessionNotice $notice = null,
+    ): void;
+
+    /**
      * Pushes the protected-mode state to every connection on this node the freeze still locks out.
      *
      * The third address of the seam, for a verdict meant for the held alone: the first minted pass
@@ -77,9 +92,10 @@ interface ProtectedModeClientNotifier
      * frame saying active that reaches any of them takes their page down under the stub (HIL-1082).
      *
      * @param ProtectedModeStateSignalData $state State to announce, with the copy already resolved
+     * @param ?ProtectedModeAdmission $prepared Completed standalone admission at the original opening, if supplied
      * @throws InvalidArgumentException When the protected-mode signal cannot be named
      */
-    public function notifyProtectedModeLockedOutState(ProtectedModeStateSignalData $state): void;
+    public function notifyProtectedModeLockedOutState(ProtectedModeStateSignalData $state, ?ProtectedModeAdmission $prepared = null): void;
 
     /**
      * Asks every open page of one browser session on this node to be answered again.

@@ -11,6 +11,8 @@ use Hilos\Core\Daemon\BrowserDeliveryTarget;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Hilos;
+use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Throwable;
 
 /** One local FIFO obligation; its transport candidates are private to the accepting master. */
@@ -21,6 +23,31 @@ final class LocalClientSignalBatch
     private bool $started = false;
 
     private bool $complete = false;
+
+    /** @var ?Closure(): bool Decision checked before each physical step */
+    public private(set) ?Closure $isCurrent = null;
+
+    /** @var ?Closure(BrowserDeliveryTarget, DeliveryFrame): Generator<int, void> Paired delivery for one target */
+    public private(set) ?Closure $deliverTarget = null;
+
+    /** @var ?Closure(): void Completion of the original cohort */
+    public private(set) ?Closure $onComplete = null;
+
+    /** @var ?Generator<int, void> Physical steps retained if the batch's authority is withdrawn */
+    public ?Generator $targetDelivery = null;
+
+    public private(set) ?WorkerCircleWork $freezeWork = null;
+
+    public private(set) int $freezePayloadBytes = 0;
+
+    public ?BrowserDeliveryTarget $freezeTarget = null;
+
+    public ?DeliveryFrame $freezeFrame = null;
+
+    /** @var ?Generator<int, int, mixed, ?DeliveryFrame> Paid frame preparation spanning the usual encoding portion */
+    public private(set) ?Generator $freezeFrameWork = null;
+
+    public bool $freezeFramePrepared = false;
 
     /**
      * @param SignalName $name Shared browser signal name
@@ -39,6 +66,43 @@ final class LocalClientSignalBatch
     ) {
         $this->signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
             $name, new WebSocketSignalData($data), Hilos::$ac?->captureSignalMeta() ?? []);
+    }
+
+    /**
+     * @param WorkerCircleWork $work Shared freeze allowance for the original cohort
+     * @param int $payloadBytes Useful bytes inspected when packing its shared frame
+     * @param ?Closure(): bool $isCurrent Authority of an announcement from an installed window
+     * @param ?Generator<int, int, mixed, ?DeliveryFrame> $frameWork Original cursor for text spanning an encoding portion
+     */
+    public function useFreezeWork(WorkerCircleWork $work, int $payloadBytes, ?Closure $isCurrent, ?Generator $frameWork): void
+    {
+        $this->freezeWork = $work;
+        $this->freezePayloadBytes = $payloadBytes;
+        $this->isCurrent = $isCurrent;
+        $this->freezeFrameWork = $frameWork;
+    }
+
+    /** @return ?Generator<int, int> Original rule preparation to advance by its actual byte cost */
+    public function takeFreezePreparation(): ?Generator
+    {
+        $preparation = $this->preparation;
+        $this->preparation = null;
+
+        return $preparation;
+    }
+
+    /**
+     * Keeps a target's paired effects in the same FIFO entry and retains progress on cancellation.
+     *
+     * @param Closure(): bool $isCurrent Decision checked before each physical step
+     * @param Closure(BrowserDeliveryTarget, DeliveryFrame): Generator<int, void> $deliverTarget Effect-free initial yield, then physical visits
+     * @param ?Closure(): void $onComplete Called once the original cohort is exhausted
+     */
+    public function guardTargetDelivery(Closure $isCurrent, Closure $deliverTarget, ?Closure $onComplete): void
+    {
+        $this->isCurrent = $isCurrent;
+        $this->deliverTarget = $deliverTarget;
+        $this->onComplete = $onComplete;
     }
 
     /** @return bool Whether the finite cohort has been consumed, without advancing its cursor */

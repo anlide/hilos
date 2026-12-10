@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Generator;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Core\Daemon\PageHandoffIdentity;
@@ -20,6 +21,7 @@ use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
@@ -32,6 +34,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Hilos;
 use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\Client\WorkerWindowFrame;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
@@ -39,6 +42,7 @@ use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
+use ReflectionProperty;
 
 /**
  * A remote page access announcement reaches every worker once and stops there (HIL-1306).
@@ -98,6 +102,41 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
             $this->assertSame(['ak-1', 'ak-2'], $frame->acceptKeys);
         }
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testTheReceivedReassessmentRetainsTheOriginalSlotsAtZeroBudget(): void
+    {
+        $daemon = new PeerPageAccessReassessTestManager();
+        $workers = $daemon->addWorkers();
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        $work = $workers->circleWork();
+        $work->bind($loop);
+        try {
+            $budget = $work->transportBudget();
+            self::assertTrue($work->reserveTransport($budget->availableBytes()));
+            $workers->candidateVisits = 0;
+            $daemon->deliverPageAccessReassess('node-b', $this->signal(
+                SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, new PageAccessReassessConnectionsSignalData(['original']),
+            ));
+            self::assertSame(0, $workers->candidateVisits);
+            self::assertSame([[], []], $workers->framesPerWorker());
+            $workers->addWorker();
+
+            $dispatchSignals = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            for ($dispatch = 0; $dispatch < 16; ++$dispatch) {
+                $loop->tick();
+                $dispatchSignals->invoke($daemon);
+            }
+            $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['original']))->toJson();
+            self::assertSame([[$line], [$line], []], $workers->framesPerWorker());
+            self::assertSame(2, $workers->candidateVisits);
+        } finally {
+            $work->bind(null);
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $loop->close();
+        }
     }
 
     public function testABySessionOrUnrelatedAnnouncementIsRefused(): void
@@ -269,6 +308,8 @@ final class PeerPageAccessReassessTestAgentManagerDaemon extends AgentManagerDae
  */
 final class PeerPageAccessReassessTestWorkerServer extends WorkerServer
 {
+    public int $candidateVisits = 0;
+
     public function __construct()
     {
     }
@@ -278,6 +319,23 @@ final class PeerPageAccessReassessTestWorkerServer extends WorkerServer
         $client = new PeerPageAccessReassessTestWorkerClient();
         $client->setWorkerIndex(count($this->clients));
         $this->addClient($client);
+    }
+
+    public function clientCandidates(): Generator
+    {
+        return $this->recordCandidates(parent::clientCandidates());
+    }
+
+    /**
+     * @param Generator<int, ?WorkerClient> $candidates Original captured roster
+     * @return Generator<int, ?WorkerClient> Exact visits by the accepted effect
+     */
+    private function recordCandidates(Generator $candidates): Generator
+    {
+        foreach ($candidates as $slot => $client) {
+            ++$this->candidateVisits;
+            yield $slot => $client;
+        }
     }
 
     /**
@@ -316,5 +374,14 @@ final class PeerPageAccessReassessTestWorkerClient extends WorkerClient
     public function send(string $message): void
     {
         $this->frames[] = $message;
+    }
+
+    public function sendReceivedReassessmentInTurn(WorkerWindowFrame $line): void
+    {
+        $message = '';
+        for ($index = 0; ($piece = $line->piece($index)) !== null; ++$index) {
+            $message .= $piece;
+        }
+        $this->frames[] = rtrim($message, "\n");
     }
 }

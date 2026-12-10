@@ -34,6 +34,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
+use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\ClientReadFailureLog;
 use Hilos\Utils\Logger;
@@ -187,15 +188,19 @@ final class PeerServerRestartTest extends TestCase
     #[TestWith(['b', 'a'])]
     public function testNewInterestIsReadWithoutServicingTheOldLink(string $dialer, string $acceptor): void
     {
-        $this->network->link('a', 'b');
+        $oldPipe = $this->network->link('a', 'b');
         $this->network->run();
         $this->network->restart('b', silently: true);
+        $oldBytes = [$oldPipe->endFor('a')->movedBytes, $oldPipe->endFor('b')->movedBytes];
         $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['orders'], []));
         $pipe = $this->network->link($dialer, $acceptor);
         $this->relay($pipe, $dialer, $acceptor); // hello
         $this->relay($pipe, $acceptor, $dialer); // welcome and the acceptor's bootstrap in one read
+        $this->finishBufferedInput($pipe, $dialer);
         $this->relay($pipe, $dialer, $acceptor); // the dialer's bootstrap follows the welcome
+        $this->finishBufferedInput($pipe, $acceptor);
         self::assertContains(['answerSourceInterest', 'b', ['orders'], 2], $this->calls);
+        self::assertSame($oldBytes, [$oldPipe->endFor('a')->movedBytes, $oldPipe->endFor('b')->movedBytes]);
     }
 
     /** The acceptor, switched to the restarted dialer on its hello, dispatches an interest read together with its bootstrap. */
@@ -207,9 +212,19 @@ final class PeerServerRestartTest extends TestCase
         $pipe = $this->network->link('b', 'a');
         $this->relay($pipe, 'b', 'a'); // hello
         $this->relay($pipe, 'a', 'b'); // welcome
-        $this->network->within('b', fn () => PeerSourceInterestFrames::publish($this->network->server('b'), ['prior'], []));
-        $this->network->within('b', fn () => $this->endpoint($pipe, 'b')->write());
+        $this->finishBufferedInput($pipe, 'b');
+        $this->network->within('b', function () use ($pipe): void {
+            PeerSourceInterestFrames::publish($this->network->server('b'), ['prior'], []);
+            $writer = $this->endpoint($pipe, 'b');
+            for ($turn = 0; $turn < 64 && $writer->hasPendingWrite(); ++$turn) {
+                $writer->write();
+            }
+            self::assertFalse($writer->hasPendingWrite());
+        });
         $this->network->within('a', fn () => $this->endpoint($pipe, 'a')->read());
+        $received = $pipe->endFor('a')->movedBytes;
+        $this->finishBufferedInput($pipe, 'a');
+        self::assertSame($received, $pipe->endFor('a')->movedBytes, 'Bootstrap and interest share one transport read');
         self::assertContains(['answerSourceInterest', 'b', ['prior'], 2], $this->calls);
         self::assertSame(5, $this->network->server('a')->sessionClaimFor('b')->receivedThrough,
             'Membership snapshot, freeze snapshot, node change and interest');
@@ -745,5 +760,23 @@ final class PeerServerRestartTest extends TestCase
     {
         $this->network->within($from, fn () => $this->endpoint($pipe, $from)->write());
         $this->network->within($to, fn () => $this->endpoint($pipe, $to)->read());
+    }
+
+    /**
+     * Advances only parser turns from the bytes already read on the new pipe.
+     *
+     * @param ScriptedPeerPipe $pipe Connection that just read its handshake and bootstrap
+     * @param string $node Endpoint with a possible parser continuation
+     */
+    private function finishBufferedInput(ScriptedPeerPipe $pipe, string $node): void
+    {
+        $this->network->within($node, function () use ($pipe, $node): void {
+            $link = $this->endpoint($pipe, $node);
+            $ready = Closure::bind(static fn (): bool => $link->readBufferReady, null, AbstractClient::class);
+            for ($turn = 0; $turn < 64 && $ready(); ++$turn) {
+                $link->read();
+            }
+            self::assertFalse($ready());
+        });
     }
 }

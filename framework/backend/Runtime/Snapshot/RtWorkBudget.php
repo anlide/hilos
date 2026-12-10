@@ -66,6 +66,46 @@ final class RtWorkBudget
     }
 
     /**
+     * Reserves a whole cursor step. Either exhausted limit defers the step to another pass.
+     *
+     * @param int $bytes Complete logical payload cost of the step
+     * @return ?int Reserved bytes, or null without spending the allowance
+     * @throws InvalidArgumentException When a request is negative
+     */
+    public function takeExact(int $bytes = 0): ?int
+    {
+        if ($bytes < 0) {
+            throw new InvalidArgumentException('RT work requests cannot be negative');
+        }
+        $availableBytes = $this->bytes + ($this->shared?->bytes ?? 0);
+        if ($this->closed || $availableBytes === 0 || $availableBytes < $bytes || $this->steps + ($this->shared?->steps ?? 0) === 0) {
+            return null;
+        }
+        if ($this->shared !== null && $this->bytes < $bytes) {
+            $this->shared->bytes -= $bytes - $this->bytes;
+            $this->bytes = $bytes;
+        }
+
+        return $this->take($bytes);
+    }
+
+    /**
+     * Returns the unvisited part of a scan's reservation immediately after that step.
+     * The step remains spent even when it found its delimiter in the first byte.
+     *
+     * @param int $bytes Unvisited bytes from the immediately preceding reservation
+     * @throws InvalidArgumentException When more bytes are returned than were reserved
+     */
+    public function refundUnusedBytes(int $bytes): void
+    {
+        if ($bytes < 0 || $bytes > $this->usedBytes) {
+            throw new InvalidArgumentException('Cannot return bytes outside the work reservation');
+        }
+        $this->usedBytes -= $bytes;
+        $this->bytes += $bytes;
+    }
+
+    /**
      * Closes this lane and makes only its unused share available for borrowing.
      */
     public function close(): void
@@ -80,6 +120,24 @@ final class RtWorkBudget
         }
         $this->steps = 0;
         $this->bytes = 0;
+    }
+
+    /** @return int Steps still available from this lane and its shared allowance */
+    public function availableSteps(): int
+    {
+        return $this->closed ? 0 : $this->steps + ($this->shared?->steps ?? 0);
+    }
+
+    /** @return int Bytes still available from this lane and its shared allowance */
+    public function availableBytes(): int
+    {
+        return $this->closed ? 0 : $this->bytes + ($this->shared?->bytes ?? 0);
+    }
+
+    /** @return bool Whether a structural step can still run before either exact limit is reached */
+    public function hasExactStep(): bool
+    {
+        return $this->availableSteps() > 0 && $this->availableBytes() > 0;
     }
 
     /** @return int Steps actually reserved in this lane */

@@ -70,6 +70,21 @@ final readonly class RtFrozenRow
     }
 
     /**
+     * @param RtPreparedIdentity $identity Prepared id in a local ordinary write's arena
+     * @return Generator<int, RtWork, int, RtPreparedRow> Current values carried as the operation's record
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws LogicException When preparation violates a lease lifetime
+     */
+    public function prepareCarried(RtPreparedIdentity $identity): Generator
+    {
+        $out = new RtRowWriter($identity->arena, RtRowRole::Transient);
+        yield from $this->values->carry($out);
+        $values = yield from $out->finish();
+
+        return yield from RtPreparedRow::prepare($identity, $values, $values, $this->incarnation);
+    }
+
+    /**
      * @param RtRowArena $arena Destination storage owner
      * @return Generator<int, RtWork, int, RtRowChanges> Changed fields and their precise previous values
      * @throws InvalidFormatException When stored pages are malformed
@@ -78,19 +93,22 @@ final readonly class RtFrozenRow
     public function changes(RtRowArena $arena): Generator
     {
         $currentWriter = new RtRowWriter($arena);
-        yield from $this->export($currentWriter);
+        yield from $this->values->carry($currentWriter);
         $current = yield from $currentWriter->finish();
         $baselineWriter = new RtRowWriter($arena);
-        yield from $this->exportBaseline($baselineWriter);
+        yield from $this->baseline->carry($baselineWriter);
         $baseline = yield from $baselineWriter->finish();
         $diff = new RtRowWriter($arena);
         $previous = new RtRowWriter($arena);
         $cursor = $current->reader()->entries();
+        $orderedBaseline = $this->values->defaults === $this->baseline->defaults ? $baseline->reader()->entries() : null;
         // The schema has a fixed number of bounded application field names.
         foreach ($this->values->defaults as $key => $default) {
             yield new RtWork();
             $entry = yield from $cursor->advance();
-            $old = yield from $baseline->reader()->field($key);
+            $old = $orderedBaseline === null
+                ? yield from $baseline->reader()->field($key)
+                : (yield from $orderedBaseline->advance())?->value;
             $same = $old === null
                 ? $entry->value->reader()->kind() === RtRowKind::Scalar && (yield from $entry->value->reader()->scalar()) === null
                 : yield from RtRowComparison::equal($entry->value->reader(), $old->reader());

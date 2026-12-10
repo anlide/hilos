@@ -51,6 +51,38 @@ abstract class FreezePayload extends BaseDTO
     }
 
     /**
+     * @param array<array-key, mixed>|FreezeWireStorage $hashes Hashes supplied to a freeze value
+     * @param array<string, true>|FreezeStringIndex|null $membership When supplied, receives the validation index
+     * @return list<string> Validated hashes in the supplied order
+     * @throws PeerTransportException When the list contains an invalid or repeated hash
+     */
+    protected static function uniqueHashes(array|FreezeWireStorage $hashes, array|FreezeStringIndex|null &$membership = null): array
+    {
+        if ($hashes instanceof FreezeWireStorage) {
+            if ($membership !== null) {
+                $membership = $hashes->takeIndex(FreezeWireShape::Hashes);
+            }
+            return $hashes->takeItems(FreezeWireShape::Hashes);
+        }
+        if (!array_is_list($hashes)) {
+            throw new PeerTransportException('Freeze hashes must form a list');
+        }
+        $seen = [];
+        $owned = [];
+        foreach ($hashes as $hash) {
+            if (!is_string($hash) || trim($hash) === '' || isset($seen[$hash])) {
+                throw new PeerTransportException('Freeze hash lists require distinct nonempty strings');
+            }
+            $seen[$hash] = true;
+            $owned[] = $hash;
+        }
+        if ($membership !== null) {
+            $membership = $seen;
+        }
+        return $owned;
+    }
+
+    /**
      * @param mixed $wire Decoded JSON value
      * @return array<string, mixed> Object converted to the array expected by the value readers
      * @throws PeerTransportException When the payload or release map is not an object

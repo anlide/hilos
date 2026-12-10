@@ -77,20 +77,26 @@ final class CommandPayloadLoggingTest extends TestCase
     /** Release local sockets and restore the suite's logger and facade. */
     protected function tearDown(): void
     {
-        $this->master->close();
-        $this->caller->close();
-        socket_close($this->workerPeer);
-        socket_close($this->commandPeer);
-        if ($this->previousLogFile === null) {
-            Logger::resetLogFile();
-        } else {
-            Logger::setLogFile($this->previousLogFile);
+        try {
+            try {
+                $this->master->close();
+            } finally {
+                $this->caller->close();
+            }
+        } finally {
+            socket_close($this->workerPeer);
+            socket_close($this->commandPeer);
+            if ($this->previousLogFile === null) {
+                Logger::resetLogFile();
+            } else {
+                Logger::setLogFile($this->previousLogFile);
+            }
+            Logger::setShowLogLevel($this->previousShowLogLevel);
+            Logger::setWriteLevel($this->previousWriteLevel);
+            Hilos::$env = $this->previousEnv;
+            Hilos::$sr = $this->previousRouter;
+            parent::tearDown();
         }
-        Logger::setShowLogLevel($this->previousShowLogLevel);
-        Logger::setWriteLevel($this->previousWriteLevel);
-        Hilos::$env = $this->previousEnv;
-        Hilos::$sr = $this->previousRouter;
-        parent::tearDown();
     }
 
     /** @return array<string, array{?string, bool}> Exact raw secret and row-presence cases */

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Runtime;
 
 use Closure;
+use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
@@ -13,6 +14,7 @@ use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use PHPUnit\Framework\TestCase;
+use SplQueue;
 
 /**
  * A frame of another kind a host writes to the link of an RT stream goes in its turn among the
@@ -85,6 +87,58 @@ final class RtSyncStreamChannelTurnTest extends TestCase
         while ($channel->pump(new RtWorkBudget())) {
         }
         self::assertSame(['first', 'second', 'third', 'final part 1.0'], $this->wire);
+    }
+
+    public function testReverseCreditUsesItsOwnSlotWhilePeerFollowersWaitForOrdinaryBudget(): void
+    {
+        $answers = [];
+        $slot = false;
+        $channel = new RtSyncStreamChannel(
+            static function (RtSyncStreamFrame $frame) use (&$answers): void {
+                $answers[] = $frame;
+            },
+            static fn (): null => null,
+            static fn () => null,
+            hasWriteSlot: static function () use (&$slot): bool {
+                return $slot;
+            },
+        );
+        $turn = new FreezePeerTurn(static fn () => null);
+        $channel->reservePeerFreezeTurn($turn, $turn->canVisit(...), static function () use ($turn): bool {
+            $turn->open();
+            return false;
+        });
+        $followers = new SplQueue();
+        foreach (['stop', 'signal'] as $label) {
+            $followers->enqueue([function () use ($label): void {
+                $this->wire[] = $label;
+            }, null]);
+        }
+        $channel->writePeerFreezeFollower($followers);
+
+        $peer = new RtSyncStreamChannel($channel->receive(...), static fn (): null => null);
+        $peer->send($this->twoPartWrite('reverse'));
+        while ($channel->pump(new RtWorkBudget())) {
+        }
+        self::assertTrue($channel->hasPendingAnswer());
+        $slot = true;
+        $zero = new RtWorkBudget(0);
+        self::assertFalse($channel->pump($zero));
+        self::assertFalse($channel->hasPendingAnswer());
+        self::assertEquals([RtSyncStreamFrame::ack($peer->streamId, 1, 0, RtSyncStreamStatus::Next)], $answers);
+        self::assertSame([], $this->wire);
+
+        $turn->close();
+        $channel->releasePeerFreezeTurn($turn);
+        self::assertTrue($channel->pump($zero));
+        self::assertSame([], $this->wire);
+        $one = new RtWorkBudget(1);
+        self::assertTrue($channel->pump($one));
+        self::assertSame(1, $one->usedSteps());
+        self::assertSame(['stop'], $this->wire);
+        self::assertFalse($channel->pump(new RtWorkBudget(1)));
+        self::assertFalse($channel->hasPeerFreezeFollowers());
+        self::assertSame(['stop', 'signal'], $this->wire);
     }
 
     /**

@@ -30,6 +30,21 @@ final class RtRowReader
         $this->lease = new RtRowValues($arena, $root, RtRowRole::Transient);
     }
 
+    /**
+     * @param self $other Reader of the value compared with this one
+     * @return bool Whether both readers retain the identical immutable value
+     */
+    public function sharesValueWith(self $other): bool
+    {
+        return $this->root === $other->root;
+    }
+
+    /** @return int Number of entries in a map or list, zero for leaf values */
+    public function entryCount(): int
+    {
+        return $this->root->entryCount;
+    }
+
     /** @return RtRowKind Segmented value kind */
     public function kind(): RtRowKind
     {

@@ -7,6 +7,8 @@ namespace Hilos\Cluster\Peer;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusalReason;
 use Hilos\Utils\Helpers\TimeHelper;
+use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\Request\PeerRequests;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
@@ -20,6 +22,7 @@ use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Hilos\Core\Exception\LogicException as FrameworkLogicException;
 use Closure;
 use Generator;
 use Hilos\Constants\TimeConstants;
@@ -72,6 +75,7 @@ use Hilos\Cluster\Peer\Session\PeerSessionOutcomes;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionPlan;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
+use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
@@ -80,13 +84,14 @@ use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
+use Hilos\Cluster\Peer\Topic\FreezeRouteCohort;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
-use Hilos\Cluster\Peer\Topic\FreezeCircleBroadcast;
-use Hilos\Cluster\Peer\Topic\FreezeCirclePosition;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezeIntentPosition;
+use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTopic;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
 use Hilos\Cluster\Peer\Topic\HostedAgentsChange;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipChange;
@@ -119,15 +124,9 @@ use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeCircleDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModePassDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeAdmitDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeProgressDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeRefreezeDTO;
-use Hilos\Cluster\Peer\DTO\PeerProtectedModeVerifyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtClaimEntry;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
@@ -192,25 +191,34 @@ use Hilos\Files\Upload\DTO\UploadOwnerCheckResultSignalData;
 use Hilos\Files\Upload\UploadMemoryMaster;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\HilosException;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\ProtectedMode\FreezeWindowReassessment;
 use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
-use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\ProtectedMode\ProtectedModeCoordinator;
+use Hilos\ProtectedMode\ProtectedModeDiagnosticWrite;
 use Hilos\ProtectedMode\ProtectedModeMesh;
 use Hilos\ProtectedMode\ProtectedModeNodesCollector;
 use Hilos\ProtectedMode\ProtectedModeQuiesceRoster;
 use Hilos\ProtectedMode\ProtectedModeSyncScheduler;
-use Hilos\ProtectedMode\VerifierCircleSnapshot;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
+use Hilos\Runtime\Exception\RtWriteBackpressureException;
+use Hilos\Runtime\Exception\State\RtRowCodecNotSupportedException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtPreparedDraft;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\RtRowWriter;
+use Hilos\Runtime\View\Item\ProtectedModeRuntime as ProtectedModeRuntimeView;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
 use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
@@ -225,6 +233,7 @@ use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Utils\Helpers\RandomHelper;
 use Hilos\Utils\Logger;
 use LogicException;
+use JsonException;
 use SplQueue;
 use WeakReference;
 use Random\RandomException;
@@ -306,11 +315,12 @@ final class PeerServer extends AbstractTlsServer implements
 
     private readonly FreezeTopic $freezeTopic;
 
+    private ?WorkerCircleWork $freezeRtWork = null;
+
     /** @var WeakMap<PeerNodeSession, array{version: int, intent: ?FreezeIntentPosition}> Latest positioned intent on each session */
     private readonly WeakMap $positionedFreezeIntents;
-    private ?FreezeCircleBroadcast $freezeCircleBroadcast = null;
-    /** @var WeakMap<PeerNodeSession, FreezeCirclePosition> Latest full photograph owed or offered to each session */
-    private readonly WeakMap $freezeCirclePositions;
+    /** @var WeakMap<PeerNodeSession, bool> Initial hand-over debt, true after activation leaves the subscribe stack */
+    private readonly WeakMap $freezeBootstrap;
     private ?MembershipLeadership $membershipLeadership = null;
     /** Exact recipient while the current topic frame takes its turn on this master's stack. */
     private ?PeerNodeSession $membershipRecipient = null;
@@ -424,6 +434,10 @@ final class PeerServer extends AbstractTlsServer implements
     private array $sessionsBySlot = [];
     private int $sessionSequence = 0;
     private ?SignalHoldIndex $sessionIndex = null;
+    /** @var ?WeakMap<PeerNodeSession, int> Stable slot of an exact session */
+    private ?WeakMap $sessionSlots = null;
+    /** @var ?WeakReference<FreezeRouteCohort> The current entry walk, which owns its selection */
+    private ?WeakReference $freezeRouteCohort = null;
 
     private PeerCleanup $peerCleanup;
     private readonly PeerSessionOutcomes $sessionOutcomes;
@@ -492,6 +506,11 @@ final class PeerServer extends AbstractTlsServer implements
     /** @var ?array{WeakReference<object>, ?WeakReference<object>} Row and field verified by the last successful projection */
     private ?array $protectedModeNodesTarget = null;
 
+    private bool $protectedModeNodesLiftReady = false;
+
+    /** @var ?array{Closure(): bool, Closure(): void} Authority and original local browser cohort for a completed direct lift */
+    private ?array $directLiftNotice = null;
+
     /** @var ?PeerProtectedModeNodeReportDTO Last local transport snapshot; dies with this peer server */
     private ?PeerProtectedModeNodeReportDTO $lastProtectedModeNodeReport = null;
 
@@ -503,6 +522,23 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** @var ?int Last inspected consensus term, used only to invalidate cached round authority */
     private ?int $protectedModeReportTerm = null;
+
+    private int $protectedModeReportEpoch = 0;
+    private ?ReadyWork $nodeReportWake = null;
+
+    /** @var ?Generator<int, int, mixed, array{PeerProtectedModeNodeReportDTO, ProtectedModeNodeReportWire}> Local report preparation */
+    private ?Generator $nodeReportPreparation = null;
+    /** @var ?array{?string, ?int, ?FreezeBarrierRoster, ?string, ?int} Exact local facts being prepared */
+    private ?array $nodeReportPreparingBasis = null;
+    private ?ProtectedModeNodeReportWire $nodeReportWire = null;
+    /** @var ?Generator<int, int> Current visits to working master links */
+    private ?Generator $nodeReportFanout = null;
+    private ?int $nodeReportFanoutRoute = null;
+    private bool $nodeReportNeedsSend = false;
+
+    private ?ProtectedModeDiagnosticWrite $nodeReportProjection = null;
+    /** @var ?array{array, array} Source change facts and destination field captured for the current projection */
+    private ?array $nodeReportProjectionBasis = null;
 
     /** @var ?ReHydrateBarrierSink Where node answers to a database re-hydrate announcement are credited */
     private ?ReHydrateBarrierSink $reHydrateBarrier = null;
@@ -584,12 +620,22 @@ final class PeerServer extends AbstractTlsServer implements
         );
         $this->uploadActionReplies = new WeakMap();
         $this->positionedFreezeIntents = new WeakMap();
-        $this->freezeCirclePositions = new WeakMap();
+        $this->freezeBootstrap = new WeakMap();
         $this->freezeTopic = new FreezeTopic(
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
-            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
-                $server->get()?->sendFreezeFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
+            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): bool =>
+                $server->get()?->queueFreezePublication($held, $frame) ?? false,
             static fn (): iterable => $server->get()?->peerTopicSessionCandidates() ?? [],
+            static fn (): bool => $server->get()?->hasProtectedModeSyncDemand() ?? false,
+            static fn (PeerNodeSession $held, ?int $version, FreezePicture|FreezeChange|null $value) =>
+                $server->get()?->onFreezeReadAdvanced($held, $version, $value),
+            static fn (PeerNodeSession $held, PeerTransportException $failure) => $server->get()?->rejectFreezeInput($held, $failure),
+            static fn (PeerNodeSession $held, FreezePeerTurn $turn) => $held->reservePeerFreezeTurn($turn),
+            static fn (PeerNodeSession $held, FreezePeerTurn $turn, bool $bootstrap) =>
+                $server->get()?->releaseFreezeTurn($held, $turn, $bootstrap),
+            static fn (
+                PeerNodeSession $held, PeerFreezePartDTO $part, string $json, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame,
+            ): PeerSendAdmission => $server->get()?->numberFreezePart($held, $part, $json, $frame) ?? PeerSendAdmission::Refused,
         );
         $this->connectionsTopic = new PeerTopicPublisher(
             PeerTopicName::BrowserConnections,
@@ -624,7 +670,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->connectionPolicy = $connectionPolicy ?? new FullMeshConnectionPolicy();
         $this->agentRestartDoor = $agentRestartDoor;
         $this->nodeReaderMap = new SourceReaderMap();
-        $this->peerCleanup = new PeerCleanup();
+        $this->peerCleanup = new PeerCleanup($this->freezeTopic->queueRetirement(...));
         $this->sessionOutcomes = new PeerSessionOutcomes();
         $this->requests = new PeerRequests();
         $this->signalDeadlines = new PeerSignalDeadlines($requestNowMs ?? TimeHelper::nowMs(...));
@@ -831,7 +877,8 @@ final class PeerServer extends AbstractTlsServer implements
             $protectedMode = new ClusterProtectedMode(
                 $this->localIdentity->nodeId,
                 $this,
-                new DaemonProtectedModeExecutor(),
+                new DaemonProtectedModeExecutor(afterLiftProjection: $this->deferDirectLift(...)),
+                $this->freezeRtWork,
                 $this->reportProtectedModeFreshness(...),
             );
             $this->registerProtectedMode($protectedMode);
@@ -915,8 +962,10 @@ final class PeerServer extends AbstractTlsServer implements
             $nodeId = $client->remoteIdentity()?->nodeId;
             if ($slot !== null && ($this->clients[$slot] ?? null) === $client && $nodeId !== null
                 && ($this->activeLinks[$nodeId] ?? null) === $client) {
+                $this->onWorkingFreezeWriterLost($client->nodeSession());
                 ++$this->protectedModeRouteRevision;
                 unset($this->protectedModeNodeReports[$nodeId]);
+                $this->nodeReportWake?->markReady();
             }
         }
         parent::removeClient($client);
@@ -927,7 +976,9 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $nodeId = $link->remoteIdentity()?->nodeId;
         if ($nodeId !== null && ($this->activeLinks[$nodeId] ?? null) === $link) {
+            $this->onWorkingFreezeWriterLost($link->nodeSession());
             ++$this->protectedModeRouteRevision;
+            $this->nodeReportWake?->markReady();
         }
     }
 
@@ -1061,10 +1112,16 @@ final class PeerServer extends AbstractTlsServer implements
             throw $failure;
         }
         $now = microtime(true);
-        if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
-            $this->protectedMode->dispatchSlaveSyncReady();
+        if ($this->protectedMode instanceof ProtectedModeSyncScheduler && $this->protectedMode->hasSlaveSyncReadyWork()) {
+            $this->protectedMode->dispatchSlaveSyncReady(budget: $this->freezeTopic->syncBudget());
         }
-        $this->tickProtectedModeNodeReports($now);
+        try {
+            $this->tickProtectedModeNodeReports($now);
+        } catch (JsonException $failure) {
+            throw new PeerTransportException('Could not encode the local protected-mode report', previous: $failure);
+        } catch (LogicException $failure) {
+            throw new FrameworkLogicException($failure->getMessage(), previous: $failure);
+        }
     }
 
     /** @param Closure(): void $operation Native placement work or its synchronous manual counterpart */
@@ -1091,6 +1148,13 @@ final class PeerServer extends AbstractTlsServer implements
     public function prepareShutdown(): void
     {
         parent::prepareShutdown();
+        $this->closeNodeReportWake();
+        $this->nodeReportPreparation = null;
+        $this->nodeReportFanout = null;
+        $this->clearNodeReportProjection();
+        $this->directLiftNotice = null;
+        $this->nodeReportPreparingBasis = null;
+        $this->nodeReportWire = null;
         if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
             $this->protectedMode->prepareSlaveSyncShutdown();
         }
@@ -1178,6 +1242,7 @@ final class PeerServer extends AbstractTlsServer implements
     public function stop(): void
     {
         $this->peerOwnersRetired = true;
+        $this->closeNodeReportWake();
         $this->freezeTopic->retireDelivery();
         $this->sessionOutcomes->retire();
         $this->requests->bind(null);
@@ -1302,6 +1367,8 @@ final class PeerServer extends AbstractTlsServer implements
         $this->appliedRtClaimRefusals = null;
         $this->localRtClaimRefusalVersion = null;
         $this->sessionIndex = null;
+        $this->sessionSlots = null;
+        $this->freezeRouteCohort = null;
         $this->readerSessions = [];
         $this->waitingForReaders = [];
         $this->candidateLinks = [];
@@ -1336,6 +1403,21 @@ final class PeerServer extends AbstractTlsServer implements
         }
     }
 
+    /** @param FreezeDispatchBudget $budget Shared allowance for this master's freeze work */
+    public function shareFreezeWorkBudget(FreezeDispatchBudget $budget): void
+    {
+        $this->freezeTopic->shareWorkBudget($budget);
+    }
+
+    /** @param ?WorkerCircleWork $work Master owner of the ordinary RT capacity wake */
+    public function shareFreezeRtWork(?WorkerCircleWork $work): void
+    {
+        if ($this->freezeRtWork !== $work) {
+            $this->clearNodeReportProjection();
+        }
+        $this->freezeRtWork = $work;
+    }
+
     /**
      * Binds dial work and disconnected sessions to the same base as accepted and promoted peer links.
      * Initial membership and seeds are reconciled once, never from the master tick.
@@ -1363,6 +1445,10 @@ final class PeerServer extends AbstractTlsServer implements
         $this->probeSignalGate?->bind($loop);
         $this->peerCleanup->bind($loop);
         $this->freezeTopic->bindDeliveryLoop($loop);
+        $this->nodeReportWake = $loop->createReadyWork(static function (): void {});
+        if ($this->directLiftNotice !== null) {
+            $this->nodeReportWake->markReady();
+        }
         $this->sessionOutcomes->bind($loop);
         $this->requests->bind($loop);
         $this->signalDeadlines->bind($loop);
@@ -1412,6 +1498,8 @@ final class PeerServer extends AbstractTlsServer implements
         $this->releaseDialWork();
         $this->peerCleanup->bind(null);
         $this->freezeTopic->bindDeliveryLoop(null);
+        $this->clearNodeReportProjection();
+        $this->closeNodeReportWake();
         $this->dialLoop = null;
     }
 
@@ -2366,38 +2454,80 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         $start = $link->remoteStart();
-        $old = $this->activeLinkToNode($remote->nodeId);
-        $failure = null;
-        try {
-            $link->activate($remote);
-            if (!$this->applySession($link, $remote->nodeId, $start, $plan)) {
-                $link->dropForEndedSession();
-                return;
+        $link->activate($remote);
+        if (!$this->applySession($link, $remote->nodeId, $start, $plan)) {
+            $link->dropForEndedSession();
+            return;
+        }
+        $held = $link->nodeSession();
+        if ($held === null || !$this->isCurrentPeerSession($held, $link)) {
+            return;
+        }
+        if (!$plan->resume) {
+            $previous = $this->rtClaimRefusalsTopics[$held->nodeId] ?? null;
+            if ($previous !== null && $previous[self::REFUSAL_START] !== $held->remoteStart) {
+                unset($this->rtClaimRefusalsTopics[$held->nodeId]);
+                Hilos::$cluster?->rtClaimSink()?->forgetRemoteRtClaims($held->nodeId, newStart: true);
             }
-            $held = $link->nodeSession();
-            if ($held === null || !$this->isCurrentPeerSession($held, $link)) {
-                return;
-            }
-            if (!$plan->resume) {
-                $previous = $this->rtClaimRefusalsTopics[$held->nodeId] ?? null;
-                if ($previous !== null && $previous[self::REFUSAL_START] !== $held->remoteStart) {
-                    unset($this->rtClaimRefusalsTopics[$held->nodeId]);
-                    Hilos::$cluster?->rtClaimSink()?->forgetRemoteRtClaims($held->nodeId, newStart: true);
-                }
-                $this->membershipTopic->subscribe($held);
-                if (!$this->isCurrentPeerSession($held, $link)) {
-                    return;
-                }
-                $this->freezeTopic->subscribe($held);
-                if (!$this->isCurrentPeerSession($held, $link)) {
-                    return;
-                }
-            }
-            $entry = PeerNodeEntry::fromIdentity($remote);
-            $this->membershipTopic->recordFirstHand($held, $entry);
+            $this->membershipTopic->subscribe($held);
             if (!$this->isCurrentPeerSession($held, $link)) {
                 return;
             }
+            $this->freezeBootstrap[$held] = false;
+            $held->expectBootstrapFreeze();
+            $this->freezeTopic->subscribe($held);
+            if (!$this->isCurrentPeerSession($held, $link)) {
+                return;
+            }
+        }
+        if (isset($this->freezeBootstrap[$held])) {
+            $this->freezeBootstrap[$held] = true;
+            return;
+        }
+        if ($held->hasPendingBootstrapMembership()) {
+            $this->freezeBootstrap[$held] = true;
+            $this->queueBootstrapActivation($held);
+            return;
+        }
+        $this->finishWorkingActivation($link, $remote, $held);
+    }
+
+    /**
+     * @param PeerLink $link Current writer completing the hand-over
+     * @param NodeIdentity $remote Certified remote identity
+     * @param PeerNodeSession $held Session whose freeze snapshot has a position
+     * @throws HilosException When a link, RT recovery or membership observer fails
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    private function finishWorkingActivation(PeerLink $link, NodeIdentity $remote, PeerNodeSession $held): void
+    {
+        $entry = PeerNodeEntry::fromIdentity($remote);
+        // The first-hand Membership publication precedes the working-link callbacks.
+        $this->membershipTopic->recordFirstHand($held, $entry);
+        if ($this->isCurrentPeerSession($held, $link)) {
+            try {
+                $held->duringWorkingActivation(fn () => $this->handOverWorkingLink($link, $remote, $held, $entry), $this->dialLoop !== null);
+            } catch (HilosException | RandomException $failure) {
+                throw $failure;
+            } catch (Throwable $failure) {
+                throw new PeerTransportException("Could not finish the hand-over to {$held->nodeId}", previous: $failure);
+            }
+        }
+    }
+
+    /**
+     * @param PeerLink $link Current writer completing the hand-over
+     * @param NodeIdentity $remote Certified remote identity
+     * @param PeerNodeSession $held Exact session taking the working route
+     * @param PeerNodeEntry $entry First-hand Membership observation before the hand-over
+     * @throws HilosException When a link, RT recovery or membership observer fails
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    private function handOverWorkingLink(PeerLink $link, NodeIdentity $remote, PeerNodeSession $held, PeerNodeEntry $entry): void
+    {
+        $old = $this->activeLinkToNode($remote->nodeId);
+        $failure = null;
+        try {
             // A writer that takes the session after the node announced its leave brings the node back on it.
             $restoringLeave = $held->announcedLeave;
             if (($this->candidateLinks[$remote->nodeId] ?? null) === $link) {
@@ -2574,7 +2704,10 @@ final class PeerServer extends AbstractTlsServer implements
             $this->sessionAfterHoldLimitBytes,
         );
         $this->sessionsBySlot[$slot] = $session;
-        ($this->sessionIndex ??= new SignalHoldIndex())->add($slot);
+        $this->sessionSlots ??= new WeakMap();
+        $this->sessionSlots[$session] = $slot;
+        // All session readers include writerless slots. Only entry uses the writer revision as a cutoff.
+        ($this->sessionIndex ??= new SignalHoldIndex())->add($slot, PHP_INT_MAX);
         $this->sessions[$nodeId] = $session;
         $this->readerSessions[$nodeId] = $session;
         $this->hostedStopPlacement?->openHostedStopSession($session);
@@ -2745,6 +2878,7 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function onSessionEnded(int $slot, PeerNodeSession $ended, PeerSessionEndReason $reason, PeerSessionRemainder $leftover): void
     {
+        $this->onWorkingFreezeWriterLost($ended);
         $ended->closeUploadStream();
         $failure = null;
         try {
@@ -2798,8 +2932,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->membershipTopic->publisher->unsubscribe($ended);
         $this->freezeTopic->markStale($ended);
         $this->freezeTopic->unsubscribe($ended);
-        ($this->freezeCirclePositions[$ended] ?? null)?->settle(false);
-        unset($this->positionedFreezeIntents[$ended], $this->freezeCirclePositions[$ended]);
+        unset($this->positionedFreezeIntents[$ended], $this->freezeBootstrap[$ended]);
         $this->retireConnectionsTopic($ended);
         Hilos::$cluster?->clientSignalSink()?->retirePeerPageReturns($ended);
         $this->sourceInterestTopic->unsubscribe($ended);
@@ -2822,7 +2955,7 @@ final class PeerServer extends AbstractTlsServer implements
         }
         try {
             $this->refreshMembershipLeadership();
-            $this->protectedMode?->onFreezeTopicChanged();
+            $this->protectedMode?->onFreezeTopicChanged(revoked: true);
         } catch (Throwable $raised) {
             if ($failure === null || $raised instanceof RandomException) {
                 $failure = $raised;
@@ -2833,6 +2966,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->requests->end($ended, $leftover->writtenThrough);
         $ended->releaseDeferredReplies();
         unset($this->sessionsBySlot[$slot]);
+        unset($this->sessionSlots[$ended]);
         $this->sessionIndex?->remove($slot);
         if (($this->sessions[$ended->nodeId] ?? null) === $ended) {
             unset($this->sessions[$ended->nodeId]);
@@ -2844,6 +2978,12 @@ final class PeerServer extends AbstractTlsServer implements
         } else {
             $end = new PeerSessionEnd($ended->nodeId, $ended->id, $reason);
             $this->sessionOutcomes->enqueue($leftover->releaseOutcomes($end, $leaderId));
+        }
+        $unsent = $ended->takeUnsentTurns(
+            $this->dialLoop === null || $this->peerCleanup->terminal ? null : $this->retireUnsentWindowTurns(...),
+        );
+        if ($unsent !== null) {
+            $this->discardPeerData($unsent);
         }
         try {
             $this->endAnswerWaitsOnCleanup($ended);
@@ -3119,6 +3259,7 @@ final class PeerServer extends AbstractTlsServer implements
             $placement->captureHostedRecovery(...),
             $rejoinStops ? $placement->afterHostedStopWrites(...) : null,
             $placement->needsHostedStopCover(...),
+            $placement->hasHostedSnapshotWork(...),
         );
         $placement->bindHostedAgentsTopic($topic, $this->peerTopicSessionCandidates(...), $this->hostedRefusalStopRoute(...));
         if ($rejoinStops) {
@@ -3162,6 +3303,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(): void $beforeFirstSnapshot Freezes the author's recovery basis before selecting the snapshot version
      * @param ?Closure(PeerNodeSession, Closure(): void): void $snapshotBarrier Holds a full picture behind local writes
      * @param ?Closure(PeerNodeSession): bool $needsStopCover Whether acceptance needs to keep the picture's exact orders
+     * @param ?Closure(string): bool $hasHostedWork Address with local work relevant to the next hosted snapshot
      * @return PeerPlacementTopic The owner's publication port
      * @throws PeerTransportException When the topic is unsupported or already bound
      */
@@ -3173,13 +3315,14 @@ final class PeerServer extends AbstractTlsServer implements
         ?Closure $beforeFirstSnapshot = null,
         ?Closure $snapshotBarrier = null,
         ?Closure $needsStopCover = null,
+        ?Closure $hasHostedWork = null,
     ): PeerPlacementTopic {
         if (isset($this->placementTopics[$topic->value])) {
             throw new PeerTransportException("Peer topic {$topic->value} already has a placement binding");
         }
         return $this->placementTopics[$topic->value] = new PeerPlacementTopic(
             $topic, $picture, $observe, $snapshotKeys, $this->peerTopicSessionCandidates(...), $this->continuePlacementTopicDelivery(...),
-            $beforeFirstSnapshot, $snapshotBarrier, $needsStopCover,
+            $beforeFirstSnapshot, $snapshotBarrier, $needsStopCover, $hasHostedWork,
         );
     }
 
@@ -3303,18 +3446,6 @@ final class PeerServer extends AbstractTlsServer implements
             $this->acceptRtClaimRefusalsSnapshot($held, $frame);
             return;
         }
-        if ($frame->topic === PeerTopicName::Freeze) {
-            $copy = $this->isCurrentPeerSession($held, $source instanceof PeerLink ? $source : null) ? $this->freezeTopic->copyFor($held) : null;
-            if ($copy === null) {
-                return;
-            }
-            $copy->applySnapshot($held, $frame);
-            if ($frame->picture instanceof FreezePicture && $frame->picture->applied !== null) {
-                $this->protectedMode?->onFreezeAppliedAccepted($held, $frame->picture->applied);
-            }
-            $this->protectedMode?->onFreezeTopicChanged();
-            return;
-        }
         if ($frame->topic !== PeerTopicName::Membership) {
             return;
         }
@@ -3367,20 +3498,6 @@ final class PeerServer extends AbstractTlsServer implements
             $this->acceptRtClaimRefusalsChange($held, $frame);
             return;
         }
-        if ($frame->topic === PeerTopicName::Freeze) {
-            $copy = $this->isCurrentPeerSession($held, $source instanceof PeerLink ? $source : null) ? $this->freezeTopic->copyFor($held) : null;
-            if ($copy === null) {
-                return;
-            }
-            $change = $copy->applyChange($held, $frame);
-            if ($change instanceof FreezeChange && $change->value instanceof FreezeApplied) {
-                $this->protectedMode?->onFreezeAppliedAccepted($held, $change->value);
-            }
-            if ($change !== null || !$copy->fresh) {
-                $this->protectedMode?->onFreezeTopicChanged();
-            }
-            return;
-        }
         if ($frame->topic !== PeerTopicName::Membership) {
             return;
         }
@@ -3404,6 +3521,145 @@ final class PeerServer extends AbstractTlsServer implements
         } elseif ($value instanceof MembershipLeaving) {
             $this->onNodeLeaving($held, $value->successor);
         }
+    }
+
+    /**
+     * @param PeerLink $link Authenticated writer that handed up the numbered freeze part
+     * @param PeerFreezePartDTO $part Exact wire position already accepted by the session
+     * @throws HilosException When the session cannot accept or refuse the part
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    public function onFreezePartReceived(PeerLink $link, PeerFreezePartDTO $part): void
+    {
+        $held = $link->nodeSession();
+        if ($held === null || !$this->isCurrentPeerSession($held, $link) || $link->remoteIdentity()?->nodeId !== $held->nodeId) {
+            return;
+        }
+        try {
+            $this->freezeTopic->receivePart($held, $part);
+        } catch (PeerTransportException $failure) {
+            $this->rejectFreezeInput($held, $failure);
+        } catch (HilosException | RandomException $failure) {
+            throw $failure;
+        } catch (Throwable $failure) {
+            throw new PeerTransportException('Failed to accept peer freeze part', previous: $failure);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Current owner whose read may be parked
+     * @return bool Whether the owner's last accepted part still has parser work
+     */
+    public function holdsFreezeRead(PeerNodeSession $held): bool
+    {
+        return $this->freezeTopic->holdsRead($held);
+    }
+
+    /**
+     * @return ?RtWorkBudget Native allowance shared by the link, topic, worker photographs and coordinator
+     * @throws InvalidArgumentException Never: the fixed allowances are nonnegative
+     */
+    public function freezeTransportBudget(): ?RtWorkBudget
+    {
+        return $this->dialLoop === null ? null : $this->freezeTopic->transportBudget();
+    }
+
+    /**
+     * @internal
+     * @param Closure(): void $wake Reconsiders this held frame on the next dispatch
+     * @return bool Whether the shared freeze budget requires a later release
+     * @throws InvalidArgumentException Never: the release reservation has no byte cost
+     */
+    public function awaitReassessmentCapacity(Closure $wake): bool
+    {
+        $budget = $this->freezeTransportBudget();
+        if ($budget === null || $budget->takeExact() !== null) {
+            return false;
+        }
+        $work = $this->dialLoop->createReadyWork(static function () use ($wake, &$work): void {
+            $work->close();
+            $wake();
+        });
+        $work->markReady();
+        return true;
+    }
+
+    /**
+     * @param string $bytes Physical buffer whose link ended before consuming it
+     * @param ?int $freezeBytes Freeze bytes held by a mixed read buffer, or null when the whole buffer is freeze
+     */
+    public function retireFreezeTransportBytes(string $bytes, ?int $freezeBytes = null): void
+    {
+        $this->freezeTopic->queueRetirement((static function () use ($bytes, $freezeBytes): Generator {
+            yield from FreezePayloadRetirement::portions($freezeBytes ?? strlen($bytes));
+        })());
+    }
+
+    /** @param Generator<int, int> $turns Abandoned reassessments detached from the ended session */
+    private function retireUnsentWindowTurns(Generator $turns): void
+    {
+        $this->freezeTopic->queueRetirement((static function () use ($turns): Generator {
+            foreach ($turns as $bytes) {
+                yield from FreezePayloadRetirement::portions($bytes);
+            }
+        })());
+    }
+
+    /**
+     * @param PeerNodeSession $held Owner of the partial picture
+     * @param PeerTransportException $failure Reason this logical session cannot continue the freeze topic
+     * @throws HilosException When closing the exact generation fails
+     * @throws RandomException When a peer callback encounters an entropy refusal
+     */
+    public function rejectFreezeInput(PeerNodeSession $held, PeerTransportException $failure): void
+    {
+        if ($this->isCurrentPeerSession($held)) {
+            Logger::warning("Peer freeze from {$held->nodeId}: {$failure->getMessage()}");
+            try {
+                $this->refuseTopicAdmission($held);
+            } catch (HilosException | RandomException $closeFailure) {
+                throw $closeFailure;
+            } catch (Throwable $closeFailure) {
+                throw new PeerTransportException('Failed to close peer freeze session', previous: $closeFailure);
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Source whose one pending part finished
+     * @param ?int $version Version of a completed publication
+     * @param FreezePicture|FreezeChange|null $value Fully checked fact, or null between parts
+     * @throws HilosException When applying or reacting to a freeze fact fails
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function onFreezeReadAdvanced(PeerNodeSession $held, ?int $version, FreezePicture|FreezeChange|null $value): void
+    {
+        if ($version !== null && $value !== null) {
+            $copy = $this->freezeTopic->copyFor($held);
+            if ($copy === null) {
+                return;
+            }
+            if ($value instanceof FreezePicture) {
+                $copy->applySnapshot($held, new PeerTopicSnapshotDTO(PeerTopicName::Freeze, $version, $value));
+                if ($value->intent !== null) {
+                    $this->protectedMode?->onFreezeIntentAccepted($held, $value->intent);
+                }
+                if ($value->applied !== null) {
+                    $this->protectedMode?->onFreezeAppliedAccepted($held, $value->applied);
+                }
+                $this->protectedMode?->onFreezeTopicChanged(revoked: true);
+            } else {
+                $copy->applyChange($held, new PeerTopicChangeDTO(PeerTopicName::Freeze, $version, $value));
+                if ($value->value instanceof FreezeApplied) {
+                    $this->protectedMode?->onFreezeAppliedAccepted($held, $value->value);
+                }
+                if ($value->value instanceof FreezeIntent) {
+                    $this->protectedMode?->onFreezeIntentAccepted($held, $value->value);
+                }
+                $this->protectedMode?->onFreezeTopicChanged(windowChanged: $value->kind === FreezeChange::KIND_WINDOW_INPUT);
+            }
+        }
+        $held->writer()?->resumeFreezeRead();
     }
 
     /**
@@ -3481,26 +3737,58 @@ final class PeerServer extends AbstractTlsServer implements
                 $held->leavingPosition = $position;
             };
         }
+        if ($frame instanceof PeerTopicChangeDTO && (isset($this->freezeBootstrap[$held]) || $held->hasPendingBootstrapMembership())) {
+            $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null);
+            if ($turn === null) {
+                return PeerSendAdmission::Refused;
+            }
+            $held->writeBootstrapMembership(fn () => $this->membershipWrite($held, $turn, $assigned, null));
+            return PeerSendAdmission::Accepted;
+        }
         $admission = $this->sendPackedToSession($held, $frame, $json, positionAssigned: $assigned);
         return $admission === PeerSendAdmission::Accepted && !$this->isCurrentPeerSession($held) ? PeerSendAdmission::Refused : $admission;
     }
 
     /**
      * @param PeerNodeSession $held Exact recipient chosen by the freeze publisher
-     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Numbered freeze publication
-     * @param string $json Wire payload shared by all recipients
-     * @return PeerSendAdmission Disposition of the publication on the exact session
-     * @throws Throwable When the transport callback fails
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Pinned logical version
+     * @return bool Whether this session remains a recipient
+     * @throws Throwable When synchronous unbound output fails
      */
-    private function sendFreezeFrame(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): PeerSendAdmission
+    private function queueFreezePublication(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): bool
     {
-        if ($frame->topic !== PeerTopicName::Freeze || !$this->isCurrentPeerSession($held)) {
+        if (!$this->isCurrentPeerSession($held)) {
+            return false;
+        }
+        $this->freezeTopic->queuePublication($held, $frame);
+
+        return $this->isCurrentPeerSession($held);
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact recipient chosen by the freeze publisher
+     * @param PeerFreezePartDTO $part Next part eligible to take a position in the open RT turn
+     * @param string $json Packed part
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Pinned logical version
+     * @return PeerSendAdmission Disposition of the numbered part
+     */
+    private function numberFreezePart(
+        PeerNodeSession $held,
+        PeerFreezePartDTO $part,
+        string $json,
+        PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame,
+    ): PeerSendAdmission {
+        if (!$this->isCurrentPeerSession($held)) {
             return PeerSendAdmission::Refused;
         }
-        $carriesIntent = $frame instanceof PeerTopicSnapshotDTO
-            || ($frame->change instanceof FreezeChange && $frame->change->kind === FreezeChange::KIND_INTENT);
+        $turn = PeerPackedFrame::pack($this, $held, $part, $json, null, freezeTransport: true);
+        if ($turn === null) {
+            return PeerSendAdmission::Refused;
+        }
+        $carriesIntent = $part->last && ($frame instanceof PeerTopicSnapshotDTO
+            || ($frame->change instanceof FreezeChange && $frame->change->kind === FreezeChange::KIND_INTENT));
         $version = $frame->version;
-        $intent = $this->freezeIntentInFrame($frame)?->position;
+        $intent = $carriesIntent ? $this->freezeIntentInFrame($frame)?->position : null;
         $assigned = $carriesIntent ? function () use ($held, $version, $intent): void {
             $previous = $this->positionedFreezeIntents[$held]['version'] ?? 0;
             if ($this->isCurrentPeerSession($held) && $previous < $version) {
@@ -3508,8 +3796,41 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->protectedMode?->onFreezeIntentPositioned($held, $intent);
             }
         } : null;
-        $admission = $this->sendPackedToSession($held, $frame, $json, positionAssigned: $assigned);
-        return $admission === PeerSendAdmission::Accepted && !$this->isCurrentPeerSession($held) ? PeerSendAdmission::Refused : $admission;
+        return $this->membershipWrite($held, $turn, $assigned, null);
+    }
+
+    /**
+     * @param PeerNodeSession $held Recipient of the final numbered part
+     * @param FreezePeerTurn $turn Exact ordered turn now complete
+     * @param bool $bootstrap Whether to finish the handshake behind the freeze snapshot
+     * @throws Throwable When the stream cannot release its following work
+     */
+    private function releaseFreezeTurn(PeerNodeSession $held, FreezePeerTurn $turn, bool $bootstrap): void
+    {
+        if ($bootstrap && $this->isCurrentPeerSession($held) && isset($this->freezeBootstrap[$held])) {
+            if ($this->freezeBootstrap[$held]) {
+                $this->queueBootstrapActivation($held);
+            } else {
+                unset($this->freezeBootstrap[$held]);
+            }
+        }
+        $held->releasePeerFreezeTurn($turn);
+    }
+
+    /** @param PeerNodeSession $held Exact session owing the hand-over, including between writers */
+    private function queueBootstrapActivation(PeerNodeSession $held): void
+    {
+        $held->writeBootstrapMembership(function () use ($held): void {
+            if (!$this->isCurrentPeerSession($held)) {
+                return;
+            }
+            unset($this->freezeBootstrap[$held]);
+            $writer = $held->writer();
+            $remote = $writer?->remoteIdentity();
+            if ($writer !== null && $remote !== null) {
+                $this->finishWorkingActivation($writer, $remote, $held);
+            }
+        });
     }
 
     /**
@@ -3765,6 +4086,11 @@ final class PeerServer extends AbstractTlsServer implements
             }
             return;
         }
+        // A winning heartbeat can overtake its campaign's numbered announcement.
+        if (!$snapshot && $revokedTerm === null && $this->coordinator?->leaderId() === $held->nodeId
+            && $this->coordinator->term() === $claim->term) {
+            return;
+        }
         $this->placement?->onPlacementRelease(
             $held->nodeId, self::monotonicNow(), $snapshot ? null : $claim->term, $revokedTerm,
         );
@@ -3877,6 +4203,7 @@ final class PeerServer extends AbstractTlsServer implements
                     $this->freezeTopic->queueRetirement($remaining);
                 }
             }
+            $this->directLiftNotice = null;
             $this->localProtectedModeReportBasis = null;
         }
         $this->protectedMode = $coordinator;
@@ -3895,6 +4222,12 @@ final class PeerServer extends AbstractTlsServer implements
         return $this->protectedMode instanceof ProtectedModeSyncScheduler && $this->protectedMode->hasSlaveSyncReadyWork();
     }
 
+    /** @return bool Whether a ready or already queued coordinator needs its share of this dispatch */
+    private function hasProtectedModeSyncDemand(): bool
+    {
+        return $this->protectedMode instanceof ProtectedModeSyncScheduler && $this->protectedMode->hasSlaveSyncReadyWork(includeQueued: true);
+    }
+
     /**
      * Candidate and replaced links cannot contribute diagnostics or membership.
      * Publication follows the link/consensus pass, so it uses that pass's recognized leader.
@@ -3906,26 +4239,60 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onProtectedModeNodeReportReceived(PeerLink $link, PeerProtectedModeNodeReportDTO $frame): void
     {
+        foreach ($this->acceptProtectedModeNodeReport($link, $frame, $this->protectedModeReportEpoch()) as $_) {
+        }
+    }
+
+    /**
+     * @return int Authority epoch at the boundary of one exact link's diagnostic assembly
+     * @throws EnvException When the consensus configuration is invalid
+     * @throws PeerTransportException When the cached phase cannot form a report
+     */
+    public function protectedModeReportEpoch(): int
+    {
+        $this->refreshProtectedModeReportAuthority();
+        return $this->protectedModeReportEpoch;
+    }
+
+    /** @return Closure(Generator<int, ?int>): void Stable freeze retirement owner for this peer reader */
+    public function protectedModeReportRetirement(): Closure
+    {
+        return $this->freezeTopic->retirementOwner() ?? static function (Generator $release): void {};
+    }
+
+    /**
+     * @param PeerLink $link Exact link whose complete diagnostic report was prepared
+     * @param PeerProtectedModeNodeReportDTO $frame Complete checked diagnostic facts
+     * @param int $epoch Authority that held while the original report was received
+     * @return Generator<int, int> Paid comparison and atomic publication if the original basis survives
+     * @throws EnvException When the consensus configuration is invalid
+     * @throws PeerTransportException When invalidating a malformed cached snapshot
+     */
+    public function acceptProtectedModeNodeReport(PeerLink $link, PeerProtectedModeNodeReportDTO $frame, int $epoch): Generator
+    {
+        yield 0;
         $from = $link->remoteIdentity()?->nodeId;
         if ($this->localIdentity->role !== NodeRole::Master || $from === null || $this->activeLinkToNode($from) !== $link) {
             return;
         }
 
-        $this->refreshProtectedModeReportAuthority();
         $previous = $this->protectedModeNodeReports[$from] ?? null;
         if ($from !== $this->protectedModeReportLeaderId || $this->protectedModeReportTerm === null || $frame->term !== $this->protectedModeReportTerm
-            || $frame->pendingNodeIds === null) {
-            if ($previous?->pendingNodeIds === null && $previous?->phase === $frame->phase) {
+            || !$frame->hasPendingList()) {
+            if ($previous?->hasPendingList() !== true && $previous?->phase === $frame->phase) {
                 return;
             }
             $frame = new PeerProtectedModeNodeReportDTO($frame->phase, null, null, null, null);
-        } elseif ($previous?->phase === $frame->phase && $previous?->term === $frame->term
-            && $previous?->initiatorNodeId === $frame->initiatorNodeId
-            && $previous?->pendingNodeIds === $frame->pendingNodeIds && $previous?->quiesceNodeIds === $frame->quiesceNodeIds) {
+        } elseif ($previous !== null && (yield from $frame->sameFacts($previous))) {
+            return;
+        }
+        yield 0;
+        if ($this->protectedModeReportEpoch() !== $epoch || $this->activeLinkToNode($from) !== $link) {
             return;
         }
         $this->protectedModeNodeReports[$from] = $frame;
         ++$this->protectedModeInboxRevision;
+        $this->nodeReportWake?->markReady();
     }
 
     /**
@@ -3938,6 +4305,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws EventLoopException When local work cannot be scheduled
      * @throws RandomException When session cleanup encounters an entropy refusal
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
      */
     private function onProtectedModeEnableReceived(PeerNodeSession $held, PeerProtectedModeEnableDTO $frame, PeerRequestReply $reply): void
     {
@@ -3976,7 +4344,7 @@ final class PeerServer extends AbstractTlsServer implements
             $reply->refuse(DeliveryRefusalReason::FreezeUnavailable);
             return;
         }
-        $reply->relay($this->protectedMode->onPeerDisable($held, $frame->authorityTerm, $frame->data));
+        $this->protectedMode->onPeerDisable($held, $frame->authorityTerm, $frame->data, $reply);
     }
 
     /**
@@ -3984,6 +4352,8 @@ final class PeerServer extends AbstractTlsServer implements
      * @param int $term Authority named by the request
      * @return bool Whether this node can admit the request under that authority
      * @throws EnvException When current leadership cannot be read
+     * @throws InvalidArgumentException Never: cursor costs are nonnegative
+     * @throws EventLoopException When the local work deadline cannot be scheduled
      */
     private function acceptsProtectedModeRequest(PeerNodeSession $held, int $term): bool
     {
@@ -4073,116 +4443,6 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Routes a received protected-mode verify frame to the local handler.
-     *
-     * The frame travels both ways, so the handler is the one that decides whether this node is
-     * the leader being asked or a follower being told.
-     *
-     * @param PeerLink $link Link the frame arrived on
-     * @param PeerProtectedModeVerifyDTO $frame Received protected-mode verify frame
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     * @throws PeerTransportException When a freeze publication cannot be formed or sent
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    public function onProtectedModeVerifyReceived(PeerLink $link, PeerProtectedModeVerifyDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->protectedMode?->onVerify($from, $frame->initiatorAgentType, $frame->initiatorAgentIndex);
-        }
-    }
-
-    /**
-     * Routes a received protected-mode progress frame to the local handler.
-     *
-     * One direction only, so there is no half to decide between: the mark travels from the node
-     * running the operation to the leader that watches over it.
-     *
-     * @param PeerLink $link Link the frame arrived on
-     * @param PeerProtectedModeProgressDTO $frame Received protected-mode progress frame
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When current leadership cannot be read
-     */
-    public function onProtectedModeProgressReceived(PeerLink $link, PeerProtectedModeProgressDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->protectedMode?->onProgress($from, $frame->initiatorAgentType, $frame->initiatorAgentIndex);
-        }
-    }
-
-    /**
-     * Routes a received protected-mode pass frame to the local handler.
-     *
-     * @param PeerNodeSession $held Authenticated source generation
-     * @param PeerProtectedModePassDTO $frame Received protected-mode pass frame
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     * @throws PeerTransportException When a freeze publication cannot be formed or sent
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    private function onProtectedModePassReceived(PeerNodeSession $held, PeerProtectedModePassDTO $frame): void
-    {
-        $this->protectedMode?->onPass($held->nodeId, $frame->initiatorAgentType, $frame->initiatorAgentIndex, $frame->passHash);
-    }
-
-    /**
-     * @param PeerNodeSession $held Authenticated source generation
-     * @param PeerProtectedModeAdmitDTO $frame Code admission for one verifier session
-     * @throws EnvException When leader lookup is unavailable
-     * @throws PeerTransportException When a freeze publication cannot be formed or sent
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    private function onProtectedModeAdmitReceived(PeerNodeSession $held, PeerProtectedModeAdmitDTO $frame): void
-    {
-        $this->protectedMode?->onAdmit($held->nodeId, $frame->passHash, $frame->sessionTokenHash);
-    }
-
-    /**
-     * Routes a received protected-mode circle frame to the local handler.
-     *
-     * @param PeerNodeSession $held Authenticated source generation
-     * @param PeerProtectedModeCircleDTO $frame Received protected-mode circle frame
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EnvException When the cluster-enabled flag value is invalid during leader lookup
-     * @throws PeerTransportException When a freeze publication cannot be formed or sent
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws HilosException When the photograph cannot be committed to local runtime
-     */
-    private function onProtectedModeCircleReceived(PeerNodeSession $held, PeerProtectedModeCircleDTO $frame): void
-    {
-        if ($this->isCurrentPeerSession($held)) {
-            $this->protectedMode?->onCircle($held, $frame->initiatorAgentType, $frame->initiatorAgentIndex, $frame->snapshot);
-        }
-    }
-
-    /**
-     * Routes a received protected-mode refreeze frame to the local handler.
-     *
-     * Arrives on the leader only, from the initiator's node: the leader closes the window by
-     * running the quiesce round again, and sends no follower this frame (HIL-1128).
-     *
-     * @param PeerLink $link Link the frame arrived on
-     * @param PeerProtectedModeRefreezeDTO $frame Received protected-mode refreeze frame
-     * @throws PeerTransportException When the coordinator cannot build its cluster descriptor
-     * @throws RtActionsCollectionNameNullException When collection name is unavailable
-     * @throws RtTruthSourceWriteNotAllowedException When this node's master is not the truth source
-     * @throws EventLoopException When a live restart caller deadline cannot be armed or canceled
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     * @throws EnvException When current leadership cannot be read
-     */
-    public function onProtectedModeRefreezeReceived(PeerLink $link, PeerProtectedModeRefreezeDTO $frame): void
-    {
-        $from = $link->remoteIdentity()?->nodeId;
-        if ($from !== null) {
-            $this->protectedMode?->onRefreeze($from, $frame->initiatorAgentType, $frame->initiatorAgentIndex);
-        }
-    }
-
-    /**
      * Selects the authenticated working peers of either role for a freeze or DB re-hydrate barrier.
      *
      * Membership alone does not establish a working route. The existing link inventory excludes
@@ -4199,6 +4459,21 @@ final class PeerServer extends AbstractTlsServer implements
     public function freezeObserverCandidates(): Generator
     {
         return $this->peerTopicSessionCandidates();
+    }
+
+    /**
+     * @param Closure(Generator<int, ?int>): void $retire Retirement on the entry coordinator's budget
+     * @return Generator<int, string> Ordered nodes with an exact working route at the start of this entry
+     */
+    public function freezeEntryCandidates(Closure $retire): Generator
+    {
+        $cohort = new FreezeRouteCohort($this->sessionSequence, $this->protectedModeRouteRevision, $retire);
+        $this->freezeRouteCohort = WeakReference::create($cohort);
+
+        return $cohort->participants(
+            $this->sessionIndex ??= new SignalHoldIndex(),
+            fn (int $slot): string => $this->sessionsBySlot[$slot]->nodeId,
+        );
     }
 
     /**
@@ -4295,12 +4570,13 @@ final class PeerServer extends AbstractTlsServer implements
 
     /**
      * @param ?FreezeIntent $intent Current authority, target and explicit releases
+     * @param ?Closure(int): void $onAccepted Registers the assigned version before fan-out
      * @throws PeerTransportException When a freeze publication cannot be formed or sent
      * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function publishFreezeIntent(?FreezeIntent $intent): void
+    public function publishFreezeIntent(?FreezeIntent $intent, ?Closure $onAccepted = null): void
     {
-        $this->freezeTopic->publishIntent($intent);
+        $this->freezeTopic->publishIntent($intent, $onAccepted);
     }
 
     /**
@@ -4311,6 +4587,33 @@ final class PeerServer extends AbstractTlsServer implements
     public function publishFreezeApplied(?FreezeApplied $applied): void
     {
         $this->freezeTopic->publishApplied($applied);
+    }
+
+    /** @return ?FreezeWindowInput Facts of this master retained by its freeze topic */
+    public function localFreezeWindowInput(): ?FreezeWindowInput
+    {
+        return $this->freezeTopic->localWindowInput();
+    }
+
+    /**
+     * @internal
+     * @param PeerNodeSession $held Exact recipient of the local verification contribution
+     * @return ?Closure(Closure(): void, ?Closure(): void=): void Registers a visit behind that contribution
+     */
+    public function pendingFreezeWindowInputVisit(PeerNodeSession $held): ?Closure
+    {
+        return $this->freezeTopic->pendingWindowInputVisit($held);
+    }
+
+    /**
+     * @param ?FreezeWindowInput $input This node's facts, or null when their generation ends
+     * @throws PeerTransportException When the local input cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    public function retainLocalFreezeWindowInput(?FreezeWindowInput $input): void
+    {
+        $this->freezeTopic->retainLocalWindowInput($input);
+        $this->protectedMode?->onFreezeTopicChanged(windowChanged: true);
     }
 
     /**
@@ -4454,298 +4757,6 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Forwards this initiator node's request to open the verification window to the leader.
-     *
-     * @param PeerNodeSession $held Exact authority session for the verify
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param string $freezeId Local generation whose already queued photograph precedes verify
-     * @param Closure(): bool $isCurrent Authority still permitting this verify at numbering
-     */
-    public function sendVerify(PeerNodeSession $held, string $agentType, ?int $agentIndex, string $freezeId, Closure $isCurrent): void
-    {
-        $frame = new PeerProtectedModeVerifyDTO($agentType, $agentIndex, $freezeId);
-        $this->sendFreezeWindowFrameToSession($held, $frame, $frame->toJson(), $isCurrent);
-    }
-
-    /**
-     * Broadcasts the verification window to every follower node.
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param ?string $freezeId Local generation whose already queued photograph precedes verify
-     * @param Closure(): bool $isCurrent Authority still permitting the verifying publication
-     * @throws PeerTransportException When the window frame cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    public function broadcastVerify(string $agentType, ?int $agentIndex, ?string $freezeId, Closure $isCurrent): void
-    {
-        $this->broadcastFreezeWindowFrame(new PeerProtectedModeVerifyDTO($agentType, $agentIndex, $freezeId), $isCurrent);
-    }
-
-    /**
-     * Forwards this initiator node's progress mark to the leader over the peer channel.
-     *
-     * No broadcast twin, unlike the verification frames: only the leader reads the mark.
-     *
-     * @param string $leaderNodeId Node id of the current leader
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     */
-    public function sendProgress(string $leaderNodeId, string $agentType, ?int $agentIndex): void
-    {
-        $this->sendToNode($leaderNodeId, new PeerProtectedModeProgressDTO($agentType, $agentIndex));
-    }
-
-    /**
-     * Forwards this initiator node's minted pass to the leader over the peer channel.
-     *
-     * @param string $leaderNodeId Node id of the current leader
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param string $passHash SHA-256 of the minted pass
-     */
-    public function sendPass(string $leaderNodeId, string $agentType, ?int $agentIndex, string $passHash): void
-    {
-        $this->sendToNode($leaderNodeId, new PeerProtectedModePassDTO($agentType, $agentIndex, $passHash));
-    }
-
-    /**
-     * Broadcasts one minted pass to every follower node.
-     *
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param string $passHash SHA-256 of the minted pass
-     * @param Closure(): bool $isCurrent Authority still permitting this action
-     * @throws PeerTransportException When the window frame cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    public function broadcastPass(string $agentType, ?int $agentIndex, string $passHash, Closure $isCurrent): void
-    {
-        $this->broadcastFreezeWindowFrame(new PeerProtectedModePassDTO($agentType, $agentIndex, $passHash), $isCurrent);
-    }
-
-    /**
-     * @param string $leaderNodeId Node id of the leader
-     * @param string $passHash Hash of the presented pass
-     * @param string $sessionTokenHash Hash of the verifier session
-     */
-    public function sendAdmit(string $leaderNodeId, string $passHash, string $sessionTokenHash): void
-    {
-        $this->sendToNode($leaderNodeId, new PeerProtectedModeAdmitDTO($passHash, $sessionTokenHash));
-    }
-
-    /**
-     * @param string $passHash Hash of the presented pass
-     * @param string $sessionTokenHash Hash of the verifier session
-     * @param Closure(): bool $isCurrent Authority still permitting this action
-     * @throws PeerTransportException When the window frame cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    public function broadcastAdmit(string $passHash, string $sessionTokenHash, Closure $isCurrent): void
-    {
-        $this->broadcastFreezeWindowFrame(new PeerProtectedModeAdmitDTO($passHash, $sessionTokenHash), $isCurrent);
-    }
-
-    /**
-     * Forwards the circle photographed on this initiator node to the leader over the peer channel.
-     *
-     * @param string $leaderNodeId Node id of the current leader
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param VerifierCircleSnapshot $snapshot The circle as this node photographed it
-     * @param ?Closure(): bool $isCurrent Authority still permitting this offer when it takes its turn
-     */
-    public function sendCircle(
-        string $leaderNodeId, string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, ?Closure $isCurrent = null,
-    ): void {
-        $this->freezeTopic->retainCircle($snapshot);
-        $this->sendToNode($leaderNodeId, new PeerProtectedModeCircleDTO($agentType, $agentIndex, $snapshot), $isCurrent);
-    }
-
-    /**
-     * Broadcasts the photographed circle to every follower node.
-     *
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     * @param VerifierCircleSnapshot $snapshot The circle as the initiator's node photographed it
-     * @param Closure(): bool $isCurrent Authority still permitting this action
-     * @param ?Closure(): void $afterFanOut Notifies the caller when the cohort has taken its send turns
-     * @throws PeerTransportException When the window frame cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    public function broadcastCircle(
-        string $agentType, ?int $agentIndex, VerifierCircleSnapshot $snapshot, Closure $isCurrent, ?Closure $afterFanOut = null,
-    ): void {
-        $this->freezeTopic->retainCircle($snapshot);
-        $this->broadcastFreezeWindowFrame(new PeerProtectedModeCircleDTO($agentType, $agentIndex, $snapshot), $isCurrent, $afterFanOut);
-    }
-
-    /**
-     * @param PeerProtectedModePassDTO|PeerProtectedModeAdmitDTO|PeerProtectedModeCircleDTO|PeerProtectedModeVerifyDTO $frame Ordered window action
-     * @param Closure(): bool $isCurrent Authority still permitting the action
-     * @param ?Closure(): void $afterFanOut Optional continuation once every recipient has been visited
-     * @throws PeerTransportException When the window frame cannot be published
-     * @throws RandomException When session cleanup encounters an entropy refusal
-     */
-    private function broadcastFreezeWindowFrame(
-        PeerProtectedModePassDTO|PeerProtectedModeAdmitDTO|PeerProtectedModeCircleDTO|PeerProtectedModeVerifyDTO $frame,
-        Closure $isCurrent,
-        ?Closure $afterFanOut = null,
-    ): void {
-        $json = null;
-        $broadcast = null;
-        $term = $this->freezeTerm();
-        $generation = $frame instanceof PeerProtectedModeCircleDTO ? $frame->snapshot->freezeId : null;
-        $server = WeakReference::create($this);
-        $begin = $generation === null || $term === null ? null : function (int $version) use (&$broadcast, $term, $generation): void {
-            // The publisher has just captured this same monotone session roster.
-            $this->freezeCircleBroadcast = $broadcast = new FreezeCircleBroadcast($term, $generation, $version, $this->sessionSequence);
-        };
-        $send = static function (PeerNodeSession $held) use ($server, $frame, $term, $isCurrent, &$json, &$broadcast): void {
-            $owner = $server->get();
-            if ($owner === null || !$owner->isCurrentPeerSession($held)) {
-                return;
-            }
-            if ($broadcast !== null && $frame instanceof PeerProtectedModeCircleDTO) {
-                $position = $owner->freezeCirclePositions[$held] ?? null;
-                if ($position?->broadcast !== $broadcast) {
-                    $position = new FreezeCirclePosition($broadcast->term, $broadcast->generation, $broadcast);
-                    if ($owner->freezeCircleBroadcast === $broadcast) {
-                        $owner->freezeCirclePositions[$held] = $position;
-                    }
-                }
-                $owner->sendFullCircle($held, $frame, $position, $isCurrent, $json);
-                return;
-            }
-            if ($isCurrent()) {
-                $circle = $frame instanceof PeerProtectedModeVerifyDTO && $term !== null && $frame->freezeId !== null
-                    ? $owner->freezeCirclePosition($held, $term, $frame->freezeId) : null;
-                $guard = $circle?->offered ? static fn (): bool => is_int($circle->position) && $isCurrent() : $isCurrent;
-                $owner->sendFreezeWindowFrameToSession($held, $frame, $json ??= $frame->toJson(), $guard);
-            }
-        };
-        try {
-            $this->freezeTopic->publisher->afterCurrent($send, $afterFanOut, $begin);
-        } catch (RandomException|PeerTransportException $failure) {
-            throw $failure;
-        } catch (Throwable $failure) {
-            throw new PeerTransportException('Could not publish freeze window frame: ' . $failure->getMessage(), previous: $failure);
-        }
-    }
-
-    /**
-     * @param PeerNodeSession $held Exact recipient whose closed target has a position
-     * @param ProtectedModeQuiesceData $freeze Initiator identity of that window
-     * @param VerifierCircleSnapshot $snapshot Accepted photograph
-     * @param Closure(): bool $isCurrent Admission guard for the current term and window
-     */
-    public function sendCircleToSession(
-        PeerNodeSession $held, ProtectedModeQuiesceData $freeze, VerifierCircleSnapshot $snapshot, Closure $isCurrent,
-    ): void {
-        $this->freezeTopic->retainCircle($snapshot);
-        $frame = new PeerProtectedModeCircleDTO($freeze->initiatorAgentType, $freeze->initiatorAgentIndex, $snapshot);
-        $term = $this->freezeTerm();
-        if ($snapshot->freezeId !== null && $term !== null && $this->isCurrentPeerSession($held)) {
-            $position = new FreezeCirclePosition($term, $snapshot->freezeId);
-            $this->freezeCirclePositions[$held] = $position;
-            $json = null;
-            $this->sendFullCircle($held, $frame, $position, $isCurrent, $json);
-            return;
-        }
-        $this->sendFreezeWindowFrameToSession($held, $frame, $frame->toJson(), $isCurrent);
-    }
-
-    /**
-     * @param PeerNodeSession $held Recipient whose exact session can own a photograph
-     * @param int $term Authority for the dependent frame
-     * @param string $generation Round for which the photograph is needed
-     * @return ?FreezeCirclePosition Preceding obligation and position, if owed or offered to this session
-     */
-    public function freezeCirclePosition(PeerNodeSession $held, int $term, string $generation): ?FreezeCirclePosition
-    {
-        if (!$this->isCurrentPeerSession($held)) {
-            return null;
-        }
-        $position = $this->freezeCirclePositions[$held] ?? null;
-        $broadcast = $this->freezeCircleBroadcast;
-        if ($broadcast?->term === $term && $broadcast->generation === $generation && $held->slot !== null
-            && $held->slot <= $broadcast->throughSlot && $this->freezeTopic->publisher->receivesAfterVersion($held, $broadcast->version)) {
-            return $position?->broadcast === $broadcast ? $position
-                : $this->freezeCirclePositions[$held] = new FreezeCirclePosition($term, $generation, $broadcast);
-        }
-        return $position?->broadcast === null && $position?->term === $term && $position->generation === $generation ? $position : null;
-    }
-
-    /**
-     * @param PeerNodeSession $held Exact session taking the photograph's turn
-     * @param PeerProtectedModeCircleDTO $frame Photograph for transport order and packing
-     * @param FreezeCirclePosition $position Proof owned by this offer alone
-     * @param Closure(): bool $isCurrent Admission guard for the current term and window
-     * @param ?string $json Shared encoding, filled on the first permitted visit
-     */
-    private function sendFullCircle(
-        PeerNodeSession $held, PeerProtectedModeCircleDTO $frame, FreezeCirclePosition $position, Closure $isCurrent, ?string &$json,
-    ): void {
-        $position->offer();
-        $finished = function () use ($held, $position): void {
-            $position->settle(false);
-            if (($this->freezeCirclePositions[$held] ?? null) === $position) {
-                $this->protectedMode?->onFreezeCircleSettled($held);
-            }
-        };
-        try {
-            if (!$isCurrent()) {
-                return;
-            }
-            $turn = PeerPackedFrame::pack($this, $held, $frame, $json ??= $frame->toJson(), null);
-            if ($turn === null) {
-                return;
-            }
-            $assigned = static function (PeerSession $session, int $number) use ($held, $position): void {
-                if ($session === $held->session) {
-                    $position->settle($number);
-                }
-            };
-            PeerLink::queueForSession(
-                $this, $held, $frame, $turn, fn (): bool => $this->isCurrentPeerSession($held) && $isCurrent(), $assigned,
-            );
-        } finally {
-            if ($position->position === null) {
-                $finished();
-            }
-        }
-    }
-
-    /**
-     * @param PeerNodeSession $held Exact recipient of the action
-     * @param PeerProtectedModePassDTO|PeerProtectedModeAdmitDTO|PeerProtectedModeCircleDTO|PeerProtectedModeVerifyDTO $frame Ordered window action
-     * @param string $json Existing encoding of the frame
-     * @param Closure(): bool $isCurrent Admission guard for the current term and window
-     */
-    private function sendFreezeWindowFrameToSession(
-        PeerNodeSession $held,
-        PeerProtectedModePassDTO|PeerProtectedModeAdmitDTO|PeerProtectedModeCircleDTO|PeerProtectedModeVerifyDTO $frame,
-        string $json, Closure $isCurrent,
-    ): void {
-        if (!$this->isCurrentPeerSession($held)) {
-            return;
-        }
-        $this->sendPackedToSession($held, $frame, $json, mayAdmit: fn (): bool => $this->isCurrentPeerSession($held) && $isCurrent());
-    }
-
-    /**
-     * Forwards this initiator node's request to close back out of the window to the leader.
-     *
-     * @param string $leaderNodeId Node id of the current leader
-     * @param string $agentType Initiator agent type
-     * @param ?int $agentIndex Initiator index, or null for a singleton
-     */
-    public function sendRefreeze(string $leaderNodeId, string $agentType, ?int $agentIndex): void
-    {
-        $this->sendToNode($leaderNodeId, new PeerProtectedModeRefreezeDTO($agentType, $agentIndex));
-    }
-
-    /**
      * Takes a closed working link off its node's route. The close is no departure of the node: the node is judged by its
      * session. A session that lost its writer waits for the node to return, until no link of the node's start number has
      * heard it within the link timeout ({@see self::sessionSilenceDeadline()}); membership, reader interest, the RT copies
@@ -4792,6 +4803,7 @@ final class PeerServer extends AbstractTlsServer implements
         if ($remote !== null) {
             $held = $this->sessions[$remote->nodeId] ?? null;
             if ($held?->link() === $link) {
+                $this->onWorkingFreezeWriterLost($held);
                 $held->detachFrom($link);
                 if (!$this->preparingShutdown && !$this->peerOwnersRetired && $held->session->endReason() === null) {
                     try {
@@ -4861,6 +4873,33 @@ final class PeerServer extends AbstractTlsServer implements
             $this->activeLinks[$nodeId] = $link;
             unset($this->protectedModeNodeReports[$nodeId]);
             ++$this->protectedModeRouteRevision;
+            $this->nodeReportWake?->markReady();
+            $held = $link->nodeSession();
+            $clientSlot = $this->peerSlots[$link] ?? null;
+            if ($held !== null && $clientSlot !== null && $this->isCurrentClient($clientSlot, $link)
+                && $this->isCurrentPeerSession($held, $link)) {
+                $slot = $this->sessionSlots[$held] ?? null;
+                if ($slot !== null) {
+                    $this->sessionIndex?->add($slot, $this->protectedModeRouteRevision);
+                }
+            }
+        }
+    }
+
+    /**
+     * @internal The route can be withdrawn before the session or physical link is removed.
+     * @param ?PeerNodeSession $held Exact session whose working writer left or was replaced
+     */
+    public function onWorkingFreezeWriterLost(?PeerNodeSession $held): void
+    {
+        $slot = $held === null ? null : ($this->sessionSlots[$held] ?? null);
+        if ($slot === null || $this->sessionIndex === null) {
+            return;
+        }
+        $since = $this->sessionIndex->positionOf($slot);
+        if ($since !== null && $since !== PHP_INT_MAX) {
+            $this->freezeRouteCohort?->get()?->retainWithdrawal($slot, $since, $held->nodeId);
+            $this->sessionIndex->add($slot, PHP_INT_MAX);
         }
     }
 
@@ -4872,12 +4911,12 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function dropRoute(string $nodeId): void
     {
+        $this->onWorkingFreezeWriterLost(($this->activeLinks[$nodeId] ?? null)?->nodeSession());
         ++$this->protectedModeRouteRevision;
         unset($this->activeLinks[$nodeId]);
         unset($this->protectedModeNodeReports[$nodeId]);
-        if ($this->protectedMode instanceof ProtectedModeSyncScheduler) {
-            $this->protectedMode->noteSlaveSyncChanged();
-        }
+        $this->nodeReportWake?->markReady();
+        $this->protectedMode?->onFreezeTopicChanged();
     }
 
     /**
@@ -5314,10 +5353,11 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Validated control frame
      * @param ?PeerRequestReply $reply Reply allocated at admission and owned by this generation
      * @param bool $signal Whether the request deadline follows the signal through local handoff
+     * @param int $bytes Original ingress charge before releasing the ordered turn
      * @throws Throwable When a subsystem handler refuses or fails to apply a frame
      */
     public function dispatchSessionControl(
-        PeerNodeSession $held, PeerDTO $frame, ?PeerRequestReply $reply, bool $signal,
+        PeerNodeSession $held, PeerDTO $frame, ?PeerRequestReply $reply, bool $signal, int $bytes = 0,
     ): void {
         if (!$this->isCurrentPeerSession($held)) {
             $reply?->discardBeforeHandler();
@@ -5332,7 +5372,7 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerPlacementRequestDTO => $this->onPlacementRequestReceived($held, $frame, $reply),
             $frame instanceof PeerAgentRestartDTO => $this->onAgentRestartReceived($held, $frame, $reply),
             $frame instanceof PeerRequestOutcomeDTO => $this->receiveRequestOutcome($held, $frame),
-            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply),
+            $frame instanceof PeerSignalDTO => $this->onSignalReceived($held, $frame, $reply, $bytes),
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnsweredReceived($held, $frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReplyReceived($held, $frame),
@@ -5343,9 +5383,6 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerProtectedModeDisableDTO => $this->onProtectedModeDisableReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Protected-mode disable has no request'),
             ),
-            $frame instanceof PeerProtectedModePassDTO => $this->onProtectedModePassReceived($held, $frame),
-            $frame instanceof PeerProtectedModeAdmitDTO => $this->onProtectedModeAdmitReceived($held, $frame),
-            $frame instanceof PeerProtectedModeCircleDTO => $this->onProtectedModeCircleReceived($held, $frame),
             default => throw new PeerTransportException('Unexpected ordered peer frame type: ' . $frame->getType()),
         };
         if ($reply === null) {
@@ -5396,7 +5433,7 @@ final class PeerServer extends AbstractTlsServer implements
             };
             $this->sendPackedToSession($held, $frame, $frame->toJson(), mayAdmit: $guard);
         };
-        return new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs);
+        return new PeerRequestReply($send, $session->deferredReplies, $wire->deadlineAtMs, $this->requestNowMs);
     }
 
     /**
@@ -5615,6 +5652,8 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?Closure(PeerRequestOutcome): void $onOutcome Receives the confirmed signal's final outcome
      * @param ?Closure(): bool $mayAdmit Local permission for the numbered signal at its admission turn
      * @param ?PeerPageAdmission $pageAdmission Socket admission tied to the original destination generation
+     * @param ?Closure(): bool $windowAdmissionCurrent Local verification authority for an original Maintenance subscribe
+     * @param ?PageReturnAdmission $windowSubscribeReturn Exact unnumbered Maintenance subscription's return address
      * @return bool True when the transport took responsibility for the request, or accepted or skipped an ordinary send
      */
     public function sendSignalToNode(
@@ -5626,6 +5665,8 @@ final class PeerServer extends AbstractTlsServer implements
         ?Closure $onOutcome = null,
         ?Closure $mayAdmit = null,
         ?PeerPageAdmission $pageAdmission = null,
+        ?Closure $windowAdmissionCurrent = null,
+        ?PageReturnAdmission $windowSubscribeReturn = null,
     ): bool
     {
         if ($signal->data instanceof WebSocketFrameBinarySignalDTO && $this->uploadMemory?->isBudgeted($signal->data)) {
@@ -5664,6 +5705,8 @@ final class PeerServer extends AbstractTlsServer implements
             pageAdmissionId: $pageAdmission?->id,
             actionRefusalAllowed: $signal->signalSource instanceof ActionRequestSource && $signal->signalSource->refusalAllowed
                 && ActionRequestSource::trackedAction($signal) !== null,
+            windowAdmissionCurrent: $windowAdmissionCurrent,
+            windowSubscribeReturn: $windowSubscribeReturn,
         );
         if ($onOutcome !== null && PeerRequestWire::confirmsSignal($signal)) {
             $this->request($targetNodeId, $frame, $onOutcome, $mayAdmit);
@@ -5793,10 +5836,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerLink|PeerNodeSession $source Authenticated frame source
      * @param PeerSignalDTO $frame Received signal-forward frame
      * @param ?PeerRequestReply $peerReply Answer owed by a confirmed delivery on this session
+     * @param int $bytes Original line size when admitted to the session's ordered control stream
      * @throws RandomException When the delivery cannot obtain entropy
      */
-    public function onSignalReceived(PeerLink|PeerNodeSession $source, PeerSignalDTO $frame, ?PeerRequestReply $peerReply = null): void
-    {
+    public function onSignalReceived(
+        PeerLink|PeerNodeSession $source, PeerSignalDTO $frame, ?PeerRequestReply $peerReply = null, int $bytes = 0,
+    ): void {
         if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
             $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
             SignalDelivery::of($frame->signal)->logDrop(
@@ -5905,7 +5950,7 @@ final class PeerServer extends AbstractTlsServer implements
                     $peerReply?->refuse(DeliveryRefusalReason::NoAgent);
                     return;
                 }
-                $pageAdmission = new PeerPageAdmission($frame->pageAdmissionId, $session);
+                $pageAdmission = new PeerPageAdmission($frame->pageAdmissionId, $session, $bytes);
             }
             $sink->deliverSignalToAgent(
                 $frame->agentType,
@@ -8692,6 +8737,17 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @internal Captures the ordinary peer recipients of a window reassessment.
+     * @param SignalDTO $signal By-connection announcement
+     * @param Closure|FreezeWindowReassessment $mayAdmit Authority checked after RT writes and before numbering
+     * @return Generator<int, void> Effect-free initial yield, then one session visit per step
+     */
+    public function pageAccessReassessDelivery(SignalDTO $signal, Closure|FreezeWindowReassessment $mayAdmit): Generator
+    {
+        return $this->fanoutDelivery(new PeerPageAccessReassessDTO($this->localIdentity->nodeId, $signal), mayAdmit: $mayAdmit);
+    }
+
+    /**
      * Gives a received page access re-decision to the local daemon without forwarding it.
      *
      * @param PeerLink|PeerNodeSession $source Authenticated frame source
@@ -8984,12 +9040,17 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerDTO $frame Shared broadcast frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
+     * @param Closure|FreezeWindowReassessment|null $mayAdmit Local permission for a numbered broadcast's admission turn
      * @return Generator<int, void> Finite walk bounded at this call, before the first yield
      */
-    private function fanoutDelivery(PeerDTO $frame, ?callable $reaches = null): Generator
+    private function fanoutDelivery(
+        PeerDTO $frame, ?callable $reaches = null, Closure|FreezeWindowReassessment|null $mayAdmit = null,
+    ): Generator
     {
         if ($frame->frameDelivery()->isNumbered()) {
-            return $this->walkSessionFanout(($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches);
+            return $this->walkSessionFanout(
+                ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches, mayAdmit: $mayAdmit,
+            );
         }
         return $this->walkFanoutFrame(
             $this->clientCandidates(),
@@ -9205,10 +9266,12 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Shared numbered frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
      * @param ?RtCopyConfirmation $firstCopy Shared admission for a first-confirmation query
+     * @param Closure|FreezeWindowReassessment|null $mayAdmit Local permission for the numbered frame after its RT turn
      * @return Generator<int, void> One session visit per step after the initial yield
      */
     private function walkSessionFanout(
         Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null,
+        Closure|FreezeWindowReassessment|null $mayAdmit = null,
     ): Generator {
         $encoded = null;
         yield;
@@ -9221,12 +9284,46 @@ final class PeerServer extends AbstractTlsServer implements
                     $this->sendRtSnapshotQueryToNode($held, $frame->collectionKeys, $firstCopy);
                 } else {
                     $encoded ??= $frame->toJson();
-                    $this->sendPackedToSession($held, $frame, $encoded);
+                    if ($mayAdmit instanceof FreezeWindowReassessment) {
+                        $turn = PeerPackedFrame::pack($this, $held, $frame, $encoded, null, freezeTransport: true);
+                        if ($turn !== null) {
+                            $this->sendWindowReassessment($held, $turn, $mayAdmit);
+                        }
+                    } else {
+                        $this->sendPackedToSession($held, $frame, $encoded, $mayAdmit);
+                    }
                 }
             }
             unset($held);
             yield;
         }
+    }
+
+    /**
+     * @param PeerNodeSession $held Original peer session eligible to receive the frame
+     * @param PeerPackedFrame $turn Reassessment with its original RT mark, including on retry
+     * @param FreezeWindowReassessment $reassessment Exact tab and window authority
+     */
+    private function sendWindowReassessment(PeerNodeSession $held, PeerPackedFrame $turn, FreezeWindowReassessment $reassessment): void
+    {
+        if (!$this->isCurrentPeerSession($held)) {
+            return;
+        }
+        $session = WeakReference::create($held);
+        $resume = function () use ($session, $turn, $reassessment): void {
+            $original = $session->get();
+            if ($original !== null) {
+                $this->sendWindowReassessment($original, $turn, $reassessment);
+            }
+        };
+        $bytes = strlen($turn->json) + strlen("\n");
+        $admit = static fn (): bool => $reassessment->allows($resume, $bytes);
+        $held->writeWindowInTurn(function () use ($session, $turn, $admit): void {
+            $current = $session->get();
+            if ($current !== null && $this->isCurrentPeerSession($current)) {
+                $this->admitToSession($current, $turn, null, $admit);
+            }
+        }, $this->dialLoop, fn (): bool => $this->freezeTransportBudget()?->takeExact($bytes) !== null, $bytes);
     }
 
     /**
@@ -9502,12 +9599,18 @@ final class PeerServer extends AbstractTlsServer implements
      */
     private function tickProtectedModeNodeReports(float $now): void
     {
+        if ($this->preparingShutdown) {
+            return;
+        }
         $this->refreshProtectedModeReportAuthority();
         $port = Hilos::$cluster?->leadership()->amLeader() && $this->protectedMode instanceof ProtectedModeQuiesceRoster
             ? $this->protectedMode : null;
         $participants = $port?->quiesceRoster();
         $runtime = Hilos::$rt?->hilosProtectedModeRuntime;
         $phase = $runtime?->phase;
+        if ($phase !== StateProtectedModeRuntime::PHASE_INACTIVE) {
+            $this->directLiftNotice = null;
+        }
         $initiator = $participants !== null ? $runtime?->initiatorNodeId : null;
         $localBasis = [
             $phase,
@@ -9516,6 +9619,10 @@ final class PeerServer extends AbstractTlsServer implements
             $initiator,
             $participants !== null ? $port->pendingNodesRevision() : null,
         ];
+        if ($this->dialLoop !== null) {
+            $this->advanceLocalNodeReport($now, $localBasis, $port);
+            return;
+        }
         $previous = $this->lastProtectedModeNodeReport;
         $report = $previous;
         if ($report === null || $localBasis !== $this->localProtectedModeReportBasis) {
@@ -9543,6 +9650,182 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * Keeps only the browser effect once the direct lift has completed locally.
+     *
+     * @param Closure(): bool $isCurrent Checks the release, generation and exact authority session
+     * @param Closure(Closure): Closure $prepare Captures the original tabs and their guarded notification
+     * @throws InvalidArgumentException When the lift signal cannot be named
+     */
+    private function deferDirectLift(Closure $isCurrent, Closure $prepare): void
+    {
+        if ($this->dialLoop === null || $this->localIdentity->role !== NodeRole::Master) {
+            $prepare($isCurrent)();
+            return;
+        }
+
+        $epoch = $this->protectedModeReportEpoch;
+        $owner = WeakReference::create($this);
+        $mayNotify = static function () use ($owner, $epoch, $isCurrent): bool {
+            $server = $owner->get();
+            return $server !== null && !$server->preparingShutdown && $server->protectedModeReportEpoch === $epoch && $isCurrent();
+        };
+        $this->directLiftNotice = [$mayNotify, $prepare($mayNotify)];
+        $this->nodeReportWake?->markReady();
+    }
+
+    /**
+     * Joins the signal FIFO after the completed projection has queued its ordinary RT sync.
+     * The subsequent subscription takes its worker turn after that write and waits for application.
+     *
+     * @throws InvalidArgumentException Never: the continuation has no payload cost
+     */
+    private function releaseDirectLiftNotice(): void
+    {
+        if ($this->directLiftNotice === null) {
+            return;
+        }
+        if ($this->freezeTransportBudget()?->takeExact() === null) {
+            $this->nodeReportWake?->markReady();
+            return;
+        }
+        [$isCurrent, $notify] = $this->directLiftNotice;
+        if (!$isCurrent()) {
+            $this->directLiftNotice = null;
+        } elseif ($this->protectedModeNodesLiftReady) {
+            $this->directLiftNotice = null;
+            $notify();
+        }
+    }
+
+    /**
+     * @param float $now Current diagnostic tick
+     * @param array{?string, ?int, ?FreezeBarrierRoster, ?string, ?int} $basis Local report facts at this tick
+     * @param ?ProtectedModeQuiesceRoster $port Leader that owns those facts during an open or closed round
+     * @throws EnvException When the leader or initiator cannot be read
+     * @throws InvalidArgumentException Never: diagnostic step costs are nonnegative
+     * @throws PeerTransportException When the local snapshot is malformed
+     * @throws JsonException When the local diagnostic fields cannot be serialized
+     * @throws InvalidFormatException When the projected rows violate the RT contract
+     * @throws RtActionsCollectionNameNullException When the runtime action lacks its collection name
+     * @throws RtTruthSourceWriteNotAllowedException When this process does not own the local row
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws HilosException When the runtime write or its publication fails
+     */
+    private function advanceLocalNodeReport(float $now, array $basis, ?ProtectedModeQuiesceRoster $port): void
+    {
+        if ($this->nodeReportPreparation !== null && $this->nodeReportPreparingBasis !== $basis) {
+            $this->nodeReportPreparation = null;
+            $this->nodeReportPreparingBasis = null;
+        }
+        if ($this->nodeReportWire === null || $this->localProtectedModeReportBasis !== $basis) {
+            if ($this->nodeReportPreparation === null) {
+                $this->nodeReportFanout = null;
+                $this->clearNodeReportProjection();
+                $this->nodeReportPreparingBasis = $basis;
+                $this->freezeTopic->retainRoster($basis[2]);
+                $pending = $basis[2] !== null ? $port->pendingRoster() : null;
+                $this->freezeTopic->retainRoster($pending);
+                $previous = $this->localProtectedModeReportBasis !== null && $this->localProtectedModeReportBasis[2] === $basis[2]
+                    ? $this->nodeReportWire : null;
+                $this->nodeReportPreparation = $this->prepareLocalNodeReport($basis, $pending, $previous);
+            }
+            $prepare = $this->nodeReportPreparation;
+            $this->advanceNodeReportCursor($prepare);
+            if ($prepare->valid()) {
+                $this->nodeReportWake?->markReady();
+                return;
+            }
+            [$this->lastProtectedModeNodeReport, $this->nodeReportWire] = $prepare->getReturn();
+            $this->nodeReportPreparation = null;
+            $this->nodeReportPreparingBasis = null;
+            $this->localProtectedModeReportBasis = $basis;
+            $this->nodeReportNeedsSend = true;
+        }
+        $route = $this->protectedModeRouteRevision;
+        if ($this->nodeReportFanout !== null && $this->nodeReportFanoutRoute !== $route) {
+            $this->nodeReportFanout = null;
+        }
+        if ($this->nodeReportFanout === null && ($this->nodeReportNeedsSend || $this->sentProtectedModeRouteRevision !== $route
+            || $this->lastProtectedModeNodeReportAt === null
+            || $now - $this->lastProtectedModeNodeReportAt >= self::PROTECTED_MODE_NODE_REPORT_INTERVAL_SEC)) {
+            $this->nodeReportFanout = $this->walkNodeReportRecipients($this->nodeReportWire, $route, $this->protectedModeReportEpoch);
+            $this->nodeReportFanoutRoute = $route;
+        }
+        $send = $this->nodeReportFanout;
+        if ($send !== null) {
+            $this->advanceNodeReportCursor($send);
+            if ($send->valid()) {
+                $this->nodeReportWake?->markReady();
+            } else {
+                $this->nodeReportFanout = null;
+                $this->nodeReportNeedsSend = false;
+                $this->lastProtectedModeNodeReportAt = $now;
+                $this->sentProtectedModeRouteRevision = $route;
+            }
+        }
+        $this->publishProtectedModeNodes($this->lastProtectedModeNodeReport);
+    }
+
+    /**
+     * @param array{?string, ?int, ?FreezeBarrierRoster, ?string, ?int} $basis Captured local diagnostic facts
+     * @param ?FreezeBarrierRoster $pending Published outstanding participants pinned to that revision
+     * @param ?ProtectedModeNodeReportWire $previous Encoding with the same roster, when available
+     * @return Generator<int, int, mixed, array{PeerProtectedModeNodeReportDTO, ProtectedModeNodeReportWire}> Prepared diagnostic version
+     * @throws PeerTransportException When the local snapshot is malformed
+     * @throws InvalidArgumentException Never: the fixed wire piece length is positive
+     * @throws JsonException When the diagnostic fields cannot be serialized
+     */
+    private function prepareLocalNodeReport(array $basis, ?FreezeBarrierRoster $pending, ?ProtectedModeNodeReportWire $previous): Generator
+    {
+        [$phase, $term, $participants, $initiator] = $basis;
+        $retire = $this->protectedModeReportRetirement();
+        yield 0;
+        $report = new PeerProtectedModeNodeReportDTO($phase, $term, $participants, $participants === null ? null : $pending ?? [], $initiator);
+        $report->deferRelease($retire);
+        return [$report, yield from ProtectedModeNodeReportWire::prepare($report, $retire, $previous)];
+    }
+
+    /**
+     * @param ProtectedModeNodeReportWire $wire Packed line shared by its current working recipients
+     * @param int $route Captured working route revision
+     * @param int $epoch Captured authority epoch
+     * @return Generator<int, int> Paid physical visits in the existing client order
+     */
+    private function walkNodeReportRecipients(ProtectedModeNodeReportWire $wire, int $route, int $epoch): Generator
+    {
+        $owner = WeakReference::create($this);
+        $guard = static function () use ($owner, $wire, $route, $epoch): bool {
+            $server = $owner->get();
+            return $server !== null && $server->nodeReportWire === $wire && $server->nodeReportPreparingBasis === null
+                && $server->protectedModeRouteRevision === $route
+                && $server->protectedModeReportEpoch === $epoch;
+        };
+        foreach ($this->clientCandidates() as $client) {
+            yield 0;
+            if (!$guard()) {
+                return;
+            }
+            $identity = $client instanceof PeerLink ? $client->remoteIdentity() : null;
+            if ($identity?->role === NodeRole::Master && $this->activeLinkToNode($identity->nodeId) === $client) {
+                $client->sendProtectedModeNodeReport($wire, $guard);
+            }
+        }
+    }
+
+    /**
+     * @param Generator<int, int> $work Report cursor suspended before its next actual operation
+     * @throws InvalidArgumentException Never: diagnostic costs are nonnegative
+     */
+    private function advanceNodeReportCursor(Generator $work): void
+    {
+        $budget = $this->freezeTransportBudget();
+        while ($work->valid() && $budget?->takeExact($work->current()) !== null) {
+            $work->next();
+        }
+    }
+
+    /**
      * @param PeerProtectedModeNodeReportDTO $report This node's current diagnostic facts
      * @throws InvalidFormatException When the projected rows violate the RT contract
      * @throws RtActionsCollectionNameNullException When the runtime action lacks its collection name
@@ -9555,10 +9838,12 @@ final class PeerServer extends AbstractTlsServer implements
     {
         $runtime = Hilos::$rt?->hilosProtectedModeRuntime;
         if ($this->localIdentity->role !== NodeRole::Master || $runtime === null) {
+            $this->clearNodeReportProjection();
             return;
         }
         $registry = $this->registry();
         if ($registry === null) {
+            $this->clearNodeReportProjection();
             return;
         }
         $basis = [
@@ -9570,7 +9855,34 @@ final class PeerServer extends AbstractTlsServer implements
             $registry->version(),
             Hilos::$rt->hilosClusterNodes->maintenanceNodeNamesBasis(),
         ];
-        if ($basis === $this->protectedModeNodesBasis && $runtime->maintenanceNodesBasis() === $this->protectedModeNodesTarget) {
+        $target = $runtime->maintenanceNodesBasis();
+        if ($basis === $this->protectedModeNodesBasis && $target === $this->protectedModeNodesTarget) {
+            $this->clearNodeReportProjection();
+            $this->releaseDirectLiftNotice();
+            return;
+        }
+        if ($this->dialLoop !== null) {
+            if ($this->nodeReportProjectionBasis !== [$basis, $target]) {
+                $this->clearNodeReportProjection();
+                $owner = WeakReference::create($this);
+                $this->nodeReportProjection = new ProtectedModeDiagnosticWrite(
+                    $this->prepareNodeReportProjection($report, $registry, $runtime),
+                    $this->freezeRtWork,
+                    static fn () => $owner->get()?->nodeReportWake?->markReady(),
+                );
+                $this->nodeReportProjectionBasis = [$basis, $target];
+            }
+            $this->nodeReportProjection->advance($this->freezeTransportBudget());
+            if (!$this->nodeReportProjection->isComplete()) {
+                if (!$this->nodeReportProjection->isWaiting()) {
+                    $this->nodeReportWake?->markReady();
+                }
+                return;
+            }
+            $this->clearNodeReportProjection();
+            $this->protectedModeNodesBasis = $basis;
+            $this->protectedModeNodesTarget = $runtime->maintenanceNodesBasis();
+            $this->releaseDirectLiftNotice();
             return;
         }
         $linkedNodeIds = [$this->localIdentity->nodeId];
@@ -9597,6 +9909,92 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $this->protectedModeNodesBasis = $basis;
         $this->protectedModeNodesTarget = $runtime->maintenanceNodesBasis();
+    }
+
+    /**
+     * @param PeerProtectedModeNodeReportDTO $report This node's complete diagnostic facts
+     * @param ClusterRegistry $registry Exact source of membership
+     * @param ProtectedModeRuntimeView $runtime Exact local destination row
+     * @return Generator<int, int|RtPreparedDraft> Paid projection and its exact draft if blocked on RT capacity
+     * @throws RtActionsCollectionNameNullException When collection name is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws RtActionsStateCollectionNullException When the cluster registry is unavailable
+     * @throws RtCollectionNotReadableException When the runtime collection is unreadable
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws InvalidArgumentException When the prepared row basis has changed
+     * @throws LogicException When a backing lease is inconsistent
+     * @throws HilosException When the draft or its sync cannot be published
+     */
+    private function prepareNodeReportProjection(
+        PeerProtectedModeNodeReportDTO $report, ClusterRegistry $registry, ProtectedModeRuntimeView $runtime,
+    ): Generator {
+        $self = $this->localIdentity->nodeId;
+        [$rows, $liftReady] = yield from ProtectedModeNodesCollector::prepare(
+            $registry,
+            fn (string $nodeId): bool => $nodeId === $self || $this->activeLinkToNode($nodeId) !== null,
+            fn (string $nodeId): ?PeerProtectedModeNodeReportDTO => $nodeId === $self ? $report : ($this->protectedModeNodeReports[$nodeId] ?? null),
+            $this->protectedModeReportLeaderId,
+            $this->protectedModeReportTerm,
+            $this->protectedModeReportRetirement(),
+        );
+        try {
+            $values = yield from WorkerCircleWork::paidRtSteps(RtRowWriter::encode($rows, RtRowArena::process()));
+        } finally {
+            $this->freezeTopic->queueRetirement(self::retireNodeReportRows($rows));
+            unset($rows);
+        }
+        do {
+            $draft = yield from WorkerCircleWork::paidRtSteps($runtime->actions->prepareMaintenanceNodes($values));
+            while ($draft->isCurrent()) {
+                yield 0;
+                if (!$draft->isCurrent()) {
+                    break;
+                }
+                try {
+                    $runtime->actions->publishDiagnostics($draft);
+                    $this->protectedModeNodesLiftReady = $liftReady;
+                    return;
+                } catch (RtWriteBackpressureException) {
+                    yield $draft;
+                }
+            }
+        } while (true);
+    }
+
+    /** Revokes a projection and any queued wake for its old source or row. */
+    private function clearNodeReportProjection(): void
+    {
+        $this->nodeReportProjection?->cancelWait();
+        $this->nodeReportProjection = null;
+        $this->nodeReportProjectionBasis = null;
+    }
+
+    /** Permanently releases the loop handle and any queued diagnostic wake. */
+    private function closeNodeReportWake(): void
+    {
+        $this->nodeReportWake?->close();
+        $this->nodeReportWake = null;
+    }
+
+    /**
+     * @param list<array<string, string|bool|null>> $rows Native rows no longer needed after packing
+     * @return Generator<int, int> Release each row and its text in paid portions
+     */
+    private static function retireNodeReportRows(array $rows): Generator
+    {
+        yield 0;
+        while ($rows !== []) {
+            $last = $rows[array_key_last($rows)];
+            $bytes = 0;
+            foreach ($last as $value) {
+                if (is_string($value)) {
+                    $bytes += strlen($value);
+                }
+            }
+            yield from FreezePayloadRetirement::portions($bytes);
+            array_pop($rows);
+        }
     }
 
     /**
@@ -9627,12 +10025,19 @@ final class PeerServer extends AbstractTlsServer implements
         }
         $previousLeader = $this->protectedModeReportLeaderId;
         $previousRound = $previousLeader === null ? null : ($this->protectedModeNodeReports[$previousLeader] ?? null);
-        if ($previousRound?->pendingNodeIds !== null) {
+        if ($previousRound?->hasPendingList() === true) {
             $this->protectedModeNodeReports[$previousLeader] = new PeerProtectedModeNodeReportDTO($previousRound->phase, null, null, null, null);
             ++$this->protectedModeInboxRevision;
         }
         $this->protectedModeReportLeaderId = $leaderId;
         $this->protectedModeReportTerm = $term;
+        ++$this->protectedModeReportEpoch;
+        $this->directLiftNotice = null;
+        $this->nodeReportPreparation = null;
+        $this->nodeReportPreparingBasis = null;
+        $this->nodeReportFanout = null;
+        $this->nodeReportNeedsSend = true;
+        $this->clearNodeReportProjection();
     }
 
     /**

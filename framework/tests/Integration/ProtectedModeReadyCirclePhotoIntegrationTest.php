@@ -4,13 +4,34 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\Topic\FreezePartData;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
+use Hilos\Cluster\Placement\AgentLocation;
+use Hilos\Constants\EnvConstants;
+use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
+use Hilos\ProtectedMode\ClusterProtectedMode;
+use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
+use Hilos\ProtectedMode\ProtectedModeMesh;
+use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\ProtectedMode\StandaloneProtectedMode;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Server\WorkerServer;
+use Hilos\Socket\Worker\DaemonConnectionState;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
+use Hilos\Socket\Worker\WorkerCircleOutput;
+use Hilos\Socket\Worker\WorkerCircleWork;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use ReflectionMethod;
+use Socket;
 use Closure;
 use Generator;
-use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeReadyDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
-use Hilos\Cluster\Peer\Topic\FreezeWindowSnapshot;
-use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
@@ -31,8 +52,9 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Log\AgentLogStream;
 use Hilos\ProtectedMode\DTO\ProtectedModeCircleSignalData;
-use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\LocalFreezeState;
 use Hilos\ProtectedMode\ProtectedModeWorkerDispatch;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
@@ -45,20 +67,14 @@ use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
-use Hilos\Socket\Client\WorkerClient;
-use Hilos\Socket\Server\WorkerServer;
-use Hilos\Socket\Worker\DaemonConnectionState;
-use Socket;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
+use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
-use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\Worker\DTO\ProtectedModeRequestOutcomeDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeEnableDTO;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeRequestDTO;
-use Hilos\Socket\Worker\WorkerDaemonClient;
-use Hilos\Socket\Worker\WorkerDTO;
-use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\TestWith;
-use ReflectionMethod;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use RuntimeException;
@@ -191,6 +207,83 @@ final class ProtectedModeReadyCirclePhotoIntegrationTest extends HilosSessionInt
         $this->assertSame(1, $circle->data->namedCount);
         $this->assertSame([ProtectedModeRuntime::hashSessionToken(self::TOKEN)], $circle->data->sessionTokenHashes);
         $this->assertSame(1, $initiator->readyCalls);
+
+        $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
+        $this->assertTrue(socket_set_nonblock($sockets[0]));
+        $this->assertTrue(socket_set_nonblock($sockets[1]));
+        $worker = new class ($sockets[0]) extends WorkerDaemonClient {
+            public function __construct(Socket $socket)
+            {
+                $this->socket = $socket;
+                $this->state = DaemonConnectionState::CONNECTED;
+            }
+        };
+        $server = new class extends WorkerServer {
+            public function __construct()
+            {
+            }
+
+            protected function onStart(): void
+            {
+            }
+        };
+        $master = new WorkerClient($sockets[1], $this->createStub(AgentManagerDaemon::class), $server);
+        $previousCluster = Hilos::$cluster;
+        Hilos::$cluster = new ClusterContext();
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            ExecutionContext::setCurrentAgentId(null);
+            Hilos::$rt->mountFeatureRuntime([]);
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            $this->assertNotNull($view);
+            $view->actions->enterActivating(new ProtectedModeQuiesceData(
+                'restore', ReadyCirclePhotoTestAgent::AGENT_TYPE, (int)self::INITIATOR_INDEX,
+                null, null, self::FREEZE_ID, ReadyCirclePhotoTestAgent::ATTEMPT_ID,
+            ), null);
+            $view->actions->enterActive();
+            $work = $server->circleWork();
+            $mode = new StandaloneProtectedMode(new DaemonProtectedModeExecutor(circleWork: $work));
+            $mode->adoptStandingFreeze();
+            Hilos::$cluster->registerProtectedMode($mode);
+
+            $this->assertSame([], $view->circleSessionTokenHashes);
+            $manager->useDaemonConnection($worker);
+            foreach ([1, 2] as $requestId) {
+                self::drainQueuedSignals();
+                if ($requestId === 2) {
+                    $manager->answerEnable($initiator, self::FREEZE_ID);
+                    $signals = self::drainQueuedSignals();
+                    $this->assertSame([SignalTypeConstants::COMMAND_REPLY], self::typesOf($signals));
+                    $manager->useDaemonConnection($worker);
+                }
+                Hilos::$sr->queueSignalEnvelope($circle);
+                new ReflectionMethod(WorkerManager::class, 'dispatchQueuedSignalsToDaemon')->invoke($manager);
+                // This carrier shares a process between the ready hook and the daemon truth source.
+                ExecutionContext::setCurrentAgentId(null);
+                for ($turn = 0; $turn < 128 && ($worker->hasPendingWrite() || $work->hasWork()); ++$turn) {
+                    $worker->write();
+                    $master->read();
+                    $work->advance(new RtWorkBudget(FreezeDispatchBudget::STEPS, FreezeDispatchBudget::BYTES));
+                }
+                $master->write();
+                $worker->read();
+
+                $outcome = $worker->getNextMessage();
+                $this->assertInstanceOf(ProtectedModeWindowOutcomeDTO::class, $outcome, 'Missing outcome for photograph ' . $requestId);
+                $this->assertSame($requestId, $outcome->requestId);
+                $this->assertSame(DeliveryOutcome::Done, $outcome->outcome, $outcome->describe());
+                $this->assertNull($worker->getNextMessage());
+                $this->assertSame(1, $view->circleNamedCount);
+                $this->assertSame([ProtectedModeRuntime::hashSessionToken(self::TOKEN)], $view->circleSessionTokenHashes);
+            }
+            $this->assertSame(2, $initiator->readyCalls);
+        } finally {
+            $worker->close();
+            $master->close();
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+            Hilos::$cluster = $previousCluster;
+        }
+
     }
 
     /**
@@ -232,18 +325,52 @@ final class ProtectedModeReadyCirclePhotoIntegrationTest extends HilosSessionInt
         SourceInterestRegistry::markReady(SourceChange::KIND_DB, HilosDbContext::verifierCircle);
         $manager = new ReadyCirclePhotoTestManager();
         $initiator = $manager->hostAgent(self::INITIATOR_INDEX);
+        $initiator->reportProgressWhenReady = true;
 
         $this->answerEnableOnIpc($manager, $initiator);
-
         $signals = self::drainQueuedSignals();
+        $this->mountClosedFreeze('previous-generation');
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            $view->actions->updateProgressEpoch('previous-epoch');
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+        }
+        self::drainQueuedSignals();
+        $initiator->markProgress();
+
+        array_push($signals, ...self::drainQueuedSignals());
         $this->assertSame(
-            [SignalTypeConstants::PROTECTED_MODE_CIRCLE, SignalTypeConstants::COMMAND_REPLY],
+            [
+                SignalTypeConstants::PROTECTED_MODE_CIRCLE,
+                SignalTypeConstants::PROTECTED_MODE_PROGRESS,
+                SignalTypeConstants::COMMAND_REPLY,
+                SignalTypeConstants::PROTECTED_MODE_PROGRESS,
+            ],
             self::typesOf($signals),
         );
         $this->assertInstanceOf(ProtectedModeCircleSignalData::class, $signals[0]->data);
         $this->assertSame(0, $signals[0]->data->namedCount);
         $this->assertSame(self::FREEZE_ID, $signals[0]->data->freezeId);
         $this->assertSame([], $signals[0]->data->sessionTokenHashes);
+        $output = new WorkerCircleOutput(1, $signals[0]->data);
+        $request = $output->advance(new RtWorkBudget());
+        $this->assertNotNull($request);
+        $restored = WorkerDTO::factoryWorkerDTO($request->toJson());
+        $this->assertInstanceOf(WorkerProtectedModeCircleDTO::class, $restored);
+        $this->assertTrue($restored->last);
+        $photo = ProtectedModeCircleSignalData::fromJson(FreezePartData::decode($restored->data));
+        $this->assertSame(self::FREEZE_ID, $photo->freezeId);
+        $this->assertSame(0, $photo->namedCount);
+        $this->assertSame([], $photo->sessionTokenHashes);
+        $this->assertSame($request->deadlineAtMs, $restored->deadlineAtMs);
+        $this->assertInstanceOf(ProtectedModeProgressSignalData::class, $signals[1]->data);
+        $this->assertSame(self::FREEZE_ID, $signals[1]->data->freezeId);
+        $this->assertNull($signals[1]->data->progressEpoch);
+        $this->assertInstanceOf(ProtectedModeProgressSignalData::class, $signals[3]->data);
+        $this->assertSame('previous-generation', $signals[3]->data->freezeId);
+        $this->assertSame('previous-epoch', $signals[3]->data->progressEpoch);
         $this->assertSame(1, $initiator->readyCalls);
     }
 
@@ -422,7 +549,6 @@ final class ProtectedModeReadyCirclePhotoIntegrationTest extends HilosSessionInt
                 ),
                 ProtectedModeRuntime::ENTRY_MODE_FREEZE,
                 ProtectedModeRuntime::PHASE_ACTIVE,
-                new FreezeWindowSnapshot([], [], 0, []),
             ));
             $this->assertTrue($view->circlePhotographed);
             $this->assertSame($photo->namedCount, $view->circleNamedCount);
@@ -488,6 +614,226 @@ final class ProtectedModeReadyCirclePhotoIntegrationTest extends HilosSessionInt
         $this->assertSame(0, $initiator->readyCalls);
     }
 
+    public function testTheStandaloneLegacyHookCanRepeatItsStandingEnableOnTheSameIpc(): void
+    {
+        SourceInterestRegistry::markReady(SourceChange::KIND_DB, HilosDbContext::verifierCircle);
+        $this->withLiveIpc(function (
+            ReadyCirclePhotoTestManager $manager,
+            ReadyCirclePhotoTestAgent $initiator,
+            ReadyCirclePhotoConnectedClient $worker,
+            WorkerClient $master,
+        ): void {
+            $mode = new StandaloneProtectedMode(new DaemonProtectedModeExecutor());
+            Hilos::$cluster->registerProtectedMode($mode);
+            $stopper = $this->createMock(ProtectedModeAgentFreezer::class);
+            $stopper->expects(self::once())->method('stopAgentsForProtectedMode')
+                ->with(ReadyCirclePhotoTestAgent::AGENT_TYPE, self::INITIATOR_INDEX);
+            Hilos::$cluster->registerProtectedModeAgentFreezer($stopper);
+
+            $manager->sendEnable($initiator, $worker);
+            $worker->write();
+            $master->read();
+            $mode->onRosterStopped();
+            $first = $this->receiveIpcEnable($manager, $worker, $master);
+            self::assertSame(DeliveryOutcome::Done, $first->result->outcome);
+            self::assertNull($first->result->freezeId);
+            self::assertSame(1, $first->requestId);
+            self::assertSame(
+                [SignalTypeConstants::PROTECTED_MODE_CIRCLE, SignalTypeConstants::COMMAND_REPLY],
+                self::typesOf(self::drainQueuedSignals()),
+            );
+
+            $manager->sendEnable($initiator, $worker, 'legacy-repeat');
+            $worker->write();
+            $master->read();
+            $repeat = $this->receiveIpcEnable($manager, $worker, $master);
+            self::assertSame(DeliveryOutcome::Done, $repeat->result->outcome);
+            self::assertSame(2, $repeat->requestId);
+            self::assertSame([SignalTypeConstants::COMMAND_REPLY], self::typesOf(self::drainQueuedSignals()));
+            self::assertSame(2, $initiator->readyCalls);
+
+            $typed = [];
+            $manager->sendEnable($initiator, $worker, 'typed-restore', static function (ProtectedModeRequestOutcome $outcome) use (&$typed): void {
+                $typed[] = $outcome->outcome;
+            });
+            $worker->write();
+            $master->read();
+            $this->receiveIpcEnable($manager, $worker, $master);
+            self::assertSame([DeliveryOutcome::Unknown], $typed);
+            self::assertSame(2, $initiator->readyCalls);
+            self::assertSame([], self::drainQueuedSignals());
+            $view = Hilos::$rt->hilosProtectedModeRuntime;
+            self::assertSame(ProtectedModeRuntime::PHASE_ACTIVE, $view->phase);
+            self::assertSame(ReadyCirclePhotoTestAgent::ATTEMPT_ID, $view->freezeAttemptId);
+        });
+    }
+
+    public function testAnExpiredPhotographIsReplacedBeforeTheNextLegacyReadyHook(): void
+    {
+        SourceInterestRegistry::markReady(SourceChange::KIND_DB, HilosDbContext::verifierCircle);
+        $node = 'photo-leader';
+        $settings = [
+            EnvConstants::CLUSTER_ENABLED->name => 'true',
+            EnvConstants::CLUSTER_NODE_ID->name => $node,
+            EnvConstants::CLUSTER_NODE_NAME->name => $node,
+            EnvConstants::CLUSTER_NODE_ROLE->name => NodeRole::Master->value,
+        ];
+        $previous = [];
+        foreach ($settings as $key => $value) {
+            $previous[$key] = getenv($key);
+            putenv($key . '=' . $value);
+        }
+        try {
+            $this->withLiveIpc(function (
+                ReadyCirclePhotoTestManager $manager,
+                ReadyCirclePhotoTestAgent $initiator,
+                ReadyCirclePhotoConnectedClient $worker,
+                ReadyCirclePhotoMasterClient $master,
+                WorkerCircleWork $work,
+            ) use ($node): void {
+                $mesh = $this->createStub(ProtectedModeMesh::class);
+                $mesh->method('freezeTerm')->willReturn(1);
+                $mesh->method('freezeAuthorityId')->willReturn($node);
+                $mesh->method('localFreezeNodeRole')->willReturn(NodeRole::Master);
+                $mesh->method('localStart')->willReturn('photo-start');
+                $mesh->method('locateAgent')->willReturn(AgentLocation::here());
+                $mode = new ClusterProtectedMode($node, $mesh, new DaemonProtectedModeExecutor());
+                $input = null;
+                $mesh->method('localFreezeWindowInput')->willReturnCallback(static function () use (&$input): ?FreezeWindowInput {
+                    return $input;
+                });
+                $mesh->method('retainLocalFreezeWindowInput')->willReturnCallback(
+                    static function (?FreezeWindowInput $retained) use (&$input, $mode): void {
+                        $input = $retained;
+                        $mode->onFreezeTopicChanged(windowChanged: true);
+                    },
+                );
+                Hilos::$cluster->registerProtectedMode($mode);
+                $mode->onBecameLeader();
+                $mode->tickSlaveSync(100);
+                $manager->sendEnable($initiator, $worker);
+                $worker->write();
+                $master->read();
+                $mode->tickSlaveSync(100);
+                $mode->onRosterStopped();
+                $mode->tickSlaveSync(100);
+                $mode->tickSlaveSync(100);
+                $first = $this->receiveIpcEnable($manager, $worker, $master);
+                self::assertSame(DeliveryOutcome::Done, $first->result->outcome);
+                $generation = $first->result->freezeId;
+                self::assertNotNull($generation);
+
+                foreach ([1 => DeliveryOutcome::Expired, 2 => DeliveryOutcome::Done] as $requestId => $expected) {
+                    $signals = self::drainQueuedSignals();
+                    self::assertSame(
+                        [SignalTypeConstants::PROTECTED_MODE_CIRCLE, SignalTypeConstants::COMMAND_REPLY],
+                        self::typesOf($signals),
+                    );
+                    $photo = $signals[0]->data;
+                    self::assertInstanceOf(ProtectedModeCircleSignalData::class, $photo);
+                    self::assertSame($generation, $photo->freezeId);
+                    self::assertSame(0, $photo->namedCount);
+                    self::assertSame([], $photo->sessionTokenHashes);
+                    self::assertSame($requestId, $initiator->readyCalls);
+                    Hilos::$sr->queueSignalEnvelope($signals[0]);
+                    $manager->dispatchQueuedRequests($worker);
+                    $worker->write();
+                    $master->now = $expected === DeliveryOutcome::Expired ? $photo->deadlineAtMs : null;
+                    $master->read();
+                    for ($turn = 0; $turn < 128 && ($worker->hasPendingWrite() || $work->hasWork()); ++$turn) {
+                        $worker->write();
+                        $master->read();
+                        $work->advance(new RtWorkBudget());
+                    }
+                    $master->write();
+                    $worker->read();
+                    $outcome = $worker->getNextMessage();
+                    self::assertInstanceOf(ProtectedModeWindowOutcomeDTO::class, $outcome);
+                    self::assertSame($requestId, $outcome->requestId);
+                    self::assertSame($expected, $outcome->outcome);
+                    self::assertNull($worker->getNextMessage());
+                    $manager->handleDaemonMessage($outcome);
+                    self::assertTrue($worker->isConnected());
+                    if ($expected === DeliveryOutcome::Expired) {
+                        self::assertNull($input);
+                        self::assertFalse(Hilos::$rt->hilosProtectedModeRuntime->circlePhotographed);
+                    } else {
+                        self::assertSame([], $input->initiator->circle->sessionTokenHashes);
+                    }
+
+                    $manager->sendEnable($initiator, $worker, 'repeat-' . $requestId);
+                    $worker->write();
+                    $master->read();
+                    $mode->tickSlaveSync(100);
+                    $mode->tickSlaveSync(100);
+                    $repeat = $this->receiveIpcEnable($manager, $worker, $master);
+                    self::assertSame($requestId + 1, $repeat->requestId);
+                    self::assertSame(DeliveryOutcome::Done, $repeat->result->outcome);
+                    self::assertSame($generation, $repeat->result->freezeId);
+                }
+
+                self::assertSame([SignalTypeConstants::COMMAND_REPLY], self::typesOf(self::drainQueuedSignals()));
+                self::assertTrue(Hilos::$rt->hilosProtectedModeRuntime->circlePhotographed);
+                self::assertSame(3, $initiator->readyCalls);
+            });
+        } finally {
+            foreach ($previous as $key => $value) {
+                putenv($value === false ? $key : $key . '=' . $value);
+            }
+        }
+    }
+
+    /**
+     * @param Closure(ReadyCirclePhotoTestManager, ReadyCirclePhotoTestAgent, ReadyCirclePhotoConnectedClient,
+     *     ReadyCirclePhotoMasterClient, WorkerCircleWork): void $test Real worker and daemon transport in one fixture
+     */
+    private function withLiveIpc(Closure $test): void
+    {
+        $manager = new ReadyCirclePhotoTestManager();
+        $initiator = $manager->hostAgent(self::INITIATOR_INDEX);
+        $roster = $this->createStub(AgentManagerDaemon::class);
+        $roster->method('buildAgentId')->willReturn($initiator->getId());
+        self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
+        socket_set_nonblock($sockets[0]);
+        socket_set_nonblock($sockets[1]);
+        $work = new WorkerCircleWork();
+        $server = $this->createStub(WorkerServer::class);
+        $server->method('circleWork')->willReturn($work);
+        $master = new ReadyCirclePhotoMasterClient($sockets[0], $roster, $server);
+        $worker = new ReadyCirclePhotoConnectedClient($sockets[1]);
+        $previousCluster = Hilos::$cluster;
+        Hilos::$cluster = new ClusterContext();
+        Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::create());
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            $test($manager, $initiator, $worker, $master, $work);
+        } finally {
+            $worker->close();
+            $master->close();
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+            Hilos::$cluster = $previousCluster;
+        }
+    }
+
+    private function receiveIpcEnable(
+        ReadyCirclePhotoTestManager $manager,
+        ReadyCirclePhotoConnectedClient $worker,
+        WorkerClient $master,
+    ): ProtectedModeRequestOutcomeDTO {
+        foreach (self::drainQueuedSignals() as $signal) {
+            if ($signal instanceof ProtectedModeWorkerDispatch) {
+                $signal->send();
+            }
+        }
+        $master->write();
+        $worker->read();
+        $frame = $worker->getNextMessage();
+        self::assertInstanceOf(ProtectedModeRequestOutcomeDTO::class, $frame);
+        self::assertNull($worker->getNextMessage());
+        $manager->handleDaemonMessage($frame);
+        return $frame;
+    }
+
     private function mountClosedFreeze(string $freezeId): void
     {
         Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::fromRow([
@@ -529,7 +875,9 @@ final class ProtectedModeReadyCirclePhotoIntegrationTest extends HilosSessionInt
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $sockets));
         socket_set_nonblock($sockets[0]);
         socket_set_nonblock($sockets[1]);
-        $master = new WorkerClient($sockets[0], $roster, $this->createStub(WorkerServer::class));
+        $server = $this->createStub(WorkerServer::class);
+        $server->method('circleWork')->willReturn(new WorkerCircleWork());
+        $master = new WorkerClient($sockets[0], $roster, $server);
         $worker = new ReadyCirclePhotoConnectedClient($sockets[1]);
         $previousCluster = Hilos::$cluster;
         Hilos::$cluster = new ClusterContext();
@@ -672,6 +1020,11 @@ final class ReadyCirclePhotoTestManager extends WorkerManager
             : throw new RuntimeException('The test agent manager handed out a foreign agent.');
     }
 
+    public function useDaemonConnection(WorkerDaemonClient $worker): void
+    {
+        $this->daemonClient = $worker;
+    }
+
     public function replaceAgent(ReadyCirclePhotoTestAgent $old): ReadyCirclePhotoTestAgent
     {
         $this->agentManager->removeAgent($old->getId());
@@ -736,6 +1089,16 @@ final class ReadyCirclePhotoConnectedClient extends WorkerDaemonClient
     }
 }
 
+final class ReadyCirclePhotoMasterClient extends WorkerClient
+{
+    public ?int $now = null;
+
+    protected function protectedModeWindowNowMs(): int
+    {
+        return $this->now ?? parent::protectedModeWindowNowMs();
+    }
+}
+
 /** Captures the numbered request without opening a second daemon for the photograph fixture. */
 final class ReadyCirclePhotoWorkerClient extends WorkerDaemonClient
 {
@@ -777,6 +1140,9 @@ final class ReadyCirclePhotoTestAgent extends AbstractAgent
 
     public int $readyCalls = 0;
 
+    /** Queue a progress request synchronously from the hook when the test asks for it. */
+    public bool $reportProgressWhenReady = false;
+
     /**
      * @param ?string $agentIndex Index this agent is hosted under
      */
@@ -802,7 +1168,16 @@ final class ReadyCirclePhotoTestAgent extends AbstractAgent
     public function onProtectedModeReady(): void
     {
         $this->readyCalls++;
+        if ($this->reportProgressWhenReady) {
+            $this->markProgress();
+        }
         $this->replyToCommand(CommandReplyDTO::ok('corr-ready-circle-photo'));
+    }
+
+    /** @throws InvalidArgumentException When the progress signal cannot be named */
+    public function markProgress(): void
+    {
+        $this->reportProtectedModeProgress();
     }
 }
 

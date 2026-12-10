@@ -16,6 +16,7 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
+use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerPageAdmission;
@@ -219,7 +220,7 @@ final class PeerServerClientDeliveryTest extends TestCase
         $this->assertSame([['ak-1', 'room_renamed']], $sink->delivered);
     }
 
-    /** @param SignalDelivery $delivery Declaration for both addressed and broadcast browser signals */
+    /** A page opening and its outcome keep their admission across a peer link resume. */
     public function testPageAdmissionTravelsWithTheAuthenticatedSessionAtEachEnd(): void
     {
         $network = new ScriptedPeerNetwork();
@@ -231,6 +232,7 @@ final class PeerServerClientDeliveryTest extends TestCase
             $socketPeer = $network->server('a');
             $servingPeer = $network->server('b');
             $outbound = new PeerPageAdmission('opening-1', $socketPeer->pageDeliverySession('b'));
+            $inboundSession = $servingPeer->pageDeliverySession('a');
             $request = new SignalDTO(
                 new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::PAGE_SUBSCRIBE),
                 new SignalName('products'), new WebSocketPageSubscribeSignalDTO('viewer', 'products', deliveryId: 'request-1'),
@@ -240,10 +242,20 @@ final class PeerServerClientDeliveryTest extends TestCase
                 new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
                 new WebSocketSignalData(new PageResubscribeSignalData('products', []), targetAcceptKey: 'viewer'),
             );
-            $returnAdmission = new PeerPageAdmission('opening-1', $servingPeer->pageDeliverySession('a'));
+            $inbound = null;
             $agent = $this->createMock(AgentSignalSink::class);
-            $agent->expects(self::once())->method('deliverSignalToAgent')
-                ->with('products_agent', null, self::equalTo($request), false, false, null, self::equalTo($returnAdmission));
+            $agent->expects(self::once())->method('deliverSignalToAgent')->with(
+                'products_agent',
+                null,
+                self::equalTo($request),
+                false,
+                false,
+                null,
+                self::callback(static function (?PeerPageAdmission $admission) use (&$inbound): bool {
+                    $inbound = $admission;
+                    return $admission !== null;
+                }),
+            );
             $client = $this->createMock(ClientSignalSink::class);
             $client->expects(self::once())->method('deliverSignalToClient')
                 ->with('viewer', self::equalTo($control), 'request-1', $outbound->id, self::identicalTo($outbound->session));
@@ -254,16 +266,26 @@ final class PeerServerClientDeliveryTest extends TestCase
                 $socketPeer->sendSignalToNode('b', 'products_agent', null, $request, pageAdmission: $outbound),
             ));
             $network->run();
+            $requestLines = array_values(array_filter(
+                $pipe->deliveredFrames('a'),
+                static fn (string $line): bool => ScriptedPeerTransport::frameType($line) === PeerSignalDTO::MESSAGE_TYPE,
+            ));
+            self::assertCount(1, $requestLines);
+            self::assertInstanceOf(PeerPageAdmission::class, $inbound);
+            self::assertSame($outbound->id, $inbound->id);
+            self::assertSame($inboundSession, $inbound->session);
+            self::assertSame(strlen($requestLines[0]), $inbound->bytes);
+
             $pipe->cut();
             $network->run();
             $network->link('a', 'b');
             $network->run();
             self::assertSame($outbound->session, $socketPeer->pageDeliverySession('b'));
-            self::assertSame($returnAdmission->session, $servingPeer->pageDeliverySession('a'));
+            self::assertSame($inbound->session, $servingPeer->pageDeliverySession('a'));
             $network->within('b', static fn () => self::assertSame(
                 PeerSendAdmission::Accepted,
                 $servingPeer->sendPageOutcomeToClientNode('a', 'viewer', $control, 'request-1',
-                    new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, null), static fn (): bool => true, $returnAdmission),
+                    new PeerFrameReply(PeerClientSignalDTO::MESSAGE_TYPE, null), static fn (): bool => true, $inbound),
             ));
             $network->run();
         } finally {

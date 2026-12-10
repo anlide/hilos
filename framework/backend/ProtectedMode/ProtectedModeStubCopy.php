@@ -4,7 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\ProtectedMode;
 
+use Generator;
+use Hilos\Cluster\Peer\Topic\FreezeScannedText;
+use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
+use Hilos\Runtime\RtRowValues;
+use Hilos\Socket\Worker\WorkerCircleWork;
+use LogicException;
 
 /**
  * The words one operation is announced with, resolved from the stub registry.
@@ -65,7 +71,46 @@ final class ProtectedModeStubCopy
     public static function fromRegistry(array $registry, ?string $operation): self
     {
         $entry = $operation === null ? null : ($registry[$operation] ?? null);
-        $entry ??= $registry[ProtectedModeStubConstants::DEFAULT_OPERATION] ?? null;
+
+        return self::fromEntry($entry ?? $registry[ProtectedModeStubConstants::DEFAULT_OPERATION] ?? null);
+    }
+
+    /**
+     * @internal Reads the installed operation and resolves its copy under the master dispatch allowance.
+     * @param ?RtRowValues $value Immutable operation from the local row
+     * @return Generator<int, int, mixed, array{?string, self}> Original operation and the selected copy
+     * @throws InvalidFormatException When an installed operation is not text
+     * @throws LogicException When an immutable row lease has closed
+     */
+    public static function prepare(?RtRowValues $value): Generator
+    {
+        $operation = null;
+        if ($value !== null) {
+            $operation = '';
+            $cursor = $value->reader()->text();
+            while (($part = yield from WorkerCircleWork::paidRtSteps($cursor->advance())) !== null) {
+                $operation .= $part;
+            }
+        }
+        $registry = Hilos::protectedModeStubRegistry();
+        if ($operation !== null) {
+            foreach ($registry as $key => $entry) {
+                yield 0;
+                if (yield from FreezeScannedText::equal((string)$key, $operation)) {
+                    return [$operation, self::fromEntry($entry ?? $registry[ProtectedModeStubConstants::DEFAULT_OPERATION] ?? null)];
+                }
+            }
+        }
+
+        return [$operation, self::fromEntry($registry[ProtectedModeStubConstants::DEFAULT_OPERATION] ?? null)];
+    }
+
+    /**
+     * @param mixed $entry Selected registry entry
+     * @return self The configured text fields or empty copy when the entry supplies none
+     */
+    private static function fromEntry(mixed $entry): self
+    {
         if (!is_array($entry)) {
             return new self(null, null, null);
         }

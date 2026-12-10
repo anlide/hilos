@@ -12,6 +12,7 @@ use Hilos\ProtectedMode\DTO\ProtectedModeProgressSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeReadySignalData;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Socket\Worker\DTO\WorkerProtectedModeCircleDTO;
+use Hilos\Cluster\Peer\Topic\FreezePartData;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -65,6 +66,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::entryMode => ProtectedModeRuntime::ENTRY_MODE_FREEZE,
             ProtectedModeRuntime::operation => 'restore',
             ProtectedModeRuntime::freezeId => 'freeze-round-9',
+            ProtectedModeRuntime::progressEpoch => 'epoch-9',
             ProtectedModeRuntime::freezeAttemptId => 'attempt-9',
             ProtectedModeRuntime::initiatorAcceptKey => 'accept-9',
             ProtectedModeRuntime::initiatorSessionTokenHash => 'session-hash-9',
@@ -111,6 +113,7 @@ final class ProtectedModeContractTest extends TestCase
             ProtectedModeRuntime::entryMode => ProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW,
             ProtectedModeRuntime::operation => 'restore',
             ProtectedModeRuntime::freezeId => 'window-9',
+            ProtectedModeRuntime::progressEpoch => null,
             ProtectedModeRuntime::freezeAttemptId => null,
             ProtectedModeRuntime::initiatorAcceptKey => 'accept-initiator',
             ProtectedModeRuntime::initiatorSessionTokenHash => 'session-hash-initiator',
@@ -834,6 +837,8 @@ final class ProtectedModeContractTest extends TestCase
             [
                 ProtectedModeProgressSignalData::initiatorAgentType,
                 ProtectedModeProgressSignalData::initiatorAgentIndex,
+                ProtectedModeProgressSignalData::freezeId,
+                ProtectedModeProgressSignalData::progressEpoch,
             ],
             array_keys($payload),
         );
@@ -890,18 +895,20 @@ final class ProtectedModeContractTest extends TestCase
         // Through the registry rather than the class, because the registry is the half that can
         // be forgotten: a frame nobody registered decodes into an unknown-type refusal.
 
-        $frame = new WorkerProtectedModeCircleDTO(new ProtectedModeCircleSignalData(
+        $data = new ProtectedModeCircleSignalData(
             initiatorAgentType: 'backup',
             initiatorAgentIndex: 0,
             namedCount: 2,
             sessionTokenHashes: ['session-hash-a'],
-        ));
+        );
+        $frame = new WorkerProtectedModeCircleDTO(1, $data->deadlineAtMs, 0, true, base64_encode($data->toJson()));
 
         $restored = WorkerDTO::factoryWorkerDTO(json_encode($frame->toArray(), JSON_THROW_ON_ERROR));
 
         $this->assertInstanceOf(WorkerProtectedModeCircleDTO::class, $restored);
-        $this->assertSame(2, $restored->data->namedCount);
-        $this->assertSame(['session-hash-a'], $restored->data->sessionTokenHashes);
+        $photo = ProtectedModeCircleSignalData::fromJson(FreezePartData::decode($restored->data));
+        $this->assertSame(2, $photo->namedCount);
+        $this->assertSame(['session-hash-a'], $photo->sessionTokenHashes);
     }
 
     public function testTheProgressMarkRoundTripsThroughTheRow(): void

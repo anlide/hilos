@@ -19,6 +19,7 @@ use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Cluster\Peer\Topic\FreezeWindow;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Cluster\ClusterContext;
@@ -165,7 +166,9 @@ final class WorkerServerProtectedModeGateTest extends TestCase
             $coordinator, &$picture,
         ): void {
             $target = new FreezeTarget($phase, StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
-                $phase !== StateProtectedModeRuntime::PHASE_ACTIVATING, ['leader', 'local'], $descriptor, null);
+                $phase !== StateProtectedModeRuntime::PHASE_ACTIVATING, ['leader', 'local'], $descriptor,
+                $phase === StateProtectedModeRuntime::PHASE_VERIFYING ? new FreezeWindow([], [], null) : null,
+            );
             $intent = new FreezeIntent(1, $target, [], []);
             $picture = new FreezePicture($released === null ? $intent : $intent->withRelease($released, $target), null);
             $coordinator->onFreezeTopicChanged();

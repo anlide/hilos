@@ -346,6 +346,9 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
     /** @var ?string Agent index for multi-instance agents (null for singletons) */
     protected ?string $agentIndex = null;
 
+    /** Exact generation of the synchronous ready hook, including a standalone ready with no generation. */
+    private ?ProtectedModeRequestOutcome $protectedModeReady = null;
+
     /** First send number this registered instance can receive, cleared when its stop hook ends. */
     private ?int $firstSendId = null;
 
@@ -1306,14 +1309,22 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     final public function deliverProtectedModeOutcome(ProtectedModeAgentRequest $request, ProtectedModeRequestOutcome $outcome): void
     {
-        if ($request->onOutcome !== null) {
-            ($request->onOutcome)($outcome);
-        } elseif ($request->entryMode !== null) {
-            if ($outcome->outcome === DeliveryOutcome::Done) {
-                $this->onProtectedModeReady();
-            } else {
-                $this->onProtectedModeRefused(ProtectedModeRefusalCopy::forOutcome($outcome, enable: true));
+        $previous = $this->protectedModeReady;
+        if ($request->entryMode !== null && $outcome->outcome === DeliveryOutcome::Done) {
+            $this->protectedModeReady = $outcome;
+        }
+        try {
+            if ($request->onOutcome !== null) {
+                ($request->onOutcome)($outcome);
+            } elseif ($request->entryMode !== null) {
+                if ($outcome->outcome === DeliveryOutcome::Done) {
+                    $this->onProtectedModeReady();
+                } else {
+                    $this->onProtectedModeRefused(ProtectedModeRefusalCopy::forOutcome($outcome, enable: true));
+                }
             }
+        } finally {
+            $this->protectedModeReady = $previous;
         }
     }
 
@@ -1333,6 +1344,16 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     protected function requestProtectedModeVerify(): void
     {
+        $this->queueProtectedModeVerify(null);
+    }
+
+    /**
+     * @internal Queues verification with an already armed command deadline, when supplied.
+     * @param ?int $deadlineAtMs Absolute command deadline in epoch milliseconds, or null for the transport allowance
+     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     */
+    protected function queueProtectedModeVerify(?int $deadlineAtMs): void
+    {
         $index = $this->getIndex();
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
@@ -1341,6 +1362,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             signalData: new ProtectedModeVerifySignalData(
                 initiatorAgentType: $this->getType(),
                 initiatorAgentIndex: $index === null ? null : (int)$index,
+                freezeId: $this->protectedModeFreezeId(),
+                deadlineAtMs: $deadlineAtMs,
             ),
         );
     }
@@ -1368,6 +1391,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     protected function reportProtectedModeProgress(): void
     {
+        $view = Hilos::$rt?->hilosProtectedModeRuntime;
+        $freezeId = $this->protectedModeReady === null ? $view?->freezeId : $this->protectedModeReady->freezeId;
         $index = $this->getIndex();
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
@@ -1376,6 +1401,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             signalData: new ProtectedModeProgressSignalData(
                 initiatorAgentType: $this->getType(),
                 initiatorAgentIndex: $index === null ? null : (int)$index,
+                freezeId: $freezeId,
+                progressEpoch: $view?->freezeId === $freezeId ? $view?->progressEpoch : null,
             ),
         );
     }
@@ -1391,6 +1418,17 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     protected function requestProtectedModePass(string $passHash): void
     {
+        $this->queueProtectedModePass($passHash, null);
+    }
+
+    /**
+     * @internal Queues the pass with an already armed operator deadline, when supplied.
+     * @param string $passHash SHA-256 of the pass the caller minted
+     * @param ?int $deadlineAtMs Absolute operator deadline in epoch milliseconds, or null for the transport allowance
+     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     */
+    protected function queueProtectedModePass(string $passHash, ?int $deadlineAtMs): void
+    {
         $index = $this->getIndex();
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
@@ -1400,6 +1438,8 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
                 initiatorAgentType: $this->getType(),
                 initiatorAgentIndex: $index === null ? null : (int)$index,
                 passHash: $passHash,
+                freezeId: $this->protectedModeFreezeId(),
+                deadlineAtMs: $deadlineAtMs,
             ),
         );
     }
@@ -1414,6 +1454,16 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
      */
     protected function requestProtectedModeRefreeze(): void
     {
+        $this->queueProtectedModeRefreeze(null);
+    }
+
+    /**
+     * @internal Queues the refreeze with an already armed operator deadline, when supplied.
+     * @param ?int $deadlineAtMs Absolute operator deadline in epoch milliseconds, or null for the transport allowance
+     * @throws InvalidArgumentException When the signal name or the queued signal is malformed
+     */
+    protected function queueProtectedModeRefreeze(?int $deadlineAtMs): void
+    {
         $index = $this->getIndex();
         Hilos::$sr->queueSignal(
             signalSource: $this->getAgentSignalSource(),
@@ -1422,8 +1472,18 @@ abstract class AbstractAgent implements AgentInterface, PageAgentInterface, Acti
             signalData: new ProtectedModeRefreezeSignalData(
                 initiatorAgentType: $this->getType(),
                 initiatorAgentIndex: $index === null ? null : (int)$index,
+                freezeId: $this->protectedModeFreezeId(),
+                deadlineAtMs: $deadlineAtMs,
             ),
         );
+    }
+
+    /** @return ?string Generation at the time the agent queues a window contribution */
+    private function protectedModeFreezeId(): ?string
+    {
+        return $this->protectedModeReady === null
+            ? Hilos::$rt?->hilosProtectedModeRuntime?->freezeId
+            : $this->protectedModeReady->freezeId;
     }
 
     /**

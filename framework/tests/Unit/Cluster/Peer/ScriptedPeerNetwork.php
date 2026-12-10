@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 use Closure;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Cluster\NodeRole;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\Daemon\DaemonManager;
@@ -76,6 +77,7 @@ final class ScriptedPeerNetwork
      * @param ?RtContext $rt Runtime for this incarnation
      * @param ?Closure(): int $requestNowMs Request clock for this node
      * @param ?Closure(): float $rtSnapshotNow Monotonic RT answer clock for this node
+     * @param ?int $resendWindowBytes Override for this node's configured resend window
      */
     public function addNode(
         string $nodeId,
@@ -85,11 +87,12 @@ final class ScriptedPeerNetwork
         ?RtContext $rt = null,
         ?Closure $requestNowMs = null,
         ?Closure $rtSnapshotNow = null,
+        ?int $resendWindowBytes = null,
     ): void {
         if (isset($this->nodes[$nodeId])) {
             throw new InvalidArgumentException("Node '{$nodeId}' already exists");
         }
-        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow);
+        $this->nodes[$nodeId] = new ScriptedPeerNode($nodeId, $role, $capabilities, $router, $rt, $requestNowMs, $rtSnapshotNow, $resendWindowBytes);
     }
 
     /**
@@ -157,6 +160,10 @@ final class ScriptedPeerNetwork
     public function run(): void
     {
         $readBufferReady = Closure::bind(static fn (PeerLink $link): bool => $link->readBufferReady, null, AbstractClient::class);
+        $reportWaiting = Closure::bind(static fn (PeerLink $link): bool => $link->nodeReportRead !== null
+            || ($link->inputCursor->scanDeferred && $link->inputCursor->markedType() === PeerProtectedModeNodeReportDTO::MESSAGE_TYPE),
+            null, PeerLink::class);
+        $runnableRead = static fn (PeerLink $link): bool => $readBufferReady($link) && !$reportWaiting($link);
         $outcomesPending = Closure::bind(
             static fn (PeerServer $server): bool => $server->dialLoop === null
                 && ($server->sessionOutcomes->hasPending() || $server->requests->hasPending()),
@@ -168,9 +175,9 @@ final class ScriptedPeerNetwork
             $continuedRead = false;
             $continuedOutcomes = false;
             foreach ($this->nodes as $node) {
-                $node->within(static function () use ($node, $readBufferReady, &$continuedRead): void {
-                    // A buffered read spends this turn parsing. Its next transport probe can still find bytes or EOF.
-                    $continuedRead = $continuedRead || array_any($node->server->getClients(), $readBufferReady);
+                $node->within(static function () use ($node, $runnableRead, &$continuedRead): void {
+                    // A buffered read can find bytes or EOF. A native report waits for its next dispatch allowance.
+                    $continuedRead = $continuedRead || array_any($node->server->getClients(), $runnableRead);
                     $node->server->onTick();
                 });
                 $continuedOutcomes = $continuedOutcomes || $outcomesPending($node->server);

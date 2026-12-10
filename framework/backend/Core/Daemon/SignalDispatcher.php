@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Generator;
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
@@ -81,6 +82,7 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\Utils\Logger;
 use Throwable;
 use WeakMap;
+use Hilos\ProtectedMode\ClusterProtectedMode;
 use WeakReference;
 
 /** Owns retained signal queues, fair admission and finite prefix accounting for one master. */
@@ -425,8 +427,7 @@ class SignalDispatcher
             $ready = match ($service) {
                 self::SIGNAL_RELEASE_SERVICE => $withWorkers && ($state->released !== null || $state->suspendedReleases !== []
                     || $this->agentSignalHolds()->hasReleased()),
-                self::SIGNAL_ORDINARY_SERVICE => $state->active !== null || $state->peers !== []
-                    || ($withWorkers && $state->identities !== []) || $state->runnableIntake($withWorkers) !== null,
+                self::SIGNAL_ORDINARY_SERVICE => $this->hasRunnableOrdinarySignal($state, $withWorkers),
                 self::SIGNAL_CANCELLATION_SERVICE => $this->readyCommandCancellationId() !== null,
                 self::SIGNAL_EFFECT_SERVICE => $state->effects !== [],
             };
@@ -531,10 +532,11 @@ class SignalDispatcher
             }
             $signal = $state->identities[$identityId];
             $this->identitySignals()->settle($identity->id);
-            unset($identity);
             $state->active = $this->createSignalDispatch($signal, true, $workerServer, $webSocketServer,
                 $commandServer, $httpServer, $peerServer);
             $state->active->identityReleaseId = $identityId;
+            $state->active->windowSubscribeCurrent = $identity->windowCurrent;
+            unset($identity);
         } elseif ($admission === self::SIGNAL_PEER_ADMISSION) {
             $peerId = key($state->peers);
             $state->active = $state->peers[$peerId];
@@ -842,17 +844,29 @@ class SignalDispatcher
         $state = $this->signalDispatchState();
         $generation = $workers?->pendingStopDispatch();
         // Installing the enqueue wake is one finite step, even for an empty or workerless FIFO.
-        return $this->availableRouter(Hilos::$sr) !== null || $state->active !== null || $state->peers !== [] || $state->effects !== []
-            || $this->placementRefusalCleanup->hasPending() || $state->prefixReleases !== []
+        return $this->availableRouter(Hilos::$sr) !== null || $this->hasRunnableOrdinarySignal($state, $workers !== null)
+            || $state->effects !== [] || $this->placementRefusalCleanup->hasPending() || $state->prefixReleases !== []
             || $this->readyCommandCancellationId() !== null
             || ($workers !== null && ($state->identityProbe !== null || $state->identityDiscoveries !== []))
             || ($workers !== null && ($state->agentProbe !== null || $state->agentDiscoveries !== []))
-            || ($workers !== null && ($state->released !== null || $state->suspendedReleases !== [] || $this->agentSignalHolds()->hasReleased()
-                || $state->identities !== []))
-            || $state->runnableIntake($workers !== null) !== null
+            || ($workers !== null && ($state->released !== null || $state->suspendedReleases !== [] || $this->agentSignalHolds()->hasReleased()))
             || ($state->stop?->hasRunnableValidation() ?? false)
             || ($state->browsers?->hasRunnableValidation() ?? false)
             || ($generation !== null && ($state->stop?->workerServer !== $workers || $state->stop?->workerGeneration !== $generation));
+    }
+
+    /**
+     * @param SignalDispatchState $state Original dispatcher FIFO
+     * @param bool $withWorkers Whether the worker transport is available
+     * @return bool Whether ordinary delivery can advance without waiting for the native freeze owner
+     */
+    private function hasRunnableOrdinarySignal(SignalDispatchState $state, bool $withWorkers): bool
+    {
+        if ($state->active !== null) {
+            return !$state->active->waitingForFreezeBatch;
+        }
+
+        return $state->peers !== [] || ($withWorkers && $state->identities !== []) || $state->runnableIntake($withWorkers) !== null;
     }
 
     /** @return ?int Oldest finite caller cancellation ready to forget, excluding unconsumed input */
@@ -1615,7 +1629,30 @@ class SignalDispatcher
     {
         yield;
         $dispatch->phase = SignalDispatchPhase::Destinations;
+        if ($batch->freezeWork?->transportLoop() !== null) {
+            // Keep the FIFO position and let only the shared freeze owner advance its physical work.
+            $dispatch->waitingForFreezeBatch = true;
+            $batch->freezeWork->enqueue($this->localFreezeBatch($dispatch, $batch));
+            do {
+                yield;
+            } while ($dispatch->waitingForFreezeBatch);
+            if ($dispatch->freezeBatchFailure !== null) {
+                throw $dispatch->freezeBatchFailure;
+            }
+            return;
+        }
         while (!$batch->isComplete()) {
+            if ($batch->isCurrent?->__invoke() === false) {
+                return;
+            }
+            if ($batch->targetDelivery !== null) {
+                $batch->targetDelivery->next();
+                if (!$batch->targetDelivery->valid()) {
+                    $batch->targetDelivery = null;
+                }
+                yield;
+                continue;
+            }
             $target = $batch->consumeTarget();
             if ($target !== null) {
                 if (!$dispatch->framePrepared) {
@@ -1623,11 +1660,95 @@ class SignalDispatcher
                     $dispatch->framePrepared = true;
                 }
                 if ($dispatch->frame !== null) {
-                    yield from $this->host->deliverSignalTarget($dispatch, $target, $dispatch->frame, null);
+                    if ($batch->deliverTarget === null) {
+                        yield from $this->host->deliverSignalTarget($dispatch, $target, $dispatch->frame, null);
+                    } else {
+                        $batch->targetDelivery = ($batch->deliverTarget)($target, $dispatch->frame);
+                        $batch->targetDelivery->rewind();
+                    }
                 }
             }
             unset($target);
             yield;
+        }
+        $batch->onComplete?->__invoke();
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Existing FIFO obligation, canceled on terminal detach
+     * @param LocalClientSignalBatch $batch Original transports and their remaining effects
+     * @return Generator<int, int> Actual RT preparation, target visits and browser frame admissions
+     */
+    private function localFreezeBatch(SignalDispatch $dispatch, LocalClientSignalBatch $batch): Generator
+    {
+        $mayAdvance = static fn (): bool => $dispatch->hasWork() && $batch->isCurrent?->__invoke() !== false;
+        try {
+            yield 0;
+            if (!$mayAdvance()) {
+                return;
+            }
+            if (($preparation = $batch->takeFreezePreparation()) !== null) {
+                foreach ($preparation as $bytes) {
+                    yield $bytes;
+                    if (!$mayAdvance()) {
+                        return;
+                    }
+                }
+            }
+            while (!$batch->isComplete()) {
+                yield 0;
+                if (!$mayAdvance()) {
+                    return;
+                }
+                if ($batch->targetDelivery !== null) {
+                    yield from FreezePayloadRetirement::portions(strlen($batch->freezeFrame->json));
+                    if (!$mayAdvance()) {
+                        return;
+                    }
+                    $batch->targetDelivery->next();
+                    if (!$batch->targetDelivery->valid()) {
+                        $batch->targetDelivery = null;
+                    }
+                    continue;
+                }
+                $batch->freezeTarget ??= $batch->consumeTarget();
+                if ($batch->freezeTarget === null) {
+                    continue;
+                }
+                if (!$batch->freezeFramePrepared) {
+                    $frameWork = $batch->freezeFrameWork;
+                    if ($frameWork === null) {
+                        yield $batch->freezePayloadBytes;
+                        if (!$mayAdvance()) {
+                            return;
+                        }
+                        $batch->freezeFrame = $this->host->prepareSignalFrame($batch->signal);
+                    } else {
+                        while ($frameWork->valid()) {
+                            yield $frameWork->current();
+                            if (!$mayAdvance()) {
+                                return;
+                            }
+                            $frameWork->next();
+                        }
+                        $batch->freezeFrame = $frameWork->getReturn();
+                    }
+                    $batch->freezeFramePrepared = true;
+                }
+                if ($batch->freezeFrame !== null) {
+                    $batch->targetDelivery = $batch->deliverTarget === null
+                        ? $this->host->deliverSignalTarget($dispatch, $batch->freezeTarget, $batch->freezeFrame, null)
+                        : ($batch->deliverTarget)($batch->freezeTarget, $batch->freezeFrame);
+                    $batch->targetDelivery->rewind();
+                }
+                $batch->freezeTarget = null;
+            }
+            $batch->onComplete?->__invoke();
+        } catch (Throwable $failure) {
+            $dispatch->freezeBatchFailure = $failure;
+        } finally {
+            $dispatch->waitingForFreezeBatch = false;
+            $this->markReady();
         }
     }
 
@@ -2814,6 +2935,7 @@ class SignalDispatcher
      * @param ?Generator<int, int> $candidates Finite dependent cohort, absent for a direct whole-source check
      * @param bool $deadline Whether only the already-due original prefix needs discovery
      * @return Generator<int, void> One original identity waiter per visit
+     * @throws EventLoopException When the next original identity deadline cannot be armed
      */
     private function probeIdentitySignals(?Generator $candidates = null, bool $deadline = false): Generator
     {
@@ -2846,16 +2968,11 @@ class SignalDispatcher
                 $identity = $this->identitySignals()->get($id);
                 if ($identity !== null && !$this->identitySignals()->isCanceled($identity)
                     && (!$pending || $due)) {
-                    if ($pending) {
+                    if ($pending && $identity->windowCurrent === null) {
                         Logger::error("Subscription of connection {$data->acceptKey} routed without its identity:"
                             . ' it did not arrive within ' . self::SUBSCRIPTION_IDENTITY_WAIT_TIMEOUT_MS . 'ms');
                     }
-                    $state = $this->signalDispatchState();
-                    $state->identities[++$state->identitySequence] = $parked->signal;
-                    $this->identitySignals()->release($id, $state->identitySequence);
-                    unset($this->parkedSignals[$id]);
-                    $this->rearmIdentitySignalTimer();
-                    $this->signalDispatchWake?->markReady();
+                    $this->releaseIdentitySignal($id);
                 }
             }
             unset($data, $parked, $identity);
@@ -2865,6 +2982,27 @@ class SignalDispatcher
             $this->identityDeadlinePending = false;
         }
         $this->rearmIdentitySignalTimer();
+    }
+
+    /**
+     * @param int $id Exact identity wait made ready by the source or by loss of the window
+     * @throws EventLoopException When the next original identity deadline cannot be armed
+     */
+    private function releaseIdentitySignal(int $id): void
+    {
+        $identity = $this->identitySignals()->get($id);
+        $parked = $this->parkedSignals[$id] ?? null;
+        if ($identity === null || $parked === null || $this->identitySignals()->isCanceled($identity)) {
+            return;
+        }
+        $identity->stopWindowWatch?->__invoke();
+        $identity->stopWindowWatch = null;
+        $state = $this->signalDispatchState();
+        $state->identities[++$state->identitySequence] = $parked->signal;
+        $this->identitySignals()->release($id, $state->identitySequence);
+        unset($this->parkedSignals[$id]);
+        $this->rearmIdentitySignalTimer();
+        $this->signalDispatchWake?->markReady();
     }
 
     /**
@@ -2923,6 +3061,7 @@ class SignalDispatcher
     public function identitySignals(): IdentitySignalIndex
     {
         return $this->identitySignals ??= new IdentitySignalIndex(function (IdentitySignalEntry $entry): void {
+            $entry->stopWindowWatch?->__invoke();
             unset($this->parkedSignals[$entry->id]);
             if ($entry->releaseId !== null && $this->signalDispatchState !== null) {
                 unset($this->signalDispatchState->identities[$entry->releaseId]);
@@ -3367,16 +3506,33 @@ class SignalDispatcher
      * @param SignalDTO $signal Original identity-dependent signal
      * @param string $acceptKey Original connection
      * @param string $page Original page
+     * @param ?ClusterProtectedMode $mode Coordinator of a code-admitted Maintenance subscribe
+     * @param ?Closure(): bool $windowCurrent Original verification authority of that subscribe
      * @throws EventLoopException When the original identity deadline cannot be armed
      */
-    public function parkIdentitySignal(SignalDTO $signal, string $acceptKey, string $page): void
-    {
-        $this->parkedSignals[++$this->parkedSignalSequence] = new ParkedSignal(
+    public function parkIdentitySignal(
+        SignalDTO $signal, string $acceptKey, string $page, ?ClusterProtectedMode $mode = null, ?Closure $windowCurrent = null,
+    ): void {
+        $id = ++$this->parkedSignalSequence;
+        $this->parkedSignals[$id] = new ParkedSignal(
             $signal,
             hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND
                 + self::SUBSCRIPTION_IDENTITY_WAIT_TIMEOUT_MS / TimeConstants::MS_PER_SECOND,
         );
-        $this->identitySignals()->add($this->parkedSignalSequence, $acceptKey, $page);
+        $this->identitySignals()->add($id, $acceptKey, $page);
+        if ($mode !== null && $windowCurrent !== null) {
+            $identity = $this->identitySignals()->get($id);
+            $identity->windowCurrent = $windowCurrent;
+            $owner = WeakReference::create($this);
+            $identity->stopWindowWatch = $mode->watchLocalWindowAdmission(
+                $windowCurrent, static fn () => $owner->get()?->releaseIdentitySignal($id),
+            );
+            if ($identity->stopWindowWatch === null) {
+                $identity->windowCurrent = static fn (): bool => false;
+                $this->releaseIdentitySignal($id);
+                return;
+            }
+        }
         $this->rearmIdentitySignalTimer();
     }
 

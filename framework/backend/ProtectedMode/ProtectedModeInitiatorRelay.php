@@ -17,8 +17,9 @@ interface ProtectedModeInitiatorRelay
      *
      * @param string $agentType Initiator agent type
      * @param ?string $agentIndex Initiator agent index, or null for a singleton agent
+     * @param ?string $freezeId Generation certified by the ready barrier
      */
-    public function deliverProtectedModeReady(string $agentType, ?string $agentIndex): void;
+    public function deliverProtectedModeReady(string $agentType, ?string $agentIndex, ?string $freezeId): void;
 
     /**
      * Relays the refusal to the initiator agent's worker; a no-op when the agent is not hosted here.

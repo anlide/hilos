@@ -359,13 +359,21 @@ abstract class AbstractSocket
      */
     protected function hasCompleteJsonMessage(string $buffer, JsonFrameCursor $cursor, int $queuedBytes = 0): bool
     {
-        $maxUnreadBytes = $this->jsonFrameMaxBytes ??= Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
         try {
-            return $cursor->complete($buffer, $queuedBytes, $maxUnreadBytes);
+            return $cursor->complete($buffer, $queuedBytes, $this->jsonFrameMaxBytes());
         } catch (MessageTooLongException $failure) {
             $this->markShouldClose();
             throw $failure;
         }
+    }
+
+    /**
+     * @return int Cached unread JSON byte ceiling for this socket
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
+     */
+    protected function jsonFrameMaxBytes(): int
+    {
+        return $this->jsonFrameMaxBytes ??= Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
     }
 
     /**

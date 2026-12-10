@@ -68,7 +68,17 @@ final class AgentLogStream
     ): void {
         $toErrorStream = $level === Logger::LEVEL_ERROR || $fromErrorStream;
         $line = $toErrorStream ? $message : self::withLevelAfterStamp($level, $message);
-        file_put_contents(self::pathFor($logDirectory, $agentId, $toErrorStream), $line . "\n", FILE_APPEND | LOCK_EX);
+        self::appendPrepared(self::pathFor($logDirectory, $agentId, $toErrorStream), $line . "\n");
+    }
+
+    /**
+     * @internal One locked append of a complete line, including its line ending.
+     * @param string $path Existing destination from {@see self::pathFor()}
+     * @param string $line Bytes ready to write
+     */
+    public static function appendPrepared(string $path, string $line): void
+    {
+        file_put_contents($path, $line, FILE_APPEND | LOCK_EX);
     }
 
     /**

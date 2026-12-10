@@ -297,31 +297,34 @@ continues to contribute to `knownTerm` in hello and welcome. Placement and
 protected mode reconsider their work when authority changes. Masters get freeze
 authority from consensus and check their current quorum.
 
-The freeze topic has independent intent and applied facts in each owner's
-picture. A leader publishes its current term, target, barrier roster and release
-evidence in one intent. Each node publishes its applied fact after the local
-effect. Publication immediately updates the owner's current version and
-snapshot. A native ready owner sends the waiting versions in order. Each
-original session slot visited and each delivery completed, even after its
-recipient set empties, spends one of 32 steps per dispatch. The same allowance
-pays for the topic's retirement of historical rosters, window rights, release
-evidence and broadcast photographs after their last reader leaves. A temporary
-loop detach keeps those retirement cursors with the live topic. Rebinding
-queues the next portion in the new loop's FIFO. A terminal topic releases
-its retirement registrations. Addressed photographs use the same retirement
-budget. The coordinator's local budget pays for accepted inbound photographs.
-The same publisher puts pass, admission, circle and raw verify
-broadcasts after the freeze publications that precede them. A fresh session
-starts at the current snapshot and receives subsequent deliveries. Applied facts stay fresh
-across a writer change on the exact session and become stale when that session
-ends. The leader retains evidence that a generation took a position for a
-peer even after that session ends. Ready and circle still require the current
-closed publication to have a position on their exact recipient session. A follower checks the current leader
-and term again before a target can change local state. A successor can publish
-previously accepted release evidence in the new term. An earlier open full
-roster can omit a later addition, even when the successor has every applied
-fact that roster names. See [Protected Mode](protected-mode.md#the-freeze-topic-and-the-barrier)
-for the barrier and local effects.
+The freeze topic has independent `intent`, `applied` and `windowInput` facts in each
+owner's picture. Each node retains its cumulative contribution for the installed
+generation in `windowInput`, even with no recipient. The leader publishes its current
+term, target, barrier roster and release evidence in one intent. The target carries the
+accepted `window`, current `progressEpoch` and proven source positions in `progressSeen`.
+Each node publishes its `applied` fact after its local effect. A complete publication
+updates the owner's current version and snapshot.
+
+A fresh session starts with the current snapshot and receives later changes. A resumed
+logical session replays its numbered tail across writer handover; an application-version
+gap leaves its copy stale until a new session supplies a fresh snapshot. Intent, applied
+facts and window contributions share the exact session's ordered `protected_mode` turn.
+A native ready owner sends waiting versions in order. The exact wire, replay, capacity
+and acceptance contract is [Freeze Part Publications](#freeze-part-publications).
+
+The topic's historical rosters, window facts and release evidence retire after their
+last reader leaves. Each session slot visited, delivery completed and retired item
+uses the shared [freeze dispatch budget](#freeze-dispatch-budget). A temporary loop
+detach keeps retirement cursors with the live topic; rebind queues the next portion
+in the new loop's FIFO, and a terminal topic releases its retirement registrations.
+The exact session's fresh copy supplies window contributions and the leader's intent
+and applied facts. The leader retains evidence that a generation took a position for
+a peer even after that session ends. A follower checks the current leader and term
+again before changing its local target, and a successor can republish previously
+accepted release evidence. An earlier open full roster can omit a later addition,
+even when the successor has every applied fact that roster names. See [Protected
+Mode](protected-mode.md#the-freeze-topic-and-the-barrier) for the barrier and local
+effects.
 
 Protected-mode enable replies share the numbered session order. A replacement
 writer can replay an outcome from an earlier term on the same logical session.
@@ -370,10 +373,11 @@ its session.
 
 **Protocol version.** Both `peer_hello` and `peer_welcome` carry
 `protocolVersion`. The receiver requires exact equality with
-`PeerProtocol::VERSION` before activating the link. Version 49 carries
-the receiver-side after-write mark on marked control, uses two placement
-topics with a repair frame, and numbers protected-mode enable and disable
-with ready nested in the enable outcome.
+`PeerProtocol::VERSION` before activating the link. Version 47 introduced the two
+placement topics and their repair frame. Version 48 added the receiver-side
+after-write mark on marked control. Version 50 adds numbered freeze parts for
+snapshots and changes, and numbered protected-mode enable and disable with an
+enable result that carries ready.
 
 **The start number.**
 
@@ -787,8 +791,7 @@ admission. Resending uses the same value.
 - The reader validates the mark before changing session state. A missing
   required key, an extra key, or a value that is null, a string, a fraction,
   a boolean or negative is a protocol error. A future integer position is
-  valid. Peers must agree on protocol version. Version 49 requires this
-  shape and is incompatible with earlier versions.
+  valid. The shape introduced in version 48 also applies in version 50.
 
 **Terminal RT prefix.** The receiving master releases control with
 `after: N` only once every position through N has an `applied`, `refused`
@@ -819,9 +822,10 @@ writer is connected.
   every shared key. An agent key names one addressed agent, and a frame
   naming several agents, such as an RT claim refusal picture, waits on each
   of them. A placement key names the sender in that session. Each topic
-  also has its own version order. Freeze shares its group with the dependent
-  pass, admit and circle messages. The publisher checks authorization at
-  admission to the selected session.
+  also has its own version order. Freeze orders intent, applied facts and
+  window input together in the `protected_mode` group on the exact session.
+  Window input carries code, admission and circle contributions. The
+  publisher checks authorization at admission to the selected session.
 - The next membership version on a live exact master session can pass its
   held placement orders when `leads=false` withdraws the preceding accepted
   leading claim. The publication can carry that term or a higher one. The
@@ -1668,6 +1672,12 @@ recognized leader in its `authorityTerm`. Membership on slaves and
 authenticated consensus heartbeats on masters establish the current
 authority.
 
+A winning heartbeat can arrive before that master's numbered non-leading
+campaign announcement. A follower master keeps the authority established by
+the heartbeat when this announcement has the same term and withdraws no
+accepted leading claim. A withdrawal of the exact session's leading claim
+still fences placement in Membership version order.
+
 For Stop, the leader keeps an address-specific debt for the exact host,
 `stopId` and `placementId`. On a fresh session it replays only the still
 owned, unsettled debt as an ordinary `peer_stop_agent` request with a new
@@ -1794,22 +1804,15 @@ reply survive writer replacement. Placement records a rejoin Stop as sent
 when it acquires a session position, leaving an unsent order eligible for
 the existing replay.
 
-Window broadcasts follow the preceding freeze versions on each recipient
-session. The publisher checks the exact session, term, generation and phase
-both on its visit and at numbering, including between writers. Rights
-updates within the same window preserve that authority. A full window's
-circle can follow its generation from closed active into verifying.
-A closed freeze intent takes its position in the initiator's session before
-the leader assigns ready. The sender checks that position and its current
-authority. When a full photograph is owed to the session, ready waits for
-its position there. Pass, Admit and Circle take their positions independently
-of hosted Place and Stop publication. Before numbering a verify, the sender
-checks the fresh intent on the same authority session and the position of its
-preceding photograph, or the leader's current verifying target for a broadcast.
-Numbered frames remain in the session's replay tail. The recipient retains
-ready until it has applied the closed target for its live request. A recovered
-barrier provides closure for a live request in the new term. A request lost
-with the previous authority receives no ready from recovery.
+Peer protocol v50 carries multipart freeze versions with window input and the accepted window
+(HIL-2380), and numbers enable and disable with ready nested in the enable outcome (HIL-2381).
+Every freeze snapshot or change uses `peer_freeze_part`. The target descriptor also carries the
+enable attempt that created the generation. The final part of the closed target takes its position
+on the exact requesting session before the leader numbers the ready outcome. The sender checks
+the session, the current term and that position at admission. A revoked ready on the surviving
+session settles the original request as `unknown`. The receiver accepts the complete version before
+handling the outcome, then waits for the required local barrier before forwarding readiness.
+The ordinary session ACK covers the numbered position.
 
 | Type | Today | Class | Lane | `after` | Order group | Built by |
 |---|---|---|---|---|---|---|
@@ -1827,7 +1830,7 @@ with the previous authority receives no ready from recovery.
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
 | **Topics** | | | | | | |
-| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture. For `hosted_agents` and `placement_view` also repairs the live session | `state` | `control` | by topic, yes for RT claims, RT claim refusals and hosted agents | by topic, `placement` for membership, `agent` for RT claim refusals and hosted agents, `protected_mode` for freeze | topic publishers |
+| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture. For `hosted_agents` and `placement_view` also repairs the live session | `state` | `control` | by topic, yes for RT claims, RT claim refusals and hosted agents | by topic, `placement` for membership, `agent` for RT claim refusals and hosted agents | topic publishers |
 | `peer_topic_change` | each recipient session receives consecutive subsequent versions, including across a writer change. A missed placement topic version is covered by a correcting snapshot | `state` | `control` | by topic, as for the snapshot | by topic, as for the snapshot | topic publishers |
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
@@ -1868,13 +1871,62 @@ with the previous authority receives no ready from recovery.
 | `peer_protected_mode_enable` | asks the leader to publish a freeze and report closure for its generation | `request` | `control` | no | `protected_mode` | today |
 | `peer_protected_mode_disable` | asks the leader to publish permission to release the named freeze, with flat release mode and expected IDs | `request` | `control` | no | `protected_mode` | today |
 | `peer_protected_mode_ready` | identifies the closed generation in a successful enable outcome | `request` reply, carried by reliable `peer_request_outcome` | `control` | no | `protected_mode` | today |
-| `peer_protected_mode_verify` | a lost request leaves the leader on its current phase | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_progress` | the next mark of progress replaces it | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_pass` | a verifier on that node is refused until a new code is issued | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_admit` | the verifier is not admitted on that node | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_circle` | that node does not know the circle of verifiers | `state` — the window, part of the freeze | `control` | no | `protected_mode` | (not in the code yet — HIL-2380) |
-| `peer_protected_mode_refreeze` | the window never closes, and the operator's command times out | `state` — the window, part of the freeze | `control` | no | — | (not in the code yet — HIL-2380) |
+| `peer_freeze_part` | a part of one snapshot or change; only a complete, validated version replaces the copy | `state` | `control` | no | `protected_mode` | freeze copies on either peer role |
 | `peer_protected_mode_node_report` | the next report follows within 5 s | `unguaranteed` | `control` | no | — | today |
+
+### Freeze Part Publications
+
+`peer_freeze_part` is the only carrier for freeze snapshots and changes. Version 50
+uses this frame with the existing handshake. It takes a numbered control position in
+`protected_mode` and carries no `after`. Its shape is `{type:"peer_freeze_part", version:int>=1,
+kind:"snapshot"|"change", part:int>=0, last:bool, data:string}`. `data` is standard
+RFC 4648 base64, padded as needed, for the next 1–4096 raw bytes of UTF-8 JSON from the
+existing picture or change, with no outer payload envelope. A boundary may split a JSON
+string or UTF-8 character. Decode each part's base64 separately, then feed its raw
+bytes to the version cursor. Part numbering starts at zero; the last part contains data and has `last=true`. A one-part version has
+`part=0` and `last=true`. A snapshot contains `intent`, `applied` and `windowInput`, with
+all their fields. A change contains only the existing `kind` and `value`. This includes
+a large replacement of one fact.
+
+The sender pins an immutable logical version and encodes it with a cursor. Each part
+gets its ordinary number on the peer session. If the exact session lacks capacity, the
+same cursor waits for capacity and resumes after space is released, before reserving the
+next part. A slow recipient does not stop other recipients, and the sender does not
+queue the unbounded remainder of a version. The final part of a version that a ready
+depends on must take its position on that exact recipient session first. Closing the
+session before the series is complete is not delivery. The ordinary session ACK means
+the position was received; there is no application-level ACK for a freeze version.
+Dependent handling waits for complete acceptance, and ready also waits for the required
+local barrier.
+
+The receiver keys an assembly by the authenticated logical owner session, version and
+kind. A new session starts with a snapshot; each later change is the last accepted
+version plus one. Parts of one version arrive in order from zero. Replay of a numbered
+position is consumed by the existing session without another effect. A successful resume
+of the same logical session continues at its ordinary positions after writer handover.
+When that session ends, its partial assembly is discarded; a new session starts its own
+snapshot. A part gap, application-version gap, mixed kind or invalid shape excludes the
+incomplete version from application and requires recovery by a full snapshot on a fresh
+session. An old writer cannot add to the assembly. A copy becomes fresh only after the
+last part and full structural and invariant checks. A partial delta neither replaces the
+previous accepted picture nor grants a new right. Build the partial structure outside
+the visible state and publish it with one switch, preserving `null` separately from a
+ready empty circle.
+
+### Freeze Dispatch Budget
+
+At each master's dispatch, all active freeze cursors share a limit of 32 elementary
+steps and 32 KiB of useful payload bytes, stopping at whichever limit comes first. The
+shared budget covers preparation, peer and IPC sending and intake, part checks and
+assembly, reduction, local application, admission-index construction and lookup, and
+release or retirement. Charge actual elements and useful bytes across the cursors;
+these are not per-list allowances. Pass already prepared data to the next stage. Do not
+concatenate a full payload, decode it again, repeat `toArray()` or whole-set validation,
+or copy a complete collection in one step. Long values and lists advance through
+cursors. The budget bounds work per dispatch; the separate 4096-byte raw-data cap bounds
+each part. Neither limit bounds the number of codes or sessions in a window.
+Installed data remains in RT; temporary assemblies belong to the receiving session,
+and reduction cursors and indexes belong to the coordinator.
 
 Why a row stands as it does, where the row itself does not say:
 
@@ -1952,6 +2004,7 @@ connection, or dropped by its receiver. **Today** says what follows.
 | **Signals to agents, master to worker** | | | |
 | `daemon_agent_message` | for a confirmed delivery, first byte accepted and no report before close gives `unknown`; an unwritten confirmed signal goes through local recovery. An unconfirmed signal keeps its address position until the first byte, has no `deliveryId` or outcome, and is not replayed to a replacement worker connection | `request` for a confirmed agent signal | today |
 | `daemon_agent_signal_outcome` | lost with the sender's worker connection | `reliable` | carries the original `sendId`, `agentId`, `signalName` and one of `done`, `refused`, `expired`, `not_delivered` or `unknown`. Only `refused` has a reason and only `busy` has `until`. The master omits `addressee` only for an unrouted `refused/no_agent` or a `not_delivered` before address resolution |
+| `protected_mode_window_outcome` | settles one `requestId` on its originating IPC. The master logs the outcome if that connection leaves before the answer is written | `reliable` | today |
 | `protected_mode_request_outcome` | confirms an enable or disable on its originating IPC and exact live agent instance | `reliable` | carries `agentId`, `requestId` and terminal outcome, with refusal details or the ready cluster generation where applicable |
 | **Signal outcome, worker to master** | | | |
 | `worker_agent_signal_outcome` | a complete report settles its delivery on this connection before EOF | `reliable` | today |
@@ -1964,11 +2017,11 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `worker_agent_restart_request` | lost with the worker process | `reliable` | today |
 | `worker_protected_mode_enable` | asks for readiness, with `requestId`, `deadlineAtMs` and payload | `request` | today |
 | `worker_protected_mode_disable` | asks to release the freeze, with the same envelope and a payload carrying the release mode and expected IDs | `request` | today |
-| `worker_protected_mode_verify` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
-| `worker_protected_mode_progress` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
-| `worker_protected_mode_pass` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
-| `worker_protected_mode_circle` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
-| `worker_protected_mode_refreeze` | as `worker_protected_mode_enable` | `request` | (not in the code yet — HIL-2380) |
+| `worker_protected_mode_verify` | asks to open verification for the captured `freezeId` | `request` — confirmed on this IPC | today |
+| `worker_protected_mode_progress` | contributes progress with the captured `freezeId` and `progressEpoch` | `request` — confirmed on this IPC | today |
+| `worker_protected_mode_pass` | contributes a code hash for the captured `freezeId` | `request` — confirmed on this IPC | today |
+| `worker_protected_mode_circle` | contributes one multipart verifier photograph for the captured `freezeId`, settled once on its original IPC | `request` — confirmed on this IPC | today |
+| `worker_protected_mode_refreeze` | asks to close a full verification window for the captured `freezeId` | `request` — confirmed on this IPC | today |
 | **Fan-outs, master to every worker** | | | |
 | `daemon_worker_signal` | a worker that is not there does not get it | `reliable` | today |
 | `db_re_read` | a worker that is not there does not get it, and one that starts later reads the database afresh | `reliable` | today |
@@ -2003,6 +2056,57 @@ connection, or dropped by its receiver. **Today** says what follows.
 | `test_cron_schedule_result` | as `test_orm_forget` | `request`, in tests only | today |
 | `test_account_operation_probe` | as `test_orm_forget` | `request`, in tests only | today |
 | `test_account_operation_probed` | as `test_orm_forget` | `request`, in tests only | today |
+
+### Protected-Mode Window Requests
+
+The five window requests carry a positive, increasing `requestId` on the original
+worker connection and a `deadlineAtMs` in UTC epoch milliseconds. The worker captures
+the payload and deadline before queueing. The deadline is at most 30 seconds from
+capture and may be earlier at the caller's request. The master checks it at handler
+entry and after any RT hold; expiry before application returns `expired`. The four
+single-payload requests — `worker_protected_mode_verify`,
+`worker_protected_mode_progress`, `worker_protected_mode_pass` and
+`worker_protected_mode_refreeze` — keep their existing payload and outcome contracts.
+On a cluster, `done` confirms that the local master accepted and retained the
+contribution. The leader's accepted target and each node's local effects determine
+when it applies across the cluster. On a single node the master answers for its own
+handler.
+
+`worker_protected_mode_circle` sends the existing logical body
+`{initiatorAgentType, initiatorAgentIndex, namedCount, sessionTokenHashes, freezeId}`
+as one captured snapshot split into parts. Its frame shape is
+`{type:"worker_protected_mode_circle", requestId:int>0, deadlineAtMs:int,
+part:int>=0, last:bool, data:string}`. Each part uses the same `requestId` and
+original `deadlineAtMs` on that exact IPC, plus `part`, `last` and base64 `data`.
+They use the same zero-based, data-bearing 1–4096 raw-byte chunks and standard base64
+format above. A one-part request uses `part=0` and `last=true`. The master holds
+validated parts or the completed assembly across an RT delay, with the original
+deadline. If it expires while waiting for another part or while held by RT, the master
+returns `expired`, releases the partial assembly and contributes nothing; late parts
+cannot revive it. The master checks the deadline again immediately before application
+and applies one complete photograph after checking its shape, generation and
+initiator. An empty photograph is a full, valid body with `namedCount=0` and an empty
+`sessionTokenHashes` list. The ready relay's original
+`freezeId` remains the generation for the photograph. The worker captures the DB
+snapshot, and long photographs advance with backpressure instead of being queued as a
+full series.
+
+The master does not confirm the photograph before receiving the complete request.
+Shutdown, refusal, a repeated request number or IPC closure settles the exact request
+once; no partial or late application, revived request or second outcome is allowed,
+and no remaining parts move to a replacement IPC. Before the first byte of any part
+is written, loss of the IPC settles the worker request as `not_delivered`; after its
+first written byte, a missing complete answer is `unknown`. A complete answer retains
+the existing `protected_mode_window_outcome` contract.
+
+`protected_mode_window_outcome` carries the original `requestId` and `outcome`.
+Only `refused` carries `reason`, and `busy` carries `until` in UTC epoch
+milliseconds. The window handler uses `refused/handler_failed` when it
+declines the contribution. A failure before dispatch at the master can return
+`not_delivered`. If the IPC closes without a complete answer, the first-byte boundary above
+applies. Each side settles its request once. The master logs a request retired before handling
+or an answer it could not finish writing to
+the departed worker. A replacement connection starts with its own requests.
 
 ## Gaps No Leaf Closes Yet
 

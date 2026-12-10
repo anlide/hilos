@@ -25,6 +25,8 @@ use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\RtWriteBackpressureException;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
 use Hilos\ProtectedMode\FrozenAgentPlacement;
 use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
 use Hilos\ProtectedMode\ProtectedModeSwitch;
@@ -49,7 +51,6 @@ use Hilos\Core\Daemon\Master\MasterFailureUnit;
 use Hilos\Core\Daemon\PageAgentRestartDoor;
 use Hilos\Core\Daemon\ProtectedModeSnapshotSource;
 use Hilos\Core\Agent\Config\AgentPlacement;
-use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentScope;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
@@ -108,10 +109,12 @@ use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\Client\WorkerAgentDeliveries;
 use Hilos\Socket\Client\WorkerAgentDelivery;
 use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\SocketException;
 use Hilos\Socket\Client\WorkerDeliveryPackingException;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
 use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DbReHydrateCompleteDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
@@ -487,6 +490,9 @@ abstract class WorkerServer extends AbstractServer implements
 
     /** Master owning the local node-report waits on this server. */
     private ?DaemonNodeReportTestDoor $daemonNodeReportTestDoor = null;
+
+    /** Shared ready work for worker photographs, standalone notifications and their retirement. */
+    private ?WorkerCircleWork $circleWork = null;
 
     /** Process scheduling shares the master's base but outlives initial registration. */
     private ?EventLoop $processLoop = null;
@@ -1101,6 +1107,12 @@ abstract class WorkerServer extends AbstractServer implements
         return $this->maxRegular;
     }
 
+    /** @param FreezeDispatchBudget $budget Shared allowance for this master's freeze work */
+    public function shareFreezeWorkBudget(FreezeDispatchBudget $budget): void
+    {
+        $this->circleWork()->share($budget);
+    }
+
     /**
      * Binds registration, process and queue lifetimes independently to the master's existing loop.
      * This server alone owns SIGCHLD; TERM/INT/HUP remain with the manager until its migration.
@@ -1115,6 +1127,7 @@ abstract class WorkerServer extends AbstractServer implements
     {
         $this->detachEventLoop();
         $this->processLoop = $loop;
+        $this->circleWork()->bind($loop);
         foreach ($this->directSignalTimers ?? [] as $message => $timer) {
             $this->armDirectSignalDeadline($message);
         }
@@ -1181,6 +1194,7 @@ abstract class WorkerServer extends AbstractServer implements
             $recovery->timer?->close();
             $recovery->timer = null;
         }
+        $this->circleWork?->bind(null);
         $this->detachProtectedModeEventLoop();
         $this->detachRegistrationEventLoop();
         $this->agentManager->setWorkerCapacityWake(null);
@@ -1876,6 +1890,7 @@ abstract class WorkerServer extends AbstractServer implements
      * ({@see self::removeClient()}).
      *
      * @param ClientInterface $client Client removed
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
      */
     private function endRemovedClient(ClientInterface $client): void
     {
@@ -4239,6 +4254,11 @@ abstract class WorkerServer extends AbstractServer implements
         // Delivery to the still-running initiator continues through the normal branch.
         $needsStart = $this->agentManager->getAgent($agentId)?->hasWorkerClient() !== true;
         if ($needsStart && $this->protectedModeRefusesStart($parsedAgentType, $parsedAgentIndex)) {
+            if ($messageDto->maintenanceSubscribe !== null) {
+                $messageDto->maintenanceSubscribe->finish();
+                $messageDto->writeRevoked?->__invoke();
+                return;
+            }
             $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::StartRefused);
             return;
         }
@@ -4355,6 +4375,10 @@ abstract class WorkerServer extends AbstractServer implements
             $this->reportAgentSignalRefusal($messageDto, null);
             return;
         }
+        if ($messageDto->writeRevoked !== null && $permitted !== null) {
+            $workerClient->sendWindowSubscribeInTurn($line, $agentId, $permitted, $messageDto->writeRevoked, $messageDto->maintenanceSubscribe);
+            return;
+        }
         if (ActionRequestSource::trackedAction($signal) === null) {
             $workerClient->sendInTurn($line, $agentId, $permitted);
             return;
@@ -4382,10 +4406,34 @@ abstract class WorkerServer extends AbstractServer implements
         });
     }
 
+    /** @return WorkerCircleWork Work retained by the server across exact IPC departures */
+    public function circleWork(): WorkerCircleWork
+    {
+        return $this->circleWork ??= new WorkerCircleWork();
+    }
+
     /** @param DeliveryCleanup $cleanup This master's existing scheduler of finite delivery work */
     public function setDeliveryCleanup(DeliveryCleanup $cleanup): void
     {
         $this->deliveryCleanup = $cleanup;
+    }
+
+    /**
+     * @internal Schedules diagnostics from one detached window request ledger on the worker dispatch queue.
+     * @param Generator<int, int> $walk One lost correlation per step
+     * @throws SocketException When standalone window cleanup cannot report a lost outcome
+     */
+    public function finishLostWindowRequests(Generator $walk): void
+    {
+        ++$this->agentLossWalks;
+        $this->deliveryCleanup ??= new DeliveryCleanup();
+        $this->deliveryCleanup->schedule((function () use ($walk): Generator {
+            try {
+                yield from $walk;
+            } finally {
+                --$this->agentLossWalks;
+            }
+        })(), receivedAgentSends: true);
     }
 
     /**
@@ -4531,7 +4579,11 @@ abstract class WorkerServer extends AbstractServer implements
         parent::closeListener();
     }
 
-    /** @throws Throwable First failed outcome after the remaining unstarted positions have been released */
+    /**
+     * Finishes local delivery debt after the master's native detach and client closes.
+     *
+     * @throws Throwable First failed outcome after the remaining IPC work has been retired
+     */
     public function finishAgentRecoveries(): void
     {
         $failure = null;
@@ -4550,6 +4602,14 @@ abstract class WorkerServer extends AbstractServer implements
             }
         }
         $this->agentRecoveries = [];
+        // Departed IPCs can still have photograph diagnostics queued on the detached ready handle.
+        while ($this->circleWork?->hasWork()) {
+            try {
+                $this->circleWork->advance(new RtWorkBudget(FreezeDispatchBudget::STEPS, FreezeDispatchBudget::BYTES));
+            } catch (Throwable $reportFailure) {
+                $failure ??= $reportFailure;
+            }
+        }
         if ($failure !== null) {
             throw $failure;
         }
@@ -4717,7 +4777,7 @@ abstract class WorkerServer extends AbstractServer implements
     /** @return bool Whether a closed channel or its recovery queue still owes local delivery outcomes */
     public function hasPendingAgentOutcomes(): bool
     {
-        return $this->agentLossWalks !== 0 || $this->agentRecoveries !== [];
+        return $this->agentLossWalks !== 0 || $this->agentRecoveries !== [] || $this->circleWork?->hasWork() === true;
     }
 
     /**

@@ -13,13 +13,19 @@ use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeIntent;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeTarget;
+use Hilos\Cluster\Peer\Topic\FreezeWindow;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
+use Hilos\Cluster\Placement\AgentLocation;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
+use Hilos\Database\DTO\ReHydrateVerdict;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandChannelWindows;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\ProtectedModeOperatorTrait;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -41,20 +47,32 @@ use Hilos\ProtectedMode\ProtectedModeExecutor;
 use Hilos\ProtectedMode\ProtectedModeAdmissionConstants;
 use Hilos\ProtectedMode\ProtectedModeAgentRequest;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
-use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
+use Hilos\ProtectedMode\StandaloneProtectedMode;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\ProtectedMode\ProtectedModeRequestOutcome;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Actions\Item\ProtectedModeRuntimeActions;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\Worker\DTO\ProtectedModeWindowOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerProtectedModeWindowRequestDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
-use PHPUnit\Framework\TestCase;
 use PHPUnit\Framework\Attributes\TestWith;
+use PHPUnit\Framework\TestCase;
+use ReflectionClass;
+use ReflectionMethod;
+use ReflectionProperty;
 
 /**
  * Unit tests for the operator half of the verification window (HIL-481).
@@ -170,6 +188,62 @@ final class ProtectedModeOperatorTest extends TestCase
         $agent->onTick();
 
         $this->assertRefused($this->singleReply(), 'record the pass');
+    }
+
+    #[TestWith([CliCommands::PROTECTED_MODE_PASS, ProtectedModePassSignalData::class])]
+    #[TestWith([CliCommands::PROTECTED_MODE_CLOSE, ProtectedModeRefreezeSignalData::class])]
+    public function testAnOperatorRequestExpiresWhileWaitingForRt(string $command, string $payloadClass): void
+    {
+        $this->freeze(StateProtectedModeRuntime::PHASE_VERIFYING, self::INITIATOR_TYPE, null, []);
+        RtTruthSourceRegistry::registerDaemon(StateProtectedModeRuntime::RT_ITEM);
+        $executor = $this->createMock(ProtectedModeExecutor::class);
+        $executor->expects($this->never())->method('enterActivating');
+        $mode = new StandaloneProtectedMode($executor);
+        $mode->adoptStandingFreeze();
+        Hilos::$cluster->registerProtectedMode($mode);
+
+        $agent = new OperatorTestAgent(null);
+        $agent->handle($this->request($command));
+        $payload = Hilos::$sr->getNextQueuedSignal()?->data;
+        $this->assertInstanceOf($payloadClass, $payload);
+        $request = WorkerProtectedModeWindowRequestDTO::forSignal($payload, 1);
+        $line = rtrim(WorkerDaemonClient::encodeLine($request), "\n");
+        $received = WorkerDTO::factoryWorkerDTO($line);
+
+        $client = new ReflectionClass(OperatorDeadlineWorkerClient::class)->newInstanceWithoutConstructor();
+        $client->nowMs = TimeHelper::nowMs();
+        $client->setRtSyncStreamWake(static function (): void {});
+        $receive = new ReflectionMethod(WorkerClient::class, 'processMessage');
+        $stream = new WorkerRtSyncStreamDTO(RtSyncStreamFrame::skip(str_repeat('a', 32), 1));
+        $receive->invoke($client, $stream->toJson());
+        $receive->invoke($client, $line);
+        $this->assertTrue($client->rtSyncStream()->isReading());
+        $this->assertSame($line . "\n", new ReflectionProperty(WorkerClient::class, 'heldForRtSyncStream')->getValue($client));
+
+        $operatorSince = new ReflectionProperty(OperatorTestAgent::class, 'protectedModeOperatorSince')->getValue($agent);
+        $deadline = (int)(($operatorSince + CommandChannelWindows::AGENT_WAIT_SECONDS) * TimeConstants::MS_PER_SECOND);
+        $this->assertInstanceOf(WorkerProtectedModeWindowRequestDTO::class, $received);
+        $this->assertSame($deadline, $received->deadlineAtMs);
+        $this->assertLessThan($deadline, $client->nowMs);
+        $agent->ageProtectedModeOperatorWait();
+        $agent->onTick();
+        $this->assertSame(CommandConstants::STATUS_ERROR, $this->singleReply()->status);
+
+        $client->nowMs = $deadline;
+        $client->rtSyncStream()->pump(new RtWorkBudget());
+        new ReflectionMethod(WorkerClient::class, 'processReadBuffer')->invoke($client);
+
+        $outcomes = [];
+        $bytes = new ReflectionProperty(WorkerClient::class, 'writeBuffer')->getValue($client);
+        foreach (explode("\n", trim($bytes)) as $reply) {
+            $frame = WorkerDTO::factoryWorkerDTO($reply);
+            if ($frame instanceof ProtectedModeWindowOutcomeDTO) {
+                $outcomes[] = [$frame->requestId, $frame->outcome];
+            }
+        }
+        $this->assertSame([[1, DeliveryOutcome::Expired]], $outcomes);
+        $this->assertSame(StateProtectedModeRuntime::PHASE_VERIFYING, Hilos::$rt->hilosProtectedModeRuntime->phase);
+        $this->assertSame([], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
     }
 
     public function testTheTestNameMintsThroughTheVerySamePath(): void
@@ -304,20 +378,48 @@ final class ProtectedModeOperatorTest extends TestCase
         $server = new PeerServer('127.0.0.1', 0, NodeIdentity::of('local', 'Local', NodeRole::Master, []),
             [], PeerTestTls::unread(), PeerTestMarkers::shared());
         $held = new PeerNodeSession($server, 'remote', 'session', 'start', static function (): void {});
+        new ReflectionProperty(PeerNodeSession::class, 'identity')->setValue($held, NodeIdentity::of('remote', 'Remote', NodeRole::Master, []));
         $mesh = $this->createMock(ProtectedModeMesh::class);
-        $mesh->method('freezeAuthorityId')->willReturn('local');
-        $mesh->method('freezeTerm')->willReturn(1);
-        $mesh->method('followerNodeIds')->willReturn(['remote']);
+        $authority = 'remote';
+        $term = 1;
+        $mesh->method('freezeAuthorityId')->willReturnCallback(static function () use (&$authority): string {
+            return $authority;
+        });
+        $mesh->method('freezeTerm')->willReturnCallback(static function () use (&$term): int {
+            return $term;
+        });
+        $mesh->method('locateAgent')->willReturn(AgentLocation::here());
+        $mesh->method('localStart')->willReturn('local-start');
+        $mesh->method('localFreezeNodeRole')->willReturn(NodeRole::Master);
+        $input = null;
+        $mesh->method('localFreezeWindowInput')->willReturnCallback(static function () use (&$input): ?FreezeWindowInput {
+            return $input;
+        });
+        $mesh->method('retainLocalFreezeWindowInput')->willReturnCallback(static function (?FreezeWindowInput $next) use (&$input): void {
+            $input = $next;
+        });
+        $mesh->method('freezeEntryCandidates')->willReturn(['remote']);
         $mesh->method('freezeSession')->with('remote')->willReturn($held);
-        $received = new FreezePicture(null, null);
+        $previous = new FreezeTarget(
+            StateProtectedModeRuntime::PHASE_VERIFYING,
+            StateProtectedModeRuntime::ENTRY_MODE_FREEZE,
+            true,
+            ['remote', 'local'],
+            new ProtectedModeQuiesceData('restore', self::INITIATOR_TYPE, null, null, null, 'previous-generation'),
+            new FreezeWindow(['old-pass'], [], null),
+        );
+        $received = new FreezePicture(new FreezeIntent($term, $previous, []), null);
         $mesh->method('freezePicture')->with($held)->willReturnCallback(static function () use (&$received): FreezePicture {
             return $received;
         });
         $intents = [];
-        $mesh->expects($this->exactly(2))->method('publishFreezeIntent')->willReturnCallback(
+        $mesh->method('publishFreezeIntent')->willReturnCallback(
             static function (FreezeIntent $intent) use (&$intents): void { $intents[] = $intent; },
         );
         $executor = $this->createMock(ProtectedModeExecutor::class);
+        $executor->method('catchUpLocalDatabase')->willReturnCallback(static function (Closure $done): void {
+            $done(new ReHydrateVerdict(null, null, true, []));
+        });
         $executor->expects($this->once())->method('enterActivating')->willReturnCallback(
             static function (ProtectedModeQuiesceData $data, ?string $acceptKey): void {
                 Hilos::$rt->hilosProtectedModeRuntime->actions->enterActivating($data, $acceptKey);
@@ -329,18 +431,29 @@ final class ProtectedModeOperatorTest extends TestCase
         $executor->expects($this->never())->method('enterInactive');
         $executor->expects($this->never())->method('notifyInitiatorReady');
         $coordinator = new ClusterProtectedMode('local', $mesh, $executor);
+        $coordinator->onFreezeTopicChanged();
+        $coordinator->tickSlaveSync(100);
+        $authority = 'local';
+        ++$term;
         $coordinator->onBecameLeader();
+        $coordinator->tickSlaveSync(100);
+        $coordinator->tickSlaveSync(100);
         $this->replies();
         $agent = new OperatorTestAgent();
         $agent->handle($this->request(CliCommands::PROTECTED_MODE_CLOSE));
         $signal = Hilos::$sr->getNextQueuedSignal();
         $this->assertInstanceOf(ProtectedModeRefreezeSignalData::class, $signal->data);
         $coordinator->requestRefreeze($signal->data);
+        $coordinator->onFreezeTopicChanged(windowChanged: true);
+        $coordinator->tickSlaveSync(100);
+        $coordinator->tickSlaveSync(100);
         $generation = Hilos::$rt->hilosProtectedModeRuntime->freezeId;
         $this->assertNotSame('previous-generation', $generation);
-        $this->assertSame(['remote', 'local'], $intents[0]->target->barrierNodeIds);
-        $this->assertSame($generation, $intents[0]->target->descriptor->freezeId);
-        $this->assertFalse($intents[0]->target->barrierClosed);
+        $intent = end($intents);
+        $this->assertSame(['remote', 'local'], $intent->target->barrierNodeIds);
+        $this->assertSame($generation, $intent->target->descriptor->freezeId);
+        $this->assertFalse($intent->target->barrierClosed);
+        $this->assertTrue($intent->allowsRelease('previous-generation'));
         $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVATING, Hilos::$rt->hilosProtectedModeRuntime->phase);
         $this->assertSame([], Hilos::$rt->hilosProtectedModeRuntime->passHashes);
         $received = new FreezePicture(null, new FreezeApplied($generation, StateProtectedModeRuntime::PHASE_ACTIVATING, true));
@@ -351,7 +464,10 @@ final class ProtectedModeOperatorTest extends TestCase
         $coordinator->onRosterStopped();
         $coordinator->tickSlaveSync(100);
         $coordinator->tickSlaveSync(100);
-        $this->assertTrue($intents[1]->target->barrierClosed);
+        $settled = end($intents);
+        $this->assertSame($generation, $settled->target->descriptor->freezeId);
+        $this->assertTrue($settled->target->barrierClosed);
+        $this->assertSame(StateProtectedModeRuntime::PHASE_ACTIVE, $settled->target->phase);
         $agent->onTick();
         $this->assertSame(CommandConstants::STATUS_OK, $this->singleReply()->status);
     }
@@ -1099,6 +1215,16 @@ final class ProtectedModeOperatorTest extends TestCase
         $this->assertSame([self::REPLY_SIGNAL], $taken['outcomeSignals']);
 
         return $taken['outcomes'][0];
+    }
+}
+
+final class OperatorDeadlineWorkerClient extends WorkerClient
+{
+    public int $nowMs;
+
+    protected function protectedModeWindowNowMs(): int
+    {
+        return $this->nowMs;
     }
 }
 

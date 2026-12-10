@@ -5,12 +5,16 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Closure;
+use Hilos\Cluster\Peer\Session\PeerAfterHold;
 use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Generator;
+use Hilos\Constants\HilosPageConstants;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use SplQueue;
 use Throwable;
+use WeakReference;
 
 /** One master's indexed pending address ledger and current peer page return registrations. */
 final class PendingPageIndex
@@ -55,6 +59,11 @@ final class PendingPageIndex
 
     /** @var array<int, int> Original peer session of each tracked source */
     private array $trackedReturnSessions = [];
+
+    /** @var array<string, array{int, MaintenanceSubscribeHold}> First Maintenance request on each original opening */
+    private array $maintenanceSubscribes = [];
+    private int $maintenanceSubscribeBytes = 0;
+    private int $maintenanceDispatches = 0;
 
     /** @var array<int, SignalHoldIndex> Parked addressed effects of each logical socket session */
     private array $trackedReturnEffects = [];
@@ -498,6 +507,72 @@ final class PendingPageIndex
     {
         return $this->get($pending->acceptKey, $pending->deliveryId) === $pending
             ? $this->entries[$this->byToken[$pending->acceptKey][$pending->deliveryId]]->sourceId : null;
+    }
+
+    /**
+     * @param int $sourceId Exact source of the original request
+     * @param SignalDTO $signal Request transferred from ordered peer delivery
+     * @return ?MaintenanceSubscribeHold Charged payload until the worker takes it
+     */
+    public function holdMaintenanceSubscribe(int $sourceId, SignalDTO $signal): ?MaintenanceSubscribeHold
+    {
+        $pending = $this->candidate($sourceId);
+        $bytes = $pending?->pageAdmission?->bytes;
+        if ($bytes === null || $bytes <= 0) {
+            return null;
+        }
+        $acceptKey = $pending->acceptKey;
+        ($this->maintenanceSubscribes[$acceptKey][1] ?? null)?->cancel();
+        if (count($this->maintenanceSubscribes) >= PeerAfterHold::FRAME_LIMIT
+            || $bytes > PeerAfterHold::LIMIT_BYTES - $this->maintenanceSubscribeBytes) {
+            return null;
+        }
+        $owner = WeakReference::create($this);
+        $hold = new MaintenanceSubscribeHold($signal, static function () use ($owner, $bytes): void {
+            $pages = $owner->get();
+            if ($pages !== null) {
+                $pages->maintenanceSubscribeBytes -= $bytes;
+            }
+        }, static function (bool $withdrawn) use ($owner, $acceptKey, $sourceId): void {
+            $pages = $owner->get();
+            if (($pages?->maintenanceSubscribes[$acceptKey][0] ?? null) === $sourceId) {
+                unset($pages->maintenanceSubscribes[$acceptKey]);
+                if ($withdrawn) {
+                    $pages->candidate($sourceId)?->discardMaintenanceSubscribeParams();
+                }
+            }
+        });
+        $this->maintenanceSubscribeBytes += $bytes;
+        $this->maintenanceSubscribes[$acceptKey] = [$sourceId, $hold];
+
+        return $hold;
+    }
+
+    /**
+     * @param PendingPageDelivery $pending Serving address considered for ordinary page recovery
+     * @param int $sourceId Exact selected-address generation
+     * @return bool Whether the protected turn still owes its IPC admission or its own terminal
+     */
+    public function holdsMaintenanceSubscribe(PendingPageDelivery $pending, int $sourceId): bool
+    {
+        return ($this->maintenanceSubscribes[$pending->acceptKey][0] ?? null) === $sourceId;
+    }
+
+    /** @return ?Closure(): void Bounded dispatch position held until visited, even if the request has been canceled */
+    public function reserveMaintenanceDispatch(): ?Closure
+    {
+        if ($this->maintenanceDispatches >= PeerAfterHold::FRAME_LIMIT) {
+            return null;
+        }
+        ++$this->maintenanceDispatches;
+        $owner = WeakReference::create($this);
+
+        return static function () use ($owner): void {
+            $pages = $owner->get();
+            if ($pages !== null) {
+                --$pages->maintenanceDispatches;
+            }
+        };
     }
 
     /**
@@ -947,6 +1022,9 @@ final class PendingPageIndex
     public function cancelConnection(string $acceptKey, ?string $page = null): Generator
     {
         $connection = $this->connections[$acceptKey] ?? null;
+        if ($page === null || $page === HilosPageConstants::HILOS_MAINTENANCE) {
+            ($this->maintenanceSubscribes[$acceptKey][1] ?? null)?->cancel();
+        }
         if ($page === null || isset($this->syntheticPageAdmissions[$acceptKey][$page])) {
             $this->forgetSyntheticPageAdmission($acceptKey);
         }
@@ -1093,6 +1171,10 @@ final class PendingPageIndex
     /** @param PendingPageEntry $entry Original selected-address generation being retired */
     private function forgetSource(PendingPageEntry $entry): void
     {
+        $maintenance = $this->maintenanceSubscribes[$entry->acceptKey] ?? null;
+        if ($maintenance !== null && $maintenance[0] === $entry->sourceId) {
+            $maintenance[1]->cancel();
+        }
         unset($this->sources[$entry->sourceId], $this->nodeRefusals[$entry->sourceId], $this->pageOutcomes[$entry->sourceId]);
         $session = $this->trackedReturnSessions[$entry->sourceId] ?? null;
         if ($session !== null) {

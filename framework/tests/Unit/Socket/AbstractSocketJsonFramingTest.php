@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalPayloadConstants;
@@ -13,8 +14,11 @@ use Hilos\Constants\SocketConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Socket\AbstractSocket;
 use Hilos\Socket\Exception\Base\MessageTooLongException;
+use Hilos\Socket\JsonFrameCursor;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
@@ -88,6 +92,62 @@ JSON;
             $this->assertSame('next', $buffer);
             $this->assertFalse($socket->markedForClose);
         }
+    }
+
+    public function testSplitTypeReservesEachOriginalRangeAndTheAssembledToken(): void
+    {
+        $type = PeerProtectedModeNodeReportDTO::MESSAGE_TYPE;
+        $split = intdiv(strlen($type), 2);
+        $first = '{"type":"' . substr($type, 0, $split);
+        $last = substr($type, $split) . '"}' . "\n";
+        $maxUnreadBytes = strlen($first) + strlen($last);
+        $prefixBytes = $split + 1;
+        $suffixBytes = strlen($type) - $split + 1;
+        $width = $prefixBytes + $suffixBytes;
+        $budget = new RtWorkBudget();
+        $operations = [];
+        $cursor = new JsonFrameCursor(
+            member: PeerDTO::TYPE,
+            value: $type,
+            reserveMarkedScan: static function (int $bytes) use (&$budget): ?int {
+                return $budget->take($bytes);
+            },
+            refundMarkedScan: static function (int $bytes) use (&$budget): void {
+                $budget->refundUnusedBytes($bytes);
+            },
+            reserveFromStart: true,
+            reserveMarkedOperation: static function (int $bytes) use (&$budget, &$operations): ?int {
+                $granted = $budget->takeExact($bytes);
+                if ($granted !== null) {
+                    $operations[] = $granted;
+                }
+                return $granted;
+            },
+        );
+        self::assertFalse($cursor->complete($first, strlen($last), $maxUnreadBytes));
+        self::assertSame([0, strlen($first)], $cursor->retainMarkedPrefix($first));
+        self::assertSame([strlen(PeerDTO::TYPE)], $operations);
+        $operations = [];
+
+        $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, $suffixBytes + $prefixBytes - 1);
+        self::assertFalse($cursor->complete($last, strlen($first), $maxUnreadBytes));
+        self::assertTrue($cursor->scanDeferred);
+        self::assertSame($suffixBytes, $budget->usedBytes());
+        self::assertSame([], $operations);
+
+        $charges = [$prefixBytes, $suffixBytes, $width, $width, strlen($type)];
+        foreach ($charges as $index => $cost) {
+            $budget = new RtWorkBudget(FreezeDispatchBudget::STEPS, $cost);
+            self::assertFalse($cursor->complete($last, strlen($first), $maxUnreadBytes));
+            self::assertTrue($cursor->scanDeferred);
+            self::assertSame(1, $budget->usedSteps());
+            self::assertSame($cost, $budget->usedBytes());
+            self::assertSame(array_slice($charges, 0, $index + 1), $operations);
+        }
+        self::assertSame($type, $cursor->markedType());
+        $budget = new RtWorkBudget();
+        self::assertTrue($cursor->complete($last, strlen($first), $maxUnreadBytes));
+        self::assertSame([0, strlen($last) - 1], $cursor->completedRange());
     }
 
     /** Messages are consumed in order; repeated reads leave an incomplete tail untouched. */

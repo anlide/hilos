@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Runtime\State\Item;
 
+use Closure;
 use Generator;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -25,6 +26,7 @@ use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Row\RtFrozenRow;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\Row\RtRowBinding;
+use Hilos\Runtime\Row\RtRowChanges;
 use Hilos\Runtime\Row\RtRowDescriptor;
 use Hilos\Runtime\Row\RtRowKind;
 use Hilos\Runtime\Row\RtRowRole;
@@ -256,6 +258,18 @@ abstract class RtState
     }
 
     /**
+     * @internal Captures the bases of a resumable comparison before it yields.
+     * @return Closure(): bool Whether both immutable descriptors are still current
+     */
+    final public function draftBasisGuard(): Closure
+    {
+        $values = $this->rowBinding?->current();
+        $baseline = $this->rtSyncBaseline;
+
+        return fn (): bool => $this->rowBinding?->current() === $values && $this->rtSyncBaseline === $baseline;
+    }
+
+    /**
      * @internal Publishes a validated draft of this very row in one descriptor swap. No field is
      * written one by one, so a refusal raised while the draft was patched leaves this row whole,
      * and the handle - with every view wrapping it - stays the same object.
@@ -401,7 +415,20 @@ abstract class RtState
 
             return;
         }
-        $changes = RtRowValues::completed($this->frozenValues()->changes(RtRowArena::process()));
+        $this->syncPreparedChanges(RtRowValues::completed($this->frozenValues()->changes(RtRowArena::process())));
+    }
+
+    /**
+     * @internal The owning action has published the draft and verified its original sync baseline.
+     * @param RtRowChanges $changes Changed fields and their exact previous values
+     * @throws RtTruthSourceWriteNotAllowedException When caller is not the truth source
+     * @throws InvalidArgumentException When the queued signal cannot be named or retirement allowance is invalid
+     * @throws InvalidFormatException When stored pages or retained upload identities are malformed
+     * @throws LogicException When an internal backing lease has closed
+     * @throws FrameworkLogicException When the snapshot selector's pages or preparation lineage broke
+     */
+    final public function syncPreparedChanges(RtRowChanges $changes): void
+    {
         if ($changes->diff->isEmptyMap()) {
             return;
         }

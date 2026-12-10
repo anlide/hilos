@@ -16,6 +16,7 @@ final class RtRowPage
 
     public int $references = 0;
     public int $logicalBytes;
+    public int $entryCount = 0;
     public ?self $older = null;
     public ?self $newer = null;
     public ?self $first = null;

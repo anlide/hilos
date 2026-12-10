@@ -45,6 +45,7 @@ use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\RtClaimRefusal;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
@@ -137,7 +138,7 @@ final class PeerRtClaimsTopicTest extends TestCase
 
         $this->announce('a', []);
         $this->network->run();
-        $snapshots = array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
+        $snapshots = array_values(array_filter(array_map(PeerFreezeWireFixture::frame(...), $pipe->deliveredFrames('a')),
             static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO));
         self::assertSame(
             [PeerTopicName::Membership, PeerTopicName::Freeze, PeerTopicName::SourceInterest, PeerTopicName::RtClaims],
@@ -2036,6 +2037,8 @@ final class PeerRtClaimsTopicTest extends TestCase
         $appClass->setValue(null, PeerRtClaimsRestartApp::class);
         $loop = new EventLoop();
         try {
+            $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($leader);
+            $open = new ReflectionProperty($requests, 'open');
             $this->network->within('b', static function () use ($leader, $placement, $refusal, $agent): void {
                 $leader->publishLeadership(1, true);
                 $route = $leader->rtClaimRefusalStopRoute('a');
@@ -2046,6 +2049,11 @@ final class PeerRtClaimsTopicTest extends TestCase
             $initialAttempt = $stop->sendAttempt;
             self::assertTrue($stop->sent);
             $position = $old->session->counters()->sent;
+            $originalRequests = $open->getValue($requests)[spl_object_id($old)];
+            self::assertCount(1, $originalRequests);
+            $original = reset($originalRequests);
+            self::assertSame($position, $original->sequence);
+            self::assertFalse($old->session->hasReceipt($position));
             if ($change === 'written') {
                 $this->network->run();
                 self::assertSame($position, $old->session->writtenThrough());
@@ -2056,6 +2064,10 @@ final class PeerRtClaimsTopicTest extends TestCase
             }
 
             $this->network->within('b', fn () => $leader->attachEventLoop($loop));
+            $cleanup = new ReflectionProperty($placement, 'peerCleanup')->getValue($placement);
+            // Freeze bootstrap, the old request outcome and rejoin replay have separate owners.
+            $requests->bind(null);
+            $cleanup->bind(null);
             if ($change === 'new start') {
                 $this->network->restart('a');
             } elseif ($change !== 'resumed') {
@@ -2063,15 +2075,18 @@ final class PeerRtClaimsTopicTest extends TestCase
             }
             if ($change === 'no route') {
                 $this->network->outlast('b', 'a');
+                $requests->bind($loop);
                 $this->network->within('b', $loop->tick(...));
+                $requests->bind(null);
+                self::assertFalse($requests->hasPending());
                 self::assertFalse($stop->sent);
                 self::assertSame($initialAttempt, $stop->sendAttempt);
             }
 
             $fresh = $this->network->link('a', 'b');
-            $this->network->run();
-            $held = $leader->activeLinkSnapshot()['a']->nodeSession();
+            $held = $this->finishStopRoute($leader, $loop);
             self::assertSame($change === 'resumed', $held === $old);
+            self::assertSame($change === 'resumed', $held->id === $old->id);
             self::assertSame($change !== 'new start', $held->remoteStart === $old->remoteStart);
             self::assertFalse(array_any(array_map(PeerDTO::fromWire(...), $fresh->deliveredFrames('a')),
                 static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents));
@@ -2079,29 +2094,60 @@ final class PeerRtClaimsTopicTest extends TestCase
                 self::assertSame($initialAttempt, $stop->sendAttempt, 'Handshake has not drained the old request outcome');
                 self::assertTrue($stop->sent);
             }
+            if ($change !== 'resumed' && $change !== 'no route') {
+                self::assertArrayNotHasKey(spl_object_id($old), $open->getValue($requests));
+                self::assertTrue($requests->hasPending());
+            }
             if ($change === 'superseded') {
                 $this->network->within('b', fn () => $placement->refusePlacement(
                     $agent, null, 'a', sendRefusedStop: $leader->rtClaimRefusalStopRoute('a'),
                 ));
+                self::assertSame($initialAttempt + 1, $stop->sendAttempt);
             } elseif ($change === 'lost authority') {
                 $this->network->within('b', $placement->onLostLeadership(...));
             }
             $beforeOutcome = $stop->sendAttempt;
-            $this->network->within('b', $loop->tick(...));
-            $this->network->run();
+            $requests->bind($loop);
+            $this->drainStopWire($held, $loop);
+            self::assertFalse($requests->hasPending());
+            self::assertSame($beforeOutcome, $stop->sendAttempt);
+            $cleanup->bind($loop);
+            $this->drainStopWire($held, $loop);
 
             $frames = array_values(array_filter(array_map(PeerDTO::fromWire(...), $fresh->deliveredFrames('b')),
                 static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO
-                    || ($frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::RtClaimRefusals)));
-            if ($change !== 'resumed') {
-                self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
-            }
+                    || ($frame instanceof PeerTopicSnapshotDTO
+                        && in_array($frame->topic, [PeerTopicName::RtClaimRefusals, PeerTopicName::HostedAgents], true))));
             $expected = in_array($change, ['lost authority', 'new start'], true) ? [] : [$stop->order];
             $stops = array_filter($frames, static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO);
             self::assertEquals($expected, array_values($stops));
+            $order = match ($change) {
+                'resumed' => [PeerTopicName::RtClaimRefusals, PeerStopAgentDTO::MESSAGE_TYPE, PeerTopicName::HostedAgents],
+                'lost authority', 'new start' => [PeerTopicName::RtClaimRefusals, PeerTopicName::HostedAgents],
+                default => [PeerTopicName::RtClaimRefusals, PeerTopicName::HostedAgents, PeerStopAgentDTO::MESSAGE_TYPE],
+            };
+            self::assertSame($order, array_map(
+                static fn (PeerTopicSnapshotDTO|PeerStopAgentDTO $frame): PeerTopicName|string =>
+                    $frame instanceof PeerTopicSnapshotDTO ? $frame->topic : $frame->getType(),
+                $frames,
+            ));
             $replayed = in_array($change, ['fresh', 'written', 'no route', 'new start'], true);
             self::assertSame($beforeOutcome + ($replayed ? 1 : 0), $stop->sendAttempt);
             self::assertSame($change !== 'new start', $stop->sent);
+            if ($stops !== []) {
+                $wire = array_find($fresh->deliveredFrames('b'),
+                    static fn (string $line): bool => PeerDTO::fromWire($line) instanceof PeerStopAgentDTO);
+                $data = json_decode($wire, true, flags: JSON_THROW_ON_ERROR);
+                $request = PeerRequestWire::envelopeOf($data);
+                if ($change === 'resumed') {
+                    self::assertSame($original->id, $request->requestId);
+                    self::assertSame($position, $data[PeerSessionWire::FIELD_SEQUENCE]);
+                } else {
+                    self::assertNotSame($original->id, $request->requestId);
+                    self::assertSame(7, $data[PeerSessionWire::FIELD_SEQUENCE]);
+                    self::assertSame($held, $stop->positionedSession->get());
+                }
+            }
         } finally {
             $this->network->within('b', $leader->detachEventLoop(...));
             $loop->close();
@@ -2154,6 +2200,24 @@ final class PeerRtClaimsTopicTest extends TestCase
             self::assertSame($first->requestId, $outcomes[0]->requestId);
             self::assertSame(DeliveryOutcome::Expired, $outcomes[0]->outcome);
 
+            if ($change === 'superseded') {
+                $requests = new ReflectionProperty($leader, 'requests')->getValue($leader);
+                $cleanup = new ReflectionProperty($placement, 'peerCleanup')->getValue($placement);
+                $batches = new ReflectionProperty($requests, 'batches')->getValue($requests);
+                $open = new ReflectionProperty($requests, 'open');
+                self::assertArrayNotHasKey($first->requestId, $open->getValue($requests)[spl_object_id($held)] ?? []);
+                self::assertTrue($requests->hasPending());
+                self::assertCount(1, $batches);
+                $expired = $batches->bottom();
+                $initialAttempt = $stop->sendAttempt;
+                $order = $stop->order;
+                self::assertTrue($stop->sent);
+                self::assertSame($held, $stop->positionedSession->get());
+
+                // Keep the accepted outcome and the rejoin visits pending across fresh bootstrap.
+                $requests->bind(null);
+                $cleanup->bind(null);
+            }
             $route = $pipe;
             if ($change !== 'same session') {
                 $pipe->cut();
@@ -2170,16 +2234,62 @@ final class PeerRtClaimsTopicTest extends TestCase
                 }
                 $route = $this->network->link('a', 'b');
                 $this->network->run();
-                $current = $leader->activeLinkSnapshot()['a']->nodeSession();
+                for ($turn = 0; $turn < 64 && $leader->workingFreezeSession('a') === null; ++$turn) {
+                    $this->network->within('b', $loop->tick(...));
+                    $this->network->run();
+                }
+                $current = $leader->workingFreezeSession('a');
+                self::assertNotNull($current);
                 self::assertSame($change === 'new writer', $held === $current);
                 self::assertSame($change !== 'new start', $held->remoteStart === $current->remoteStart);
             }
             if ($change === 'superseded') {
+                self::assertTrue($cleanup->hasPending());
+                $route->hold('a');
                 $this->network->within('b', fn () => $placement->refusePlacement(
                     'replica', null, 'a', sendRefusedStop: $leader->rtClaimRefusalStopRoute('a'),
                 ));
+                self::assertSame($stop, new ReflectionProperty($placement, 'peerStops')->getValue($placement)['replica']);
+                self::assertSame($order, $stop->order);
+                self::assertSame($initialAttempt + 1, $stop->sendAttempt);
+                for ($turn = 0; $turn < 64 && !$stop->sent; ++$turn) {
+                    $this->network->within('b', $loop->tick(...));
+                    $this->network->run();
+                }
+                self::assertTrue($stop->sent);
+                $positioned = $stop->positionedSession;
+                self::assertSame($current, $positioned->get());
+                $replacementRequests = $open->getValue($requests)[spl_object_id($current)];
+                self::assertCount(1, $replacementRequests);
+                $replacement = reset($replacementRequests);
+                self::assertNotSame($first->requestId, $replacement->id);
+                $replacementPosition = $replacement->sequence;
+                self::assertNotNull($replacementPosition);
+                self::assertCount(1, $batches);
+                self::assertSame($expired, $batches->bottom());
+
+                $requests->bind($loop);
+                for ($turn = 0; $turn < 64 && $requests->hasPending(); ++$turn) {
+                    $this->network->within('b', $loop->tick(...));
+                }
+                self::assertFalse($requests->hasPending());
+                self::assertTrue($stop->sent);
+                self::assertSame($initialAttempt + 1, $stop->sendAttempt);
+                self::assertSame($positioned, $stop->positionedSession);
+                self::assertSame($order, $stop->order);
+                self::assertSame($replacement, $open->getValue($requests)[spl_object_id($current)][$replacement->id]);
+                self::assertSame($replacementPosition, $replacement->sequence);
+                self::assertTrue($cleanup->hasPending());
+                $cleanup->bind($loop);
+                $route->release('a');
             }
-            $this->network->within('b', $loop->tick(...));
+            $writer = $leader->workingFreezeSession('a')->writer();
+            for ($turn = 0; $turn < 64 && ($loop->hasReadyWork() || $writer->hasPendingWrite()); ++$turn) {
+                $this->network->within('b', $loop->tick(...));
+                $this->network->run();
+            }
+            self::assertFalse($loop->hasReadyWork());
+            self::assertFalse($writer->hasPendingWrite());
             if ($change === 'new start') {
                 self::assertFalse($stop->sent);
             }
@@ -2194,7 +2304,14 @@ final class PeerRtClaimsTopicTest extends TestCase
                 self::assertEquals($stop->order, PeerDTO::fromWire($retries[0]));
                 $repeat = PeerRequestWire::envelopeOf(json_decode($retries[0], true, flags: JSON_THROW_ON_ERROR));
                 self::assertNotSame($first->requestId, $repeat->requestId);
-                if (in_array($change, ['new session', 'callback first'], true)) {
+                if ($change === 'superseded') {
+                    self::assertFalse($cleanup->hasPending());
+                    self::assertEquals($order, PeerDTO::fromWire($retries[0]));
+                    self::assertSame($replacement->id, $repeat->requestId);
+                    $sequence = json_decode($retries[0], true, flags: JSON_THROW_ON_ERROR)[PeerSessionWire::FIELD_SEQUENCE];
+                    self::assertSame($replacementPosition, $sequence);
+                }
+                if (in_array($change, ['new session', 'callback first', 'superseded'], true)) {
                     $ordered = array_values(array_filter(array_map(PeerDTO::fromWire(...), $route->deliveredFrames('b')),
                         static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO
                             || ($frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::RtClaimRefusals)));
@@ -2242,12 +2359,21 @@ final class PeerRtClaimsTopicTest extends TestCase
             self::assertTrue($stop->sent);
             self::assertLessThan($old->session->counters()->sent, $old->session->writtenThrough());
             $attempt = $stop->sendAttempt;
+            $requests = new ReflectionProperty(PeerServer::class, 'requests')->getValue($leader);
+            $open = new ReflectionProperty($requests, 'open');
+            $originalRequests = $open->getValue($requests)[spl_object_id($old)];
+            self::assertCount(1, $originalRequests);
+            $original = reset($originalRequests);
+            self::assertSame($old->session->counters()->sent, $original->sequence);
+            $cleanup = new ReflectionProperty($placement, 'peerCleanup')->getValue($placement);
+            $requests->bind(null);
+            $cleanup->bind(null);
             $this->network->outlast('a', 'b');
             $fresh = $this->network->link('a', 'b');
-            $this->network->run();
-            $current = $leader->activeLinkSnapshot()['a']->nodeSession();
+            $current = $this->finishStopRoute($leader, $loop);
             self::assertNotSame($old, $current);
             self::assertSame($old->remoteStart, $current->remoteStart);
+            self::assertTrue($requests->hasPending());
             self::assertSame($attempt, $stop->sendAttempt);
             $snapshot = array_find(array_map(PeerDTO::fromWire(...), $fresh->deliveredFrames('b')),
                 static fn (PeerDTO $frame): bool => $frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::HostedAgents);
@@ -2264,22 +2390,49 @@ final class PeerRtClaimsTopicTest extends TestCase
             $hosted = new PeerTopicSnapshotDTO(PeerTopicName::HostedAgents, 1, new HostedAgentsPicture([
                 new PeerPlacedAgentEntry($agent, null, placementId: $record->placementId),
             ], null));
-            $this->network->within('b', $loop->tick(...));
-            self::assertGreaterThan($attempt, $stop->sendAttempt);
+            $fresh->hold('a');
+            $requests->bind($loop);
+            $this->drainStopWire($current, $loop);
+            self::assertFalse($requests->hasPending());
+            self::assertSame($attempt, $stop->sendAttempt);
+            $requests->bind(null);
+            $cleanup->bind($loop);
+            $this->drainStopWire($current, $loop);
+            self::assertSame($attempt + 1, $stop->sendAttempt);
             self::assertTrue($stop->sent);
+            self::assertSame($current, $stop->positionedSession->get());
             $positioned = $stop->sendAttempt;
+            $fresh->release('a');
             $this->network->run();
+            $publicationOrder = array_values(array_filter(array_map(PeerDTO::fromWire(...), $fresh->deliveredFrames('b')),
+                static fn (PeerDTO $frame): bool => $frame instanceof PeerStopAgentDTO
+                    || ($frame instanceof PeerTopicSnapshotDTO
+                        && in_array($frame->topic, [PeerTopicName::RtClaimRefusals, PeerTopicName::HostedAgents], true))));
+            self::assertCount(3, $publicationOrder);
+            self::assertInstanceOf(PeerTopicSnapshotDTO::class, $publicationOrder[0]);
+            self::assertSame(PeerTopicName::RtClaimRefusals, $publicationOrder[0]->topic);
+            self::assertEquals($snapshot, $publicationOrder[1]);
+            self::assertEquals($stop->order, $publicationOrder[2]);
             $sent = array_values(array_filter($fresh->deliveredFrames('b'),
                 static fn (string $wire): bool => PeerDTO::fromWire($wire) instanceof PeerStopAgentDTO));
             self::assertCount(1, $sent);
             $request = PeerRequestWire::envelopeOf(json_decode($sent[0], true, flags: JSON_THROW_ON_ERROR));
+            self::assertNotSame($original->id, $request->requestId);
             $done = array_find(array_map(PeerDTO::fromWire(...), $fresh->deliveredFrames('a')),
                 static fn (PeerDTO $frame): bool => $frame instanceof PeerRequestOutcomeDTO && $frame->requestId === $request->requestId);
             self::assertEquals(new PeerRequestOutcomeDTO($request->requestId, DeliveryOutcome::Done, reply: $stop->order->stoppedStatus()), $done);
             self::assertSame($stop, $stops->getValue($placement)[$agent]);
+            self::assertTrue($requests->hasPending());
+            self::assertArrayNotHasKey($request->requestId, $open->getValue($requests)[spl_object_id($current)] ?? []);
 
             $fresh->hold('b');
             $this->network->within('a', fn () => $follower->sendToNode('b', $hosted));
+            $this->drainStopWire($current, $loop);
+            self::assertEquals($hosted->picture, $current->placementTopic(PeerTopicName::HostedAgents)->freshPicture());
+            self::assertSame($stop, $stops->getValue($placement)[$agent]);
+            self::assertTrue($requests->hasPending());
+            self::assertSame(5, $current->session->receivedThrough());
+            $requests->bind($loop);
             $this->network->run();
             $this->network->within('b', $loop->tick(...));
             self::assertArrayNotHasKey($agent, $stops->getValue($placement));
@@ -2530,6 +2683,48 @@ final class PeerRtClaimsTopicTest extends TestCase
             self::assertNotNull(PeerRequestWire::envelopeOf(json_decode($ordered[1], true, flags: JSON_THROW_ON_ERROR)));
             self::assertSame($stop, $pending->getValue($placement)['replica']);
         }
+    }
+
+    /**
+     * @param PeerServer $leader Leader with the deferred Stop work parked
+     * @param EventLoop $loop Leader's native dispatch loop
+     * @return PeerNodeSession Exact route after both sides have accepted the bootstrap
+     */
+    private function finishStopRoute(PeerServer $leader, EventLoop $loop): PeerNodeSession
+    {
+        $this->network->run();
+        $follower = $this->network->server('a');
+        for ($turn = 0; $turn < 64; ++$turn) {
+            $held = $leader->workingFreezeSession('a');
+            $other = $follower->workingFreezeSession('b');
+            if ($held !== null && $other !== null
+                && $leader->freezePicture($held) !== null && $follower->freezePicture($other) !== null
+                && $held->session->counters()->acknowledged === $other->session->receivedThrough()
+                && $other->session->counters()->acknowledged === $held->session->receivedThrough()
+                && !$loop->hasReadyWork()) {
+                self::assertSame($held->writer(), $leader->activeLinkSnapshot()['a']);
+                return $held;
+            }
+            $this->network->within('b', $loop->tick(...));
+            $this->network->run();
+        }
+        self::fail('The selected Stop route must complete its bootstrap');
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact working Stop route
+     * @param EventLoop $loop Leader's native dispatch loop
+     */
+    private function drainStopWire(PeerNodeSession $held, EventLoop $loop): void
+    {
+        $this->network->run();
+        $writer = $held->writer();
+        for ($turn = 0; $turn < 64 && ($loop->hasReadyWork() || $writer->hasPendingWrite()); ++$turn) {
+            $this->network->within('b', $loop->tick(...));
+            $this->network->run();
+        }
+        self::assertFalse($loop->hasReadyWork());
+        self::assertFalse($writer->hasPendingWrite());
     }
 
     /**

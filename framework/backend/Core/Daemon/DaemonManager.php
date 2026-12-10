@@ -95,6 +95,7 @@ use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
@@ -142,6 +143,7 @@ use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
 use Hilos\Core\Page\PageAccessReassessment;
+use Hilos\Core\Page\Exception\PageServiceUnavailableException;
 use Hilos\Core\Page\PageErrorCode;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
@@ -159,6 +161,7 @@ use Hilos\Core\Router\PageAgentAddress;
 use Hilos\Core\Router\PageSubscription;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\LocalAgentSignalSend;
+use Hilos\Core\Router\LocalClientSignalBatch;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\UnconfirmedSignalData;
 use Hilos\Core\Router\SignalName;
@@ -213,12 +216,21 @@ use Hilos\DaemonSection\DTO\DaemonMasterMeasurementsSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterProcessRosterSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterReportNowSignalData;
 use Hilos\DaemonSection\DTO\DaemonMasterStandingSignalData;
+use Hilos\ProtectedMode\FreezeDispatchBudget;
+use Hilos\ProtectedMode\ProtectedModeBrowserState;
+use Hilos\Cluster\Peer\Topic\FreezeJsonWriter;
+use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\ProtectedMode\ClusterProtectedMode;
 use Hilos\ProtectedMode\ProtectedModeWorkerDispatch;
 use Hilos\ProtectedMode\DaemonProtectedModeExecutor;
 use Hilos\ProtectedMode\DTO\ProtectedModeStateSignalData;
 use Hilos\ProtectedMode\Exception\ProtectedModeFreezeUnreadableException;
+use Hilos\ProtectedMode\FreezeReassessmentDecision;
+use Hilos\ProtectedMode\FreezeWindowReassessment;
+use Hilos\ProtectedMode\FreezeWindowSessionAuthority;
+use Hilos\ProtectedMode\FreezeWindowSessionNotice;
 use Hilos\ProtectedMode\ProtectedModeAgentFreezer;
-use Hilos\ProtectedMode\ProtectedModeClientNotifier;
+use Hilos\ProtectedMode\PreparedProtectedModeClientNotifier;
 use Hilos\ProtectedMode\ProtectedModeEntryGate;
 use Hilos\ProtectedMode\ProtectedModeCommandConstants;
 use Hilos\ProtectedMode\ProtectedModeFreezeStore;
@@ -232,7 +244,12 @@ use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
+use Hilos\Runtime\Exception\RtWriteBackpressureException;
+use Hilos\Runtime\Exception\State\RtRowCodecNotSupportedException;
+use Hilos\Runtime\ProtectedModeAdmission;
 use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtPreparedDraft;
+use Hilos\Runtime\RtRowValues;
 use Hilos\Runtime\RtSnapshot;
 use Hilos\Runtime\RtSnapshotBasis;
 use Hilos\Runtime\RtSnapshotRead;
@@ -250,6 +267,7 @@ use Hilos\Runtime\Stream\RtSyncStreamSnapshot;
 use Hilos\Runtime\Stream\RtWorkerThawCapture;
 use Hilos\Runtime\RtMembershipVersion;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\View\Item\ProtectedModeRuntime;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime as StateAdminViewModeRuntime;
@@ -273,7 +291,6 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
-use Hilos\Socket\Client\Interface\WorkerClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\DeliveryRefusal;
@@ -305,6 +322,7 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
 use Hilos\Socket\Client\WorkerClient;
+use Hilos\Socket\Client\WorkerWindowFrame;
 use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
@@ -319,6 +337,7 @@ use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Status\DTO\StatusFilesChangedSignalData;
 use Hilos\Utils\ClientReadFailureLog;
@@ -383,8 +402,8 @@ abstract class DaemonManager extends BaseManager implements
     MasterSignalSender,
     DaemonStatusSource,
     ProtectedModeSnapshotSource,
-    ProtectedModeAdmissionRecorder,
-    ProtectedModeClientNotifier,
+    ProtectedModeWelcomeWorkProvider,
+    PreparedProtectedModeClientNotifier,
     RtSyncSink,
     RtReplicaInspector,
     DbSyncSink,
@@ -525,6 +544,8 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var EventLoop Event loop for epoll */
     protected EventLoop $eventLoop;
+
+    private ?FreezeDispatchBudget $freezeDispatchBudget = null;
 
     /** @var AgentManagerDaemon Agent manager daemon instance */
     protected AgentManagerDaemon $agentManagerDaemon;
@@ -1252,6 +1273,10 @@ abstract class DaemonManager extends BaseManager implements
     {
         $this->noteSignalWorkerFact($agentId);
         $this->findWorkerServer()?->wakePlacementWaits($agentId, $fact);
+        $protectedMode = Hilos::$cluster?->protectedModeLeadership();
+        if ($protectedMode instanceof ClusterProtectedMode) {
+            $protectedMode->onWindowInitiatorPlacementChanged($agentId);
+        }
         if ($agentId === null) {
             $this->noteSlaveSyncAuthorityChanged();
         } else {
@@ -1714,7 +1739,10 @@ abstract class DaemonManager extends BaseManager implements
             // start-up path both topologies run, so the single-node freeze is built here. The clustered
             // one is built by PeerServer::onStart(); the two are mutually exclusive by construction.
             if (Hilos::$cluster !== null && !Hilos::$cluster->isEnabled()) {
-                $protectedMode = new StandaloneProtectedMode(new DaemonProtectedModeExecutor());
+                $protectedMode = new StandaloneProtectedMode(
+                    new DaemonProtectedModeExecutor(circleWork: $workerServer?->circleWork()),
+                    $workerServer?->circleWork(),
+                );
                 // The row of a freeze this node went down under is already back, put there by
                 // restoreProtectedModeFreeze() in boot(); without the adoption the initiator it records
                 // could neither open it nor drive it, and only a hand on the freeze file would (HIL-1510).
@@ -2043,7 +2071,14 @@ abstract class DaemonManager extends BaseManager implements
 
             // Facts and the original deadline cue the judge; the native callback only wakes it.
             $this->reconcileProtectedModeSource();
-            $this->protectedModeWatchdog->dispatchReady();
+            if ($this->protectedModeWatchdog->hasReadyWork()) {
+                // Servers can share the allowance before the watchdog attaches.
+                $this->protectedModeWatchdog->dispatchReady(
+                    budget: $this->freezeDispatchBudget?->watchdogDemand !== null
+                        ? $this->freezeDispatchBudget->watchdog($this->eventLoop)
+                        : null,
+                );
+            }
 
             // Consensus facts and unfinished cohorts cue one bounded guarded recovery portion.
             $this->runMasterDuty($this->dispatchLeaderPageRecovery(...), $this->detachLeaderPageRecoveryEventLoop(...));
@@ -2184,12 +2219,17 @@ abstract class DaemonManager extends BaseManager implements
     private function attachProtectedModeWatchdog(): void
     {
         $owner = WeakReference::create($this);
+        $this->freezeDispatchBudget ??= new FreezeDispatchBudget();
+        $this->freezeDispatchBudget->watchdogDemand = static fn (): bool => $owner->get()?->protectedModeWatchdog->hasReadyWork() === true;
         $this->protectedModeWatchdog->attachEventLoop(
             $this->eventLoop,
             static fn (): bool => $owner->get()?->amLeader() ?? false,
             static function (ProtectedModeWatchdogSnapshot $snapshot) use ($owner): void {
                 $owner->get()?->publishProtectedModeWatchdog($snapshot);
             },
+            static fn (ProtectedModeRuntime $row, ProtectedModeWatchdogSnapshot $snapshot, RtRowValues $pending): Generator =>
+                self::prepareProtectedModeWatchdog($row, $snapshot, $pending),
+            $this->findWorkerServer()?->circleWork(),
         );
         $this->protectedModeSourceBinding->registerWatchdog($this->protectedModeWatchdog);
         $this->reconcileProtectedModeSource();
@@ -2234,6 +2274,39 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         Hilos::$rt->hilosProtectedModeRuntime->actions->updateWatchdog($snapshot);
+    }
+
+    /**
+     * @param ProtectedModeRuntime $row Exact row of the current watchdog judgment
+     * @param ProtectedModeWatchdogSnapshot $snapshot Judgment and effective configuration
+     * @param RtRowValues $pending Prepared pending ids
+     * @return Generator<int, int|RtPreparedDraft> Paid steps and the exact draft when ordinary RT capacity is needed
+     * @throws RtActionsCollectionNameNullException When the collection is unavailable
+     * @throws RtTruthSourceWriteNotAllowedException When this process does not own the row
+     * @throws RtRowCodecNotSupportedException Never: the protected-mode row is bound
+     * @throws InvalidFormatException When stored pages are malformed
+     * @throws NativeLogicException When a backing lease is inconsistent
+     * @throws InvalidArgumentException When the prepared row basis has changed
+     * @throws HilosException When the draft or its sync cannot be published
+     */
+    private static function prepareProtectedModeWatchdog(
+        ProtectedModeRuntime $row, ProtectedModeWatchdogSnapshot $snapshot, RtRowValues $pending,
+    ): Generator {
+        do {
+            $draft = yield from WorkerCircleWork::paidRtSteps($row->actions->prepareWatchdog($snapshot, $pending));
+            while ($draft->isCurrent()) {
+                yield 0;
+                if (!$draft->isCurrent()) {
+                    break;
+                }
+                try {
+                    $row->actions->publishDiagnostics($draft);
+                    return;
+                } catch (RtWriteBackpressureException) {
+                    yield $draft;
+                }
+            }
+        } while (true);
     }
 
     /**
@@ -3755,6 +3828,7 @@ abstract class DaemonManager extends BaseManager implements
             $server->setPlacementDuty($this->agentRestarts->runPeerPlacementDuty(...));
         }
         if ($server instanceof WorkerServer || $server instanceof PeerServer) {
+            $server->shareFreezeWorkBudget($this->freezeDispatchBudget ??= new FreezeDispatchBudget());
             $server->setRtSyncStreamWake($this->wakeRtSyncStream(...));
             $server->setRtSyncStreamHold($this->markRtSyncStreamHold(...));
         }
@@ -5319,17 +5393,53 @@ abstract class DaemonManager extends BaseManager implements
         ];
     }
 
+    /** @return ?WorkerCircleWork Shared work owner for the first browser frame */
+    public function protectedModeWelcomeWork(): ?WorkerCircleWork
+    {
+        return $this->findWorkerServer()?->circleWork();
+    }
+
     /**
-     * Hands a code admission from the 101 master to its protected-mode switch (HIL-1305).
-     * A refused route is logged because the handshake must still finish.
+     * @param string $acceptKey Minted key of the waiting socket
+     * @param string $sessionHash Session resolved from the upgrade
+     * @param ?string $passHash Hash presented in the upgrade
+     * @param Closure(): bool $isLive Whether the original upgrade is still waiting
+     * @param Closure(Closure(): ?bool): void $ready Cues the socket with the current lockout rule
+     * @return ?Closure(): void Cancellation wake for the original upgrade
+     */
+    public function prepareProtectedModeWelcome(
+        string $acceptKey, string $sessionHash, ?string $passHash, Closure $isLive, Closure $ready,
+    ): ?Closure {
+        try {
+            $switch = Hilos::$cluster?->protectedMode();
+            $work = $this->protectedModeWelcomeWork();
+
+            return ($switch instanceof ClusterProtectedMode || $switch instanceof StandaloneProtectedMode) && $work !== null
+                ? $switch->prepareWindowWelcome($work, $acceptKey, $sessionHash, $passHash, $isLive, $ready) : null;
+        } catch (EnvException $exception) {
+            Logger::error('Protected mode: failed to prepare a verifier welcome: ' . $exception->getMessage());
+            return null;
+        }
+    }
+
+    /**
+     * Records the verification code matched by this master's 101 path.
      *
      * @param string $passHash Hash of the presented pass
      * @param string $sessionTokenHash Hash of the admitted browser session
+     * @param ?string $generation The matched window generation, possibly absent in standalone mode
      */
-    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash): void
+    public function admitProtectedModeSession(string $passHash, string $sessionTokenHash, ?string $generation): void
     {
         try {
-            Hilos::$cluster?->protectedMode()?->requestAdmit($passHash, $sessionTokenHash);
+            $switch = Hilos::$cluster?->protectedMode();
+            if ($switch instanceof ClusterProtectedMode) {
+                if ($generation !== null) {
+                    $switch->recordWindowAdmission($generation, $passHash, $sessionTokenHash);
+                }
+            } else {
+                $switch?->requestAdmit($passHash, $sessionTokenHash);
+            }
         } catch (EnvException $exception) {
             Logger::error('Protected mode: failed to admit a verifier: ' . $exception->getMessage());
         }
@@ -5342,14 +5452,14 @@ abstract class DaemonManager extends BaseManager implements
      * judged by its own row (HIL-1305); a cluster-wide broadcast would duplicate every frame.
      * The exclusions still spare the operator's socket and other tabs when the window opens.
      *
-     * @param ProtectedModeStateSignalData $state State to announce, with the copy already resolved
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to announce, with the copy already resolved
      * @param ?string $excludeAcceptKey Accept key kept out of the broadcast, or null to tell everyone
      * @param ?string $excludeSessionTokenHash Hash of the initiator browser's session token, kept out
      *                                         with all its tabs, or null when no browser asked
      * @throws InvalidArgumentException When the protected-mode signal cannot be named
      */
     public function notifyProtectedModeState(
-        ProtectedModeStateSignalData $state,
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state,
         ?string $excludeAcceptKey,
         ?string $excludeSessionTokenHash,
     ): void {
@@ -5363,19 +5473,158 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * Captures this master's keyed sockets before diagnostics can defer the reload.
+     *
+     * @param Closure(): bool $isCurrent Authority through each deferred physical visit
+     * @return Closure(): void Queues the original cohort behind the projection's RT signal
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    public function prepareProtectedModeLift(Closure $isCurrent): Closure
+    {
+        $batch = $this->protectedModeClientBatch(
+            new ProtectedModeStateSignalData(active: false), static fn (WebSocketClient $client): bool => true, null, isCurrent: $isCurrent,
+        );
+        return static function () use ($batch): void {
+            if ($batch !== null) {
+                Hilos::$sr?->queueLocalClientSignals($batch);
+            }
+        };
+    }
+
+    /**
      * Tells every connection of one browser session on this node what the mode holds for it.
      *
      * Queues one addressed frame for each of this master's sockets in the session (HIL-1305).
      *
-     * @param ProtectedModeStateSignalData $state State to announce, with the copy already resolved
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to announce, with the copy already resolved
      * @param string $sessionTokenHash Hash of the session token whose connections receive the frame
      * @throws InvalidArgumentException When the protected-mode signal cannot be named
      */
     public function notifyProtectedModeSessionState(
-        ProtectedModeStateSignalData $state,
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state,
         string $sessionTokenHash,
     ): void {
-        $this->queueProtectedModeForLocalClients(
+        $batch = $this->protectedModeSessionBatch($state, $sessionTokenHash);
+        if ($batch !== null) {
+            Hilos::$sr?->queueLocalClientSignals($batch);
+        }
+    }
+
+    /**
+     * Captures the current tabs and queues both effects in order after the local runtime write.
+     *
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to announce
+     * @param string $sessionTokenHash Hash of the session whose connections receive the notice
+     * @param Closure(): bool $isCurrent Checks the decision before each physical effect
+     * @param ?FreezeWindowSessionNotice $notice Retained progress for the original cohort
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    public function queueProtectedModeWindowSession(
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state,
+        string $sessionTokenHash,
+        Closure $isCurrent,
+        ?FreezeWindowSessionNotice $notice = null,
+    ): void {
+        if (strlen($sessionTokenHash) > StateProtectedModeRuntime::BROWSER_SESSION_HASH_LENGTH) {
+            $notice?->finish();
+            return;
+        }
+        $batch = $this->protectedModeSessionBatch($state, $sessionTokenHash);
+        $authority = $notice?->authority?->get();
+        $batch?->guardTargetDelivery(
+            $isCurrent,
+            fn (BrowserDeliveryTarget $target, DeliveryFrame $frame): Generator =>
+                $this->protectedModeWindowTargetDelivery($target, $frame, $sessionTokenHash, $isCurrent, $authority),
+            $notice === null ? null : $notice->finish(...),
+        );
+        $enqueue = function () use ($batch, $notice, $isCurrent): void {
+            $this->dispatchSourceWork(static function () use ($batch, $notice, $isCurrent): Generator {
+                yield;
+                if (!$isCurrent()) {
+                    return;
+                }
+                if ($batch !== null && Hilos::$sr !== null) {
+                    Hilos::$sr->queueLocalClientSignals($batch);
+                } else {
+                    $notice?->finish();
+                }
+            }, null, defer: true);
+        };
+        if ($notice !== null) {
+            $notice->resume = $enqueue;
+        }
+        $enqueue();
+    }
+
+    /**
+     * @param BrowserDeliveryTarget $target Exact original tab for both effects
+     * @param DeliveryFrame $frame Shared personal state frame
+     * @param string $sessionTokenHash Session that earned admission
+     * @param Closure(): bool $isCurrent Original local decision
+     * @param ?FreezeWindowSessionAuthority $authority Authority that can follow an applied update
+     * @return Generator<int, void> Initial yield, then browser admission and the existing reassessment visits
+     * @throws InvalidArgumentException When the by-connection announcement cannot be named
+     */
+    private function protectedModeWindowTargetDelivery(
+        BrowserDeliveryTarget $target, DeliveryFrame $frame, string $sessionTokenHash, Closure $isCurrent, ?FreezeWindowSessionAuthority $authority,
+    ): Generator {
+        $admission = yield from $this->walkTargetClientFrame(null, $target, $frame, null, $sessionTokenHash);
+        $client = $target->getClient();
+        if ($admission === null || $admission === BrowserDeliveryAdmission::Ended || $client === null) {
+            return;
+        }
+        $sameTab = $target->sessionGuard($sessionTokenHash);
+        $workers = $this->findWorkerServer();
+        $work = $workers?->circleWork();
+        $local = static fn (): bool => $sameTab() && $isCurrent();
+        $permission = $authority === null && $work?->transportLoop() === null
+            ? $local
+            : new FreezeWindowReassessment(
+                static function () use ($sameTab, $authority, $isCurrent): FreezeReassessmentDecision {
+                    if (!$sameTab()) {
+                        return FreezeReassessmentDecision::Revoke;
+                    }
+
+                    return $authority?->decide(reassessment: true)
+                        ?? ($isCurrent() ? FreezeReassessmentDecision::Release : FreezeReassessmentDecision::Revoke);
+                },
+                $authority?->wait ?? static function (): void {},
+            );
+        $reassess = $this->pageAccessReassessConnectionsDelivery($workers, $this->findPeerServer(), [$client->acceptKey], $permission);
+        $visits = self::walkWindowReassessmentVisits($reassess, $sameTab);
+        if ($work?->transportLoop() !== null) {
+            $work->enqueue($visits);
+            return;
+        }
+        yield from $visits;
+    }
+
+    /**
+     * @param Generator<int, void> $reassess The original worker and peer cohorts
+     * @param Closure(): bool $sameTab Whether the original connection still holds the session
+     * @return Generator<int, void> Each paid invitation to an original recipient
+     */
+    private static function walkWindowReassessmentVisits(Generator $reassess, Closure $sameTab): Generator
+    {
+        while ($reassess->valid()) {
+            yield;
+            if (!$sameTab()) {
+                return;
+            }
+            $reassess->next();
+        }
+    }
+
+    /**
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to announce
+     * @param string $sessionTokenHash Hash of the recipient session
+     * @return ?LocalClientSignalBatch The original indexed tabs on this node
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    private function protectedModeSessionBatch(
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state, string $sessionTokenHash,
+    ): ?LocalClientSignalBatch {
+        return $this->protectedModeClientBatch(
             $state,
             static fn (WebSocketClient $client): bool => $client->sessionTokenHash !== null
                 && hash_equals($sessionTokenHash, $client->sessionTokenHash),
@@ -5393,12 +5642,45 @@ abstract class DaemonManager extends BaseManager implements
      * another node. A socket still in its 101 is excluded even if it completes before its visit:
      * its own welcome tells it where it stands, as for every connection opened under the freeze.
      *
-     * @param ProtectedModeStateSignalData $state State to announce, with the copy already resolved
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to announce, with the copy already resolved
+     * @param ?ProtectedModeAdmission $prepared Completed standalone admission at the original opening, if supplied
      * @throws InvalidArgumentException When the protected-mode signal cannot be named
      */
-    public function notifyProtectedModeLockedOutState(ProtectedModeStateSignalData $state): void
-    {
-        $freeze = Hilos::$rt?->hilosProtectedModeRuntime?->admissionPlan();
+    public function notifyProtectedModeLockedOutState(
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state, ?ProtectedModeAdmission $prepared = null,
+    ): void {
+        $mode = Hilos::$cluster?->protectedMode();
+        $view = Hilos::$rt?->hilosProtectedModeRuntime;
+        $isCurrent = null;
+        if ($view?->phase === StateProtectedModeRuntime::PHASE_VERIFYING) {
+            $basis = $view->generationValue();
+            $startedAt = $view->startedAt;
+            $localFreeze = $mode instanceof StandaloneProtectedMode ? $mode->workerCircleGeneration() : null;
+            $isCurrent = static function () use ($view, $basis, $startedAt, $mode, $localFreeze): bool {
+                $current = Hilos::$rt?->hilosProtectedModeRuntime;
+                if ($current?->getState() !== $view->getState() || $current->phase !== StateProtectedModeRuntime::PHASE_VERIFYING
+                    || $current->startedAt !== $startedAt || Hilos::$cluster?->protectedMode() !== $mode
+                    || ($mode instanceof StandaloneProtectedMode && $mode->workerCircleGeneration() !== $localFreeze)) {
+                    return false;
+                }
+                $generation = $current->generationValue();
+
+                return $basis === $generation
+                    || ($basis !== null && $generation !== null && $basis->reader()->sharesValueWith($generation->reader()));
+            };
+        }
+        $lockedOut = $mode instanceof ClusterProtectedMode || $mode instanceof StandaloneProtectedMode
+            ? $mode->captureWindowLockoutRule() : null;
+        if ($lockedOut !== null) {
+            $this->queueProtectedModeForLocalClients(
+                $state, static fn (WebSocketClient $client): bool => $lockedOut($client->acceptKey, $client->sessionTokenHash),
+                isCurrent: $isCurrent,
+            );
+            return;
+        }
+        $work = $this->findWorkerServer()?->circleWork();
+        $metered = $work?->transportLoop() !== null;
+        $freeze = $prepared ?? $view?->admissionPlan($metered ? $work->deferRelease : null);
         if ($freeze === null) {
             return;
         }
@@ -5406,33 +5688,96 @@ abstract class DaemonManager extends BaseManager implements
         $this->queueProtectedModeForLocalClients(
             $state,
             static fn (WebSocketClient $client): bool => $freeze->locksOut($client->acceptKey, $client->sessionTokenHash),
-            preparation: $freeze->build(),
+            preparation: $prepared === null ? WorkerCircleWork::paidRtSteps($freeze->build(splitReads: $metered)) : null,
+            isCurrent: $isCurrent,
         );
     }
 
     /**
      * Each protected-mode push stays on this master and is queued after earlier frames.
      *
-     * @param ProtectedModeStateSignalData $state State to send to matching tabs
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state State to send to matching tabs
      * @param Closure(WebSocketClient): bool $include Original verdict for each keyed transport
      * @param ?string $sessionTokenHash Included session, absent for every local transport
-     * @param ?Generator<int, void> $preparation Original admission rule's retained preparation
+     * @param ?Generator<int, int> $preparation Original admission rule's retained preparation
+     * @param ?Closure(): bool $isCurrent Authority before a deferred native announcement
      * @throws InvalidArgumentException When the protected-mode signal cannot be named
      */
     private function queueProtectedModeForLocalClients(
-        ProtectedModeStateSignalData $state,
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state,
         Closure $include,
         ?string $sessionTokenHash = null,
         ?Generator $preparation = null,
+        ?Closure $isCurrent = null,
     ): void
     {
-        $webSocketServer = $this->findWebSocketServer();
-        if ($webSocketServer === null) {
-            return;
+        $batch = $this->protectedModeClientBatch($state, $include, $sessionTokenHash, $preparation, $isCurrent);
+        if ($batch !== null) {
+            Hilos::$sr?->queueLocalClientSignals($batch);
+        }
+    }
+
+    /**
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state Shared notification
+     * @param Closure(WebSocketClient): bool $include Original admission rule
+     * @param ?string $sessionTokenHash Included session, or null for a full local cohort
+     * @param ?Generator<int, int> $preparation Rule preparation that precedes the first candidate
+     * @param ?Closure(): bool $isCurrent Authority before a deferred native announcement
+     * @return ?LocalClientSignalBatch Original local roster positions and frame
+     * @throws InvalidArgumentException When the protected-mode signal cannot be named
+     */
+    private function protectedModeClientBatch(
+        ProtectedModeStateSignalData|ProtectedModeBrowserState $state, Closure $include, ?string $sessionTokenHash, ?Generator $preparation = null,
+        ?Closure $isCurrent = null,
+    ): ?LocalClientSignalBatch {
+        $server = $this->findWebSocketServer();
+        if ($server === null) {
+            return null;
+        }
+        $work = $this->findWorkerServer()?->circleWork();
+        $metered = $work?->transportLoop() !== null;
+        $data = $state instanceof ProtectedModeBrowserState ? ($metered ? $state->status : $state->materialize()) : $state;
+        $batch = $server->localClientSignals(
+            new SignalName(SignalTypeConstants::PROTECTED_MODE), $data, $include, $sessionTokenHash, $preparation,
+        );
+        if ($metered) {
+            $bytes = 0;
+            foreach ([$data->operation, $data->title, $data->message, $data->bannerMessage] as $text) {
+                if ($text !== null) {
+                    $bytes += strlen($text);
+                }
+            }
+            $frameWork = $state instanceof ProtectedModeBrowserState || $bytes > FreezePayloadRetirement::BYTES_PER_STEP
+                ? $this->prepareLongProtectedModeFrame($state) : null;
+            $batch->useFreezeWork($work, $bytes, $isCurrent, $frameWork);
         }
 
-        Hilos::$sr?->queueLocalClientSignals($webSocketServer->localClientSignals(new SignalName(SignalTypeConstants::PROTECTED_MODE),
-            $state, $include, $sessionTokenHash, $preparation));
+        return $batch;
+    }
+
+    /**
+     * @param ProtectedModeStateSignalData|ProtectedModeBrowserState $state Shared notification with text spanning more than one portion
+     * @return Generator<int, int, mixed, ?DeliveryFrame> Encodes each part into the same ordinary browser frame
+     */
+    private function prepareLongProtectedModeFrame(ProtectedModeStateSignalData|ProtectedModeBrowserState $state): Generator
+    {
+        $json = '';
+        try {
+            $data = ($state instanceof ProtectedModeBrowserState ? (yield from $state->prepare()) : $state)->toArray();
+            $writer = new FreezeJsonWriter(
+                [SignalPayloadConstants::FIELD_TYPE => SignalTypeConstants::PROTECTED_MODE, SignalPayloadConstants::FIELD_DATA => $data],
+                FreezePayloadRetirement::BYTES_PER_STEP,
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR,
+            );
+            yield from $writer->collect(static function (string $part) use (&$json): void {
+                $json .= $part;
+            });
+        } catch (JsonException|InvalidArgumentException|InvalidFormatException|NativeLogicException $failure) {
+            Logger::error('Protected-mode signal frame cannot be encoded: ' . $failure->getMessage());
+            return null;
+        }
+
+        return DeliveryFrame::fromPreparedProtectedMode($json, $data);
     }
 
     /**
@@ -5482,6 +5827,9 @@ abstract class DaemonManager extends BaseManager implements
             }
 
             if (!$server->isRunning()) {
+                if ($server instanceof PeerServer) {
+                    $server->shareFreezeRtWork($this->findWorkerServer()?->circleWork());
+                }
                 if ($server->start()) {
                     Logger::info($server->getServerName() . " started");
 
@@ -6694,6 +7042,9 @@ abstract class DaemonManager extends BaseManager implements
         if (!$wasParked && $this->parkUntilIdentified($signal)) {
             return SignalDispatchPhase::Terminal;
         }
+        if ($this->refuseUnreadyWindowSubscribe($dispatch, $signal)) {
+            return SignalDispatchPhase::Terminal;
+        }
 
         if ($this->refusePageInstanceMove($signal)) {
             return SignalDispatchPhase::Terminal;
@@ -6735,6 +7086,14 @@ abstract class DaemonManager extends BaseManager implements
                 // carries or a reader the walk had passed, for good (HIL-1817).
                 $this->sendSyncToWorkers($workerServer, $signal, origin: $dispatch);
                 $this->thawOnWorkers($signal->data->collectionKey, $thawed);
+                if ($signal->data instanceof RtSyncUpdatedSignalData && $signal->data->collectionKey === StateProtectedModeRuntime::RT_ITEM
+                    && ($row = $signal->data->carriedRow()) instanceof RtRowValues
+                    && ($mode = Hilos::$cluster?->protectedMode()) instanceof ClusterProtectedMode) {
+                    $admissions = $row->field(StateProtectedModeRuntime::admittedSessionTokenHashes);
+                    if ($admissions !== null) {
+                        $mode->onWindowAdmissionsStreamed($admissions);
+                    }
+                }
             } else {
                 yield from $this->syncFrameDelivery($workerServer, $signal);
             }
@@ -6820,15 +7179,7 @@ abstract class DaemonManager extends BaseManager implements
                     $acceptKeys = yield from $this->sessionAcceptKeyCandidates($webSocketServer, $signal->data->sessionTokenHash);
                 }
                 if ($acceptKeys !== []) {
-                    yield from $this->workerFrameDelivery($workerServer, new WorkerPageAccessReassessConnectionsMessageDTO($acceptKeys));
-                    yield from $this->peerAnnouncementDelivery($peerServer,
-                        fn() => $this->announcePageAccessReassessToPeers($peerServer, new SignalDTO(
-                            new SignalSource(SignalSource::DAEMON),
-                            new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
-                            new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
-                            new PageAccessReassessConnectionsSignalData($acceptKeys),
-                        )));
-
+                    yield from $this->pageAccessReassessConnectionsDelivery($workerServer, $peerServer, $acceptKeys);
                 }
             } else {
                 Logger::error(
@@ -7365,6 +7716,37 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
+     * @param ?WorkerServer $workerServer Local workers that can hold the pages
+     * @param ?PeerServer $peerServer Peer transport when clustered
+     * @param list<string> $acceptKeys Original connection addresses
+     * @param Closure|FreezeWindowReassessment|null $permitted Window authority retained through transport admission
+     * @return Generator<int, void> Effect-free initial yield followed by the ordinary worker and peer visits
+     * @throws InvalidArgumentException When the by-connection announcement cannot be named
+     */
+    private function pageAccessReassessConnectionsDelivery(
+        ?WorkerServer $workerServer, ?PeerServer $peerServer, array $acceptKeys, Closure|FreezeWindowReassessment|null $permitted = null,
+    ): Generator {
+        if ($workerServer !== null) {
+            yield from $this->workerFrameDelivery(
+                $workerServer, new WorkerPageAccessReassessConnectionsMessageDTO($acceptKeys), permitted: $permitted,
+            );
+        } else {
+            yield;
+        }
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+            new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+            new PageAccessReassessConnectionsSignalData($acceptKeys),
+        );
+        if ($permitted !== null && $peerServer !== null) {
+            yield from $peerServer->pageAccessReassessDelivery($signal, $permitted);
+            return;
+        }
+        yield from $this->peerAnnouncementDelivery($peerServer, fn () => $this->announcePageAccessReassessToPeers($peerServer, $signal));
+    }
+
+    /**
      * The legacy adapter drains completely; retained pre-routing portions use the same cursor.
      * Snapshot capture occurs at this call, before the generator's first advancement.
      *
@@ -7374,6 +7756,8 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $collectionKey Source collection, or null for an unfiltered announcement
      * @param ?int $exceptWorkerIndex Worker that already applied the announcement
      * @param bool $preserveThaws Whether a freeze follows confirming writes already queued for its rows
+     * @param Closure|FreezeWindowReassessment|null $permitted Local permission for guarded reassessment writes
+     * @param bool $receivedReassessment Whether the peer's accepted reassessment shares the native freeze allowance
      * @return Generator<int, void> Effect-free initial yield, then one physical visit per step
      */
     private function workerFrameDelivery(
@@ -7383,8 +7767,14 @@ abstract class DaemonManager extends BaseManager implements
         ?string $collectionKey = null,
         ?int $exceptWorkerIndex = null,
         bool $preserveThaws = false,
+        Closure|FreezeWindowReassessment|null $permitted = null,
+        bool $receivedReassessment = false,
     ): Generator {
-        return $this->walkWorkerFrame($server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex, $preserveThaws);
+        $work = $receivedReassessment ? $server->circleWork() : null;
+        return $this->walkWorkerFrame(
+            $server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex, $preserveThaws, $permitted,
+            $work?->transportLoop() !== null ? $work : null,
+        );
     }
 
     /**
@@ -7394,6 +7784,8 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?string $collectionKey Source collection, or null for every worker
      * @param ?int $exceptWorkerIndex Excluded worker index
      * @param bool $preserveThaws Whether a freeze follows a confirming write already queued for its rows
+     * @param Closure|FreezeWindowReassessment|null $permitted Local permission through the first byte of a guarded reassessment
+     * @param ?WorkerCircleWork $work Native allowance for an accepted peer reassessment
      * @return Generator<int, void> One bounded physical visit after the initial yield
      */
     private function walkWorkerFrame(
@@ -7403,7 +7795,13 @@ abstract class DaemonManager extends BaseManager implements
         ?string $collectionKey,
         ?int $exceptWorkerIndex,
         bool $preserveThaws,
+        Closure|FreezeWindowReassessment|null $permitted,
+        ?WorkerCircleWork $work,
     ): Generator {
+        if ($work !== null) {
+            yield from $this->walkReceivedReassessment($clients, $dto, $work);
+            return;
+        }
         $frame = null;
         yield;
         foreach ($clients as $client) {
@@ -7413,7 +7811,11 @@ abstract class DaemonManager extends BaseManager implements
                 $frame ??= $dto->toJson();
                 if ($dto instanceof WorkerPageAccessReassessMessageDTO || $dto instanceof WorkerPageAccessReassessConnectionsMessageDTO) {
                     // Pages re-decide against the worker's RT copy, so the writes streamed to it before go first.
-                    $client->sendInTurn($frame);
+                    if ($permitted instanceof FreezeWindowReassessment) {
+                        $client->sendWindowReassessmentInTurn($frame, $permitted);
+                    } else {
+                        $client->sendInTurn($frame, permitted: $permitted);
+                    }
                 } elseif ($dto instanceof WorkerRtStalenessMessageDTO) {
                     $client->sendRtStaleness($dto, $frame, preserveThaws: $preserveThaws);
                 } else {
@@ -7424,6 +7826,51 @@ abstract class DaemonManager extends BaseManager implements
                 }
             }
             yield;
+        }
+    }
+
+    /**
+     * @param Generator<int, ?ClientInterface> $clients Original worker roster slots
+     * @param WorkerDTO $dto Accepted reassessment in the existing worker wire format
+     * @param WorkerCircleWork $work Owner of encoding, roster visits and physical IPC
+     * @return Generator<int, void> One retained visit or encoding step
+     */
+    private function walkReceivedReassessment(Generator $clients, WorkerDTO $dto, WorkerCircleWork $work): Generator
+    {
+        $frame = null;
+        $advance = false;
+        yield;
+        try {
+            while (true) {
+                while (!$work->reserveTransport(0)) {
+                    yield;
+                }
+                if ($advance) {
+                    $clients->next();
+                }
+                if (!$clients->valid()) {
+                    return;
+                }
+                $client = $clients->current();
+                $advance = true;
+                if ($client instanceof WorkerClient) {
+                    if ($frame === null) {
+                        $encoding = WorkerWindowFrame::prepare($dto, $work);
+                        while ($encoding->valid()) {
+                            while (!$work->reserveTransport($encoding->current())) {
+                                yield;
+                            }
+                            $encoding->next();
+                            yield;
+                        }
+                        $frame = $encoding->getReturn();
+                    }
+                    $client->sendReceivedReassessmentInTurn($frame);
+                }
+                yield;
+            }
+        } catch (JsonException|InvalidArgumentException $failure) {
+            Logger::warning('Could not prepare peer page access reassessment: ' . $failure->getMessage());
         }
     }
 
@@ -13161,10 +13608,12 @@ abstract class DaemonManager extends BaseManager implements
      * @param string $errorCode Stable page refusal code
      * @param string $reason Refusal reason written when the error is offered
      * @param ?PeerPageAdmission $pageAdmission Receipt of the request on its original socket's session
+     * @param bool $settleUndelivered Whether confirmed loss of this exact return retires its source
      * @throws InvalidArgumentException When an exact phase cannot be named
      */
     private function queueStandalonePageRefusal(
         PageDeliveryRefusal $request, int $httpCode, string $errorCode, string $reason, ?PeerPageAdmission $pageAdmission = null,
+        bool $settleUndelivered = false,
     ): void {
         $completion = self::refusedDeliveryCompletion($request->acceptKey, $request->page, $request->deliveryId, null);
         $pages = $this->pendingPageIndex();
@@ -13174,11 +13623,15 @@ abstract class DaemonManager extends BaseManager implements
         $settled = $sourceId === null ? null : function () use ($pages, $sourceId): void {
             $pending = $pages->candidate($sourceId);
             if ($pending !== null) {
+                if ($pending->maintenanceSubscribeRefused) {
+                    $pages->finishTrackedReturn($pending);
+                }
                 $this->settlePendingPageDelivery($pending);
             }
         };
         $complete = fn () => $this->queueSignalEffectInDispatch(fn (): Generator => $this->returnStandalonePageOutcome(
             $request->acceptKey, $request->page, $completion, offered: $settled, sourceId: $sourceId, pageAdmission: $pageAdmission,
+            undelivered: $settleUndelivered ? $settled : null,
         ), null, defer: true);
         if ($request->update) {
             $complete();
@@ -13198,6 +13651,7 @@ abstract class DaemonManager extends BaseManager implements
         };
         $this->queueSignalEffectInDispatch(fn (): Generator => $this->returnStandalonePageOutcome(
             $request->acceptKey, $request->page, $error, offered: $offered, sourceId: $sourceId, pageAdmission: $pageAdmission,
+            undelivered: $settleUndelivered ? $settled : null,
         ), null, defer: true);
     }
 
@@ -13732,20 +14186,24 @@ abstract class DaemonManager extends BaseManager implements
         if ($this->signalDispatcher?->isAttached() ?? false) {
             $owner = WeakReference::create($this);
             $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use ($owner, $originNodeId, $signal): Generator {
-                $owner->get()?->deliverPageAccessReassessInDispatch($dispatch, $originNodeId, $signal);
-                yield;
+                $manager = $owner->get();
+                if ($manager !== null) {
+                    yield from $manager->deliverPageAccessReassessInDispatch($originNodeId, $signal, metered: true);
+                }
             }, null, peerApplyContext: "page access re-decision from node '{$originNodeId}'");
             return;
         }
-        $this->deliverPageAccessReassessInDispatch($this->directSignalDispatch($signal), $originNodeId, $signal);
+        foreach ($this->deliverPageAccessReassessInDispatch($originNodeId, $signal, metered: false) as $_) {
+        }
     }
 
     /**
-     * @param SignalDispatch $dispatch Original root delivery lifetime
      * @param string $originNodeId Id of the announcing node
      * @param SignalDTO $signal By-user or by-connection announcement
+     * @param bool $metered Whether the native dispatcher owns this continuation
+     * @return Generator<int, void> The original effect's worker roster and output turns
      */
-    private function deliverPageAccessReassessInDispatch(SignalDispatch $dispatch, string $originNodeId, SignalDTO $signal): void
+    private function deliverPageAccessReassessInDispatch(string $originNodeId, SignalDTO $signal, bool $metered): Generator
     {
         $workerServer = $this->findWorkerServer();
         if ($workerServer === null) {
@@ -13755,13 +14213,17 @@ abstract class DaemonManager extends BaseManager implements
         $type = $signal->signalType->getType();
         $data = $signal->data;
         if ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_USER && $data instanceof PageAccessReassessUserSignalData) {
-            $this->writeFrameToWorkers($workerServer, new WorkerPageAccessReassessMessageDTO($data->userId));
+            yield from $this->workerFrameDelivery(
+                $workerServer, new WorkerPageAccessReassessMessageDTO($data->userId), receivedReassessment: $metered,
+            );
             return;
         }
         if ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS
             && $data instanceof PageAccessReassessConnectionsSignalData
         ) {
-            $this->writeFrameToWorkers($workerServer, new WorkerPageAccessReassessConnectionsMessageDTO($data->acceptKeys));
+            yield from $this->workerFrameDelivery(
+                $workerServer, new WorkerPageAccessReassessConnectionsMessageDTO($data->acceptKeys), receivedReassessment: $metered,
+            );
             return;
         }
 
@@ -15409,14 +15871,16 @@ abstract class DaemonManager extends BaseManager implements
     ): Generator {
         $pages = $this->pendingPageIndex();
         $pending = $pages->candidate($sourceId);
-        if ($pending === null || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
+        if ($pending === null || $pending->maintenanceSubscribeRefused || $pages->holdsMaintenanceSubscribe($pending, $sourceId)
+            || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
             return;
         }
         $acceptKey = $pending->acceptKey;
         unset($pending);
         yield from $this->resolveSignalEffectClient($dispatch, $acceptKey);
         $pending = $pages->candidate($sourceId);
-        if ($pending === null || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
+        if ($pending === null || $pending->maintenanceSubscribeRefused || $pages->holdsMaintenanceSubscribe($pending, $sourceId)
+            || ($preservePlacementRecovery && $this->hasPendingPagePlacementRecovery($pending))) {
             return;
         }
         if ($pages->holdsNodeRecovery($pending)) {
@@ -15630,6 +16094,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?PeerPageAdmission $pageAdmission Receipt of the request on its original socket's session
      * @param ?Closure(): bool $admissionCurrent Whether the exact synthetic request still owns this phase
      * @param bool $trackedReturn Whether the admission belongs to a tracked registration rather than a synthetic subscribe
+     * @param ?Closure(): void $undelivered Terminal cleanup when the exact return cannot take a position
      * @return Generator<int, void> Bounded delivery retaining the same phase on refusal
      * @throws EnvException When destination placement reads invalid cluster configuration
      * @throws ClusterConfigurationException When a named-node route cannot read its local node
@@ -15639,11 +16104,11 @@ abstract class DaemonManager extends BaseManager implements
     private function returnStandalonePageOutcome(
         string $acceptKey, string $page, SignalDTO $signal, ?string $deliveryId = null, ?Closure $offered = null, ?int $sourceId = null,
         ?PeerPageAdmission $pageAdmission = null, ?Closure $admissionCurrent = null,
-        bool $trackedReturn = false,
+        bool $trackedReturn = false, ?Closure $undelivered = null,
     ): Generator {
         $pages = $this->pendingPageIndex();
         $resume = fn (): Generator => $this->returnStandalonePageOutcome(
-            $acceptKey, $page, $signal, $deliveryId, $offered, $sourceId, $pageAdmission, $admissionCurrent, $trackedReturn,
+            $acceptKey, $page, $signal, $deliveryId, $offered, $sourceId, $pageAdmission, $admissionCurrent, $trackedReturn, $undelivered,
         );
         $blocked = false;
         $current = static function () use ($pages, $sourceId, $acceptKey, $page, $resume, &$blocked, $pageAdmission, $admissionCurrent): bool {
@@ -15667,14 +16132,19 @@ abstract class DaemonManager extends BaseManager implements
             return true;
         };
         if (!$current()) {
+            if (!$blocked) {
+                $undelivered?->__invoke();
+            }
             return;
         }
         yield from $this->signalDispatcher()->terminalPageRecoveryDelivery(
             $this->findPeerServer(), $signal, $acceptKey, $deliveryId,
             static function (?string $nodeId) use (
-                $pages, $acceptKey, $page, $resume, $current, $admissionCurrent, $pageAdmission, $trackedReturn,
+                $pages, $acceptKey, $page, $resume, $current, $admissionCurrent, $pageAdmission, $trackedReturn, $undelivered,
             ): void {
-                if ($current()) {
+                if ($undelivered !== null) {
+                    $undelivered();
+                } elseif ($current()) {
                     $pages->deferPeerRecoveryEffect(
                         $nodeId, $acceptKey, $page, $resume, $admissionCurrent !== null && !$trackedReturn ? $pageAdmission : null,
                         $pageAdmission?->session,
@@ -15849,17 +16319,19 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * @param SignalDispatch $dispatch Original signal and its local delivery authority
+     * @param ?SignalDispatch $dispatch Original signal and its local delivery authority, absent for guarded batch pairs
      * @param ?BrowserDeliveryTarget $target Exact bounded lookup result for this signal
      * @param DeliveryFrame $message Shared application frame
      * @param ?WebSocketDestination $destination Original subscription guard, if any
-     * @return Generator<int, void> Bounded exact-socket checks and admission of the original frame
+     * @param ?string $sessionTokenHash Exact session required for a guarded batch pair
+     * @return Generator<int, void, void, ?BrowserDeliveryAdmission> Physical outcome for a guarded pair
      */
     private function walkTargetClientFrame(
-        SignalDispatch $dispatch, ?BrowserDeliveryTarget $target, DeliveryFrame $message, ?WebSocketDestination $destination,
+        ?SignalDispatch $dispatch, ?BrowserDeliveryTarget $target, DeliveryFrame $message, ?WebSocketDestination $destination,
+        ?string $sessionTokenHash = null,
     ): Generator {
         yield;
-        $signal = $dispatch->getSignal();
+        $signal = $dispatch?->getSignal();
         $source = $signal?->signalSource;
         $canRetry = $source instanceof PendingPageRefusalSource || $source instanceof PageRerouteRefusalSource;
         while (true) {
@@ -15879,6 +16351,10 @@ abstract class DaemonManager extends BaseManager implements
                 $frame = $message->withPageScope($registration->socketDeliveryId, $source);
             }
             try {
+                if ($sessionTokenHash !== null) {
+                    return $client->sessionTokenHash === $sessionTokenHash
+                        ? $client->admitDeliveryFrame($frame) : BrowserDeliveryAdmission::Ended;
+                }
                 if ($source instanceof PendingPageRefusalSource || $source instanceof PageRerouteRefusalSource) {
                     if ($client->admitDeliveryFrame($frame) === BrowserDeliveryAdmission::Ended) {
                         if ($source instanceof PendingPageRefusalSource) {
@@ -15901,7 +16377,9 @@ abstract class DaemonManager extends BaseManager implements
             if ($source instanceof PendingPageRefusalSource) {
                 $source->admitError();
             }
-            $this->releaseRefusedPageHandoff($dispatch, $client);
+            if ($dispatch !== null) {
+                $this->releaseRefusedPageHandoff($dispatch, $client);
+            }
             return;
         }
     }
@@ -16749,13 +17227,14 @@ abstract class DaemonManager extends BaseManager implements
     /**
      * Holds a subscription signal whose address cannot be resolved until the identity arrives.
      *
-     * Only a page whose instance IS the person behind the connection can be undecidable this
-     * way, so every other signal passes straight through and nothing about their timing changes.
+     * An address that names the person waits for the connection row. A code-admitted
+     * Maintenance opening needs the same row to bind its exact page return on the socket master.
      * A held signal keeps its place ahead of the queue when it is released
      * ({@see probeIdentitySignals()}).
      *
      * @param SignalDTO $signal Signal about to be routed
      * @return bool Whether the signal was held instead of routed
+     * @throws EventLoopException When the original identity wait cannot be armed
      */
     private function parkUntilIdentified(SignalDTO $signal): bool
     {
@@ -16772,6 +17251,16 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         $page = $data->page ?? $signal->signalName->getName();
+        if ($signalType === SignalTypeConstants::PAGE_SUBSCRIBE && $page === HilosPageConstants::HILOS_MAINTENANCE
+            && $data->deliveryId !== null && Hilos::$browser?->connectionIdentity($data->acceptKey)->pending === true
+            && ($mode = Hilos::$cluster?->protectedMode()) instanceof ClusterProtectedMode) {
+            $client = $this->findWebSocketServer()?->clientTarget($data->acceptKey)?->getClient();
+            $hash = $client?->sessionTokenHash;
+            if ($hash !== null && ($windowCurrent = $mode->localWindowAdmissionGuard(null, $hash)) !== null) {
+                $this->signalDispatcher()->parkIdentitySignal($signal, $data->acceptKey, $page, $mode, $windowCurrent);
+                return true;
+            }
+        }
         $address = $this->resolvePageAgentAddress($page, $data->acceptKey, $data->params);
         $waitsForConfirmedRow = $data->deliveryId !== null
             && Hilos::$sr->pageAgentIndexRoute($page)?->source?->followsConnectionIdentity() === true
@@ -16790,6 +17279,39 @@ abstract class DaemonManager extends BaseManager implements
             }
         }
         $this->signalDispatcher()->parkIdentitySignal($signal, $data->acceptKey, $page);
+
+        return true;
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Original subscribe released from the identity wait
+     * @param SignalDTO $signal Original browser request
+     * @return bool Whether that request has reached its terminal refusal
+     * @throws InvalidArgumentException When its correlated refusal cannot be named
+     */
+    private function refuseUnreadyWindowSubscribe(SignalDispatch $dispatch, SignalDTO $signal): bool
+    {
+        $current = $dispatch->windowSubscribeCurrent;
+        if ($current === null || $signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE
+            || $signal->signalName->getName() !== HilosPageConstants::HILOS_MAINTENANCE) {
+            return false;
+        }
+        $request = PageDeliveryRefusal::forSignal($signal);
+        if ($request === null || $this->isAbandonedPageDelivery($dispatch, $signal)) {
+            return true;
+        }
+        if ($current() && Hilos::$browser?->connectionIdentity($request->acceptKey)->pending === false) {
+            return false;
+        }
+        $refusal = new PageServiceUnavailableException();
+        Hilos::$sr->queueSignalEnvelope(new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::SUBSCRIPTION_PAGE_ERROR),
+            new WebSocketSignalData(PageSubscriptionErrorSignalData::forStatus(page: $request->page,
+                httpCode: $refusal->httpCode, errorCode: $refusal->errorCode), targetAcceptKey: $request->acceptKey),
+            [WebSocketPageSubscribeSignalDTO::PAGE => $request->page, WebSocketPageSubscribeSignalDTO::DELIVERY_ID => $request->deliveryId],
+        ));
+        $this->completeRefusedDelivery($request->acceptKey, $request->page, $request->deliveryId);
 
         return true;
     }
@@ -17055,6 +17577,9 @@ abstract class DaemonManager extends BaseManager implements
         AgentAddressedDestination $destination,
         SignalDTO $signal,
     ): AgentDeliveryOutcome {
+        if ($this->refuseUnreadyWindowSubscribe($dispatch, $signal)) {
+            return AgentDeliveryOutcome::Delivered;
+        }
         if ($dispatch->groupOperation !== null && $dispatch->getSignal() === $signal) {
             $this->guardGroupOperation($dispatch);
             if (!$dispatch->hasWork()) {
@@ -17161,11 +17686,24 @@ abstract class DaemonManager extends BaseManager implements
             }
             $admission = !$relay && $mesh instanceof PeerServer
                 ? $this->capturePageReturnAdmission($dispatch, $mesh, $destination, $outbound) : null;
+            $windowCurrent = null;
+            if ($pending !== null && $admission !== null && $signalType === SignalTypeConstants::PAGE_SUBSCRIBE
+                && $pending->page === HilosPageConstants::HILOS_MAINTENANCE
+                && ($mode = Hilos::$cluster?->protectedMode()) instanceof ClusterProtectedMode) {
+                $hash = $this->deliveryClient($dispatch, $pending->acceptKey)?->sessionTokenHash;
+                if ($hash !== null) {
+                    $windowCurrent = $mode->localWindowAdmissionGuard($admission->peer->session, $hash);
+                }
+            }
+            $socketCurrent = $windowCurrent === null ? null : static fn (): bool =>
+                $admission->ownsWindowSubscribeReturn() && ($admission->current)();
             $delivered = $admission === null
                 ? $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
                     placementRecoveryRelay: $relay, onOutcome: $onOutcome)
                 : $mesh->sendSignalToNode($destination->nodeId, $destination->agentType, $destination->agentIndex, $outbound,
-                    onOutcome: $onOutcome, pageAdmission: $admission->peer);
+                    onOutcome: $onOutcome, mayAdmit: $socketCurrent,
+                    pageAdmission: $admission->peer, windowAdmissionCurrent: $windowCurrent,
+                    windowSubscribeReturn: $windowCurrent === null ? null : $admission);
             if (!$delivered) {
                 // A position retained on overflow belongs to the session. A refused send still belongs to this dispatch.
                 if (!$reportsOutcome) {
@@ -17373,6 +17911,10 @@ abstract class DaemonManager extends BaseManager implements
             if ($prepared === null) {
                 return AgentDeliveryOutcome::Delivered;
             }
+            if ($localOnly && $dispatch->peerReply === null && $pending !== null
+                && ($deferred = $this->deferPeerMaintenanceSubscribe($workerServer, $destination, $prepared, $pending)) !== null) {
+                return $deferred;
+            }
             $hold = $dispatch->heldId === null ? null : $this->agentSignalHolds()->get($dispatch->heldId);
             $message = new DaemonAgentMessageDTO(
                 $agentId,
@@ -17432,6 +17974,143 @@ abstract class DaemonManager extends BaseManager implements
         }
 
         return AgentDeliveryOutcome::Delivered;
+    }
+
+    /**
+     * The peer RT prefix covers the connection row. The verifier's admission
+     * follows the Freeze topic and may still be awaiting local application.
+     *
+     * @param WorkerServer $workers Serving worker transport
+     * @param AgentDestination $destination Agent already resolved on this node
+     * @param SignalDTO $signal Original peer request
+     * @param PendingPageDelivery $pending Serving registration of that exact request
+     * @return ?AgentDeliveryOutcome Held when the window owns the next attempt, null for ordinary delivery
+     */
+    private function deferPeerMaintenanceSubscribe(
+        WorkerServer $workers, AgentDestination $destination, SignalDTO $signal, PendingPageDelivery $pending,
+    ): ?AgentDeliveryOutcome {
+        $admission = $pending->pageAdmission;
+        if ($admission === null || $pending->page !== HilosPageConstants::HILOS_MAINTENANCE
+            || $signal->signalType->getType() !== SignalTypeConstants::PAGE_SUBSCRIBE) {
+            return null;
+        }
+        $mode = Hilos::$cluster?->protectedMode();
+        $session = Hilos::$rt?->sessionConnectionsSource()?->get($pending->acceptKey)?->sessionToken;
+        if (!$mode instanceof ClusterProtectedMode || $session === null) {
+            return null;
+        }
+        $wait = $mode->peerWindowAdmissionWait($admission->session, StateProtectedModeRuntime::hashSessionToken($session));
+        if ($wait === null) {
+            return null;
+        }
+        $ledger = $this->pendingPageIndex();
+        $sourceId = $ledger->sourceId($pending);
+        $address = PageDeliveryRefusal::forSignal($signal);
+        if ($sourceId === null || $address === null) {
+            return null;
+        }
+        $owner = WeakReference::create($this);
+        $pages = WeakReference::create($ledger);
+        $isLive = static function () use ($admission, $pages, $sourceId, $address, $session): bool {
+            $token = Hilos::$rt?->sessionConnectionsSource()?->get($address->acceptKey)?->sessionToken;
+
+            return $admission->session->session->endReason() === null
+                && $pages->get()?->candidate($sourceId)?->pageAdmission === $admission
+                && $token !== null && hash_equals($session, $token);
+        };
+        $refuse = static function () use ($owner, $pages, $sourceId, $address, $admission, $isLive): void {
+            $original = $pages->get()?->candidate($sourceId);
+            if ($original === null || $original->maintenanceSubscribeRefused) {
+                return;
+            }
+            $original->refuseMaintenanceSubscribe();
+            if (!$isLive()) {
+                $pages->get()?->finishTrackedReturn($original);
+                $pages->get()?->remove($original->acceptKey, $original->deliveryId);
+                return;
+            }
+            $refusal = new PageServiceUnavailableException();
+            $owner->get()?->queueStandalonePageRefusal($address, $refusal->httpCode, $refusal->errorCode,
+                'the verification window ended before delivery', $admission, settleUndelivered: true);
+        };
+        $hold = $ledger->holdMaintenanceSubscribe($sourceId, $signal);
+        if ($hold === null) {
+            $refuse();
+            return AgentDeliveryOutcome::Held;
+        }
+        $held = WeakReference::create($hold);
+        $withdraw = static function (bool $report) use ($held, $refuse, $pages, $sourceId): void {
+            $held->get()?->cancel();
+            if ($report) {
+                $refuse();
+            } elseif (($pending = $pages->get()?->candidate($sourceId)) !== null) {
+                $pending->refuseMaintenanceSubscribe();
+                $pages->get()?->finishTrackedReturn($pending);
+                $pages->get()?->remove($pending->acceptKey, $pending->deliveryId);
+            }
+        };
+        $stop = $wait($isLive, static function (?Closure $windowCurrent, bool $revoked) use (
+            $owner, $workers, $destination, $pages, $sourceId, $held, $isLive, $withdraw, $refuse,
+        ): void {
+            if ($revoked) {
+                $withdraw(true);
+                return;
+            }
+            $hold = $held->get();
+            $manager = $owner->get();
+            if ($hold === null || $manager === null) {
+                return;
+            }
+            $position = $pages->get()?->reserveMaintenanceDispatch();
+            if ($position === null) {
+                $withdraw(true);
+                return;
+            }
+            $hold->defer(static function (SignalDispatch $delivery) use (
+                $owner, $workers, $destination, $pages, $sourceId, $held, $isLive, $windowCurrent, $withdraw, $refuse,
+            ): void {
+                $hold = $held->get();
+                if ($hold === null) {
+                    return;
+                }
+                if (!$isLive()) {
+                    $withdraw(false);
+                    return;
+                }
+                if ($windowCurrent?->__invoke() === false) {
+                    $withdraw(true);
+                    return;
+                }
+                $manager = $owner->get();
+                $pending = $pages->get()?->candidate($sourceId);
+                $signal = $hold->takeSignal();
+                if ($manager === null || $pending === null || $signal === null) {
+                    $hold->cancel();
+                    return;
+                }
+                try {
+                    $permitted = static fn (): bool => $isLive() && $windowCurrent?->__invoke() !== false;
+                    $workers->sendSignalToAgent($destination->agentType, $destination->agentIndex,
+                        new DaemonAgentMessageDTO($pending->agentId, $signal, writePermitted: $permitted, writeRevoked: $refuse,
+                            maintenanceSubscribe: $hold),
+                        $manager->signalLifecycleSink($delivery),
+                    );
+                } catch (HilosException $failure) {
+                    Logger::warning('Verification window subscription could not reach its serving worker: ' . $failure->getMessage());
+                    $withdraw(true);
+                }
+            });
+            $manager->dispatchSourceWork(static function (SignalDispatch $delivery) use ($held, $position): Generator {
+                yield;
+                $position();
+                $held->get()?->dispatch($delivery);
+            }, null, defer: true);
+        }, $withdraw);
+        if ($stop !== null) {
+            $hold->watchWindow($stop);
+        }
+
+        return AgentDeliveryOutcome::Held;
     }
 
     /**

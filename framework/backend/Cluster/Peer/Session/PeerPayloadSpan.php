@@ -106,11 +106,12 @@ final class PeerPayloadSpan
     /**
      * @param string $payload One original packed frame
      * @param string|PeerFrameReply|null $slot Packed type or compact reply of a numbered peer DTO
+     * @param bool $freezeTransport Local freeze work belonging to this position
      * @return self Single-position leaf
      */
-    public static function single(string $payload, string|PeerFrameReply|null $slot = null): self
+    public static function single(string $payload, string|PeerFrameReply|null $slot = null, bool $freezeTransport = false): self
     {
-        return new self(1, strlen($payload), 0, [$payload], frameIndex: PeerFrameIndex::uniform(1, $slot));
+        return new self(1, strlen($payload), 0, [$payload], frameIndex: PeerFrameIndex::uniform(1, $slot, $freezeTransport));
     }
 
     /**
@@ -140,7 +141,9 @@ final class PeerPayloadSpan
         if ($right->height > $left->height + 1) {
             return self::balance(self::join($left, $right->left), $right->right);
         }
-        if ($left->height === 0 && $right->height === 0 && $left->frames + $right->frames <= self::BLOCK_FRAMES) {
+        // A freeze position stays a single release unit, including in a mixed replay suffix.
+        if ($left->height === 0 && $right->height === 0 && $left->frames + $right->frames <= self::BLOCK_FRAMES
+            && !$left->frameIndex->hasFreezeWork && !$right->frameIndex->hasFreezeWork) {
             return new self(
                 $left->frames + $right->frames, $left->bytes + $right->bytes, 0, [...$left->payloads, ...$right->payloads],
                 frameIndex: PeerFrameIndex::join($left->frameIndex, $right->frameIndex),
@@ -195,6 +198,22 @@ final class PeerPayloadSpan
         }
         return $index < $this->left->frames
             ? $this->left->payload($index, $reply) : $this->right->payload($index - $this->left->frames, $reply);
+    }
+
+    /**
+     * @param int $index Position within the span
+     * @return ?int Length of a freeze payload, without materializing its wire envelope
+     */
+    public function freezePayloadBytes(int $index): ?int
+    {
+        if (!$this->frameIndex->hasFreezeWork) {
+            return null;
+        }
+        if ($this->left === null) {
+            return $this->frameIndex->isFreezePosition($index) ? strlen($this->payloads[$index]) : null;
+        }
+        return $index < $this->left->frames
+            ? $this->left->freezePayloadBytes($index) : $this->right->freezePayloadBytes($index - $this->left->frames);
     }
 
     /**

@@ -25,6 +25,9 @@ final class ClusterRegistry
     /** @var array<string, ClusterNode> Live nodes keyed by node id */
     private array $nodes = [];
 
+    /** @var list<string> Stable positions of known ids in insertion order */
+    private array $nodeOrder = [];
+
     /** @var int Monotonic change counter, bumped on every membership mutation */
     private int $version = 0;
 
@@ -73,8 +76,7 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->nodes[$node->nodeId] = $incoming;
-        $this->version++;
+        $this->storeNode($incoming, $existing === null);
 
         return true;
     }
@@ -103,8 +105,7 @@ final class ClusterRegistry
             return false;
         }
 
-        $this->nodes[$node->nodeId] = $incoming;
-        $this->version++;
+        $this->storeNode($incoming, $existing === null);
 
         return true;
     }
@@ -147,6 +148,24 @@ final class ClusterRegistry
         return array_values($this->nodes);
     }
 
+    /** @return iterable<ClusterNode> Membership in insertion order, ending when the captured revision changes */
+    public function visitNodes(): iterable
+    {
+        return $this->walkNodes($this->version, count($this->nodeOrder));
+    }
+
+    /**
+     * @param int $version Membership revision captured by the reader
+     * @param int $limit Last position exclusive
+     * @return iterable<ClusterNode> Records read individually from the live keyed registry
+     */
+    private function walkNodes(int $version, int $limit): iterable
+    {
+        for ($position = 0; $position < $limit && $this->version === $version; ++$position) {
+            yield $this->nodes[$this->nodeOrder[$position]];
+        }
+    }
+
     /**
      * @param string $nodeId Exact node id
      * @return ?ClusterNode Last membership record, including an offline node
@@ -171,6 +190,19 @@ final class ClusterRegistry
     public function version(): int
     {
         return $this->version;
+    }
+
+    /**
+     * @param ClusterNode $node Record to install
+     * @param bool $isNew Whether the node needs an insertion position
+     */
+    private function storeNode(ClusterNode $node, bool $isNew): void
+    {
+        if ($isNew) {
+            $this->nodeOrder[] = $node->nodeId;
+        }
+        $this->nodes[$node->nodeId] = $node;
+        ++$this->version;
     }
 
     /**

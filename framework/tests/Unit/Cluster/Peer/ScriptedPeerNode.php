@@ -10,6 +10,7 @@ use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\ClientSocketDetacher;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Hilos;
@@ -35,6 +36,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
      * @param ?RtContext $rt Runtime installed during this node's turns
      * @param ?Closure(): int $requestNowMs Request clock for this incarnation
      * @param ?Closure(): float $rtSnapshotNow Monotonic RT answer clock for this incarnation
+     * @param ?int $resendWindowBytes Override for this node's configured resend window
      */
     public function __construct(
         public readonly string $id,
@@ -44,6 +46,7 @@ final class ScriptedPeerNode implements ClientSocketDetacher
         private readonly ?RtContext $rt,
         ?Closure $requestNowMs = null,
         ?Closure $rtSnapshotNow = null,
+        ?int $resendWindowBytes = null,
     ) {
         $name = 'Node ' . $id;
         $settings = [
@@ -55,6 +58,9 @@ final class ScriptedPeerNode implements ClientSocketDetacher
             'CLUSTER_PEER_HOST' => '127.0.0.1',
             'CLUSTER_PEER_PORT' => '0',
         ];
+        if ($resendWindowBytes !== null) {
+            $settings[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name] = (string)$resendWindowBytes;
+        }
         $previous = [];
         try {
             foreach ($settings as $key => $value) {

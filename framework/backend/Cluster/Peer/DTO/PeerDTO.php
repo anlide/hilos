@@ -53,9 +53,8 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * protected-mode frames ({@see PeerProtectedModeEnableDTO}, {@see PeerProtectedModeReadyDTO},
  * {@see PeerProtectedModeDisableDTO}) carry the initiator↔leader freeze hand-off that the
  * agent-signal fabric cannot deliver to a leader daemon. The freeze topic in
- * {@see PeerTopicSnapshotDTO} and {@see PeerTopicChangeDTO} supplies the leader's target and
- * the local effects of each participant. Existing verification actions carry passes, admissions
- * and the verifier circle alongside it. The liveness frames
+ * {@see PeerFreezePartDTO} supplies the leader's target and the local effects of each participant.
+ * Existing verification actions carry passes, admissions and the verifier circle alongside it. The liveness frames
  * ({@see PeerPingDTO}, {@see PeerPongDTO}) keep a quiet link proven alive.
  * All extend this base directly.
  */
@@ -124,6 +123,7 @@ abstract class PeerDTO extends BaseDTO
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
             PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json),
             PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data, $json),
+            PeerFreezePartDTO::MESSAGE_TYPE => PeerFreezePartDTO::fromArray($data),
             PeerTopicResyncDTO::MESSAGE_TYPE => PeerTopicResyncDTO::fromArray($data),
             PeerRequestVoteDTO::MESSAGE_TYPE => PeerRequestVoteDTO::fromArray($data),
             PeerVoteReplyDTO::MESSAGE_TYPE => PeerVoteReplyDTO::fromArray($data),
@@ -157,12 +157,6 @@ abstract class PeerDTO extends BaseDTO
             PeerProtectedModeNodeReportDTO::MESSAGE_TYPE => PeerProtectedModeNodeReportDTO::fromArray($data),
             PeerDbReHydrateDTO::MESSAGE_TYPE => PeerDbReHydrateDTO::fromArray($data),
             PeerDbReHydratedDTO::MESSAGE_TYPE => PeerDbReHydratedDTO::fromArray($data),
-            PeerProtectedModeVerifyDTO::MESSAGE_TYPE => PeerProtectedModeVerifyDTO::fromArray($data),
-            PeerProtectedModeProgressDTO::MESSAGE_TYPE => PeerProtectedModeProgressDTO::fromArray($data),
-            PeerProtectedModePassDTO::MESSAGE_TYPE => PeerProtectedModePassDTO::fromArray($data),
-            PeerProtectedModeAdmitDTO::MESSAGE_TYPE => PeerProtectedModeAdmitDTO::fromArray($data),
-            PeerProtectedModeCircleDTO::MESSAGE_TYPE => PeerProtectedModeCircleDTO::fromArray($data),
-            PeerProtectedModeRefreezeDTO::MESSAGE_TYPE => PeerProtectedModeRefreezeDTO::fromArray($data),
             PeerPingDTO::MESSAGE_TYPE => PeerPingDTO::fromArray($data),
             PeerPongDTO::MESSAGE_TYPE => PeerPongDTO::fromArray($data),
             PeerClockProbeDTO::MESSAGE_TYPE => PeerClockProbeDTO::fromArray($data),

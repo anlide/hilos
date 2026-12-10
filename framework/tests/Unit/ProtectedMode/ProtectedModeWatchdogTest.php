@@ -10,6 +10,7 @@ use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Constants\TimeConstants;
 use ReflectionProperty;
 use WeakReference;
+use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
 use Hilos\Cluster\ClusterContext;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Exception\InvalidFormatException;
@@ -31,6 +32,7 @@ use Hilos\ProtectedMode\ProtectedModeSwitch;
 use Hilos\ProtectedMode\ProtectedModeWatchdog;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Logger;
 use Hilos\Utils\LogLevel;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -292,7 +294,7 @@ final class ProtectedModeWatchdogTest extends TestCase
     {
         $this->manualWindow();
         $switch = $this->createMockForIntersectionOfInterfaces([ProtectedModeSwitch::class, ProtectedModeQuiesceRoster::class]);
-        $switch->method('pendingNodeIds')->willReturn(['node-b']);
+        $switch->method('pendingRoster')->willReturn(FreezeBarrierRoster::fromNodes(['node-b']));
         Hilos::$cluster->registerProtectedMode($switch);
         $watchdog = new ProtectedModeWatchdog();
 
@@ -312,7 +314,7 @@ final class ProtectedModeWatchdogTest extends TestCase
     {
         $this->manualWindow();
         $switch = $this->createMockForIntersectionOfInterfaces([ProtectedModeSwitch::class, ProtectedModeQuiesceRoster::class]);
-        $switch->method('pendingNodeIds')->willReturn([]);
+        $switch->method('pendingRoster')->willReturn(null);
         Hilos::$cluster->registerProtectedMode($switch);
         $watchdog = new ProtectedModeWatchdog();
 
@@ -847,7 +849,7 @@ final class ProtectedModeWatchdogTest extends TestCase
         $this->freeze($phase, activatedAt: null);
         $row = Hilos::$rt->hilosProtectedModeRuntime->toArray();
         $switch = $this->createMockForIntersectionOfInterfaces([ProtectedModeSwitch::class, ProtectedModeQuiesceRoster::class]);
-        $switch->method('pendingNodeIds')->willReturn(['node-b']);
+        $switch->method('pendingRoster')->willReturn(FreezeBarrierRoster::fromNodes(['node-b']));
         Hilos::$cluster->registerProtectedMode($switch);
         $watchdog = new ProtectedModeWatchdog();
         $watchdog->tick(self::STARTED_AT);
@@ -894,8 +896,8 @@ final class ProtectedModeWatchdogTest extends TestCase
         $this->manualWindow();
         $pending = ['node-b', 'node-c'];
         $switch = $this->createMockForIntersectionOfInterfaces([ProtectedModeSwitch::class, ProtectedModeQuiesceRoster::class]);
-        $switch->method('pendingNodeIds')->willReturnCallback(static function () use (&$pending): array {
-            return $pending;
+        $switch->method('pendingRoster')->willReturnCallback(static function () use (&$pending): ?FreezeBarrierRoster {
+            return $pending === [] ? null : FreezeBarrierRoster::fromNodes($pending);
         });
         Hilos::$cluster->registerProtectedMode($switch);
         $row = Hilos::$rt->hilosProtectedModeRuntime->toArray();
@@ -1062,6 +1064,34 @@ final class ProtectedModeWatchdogTest extends TestCase
         self::assertSame(705.75, $this->watchdogField($watchdog, 'silenceDeadline'));
         self::assertNull($watchdog->tick(self::STARTED_AT + 605, 704.75, self::STARTED_AT + 605.0)->watchdogVerdict);
         self::assertSame('silent', $watchdog->tick(self::STARTED_AT + 606, 705.75, self::STARTED_AT + 606.0)->watchdogVerdict);
+    }
+
+    public function testOnlyTheNewProgressTimeRenewsTheDeadlineAfterAnEpochChange(): void
+    {
+        $this->freeze(StateProtectedModeRuntime::PHASE_ACTIVE, activatedAt: self::STARTED_AT, progressAt: self::STARTED_AT);
+        $watchdog = new ProtectedModeWatchdog();
+        $watchdog->tick(self::STARTED_AT, 100.0, (float)self::STARTED_AT);
+        $due = $this->watchdogField($watchdog, 'silenceDeadline');
+        $view = Hilos::$rt->hilosProtectedModeRuntime;
+        RtTruthSourceRegistry::registerDaemon(StateProtectedModeRuntime::RT_ITEM);
+        try {
+            $view->actions->updateProgressEpoch('first-path');
+            $view->actions->updateProgressEpoch(null);
+            $view->actions->updateProgressEpoch('next-path');
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(StateProtectedModeRuntime::RT_ITEM);
+        }
+        $watchdog->noteChanged();
+        $watchdog->tick(self::STARTED_AT + 10, 110.0, self::STARTED_AT + 10.0);
+        self::assertSame($due, $this->watchdogField($watchdog, 'silenceDeadline'));
+
+        $this->stampProgress(self::STARTED_AT + 20);
+        $watchdog->noteChanged();
+        $watchdog->tick(self::STARTED_AT + 20, 120.0, self::STARTED_AT + 20.0);
+        self::assertSame($due + 20.0, $this->watchdogField($watchdog, 'silenceDeadline'));
+        $watchdog->noteChanged();
+        $watchdog->tick(self::STARTED_AT + 25, 125.0, self::STARTED_AT + 25.0);
+        self::assertSame($due + 20.0, $this->watchdogField($watchdog, 'silenceDeadline'));
     }
 
     /**
