@@ -726,6 +726,26 @@ test('G09 auto to fixed handoff preserves native connected boundaries', async ({
   )
 })
 
+test('G12 a table mounted right to left fixes its columns and takes a row update', async ({
+  page,
+}, info) => {
+  await press(page, 'geometry-unmount')
+  await expect(page.getByTestId('hilos-viewport-table')).toHaveCount(0)
+  await page.getByTestId('geometry-rtl').check()
+  await observed(
+    page,
+    info,
+    'rtl-handoff',
+    await watchTableHandoff(expect, page, 'geometry-body'),
+    async () => {
+      await press(page, 'geometry-mount')
+      await expect(page.getByTestId('hilos-table-row-a')).toBeVisible()
+    },
+  )
+  await press(page, 'geometry-badge')
+  await expect(shownByTestId(page, 'geometry-badge-a')).toHaveText('Paused')
+})
+
 test('B01/B03 first live archive actions fit their tracks and take native clicks and keyboard', async ({
   page,
 }, info) => {

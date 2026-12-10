@@ -9,6 +9,7 @@ import {
 } from 'vue'
 import {
   captureTableFocusReturnTarget,
+  columnTrackWidths,
   registerFocusReturnFallback,
   subscribeSignal,
   type TableColumnTracks,
@@ -272,15 +273,16 @@ export function useTableViewportGeometry(
       ? [...node.querySelectorAll<HTMLElement>('thead tr > th')]
       : []
     const keys = columnKeys()
-    if (!rect || cells.length !== keys.length) return null
+    if (!node || !rect || cells.length !== keys.length) return null
     const boxes = cells
       .map(box)
       .filter((cell): cell is DOMRect => cell !== null)
     if (boxes.length !== keys.length) return null
     return {
       columnKeys: [...keys],
-      widths: boxes.map(
-        (cell, index) => (boxes[index + 1]?.left ?? cell.right) - cell.left,
+      widths: columnTrackWidths(
+        boxes,
+        getComputedStyle(node).direction === 'rtl',
       ),
       tableWidth: rect.width,
     }

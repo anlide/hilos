@@ -101,6 +101,7 @@ const iconActions = ref(false)
 const focusModalOpen = ref(false)
 const tilesEnabled = ref(false)
 const ambiguousFocus = ref(false)
+const rightToLeft = ref(false)
 // Self-contained pictures exercise native image decoding without a file service.
 const PICTURES = ['circle', 'rect', 'ellipse'].map(
   (shape) =>
@@ -412,6 +413,14 @@ function batch(): void {
 function apply(): void {
   controller.value.apply()
   revision.value++
+}
+
+// Only the document direction: the table, controller and stand state stay.
+function applyDirection(): void {
+  document.documentElement.setAttribute(
+    'dir',
+    rightToLeft.value ? 'rtl' : 'ltr',
+  )
 }
 
 function badge(): void {
@@ -741,6 +750,15 @@ onScopeDispose(() => {
           type="checkbox"
           data-id="geometry-ambiguous-focus"
         />Duplicate marked action</label
+      >
+      <label class="form-check"
+        ><input
+          v-model="rightToLeft"
+          class="form-check-input"
+          type="checkbox"
+          data-id="geometry-rtl"
+          @change="applyDirection()"
+        />Right to left</label
       >
       <label
         >Target

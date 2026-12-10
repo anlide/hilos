@@ -175,6 +175,7 @@ export function TableGeometryFixture() {
   const [modalOpen, setModalOpen] = useState(false)
   const [actionLog, setActionLog] = useState<string[]>([])
   const [tiles, setTiles] = useState(false)
+  const [rightToLeft, setRightToLeft] = useState(false)
   const bodyRef = useRef<HTMLDivElement>(null)
   const previous = useRef<TableViewportController<RecordValue> | null>(null)
 
@@ -807,6 +808,23 @@ export function TableGeometryFixture() {
             }}
           />
           Declare table views and pictures
+        </label>
+        <label className="form-check">
+          <input
+            className="form-check-input"
+            type="checkbox"
+            data-id="geometry-rtl"
+            checked={rightToLeft}
+            onChange={(event) => {
+              setRightToLeft(event.target.checked)
+              // Only the document direction: the table and controller stay.
+              document.documentElement.setAttribute(
+                'dir',
+                event.target.checked ? 'rtl' : 'ltr',
+              )
+            }}
+          />
+          Right to left
         </label>
         {select('target', 'Target', target, TARGETS, setTarget)}
         {select(

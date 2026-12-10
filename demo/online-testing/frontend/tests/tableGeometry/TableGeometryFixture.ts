@@ -367,6 +367,17 @@ function raw(key: string): TableRow {
           />
           Declare table views and pictures
         </label>
+        <label class="form-check">
+          <input
+            #rightToLeftInput
+            class="form-check-input"
+            type="checkbox"
+            data-id="geometry-rtl"
+            [checked]="rightToLeft"
+            (change)="setRightToLeft(rightToLeftInput.checked)"
+          />
+          Right to left
+        </label>
       </div>
       <div class="d-flex flex-wrap gap-2 mb-3">
         @for (command of commands; track command.id) {
@@ -607,6 +618,7 @@ export class TableGeometryFixture {
   protected sample: TextSample = 'short'
   protected iconActions = false
   protected tilesEnabled = false
+  protected rightToLeft = false
   protected readonly archive = signal(false)
   protected readonly mounted = signal(true)
   protected readonly modalOpen = signal(false)
@@ -801,6 +813,12 @@ export class TableGeometryFixture {
   protected setTiles(enabled: boolean): void {
     this.tilesEnabled = enabled
     this.replace(this.searchEnabled)
+  }
+
+  // Only the document direction: the table, controller and stand state stay.
+  protected setRightToLeft(enabled: boolean): void {
+    this.rightToLeft = enabled
+    document.documentElement.setAttribute('dir', enabled ? 'rtl' : 'ltr')
   }
 
   protected startReading(): void {

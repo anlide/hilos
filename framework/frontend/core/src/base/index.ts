@@ -101,6 +101,7 @@ export {
 } from '../table/TableViewportController.js'
 export {
   TableViewportGeometry,
+  columnTrackWidths,
   type TableProjection,
   type TablePresentationChange,
   type TableRecordExtent,

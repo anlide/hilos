@@ -354,6 +354,23 @@ for (const projection of ['wide', 'card'] as const) {
         await settleTableLayout(page)
         await evidence(observed, page, info, 'auto-fixed-handoff')
       })
+
+      test('G12 a table mounted right to left fixes its columns and takes a row update', async ({
+        page,
+      }, info) => {
+        await press(page, 'geometry-unmount')
+        await expect(page.getByTestId('hilos-viewport-table')).toHaveCount(0)
+        await page.getByTestId('geometry-rtl').check()
+        const observed = await watchTableHandoff(expect, page, 'geometry-body')
+        await press(page, 'geometry-mount')
+        await expect(page.getByTestId('hilos-table-row-a')).toBeVisible()
+        await settleTableLayout(page)
+        await evidence(observed, page, info, 'rtl-fixed-handoff')
+        await press(page, 'geometry-badge')
+        await expect(shownByTestId(page, 'geometry-badge-a')).toHaveText(
+          'Paused',
+        )
+      })
     }
 
     for (const [reason, text] of REASONS) {

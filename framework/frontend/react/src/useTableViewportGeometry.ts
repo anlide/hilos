@@ -7,6 +7,7 @@ import {
 } from 'react'
 import {
   captureTableFocusReturnTarget,
+  columnTrackWidths,
   registerFocusReturnFallback,
   subscribeSignal,
   type ReadonlySignal,
@@ -401,16 +402,15 @@ function createMount(
       ? [...node.querySelectorAll<HTMLElement>('thead tr > th')]
       : []
     const keys = columnKeys
-    if (!rect || cells.length !== keys.length) return null
+    if (!node || !rect || cells.length !== keys.length) return null
     const boxes = cells
       .map(box)
       .filter((cell): cell is DOMRect => cell !== null)
     if (boxes.length !== keys.length) return null
-    const widths = boxes.map(
-      (cell, index) => (boxes[index + 1]?.left ?? cell.right) - cell.left,
+    const widths = columnTrackWidths(
+      boxes,
+      getComputedStyle(node).direction === 'rtl',
     )
-    if (widths.some((width) => !Number.isFinite(width) || width <= 0))
-      return null
     return { columnKeys: [...keys], widths, tableWidth: rect.width }
   }
 

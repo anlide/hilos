@@ -204,6 +204,30 @@ function copyTracks(tracks: TableColumnTracks): TableColumnTracks {
 }
 
 /**
+ * Reads column track widths from the header cell edges in column order.
+ *
+ * A track runs from a cell's leading edge to the next cell's leading edge, so
+ * the spacing between cells belongs to the track before it; the last track ends
+ * at its own trailing edge. The leading edge is the left one in a
+ * left-to-right table and the right one in a right-to-left table.
+ *
+ * @param cells - Header cell edges in column order, in CSS pixels.
+ * @param rtl - Whether the table lays its columns out right to left.
+ * @returns One width per cell, in column order.
+ */
+export function columnTrackWidths(
+  cells: readonly { readonly left: number; readonly right: number }[],
+  rtl: boolean,
+): number[] {
+  return cells.map((cell, index) => {
+    const next = cells[index + 1]
+    return rtl
+      ? cell.right - (next?.right ?? cell.left)
+      : (next?.left ?? cell.right) - cell.left
+  })
+}
+
+/**
  * Numeric geometry local to one controller's presentation lifetime.
  *
  * The controller owns window identities and presentation preparation here.
