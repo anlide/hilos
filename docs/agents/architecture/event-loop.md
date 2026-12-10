@@ -75,6 +75,40 @@ timer. Occupancy alone is not readiness. The master composes its owners'
 non-consuming predicates before waiting: an empty native FIFO is insufficient
 proof that it may sleep. See the [main loop](daemon-lifecycle.md#main-loop-each-iteration).
 
+**HTTP request and Upgrade heads.** HTTP and WebSocket share an incremental head
+limit: 32,768 bytes from the start line through the terminating blank line,
+8,192 bytes per start line or field line excluding CRLF, and 100 raw field lines
+before duplicate names are combined; each limit is inclusive. HTTP sends 431 and
+closes after writing; the normal Upgrade path refuses an oversized head before
+101. Bytes after the HTTP head are body or next-request input; bytes after the
+Upgrade head are WebSocket frames, even in the same read.
+While an HTTP request is parked or its response is draining, at most 1,081,344
+bytes are retained. Overflow discards that input: after a keep-alive response,
+one 413 is sent and the connection closes; if the response already closes, it
+simply closes after that response. A client departure still runs the usual
+cleanup for an agent-bound parked request.
+
+`HTTP_REQUEST_HEAD_TIMEOUT_MS` is shared by HTTP and Upgrade, takes a positive
+integer and defaults to 10,000 ms. The daemon checks the effective catalog value
+while building its HTTP and WebSocket servers, after loading the active env file.
+An invalid value names the key and refuses startup before either listener opens.
+Accepted clients use the checked value from memory. A successful `cluster:reload`
+uses the new value for subsequent clients, even if membership stayed the same.
+A refused reload leaves the previous value in use. Open connections keep their
+original timeout and any armed deadline. SIGHUP reports a refused env reload and
+leaves the daemon or watchdog running. A successful SIGHUP follows the normal
+restart path.
+
+The absolute monotonic deadline starts when the connection is accepted, includes
+silence before the first byte, and is cancelled at the complete head, before body
+wait. When the previous keep-alive response is fully written, a complete buffered
+head is ready for the next guarded portion. A head that is still incomplete gets
+a deadline measured from that write.
+A native timer can wake the client without input. The HTTP read portion checks
+the deadline even when a subclass has its own tick. Rebinding preserves the
+original deadline and invalidates the old callback. After 101, the WebSocket's
+ordinary open-protocol deadlines apply.
+
 ### Detach and failure
 
 **One way out for a client.** A socket must come off the watch before it is closed,

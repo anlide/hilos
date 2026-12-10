@@ -38,6 +38,11 @@ final class EnvCatalogStub implements CatalogProviderInterface
                 true,
                 emptyIsMissing: true,
             ),
+            EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                10000,
+                emptyIsMissing: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
             EnvConstants::STATUS_POLL_INTERVAL_SECONDS->name => self::entry(
                 EnvCatalogConstants::TYPE_INTEGER,
                 30,

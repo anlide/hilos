@@ -11,6 +11,7 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\HttpClient;
 use Hilos\Socket\SocketException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use Socket;
 
@@ -130,6 +131,78 @@ final class HttpClientRequestBodyTest extends TestCase
         $this->assertSame([HttpConstants::HTTP_OK, HttpConstants::HTTP_OK], $this->statuses($this->receive($peer)));
     }
 
+    public function testFullSizedRequestHeadLeavesTheBodyAndNextRequestForTheHttpParser(): void
+    {
+        [$client, $peer] = $this->connect();
+        $body = 'report=weekly';
+        $head = self::reportHead(substr($this->post($body), 0, -strlen($body . HttpConstants::HTTP_LINE_SEPARATOR)), 32_768);
+
+        $this->send($peer, $head . $body . $this->post('report=monthly'));
+        $client->read();
+        $client->read();
+
+        self::assertSame([$body, 'report=monthly'], $this->receivedBodies);
+        self::assertSame([HttpConstants::HTTP_OK, HttpConstants::HTTP_OK], $this->statuses($this->receive($peer)));
+    }
+
+    /**
+     * @param string $head Complete HTTP request head from the report client
+     * @param ?int $cut Split after this byte count, or send all at once
+     * @param bool $accepted Whether the configured request fits the limit
+     */
+    #[DataProvider('headLimitCases')]
+    public function testRequestHeadLimitIsInclusive(string $head, ?int $cut, bool $accepted): void
+    {
+        [$client, $peer] = $this->connect();
+        if ($cut !== null) {
+            $this->send($peer, substr($head, 0, $cut));
+            $client->read();
+            self::assertSame([], $this->receivedBodies);
+            self::assertSame('', $this->receive($peer));
+        }
+
+        $this->send($peer, substr($head, $cut ?? 0));
+        $client->read();
+
+        $response = $this->receive($peer);
+        self::assertSame($accepted ? [''] : [], $this->receivedBodies);
+        self::assertSame($accepted ? [HttpConstants::HTTP_OK] : [431], $this->statuses($response));
+        self::assertSame(!$accepted, $client->shouldClose());
+        self::assertSame(0, $client->bufferedBytes());
+        if (!$accepted) {
+            self::assertStringContainsString('431 Request Header Fields Too Large', $response);
+            self::assertSame(1, $this->router->traffic()->unroutedTally(time())->requests);
+        }
+    }
+
+    /** @return iterable<string, array{string, ?int, bool}> Whole and split requests at and just beyond each limit */
+    public static function headLimitCases(): iterable
+    {
+        $crlf = HttpConstants::HTTP_LINE_SEPARATOR;
+        $get = HttpConstants::METHOD_GET . ' ' . self::ECHO_PATH;
+        $version = ' ' . HttpConstants::HTTP_VERSION;
+        $host = HttpConstants::HEADER_HOST . ': stand-gateway' . $crlf;
+        $prefix = $get . $version . $crlf . $host;
+
+        $query = str_pad($get . '?text=', 8_192 - strlen($version), 'a');
+        $cookie = str_pad(HttpConstants::HEADER_COOKIE . ': report_columns=', 8_192, 'a');
+        $language = HttpConstants::HEADER_ACCEPT_LANGUAGE . ': en' . $crlf;
+        $fields = $prefix . str_repeat($language, 99);
+
+        $cases = [
+            'request line' => [$query . $version . $crlf . $host . $crlf, $query . 'a' . $version . $crlf . $host . $crlf, 8_192],
+            'Cookie line' => [$prefix . $cookie . $crlf . $crlf, $prefix . $cookie . 'a' . $crlf . $crlf, strlen($prefix . $cookie)],
+            'field count' => [$fields . $crlf, $fields . $language . $crlf, strlen($fields)],
+            'head bytes' => [self::reportHead($prefix, 32_768), self::reportHead($prefix, 32_769), 32_768],
+        ];
+        foreach ($cases as $name => [$atLimit, $overLimit, $cut]) {
+            yield "$name at limit" => [$atLimit, null, true];
+            yield "$name at limit split before final LF" => [$atLimit, strlen($atLimit) - 1, true];
+            yield "$name over limit" => [$overLimit, null, false];
+            yield "$name over limit in second portion" => [$overLimit, $cut, false];
+        }
+    }
+
     /**
      * @throws EnvException When the client or the router cannot read their env values
      * @throws SocketException When a socket of the pair refuses a read or a write
@@ -206,6 +279,20 @@ final class HttpClientRequestBodyTest extends TestCase
         $this->assertSame([HttpConstants::HTTP_BAD_REQUEST], $this->statuses($this->receive($peer)));
         $this->assertTrue($client->shouldClose());
         $this->assertSame(1, $this->router->traffic()->unroutedTally(time())->requests);
+    }
+
+    /**
+     * @param string $prefix Request line and required fields with their CRLF
+     * @param int $bytes Complete head size including the terminating blank line
+     * @return string Request head with report configuration fields
+     */
+    private static function reportHead(string $prefix, int $bytes): string
+    {
+        foreach (['X-Report-Columns: ', 'X-Report-Sort: ', 'X-Report-Grouping: '] as $field) {
+            $prefix .= str_pad($field, 8_180, 'a') . HttpConstants::HTTP_LINE_SEPARATOR;
+        }
+        $lastLineBytes = $bytes - strlen($prefix . HttpConstants::HTTP_DELIMITER);
+        return $prefix . str_pad('X-Report-Labels: ', $lastLineBytes, 'a') . HttpConstants::HTTP_DELIMITER;
     }
 
     /**

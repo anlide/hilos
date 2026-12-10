@@ -6,9 +6,12 @@ namespace Hilos\Tests\Unit\Core;
 
 use FilesystemIterator;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Bootstrap\EntrypointPrelude;
+use Hilos\Core\CLI\CliManager;
+use Hilos\Core\CLI\Commands\CommandExecutionSite;
 use Hilos\Core\Feature\Exception\IncompleteFeatureActivationException;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\DatabaseException;
@@ -162,6 +165,24 @@ final class EntrypointPreludeTest extends TestCase
             'Not/AZone',
             Hilos::$env[EnvConstants::HILOS_PROJECT_TIME_ZONE]->string(),
         );
+    }
+
+    public function testInvalidHeadTimeoutStillLetsTheCliSelectACommand(): void
+    {
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name;
+        $original = getenv($key);
+        putenv($key);
+        try {
+            $this->writeEnv("$key=2000\n", "$key=incorrect\n");
+            EntrypointPrelude::initEnvironment(EntrypointPreludeTestHilos::class, $this->root());
+            $command = CliCommands::CLUSTER_RELOAD;
+            $manager = new CliManager(['cli.php', $command]);
+
+            self::assertSame('incorrect', Hilos::$env->resolutionFor($key)->value);
+            self::assertSame(CommandExecutionSite::DAEMON, $manager->execution($command)?->site);
+        } finally {
+            putenv($original === false ? $key : $key . '=' . $original);
+        }
     }
 
     /**

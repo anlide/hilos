@@ -248,9 +248,7 @@ final class ClusterContext
      */
     public function registry(): ClusterRegistry
     {
-        if (!$this->isEnabled()) {
-            throw new ClusterDisabledException('The cluster registry is unavailable while cluster mode is disabled');
-        }
+        $this->assertRegistryEnabled();
 
         if ($this->registry === null) {
             $this->registry = new ClusterRegistry();
@@ -1086,13 +1084,14 @@ final class ClusterContext
             throw new ClusterDisabledException('The cluster registry cannot be reloaded while cluster mode is disabled');
         }
 
-        Hilos::$env->reload();
-        // Load the mode fallback during reload even if rebuilding the identity fails.
-        Hilos::$env->resolutionFor(EnvConstants::CLUSTER_ENABLED);
-        $candidate = NodeIdentity::fromEnv();
-        if ($this->identity !== null && $candidate->role !== $this->identity->role) {
-            throw new ClusterConfigurationException('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role');
-        }
+        $candidate = Hilos::$env->reloadChecking(function (): NodeIdentity {
+            $candidate = NodeIdentity::fromEnv();
+            if ($this->identity !== null && $candidate->role !== $this->identity->role) {
+                throw new ClusterConfigurationException('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role');
+            }
+            $this->assertRegistryEnabled();
+            return $candidate;
+        });
 
         $this->identity = $candidate;
         $changed = $this->registry()->merge($candidate, true, microtime(true));
@@ -1239,6 +1238,19 @@ final class ClusterContext
             ClusterCommandConstants::FIELD_PEER_SESSIONS => $peerSessions[ClusterCommandConstants::FIELD_PEER_SESSIONS] ?? [],
             ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS => $peerSessions[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS] ?? [],
         ];
+    }
+
+    /**
+     * Checks whether the environment being read permits a cluster registry.
+     *
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws EnvException When the cluster-enabled flag is invalid
+     */
+    private function assertRegistryEnabled(): void
+    {
+        if (!$this->isEnabled()) {
+            throw new ClusterDisabledException('The cluster registry is unavailable while cluster mode is disabled');
+        }
     }
 
     /**

@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Socket\WebSocket;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Daemon\DaemonManager;
@@ -29,8 +30,10 @@ use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Server\CommandServer;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\SocketException;
+use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\WebSocket\Delivery\DeliverySettingsMirror;
 use Hilos\Socket\WebSocket\DTO\WebSocketLivenessSignalDTO;
+use Hilos\Socket\WebSocket\Exception\HandshakeFailedException;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLiveness;
 use Hilos\Tests\Unit\Socket\MutualTlsFixture;
 use Hilos\Tests\Unit\Socket\TlsTestExchange;
@@ -96,7 +99,7 @@ final class WebSocketClientEventLoopTest extends TestCase
     {
         [$client, $peer] = $this->open(false);
         $timer = $this->timer($client);
-        self::assertNull($timer->getDeadline());
+        self::assertSame((float) (($client->now + 10_000) / TimeConstants::MS_PER_SECOND), $timer->getDeadline());
         socket_write($peer, self::UPGRADE);
         $client->read();
         self::assertTrue($client->hasPendingWrite(), 'The 101 is queued before its physical drain');
@@ -115,6 +118,107 @@ final class WebSocketClientEventLoopTest extends TestCase
         $client->read();
         self::assertSame($heard, self::get($life, 'lastReceivedAtMs'), 'EAGAIN does not renew life');
         self::assertFalse($this->loop->hasReadyWork());
+    }
+
+    public function testTheUpgradeDeadlineWakesAnEmptyConnectionAndClosesItOnce(): void
+    {
+        [$client, $peer] = $this->open(false);
+        $client->now += 10_000;
+        $this->timer($client)->armAt(0.0);
+        $this->loop->tick();
+        self::assertFalse($client->shouldClose(), 'The timer queues the guarded client portion');
+
+        $this->pump();
+
+        self::assertNull($client->getSocket());
+        self::assertSame(1, $client->closes);
+        self::assertSame('', $this->bytes($peer));
+        self::assertFalse($this->loop->hasReadyWork());
+    }
+
+    public function testAnUpgradeCompletedAtItsDeadlineClosesDuringTheReadPortion(): void
+    {
+        [$client, $peer] = $this->open(false);
+        $timer = $this->timer($client);
+        $deadline = $timer->getDeadline();
+        $prefix = substr(self::UPGRADE, 0, -1);
+        $client->now += 9_999;
+        self::assertSame(strlen($prefix), socket_write($peer, $prefix));
+        $this->pump();
+        self::assertSame($deadline, $timer->getDeadline());
+        self::assertFalse($client->shouldClose());
+
+        ++$client->now;
+        self::assertSame(1, socket_write($peer, substr(self::UPGRADE, -1)));
+        $client->read();
+
+        self::assertTrue($client->shouldClose());
+        self::assertFalse($client->hasPendingWrite());
+        self::assertNull($timer->getDeadline());
+    }
+
+    public function testRebindingPreservesTheUpgradeDeadlineAndCancelsTheActivatedOldWake(): void
+    {
+        [$client] = $this->open(false);
+        $oldTimer = $this->timer($client);
+        $deadline = $oldTimer->getDeadline();
+        $oldPortions = $this->manager->portions;
+        $newLoop = new EventLoop();
+        try {
+            $client->now += 2_000;
+            $oldTimer->armAt(0.0);
+            $this->loop->createReadyWork(function () use ($client, $oldTimer, $newLoop): void {
+                self::assertNull($oldTimer->getDeadline(), 'The old native timer has already fired');
+                $client->attachEventLoop($newLoop, static function (): void {});
+            })->markReady();
+            $this->pump();
+
+            self::assertSame($oldPortions, $this->manager->portions);
+            self::assertNotSame($oldTimer, $this->timer($client));
+            self::assertSame($deadline, $this->timer($client)->getDeadline());
+            self::assertFalse($this->loop->hasReadyWork());
+        } finally {
+            $client->detachEventLoop();
+            $newLoop->close();
+        }
+    }
+
+    public function testSplitUpgradeWithAnExactLimitCookiePassesTheTrailingPingToTheFrameParser(): void
+    {
+        [$client, $peer] = $this->open(false);
+        $head = self::upgradeWithCookieLine(8_192) . HttpConstants::HTTP_DELIMITER;
+        $prefix = substr($head, 0, -1);
+        self::assertSame(strlen($prefix), socket_write($peer, $prefix));
+        $this->pump();
+        self::assertSame('', $this->bytes($peer));
+
+        $lastPortion = substr($head, -1) . self::masked(0x89, 'ready');
+        self::assertSame(strlen($lastPortion), socket_write($peer, $lastPortion));
+        $this->pump();
+
+        $response = $this->bytes($peer);
+        self::assertStringStartsWith('HTTP/1.1 101 Switching Protocols', $response);
+        self::assertStringContainsString("\x8a\x05ready", $response);
+        self::assertFalse($client->shouldClose());
+    }
+
+    public function testUpgradeRefusesACookieOneByteOverTheLineLimitBeforeTheLineEnds(): void
+    {
+        [$client, $peer] = $this->open(false);
+        $head = self::upgradeWithCookieLine(8_193);
+        $prefix = substr($head, 0, -1);
+        self::assertSame(strlen($prefix), socket_write($peer, $prefix));
+        $client->read();
+        self::assertFalse($client->hasPendingWrite());
+
+        self::assertSame(1, socket_write($peer, substr($head, -1)));
+        $this->expectException(HandshakeFailedException::class);
+        $this->expectExceptionMessage('Request Header Fields Too Large');
+        try {
+            $client->read();
+        } finally {
+            self::assertFalse($client->hasPendingWrite());
+        }
     }
 
     public function testNativeDueCallbackOnlyCuesOneLatePingAndTheNextSendUsesActualNow(): void
@@ -494,13 +598,13 @@ final class WebSocketClientEventLoopTest extends TestCase
         $exchange = new TlsTestExchange($fixture, $fixture->issueNode('server', $authority),
             $fixture->issueNode('client', $authority), null, $fixture->trustFile($authority));
         $client = new NativeWebSocketTestClient($exchange->sockets['accepting'], $exchange->transports['accepting']);
-        $client->now = intdiv(hrtime(true), 1_000_000);
         $exchange->bindClient('accepting', $client);
         try {
-            self::assertNull($this->timer($client)->getDeadline());
+            $headDeadline = (float) (($client->now + 10_000) / TimeConstants::MS_PER_SECOND);
+            self::assertSame($headDeadline, $this->timer($client)->getDeadline());
             self::assertSame(0, $exchange->loop->registeredCount(), 'TLS owns native buffer events, no raw watch');
             $exchange->handshake();
-            self::assertNull($this->timer($client)->getDeadline());
+            self::assertSame($headDeadline, $this->timer($client)->getDeadline());
             $exchange->transports['dialing']->write(self::UPGRADE);
             $exchange->runUntil(fn(): bool => str_contains($exchange->received['dialing'], 'HTTP/1.1 101'));
             $heard = self::get($this->life($client), 'lastReceivedAtMs');
@@ -521,6 +625,17 @@ final class WebSocketClientEventLoopTest extends TestCase
     }
 
     /**
+     * @param int $lineBytes Byte length of the Cookie line without CRLF
+     * @return string Upgrade request through the Cookie value, ready for the terminating CRLFs
+     */
+    private static function upgradeWithCookieLine(int $lineBytes): string
+    {
+        $cookie = HttpConstants::HEADER_COOKIE . ': report_columns=' . str_repeat('a', 2_800)
+            . '; report_labels=' . str_repeat('b', 2_800) . '; report_filters=';
+        return substr(self::UPGRADE, 0, -strlen(HttpConstants::HTTP_LINE_SEPARATOR)) . str_pad($cookie, $lineBytes, 'c');
+    }
+
+    /**
      * @param bool $upgrade Whether to complete a real HTTP upgrade
      * @return array{NativeWebSocketTestClient, Socket} Accepted client and browser
      */
@@ -531,7 +646,6 @@ final class WebSocketClientEventLoopTest extends TestCase
         socket_set_nonblock($pair[0]);
         socket_set_nonblock($pair[1]);
         $client = new NativeWebSocketTestClient($pair[0]);
-        $client->now = intdiv(hrtime(true), 1_000_000);
         $this->clients[] = $client;
         $this->peers[] = $pair[1];
         $this->server->seed($client);
@@ -679,6 +793,12 @@ final class NativeWebSocketTestClient extends WebSocketClient
 {
     public int $now;
     public int $closes = 0;
+
+    public function __construct(Socket $socket, ?SocketTransportInterface $transport = null)
+    {
+        $this->now = intdiv(hrtime(true), TimeConstants::NS_PER_MILLISECOND);
+        parent::__construct($socket, $transport);
+    }
 
     protected function deliveryNowMs(): int
     {

@@ -78,6 +78,7 @@ use Hilos\Log\LogWriteLevelSubscriber;
 use Hilos\LLM\Routing\LlmProfileCatalogStub;
 use Hilos\LLM\Routing\LlmProfileOverrideSource;
 use Hilos\LLM\Routing\LlmRouter;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Files\HilosFiles;
 use Hilos\Files\Image\ImageFit;
@@ -1878,6 +1879,8 @@ abstract class Hilos implements TruthSourceOwner
 
     /**
      * Reloads the active environment accessor from its current env path.
+     *
+     * @throws EnvException When the new request head timeout cannot be read
      */
     public static function reloadEnv(): void
     {

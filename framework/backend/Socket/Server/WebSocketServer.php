@@ -15,7 +15,9 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\LocalClientSignalBatch;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Files\Upload\UploadMemoryPoolSink;
+use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\ClientInterface;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
@@ -79,6 +81,19 @@ abstract class WebSocketServer extends AbstractServer
     private ?SignalHoldIndex $keyedClients = null;
 
     private ?int $clientSlotTail = null;
+
+    /**
+     * Prepares the timeout before this server is registered or starts accepting Upgrade requests.
+     *
+     * @param string $host Host to bind
+     * @param int $port Port to bind
+     * @throws EnvException When the configured request head timeout is invalid
+     */
+    public function __construct(string $host, int $port)
+    {
+        parent::__construct($host, $port);
+        Hilos::$env?->prepareHttpRequestHeadTimeout();
+    }
 
     /**
      * Called when a new WebSocket client connection is accepted.

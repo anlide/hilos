@@ -853,8 +853,7 @@ final class WebSocketClientDeliveryTest extends TestCase
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         socket_set_nonblock($pair[0]);
         socket_set_nonblock($pair[1]);
-        $client = new CapTestClient($pair[0]);
-        $client->now = $nowMs;
+        $client = new CapTestClient($pair[0], $nowMs);
         $server->seedClient($client);
         $this->servedBrowsers[] = $pair[1];
         $request = "GET /ws HTTP/1.1\r\nHost: localhost:8092\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n"
@@ -1103,7 +1102,10 @@ final class CapTestServer extends WebSocketServer
 /** Real client through a real handshake, so its liveness runs; only its clock and peer address are the test's. */
 final class CapTestClient extends WebSocketClient
 {
-    public int $now = 0;
+    public function __construct(Socket $socket, public int $now)
+    {
+        parent::__construct($socket);
+    }
 
     /** @return int Bytes the outbound cap is held against */
     public function outboundBytes(): int

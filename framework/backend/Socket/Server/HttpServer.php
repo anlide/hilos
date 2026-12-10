@@ -9,6 +9,7 @@ use Hilos\Core\Daemon\AbandonedCommandSink;
 use Hilos\Core\Daemon\LocalRequestSource;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
 use Hilos\Socket\Client\HttpClient;
 use Hilos\Socket\Client\Interface\HttpClientInterface;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
@@ -34,6 +35,19 @@ class HttpServer extends AbstractServer
 
     /** @var ?AbandonedCommandSink Master seam told of a request nobody waits on any more, wired at registration */
     private ?AbandonedCommandSink $abandonedCommandSink = null;
+
+    /**
+     * Prepares the timeout before this server is registered or starts accepting requests.
+     *
+     * @param string $host Host to bind
+     * @param int $port Port to bind
+     * @throws EnvException When the configured request head timeout is invalid
+     */
+    public function __construct(string $host, int $port)
+    {
+        parent::__construct($host, $port);
+        Hilos::$env?->prepareHttpRequestHeadTimeout();
+    }
 
     /**
      * Called when a new HTTP client connection is accepted.

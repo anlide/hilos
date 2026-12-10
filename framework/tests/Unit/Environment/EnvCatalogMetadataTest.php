@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Environment;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\EnvCatalogStub;
 use PHPUnit\Framework\TestCase;
 
@@ -53,5 +55,15 @@ final class EnvCatalogMetadataTest extends TestCase
 
         $this->assertSame($expectedSensitive, $sensitive);
         $this->assertSame($expectedPerNode, $perNode);
+    }
+
+    public function testTheSharedRequestHeadTimeoutHasAPositiveIntegerBudget(): void
+    {
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name;
+        $entry = EnvCatalogStub::getCatalog()[$key];
+
+        self::assertSame(EnvCatalogConstants::TYPE_INTEGER, $entry[EnvCatalogConstants::CATALOG_ENTRY_TYPE]);
+        self::assertSame(10_000, $entry[EnvCatalogConstants::CATALOG_ENTRY_DEFAULT_VALUE]);
+        self::assertSame(1, $entry[EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE]);
     }
 }

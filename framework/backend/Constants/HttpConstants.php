@@ -74,6 +74,9 @@ final class HttpConstants
     /** @var int HTTP status code for a request body larger than the server accepts */
     public const int HTTP_PAYLOAD_TOO_LARGE = 413;
 
+    /** @var int HTTP status code for a request head larger than the server accepts */
+    public const int HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE = 431;
+
     /** @var int HTTP status code for internal server error */
     public const int HTTP_INTERNAL_ERROR = 500;
 
@@ -101,6 +104,7 @@ final class HttpConstants
         self::HTTP_GONE => 'Gone',
         self::HTTP_LENGTH_REQUIRED => 'Length Required',
         self::HTTP_PAYLOAD_TOO_LARGE => 'Payload Too Large',
+        self::HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE => 'Request Header Fields Too Large',
         self::HTTP_INTERNAL_ERROR => 'Internal Server Error',
         self::HTTP_SERVICE_UNAVAILABLE => 'Service Unavailable',
     ];
@@ -188,6 +192,15 @@ final class HttpConstants
 
     /** @var string HTTP header Sec-WebSocket-Version */
     public const string HEADER_SEC_WEBSOCKET_VERSION = 'Sec-WebSocket-Version';
+
+    /** Maximum request head bytes, including the terminating blank line. */
+    public const int MAX_REQUEST_HEAD_BYTES = 32_768;
+
+    /** Maximum bytes of a request line or field line, excluding CRLF. */
+    public const int MAX_REQUEST_HEAD_LINE_BYTES = 8_192;
+
+    /** Maximum raw field lines, including repeated field names. */
+    public const int MAX_REQUEST_HEADER_FIELDS = 100;
 
     /** @var string HTTP request/response delimiter */
     public const string HTTP_DELIMITER = "\r\n\r\n";

@@ -453,9 +453,10 @@ final class WebSocketLivenessTest extends TestCase
     {
         [$client, $browser] = $this->open();
         $this->writeFromBrowser($browser, "GET /ws HTTP/1.1\r\nHost: localhost\r\n");
-        self::assertSame('', $this->rawTickAt($client, $browser, 40000));
-        self::assertSame('', $this->rawTickAt($client, $browser, 600000));
+        self::assertSame('', $this->rawTickAt($client, $browser, 9999));
         self::assertSame([$client], $this->server->heldClients());
+        self::assertSame('', $this->rawTickAt($client, $browser, 10000));
+        self::assertSame([], $this->server->heldClients());
 
         [$closing, $closingBrowser] = $this->handshaken();
         self::assertSame([], $this->tickAt($closing, $closingBrowser, 10000));

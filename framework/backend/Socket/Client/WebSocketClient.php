@@ -58,6 +58,7 @@ use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
 use Hilos\Runtime\View\Item\HilosSessionRotation;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
+use Hilos\Socket\Http\RequestHeadScanner;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
@@ -232,6 +233,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** @var bool Whether WebSocket handshake is completed */
     protected bool $handshakeCompleted = false;
 
+    /** Scan progress for the HTTP upgrade until its head is consumed. */
+    private ?RequestHeadScanner $requestHead = null;
+
     /**
      * @var ?ConnectionDropper Master seam closing OTHER connections, wired in by the server
      * when this client is accepted; null in a socketless probe and in any host that never
@@ -348,7 +352,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     private ?WebSocketLiveness $liveness = null;
 
-    /** One native wait for this connection's delivery and liveness, private to its process. */
+    /** Absolute monotonic milliseconds while receiving the upgrade head. */
+    private ?float $requestHeadDeadlineMs = null;
+
+    /** One native wait for this connection's upgrade, delivery and liveness. */
     private ?EventLoopTimer $socketWorkTimer = null;
 
     /** Invalidates escaped callbacks when this exact object leaves or changes its loop binding. */
@@ -392,16 +399,18 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     private ?UploadMemoryInput $uploadMemoryInput = null;
 
     /**
-     * Create browser socket with read and outbound write buffer limits from env.
+     * Start the upgrade head's budget at acceptance and apply the configured socket buffer limits.
      *
      * @param resource|object $socket Client socket resource or Socket object
      * @param ?SocketTransportInterface $transport Transport over that socket, the bare one when null
-     * @throws EnvException When socket buffer env values are missing or invalid
+     * @throws EnvException When socket buffer limits or the upgrade head timeout are missing or invalid
      */
     public function __construct($socket, ?SocketTransportInterface $transport = null)
     {
+        $acceptedAtMs = $this->deliveryNowMs();
         parent::__construct($socket, $transport);
         $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
+        $this->requestHeadDeadlineMs = $acceptedAtMs + Hilos::$env[EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS]->int();
     }
 
     /**
@@ -445,6 +454,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** Cancels protocol waiting before cueing the ordinary terminal client portion. */
     public function markShouldClose(): void
     {
+        $this->requestHeadDeadlineMs = null;
         ++$this->socketWorkGeneration;
         $this->socketWorkTimer?->close();
         $this->socketWorkTimer = null;
@@ -469,6 +479,29 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             throw new LogicException('Cannot replace a WebSocket upload ledger owner');
         }
         $this->uploadMemoryPoolSink = $sink;
+    }
+
+    /**
+     * Inspect incoming upgrade head bytes before appending. The handshake handles any refusal.
+     *
+     * @param string $bytes Application bytes received in this portion
+     */
+    protected function appendReadBytes(string $bytes): void
+    {
+        if (!$this->handshakeCompleted) {
+            if ($this->isRequestHeadExpired($this->deliveryNowMs())) {
+                $this->markShouldClose();
+                return;
+            }
+
+            $head = $this->requestHead ??= new RequestHeadScanner();
+            $head->scan($this->readBuffer, $bytes);
+            if ($head->tooLarge) {
+                return;
+            }
+        }
+
+        parent::appendReadBytes($bytes);
     }
 
     /**
@@ -626,15 +659,30 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      */
     private function handleHandshake(): void
     {
-        // Check if we have complete HTTP request
-        if (!str_contains($this->readBuffer, HttpConstants::HTTP_DELIMITER)) {
-            return; // Incomplete request
+        if ($this->shouldClose) {
+            return;
         }
 
-        $delimiterPos = strpos($this->readBuffer, HttpConstants::HTTP_DELIMITER);
-        $delimiterLen = strlen(HttpConstants::HTTP_DELIMITER);
-        $request = substr($this->readBuffer, 0, $delimiterPos + $delimiterLen);
-        $this->readBuffer = substr($this->readBuffer, strlen($request));
+        $head = $this->requestHead ??= new RequestHeadScanner();
+        $head->scan($this->readBuffer);
+        if ($this->isRequestHeadExpired($this->deliveryNowMs())) {
+            $this->markShouldClose();
+            return;
+        }
+        if ($head->tooLarge) {
+            $this->readBuffer = '';
+            throw new HandshakeFailedException(HttpConstants::HTTP_STATUS_TEXTS[HttpConstants::HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE]);
+        }
+        $end = $head->endOffset;
+        if ($end === null) {
+            return;
+        }
+
+        $this->requestHeadDeadlineMs = null;
+        $this->socketWorkTimer?->armAt(null);
+        $request = substr($this->readBuffer, 0, $end);
+        $this->readBuffer = substr($this->readBuffer, $end);
+        $this->requestHead = null;
 
         // Read before anything of this handshake is minted, announced or written: spans that
         // cannot hold refuse the connection here, rather than leave it unchecked or fail each tick.
@@ -952,6 +1000,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     public function close(): void
     {
         $this->detachEventLoop();
+        $this->requestHeadDeadlineMs = null;
         $this->forceDeliveryDrain = false;
         if ($this->terminalCloseFrame !== null) {
             $this->writeBuffer = '';
@@ -1006,10 +1055,19 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->rearmSocketWork();
     }
 
-    /** @return int Monotonic milliseconds of the delivery and liveness clocks; overridable for deterministic transport tests */
+    /** @return int Monotonic milliseconds, available at construction and overridable for deterministic transport tests */
     protected function deliveryNowMs(): int
     {
         return intdiv(hrtime(true), self::NANOSECONDS_PER_MILLISECOND);
+    }
+
+    /**
+     * @param int $nowMs Current monotonic milliseconds
+     * @return bool Whether input for the upgrade head is already out of time
+     */
+    private function isRequestHeadExpired(int $nowMs): bool
+    {
+        return $this->requestHeadDeadlineMs !== null && $nowMs >= $this->requestHeadDeadlineMs;
     }
 
     /**
@@ -1047,9 +1105,12 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             $this->markReady();
             $deliveryAt = null;
         }
-        $livenessAt = $this->terminalCloseFrame === null ? $this->liveness?->nextDueAt($nowMs) : $this->liveness?->closeDueAt();
-        $deadline = $deliveryAt === null ? $livenessAt
-            : ($livenessAt === null ? $deliveryAt : min($deliveryAt, $livenessAt));
+        $protocolAt = $this->terminalCloseFrame === null ? $this->liveness?->nextDueAt($nowMs) : $this->liveness?->closeDueAt();
+        if (!$this->handshakeCompleted && $this->requestHeadDeadlineMs !== null) {
+            $protocolAt = $this->requestHeadDeadlineMs;
+        }
+        $deadline = $deliveryAt === null ? $protocolAt
+            : ($protocolAt === null ? $deliveryAt : min($deliveryAt, $protocolAt));
         if ($this->terminalCloseFrame === null && $this->remotePageHandoffAt !== null) {
             $deadline = $deadline === null ? $this->remotePageHandoffAt : min($deadline, $this->remotePageHandoffAt);
         }
@@ -3160,6 +3221,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 return;
             }
             $nowMs = $this->deliveryNowMs();
+            if (!$this->handshakeCompleted && $this->isRequestHeadExpired($nowMs)) {
+                $this->markShouldClose();
+                return;
+            }
             if ($this->terminalCloseFrame === null) {
                 $this->expireDuePageHandoff();
             }

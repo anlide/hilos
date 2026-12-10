@@ -218,6 +218,60 @@ final class EnvAccessorTest extends TestCase
         $this->assertSame('first', $env->resolutionFor(self::STRING_KEY)->value);
     }
 
+    public function testInitAndReloadCaptureTheExampleBeforeTheFirstRead(): void
+    {
+        $root = $this->envRootWith([]);
+        $env = $this->env([
+            self::STRING_KEY => $this->entry(EnvCatalogConstants::TYPE_STRING, 'fallback'),
+        ]);
+        $env->init($root);
+
+        file_put_contents($root . '/.env.example', self::STRING_KEY . "=first\n");
+        $this->assertSame('fallback', $env[self::STRING_KEY]->string());
+
+        $env->reload();
+        file_put_contents($root . '/.env.example', self::STRING_KEY . "=second\n");
+        $this->assertSame('first', $env[self::STRING_KEY]->string());
+        $this->assertSame('second', $env->resolutionOnDisk(self::STRING_KEY, $env->readFilesFromDisk())->value);
+        $this->assertSame('first', $env[self::STRING_KEY]->string());
+
+        $env->clearCache();
+        $this->assertSame('second', $env[self::STRING_KEY]->string());
+    }
+
+    public function testPreparedHeadTimeoutKeepsItsSourceUntilTheActiveFileIsReloaded(): void
+    {
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS;
+        $root = $this->envRootWith([
+            '.env' => $key->name . '=3000',
+            '.env.example' => $key->name . '=4000',
+            'active.env' => $key->name . '=2000',
+        ]);
+        $original = getenv($key->name);
+        putenv($key->name);
+
+        try {
+            $env = new EnvAccessor();
+            $env->init($root);
+            $env->load($root . '/active.env');
+            $env->prepareHttpRequestHeadTimeout();
+            self::assertSame(2_000, $env[$key]->int());
+            self::assertSame('2000', $env->resolutionFor($key)->value);
+            self::assertSame(EnvSource::ENV_FILE, $env->resolutionFor($key)->source);
+
+            unlink($root . '/active.env');
+            $env->clearCache();
+            self::assertSame(2_000, $env[$key]->int());
+            self::assertSame('4000', $env->resolutionOnDisk($key, $env->readFilesFromDisk())->value);
+
+            $env->reload();
+            self::assertSame(4_000, $env[$key]->int());
+            self::assertSame(EnvSource::EXAMPLE, $env->resolutionFor($key)->source);
+        } finally {
+            putenv($original === false ? $key->name : $key->name . '=' . $original);
+        }
+    }
+
     public function testInvalidCatalogDefaultCannotBeReportedAsAPresentValue(): void
     {
         foreach ([null, []] as $default) {

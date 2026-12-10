@@ -310,7 +310,7 @@ final class ClusterContextTest extends TestCase
         );
     }
 
-    public function testInvalidRoleReloadPreparesTheClusterModeFallback(): void
+    public function testInvalidRoleReloadKeepsTheAcceptedClusterMode(): void
     {
         foreach ([EnvConstants::CLUSTER_ENABLED, EnvConstants::CLUSTER_NODE_ID, EnvConstants::CLUSTER_NODE_ROLE] as $key) {
             putenv($key->name);
@@ -336,8 +336,18 @@ final class ClusterContextTest extends TestCase
                 $this->assertStringContainsString("Invalid cluster node role 'mastre'", $exception->getMessage());
             }
 
+            $this->assertTrue($context->isEnabled());
+            $this->assertSame(
+                'false',
+                Hilos::$env->resolutionOnDisk(EnvConstants::CLUSTER_ENABLED, Hilos::$env->readFilesFromDisk())->value,
+            );
+
             file_put_contents($examplePath, "CLUSTER_ENABLED=true\n");
-            $this->assertFalse($context->isEnabled());
+            $this->assertTrue($context->isEnabled());
+            $this->assertSame(
+                'true',
+                Hilos::$env->resolutionOnDisk(EnvConstants::CLUSTER_ENABLED, Hilos::$env->readFilesFromDisk())->value,
+            );
         } finally {
             foreach ([$envPath, $examplePath] as $path) {
                 if (is_file($path)) {

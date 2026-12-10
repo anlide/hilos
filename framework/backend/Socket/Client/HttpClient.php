@@ -4,13 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Client;
 
-use Hilos\Core\EventLoop\Exception\EventLoopException;
+use Closure;
 use Hilos\API\Router\HttpRouter;
 use Hilos\API\Router\ParkedHttpRequest;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\EventLoop\EventLoopTimer;
+use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Http\RequestQueryParams;
@@ -21,12 +24,15 @@ use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\Client\Interface\HttpClientInterface;
+use Hilos\Socket\Exception\SocketTlsHandshakeException;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
+use Hilos\Socket\Http\RequestHeadScanner;
 use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\SocketException;
 use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Utils\Helpers\HttpHeaderHelper;
 use Hilos\Utils\Logger;
+use Random\RandomException;
 
 /**
  * HttpClient - Represents a single HTTP client connection.
@@ -60,6 +66,9 @@ class HttpClient extends AbstractClient implements HttpClientInterface
      */
     private const int MAX_REQUEST_BODY_BYTES = 1048576;
 
+    /** Largest input suffix held behind a parked request or a response still being written. */
+    private const int MAX_RETAINED_INPUT_BYTES = HttpConstants::MAX_REQUEST_HEAD_BYTES + self::MAX_REQUEST_BODY_BYTES;
+
     /** @var ?HttpRouter Router for handling requests */
     private ?HttpRouter $router = null;
 
@@ -75,20 +84,76 @@ class HttpClient extends AbstractClient implements HttpClientInterface
     /** @var bool Whether the parked request's response may keep the connection open */
     private bool $parkedPersistent = false;
 
+    /** Whether a keep-alive response must be followed by a refusal once it drains. */
+    private bool $retainedInputRefusalPending = false;
+
+    /** Scan progress for the current request, or null before a new request starts. */
+    private ?RequestHeadScanner $requestHead = null;
+
+    /** Validated body length once the head is complete, including zero for a request without a body. */
+    private ?int $requestBodyLength = null;
+
+    private readonly int $requestHeadTimeoutMs;
+
+    /** Absolute monotonic milliseconds while receiving a head. */
+    private ?float $requestHeadDeadlineMs = null;
+
+    /** Native wake bound to the current loop, released before detaching the socket. */
+    private ?EventLoopTimer $requestHeadTimer = null;
+
     /**
-     * Create HTTP client with socket and load keep-alive policy from env.
+     * Start the first request head's budget when the accepted client is created.
      *
      * @param resource|object $socket Client socket resource or Socket object
      * @param ?SocketTransportInterface $transport Transport over that socket, the bare one when null
      * @param ?HttpServer $server Owning server that holds a parked request, null when none does
-     * @throws EnvException When socket buffer or keep-alive env values are missing or invalid
+     * @throws EnvException When socket buffer, keep-alive policy or head timeout is missing or invalid
      */
     public function __construct($socket, ?SocketTransportInterface $transport = null, ?HttpServer $server = null)
     {
+        $acceptedAtMs = $this->requestHeadNowMs();
         parent::__construct($socket, $transport);
 
+        $this->requestHeadTimeoutMs = Hilos::$env[EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS]->int();
+        $this->requestHeadDeadlineMs = $acceptedAtMs + $this->requestHeadTimeoutMs;
         $this->serverAllowsPersistentConnections = Hilos::$env[EnvConstants::HTTP_STATUS_KEEP_ALIVE]->bool();
         $this->server = $server;
+    }
+
+    /**
+     * Binds the wake without moving the absolute request head deadline.
+     *
+     * @param EventLoop $loop Owning master's loop
+     * @param Closure(): void $wake One bounded, guarded client portion
+     * @throws SocketTlsHandshakeException When a live TLS session is rebound to another native base
+     * @throws EventLoopException When the head deadline cannot bind to the native loop
+     */
+    public function attachEventLoop(EventLoop $loop, Closure $wake): void
+    {
+        parent::attachEventLoop($loop, $wake);
+        if ($this->socket === null || $this->shouldClose) {
+            return;
+        }
+
+        $this->requestHeadTimer = $loop->createTimer($this->markReady(...));
+        $this->armRequestHeadTimer();
+    }
+
+    /** Cancels the native wake and any queued callback while preserving the original deadline. */
+    public function detachEventLoop(): void
+    {
+        $this->requestHeadTimer?->close();
+        $this->requestHeadTimer = null;
+        parent::detachEventLoop();
+    }
+
+    /** Releases the request head wait before cueing the terminal client portion. */
+    public function markShouldClose(): void
+    {
+        $this->requestHeadDeadlineMs = null;
+        $this->requestHeadTimer?->close();
+        $this->requestHeadTimer = null;
+        parent::markShouldClose();
     }
 
     /**
@@ -102,6 +167,59 @@ class HttpClient extends AbstractClient implements HttpClientInterface
     }
 
     /**
+     * Settles the request head deadline on every read portion, even when the wake has no input.
+     *
+     * @throws SocketException When the socket read fails
+     * @throws SocketTlsHandshakeException When the transport refuses its peer
+     * @throws HilosException When buffered input cannot be handled
+     * @throws RandomException When the secure random source refuses a handshake secret
+     * @throws EventLoopException When an early native wake cannot be rearmed
+     */
+    public function read(): void
+    {
+        $this->checkRequestHeadDeadline();
+        parent::read();
+    }
+
+    /**
+     * Settles the request head deadline for callers driving this client by ticks.
+     *
+     * @throws EventLoopException When an early native wake cannot be rearmed
+     */
+    public function onTick(): void
+    {
+        $this->checkRequestHeadDeadline();
+    }
+
+    /**
+     * Check new bytes against the active request head or the limit on input waiting behind a response.
+     *
+     * @param string $bytes Application bytes received in this portion
+     */
+    protected function appendReadBytes(string $bytes): void
+    {
+        if ($this->canReadRequest()) {
+            if ($this->isRequestHeadExpired()) {
+                $this->markShouldClose();
+                return;
+            }
+
+            $head = $this->requestHead ??= new RequestHeadScanner();
+            $head->scan($this->readBuffer, $bytes);
+            if ($head->tooLarge) {
+                return;
+            }
+        } else {
+            $this->checkRetainedInputLimit(strlen($bytes));
+            if ($this->retainedInputRefusalPending) {
+                return;
+            }
+        }
+
+        parent::appendReadBytes($bytes);
+    }
+
+    /**
      * Parse one complete HTTP request when outbound data is fully sent.
      *
      * Nothing is parsed while a request is parked: its answer has to leave first, and a request
@@ -110,52 +228,134 @@ class HttpClient extends AbstractClient implements HttpClientInterface
      * @throws SocketException When outbound write fails during request handling
      * @throws InvalidFormatException When the request query string carries a non-string value
      * @throws InvalidArgumentException When a parked request's signal cannot be named
+     * @throws EventLoopException When the request head timer cannot be updated
      * @throws HilosException When a pipelined follow-up request refuses to become a response
      */
     protected function processReadBuffer(): void
     {
-        if ($this->shouldClose || $this->closeWhenOutputDrained || $this->writeBuffer !== '' || $this->parked !== null) {
+        if (!$this->canReadRequest()) {
             return;
         }
 
-        $pos = strpos($this->readBuffer, HttpConstants::HTTP_DELIMITER);
-        if ($pos === false) {
+        $head = $this->requestHead ??= new RequestHeadScanner();
+        $head->scan($this->readBuffer);
+        if ($this->isRequestHeadExpired()) {
+            $this->markShouldClose();
             return;
         }
-        $end = $pos + strlen(HttpConstants::HTTP_DELIMITER);
+
+        $end = $head->endOffset;
+        if ($end === null && !$head->tooLarge) {
+            return;
+        }
+
+        if ($this->requestHeadDeadlineMs !== null) {
+            $this->requestHeadDeadlineMs = null;
+            $this->armRequestHeadTimer();
+        }
+        if ($head->tooLarge) {
+            $this->refuseRequest(HttpConstants::HTTP_REQUEST_HEADER_FIELDS_TOO_LARGE);
+            return;
+        }
+
+        $this->requestBodyLength ??= $this->readDeclaredBodyLength(substr($this->readBuffer, 0, $end));
+        if ($this->requestBodyLength === null || strlen($this->readBuffer) < $end + $this->requestBodyLength) {
+            return;
+        }
+
         $rawHeaders = substr($this->readBuffer, 0, $end);
+        $body = substr($this->readBuffer, $end, $this->requestBodyLength);
+        $this->readBuffer = substr($this->readBuffer, $end + $this->requestBodyLength);
+        $this->requestHead = null;
+        $this->requestBodyLength = null;
+        // One response per portion: its drain schedules the next request without recursion.
+        $this->processSingleHttpRequest($rawHeaders, $body);
+    }
+
+    /** @return bool Whether the request at the front of the buffer can proceed */
+    private function canReadRequest(): bool
+    {
+        return !$this->shouldClose && !$this->closeWhenOutputDrained && $this->writeBuffer === '' && $this->parked === null;
+    }
+
+    /** @return int Monotonic milliseconds, overridable for deterministic connection tests */
+    protected function requestHeadNowMs(): int
+    {
+        return intdiv(hrtime(true), TimeConstants::NS_PER_MILLISECOND);
+    }
+
+    /** @return bool Whether input for the active head is already out of time */
+    private function isRequestHeadExpired(): bool
+    {
+        return $this->requestHeadDeadlineMs !== null && $this->requestHeadNowMs() >= $this->requestHeadDeadlineMs;
+    }
+
+    /** @throws EventLoopException When an early native wake cannot be rearmed */
+    private function checkRequestHeadDeadline(): void
+    {
+        if ($this->isRequestHeadExpired()) {
+            $this->markShouldClose();
+        } elseif ($this->requestHeadDeadlineMs !== null && $this->requestHeadTimer?->getDeadline() === null) {
+            $this->armRequestHeadTimer();
+        }
+    }
+
+    /** @throws EventLoopException When the native head deadline cannot be armed */
+    private function armRequestHeadTimer(): void
+    {
+        $this->requestHeadTimer?->armAt(
+            $this->requestHeadDeadlineMs === null ? null : $this->requestHeadDeadlineMs / TimeConstants::MS_PER_SECOND,
+        );
+    }
+
+    /**
+     * Drop an over-limit suffix and stop accepting parser input while the first response finishes.
+     * The server continues to hold any parked request until its reply or the client's departure.
+     *
+     * @param int $incomingBytes Bytes in the current portion that have yet to be appended
+     */
+    private function checkRetainedInputLimit(int $incomingBytes = 0): void
+    {
+        if (strlen($this->readBuffer) + $incomingBytes <= self::MAX_RETAINED_INPUT_BYTES) {
+            return;
+        }
+
+        $this->readBuffer = '';
+        $this->retainedInputRefusalPending = true;
+        $this->stopReading();
+    }
+
+    /**
+     * @param string $rawHeaders Complete accepted head including the blank line
+     * @return ?int Body length, or null after sending a refusal
+     * @throws SocketException When outbound write fails while sending the refusal
+     * @throws HilosException When the client fails to send the refusal
+     */
+    private function readDeclaredBodyLength(string $rawHeaders): ?int
+    {
         $headers = $this->parseHeaders(explode(HttpConstants::HTTP_LINE_SEPARATOR, $rawHeaders));
 
         // A chunked body has no length to wait for, and staying silent on it would leave
         // the sender hanging until its own timeout.
         if (HttpHeaderHelper::get($headers, HttpConstants::HEADER_TRANSFER_ENCODING) !== null) {
             $this->refuseRequest(HttpConstants::HTTP_LENGTH_REQUIRED);
-            return;
+            return null;
         }
 
         $declaredLength = HttpHeaderHelper::get($headers, HttpConstants::HEADER_CONTENT_LENGTH);
         if ($declaredLength !== null && !ctype_digit($declaredLength)) {
             $this->refuseRequest(HttpConstants::HTTP_BAD_REQUEST);
-            return;
+            return null;
         }
 
         // A length too long for an integer saturates to PHP_INT_MAX and is refused as too large.
         $bodyLength = $declaredLength === null ? 0 : (int)$declaredLength;
         if ($bodyLength > self::MAX_REQUEST_BODY_BYTES) {
             $this->refuseRequest(HttpConstants::HTTP_PAYLOAD_TOO_LARGE);
-            return;
+            return null;
         }
 
-        // The body has not arrived whole: the buffer stays as it is until the next read.
-        // Cutting here would hand the route a short body and read its rest as the next request.
-        if (strlen($this->readBuffer) < $end + $bodyLength) {
-            return;
-        }
-
-        $body = substr($this->readBuffer, $end, $bodyLength);
-        $this->readBuffer = substr($this->readBuffer, $end + $bodyLength);
-        // One response per portion: its drain schedules the next request without recursion.
-        $this->processSingleHttpRequest($rawHeaders, $body);
+        return $bodyLength;
     }
 
     /**
@@ -209,6 +409,7 @@ class HttpClient extends AbstractClient implements HttpClientInterface
         $request = $parked->request;
         $this->parked = $parked;
         $this->parkedPersistent = $persistent;
+        $this->checkRetainedInputLimit();
         $this->server?->hold($request->correlationId, $this);
         Hilos::$sr->queueSignal(
             signalSource: $this->server?->heldRequestSource($request->correlationId) ?? new SignalSource(SignalSource::DAEMON),
@@ -267,14 +468,11 @@ class HttpClient extends AbstractClient implements HttpClientInterface
 
         $this->queueWrite($this->buildResponse($response), replace: true);
         $this->closeWhenOutputDrained = !$persistent;
+        $this->checkRetainedInputLimit();
     }
 
     /**
-     * Answer a request that cannot be read any further, and close the connection once the answer is sent.
-     *
-     * The refusal is built here rather than by the router: no route is chosen yet, and the bytes
-     * after the headers can no longer be told apart from the next request, so they are dropped
-     * instead of being kept in memory.
+     * Answer an unreadable request immediately when no earlier response is pending.
      *
      * @param int $status HTTP status of the refusal
      * @throws SocketException When outbound write fails while sending the refusal
@@ -282,8 +480,21 @@ class HttpClient extends AbstractClient implements HttpClientInterface
      */
     private function refuseRequest(int $status): void
     {
+        $this->queueRefusal($status);
+        $this->write();
+    }
+
+    /**
+     * Queue an unrouted refusal with connection close. The outbound buffer must be empty.
+     *
+     * @param int $status HTTP status of the refusal
+     */
+    private function queueRefusal(int $status): void
+    {
         $this->router?->traffic()->recordUnrouted($status, 0, time());
         $this->readBuffer = '';
+        $this->requestHead = null;
+        $this->requestBodyLength = null;
         $this->queueWrite($this->buildResponse([
             HttpConstants::RESPONSE_KEY_STATUS => $status,
             HttpConstants::RESPONSE_KEY_HEADERS => [
@@ -293,7 +504,6 @@ class HttpClient extends AbstractClient implements HttpClientInterface
             HttpConstants::RESPONSE_KEY_BODY => json_encode(['error' => HttpConstants::HTTP_STATUS_TEXTS[$status]]),
         ]), replace: true);
         $this->closeWhenOutputDrained = true;
-        $this->write();
     }
 
     /**
@@ -396,19 +606,30 @@ class HttpClient extends AbstractClient implements HttpClientInterface
     }
 
     /**
-     * A full response drain releases the next request for a later owner portion.
+     * A keep-alive response drain releases the next request or queues its pending refusal.
+     *
+     * @throws EventLoopException When the next request head deadline cannot be armed
      */
     protected function onAfterOutboundDrained(): void
     {
-        $this->continueReadBuffer();
-    }
+        if ($this->retainedInputRefusalPending) {
+            $this->retainedInputRefusalPending = false;
+            $this->queueRefusal(HttpConstants::HTTP_PAYLOAD_TOO_LARGE);
+            return;
+        }
 
-    /**
-     * Periodic tick hook; HTTP clients have no timeout or heartbeat work.
-     */
-    public function onTick(): void
-    {
-        // No periodic operations needed for HTTP clients
+        $drainedAtMs = $this->requestHeadNowMs();
+        if ($this->hasBufferedInput()) {
+            $head = $this->requestHead ??= new RequestHeadScanner();
+            $head->scan($this->readBuffer);
+            if ($head->endOffset !== null || $head->tooLarge) {
+                $this->continueReadBuffer();
+                return;
+            }
+        }
+
+        $this->requestHeadDeadlineMs = $drainedAtMs + $this->requestHeadTimeoutMs;
+        $this->armRequestHeadTimer();
     }
 
     /**
@@ -423,6 +644,8 @@ class HttpClient extends AbstractClient implements HttpClientInterface
      */
     protected function onClose(): void
     {
+        $this->requestHeadDeadlineMs = null;
+        $this->retainedInputRefusalPending = false;
         $parked = $this->parked;
         if ($parked === null) {
             return;

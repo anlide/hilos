@@ -7,6 +7,7 @@ namespace Hilos\Core\Daemon;
 use ErrorException;
 use Hilos\Constants\ErrorConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Utils\Logger;
@@ -56,7 +57,7 @@ abstract class BaseManager
      * Registers process signal handlers for graceful stop and restart.
      *
      * SIGTERM and SIGINT request shutdown. SIGHUP reloads environment
-     * configuration and requests restart.
+     * configuration and requests restart if reload succeeds.
      *
      * @throws HilosException When a concrete manager cannot install its process receiver
      */
@@ -210,15 +211,19 @@ abstract class BaseManager
     /**
      * Handles SIGHUP by reloading environment configuration and exiting.
      *
-     * The concrete manager receives the restart-signal hook after the exit flag
-     * is set.
+     * A refused reload leaves the manager running. After a successful reload the
+     * concrete manager receives the restart-signal hook with the exit flag set.
      */
     public function handleRestart(): void
     {
         Logger::info($this->getManagerName() . " received restart signal");
 
-        // Reload environment configuration
-        Hilos::reloadEnv();
+        try {
+            Hilos::reloadEnv();
+        } catch (EnvException $error) {
+            $this->logError($this->getManagerName() . ' refused environment reload: ' . $error->getMessage());
+            return;
+        }
 
         $this->shouldExit = true;
         $this->onRestartSignal();

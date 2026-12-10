@@ -43,7 +43,9 @@ use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\RtState;
+use Hilos\Socket\Server\HttpServer;
 use Hilos\Socket\Server\ServerInterface;
+use Hilos\Utils\LogLevel;
 use Hilos\Utils\Logger;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
@@ -136,6 +138,41 @@ final class DaemonManagerWakeupTest extends TestCase
         $this->assertTrue($this->manager->exiting());
         $this->assertSame(DaemonDeparture::Stopped, $this->manager->departure());
         $this->assertSame(1, $this->manager->hooks);
+    }
+
+    public function testInvalidHeadTimeoutRefusesSighupAndTheCorrectionRunsTheRestartHook(): void
+    {
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS;
+        $original = getenv($key->name);
+        $writeLevel = Logger::writeLevel();
+        Logger::setWriteLevel(LogLevel::Error);
+        putenv($key->name . '=2000');
+        try {
+            new HttpServer('127.0.0.1', 0);
+            $this->manager->installControls();
+            putenv($key->name . '=incorrect');
+
+            self::assertTrue(posix_kill(getmypid(), SIGHUP));
+            $this->loop->runOnce();
+            $this->guard();
+
+            self::assertFalse($this->manager->exiting());
+            self::assertSame([], $this->manager->controls);
+            self::assertStringContainsString($key->name, file_get_contents($this->log));
+            self::assertSame(2_000, Hilos::$env[$key]->int());
+
+            putenv($key->name . '=3000');
+            self::assertTrue(posix_kill(getmypid(), SIGHUP));
+            $this->loop->runOnce();
+            $this->guard();
+
+            self::assertTrue($this->manager->exiting());
+            self::assertSame(['restart'], $this->manager->controls);
+            self::assertSame(3_000, Hilos::$env[$key]->int());
+        } finally {
+            Logger::setWriteLevel($writeLevel);
+            putenv($original === false ? $key->name : $key->name . '=' . $original);
+        }
     }
 
     public function testControlRetirementPreservesTheWorkerChildReceiver(): void

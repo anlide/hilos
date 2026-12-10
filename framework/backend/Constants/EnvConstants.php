@@ -30,6 +30,9 @@ enum EnvConstants
     /** @var string HTTP status server: allow persistent connections (keep-alive); true|false */
     case HTTP_STATUS_KEEP_ALIVE;
 
+    /** @var string HTTP request and WebSocket upgrade head timeout in milliseconds; positive integer, default 10000 */
+    case HTTP_REQUEST_HEAD_TIMEOUT_MS;
+
     /** @var string Public Status polling interval in seconds; positive integer, default 30 */
     case STATUS_POLL_INTERVAL_SECONDS;
 

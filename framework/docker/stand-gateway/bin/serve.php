@@ -47,6 +47,7 @@ spl_autoload_register(static function (string $class): void {
 // Env without a database or a topology: the client and the router read their buffer size,
 // keep-alive policy and session cookie name, and every one of them has a catalog default.
 Hilos::initEnv(dirname(__DIR__));
+Hilos::$env->prepareHttpRequestHeadTimeout();
 
 $loop = new EventLoop();
 $server = new StandGatewayTlsServer(LISTEN_HOST, LISTEN_PORT, CERTIFICATE_FILE);

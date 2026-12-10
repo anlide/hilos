@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Environment;
 
 use ArrayAccess;
+use Closure;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
@@ -16,6 +17,8 @@ use Hilos\Environment\Exception\EnvNotInCatalogException;
 use Hilos\Environment\Exception\MissingEnvironmentVariableException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
+use Hilos\HilosException;
+use Throwable;
 
 /**
  * Catalog-backed environment accessor: Hilos::$env[$key] hands back the typed reader that
@@ -41,6 +44,9 @@ class EnvAccessor implements ArrayAccess
 
     /** @var ?array<string, string> Loaded .env.example cache */
     private ?array $exampleCache = null;
+
+    /** Validated request head timeout of the accepting process. */
+    private ?HttpRequestHeadTimeout $httpRequestHeadTimeout = null;
 
     private ?string $rootPath = null;
 
@@ -138,7 +144,8 @@ class EnvAccessor implements ArrayAccess
         $this->examplePath = $this->rootPath . '/.env.example';
 
         $this->envCache = file_exists($this->envPath) ? $this->parseEnvFile($this->envPath) : [];
-        $this->exampleCache = null;
+        $this->exampleCache = $this->readExampleFile();
+        $this->httpRequestHeadTimeout = null;
     }
 
     /**
@@ -158,29 +165,70 @@ class EnvAccessor implements ArrayAccess
 
         $this->envPath = $envFilePath;
         $this->envCache = $this->parseEnvFile($envFilePath);
+        $this->httpRequestHeadTimeout = null;
     }
 
     /**
-     * Clears and reloads the active env and example caches.
+     * Validates and retains the effective request head timeout before a listener can accept clients.
+     *
+     * @throws EnvException When the declared timeout cannot be read as a positive integer
+     */
+    public function prepareHttpRequestHeadTimeout(): void
+    {
+        if ($this->httpRequestHeadTimeout !== null) {
+            return;
+        }
+
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS;
+        $this->httpRequestHeadTimeout = new HttpRequestHeadTimeout($this[$key]->int(), $this->resolutionFor($key));
+    }
+
+    /**
+     * Reloads the active env and example caches after checking the new request head timeout.
+     *
+     * @throws EnvException When the new request head timeout cannot be read
      */
     public function reload(): void
     {
-        $envPath = $this->envPath;
-        $examplePath = $this->examplePath;
-
-        $this->clearCache();
-        $this->envPath = $envPath;
-        $this->examplePath = $examplePath;
-
-        if ($this->envPath !== null && file_exists($this->envPath)) {
-            $this->envCache = $this->parseEnvFile($this->envPath);
-        } else {
-            $this->envCache = [];
-        }
+        $candidate = $this->prepareReload();
+        $this->envCache = $candidate->envCache;
+        $this->exampleCache = $candidate->exampleCache;
+        $this->httpRequestHeadTimeout = $candidate->httpRequestHeadTimeout;
     }
 
     /**
-     * Clears loaded env and example values.
+     * Lets a synchronous configuration check read the candidate files before accepting the reload.
+     *
+     * The accepted timeout stays in force during the check. A refusal restores both file caches.
+     *
+     * @internal
+     * @template T
+     * @param Closure(): T $validate Check of the candidate configuration, without publishing any changes
+     * @return T Result of the check
+     * @throws EnvException When the new request head timeout cannot be read
+     * @throws HilosException When the supplied configuration check refuses the candidate
+     */
+    public function reloadChecking(Closure $validate): mixed
+    {
+        $candidate = $this->prepareReload();
+        $previousEnv = $this->envCache;
+        $previousExample = $this->exampleCache;
+        $this->envCache = $candidate->envCache;
+        $this->exampleCache = $candidate->exampleCache;
+        try {
+            $result = $validate();
+        } catch (Throwable $error) {
+            $this->envCache = $previousEnv;
+            $this->exampleCache = $previousExample;
+            throw $error;
+        }
+
+        $this->httpRequestHeadTimeout = $candidate->httpRequestHeadTimeout;
+        return $result;
+    }
+
+    /**
+     * Clears loaded env and example values. The accepting process keeps its validated request head timeout.
      */
     public function clearCache(): void
     {
@@ -353,7 +401,11 @@ class EnvAccessor implements ArrayAccess
      */
     public function resolutionFor(EnvConstants|string $name): EnvResolution
     {
-        return $this->resolve($this->keyName($name), $this->envCache ?? [], $this->exampleCache);
+        $key = $this->keyName($name);
+        if ($key === EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name && $this->httpRequestHeadTimeout !== null) {
+            return $this->httpRequestHeadTimeout->resolution;
+        }
+        return $this->resolve($key, $this->envCache ?? [], $this->exampleCache);
     }
 
     /**
@@ -363,7 +415,7 @@ class EnvAccessor implements ArrayAccess
     {
         return new EnvFiles(
             $this->envPath !== null && file_exists($this->envPath) ? $this->parseEnvFile($this->envPath) : [],
-            $this->examplePath !== null && file_exists($this->examplePath) ? $this->parseEnvFile($this->examplePath) : [],
+            $this->readExampleFile(),
         );
     }
 
@@ -471,6 +523,10 @@ class EnvAccessor implements ArrayAccess
      */
     public function effectiveValueFor(string $key): mixed
     {
+        if ($key === EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name && $this->httpRequestHeadTimeout !== null) {
+            return $this->httpRequestHeadTimeout->milliseconds;
+        }
+
         $resolution = $this->resolve($key, $this->envCache ?? [], $this->exampleCache);
         if ($resolution->source !== EnvSource::MISSING) {
             $minimum = $this->entryFor($key)[EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE] ?? null;
@@ -489,6 +545,26 @@ class EnvAccessor implements ArrayAccess
         }
 
         return '';
+    }
+
+    /**
+     * Builds the candidate from one read of the active file pair, leaving the accepted values in place.
+     *
+     * @return self Candidate env snapshot
+     * @throws EnvException When the new request head timeout cannot be read
+     */
+    private function prepareReload(): self
+    {
+        $files = $this->readFilesFromDisk();
+        $catalog = $this->getCatalog();
+        $candidate = clone $this;
+        $candidate->envCache = $files->env;
+        $candidate->exampleCache = $files->example;
+        $candidate->httpRequestHeadTimeout = null;
+        if (array_key_exists(EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name, $catalog)) {
+            $candidate->prepareHttpRequestHeadTimeout();
+        }
+        return $candidate;
     }
 
     /**
@@ -516,9 +592,7 @@ class EnvAccessor implements ArrayAccess
             $source = EnvSource::ENV_FILE;
         } else {
             if ($exampleMap === null) {
-                $this->exampleCache = $this->examplePath !== null && file_exists($this->examplePath)
-                    ? $this->parseEnvFile($this->examplePath)
-                    : [];
+                $this->exampleCache = $this->readExampleFile();
                 $exampleMap = $this->exampleCache;
             }
             $value = $exampleMap[$key] ?? null;
@@ -542,6 +616,14 @@ class EnvAccessor implements ArrayAccess
         }
 
         return new EnvResolution(EnvSource::MISSING, null);
+    }
+
+    /**
+     * @return array<string, string> Current example file values, empty if the file is absent
+     */
+    private function readExampleFile(): array
+    {
+        return $this->examplePath !== null && file_exists($this->examplePath) ? $this->parseEnvFile($this->examplePath) : [];
     }
 
     /**

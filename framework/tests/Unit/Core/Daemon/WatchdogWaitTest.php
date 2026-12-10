@@ -4,8 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Core\Daemon;
 
+use Hilos\Constants\EnvConstants;
+use Hilos\Core\Daemon\DockerManager;
 use Hilos\Core\Daemon\WatchdogWait;
+use Hilos\Environment\EnvAccessor;
+use Hilos\Hilos;
 use PHPUnit\Framework\TestCase;
+use ReflectionMethod;
 use ReflectionProperty;
 
 final class WatchdogWaitTest extends TestCase
@@ -22,6 +27,39 @@ final class WatchdogWaitTest extends TestCase
             self::assertSame([SIGHUP], $wait->consumeSignals());
             self::assertSame([], $wait->consumeSignals());
         });
+    }
+
+    public function testAnInvalidHeadTimeoutLeavesTheWatchdogRunningWithoutRestartIntent(): void
+    {
+        $key = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS->name;
+        $original = getenv($key);
+        $env = Hilos::$env;
+        Hilos::$env = new EnvAccessor();
+        putenv($key . '=incorrect');
+        try {
+            $this->withWait(static function (WatchdogWait $wait) use ($key): void {
+                $watchdog = new DockerManager();
+                $applySignals = new ReflectionMethod(DockerManager::class, 'applySignals');
+                $shouldExit = new ReflectionProperty(DockerManager::class, 'shouldExit');
+                $shouldRestart = new ReflectionProperty(DockerManager::class, 'shouldRestart');
+
+                self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+                $wait->wait(0.0);
+                $applySignals->invoke($watchdog, $wait);
+                self::assertFalse($shouldExit->getValue($watchdog));
+                self::assertFalse($shouldRestart->getValue($watchdog));
+
+                putenv($key . '=3000');
+                self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+                $wait->wait(0.0);
+                $applySignals->invoke($watchdog, $wait);
+                self::assertTrue($shouldExit->getValue($watchdog));
+                self::assertTrue($shouldRestart->getValue($watchdog));
+            });
+        } finally {
+            Hilos::$env = $env;
+            putenv($original === false ? $key : $key . '=' . $original);
+        }
     }
 
     public function testLocalRestartSignalIsConsumedOnceForRepeatedDelivery(): void
