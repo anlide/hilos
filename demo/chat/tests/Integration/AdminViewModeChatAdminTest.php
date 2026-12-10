@@ -8,6 +8,8 @@ use Demo\Chat\Agents\Hilos\DemoHilosLegalAgent;
 use Demo\Chat\Browser\Table\SuperfanAgentStatusDetailBrowserTable;
 use Demo\Chat\Browser\Table\SuperfanAgentStatusesBrowserTable;
 use Demo\Chat\Database\ChatDbContext;
+use Demo\Chat\Database\Database;
+use Demo\Chat\Database\Entity\Item\Bot as EntityBot;
 use Demo\Chat\Hilos;
 use Demo\Chat\Pages\AdminBotsPage;
 use Demo\Chat\Pages\Hilos\Superfan\SuperfanPage;
@@ -31,6 +33,7 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Table\DTO\TableViewportAppendDTO;
 use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
 use Hilos\Core\Table\DTO\TableQueryDTO;
@@ -40,6 +43,7 @@ use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Database\DbSyncApplicator;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
@@ -164,6 +168,7 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
         }
     }
 
+    /** Both open windows append each created bot with the count already held for its row. */
     public function testAdminAndViewerAppendTheCountsStoredWhenCreatesReachTheirWindows(): void
     {
         $windows = [ChatTableContext::bots => new TableWindowDescriptorDTO(sort: Hilos::$table->bots->defaultSort())];
@@ -176,6 +181,7 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
         $second = Hilos::$db->bots->actions->create('ZZZ Tail B');
         $event = Hilos::$db->events->actions->addMessage('Already published', botId: $second->id);
         try {
+            self::applyBotMessageCountFact($second->id);
             foreach ([$first, $second] as $bot) {
                 Hilos::$browser->record(SourceChange::dbCreated(ChatDbContext::bots, (string) $bot->id, $bot->toArray()));
             }
@@ -215,11 +221,13 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
         }
     }
 
+    /** Editing a bot keeps the held source order when the requested count sort is obsolete. */
     public function testHeldBotsWindowKeepsSourceOrderAfterAnEditWithAnObsoleteSort(): void
     {
         $later = Hilos::$db->bots->actions->create('Later Helper Bot');
         $event = Hilos::$db->events->actions->addMessage('Helper reply', botId: $this->botId);
         try {
+            self::applyBotMessageCountFact($this->botId);
             $descriptor = new TableWindowDescriptorDTO(sort: TableSortOrderDTO::of(new TableSortDTO(BotTableRow::messageCount)));
             $frames = $this->subscribe(AdminBotsPage::class, [], self::ADMIN_KEY, [ChatTableContext::bots => $descriptor]);
             $rows = $this->window($frames, ChatTableContext::bots)[TableWindowSignalData::rows];
@@ -306,6 +314,22 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
         ];
 
         self::assertStringNotContainsString(HiddenValue::KEY, json_encode(self::payloads($frames), JSON_THROW_ON_ERROR));
+    }
+
+    /**
+     * Applies the count written by the message trigger to the held bot row.
+     *
+     * @param int $botId Bot whose count the message changed
+     */
+    private static function applyBotMessageCountFact(int $botId): void
+    {
+        $count = (int) Database::sql('SELECT message_count FROM bot WHERE id = ?', [$botId])->field(EntityBot::message_count);
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData(
+            ChatDbContext::bots,
+            (string) $botId,
+            [EntityBot::message_count => $count],
+            previous: [EntityBot::message_count => Hilos::$db->bots[$botId]->messageCount],
+        ))->memoryChanged);
     }
 
     /**

@@ -15,6 +15,7 @@ use Demo\EcommerceShop\Constants\ProductKind;
 use Demo\EcommerceShop\Core\Router\DTO\StockSetUnitsSignalData;
 use Demo\EcommerceShop\Database\Actions\Collection\ProductWarehouseStocksActions;
 use Demo\EcommerceShop\Database\Database;
+use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
 use Demo\EcommerceShop\Database\Entity\Item\ProductWarehouseStock;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Object\Item\ProductWarehouseStock as ObjectProductWarehouseStock;
@@ -67,6 +68,8 @@ use Hilos\Core\Table\DTO\TableViewportDeltaDTO;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalReceiptData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\DatabaseNames;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Database\Exception\Transaction\AnnouncementFailedException;
@@ -266,9 +269,12 @@ final class AdminProductStockActionTest extends IntegrationTestCase
         $this->installProjectTriggers();
         try {
             $writer->products->getObjectCollection()->preloadAll();
-            $setUnits = fn (int $from, int $to) => $this->underAgent($this->stockLibrary, fn () =>
-                $writer->productWarehouseStocks->actions->setUnitsFrom($this->productId, $this->warehouseId, $from, $to));
+            $setUnits = fn (int $from, int $to) => $this->underAgent($this->stockLibrary, fn () => JournalReceiptScope::run(
+                JournalReceiptData::web($this->users[self::ADMIN_KEY], null, null, self::ACTION, $this->stockLibrary->getId()),
+                fn () => $writer->productWarehouseStocks->actions->setUnitsFrom($this->productId, $this->warehouseId, $from, $to),
+            ));
             $setUnits(0, 1);
+            self::applyProductStockFact($this->productId);
             $stock = $writer->productWarehouseStocks->whereColumnIs(ObjectProductWarehouseStock::productId, $this->productId)->first();
             self::assertNotNull($stock);
             $stockId = (string) $stock->id;
@@ -289,6 +295,7 @@ final class AdminProductStockActionTest extends IntegrationTestCase
             self::assertSame($stockId, $delete->idString);
 
             Hilos::$db = $reader;
+            self::applyProductStockFact($this->otherProductId);
             SourceChangeBus::subscribe(new RemovedStockSubscriber());
             self::assertTrue(DbSyncApplicator::applyDeleted($delete, skipSelfBroadcastCheck: false)->accepted);
             Hilos::$browser->record(SourceChange::dbDeleted($delete->collectionKey, $stockId, $delete->row));
@@ -699,6 +706,22 @@ final class AdminProductStockActionTest extends IntegrationTestCase
         self::assertSame($requestId, $reply->requestId);
 
         return $reply;
+    }
+
+    /**
+     * Applies the trigger's persisted total to the product copy mounted for the next window read.
+     *
+     * @param int $productId Product whose stock total changed
+     */
+    private static function applyProductStockFact(int $productId): void
+    {
+        $units = (int) Database::sql('SELECT stock_units FROM product WHERE id = ?', [$productId])->field(EntityProduct::stock_units);
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData(
+            EcommerceShopDbContext::products,
+            (string) $productId,
+            [EntityProduct::stock_units => $units],
+            previous: [EntityProduct::stock_units => Hilos::$db->products[$productId]->stockUnits],
+        ))->memoryChanged);
     }
 
     /** @return ?SignalDTO The next business frame, excluding the receipt's own bookkeeping sync */

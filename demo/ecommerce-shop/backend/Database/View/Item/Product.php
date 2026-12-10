@@ -28,7 +28,7 @@ use JsonException;
  * @property-read int $categoryId
  * @property-read ProductKind $kind
  * @property-read int $price Price in kopecks
- * @property-read int $stockUnits Held total until the owner receives the trigger update. Use storedStockUnits() for the current total.
+ * @property-read int $stockUnits Trigger-maintained total in the held product row
  * @property-read string $description
  * @property-read int $pictureFileId
  * @property-read string $slug

@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Demo\Chat\Tables\Bot;
 
-use Demo\Chat\Browser\ChatBrowserContext;
 use Demo\Chat\Browser\ChatBrowserSource;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Entity\Item\Bot as EntityBot;
@@ -34,12 +33,12 @@ use Hilos\Core\Table\Exception\TableRowKeyMissingException;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableSortWhitelist;
-use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Exception\CollectionNotFoundException;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\HilosException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\LogicException;
-use Throwable;
 
 /**
  * Table definition for bot administration rows and actions.
@@ -135,12 +134,11 @@ final class BotsTable extends TableDefinition implements ViewportTable
      *
      * @param AbstractTableRow $row Bot row from this table's window or mutation
      * @return array{rowKey: int|string, sources: array<string, mixed>} Internal browser-row envelope
-     * @throws HilosException When a full bot row could not confirm its persisted count
      * @throws TableRowKeyMissingException When the row is a placeholder and carries no key
      */
     public function browserRow(AbstractTableRow $row): array
     {
-        $fields = $row instanceof BotTableRow ? $row->browserFields() : $row->toArray();
+        $fields = $row->toArray();
         $status = $fields[BotTableRow::status] ?? null;
         unset($fields[BotTableRow::status]);
 
@@ -203,28 +201,17 @@ final class BotsTable extends TableDefinition implements ViewportTable
             return $this->mutation(TableMutationType::Delete, $botId);
         }
 
-        $count = null;
-        if ($change->mutationType === TableMutationType::Create) {
-            $count = $change->row[ChatBrowserContext::BOT_CREATE_MESSAGE_COUNT] ?? null;
-            if ($count === null) {
-                return null;
-            }
-        } elseif ($change->mutationType === TableMutationType::Update) {
-            $count = $change->row[EntityBot::message_count] ?? null;
-        }
-
         $dbBot = Hilos::$db->bots[$botId] ?? null;
         if ($dbBot === null) {
             return null;
         }
-        $row = $this->rowFromBot($dbBot);
-        if ($count instanceof Throwable) {
-            $row->refuseBrowserBody($count);
-        } else {
-            $row->messageCount = $count;
-        }
+        $count = match ($change->mutationType) {
+            TableMutationType::Create => $dbBot->messageCount,
+            TableMutationType::Update => $change->row[EntityBot::message_count] ?? null,
+            default => null,
+        };
 
-        return $this->mutation($change->mutationType, $botId, $row);
+        return $this->mutation($change->mutationType, $botId, $this->rowFromBot($dbBot, $count));
     }
 
     /**
@@ -265,14 +252,21 @@ final class BotsTable extends TableDefinition implements ViewportTable
      * @throws DatabaseException When bot query execution fails
      * @throws TableSearchNotSupportedException When a term arrives and this table declares no searchable fields
      * @throws TableSearchFieldUnknownException When a declared field is carried by no row of the set
-     * @throws InvalidArgumentException When the primary-key order is invalid
-     * @throws ObjectCollectionNullException When the backing bot collection is unavailable
+     * @throws CollectionNotFoundException When the bot collection is not mounted
+     * @throws DbCollectionNotReadableException When the bot collection is not readable here
+     * @throws InvalidArgumentException When the wrapped object does not match the bot collection
+     * @throws LogicException When the bot collection classes are unconfigured
      */
     protected function query(TableQueryDTO $query): TableSnapshotDTO
     {
         $rows = [];
-        foreach (Hilos::$db->bots->storedProfiles() as $bot) {
+        foreach (Hilos::$db->bots as $bot) {
             $rows[] = $this->rowFromBot($bot, $bot->messageCount)->toArray();
+        }
+
+        if ($query->sort === null) {
+            // Keep the primary-key order for windows without a selected sort.
+            usort($rows, static fn(array $a, array $b): int => $a[BotTableRow::id] <=> $b[BotTableRow::id]);
         }
 
         return $this->filterInMemory(rows: $rows, query: $query);

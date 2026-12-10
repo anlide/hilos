@@ -5,15 +5,18 @@ declare(strict_types=1);
 namespace Demo\EcommerceShop\Tests\Integration;
 
 use Demo\EcommerceShop\Browser\EcommerceShopBrowserList;
+use Demo\EcommerceShop\Constants\AgentType;
 use Demo\EcommerceShop\Constants\EcommerceShopCommandConstants;
 use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
 use Demo\EcommerceShop\Constants\ProductAvailability;
 use Demo\EcommerceShop\Constants\ProductKind;
 use Demo\EcommerceShop\Database\Database;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
+use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
 use Demo\EcommerceShop\Database\Object\Item\Category as ObjectCategory;
 use Demo\EcommerceShop\Database\Object\Item\Product as ObjectProduct;
 use Demo\EcommerceShop\Database\Object\Item\ProductSlug as ObjectProductSlug;
+use Demo\EcommerceShop\Database\Object\Item\ProductWarehouseStock as ObjectProductWarehouseStock;
 use Demo\EcommerceShop\Files\CatalogPictureUploadTarget;
 use Demo\EcommerceShop\Hilos;
 use Demo\EcommerceShop\Pages\AdminProductsPage;
@@ -37,6 +40,8 @@ use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Table\DTO\TableWindowSignalData;
+use Hilos\Database\ChangeLog\JournalReceiptData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Files\DTO\FilesPublishedSignalData;
 use Hilos\Files\HilosFiles;
@@ -200,11 +205,20 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
         $second = $this->asProductsLibrary(fn (): int => $create('Red vase'));
         $old = self::warehouse('Kyiv');
         $new = self::warehouse('Lviv');
-        self::stock($first, $old, 1);
-        $stockId = Database::lastInsertId();
+        JournalReceiptScope::run(
+            JournalReceiptData::agent(EcommerceShopSignalConstants::PRODUCT_WAREHOUSE_PLACE, AgentType::STOCK_LIBRARY),
+            static fn () => Hilos::$db->productWarehouseStocks->actions->place($first, $old),
+        );
+        $stock = Hilos::$db->productWarehouseStocks->whereColumnIs(ObjectProductWarehouseStock::productId, $first)->first();
+        self::assertNotNull($stock);
+        $stockId = $stock->id;
         self::assertSame($first, Hilos::$db->productWarehouseStocks[$stockId]->productId);
+        self::applyProductStockFact($first);
         $this->subscribeProductsWindow(self::GUEST_KEY);
         Database::sql('UPDATE product_warehouse_stock SET product_id = ?, warehouse_id = ? WHERE id = ?', [$second, $new, $stockId]);
+        // The products library sees the new totals while the held stock row still links to the old warehouse.
+        self::applyProductStockFact($first);
+        self::applyProductStockFact($second);
         $this->subscribeProductsWindow(self::ADMIN_KEY);
 
         $key = EcommerceShopDbContext::warehouses;
@@ -482,6 +496,22 @@ final class AdminProductsPageTest extends AdminProductsPageActionEnvironment
 
         $this->expectException(InvalidCommandPayloadException::class);
         $this->runFixtureCleanup($this->productName);
+    }
+
+    /**
+     * Applies the persisted total while the rollback scope holds the after-commit work.
+     *
+     * @param int $productId Product whose stock total changed
+     */
+    private static function applyProductStockFact(int $productId): void
+    {
+        $units = (int) Database::sql('SELECT stock_units FROM product WHERE id = ?', [$productId])->field(EntityProduct::stock_units);
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData(
+            EcommerceShopDbContext::products,
+            (string) $productId,
+            [EntityProduct::stock_units => $units],
+            previous: [EntityProduct::stock_units => Hilos::$db->products[$productId]->stockUnits],
+        ))->memoryChanged);
     }
 
     /**

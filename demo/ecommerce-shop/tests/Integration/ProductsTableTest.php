@@ -4,10 +4,11 @@ declare(strict_types=1);
 
 namespace Demo\EcommerceShop\Tests\Integration;
 
+use Demo\EcommerceShop\Constants\AgentType;
+use Demo\EcommerceShop\Constants\EcommerceShopSignalConstants;
 use Demo\EcommerceShop\Constants\ProductAvailability;
 use Demo\EcommerceShop\Constants\ProductKind;
 use Demo\EcommerceShop\Database\Database;
-use Demo\EcommerceShop\Database\DTO\ProductStockTotals;
 use Demo\EcommerceShop\Database\EcommerceShopDbContext;
 use Demo\EcommerceShop\Database\Entity\Item\Category as EntityCategory;
 use Demo\EcommerceShop\Database\Entity\Item\Product as EntityProduct;
@@ -30,6 +31,8 @@ use Hilos\Core\Table\DTO\TableSortOrderDTO;
 use Hilos\Core\Table\Mutation\TableMutationType;
 use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableConstants;
+use Hilos\Database\ChangeLog\JournalReceiptData;
+use Hilos\Database\ChangeLog\JournalReceiptScope;
 use Hilos\Database\DbSyncApplicator;
 use Hilos\Files\HilosFiles;
 use Hilos\Testing\IntegrationTest;
@@ -38,7 +41,7 @@ use Hilos\Utils\Helpers\RandomHelper;
 /**
  * The products table over the real shop schema: its window, order, search, filters and their counts, the
  * availability of each kind, and the rows a fact of a product, of its stock, of a warehouse or of a category
- * redraws; the rollback scope proves reads of written rows, not commit.
+ * redraws within the rollback scope.
  *
  * Categories, warehouses and pictures are rows written straight into their tables. Products are rows
  * written the same way, each with the moment of its last edit given, and then the products library
@@ -61,8 +64,10 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $vase = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Blue vase", 450_000, 3_000);
         $seeds = self::productIn($roses, ProductKind::STOCK, "{$tag} Seeds", 3_000, 2_000);
         self::holdCatalog();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 12);
-        Hilos::$db->productWarehouseStocks->actions->place($vase, $kyiv);
+        self::setStockUnits($bulbs, $kyiv, 12);
+        self::placePiece($vase, $kyiv);
+        self::applyProductStockFact($bulbs);
+        self::applyProductStockFact($vase);
 
         $table = new ProductsTable();
         $window = self::payloads($table->getPage(new TableQueryDTO(search: $tag, sort: $table->defaultSort()))->rows);
@@ -224,11 +229,14 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $unplaced = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Unplaced", 1_000, 1_000);
         $placed = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Placed", 1_000, 1_000);
         self::holdCatalog();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($one, $kyiv, 1);
-        Hilos::$db->productWarehouseStocks->actions->setUnits($five, $kyiv, 5);
-        Hilos::$db->productWarehouseStocks->actions->setUnits($six, $kyiv, 4);
-        Hilos::$db->productWarehouseStocks->actions->setUnits($six, $lviv, 2);
-        Hilos::$db->productWarehouseStocks->actions->place($placed, $lviv);
+        self::setStockUnits($one, $kyiv, 1);
+        self::setStockUnits($five, $kyiv, 5);
+        self::setStockUnits($six, $kyiv, 4);
+        self::setStockUnits($six, $lviv, 2);
+        self::placePiece($placed, $lviv);
+        foreach ([$one, $five, $six, $placed] as $productId) {
+            self::applyProductStockFact($productId);
+        }
 
         $table = new ProductsTable();
 
@@ -246,47 +254,40 @@ final class ProductsTableTest extends ProductsTableEnvironment
         );
     }
 
-    /** The table reads the trigger's stored total even while the product and previously read stock rows are stale. */
-    public function testTheTotalsComeFromAQueryWhereTheStockIsNotHeld(): void
+    /** The window and the keyed read use the held product total until its own update arrives. */
+    public function testTheWindowAndKeyedReadFollowTheProductFact(): void
     {
         $tag = RandomHelper::hex(8);
         $roses = self::category("{$tag} Roses");
         $kyiv = self::warehouse("{$tag} Kyiv");
         $lviv = self::warehouse("{$tag} Lviv");
         $bulbs = self::productIn($roses, ProductKind::STOCK, "{$tag} Tulip bulbs", 12_000, 1_000);
-        $vase = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Blue vase", 450_000, 2_000);
-        $seeds = self::productIn($roses, ProductKind::STOCK, "{$tag} Seeds", 3_000, 3_000);
+        self::stock($bulbs, $kyiv, 4);
+        self::stock($bulbs, $lviv, 3);
         self::holdCatalog();
-        $heldBulbs = Hilos::$db->products[$bulbs];
-        Database::sql(
-            'INSERT INTO product_warehouse_stock (product_id, warehouse_id, units) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)',
-            [$bulbs, $kyiv, 4, $bulbs, $lviv, 3, $vase, $lviv, 1],
-        );
-        $stock = Hilos::$db->productWarehouseStocks->getObjectCollection();
-        self::assertNotNull($stock);
-        self::assertFalse($stock->isAllLoaded());
-
-        $totals = Hilos::$db->productWarehouseStocks->totalsOfProducts($bulbs, $vase, $seeds);
-
-        self::assertFalse($stock->isAllLoaded());
-        self::assertCount(3, $totals);
-        self::assertEquals(new ProductStockTotals(7, null, 2), $totals->of($bulbs));
-        self::assertEquals(new ProductStockTotals(1, $lviv, 1), $totals->of($vase));
-        self::assertEquals(new ProductStockTotals(0, null, 0), $totals->of($seeds));
-        self::assertCount(0, Hilos::$db->productWarehouseStocks->totalsOfProducts());
-
-        Database::sql('UPDATE product_warehouse_stock SET units = ? WHERE product_id = ? AND warehouse_id = ?', [1, $bulbs, $kyiv]);
-        $stored = Hilos::$db->products->storedStockUnits($bulbs, $vase, $seeds);
-        self::assertSame(4, $stored[$bulbs]);
-        self::assertSame(1, $stored[$vase]);
-        self::assertSame(0, $stored[$seeds]);
-        self::assertSame([], Hilos::$db->products->storedStockUnits());
-
         $table = new ProductsTable();
+        $query = new TableQueryDTO(search: $tag);
+        $old = self::row($bulbs, "{$tag} Roses", 7, null, ProductAvailability::IN_STOCK);
+        self::assertSame([$old], self::payloads($table->getPage($query)->rows));
 
-        self::assertSame(self::row($bulbs, "{$tag} Roses", 4, null, ProductAvailability::LOW), $table->findRow($bulbs)?->toArray());
-        self::assertSame(self::row($vase, "{$tag} Roses", 1, "{$tag} Lviv", ProductAvailability::FREE), $table->findRow($vase)?->toArray());
-        self::assertSame(0, $heldBulbs->stockUnits);
+        self::setStockUnits($bulbs, $kyiv, 1);
+        $stock = self::storedStock($bulbs, $kyiv);
+        $stockChange = SourceChange::dbUpdated(
+            EcommerceShopDbContext::productWarehouseStocks,
+            (string)$stock[EntityProductWarehouseStock::id],
+            [EntityProductWarehouseStock::units => 1],
+            previous: [EntityProductWarehouseStock::units => 4],
+        );
+        self::assertSame(4, self::storedProduct($bulbs)[EntityProduct::stock_units]);
+        self::assertSame([[TableMutationType::Update, $bulbs, $old]], self::described($table->buildMutationsForSourceEvent($stockChange)));
+        self::assertSame($old, $table->findRow($bulbs)?->toArray());
+        self::assertSame([$old], self::payloads($table->getPage($query)->rows));
+
+        $change = self::applyProductStockFact($bulbs);
+        $new = self::row($bulbs, "{$tag} Roses", 4, null, ProductAvailability::LOW);
+        self::assertSame([[TableMutationType::Update, $bulbs, $new]], self::described($table->buildMutationsForSourceEvent($change)));
+        self::assertSame($new, $table->findRow($bulbs)?->toArray());
+        self::assertSame([$new], self::payloads($table->getPage($query)->rows));
     }
 
     /** Units put in, changed and taken away to zero each redraw their product with its units and availability. */
@@ -300,7 +301,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::holdCatalog();
         $table = new ProductsTable();
 
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 4);
+        self::setStockUnits($bulbs, $kyiv, 4);
+        self::applyProductStockFact($bulbs);
         $synced = self::storedStock($bulbs, $kyiv);
         $stockId = (string)$synced[EntityProductWarehouseStock::id];
         $created = $table->buildMutationsForSourceEvent(SourceChange::dbCreated(
@@ -313,7 +315,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
             self::described($created),
         );
 
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 9);
+        self::setStockUnits($bulbs, $kyiv, 9);
+        self::applyProductStockFact($bulbs);
         $changed = $table->buildMutationsForSourceEvent(SourceChange::dbUpdated(
             EcommerceShopDbContext::productWarehouseStocks,
             $stockId,
@@ -326,7 +329,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
         );
 
         $announced = Hilos::$db->productWarehouseStocks[(int)$stockId]->toArray();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 0);
+        self::setStockUnits($bulbs, $kyiv, 0);
+        self::applyProductStockFact($bulbs);
         $takenAway = $table->buildMutationsForSourceEvent(SourceChange::dbDeleted(
             EcommerceShopDbContext::productWarehouseStocks,
             $stockId,
@@ -349,7 +353,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::holdCatalog();
         $table = new ProductsTable();
 
-        Hilos::$db->productWarehouseStocks->actions->place($vase, $kyiv);
+        self::placePiece($vase, $kyiv);
+        self::applyProductStockFact($vase);
         $announced = self::announcedStock($vase, $kyiv);
         $stockId = (string)$announced[ObjectProductWarehouseStock::id];
         $placed = $table->buildMutationsForSourceEvent(SourceChange::dbCreated(
@@ -362,7 +367,7 @@ final class ProductsTableTest extends ProductsTableEnvironment
             self::described($placed),
         );
 
-        Hilos::$db->productWarehouseStocks->actions->place($vase, $lviv);
+        self::placePiece($vase, $lviv);
         $moved = $table->buildMutationsForSourceEvent(SourceChange::dbUpdated(
             EcommerceShopDbContext::productWarehouseStocks,
             $stockId,
@@ -379,15 +384,20 @@ final class ProductsTableTest extends ProductsTableEnvironment
     public function testTheWarehouseOfAUniquePieceDependsOnTheNumberOfStockRows(): void
     {
         $category = self::category('Vases');
-        $piece = self::product(ProductKind::UNIQUE, $category);
-        self::stock($piece, self::warehouse('Kyiv'), 2);
+        $kyiv = self::warehouse('Kyiv');
+        $lviv = self::warehouse('Lviv');
+        $single = self::product(ProductKind::UNIQUE, $category);
+        $multiple = self::product(ProductKind::UNIQUE, $category);
+        self::stock($single, $kyiv, 2);
+        self::stock($multiple, $kyiv, 2);
+        self::stock($multiple, $lviv, 1);
         self::holdCatalog();
         $table = new ProductsTable();
-        $query = new TableQueryDTO();
-        self::assertSame([self::row($piece, 'Vases', 2, 'Kyiv', ProductAvailability::FREE)], self::payloads($table->getPage($query)->rows));
 
-        self::stock($piece, self::warehouse('Lviv'), 1);
-        self::assertSame([self::row($piece, 'Vases', 3, null, ProductAvailability::FREE)], self::payloads($table->getPage($query)->rows));
+        self::assertSame([
+            self::row($single, 'Vases', 2, 'Kyiv', ProductAvailability::FREE),
+            self::row($multiple, 'Vases', 3, null, ProductAvailability::FREE),
+        ], self::payloads($table->getPage(new TableQueryDTO())->rows));
     }
 
     /** The next window and a warehouse rename follow a moved stock row while its old product is still held. */
@@ -415,6 +425,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::assertNotNull($stockRows);
         self::assertFalse($stockRows->isAllLoaded());
         Database::sql('UPDATE product_warehouse_stock SET product_id = ?, warehouse_id = ? WHERE id = ?', [$second, $lviv, $held->id]);
+        self::applyProductStockFact($first);
+        self::applyProductStockFact($second);
         self::assertSame([
             self::row($first, 'Vases', 0, null, ProductAvailability::NOT_PLACED),
             self::row($second, 'Vases', 1, 'Lviv', ProductAvailability::FREE),
@@ -456,11 +468,12 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::holdCatalog();
         $stocks = Hilos::$db->productWarehouseStocks;
         $stocks->getObjectCollection()->preloadAll();
-        $stocks->actions->setUnits($first, $warehouse, 1);
+        self::setStockUnits($first, $warehouse, 1);
         $row = self::storedStock($first, $warehouse);
         $stockId = (string) $row[EntityProductWarehouseStock::id];
         $key = EcommerceShopDbContext::productWarehouseStocks;
         Database::sql('UPDATE product_warehouse_stock SET product_id = ? WHERE id = ?', [$second, $stockId]);
+        self::applyProductStockFact($second);
 
         $table = new ProductsTable();
         $empty = [TableMutationType::Update, $first, self::row($first, 'Seeds', 0, null, ProductAvailability::OUT_OF_STOCK)];
@@ -470,7 +483,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
             [TableMutationType::Update, $second, self::row($second, 'Seeds', 1, null, ProductAvailability::LOW)],
         ], self::described($table->buildMutationsForSourceEvent(SourceChange::dbCreated($key, $stockId, $row))));
 
-        $stocks->actions->setUnitsFrom($first, $warehouse, 1, 9);
+        self::stockReceipt(static fn () => $stocks->actions->setUnitsFrom($first, $warehouse, 1, 9));
+        self::applyProductStockFact($second);
         $diff = [EntityProductWarehouseStock::units => 9];
         $previous = [EntityProductWarehouseStock::units => 1];
         self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData($key, $stockId, $diff, previous: $previous))->accepted);
@@ -482,7 +496,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
             SourceChange::dbUpdated($key, $stockId, $diff, previous: $previous),
         )));
 
-        $stocks->actions->setUnitsFrom($first, $warehouse, 9, 0);
+        self::stockReceipt(static fn () => $stocks->actions->setUnitsFrom($first, $warehouse, 9, 0));
+        self::applyProductStockFact($second);
         $afterDelete = [
             $empty,
             [TableMutationType::Update, $second, self::row($second, 'Seeds', 0, null, ProductAvailability::OUT_OF_STOCK)],
@@ -507,10 +522,14 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::holdCatalog();
         $stocks = Hilos::$db->productWarehouseStocks;
         $stocks->getObjectCollection()->preloadAll();
-        $stocks->actions->place($first, $kyiv);
+        self::placePiece($first, $kyiv);
         $stockId = (string) self::storedStock($first, $kyiv)[EntityProductWarehouseStock::id];
         Database::sql('UPDATE product_warehouse_stock SET product_id = ? WHERE id = ?', [$second, $stockId]);
-        $stocks->actions->placeFrom($first, $kyiv, $lviv);
+        self::stockReceipt(
+            static fn () => $stocks->actions->placeFrom($first, $kyiv, $lviv),
+            EcommerceShopSignalConstants::PRODUCT_WAREHOUSE_PLACE,
+        );
+        self::applyProductStockFact($second);
         $key = EcommerceShopDbContext::productWarehouseStocks;
         $diff = [EntityProductWarehouseStock::warehouse_id => $lviv];
         $previous = [EntityProductWarehouseStock::warehouse_id => $kyiv];
@@ -595,13 +614,15 @@ final class ProductsTableTest extends ProductsTableEnvironment
         self::assertSame(11_000, $edited[0]->row?->toArray()[ProductTableRow::price]);
 
         $announced = self::storedProduct($doomed);
-        Database::sql('DELETE FROM product WHERE id = ?', [$doomed]);
+        $this->asProductsLibrary(static fn () => Hilos::$db->products[$doomed]->actions->deleteFixture());
         $deleted = $table->buildMutationsForSourceEvent(SourceChange::dbDeleted(
             EcommerceShopDbContext::products,
             (string)$doomed,
             $announced,
         ));
         self::assertSame([[TableMutationType::Delete, $doomed, null]], self::described($deleted));
+        self::assertNull($table->findRow($doomed));
+        self::assertSame([$peony], self::keys($table, new TableQueryDTO(search: $tag)));
 
         self::assertSame([], $table->buildMutationsForSourceEvent(SourceChange::dbUpdated(
             EcommerceShopDbContext::products,
@@ -622,19 +643,26 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $vase = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Blue vase", 450_000, 1_000);
         $jug = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Jug", 90_000, 1_000);
         $bulbs = self::productIn($roses, ProductKind::STOCK, "{$tag} Tulip bulbs", 12_000, 1_000);
-        Database::sql(
-            'INSERT INTO product_warehouse_stock (product_id, warehouse_id, units) VALUES (?, ?, ?), (?, ?, ?), (?, ?, ?)',
-            [$vase, $podil, 1, $jug, $lviv, 1, $bulbs, $podil, 8],
-        );
         self::holdCatalog();
+        self::placePiece($vase, $podil);
+        self::placePiece($jug, $lviv);
+        self::setStockUnits($bulbs, $podil, 8);
+        foreach ([$vase, $jug, $bulbs] as $productId) {
+            self::applyProductStockFact($productId);
+        }
         $table = new ProductsTable();
 
         Database::sql('UPDATE warehouse SET name = ? WHERE id = ?', ["{$tag} Rynok", $podil]);
+        $key = EcommerceShopDbContext::warehouses;
+        $id = (string)$podil;
+        $row = [EntityWarehouse::name => "{$tag} Rynok"];
+        $previous = [EntityWarehouse::name => "{$tag} Podil"];
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData($key, $id, $row, previous: $previous))->accepted);
         $renamed = $table->buildMutationsForSourceEvent(SourceChange::dbUpdated(
-            EcommerceShopDbContext::warehouses,
-            (string)$podil,
-            [EntityWarehouse::name => "{$tag} Rynok"],
-            previous: [EntityWarehouse::name => "{$tag} Podil"],
+            $key,
+            $id,
+            $row,
+            previous: $previous,
         ));
         self::assertSame(
             [[TableMutationType::Update, $vase, self::row($vase, "{$tag} Roses", 1, "{$tag} Rynok", ProductAvailability::FREE)]],
@@ -711,7 +739,8 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $bulbs = self::productIn($roses, ProductKind::STOCK, "{$tag} Tulip bulbs", 12_000, 1_000);
         $bush = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Rose bush", 45_000, 1_000);
         self::holdCatalog();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 3);
+        self::setStockUnits($bulbs, $kyiv, 3);
+        self::applyProductStockFact($bulbs);
         $table = new ProductsTable();
 
         $stockTulips = new TableQueryDTO(search: "{$tag} Tulip", filter: [ProductsTable::FILTER_KIND => ProductKind::STOCK->value]);
@@ -741,8 +770,10 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $bulbs = self::productIn($roses, ProductKind::STOCK, "{$tag} Tulip bulbs", 12_000, 1_000);
         $vase = self::productIn($roses, ProductKind::UNIQUE, "{$tag} Blue vase", 450_000, 2_000);
         self::holdCatalog();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($bulbs, $kyiv, 7);
-        Hilos::$db->productWarehouseStocks->actions->place($vase, $kyiv);
+        self::setStockUnits($bulbs, $kyiv, 7);
+        self::placePiece($vase, $kyiv);
+        self::applyProductStockFact($bulbs);
+        self::applyProductStockFact($vase);
         $notPersonal = [
             EcommerceShopDbContext::products => EntityProduct::_piiNotPersonal,
             EcommerceShopDbContext::categories => EntityCategory::_piiNotPersonal,
@@ -783,8 +814,10 @@ final class ProductsTableTest extends ProductsTableEnvironment
         $tulipsStock = self::productIn($tulips, ProductKind::STOCK, "{$tag} Tulip bulbs", 9_000, 2_000);
         $tulipsVase = self::productIn($tulips, ProductKind::UNIQUE, "{$tag} Tulip vase", 300_000, 1_000);
         self::holdCatalog();
-        Hilos::$db->productWarehouseStocks->actions->setUnits($rosesStock, $kyiv, 3);
-        Hilos::$db->productWarehouseStocks->actions->place($rosesVase, $kyiv);
+        self::setStockUnits($rosesStock, $kyiv, 3);
+        self::placePiece($rosesVase, $kyiv);
+        self::applyProductStockFact($rosesStock);
+        self::applyProductStockFact($rosesVase);
 
         return [$roses, $tulips, $rosesStock, $rosesVase, $tulipsStock, $tulipsVase];
     }
@@ -890,6 +923,7 @@ final class ProductsTableTest extends ProductsTableEnvironment
             EntityProduct::category_id => (int)$stored[EntityProduct::category_id],
             EntityProduct::kind => (string)$stored[EntityProduct::kind],
             EntityProduct::price => (int)$stored[EntityProduct::price],
+            EntityProduct::stock_units => (int)$stored[EntityProduct::stock_units],
             EntityProduct::description => (string)$stored[EntityProduct::description],
             EntityProduct::picture_file_id => (int)$stored[EntityProduct::picture_file_id],
             EntityProduct::slug => (string)$stored[EntityProduct::slug],
@@ -904,6 +938,60 @@ final class ProductsTableTest extends ProductsTableEnvironment
     private static function storedPicture(int $productId): int
     {
         return (int)self::storedProduct($productId)[EntityProduct::picture_file_id];
+    }
+
+    /**
+     * @param int $productId Stock product
+     * @param int $warehouseId Warehouse holding the units
+     * @param int $units New count at that warehouse
+     */
+    private static function setStockUnits(int $productId, int $warehouseId, int $units): void
+    {
+        self::stockReceipt(static fn () => Hilos::$db->productWarehouseStocks->actions->setUnits($productId, $warehouseId, $units));
+    }
+
+    /**
+     * @param int $productId Unique piece
+     * @param int $warehouseId Destination warehouse
+     */
+    private static function placePiece(int $productId, int $warehouseId): void
+    {
+        self::stockReceipt(
+            static fn () => Hilos::$db->productWarehouseStocks->actions->place($productId, $warehouseId),
+            EcommerceShopSignalConstants::PRODUCT_WAREHOUSE_PLACE,
+        );
+    }
+
+    /**
+     * @param callable(): void $write Stock mutation under the stock library's active frame
+     * @param string $action Web action that requested the mutation
+     */
+    private static function stockReceipt(callable $write, string $action = EcommerceShopSignalConstants::PRODUCT_STOCK_SET_UNITS): void
+    {
+        JournalReceiptScope::run(
+            JournalReceiptData::web(11, null, 31, $action, AgentType::STOCK_LIBRARY),
+            static function () use ($write): void {
+                self::assertNotNull(JournalReceiptScope::currentId());
+                $write();
+            },
+        );
+    }
+
+    /**
+     * Applies the trigger's persisted total as a product fact while the after-commit work is held by rollback.
+     *
+     * @param int $productId Product whose stock total changed
+     * @return SourceChange Applied product fact for the table
+     */
+    private static function applyProductStockFact(int $productId): SourceChange
+    {
+        $previous = [EntityProduct::stock_units => Hilos::$db->products[$productId]->stockUnits];
+        $row = [EntityProduct::stock_units => self::storedProduct($productId)[EntityProduct::stock_units]];
+        $key = EcommerceShopDbContext::products;
+        $id = (string)$productId;
+        self::assertTrue(DbSyncApplicator::applyUpdated(new DbSyncUpdatedSignalData($key, $id, $row, previous: $previous))->accepted);
+
+        return SourceChange::dbUpdated($key, $id, $row, previous: $previous);
     }
 
     /**

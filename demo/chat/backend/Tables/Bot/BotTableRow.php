@@ -8,9 +8,6 @@ use Demo\Chat\Database\Object\Item\Bot as ObjectBot;
 use Demo\Chat\Runtime\State\Item\BotAgentStatus as StateBotAgentStatus;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Table\Row\AbstractTableRow;
-use Hilos\Database\DatabaseException;
-use Hilos\HilosException;
-use Throwable;
 
 /**
  * Backend row payload for the bots table.
@@ -33,9 +30,6 @@ final class BotTableRow extends AbstractTableRow
     public const string messageCount = ObjectBot::messageCount;
     /** Runtime agent lifecycle status (joined/left), merged from RT — not a DB column. */
     public const string status = StateBotAgentStatus::status;
-
-    /** A placement can use the profile even when the browser body could not be confirmed. */
-    private ?HilosException $messageCountFailure = null;
 
     public function __construct(
         public int $id,
@@ -70,29 +64,6 @@ final class BotTableRow extends AbstractTableRow
     public static function keyField(): string
     {
         return self::id;
-    }
-
-    /**
-     * @param Throwable $failure Reason a full row could not confirm its count
-     */
-    public function refuseBrowserBody(Throwable $failure): void
-    {
-        $this->messageCountFailure = $failure instanceof HilosException
-            ? $failure
-            : new DatabaseException($failure->getMessage(), previous: $failure);
-    }
-
-    /**
-     * @return array<string, mixed> Bot fields for a browser row
-     * @throws HilosException When the required message count could not be confirmed
-     */
-    public function browserFields(): array
-    {
-        if ($this->messageCountFailure !== null) {
-            throw $this->messageCountFailure;
-        }
-
-        return $this->toArray();
     }
 
     /**

@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Agents\Hilos\DemoHilosChangeLogAgent;
+use Demo\Chat\Agents\LibraryAgent;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Database\ChatDbContext;
 use Demo\Chat\Database\Database;
@@ -18,6 +19,7 @@ use Demo\Chat\Tests\Fixtures\TriggerFixtureState;
 use Hilos\AdminViewMode\HiddenValue;
 use Hilos\Constants\HilosPageRouteParams;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\ActionRouteConfig;
@@ -45,6 +47,7 @@ use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Migration;
+use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
@@ -54,7 +57,7 @@ use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTableRow;
 use Hilos\Tests\Fixtures\FixtureCleanup;
 use Hilos\Tests\Fixtures\TriggerCatalog;
 
-/** Writes under a receipt reach the open Feed and table History windows at the journal agent's next tick. */
+/** Writes under a receipt reach the open Feed and table History once delivery has settled. */
 final class ChangeLogLiveWindowsIntegrationTest extends IntegrationTestCase
 {
     private const string TEST_AGENT = 'change-log-live-windows-test';
@@ -105,6 +108,7 @@ final class ChangeLogLiveWindowsIntegrationTest extends IntegrationTestCase
         $this->runtime->open(self::TEST_AGENT, new ChatSignalRouter(), self::INTEGRATION_WRITER);
         $this->triggerFixture = new TriggerFixtureState();
         $this->agent = new DemoHilosChangeLogAgent();
+        $this->agent->resetSentSignals(Hilos::$sr->firstAvailableAgentSendId());
         OwnershipDeclaration::claimDb(DemoHilosChangeLogAgent::class, $this->agent->getId());
         $this->router = new PageSignalRouter(
             new HilosPageFactory($this->agent, Hilos::class),
@@ -422,9 +426,9 @@ final class ChangeLogLiveWindowsIntegrationTest extends IntegrationTestCase
     }
 
     /**
-     * Hands the frames to the journal agent's handlers, runs its tick and flushes the browser as the worker does.
+     * Hands the frames to the journal agent, settles its sends and runs the worker's publication phase.
      *
-     * @param list<SignalDTO> $journal Frames the agent receives before the tick
+     * @param list<SignalDTO> $journal Frames already received by the worker
      * @return array<string, list<object>> Browser payloads by connection
      */
     private function tick(array $journal): array
@@ -440,9 +444,20 @@ final class ChangeLogLiveWindowsIntegrationTest extends IntegrationTestCase
                     $data instanceof AgentSignalData => $this->agent->onSignalAgent($data, 'journal-fixture', $name),
                 };
             }
+            // This fixture stands in for the transport to the bot library and returns its terminal outcome.
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $name = $signal->signalName->getName();
+                if ($name !== HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS) {
+                    continue;
+                }
+                self::assertNotNull($signal->localSend);
+                self::assertTrue($signal->localSend->reportDone);
+                self::assertTrue($this->agent->handleSentSignalOutcome(new SentSignalOutcome(
+                    $signal->localSend->sendId, $name, LibraryAgent::AGENT_TYPE, DeliveryOutcome::Done,
+                )));
+            }
+            $this->agent->publishLiveWindows();
         });
-        $this->drainSignals();
-        $this->underAgent($this->agent, $this->agent->onTick(...));
         Hilos::$browser->flushToSignalRouter();
         $frames = [];
         while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {

@@ -31,6 +31,7 @@ final class CustomTriggerDelivery
      * @param CustomTriggerFiredSignalData $fired Committed ORM write and original receipt
      * @param AbstractAgent $from Journal agent sending one notification per affected table
      * @param Closure(int, ?string): void $recordWriter Journal agent's best-effort attribution for a logged result
+     * @param Closure(int): void $trackDelivery Records each send number against its receipt as it is queued
      * @throws InvalidMountedCollectionException When a mounted collection has no valid Entity
      * @throws NamedDatabaseException When a database binding or its physical identity is invalid
      * @throws WriteNotAllowedException When the primary trigger catalog is unconfirmed
@@ -42,8 +43,12 @@ final class CustomTriggerDelivery
      * @throws DbCollectionNotReadableException When the journal collection is unreadable in this worker
      * @throws InvalidArgumentException When the outgoing signal cannot be named
      */
-    public static function forward(CustomTriggerFiredSignalData $fired, AbstractAgent $from, Closure $recordWriter): void
-    {
+    public static function forward(
+        CustomTriggerFiredSignalData $fired,
+        AbstractAgent $from,
+        Closure $recordWriter,
+        Closure $trackDelivery,
+    ): void {
         $source = Hilos::$db->getMountedEntities()[$fired->collectionKey] ?? null;
         if ($source === null) {
             return;
@@ -88,13 +93,13 @@ final class CustomTriggerDelivery
                 $keys[$touch[ChangeLogEntry::mutation_type]][] = $touch[ChangeLogEntry::record_key];
             }
 
-            $from->sendToAgent(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new CustomTriggerRowsSignalData(
+            $trackDelivery($from->sendToAgent(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, new CustomTriggerRowsSignalData(
                 $collectionKey,
                 $targets[$table],
                 $keys['create'] ?? [],
                 $keys['update'] ?? [],
                 $keys['delete'] ?? [],
-            ));
+            )));
         }
     }
 }

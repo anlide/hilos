@@ -12,15 +12,24 @@ use Hilos\Constants\CommandConstants;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalDataInterface;
+use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\SignalType;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
@@ -58,8 +67,19 @@ use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Socket\DeliveryOutcome;
+use Hilos\Socket\DeliveryRefusal;
+use Hilos\Socket\DeliveryRefusalReason;
+use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerPingDTO;
+use Hilos\Socket\Worker\DTO\WorkerPongDTO;
+use Hilos\Socket\Worker\WorkerDaemonClient;
+use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\Tables\ChangeLog\HilosChangeLogFeedTable;
 use Hilos\Tables\ChangeLog\HilosChangeLogHistoryTable;
 use Hilos\Tests\Fixtures\TriggerSourceState;
@@ -320,8 +340,8 @@ final class HilosChangeLogAgentTest extends TestCase
 
         // A window opened after the write does not bring the unremembered receipt back.
         $windows->acceptKeys = [HilosPageConstants::HILOS_CHANGE_LOG_FEED => ['feed-viewer']];
-        $agent->onTick();
-        $agent->onTick();
+        $agent->publishLiveWindows();
+        $agent->publishLiveWindows();
 
         self::assertSame([[41, 'writer']], $objects->writers);
         self::assertSame([], $windows->published);
@@ -348,7 +368,7 @@ final class HilosChangeLogAgentTest extends TestCase
                 'source', SignalConstants::DB_SYNC_UPDATED,
             );
         }
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([], $windows->published);
         self::assertSame([], $agent->errors);
@@ -362,8 +382,8 @@ final class HilosChangeLogAgentTest extends TestCase
             HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer'],
         ]);
         $entries->expects(self::never())->method('receiptEntries');
-        $agent->onTick();
-        $agent->onTick();
+        $agent->publishLiveWindows();
+        $agent->publishLiveWindows();
 
         self::assertSame([], $windows->published);
     }
@@ -393,8 +413,8 @@ final class HilosChangeLogAgentTest extends TestCase
                 'source', SignalConstants::DB_SYNC_DELETED,
             );
         });
-        $agent->onTick();
-        $agent->onTick();
+        $agent->publishLiveWindows();
+        $agent->publishLiveWindows();
 
         self::assertSame([
             [HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'feed-viewer', HilosChangeLogFeedTable::TABLE],
@@ -414,7 +434,7 @@ final class HilosChangeLogAgentTest extends TestCase
             new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: null),
             'source', SignalConstants::DB_SYNC_CREATED,
         );
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([
             [HilosPageConstants::HILOS_CHANGE_LOG_FEED, 'first-viewer', HilosChangeLogFeedTable::TABLE],
@@ -437,7 +457,7 @@ final class HilosChangeLogAgentTest extends TestCase
         ];
         $entries->expects(self::once())->method('receiptEntries')->willReturn($this->receiptRows(41, [501, 502]));
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([[501, 502], [501, 502]], $windows->history);
         self::assertCount(3, $windows->built);
@@ -461,7 +481,7 @@ final class HilosChangeLogAgentTest extends TestCase
                 new DbSyncUpdatedSignalData(HilosDbContext::users, $key, [], receiptId: 41, writerAgentId: null),
                 'source', SignalConstants::DB_SYNC_UPDATED,
             );
-            $agent->onTick();
+            $agent->publishLiveWindows();
         }
 
         self::assertSame([[41, null], [41, 502]], $reads);
@@ -469,7 +489,7 @@ final class HilosChangeLogAgentTest extends TestCase
         self::assertSame([[501, 502], [503]], $windows->history);
     }
 
-    public function testAFullPortionIsFollowedWithinTheSameTick(): void
+    public function testAFullPortionIsFollowedWithinTheSamePublication(): void
     {
         [$agent, , $entries] = $this->windowReceiver();
         $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer']]);
@@ -484,9 +504,9 @@ final class HilosChangeLogAgentTest extends TestCase
             new DbSyncCreatedSignalData(HilosDbContext::users, '7', [], receiptId: 41, writerAgentId: null),
             'source', SignalConstants::DB_SYNC_CREATED,
         );
-        $agent->onTick();
+        $agent->publishLiveWindows();
         self::assertSame([null, count($portion)], $reads);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([null, count($portion)], $reads);
         self::assertSame([[...$portion, count($portion) + 1]], $windows->history);
@@ -500,7 +520,12 @@ final class HilosChangeLogAgentTest extends TestCase
             [[ChangeLogEntry::record_key => [7, '001'], ChangeLogEntry::mutation_type => 'update']],
             journalFailure: new DatabaseException('journal read failed'),
         );
-        $agent->onTick();
+        $agent->resetSentSignals(1);
+        $agent->watchSentSignal(1);
+        $agent->handleSentSignalOutcome(new SentSignalOutcome(
+            1, HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS, ChangeLogReadOwnerAgent::AGENT_TYPE, DeliveryOutcome::Done,
+        ));
+        $agent->publishLiveWindows();
 
         self::assertSame([[41, 'business-writer']], $objects->writers);
         self::assertEquals([[
@@ -508,6 +533,26 @@ final class HilosChangeLogAgentTest extends TestCase
             new CustomTriggerRowsSignalData('project_journaled', ['inventory_recount'], [], [[7, '001']], []),
         ]], $agent->outgoing);
         self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
+    }
+
+    public function testTriggerDeliveryLeavesTheWorkerBeforeAHistoryReadThatFails(): void
+    {
+        $this->assertDeliveryPrecedesHistoryRead();
+    }
+
+    public function testHistoryReadProceedsWhileAnUnrelatedReplyStillNeedsWriting(): void
+    {
+        $this->assertDeliveryPrecedesHistoryRead(unrelatedReply: true);
+    }
+
+    public function testAnAcceptedContinuationOfTheReceiptLeavesTheWorkerBeforeHistoryReadsIt(): void
+    {
+        $this->assertDeliveryPrecedesHistoryRead(continuedReceipt: true);
+    }
+
+    public function testATerminalTriggerRefusalReleasesHistoryRead(): void
+    {
+        $this->assertDeliveryPrecedesHistoryRead(refusal: new DeliveryRefusal(DeliveryRefusalReason::AgentStopped));
     }
 
     public function testAFailedReadFreezesEveryWindowThroughItsDoorAndIsNotRemembered(): void
@@ -529,7 +574,7 @@ final class HilosChangeLogAgentTest extends TestCase
                 return $this->receiptRows($receiptId, [501]);
             });
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([
             ['feed-viewer', 'journal read failed'],
@@ -542,7 +587,7 @@ final class HilosChangeLogAgentTest extends TestCase
 
         // Nothing was remembered: the next write reads the receipt from its start, and its row is still new.
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([null, null], $reads);
         self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
@@ -569,9 +614,9 @@ final class HilosChangeLogAgentTest extends TestCase
         $entries->expects(self::once())->method('sectionEntriesByIds')->with([502], false)
             ->willReturn(ChangeLogReadCollection::fromArray([]));
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame([null, 502, null], $reads);
         self::assertSame([[ChangeLogFeedItemKind::RECEIPT, 41, true], [ChangeLogFeedItemKind::RECEIPT, 41, true]], $windows->feed);
@@ -598,7 +643,7 @@ final class HilosChangeLogAgentTest extends TestCase
         // A write of noisy columns alone leaves no journal row; the next write under the receipt is no new row to the feed.
         foreach (range(1, 3) as $tick) {
             $this->write($agent, 41);
-            $agent->onTick();
+            $agent->publishLiveWindows();
         }
 
         self::assertSame([null, 501, 501], $reads);
@@ -625,11 +670,11 @@ final class HilosChangeLogAgentTest extends TestCase
             }),
         );
         $this->write($agent, 42);
-        $agent->onTick();
+        $agent->publishLiveWindows();
         self::assertSame([], $declared);
 
         $this->write($agent, 41);
-        $agent->onTick();
+        $agent->publishLiveWindows();
 
         self::assertSame(['publish journal receipt 41 to live windows'], $declared);
         self::assertSame([
@@ -655,7 +700,7 @@ final class HilosChangeLogAgentTest extends TestCase
         );
         foreach (range(1, 3) as $tick) {
             $this->write($agent, 41);
-            $agent->onTick();
+            $agent->publishLiveWindows();
         }
 
         $created = [[ChangeLogFeedItemKind::RECEIPT, 41, true]];
@@ -758,11 +803,178 @@ final class HilosChangeLogAgentTest extends TestCase
     }
 
     /**
+     * @param bool $unrelatedReply Whether a later pong stays buffered after the trigger delivery
+     * @param bool $continuedReceipt Whether the daemon already sent a later commit of this receipt
+     * @param ?DeliveryRefusal $refusal Terminal refusal from the daemon, or null for success
+     */
+    private function assertDeliveryPrecedesHistoryRead(
+        bool $unrelatedReply = false,
+        bool $continuedReceipt = false,
+        ?DeliveryRefusal $refusal = null,
+    ): void {
+        $windows = $this->openWindows([HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY => ['history-viewer']]);
+        $pending = '';
+        $written = '';
+        $reads = [];
+        $writeAttempts = 0;
+        $pass = 1;
+        $firstKey = [7, '001'];
+        $secondKey = [8, '002'];
+        $reply = WorkerDaemonClient::encodeLine(new WorkerPongDTO());
+        [$agent, $objects] = $this->forwardCustomTriggerRows(
+            ChangeLogReadOwnerApp::class,
+            [[ChangeLogEntry::record_key => $firstKey, ChangeLogEntry::mutation_type => 'update']],
+            readOnWorker: static function () use (&$reads, &$written, &$pending, &$pass): never {
+                $reads[] = [$written, $pending, $pass];
+                throw new DatabaseException('journal read failed');
+            },
+            continuedTouches: $continuedReceipt
+                ? [[ChangeLogEntry::record_key => $secondKey, ChangeLogEntry::mutation_type => 'update']]
+                : null,
+            runOnWorker: function (ChangeLogReceiverAgent $agent, AgentSignalData $source) use (
+                &$pending, &$written, &$writeAttempts, &$pass, $unrelatedReply, $continuedReceipt, $refusal,
+            ): void {
+                $this->runDeliveryWorker(
+                    $agent, $source, $pending, $written, $writeAttempts, $pass, $unrelatedReply, $continuedReceipt, $refusal,
+                );
+            },
+        );
+
+        self::assertSame(array_fill(0, $continuedReceipt ? 2 : 1, [41, 'business-writer']), $objects->writers);
+        self::assertSame($continuedReceipt ? 3 : 2, $writeAttempts);
+        self::assertSame($continuedReceipt ? 2 : 1, substr_count($written, HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_ROWS));
+        self::assertStringContainsString(json_encode($firstKey, JSON_THROW_ON_ERROR), $written);
+        if ($continuedReceipt) {
+            self::assertStringContainsString(json_encode($secondKey, JSON_THROW_ON_ERROR), $written);
+        }
+        self::assertStringEndsWith("\n", $written);
+        if ($unrelatedReply) {
+            self::assertSame($reply, $pending);
+        } else {
+            self::assertSame('', $pending);
+        }
+        self::assertSame([[$written, $pending, $continuedReceipt ? 6 : 4]], $reads);
+        self::assertSame([['history-viewer', 'journal read failed']], $windows->frozen);
+        self::assertSame(['Cannot publish journal receipt 41 to live windows: journal read failed'], $agent->errors);
+    }
+
+    /**
+     * @param ChangeLogReceiverAgent $agent Journal agent using the real signal router
+     * @param AgentSignalData $source Committed source write, reused for the continuation
+     * @param string $pending Bytes the socket has yet to accept
+     * @param string $written Bytes the socket accepted
+     * @param int $writeAttempts Attempts to write a trigger delivery
+     * @param int $pass Current worker pass, starting with the first dispatch
+     * @param bool $unrelatedReply Whether to add a later pong
+     * @param bool $continuedReceipt Whether to receive a second trigger frame
+     * @param ?DeliveryRefusal $refusal Terminal refusal from the daemon, or null for success
+     */
+    private function runDeliveryWorker(
+        ChangeLogReceiverAgent $agent,
+        AgentSignalData $source,
+        string &$pending,
+        string &$written,
+        int &$writeAttempts,
+        int &$pass,
+        bool $unrelatedReply,
+        bool $continuedReceipt,
+        ?DeliveryRefusal $refusal,
+    ): void {
+        $client = $this->createMock(WorkerDaemonClient::class);
+        $client->method('isConnected')->willReturn(true);
+        $client->method('hasPendingWrite')->willReturnCallback(static function () use (&$pending): bool {
+            return $pending !== '';
+        });
+        $client->method('send')->willReturnCallback(static function (WorkerDTO $frame) use (&$pending): void {
+            $pending .= WorkerDaemonClient::encodeLine($frame);
+        });
+        $client->method('sendEncodedLine')->willReturnCallback(static function (string $line) use (&$pending): void {
+            $pending .= $line;
+        });
+        $client->method('write')->willReturnCallback(static function () use (&$pending, &$written, &$writeAttempts, $unrelatedReply): void {
+            if ($pending === '' || ($unrelatedReply && $writeAttempts === 2)) {
+                return;
+            }
+            // First only a prefix, then exactly the rest of the trigger frame, leaving any later reply buffered.
+            $bytes = ++$writeAttempts === 1 ? 1 : strpos($pending, "\n") + 1;
+            $written .= substr($pending, 0, $bytes);
+            $pending = substr($pending, $bytes);
+        });
+
+        $incoming = [];
+        $client->method('getNextMessage')->willReturnCallback(static function () use (&$incoming): ?WorkerDTO {
+            return array_shift($incoming);
+        });
+        $client->method('read')->willReturnCallback(static function () use (
+            &$incoming, &$pass, &$written, $agent, $source, $unrelatedReply, $continuedReceipt, $refusal,
+        ): void {
+            if ($pass === 2 && $unrelatedReply) {
+                $incoming[] = new WorkerPingDTO();
+            }
+            if ($pass === 4 || ($pass === 6 && $continuedReceipt)) {
+                $lines = explode("\n", trim($written));
+                $sent = WorkerAgentMessageDTO::fromArray(json_decode(end($lines), true, flags: JSON_THROW_ON_ERROR));
+                self::assertNotNull($sent->sendId);
+                self::assertTrue($sent->reportDone);
+                $incoming[] = new DaemonAgentSignalOutcomeDTO(
+                    $agent->getId(),
+                    $sent->signal->signalName->getName(),
+                    ChangeLogReadOwnerAgent::AGENT_TYPE,
+                    $sent->sendId,
+                    $refusal === null ? DeliveryOutcome::Done : DeliveryOutcome::Refused,
+                    $refusal,
+                );
+            }
+            if ($pass === 4 && $continuedReceipt) {
+                $incoming[] = new DaemonAgentMessageDTO($agent->getId(), new SignalDTO(
+                    new SignalSource(SignalSource::AGENT),
+                    new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                    new SignalName(HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED),
+                    $source,
+                ));
+            }
+        });
+
+        $roster = $this->getMockBuilder(AgentManager::class)->onlyMethods(['createAgent'])->getMock();
+        $roster->addAgent($agent->getId(), $agent);
+        $worker = $this->getMockBuilder(WorkerManager::class)->disableOriginalConstructor()
+            ->onlyMethods([
+                'createSignalRouter', 'createAgentManager', 'connectToDaemon', 'setupSignalHandlers',
+                'setupErrorHandling', 'sleepWithPreciseTiming', 'waitTime', 'cleanup', 'createPageSignalRouter',
+            ])->getMock();
+        $worker->method('createSignalRouter')->willReturn(Hilos::$sr);
+        $worker->method('createAgentManager')->willReturn($roster);
+        $worker->method('createPageSignalRouter')->willReturn($this->createStub(PageSignalRouter::class));
+        $worker->__construct(1);
+        $worker->method('waitTime')->willReturn(1.0);
+        $worker->method('connectToDaemon')->willReturnCallback(static function () use ($worker, $client): void {
+            new ReflectionProperty(WorkerManager::class, 'daemonClient')->setValue($worker, $client);
+        });
+        $worker->method('sleepWithPreciseTiming')->willReturnCallback(static function () use (&$pass, $worker): void {
+            if (++$pass === 7) {
+                new ReflectionProperty(WorkerManager::class, 'shouldExit')->setValue($worker, true);
+            }
+        });
+        try {
+            $worker->run();
+        } finally {
+            $wake = new ReflectionProperty(WorkerManager::class, 'rtPassWake')->getValue($worker);
+            RtRowArena::process()->unbindPassWake($wake);
+            SourceInterestRegistry::readsWhatItMounts();
+            ExecutionContext::clear();
+        }
+
+    }
+
+    /**
      * @param class-string<Hilos> $app Topology declaring the affected collection's owner, if any
      * @param list<array{record_key: list<int|string>, mutation_type: string}> $touches Receipt rows for the affected table
      * @param ?string $writerAgentId Original writer carried by the trigger frame
      * @param ?DatabaseException $failure Failure returned by the writer update
      * @param ?DatabaseException $journalFailure Failure returned by the live windows' journal read
+     * @param ?Closure(): ChangeLogReadCollection $readOnWorker Live read when the delivery uses the worker router
+     * @param ?list<array{record_key: list<int|string>, mutation_type: string}> $continuedTouches Rows returned for a later commit
+     * @param ?Closure(ChangeLogReceiverAgent, AgentSignalData): void $runOnWorker Runs the worker while the trigger catalog is installed
      * @return array{ChangeLogReceiverAgent, ChangeLogReceiverObjects} Agent and recording ORM door
      */
     private function forwardCustomTriggerRows(
@@ -771,6 +983,9 @@ final class HilosChangeLogAgentTest extends TestCase
         ?string $writerAgentId = 'business-writer',
         ?DatabaseException $failure = null,
         ?DatabaseException $journalFailure = null,
+        ?Closure $readOnWorker = null,
+        ?array $continuedTouches = null,
+        ?Closure $runOnWorker = null,
     ): array {
         $triggerSource = new TriggerSourceState();
         $appClass = new ReflectionProperty(Hilos::class, 'appClass');
@@ -787,14 +1002,23 @@ final class HilosChangeLogAgentTest extends TestCase
         [$agent, $objects] = $this->receiver();
         $objects->failure = $failure;
         $entries = $this->createMock(DbChangeLogEntries::class);
-        $entries->expects(self::once())->method('receiptTouches')
+        $touchReads = $continuedTouches === null ? [$touches] : [$touches, $continuedTouches];
+        $entries->expects(self::exactly(count($touchReads)))->method('receiptTouches')
             ->with(41, [ChangeLogReadProjectEntity::_table])
-            ->willReturn([
-                DbChangeLogEntries::HAS_TARGET_ENTRIES => $touches !== [],
-                DbChangeLogEntries::ROWS_BY_TABLE => $touches === [] ? [] : [ChangeLogReadProjectEntity::_table => $touches],
-            ]);
+            ->willReturnCallback(static function () use (&$touchReads): array {
+                $rows = array_shift($touchReads);
+                return [
+                    DbChangeLogEntries::HAS_TARGET_ENTRIES => $rows !== [],
+                    DbChangeLogEntries::ROWS_BY_TABLE => $rows === [] ? [] : [ChangeLogReadProjectEntity::_table => $rows],
+                ];
+            });
         if ($journalFailure !== null) {
             $entries->method('receiptEntries')->willThrowException($journalFailure);
+        }
+        if ($readOnWorker !== null) {
+            $agent->sendThroughRouter = true;
+            $agent->resetSentSignals(Hilos::$sr->firstAvailableAgentSendId());
+            $entries->method('receiptEntries')->willReturnCallback($readOnWorker);
         }
         $db = $this->createStub(HilosDbContext::class);
         $db->method('__get')->willReturnMap([
@@ -830,6 +1054,7 @@ final class HilosChangeLogAgentTest extends TestCase
             ExecutionContext::run(new ExecutionFrame($agent->getId()), static fn () => $agent->onSignalAgent(
                 $source, 'transport-source', HilosSignalConstants::CHANGE_LOG_CUSTOM_TRIGGER_FIRED,
             ));
+            $runOnWorker?->__invoke($agent, $source);
 
             return [$agent, $objects];
         } finally {
@@ -910,7 +1135,7 @@ final class HilosChangeLogAgentTest extends TestCase
     {
         $windows = new ChangeLogLiveWindowsRecorder();
         $windows->acceptKeys = $acceptKeys;
-        $router = $this->createStub(SignalRouter::class);
+        $router = $this->getMockBuilder(SignalRouter::class)->onlyMethods(['getAcceptKeysForPage'])->getMock();
         $router->method('getAcceptKeysForPage')
             ->willReturnCallback(static fn (string $page): array => $windows->acceptKeys[$page] ?? []);
         Hilos::$sr = $router;
@@ -1117,6 +1342,8 @@ final class ChangeLogReceiverAgent extends AbstractHilosChangeLogAgent
     /** @var list<array{string, SignalDataInterface}> Signals sent by the journal agent */
     public array $outgoing = [];
 
+    public bool $sendThroughRouter = false;
+
     /** @param CommandReplyDTO $reply Reply the handler built */
     public function replyToCommand(CommandReplyDTO $reply): void
     {
@@ -1132,6 +1359,9 @@ final class ChangeLogReceiverAgent extends AbstractHilosChangeLogAgent
     public function sendToAgent(string $signalName, SignalDataInterface $data, ?string $commandAttemptId = null): int
     {
         $this->outgoing[] = [$signalName, $data];
+        if ($this->sendThroughRouter) {
+            return parent::sendToAgent($signalName, $data, $commandAttemptId);
+        }
         return count($this->outgoing);
     }
 

@@ -25,7 +25,9 @@ use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\Exception\AgentException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
+use Hilos\Core\Agent\Hilos\AbstractHilosChangeLogAgent;
 use Hilos\Core\Table\Exception\TableRowKeyMissingException;
+use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerRowsReread;
 use Hilos\Database\ChangeLog\CustomTriggerRowsSignalData;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
@@ -373,9 +375,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     private array $heldForRtSyncStream = [];
     /**
      * @var array<string, int> Frames that wait for their turn behind the stream's operations and keep their order -
-     *      reports of an agent's start or stop, answers to a socket - counted by the agent or the socket they name
-     *      ({@see self::orderKeyOf()}) until each is written ({@see self::sendToDaemon()}). Process-local like the
-     *      stream: gone with the connection.
+     *      reports of an agent's start or stop, answers to a socket, and journal row deliveries -
+     *      counted by order key ({@see self::orderKeyOf()}) until each enters the IPC buffer. Process-local
+     *      like the stream: gone with the connection.
      */
     private array $waitingInTurn = [];
     /**
@@ -688,6 +690,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                     $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_UPLOAD_RECEIPTS, $failure);
                 }
 
+                $this->publishChangeLogWindows();
+
                 // What the RT pass still owes after the wakes of this iteration: the portions of a
                 // streamed operation or of a part to send, and the arena's shared retirement.
                 if ($this->hasRtPassWork()) {
@@ -819,6 +823,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             $deadline = min($deadline, $loopStartTime + ($agent instanceof AbstractAgent
                 ? $agent->getMaxIdleSleepSeconds()
                 : AbstractAgent::DEFAULT_IDLE_SLEEP_SECONDS));
+            if ($agent instanceof AbstractHilosChangeLogAgent && $agent->hasPendingLivePublication()) {
+                $deadline = min($deadline, $shortDeadline);
+            }
             if (isset($this->failedAgentTicks[$agentId])) {
                 $deadline = min($deadline, $shortDeadline);
             } elseif ($agent instanceof AbstractAgent) {
@@ -2469,10 +2476,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * turn ({@see self::sendToDaemon()}): the agent whose start or stop it reports
      * ({@see self::lifecycleAgentIdOf()}), or the socket an answer to one browser is addressed to - the
      * response to its handshake, and the rotation ticket, the answer to its sign-in and whatever else the
-     * agent sends that socket behind it. An agent and a socket are named apart, so neither stands for the other.
+     * agent sends that socket behind it.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
-     * @return ?string What the frame keeps its order with, or null when it names no agent's start or stop and no socket
+     * @return ?string What the frame keeps its order with, or null when no order key applies
      */
     private static function orderKeyOf(WorkerDTO|array $message): ?string
     {
@@ -2480,7 +2487,10 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         if ($agentId !== null) {
             return self::ORDER_OF_AGENT . $agentId;
         }
-        if (!$message instanceof WorkerAgentMessageDTO || $message->signal->signalType->getType() !== SignalTypeConstants::WS_USER) {
+        if (!$message instanceof WorkerAgentMessageDTO) {
+            return null;
+        }
+        if ($message->signal->signalType->getType() !== SignalTypeConstants::WS_USER) {
             return null;
         }
         $answer = $message->signal->data;
@@ -6076,6 +6086,44 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 return;
             }
             $this->daemonClient->write();
+        }
+    }
+
+    /**
+     * Releases live journal reads after this pass has handled its incoming continuations and delivery outcomes.
+     *
+     * A continuation already accepted behind an RT or source wait can still add rows to the same receipt.
+     * Leave just those receipts pending until their frames have run.
+     */
+    private function publishChangeLogWindows(): void
+    {
+        $agent = $this->agentManager->getAgent(HilosAgentType::HILOS_CHANGE_LOG);
+        if (!$agent instanceof AbstractHilosChangeLogAgent || !$agent->hasPendingLivePublication()
+            || $this->daemonClient?->isConnected() !== true) {
+            return;
+        }
+
+        $deferredReceipts = [];
+        foreach ([
+            ...$this->heldForRtSyncStream,
+            ...($this->parkedFrames[self::PARKED_LINK_KEY] ?? []),
+            ...($this->parkedFrames[SourceConsumer::agent($agent->getId())] ?? []),
+        ] as $frame) {
+            if ($frame instanceof DaemonAgentMessageDTO && $frame->agentId === $agent->getId()
+                && $frame->signal->data instanceof AgentSignalData && $frame->signal->data->data instanceof CustomTriggerFiredSignalData) {
+                $deferredReceipts[$frame->signal->data->data->receiptId] = true;
+            }
+        }
+
+        $this->setCurrentAgentId($agent->getId());
+        Database::handlerStart();
+        try {
+            $agent->publishLiveWindows($deferredReceipts);
+            $this->endUnit(WorkerTickUnit::AGENT, $agent->getId());
+        } catch (Throwable $failure) {
+            $this->endUnit(WorkerTickUnit::AGENT, $agent->getId(), $failure);
+        } finally {
+            ExecutionContext::clear();
         }
     }
 

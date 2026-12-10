@@ -8,10 +8,13 @@ use DateTimeImmutable;
 use DateTimeZone;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
 use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
+use Hilos\Core\Agent\SentSignalDoneListener;
+use Hilos\Core\Agent\SentSignalOutcome;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
@@ -23,6 +26,7 @@ use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
 use Hilos\Database\ChangeLog\CustomTriggerDelivery;
 use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Exception\DbCollectionNotReadableException;
 use Hilos\Database\Exception\InvalidMountedCollectionException;
 use Hilos\Database\Exception\Transaction\NestedTransactionRefusedException;
 use Hilos\Database\Schema\JournaledTables;
@@ -33,10 +37,9 @@ use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\WiringRefusal;
-use LogicException;
 
 /** Cluster reader for the Change Log section, hosted in a dedicated worker. */
-abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
+abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent implements SentSignalDoneListener
 {
     public const string AGENT_TYPE = HilosAgentType::HILOS_CHANGE_LOG;
 
@@ -66,6 +69,12 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     /** What this worker published into the open feed and table-history windows, created on first use */
     private ?ChangeLogLiveWindows $liveWindows = null;
 
+    /** @var array<int, true> Receipts marked while a live window was open */
+    private array $pendingLiveReceipts = [];
+
+    /** @var array<int, int> Receipt by worker-local trigger delivery number, until its terminal outcome */
+    private array $triggerDeliveryReceipts = [];
+
     /**
      * Adds every mounted journaled collection using Entity metadata alone.
      *
@@ -78,15 +87,34 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
     }
 
     /**
-     * Publishes the receipts written since the last tick into the open feed and table-history windows.
-     *
-     * @throws HilosException When the parent tick fails or the worker's wiring does not admit the journal read
-     * @throws LogicException When a project item factory rejects a returned row
+     * @internal
+     * @return bool Whether publication needs another worker pass
      */
-    public function onTick(): void
+    final public function hasPendingLivePublication(): bool
     {
-        parent::onTick();
-        $this->liveWindows()->flush();
+        return $this->pendingLiveReceipts !== [];
+    }
+
+    /**
+     * Publishes marked receipts whose accepted trigger work has settled.
+     *
+     * @internal Called after a worker drains its input, including signal outcomes and new trigger continuations.
+     * @param array<int, true> $deferredReceipts Receipts with trigger frames still parked on this worker
+     * @throws DbCollectionNotReadableException When the worker's wiring does not admit the journal read
+     */
+    final public function publishLiveWindows(array $deferredReceipts = []): void
+    {
+        foreach (array_diff_key($this->pendingLiveReceipts, array_flip($this->triggerDeliveryReceipts), $deferredReceipts) as $receiptId => $_) {
+            unset($this->pendingLiveReceipts[$receiptId]);
+            $this->liveWindows()->mark($receiptId);
+        }
+        $this->liveWindows?->flush();
+    }
+
+    /** @param SentSignalOutcome $outcome Completed delivery of a confirmed signal */
+    public function onSentSignalDone(SentSignalOutcome $outcome): void
+    {
+        unset($this->triggerDeliveryReceipts[$outcome->sendId]);
     }
 
     /**
@@ -107,7 +135,9 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
                 if (!$fired instanceof CustomTriggerFiredSignalData) {
                     throw new InvalidAgentSignalPayloadException($name, CustomTriggerFiredSignalData::class, $fired);
                 }
-                CustomTriggerDelivery::forward($fired, $this, $this->recordWriter(...));
+                CustomTriggerDelivery::forward($fired, $this, $this->recordWriter(...), function (int $sendId) use ($fired): void {
+                    $this->triggerDeliveryReceipts[$sendId] = $fired->receiptId;
+                });
                 $this->markLiveWindows($fired->receiptId);
                 return;
 
@@ -209,6 +239,13 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
         ]));
     }
 
+    /** @param SentSignalOutcome $outcome Failed delivery of a confirmed signal */
+    protected function onSentSignalFailed(SentSignalOutcome $outcome): void
+    {
+        unset($this->triggerDeliveryReceipts[$outcome->sendId]);
+        parent::onSentSignalFailed($outcome);
+    }
+
     /**
      * @param DbSyncSignalDataInterface $data Committed row fact carrying its original writer
      */
@@ -262,7 +299,10 @@ abstract class AbstractHilosChangeLogAgent extends AbstractHilosAgent
                 return;
             }
 
-            $this->liveWindows()->mark($receiptId);
+            if ((Hilos::$sr?->getAcceptKeysForPage(HilosPageConstants::HILOS_CHANGE_LOG_FEED) ?? []) !== []
+                || (Hilos::$sr?->getAcceptKeysForPage(HilosPageConstants::HILOS_CHANGE_LOG_TABLE_HISTORY) ?? []) !== []) {
+                $this->pendingLiveReceipts[$receiptId] = true;
+            }
         } catch (InvalidMountedCollectionException $failure) {
             $this->logAgentError("Cannot mark journal receipt {$receiptId} for live windows: {$failure->getMessage()}");
         }

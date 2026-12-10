@@ -26,8 +26,9 @@ use Hilos\Utils\Helpers\RandomHelper;
  * stock as it does; a product is written under the products library's frame, through
  * {@see asProductsLibrary()}. The products are held by the products library and keep their promise
  * to read whole, so a case writes its rows past the libraries first and then has the products
- * library declare its set again. The stock is not held, as in the page's process, so it is read by
- * SQL on the product column. The rollback forgets those reads with the rows.
+ * library declare its set again. The page reads totals from those held products. Tests apply
+ * product facts explicitly because the rollback scope holds the after-commit work.
+ * The warehouse lookup still reads the stored stock rows of placed pieces.
  */
 abstract class ProductsTableEnvironment extends StockLibraryEnvironment
 {

@@ -175,7 +175,7 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
         }
         $row = $this->rowOfProduct(Hilos::$db->products[(int) $change->sourceId]);
 
-        return $row === null ? null : $this->mutation($change->mutationType, $row->id, $row);
+        return $this->mutation($change->mutationType, $row->id, $row);
     }
 
     /**
@@ -393,7 +393,7 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
     }
 
     /**
-     * Every product of the catalog as a row payload, its stock totals read in one call.
+     * Every product held by the catalog owner as a row payload.
      *
      * The catalog is walked as the set the products library holds whole; a process that does not
      * hold it is refused loudly rather than shown an empty or partial window.
@@ -415,22 +415,22 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
 
     /**
      * @param Product $product Product to project
-     * @return ?ProductTableRow The product with its stored units, or null if its row has gone
+     * @return ProductTableRow The product with the stock total held by its owner
      * @throws DatabaseException When its category, its stock rows or its warehouse cannot be read
      * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
      */
-    private function rowOfProduct(Product $product): ?ProductTableRow
+    private function rowOfProduct(Product $product): ProductTableRow
     {
-        return $this->rowsOf([$product])[0] ?? null;
+        return $this->rowsOf([$product])[0];
     }
 
     /**
-     * Reads the stored units in one batch and looks up warehouses only for placed unique pieces.
+     * Projects the products' held units and looks up warehouses only for placed unique pieces.
      *
      * @param list<Product> $products Products in catalog or mutation order
-     * @return list<ProductTableRow> Rows for products still in the database, in the same order
+     * @return list<ProductTableRow> Rows for the supplied products, in the same order
      * @throws DatabaseException When products, categories, stock rows or warehouses cannot be read
      * @throws ObjectCollectionNullException When a backing collection for the stored stock reads is unavailable
      * @throws LogicException When a collection is not configured
@@ -438,10 +438,9 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      */
     private function rowsOf(array $products): array
     {
-        $units = Hilos::$db->products->storedStockUnits(...array_map(static fn(Product $product): int => $product->id, $products));
         $placedIds = [];
         foreach ($products as $product) {
-            if ($product->kind === ProductKind::UNIQUE && ($units[$product->id] ?? 0) > 0) {
+            if ($product->kind === ProductKind::UNIQUE && $product->stockUnits > 0) {
                 $placedIds[] = $product->id;
             }
         }
@@ -449,9 +448,7 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
         $warehouseIds = Hilos::$db->productWarehouseStocks->storedSingleWarehouseIdsOfProducts(...$placedIds);
         $rows = [];
         foreach ($products as $product) {
-            if (isset($units[$product->id])) {
-                $rows[] = $this->rowFromProduct($product, $units[$product->id], $warehouseIds[$product->id] ?? null);
-            }
+            $rows[] = $this->rowFromProduct($product, $warehouseIds[$product->id] ?? null);
         }
 
         return $rows;
@@ -462,15 +459,16 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
      * remove a category or a warehouse a product still names.
      *
      * @param Product $product Product to project
-     * @param int $units Stored product.stock_units
      * @param ?int $warehouseId Warehouse keeping a placed unique piece
      * @return ProductTableRow The product as the table shows it
      * @throws DatabaseException When its category or its warehouse cannot be read
      * @throws LogicException When a collection is not configured
      * @throws InvalidArgumentException When a loaded item has the wrong type or the picture variant is undeclared
      */
-    private function rowFromProduct(Product $product, int $units, ?int $warehouseId): ProductTableRow
+    private function rowFromProduct(Product $product, ?int $warehouseId): ProductTableRow
     {
+        $units = $product->stockUnits;
+
         return new ProductTableRow(
             id: $product->id,
             name: $product->name,
@@ -487,7 +485,7 @@ final class ProductsTable extends TableDefinition implements MultiRowViewportTab
     }
 
     /**
-     * Updates of the rows of several products, their stock totals read in one call.
+     * Updates of the rows of several products with their held stock totals.
      *
      * @param list<Product> $products Products to redraw, each at most once
      * @return list<TableRowMutationDTO> One update per product

@@ -1,9 +1,14 @@
+import { resolveHilosPath } from '../../../../../../framework/frontend/core/src/routing/hilosAdmin.js'
+import { HilosPages } from '../../../../../../framework/frontend/core/src/routing/hilosPages.js'
 import { expect, test as base } from '../../test.js'
 import {
   cleanupFixtures,
+  clusterCommandChannel,
   clusterPlacementNode,
+  expectClusterLeaderUnchanged,
   expectClusterSingleAgents,
   gotoPage,
+  inspectClusterNode,
   readClusterBrowserStand,
   requestClusterNodeStop,
   typeInto,
@@ -24,11 +29,13 @@ import {
 
 const test = base.extend<{ cleanup: TestCleanup }>({ cleanup: cleanupFixtures })
 const stand = readClusterBrowserStand()
+const productsAgent = 'products_library'
+const stockAgent = 'stock_library'
 const libraries = [
   'warehouses_library',
   'categories_library',
-  'products_library',
-  'stock_library',
+  productsAgent,
+  stockAgent,
 ]
 const productId = 17
 const warehouseId = 3
@@ -44,7 +51,7 @@ const expectedWarehouseTotals = {
 test('catalog edits reach an administrator on the other master', async ({
   browser,
   cleanup,
-}) => {
+}, info) => {
   await test.step('each catalog library runs once on a worker', async () => {
     await expectClusterSingleAgents(expect, stand, libraries)
     for (const id of libraries) {
@@ -119,7 +126,63 @@ test('catalog edits reach an administrator on the other master', async ({
     await unchanged()
   })
 
-  await test.step('setting seven units updates both Stock and Warehouses on the other master', async () => {
+  const leader = await inspectClusterNode(stand, stand.leader)
+  const { productsNode, stockNode } =
+    await test.step('Products and Stock are owned on separate workers', async () => {
+      let productsNode = await clusterPlacementNode(
+        expect,
+        stand,
+        productsAgent,
+      )
+      const stockNode = await clusterPlacementNode(expect, stand, stockAgent)
+      if (productsNode === stockNode) {
+        const command = clusterCommandChannel(stand, productsNode)
+        const restart = await command('agent:restart', {
+          agentType: productsAgent,
+          agentIndex: null,
+          nodeId: productsNode,
+        })
+        await info.attach('products-library-restart.json', {
+          body: JSON.stringify({ productsNode, stockNode, restart }),
+          contentType: 'application/json',
+        })
+        productsNode = await clusterPlacementNode(expect, stand, productsAgent)
+      }
+      expect(stand.slaves).toContain(productsNode)
+      expect(stand.slaves).toContain(stockNode)
+      expect(
+        productsNode,
+        `${productsAgent} on ${productsNode}, ${stockAgent} on ${stockNode}`,
+      ).not.toBe(stockNode)
+      await expectClusterLeaderUnchanged(expect, stand, leader)
+      return { productsNode, stockNode }
+    })
+
+  await test.step('setting seven units updates the open Products, Stock and Warehouses windows', async () => {
+    const productsWindows = await Promise.all(
+      [
+        { admin: author, master: stand.leader },
+        { admin: observer, master: stand.follower },
+      ].map(async ({ admin, master }) => {
+        const page = await admin.page.context().newPage()
+        const window = await watchCatalogPage(page, stand, master, cleanup)
+        await gotoPage(expect, page, '/hilos/products')
+        const table = page.getByTestId('admin-products-table')
+        await typeInto(
+          table.getByTestId('hilos-table-search'),
+          'Universal soil mix 10 L',
+        )
+        await expect(table.getByTestId('hilos-table-count')).toHaveText(
+          '1 – 1 of 1',
+        )
+        const row = table.getByTestId(`hilos-table-row-${productId}`)
+        await expect(
+          row.getByRole('cell', { name: '130', exact: true }),
+        ).toBeVisible()
+        return { row, unchanged: await markCatalogWindow(window) }
+      }),
+    )
+
     await gotoPage(expect, tab, stockPath)
     const row = productStockRow(tab, warehouseId)
     await expect(
@@ -143,24 +206,103 @@ test('catalog edits reach an administrator on the other master', async ({
     )
     await stockUnchanged()
     await warehousesUnchanged()
+    for (const { row, unchanged } of productsWindows) {
+      await expect(
+        row.getByRole('cell', { name: '137', exact: true }),
+      ).toBeVisible()
+      await unchanged()
+    }
+    expect(await clusterPlacementNode(expect, stand, productsAgent)).toBe(
+      productsNode,
+    )
+    expect(await clusterPlacementNode(expect, stand, stockAgent)).toBe(
+      stockNode,
+    )
+    await expectClusterLeaderUnchanged(expect, stand, leader)
   })
 
-  const previousStockHost = await clusterPlacementNode(
-    expect,
-    stand,
-    'stock_library',
-  )
-  expect(['s1', 's2']).toContain(previousStockHost)
+  await test.step('the stock change and its receipt retain the stock library writer', async () => {
+    const history = await author.page.context().newPage()
+    await gotoPage(
+      expect,
+      history,
+      resolveHilosPath(HilosPages.CHANGE_LOG_TABLE_HISTORY, {
+        tableId: 'product',
+        record: String(productId),
+      }),
+    )
+    const trigger = 'shop_product_stock_units_after_insert'
+    const historyRow = history
+      .getByTestId(/^hilos-table-row-/)
+      .filter({
+        has: history
+          .getByTestId(
+            /^hilos-change-log-history-custom-trigger-.+-stock_units$/,
+          )
+          .filter({ hasText: trigger }),
+      })
+      .filter({ has: history.getByText('130', { exact: true }) })
+      .filter({ has: history.getByText('137', { exact: true }) })
+    const receiptButton = historyRow.getByTestId(
+      /^hilos-change-log-history-receipt-/,
+    )
+    await expect(receiptButton).toHaveAccessibleName(/^Receipt #\d+$/)
+    const receiptName = await receiptButton.getAttribute('aria-label')
+    const modal = history.getByTestId('modal')
+    const receipt = history.getByTestId('hilos-change-log-detail')
+    const header = receipt.locator(':scope > dl').first()
+    const writer = header.getByText('Agent', { exact: true }).locator('+ dd')
+    await expect
+      .poll(async () => {
+        if (await modal.isVisible()) {
+          await modal.getByTestId('modal-close').click()
+          await expect(modal).toBeHidden()
+        }
+        await receiptButton.click()
+        await expect(modal).toHaveAccessibleName(receiptName ?? '')
+        const error = modal.getByTestId('hilos-change-log-detail-error')
+        await expect(header.or(error)).toBeVisible()
+        await expect(error).toHaveCount(0)
+        return await writer.textContent()
+      })
+      .toBe(stockAgent)
+    await expect(
+      header.getByText('Action', { exact: true }).locator('+ dd'),
+    ).toHaveText('product_stock_set_units')
+    const entry = receipt.getByTestId(/^hilos-change-log-entry-\d+$/).filter({
+      has: history.getByText(`product #${productId}`, { exact: true }),
+    })
+    await expect(
+      entry.getByTestId(/^hilos-change-log-custom-trigger-\d+-stock_units$/),
+    ).toContainText(trigger)
+    await expect(
+      entry.getByTestId(/^hilos-change-log-value-\d+-stock_units-old$/),
+    ).toHaveText('130')
+    await expect(
+      entry.getByTestId(/^hilos-change-log-value-\d+-stock_units-new$/),
+    ).toHaveText('137')
+    await info.attach('stock-change.json', {
+      body: JSON.stringify({
+        leader: leader.leaderId,
+        term: leader.term,
+        productsNode,
+        stockNode,
+        receipt: receiptName,
+      }),
+      contentType: 'application/json',
+    })
+  })
+
   requestClusterNodeStop(
     stand,
-    previousStockHost,
+    stockNode,
     'Move the active stock library to the remaining worker',
     {
-      previousStockHost,
+      previousStockHost: stockNode,
       productId,
       warehouseId,
       expectedWarehouseTotals,
     },
-    'stock_library',
+    stockAgent,
   )
 })

@@ -7,7 +7,6 @@ namespace Demo\Chat\Database\View\Collection;
 use Demo\Chat\Database\Actions\Collection\BotsActions;
 use Demo\Chat\Database\Object\Collection\Bots as ObjectBots;
 use Demo\Chat\Database\View\Item\Bot;
-use Generator;
 use Hilos\Database\Actions\Exception\ObjectCollectionNullException;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\Exception\View\Collection\ActionsClassException;
@@ -37,32 +36,6 @@ final class Bots extends DbCollection
 
     public const string DB_ITEM_CLASS = Bot::class;
     public const string OBJECT_COLLECTION_CLASS = ObjectBots::class;
-
-    /**
-     * @return Generator<int, Bot> Temporary views of the bot profiles and counts from one database read
-     * @throws DatabaseException When the persisted profiles cannot be read
-     * @throws InvalidArgumentException When the primary-key order is invalid
-     * @throws ObjectCollectionNullException When the backing collection is unavailable
-     */
-    public function storedProfiles(): Generator
-    {
-        foreach ($this->objectCollection->storedProfiles() as $id => $bot) {
-            yield $id => new Bot($bot);
-        }
-    }
-
-    /**
-     * @param list<int> $botIds New bots in one create batch
-     * @return array<int, int> Persisted message counts keyed by bot id
-     * @throws DatabaseException When the persisted rows cannot be read
-     * @throws InvalidArgumentException When the entity column is invalid
-     * @throws LogicException When the entity collection class is not configured
-     * @throws ObjectCollectionNullException When the backing collection is unavailable
-     */
-    public function storedMessageCounts(array $botIds): array
-    {
-        return $this->objectCollection->storedMessageCounts($botIds);
-    }
 
     /**
      * Returns a view collection containing only bots with active=true.

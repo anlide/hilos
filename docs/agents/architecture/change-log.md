@@ -18,8 +18,8 @@ not built yet carries the marker of the leaf that will land it. That leaf clears
 the marker in the same commit, by
 [A Rule Written Ahead Of Its Code](../rule-authoring.md#a-rule-written-ahead-of-its-code).
 The archive transfers journal months and lets administrators return batches or
-send them back. Custom project triggers are in the code, except their delivery
-on a cluster, which carries the HIL-2433 marker.
+send them back. Custom project triggers are in the code, including their
+delivery on a cluster to the owner of the touched row.
 
 Four shared names are contracts here: the receipt variable, the journal database
 name, the trigger file format and the channel values. The owning leaf's interview
@@ -1875,7 +1875,13 @@ and announcement timing.
   source frame when the receipt has a journal entry in a declared direct target
   table. A bot reply in chat keeps the bot as its source and records the chat
   agent as its writer.
-- On a cluster, deliver the row to its owner on whichever node holds it (not in the code yet — HIL-2433).
+- On a cluster, a committed ORM write under a receipt delivers affected row
+  keys to the touched table's whole-collection owner wherever it is placed. The
+  owner rereads each row and announces the mapped change through DB sync; this
+  reread and announcement do not join the source receipt. The framework uses
+  confirmed inter-node signals and their normal outcomes and logging. The
+  guarantee covers a successfully delivered receipt-backed write; there is no
+  separate journal retry.
 - For a successful ORM write under a receipt, `CustomTriggerWriteColumns::touchedBy`
   checks the source table and SQL event against the trigger's `writes`,
   `inserts into` and `deletes from` declarations
@@ -1980,9 +1986,8 @@ and announcement timing.
   stops the rest of the batch. Earlier announcements remain in effect. The
   journal keeps the changes, under the active receipt or with a NULL receipt number
   ([What A Trigger Writes](#what-a-trigger-writes)), and cached rows and open
-  screens can stay stale. A Bots page in chat opened afterwards reads the
-  database and shows the new count. Whether a page may read past the owner's
-  copy is P-1599.
+  screens can stay stale. A Bots page in chat reads from its bot owner's View
+  copy and remains stale until an update reaches that copy.
 
 ### What The Section Shows
 
@@ -2017,8 +2022,12 @@ and announcement timing.
 - Chat migration 183 initializes `bot.message_count` from stored
   `event_message` rows grouped by `author_bot_id`, with zero for bots that
   have no messages. This runs before the new trigger files are installed.
-  The Bots page shows that initial count. The first new message a bot sends
-  adds one and journals the increment under its `bot_message` receipt.
+  The Bots page reads that count from the bot owner's View copy on open and
+  creation. The first new message a bot sends adds one and journals the
+  increment under its `bot_message` receipt. Receipt-backed DB deltas update
+  the copy through `message_count`, including when the new value is zero. RT
+  status changes keep their existing partial update path. Existing PHP coverage
+  and two browser scenarios exercise this behavior.
 - Chat history cleanup inserts `chat_cleared` under the `cleanup_history` cron
   receipt. `chat_bot_message_count_reset` on `event` resets nonzero
   `bot.message_count` values to zero, the journal records those updates under
@@ -2030,11 +2039,22 @@ and announcement timing.
   product's warehouse units, using zero for a product with no stock rows.
   The catalog seed recomputes the totals after inserting its stock rows because
   seeding runs before startup installs the triggers. The admin products table
-  reads the stored column for units and availability so it sees a stock change
-  before the product owner receives the updated row. An ORM stock-row change
-  redraws the affected product in an open table. A direct SQL stock write
-  updates the total for the next read. The table names the warehouse of a
-  unique piece when its total is positive and it has exactly one stored stock row.
+  reads units and availability from `product->stockUnits` in the product
+  owner's copy. A stock change produces a separate warehouse fact that redraws
+  a unique piece and its storage location. If that fact arrives first, the
+  piece can briefly show the previous total; the new total arrives with the
+  product fact. The public stock-total calculation remains unchanged. The table
+  names the warehouse of a unique piece when its total is positive and it has
+  exactly one stored stock row.
+- The live cluster scenario in
+  `demo/ecommerce-shop/tests/e2e/cluster/live/catalog-admin.spec.ts` checks the
+  owner-copy path. It places `stock_library` and `products_library` on different
+  nodes; two windows connected to different masters keep their original
+  WebSockets and show the same product row change from 130 to 137. The
+  `product_stock_set_units` receipt identifies `stock_library` as the original
+  writer. Because the writer and product owner are on different nodes and the
+  windows do not reconnect, this observation shows the product fact reaching
+  the remote owner's copy over the live subscription.
 
 ### What Custom Triggers Leave Out
 
@@ -2191,8 +2211,9 @@ These proofs do not promise exactly-once business operations when a reply is los
 
 The archive is one per cluster. See
 [One Archive Per Cluster](#one-archive-per-cluster) for what a cluster proves.
-A row a custom trigger changed reaches its owner on whichever node holds it,
-as described in [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches).
+Cluster delivery of a custom-trigger row to the node holding its owner is
+described in [The Owners Of The Rows It Touches](#the-owners-of-the-rows-it-touches);
+the live cross-node observation is in [The Demo Triggers](#the-demo-triggers).
 
 ## What Phase 1 Leaves Out
 

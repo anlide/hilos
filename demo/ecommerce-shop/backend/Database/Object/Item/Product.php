@@ -19,7 +19,7 @@ use Hilos\Database\Object\Item\Object_;
  * @property int $categoryId
  * @property string $kind Value of the kind column, one of ProductKind
  * @property int $price Price in kopecks
- * @property-read int $stockUnits Held total until the owner receives the trigger update. Use storedStockUnits() for the current total.
+ * @property-read int $stockUnits Trigger-maintained total in the held product row
  * @property string $description
  * @property int $pictureFileId
  * @property string $slug
