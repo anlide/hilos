@@ -8,6 +8,7 @@ use Hilos\Tests\CodeStyle\Baseline;
 use Hilos\Tests\CodeStyle\BaselineScope;
 use Hilos\Tests\CodeStyle\CodeStyleRule;
 use Hilos\Tests\CodeStyle\RootKind;
+use Hilos\Tests\CodeStyle\RootPiece;
 use Hilos\Tests\CodeStyle\Rule\AgentSignalPayloadRule;
 use Hilos\Tests\CodeStyle\Rule\BlockingResolutionRule;
 use Hilos\Tests\CodeStyle\Rule\CliOptionsDeclaredRule;
@@ -73,6 +74,16 @@ final class CodeStyleGuardTest extends TestCase
     private const array EXCLUDED_PATHS = ['framework/tests' => ['CodeStyle/Fixtures']];
 
     /**
+     * Roots too large to be judged by one test under the PHPUnit time limit, each with
+     * the directory {@see RootPiece::cutAt()} cuts it at. The cut is by path and leaves
+     * the rules as they were: every piece is scanned from the root, and its excluded
+     * paths above hold in each of them.
+     *
+     * @var array<string, string>
+     */
+    private const array CUT_ROOTS = ['framework/tests' => 'Unit'];
+
+    /**
      * The root the empty-string rule judges by a list of segments rather than whole.
      * A framework subsystem is turned on one phase at a time, so the zone below is
      * the part of it already cleaned; every other root is judged entire.
@@ -121,12 +132,15 @@ final class CodeStyleGuardTest extends TestCase
     ];
 
     /**
-     * @return iterable<string, array{string, RootKind}> One independently judged source root per piece
+     * @return iterable<string, array{RootPiece, RootKind}> One independently judged piece of a source root per test
      */
-    public static function sourceRoots(): iterable
+    public static function sourcePieces(): iterable
     {
         foreach (ScannedRoots::all(dirname(__DIR__, 4)) as $root => $kind) {
-            yield $root => [$root, $kind];
+            $pieces = array_key_exists($root, self::CUT_ROOTS) ? RootPiece::cutAt($root, self::CUT_ROOTS[$root]) : [RootPiece::whole($root)];
+            foreach ($pieces as $piece) {
+                yield $piece->name => [$piece, $kind];
+            }
         }
     }
 
@@ -134,10 +148,10 @@ final class CodeStyleGuardTest extends TestCase
     public function testBaselineRecordsAreReadable(): void
     {
         $scopes = [BaselineScope::forRules([(new IntegrationTestRule([]))->id()])];
-        foreach (self::sourceRoots() as [$root, $kind]) {
-            $scopes[] = BaselineScope::forRoot(
-                $root,
-                array_map(static fn(CodeStyleRule $rule): string => $rule->id(), $this->rules($root, $kind)),
+        foreach (self::sourcePieces() as [$piece, $kind]) {
+            $scopes[] = BaselineScope::forPiece(
+                $piece,
+                array_map(static fn(CodeStyleRule $rule): string => $rule->id(), $this->rules($piece->root, $kind)),
             );
         }
         $scopes[] = BaselineScope::forRules(array_map(static fn(CrossFileRule $rule): string => $rule->id(), $this->crossFileRules()));
@@ -146,15 +160,15 @@ final class CodeStyleGuardTest extends TestCase
     }
 
     /**
-     * @param string $root Source root relative to the repository
-     * @param RootKind $kind Rules this root earns
+     * @param RootPiece $piece Part of a source root this test judges, the whole root included
+     * @param RootKind $kind Rules its root earns
      */
-    #[DataProvider('sourceRoots')]
-    public function testSourceRootCarriesNoCodeStyleViolationsBeyondTheBaseline(string $root, RootKind $kind): void
+    #[DataProvider('sourcePieces')]
+    public function testSourceRootCarriesNoCodeStyleViolationsBeyondTheBaseline(RootPiece $piece, RootKind $kind): void
     {
         $this->assertReportMatchesBaseline(
-            $this->reportedViolations($root, $kind),
-            BaselineScope::forRoot($root, array_map(static fn(CodeStyleRule $rule): string => $rule->id(), $this->rules($root, $kind))),
+            $this->reportedViolations($piece, $kind),
+            BaselineScope::forPiece($piece, array_map(static fn(CodeStyleRule $rule): string => $rule->id(), $this->rules($piece->root, $kind))),
         );
     }
 
@@ -212,17 +226,25 @@ final class CodeStyleGuardTest extends TestCase
     }
 
     /**
-     * @param string $root Source root relative to the repository
-     * @param RootKind $kind Rules this root earns
+     * The scan walks the whole root, so every rule reads the same root and relative
+     * path it would read with the root judged in one piece; files of other pieces are
+     * skipped before they are read.
+     *
+     * @param RootPiece $piece Part of a source root to judge, the whole root included
+     * @param RootKind $kind Rules its root earns
      * @return array<string, array<int, string>> Violation lines keyed by "<rule id> <path from repository root>"
      */
-    private function reportedViolations(string $root, RootKind $kind): array
+    private function reportedViolations(RootPiece $piece, RootKind $kind): array
     {
         $reported = [];
+        $root = $piece->root;
         $rules = $this->rulesFor($root, $kind);
         $scanner = new SourceScanner($this->repositoryRoot() . '/' . $root, self::EXCLUDED_PATHS[$root] ?? []);
         foreach ($scanner->files() as $file) {
             $relativePath = $scanner->relativePath($file);
+            if (!$piece->holds($relativePath)) {
+                continue;
+            }
             $tokens = token_get_all((string)file_get_contents($file->getPathname()));
             foreach ($rules as $rule) {
                 foreach ($rule->check($relativePath, $tokens) as $violation) {
@@ -234,6 +256,9 @@ final class CodeStyleGuardTest extends TestCase
         $sqlRules = array_filter($rules, static fn(CodeStyleRule $rule): bool => $rule instanceof SqlTextRule);
         foreach ($scanner->files('sql') as $file) {
             $relativePath = $scanner->relativePath($file);
+            if (!$piece->holds($relativePath)) {
+                continue;
+            }
             $text = (string)file_get_contents($file->getPathname());
             foreach ($sqlRules as $rule) {
                 foreach ($rule->checkSql($relativePath, $text) as $violation) {

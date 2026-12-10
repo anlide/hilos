@@ -1633,6 +1633,10 @@ in `product.stock_units`.
   schema. With no declaration lines, the header declares that the trigger
   writes nothing. The first line without a `--` prefix starts the statement.
   Every `--` line before the statement must match one of the header forms below.
+- Write table names, in `ON` and in the declarations, exactly as the table is
+  named in the database. On a server that folds table-name case
+  (`lower_case_table_names` other than 0), preflight refuses another spelling
+  and names the live one; without folding another spelling is not a base table.
 - Keep the file as a tombstone when removing a custom trigger. Keep only the
   migration line in its header and use ``DROP TRIGGER IF EXISTS `<name>`;`` as
   its statement.
@@ -1727,9 +1731,11 @@ collapse to one set entry.
 Expressions may use constants, parentheses, arithmetic, comparisons, logical
 operators, `IS [NOT] NULL`, `CASE WHEN ... THEN ... ELSE ... END`, `NEW` / `OLD`
 fields, declared local variables, and—inside ordinary DML—columns of its target
-table. Resolve the trigger's `ON` name using the server's table-name case rules;
-body DML targets must resolve to base tables in the primary schema, not views or
-tables in another schema. A body column name must exactly match its header name;
+table. The trigger's `ON` name must match the live table's spelling exactly
+(see [The File And Its Header](#the-file-and-its-header)); body DML targets
+still resolve by the server's table-name case rules and must resolve to base
+tables in the primary schema, not views or tables in another schema. A body
+column name must exactly match its header name;
 the journal rule separately checks header column spelling against the schema.
 SQL operator names are case-insensitive, and quoting and comments follow the
 same session context as `PREPARE`.

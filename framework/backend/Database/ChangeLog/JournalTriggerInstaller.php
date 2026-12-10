@@ -250,6 +250,10 @@ final class JournalTriggerInstaller
         if ($onTable === null) {
             return "the ON table {$table} is not a primary-schema base table";
         }
+        $problems = $file->spellingProblems($baseTables, $foldTableNames);
+        if ($problems !== []) {
+            return implode(', ', $problems);
+        }
         $problem = self::prepareCustomTrigger($file->statement);
         if ($problem !== null) {
             return $problem;

@@ -656,12 +656,17 @@ Subsequent updates remain shrink-only.
 Regenerate it after paying debt off — the update mode rewrites the file and then
 fails on purpose, so the diff is reviewed rather than committed blind. The PHP
 guard runs one piece per source root, one shared piece for all cross-file rules,
-and one for integration contracts. The cross-file piece builds the complete
-production and standalone index once. `Baseline` limits each piece to its records:
-scanning rule ids below that exact root, or the piece's index rule ids at every
-path. Each piece reads the current file and preserves all other source lines
-verbatim, including their counts and owing tickets. The filter below runs every
-piece.
+and one for integration contracts. A root too large for one test under the
+PHPUnit time limit (`docs/agents/testing/phpunit-gates.md`) — today only
+`framework/tests` — runs as three pieces cut by path at one of its directories:
+the files directly in it, the files in its subdirectories, and everything else.
+Every file of the root falls into exactly one piece — a directory new to the root
+into the last — and every rule is still built for the root and handed paths
+relative to it. The cross-file piece builds the complete production and standalone
+index once. `Baseline` limits each piece to its records: scanning rule ids at the
+paths of that piece of its root, or the piece's index rule ids at every path. Each
+piece reads the current file and preserves all other source lines verbatim,
+including their counts and owing tickets. The filter below runs every piece.
 
 Pressing the button only ever shrinks the file: a known record is written at the
 lower of its count and the tree, a record with nothing left disappears, and a key
@@ -924,10 +929,10 @@ drift apart in the register that exists to show they have not.
 
 ### A rule that reads migration SQL
 
-Implement `SqlTextRule` for the SQL part of the rule. Each guard invocation
-for a root also reads the `.sql` files under that root and passes their text
-to the SQL rules. Include the findings in the same `forRoot()` baseline
-comparison as the PHP findings.
+Implement `SqlTextRule` for the SQL part of the rule. Each guard piece of a
+root also reads the `.sql` files of that piece and passes their text to the SQL
+rules. Include the findings in the same `forPiece()` baseline comparison as the
+PHP findings.
 
 ### A rule that reads the whole tree
 

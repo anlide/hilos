@@ -9,20 +9,20 @@ final class BaselineScope
 {
     /**
      * @param list<string> $ruleIds Rules whose records this piece owns
-     * @param string|null $root Exact source root, or null for every path of these rules
+     * @param RootPiece|null $piece Part of a source root whose paths the records name, or null for every path of these rules
      */
-    private function __construct(private readonly array $ruleIds, private readonly ?string $root)
+    private function __construct(private readonly array $ruleIds, private readonly ?RootPiece $piece)
     {
     }
 
     /**
-     * @param string $root Source root relative to the repository
+     * @param RootPiece $piece Part of a source root, the whole root included
      * @param list<string> $ruleIds Scanning rules, including those with no current findings
-     * @return self Records of these scanning rules below this exact root
+     * @return self Records of these scanning rules at the paths of exactly this piece
      */
-    public static function forRoot(string $root, array $ruleIds): self
+    public static function forPiece(RootPiece $piece, array $ruleIds): self
     {
-        return new self($ruleIds, $root);
+        return new self($ruleIds, $piece);
     }
 
     /**
@@ -43,6 +43,6 @@ final class BaselineScope
         $parts = explode(' ', $key, 2);
 
         return count($parts) === 2 && in_array($parts[0], $this->ruleIds, true)
-            && ($this->root === null || str_starts_with($parts[1], $this->root . '/'));
+            && ($this->piece === null || $this->piece->holdsRepositoryPath($parts[1]));
     }
 }

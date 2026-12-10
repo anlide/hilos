@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\Database\ChangeLog;
 use Hilos\Database\ChangeLog\CustomTriggerFiles;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\DatabaseException;
+use Hilos\Database\Schema\PrimaryTableNames;
 use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -28,6 +29,24 @@ FOR EACH ROW BEGIN
 END;
 SQL;
     private const string DROP_STATEMENT = 'DROP TRIGGER IF EXISTS `chat_bot_message_count`;';
+    private const string MIXED_CASE_ON_FILE = <<<'SQL'
+-- writes bot: message_count
+CREATE TRIGGER `chat_bot_message_count` AFTER INSERT ON `Event_Message`
+FOR EACH ROW BEGIN
+    UPDATE `bot` SET `message_count` = `message_count` + 1 WHERE `id` = NEW.`bot_id`;
+END;
+SQL;
+    private const string MIXED_CASE_TARGETS_FILE = <<<'SQL'
+-- writes Audit_Log: note
+-- inserts into Queue
+-- deletes from Pending
+CREATE TRIGGER `chat_message_audit` AFTER UPDATE ON `event_message`
+FOR EACH ROW BEGIN
+    UPDATE Audit_Log SET note = 'edited' WHERE message_id = NEW.id;
+    INSERT INTO Queue (message_id) VALUES (NEW.id);
+    DELETE FROM Pending WHERE message_id = NEW.id;
+END;
+SQL;
 
     private TriggerSourceState $triggerSource;
     private string $path;
@@ -294,6 +313,51 @@ SQL;
         }
         $row['DEFINER'] = 'server_user@localhost';
         $this->assertTrue($file->matches($row));
+    }
+
+    public function testRefusesAnOnTableNamedInAnotherLetterCaseWhenTheServerFoldsNames(): void
+    {
+        $this->writeFile('chat_bot_message_count.sql', self::MIXED_CASE_ON_FILE);
+        [$file] = CustomTriggerFiles::readAll(179);
+
+        $this->assertSame(
+            ['the ON table Event_Message is named event_message in the database: write it as event_message'],
+            $file->spellingProblems(PrimaryTableNames::index(['event_message', 'bot'], true), true),
+        );
+    }
+
+    public function testRefusesEachHeaderTableNamedInAnotherLetterCaseWhenTheServerFoldsNames(): void
+    {
+        $this->writeFile('chat_message_audit.sql', self::MIXED_CASE_TARGETS_FILE);
+        [$file] = CustomTriggerFiles::readAll(179);
+
+        $this->assertSame([
+            'the header names Audit_Log, which is audit_log in the database: write it as audit_log',
+            'the header names Queue, which is queue in the database: write it as queue',
+            'the header names Pending, which is pending in the database: write it as pending',
+        ], $file->spellingProblems(PrimaryTableNames::index(['event_message', 'audit_log', 'queue', 'pending'], true), true));
+    }
+
+    public function testAcceptsTablesNamedAsInTheDatabaseWhenTheServerFoldsNames(): void
+    {
+        $this->writeFile(
+            'chat_bot_message_count.sql',
+            "-- writes audit_log: note\n-- inserts into Queue\n-- deletes from pending\n" . self::CREATE_STATEMENT,
+        );
+        [$file] = CustomTriggerFiles::readAll(179);
+
+        $this->assertSame([], $file->spellingProblems(PrimaryTableNames::index(['event_message', 'audit_log', 'Queue', 'pending'], true), true));
+    }
+
+    public function testLeavesTablesNamedInAnotherLetterCaseToTheOtherChecksWithoutFolding(): void
+    {
+        $this->writeFile('chat_bot_message_count.sql', self::MIXED_CASE_ON_FILE);
+        $this->writeFile('chat_message_audit.sql', self::MIXED_CASE_TARGETS_FILE);
+        $live = PrimaryTableNames::index(['event_message', 'bot', 'audit_log', 'queue', 'pending'], false);
+
+        [$onFile, $targetsFile] = CustomTriggerFiles::readAll(179);
+        $this->assertSame([], $onFile->spellingProblems($live, false));
+        $this->assertSame([], $targetsFile->spellingProblems($live, false));
     }
 
     public function testNoJournalAllowsAbsentDirectory(): void

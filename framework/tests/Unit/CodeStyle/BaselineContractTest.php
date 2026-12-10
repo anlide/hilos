@@ -7,6 +7,7 @@ namespace Hilos\Tests\Unit\CodeStyle;
 use Hilos\Tests\CodeStyle\Baseline;
 use Hilos\Tests\CodeStyle\BaselineScope;
 use Hilos\Tests\CodeStyle\BaselineUpdate;
+use Hilos\Tests\CodeStyle\RootPiece;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -166,7 +167,7 @@ final class BaselineContractTest extends TestCase
 
         $this->assertSame(
             ['baseline record "PHPDOC-FQN framework/backend/Mail/EmailContent.php" allows 3, only 1 left — lower the count'],
-            $baseline->reconcile($reported, BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN'])),
+            $baseline->reconcile($reported, BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN'])),
         );
     }
 
@@ -180,7 +181,60 @@ final class BaselineContractTest extends TestCase
 
         $this->assertSame(
             ['baseline record "PHPDOC-FQN framework/backend/Mail/EmailContent.php" is paid off — delete the line'],
-            $baseline->reconcile([], BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN'])),
+            $baseline->reconcile([], BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN'])),
+        );
+    }
+
+    /** A piece of a cut root updates its own records and keeps every record of its sibling pieces verbatim. */
+    public function testPieceUpdateLeavesTheRecordsOfOtherPiecesOfItsRootAlone(): void
+    {
+        [$filesInUnit] = RootPiece::cutAt('framework/tests', 'Unit');
+        $siblings = "PHPDOC-FQN framework/tests/Unit/Cluster/Two.php 2 # HIL-522\n"
+            . "PHPDOC-FQN framework/tests/Integration/Three.php 3 # HIL-523\n"
+            . "PHPDOC-FQN framework/tests/Four.php 4 # HIL-524\n";
+        $baseline = Baseline::fromText("PHPDOC-FQN framework/tests/Unit/One.php 2 # HIL-521\n" . $siblings);
+        $reported = $this->reported('PHPDOC-FQN framework/tests/Unit/One.php', 1)
+            + $this->reported('PHPDOC-FQN framework/tests/Unit/Cluster/Two.php', 5);
+
+        $update = $baseline->update($reported, BaselineScope::forPiece($filesInUnit, ['PHPDOC-FQN']));
+
+        $this->assertSame("PHPDOC-FQN framework/tests/Unit/One.php 1 # HIL-521\n" . $siblings, $this->writtenText($update));
+        $this->assertStringNotContainsString('Cluster/Two.php', $update->message());
+    }
+
+    /** A piece's empty scan pays off only its own records, never those a sibling piece still owes. */
+    public function testPieceReconcilesOnlyTheRecordsAtItsOwnPaths(): void
+    {
+        [, $subdirectoriesOfUnit] = RootPiece::cutAt('framework/tests', 'Unit');
+        $baseline = Baseline::fromText(implode("\n", [
+            'PHPDOC-FQN framework/tests/Unit/One.php 1 # HIL-521',
+            'PHPDOC-FQN framework/tests/Unit/Cluster/Deep/Two.php 1 # HIL-522',
+            'PHPDOC-FQN framework/tests/Integration/Three.php 1 # HIL-523',
+        ]));
+
+        $this->assertSame(
+            ['baseline record "PHPDOC-FQN framework/tests/Unit/Cluster/Deep/Two.php" is paid off — delete the line'],
+            $baseline->reconcile([], BaselineScope::forPiece($subdirectoriesOfUnit, ['PHPDOC-FQN'])),
+        );
+    }
+
+    /** The pieces of a cut root together own every path below it, a directory new to it included, and nothing past it. */
+    public function testPiecesOfACutRootTogetherOwnTheWholeRoot(): void
+    {
+        $baseline = Baseline::fromText(implode("\n", [
+            'PHPDOC-FQN framework/tests/Unit/One.php 1 # HIL-521',
+            'PHPDOC-FQN framework/tests/Unit/Cluster/Deep/Two.php 1 # HIL-522',
+            'PHPDOC-FQN framework/tests/Unit.php 1 # HIL-523',
+            'PHPDOC-FQN framework/tests/NewSuite/Three.php 1 # HIL-524',
+            'PHPDOC-FQN framework/tests-extra/Unit/Four.php 1 # HIL-525',
+        ]));
+
+        $this->assertSame(
+            ['baseline record "PHPDOC-FQN framework/tests-extra/Unit/Four.php" has no guard owner — delete or correct the line'],
+            $baseline->reconcileUnowned(array_map(
+                static fn(RootPiece $piece): BaselineScope => BaselineScope::forPiece($piece, ['PHPDOC-FQN']),
+                RootPiece::cutAt('framework/tests', 'Unit'),
+            )),
         );
     }
 
@@ -198,7 +252,7 @@ final class BaselineContractTest extends TestCase
             'baseline record "PHPDOC-FQN framework/backend-extra/Other.php" has no guard owner — delete or correct the line',
             'baseline record "UNKNOWN framework/backend/Owned.php" has no guard owner — delete or correct the line',
         ], $baseline->reconcileUnowned([
-            BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']),
+            BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']),
             BaselineScope::forRules(['THROWS-PROPAGATION']),
         ]));
     }
@@ -234,7 +288,7 @@ final class BaselineContractTest extends TestCase
 
         $update = $baseline->update(
             $this->reported('PHPDOC-FQN framework/backend/One.php', 1),
-            BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']),
+            BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']),
         );
 
         $this->assertSame($prefix . "PHPDOC-FQN framework/backend/One.php 1 # HIL-521\n" . $foreign, $this->writtenText($update));
@@ -246,7 +300,7 @@ final class BaselineContractTest extends TestCase
         $foreign = "PHPDOC-FQN demo/chat/backend/One.php 2 # HIL-522\r\n";
         $baseline = Baseline::fromText($foreign . 'PHPDOC-FQN framework/backend/Paid.php 1 # HIL-521');
 
-        $update = $baseline->update([], BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']));
+        $update = $baseline->update([], BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']));
 
         $this->assertSame($foreign, $this->writtenText($update));
     }
@@ -260,7 +314,7 @@ final class BaselineContractTest extends TestCase
             + $this->reported('PHPDOC-FQN framework/backend/New.php', 2)
             + $this->reported('THROWS-PROPAGATION framework/backend/New.php', 4);
 
-        $update = $baseline->update($reported, BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']));
+        $update = $baseline->update($reported, BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']));
 
         $this->assertSame("PHPDOC-FQN framework/backend/One.php 1 # HIL-521\n" . $foreign, $this->writtenText($update));
         $this->assertStringContainsString('2 record(s)', $update->message());
@@ -280,7 +334,7 @@ final class BaselineContractTest extends TestCase
             . "THROWS-ORPHAN framework/backend/One.php 4 # HIL-524\n");
         $first = $baseline->update(
             $this->reported('PHPDOC-FQN framework/backend/One.php', 1),
-            BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']),
+            BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']),
         );
 
         $second = Baseline::fromText($this->writtenText($first))->update(
@@ -305,7 +359,7 @@ final class BaselineContractTest extends TestCase
         ];
         $this->assertSame($problems, $baseline->reconcileUnowned([]));
         foreach ([
-            BaselineScope::forRoot('framework/backend', ['PHPDOC-FQN']),
+            BaselineScope::forPiece(RootPiece::whole('framework/backend'), ['PHPDOC-FQN']),
             BaselineScope::forRules(['THROWS-ORPHAN']),
             BaselineScope::forRules(['INTEGRATION-TEST']),
         ] as $scope) {

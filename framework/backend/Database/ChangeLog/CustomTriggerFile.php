@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Database\ChangeLog;
 
+use Hilos\Database\Schema\PrimaryTableNames;
+
 /** A project trigger statement and its declarations from one file. */
 final readonly class CustomTriggerFile
 {
@@ -78,5 +80,34 @@ final readonly class CustomTriggerFile
             && $row['EVENT_OBJECT_TABLE'] === $this->table
             && $row['ACTION_TIMING'] === $this->timing
             && $row['ACTION_STATEMENT'] === substr($body, strlen(self::BODY_PREFIX), -1);
+    }
+
+    /**
+     * Compares the ON table and each header target with the live table it resolves to.
+     * A name that resolves to no live table is left to the other preflight checks.
+     *
+     * @param array<array-key, string> $baseTables Exact live base table names keyed for lookup in the server's mode
+     * @param bool $foldTableNames Whether the server resolves table names without regard to case
+     * @return list<string> One problem per name spelled unlike its live table: the ON table, then the targets in header order
+     */
+    public function spellingProblems(array $baseTables, bool $foldTableNames): array
+    {
+        if ($this->table === null) {
+            return [];
+        }
+
+        $problems = [];
+        $live = PrimaryTableNames::resolve($this->table, $baseTables, $foldTableNames);
+        if ($live !== null && $live !== $this->table) {
+            $problems[] = "the ON table {$this->table} is named {$live} in the database: write it as {$live}";
+        }
+        foreach ($this->header->targets() as $target) {
+            $live = PrimaryTableNames::resolve($target, $baseTables, $foldTableNames);
+            if ($live !== null && $live !== $target) {
+                $problems[] = "the header names {$target}, which is {$live} in the database: write it as {$live}";
+            }
+        }
+
+        return $problems;
     }
 }
