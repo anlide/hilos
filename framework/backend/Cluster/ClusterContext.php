@@ -28,6 +28,7 @@ use Hilos\Cluster\Placement\PlacementRefusalSnapshot;
 use Hilos\Cluster\Placement\PlacementRestartSink;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Probe\ProbeHostedGate;
 use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
@@ -158,6 +159,9 @@ final class ClusterContext
 
     /** Local command port installed on a cluster stand that runs both signal probes */
     private ?ProbeSignalGate $probeSignalGate = null;
+
+    /** Local command port for the stand's hosted reader probe */
+    private ?ProbeHostedGate $probeHostedGate = null;
 
     /** @var ?DbSyncSink Local apply port for cross-node DB replicas, registered by the daemon at start. */
     private ?DbSyncSink $dbSyncSink = null;
@@ -911,6 +915,18 @@ final class ClusterContext
     public function probeSignalGate(): ?ProbeSignalGate
     {
         return $this->probeSignalGate;
+    }
+
+    /** @param ProbeHostedGate $gate The peer server's local hosted reader probe */
+    public function registerProbeHostedGate(ProbeHostedGate $gate): void
+    {
+        $this->probeHostedGate = $gate;
+    }
+
+    /** @return ?ProbeHostedGate Local hosted gate when enabled on this cluster stand */
+    public function probeHostedGate(): ?ProbeHostedGate
+    {
+        return $this->probeHostedGate;
     }
 
     /**

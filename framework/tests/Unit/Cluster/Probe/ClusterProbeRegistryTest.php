@@ -263,6 +263,12 @@ final class ClusterProbeRegistryTest extends TestCase
 
         $daemon = new AddresseeProbeAgentDaemon('1');
         $this->assertSame([ClusterProbe::CAPABILITY_WORKER], $daemon->requiredCapabilities());
+        $exclusive = new AddresseeProbeAgentDaemon('62');
+        $this->assertSame(
+            [ClusterProbe::CAPABILITY_WORKER, 'scenario62'],
+            $exclusive->fixedRequiredCapabilities(),
+        );
+        $this->assertSame($exclusive->fixedRequiredCapabilities(), $exclusive->requiredCapabilities());
         $this->assertSame('hilos_probe_ping', HilosSignalConstants::HILOS_PROBE_PING);
         $this->assertSame([
             HilosSignalConstants::HILOS_PROBE_PING => [

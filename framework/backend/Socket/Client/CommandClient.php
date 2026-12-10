@@ -392,6 +392,13 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 continue;
             }
 
+            if ($request->command === CliCommands::CLUSTER_TEST_HOSTED_GATE) {
+                $reply = Hilos::$cluster?->probeHostedGate()?->answer($request)
+                    ?? CommandReplyDTO::error($request->correlationId, 'This node has no probe hosted gate');
+                $this->queueWrite($reply->toJson() . "\n");
+                continue;
+            }
+
             if ($request->command === CliCommands::PROTECTED_MODE_INSPECT) {
                 // Production read of the master's own view and the answer a lost-reply re-ask
                 // consumes. Answered here and not parked, because parking routes to an agent and

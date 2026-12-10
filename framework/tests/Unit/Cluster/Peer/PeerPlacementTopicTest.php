@@ -51,10 +51,12 @@ use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\HostedStopRemovals;
+use Hilos\Cluster\Placement\PlacementCapabilityRequirements;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -535,6 +537,93 @@ final class PeerPlacementTopicTest extends TestCase
         if (!$beforeFirst) {
             $this->assertStandaloneReceiptMakesARequestRunnable($repairPipe);
         }
+    }
+
+    /** @param bool $end Whether the exact hosted session ends before it can repair the gap */
+    #[TestWith([false], 'a covering snapshot replaces the address evidence')]
+    #[TestWith([true], 'session end retires the address evidence')]
+    public function testHostedChangesDuringAGapHoldOnlyTheirOwnAddresses(bool $end): void
+    {
+        $mesh = new FakePlacementMesh(['a' => ['render', 'slots=10'], 'b' => []], online: ['a', 'b']);
+        $executor = $this->createStub(PlacementCapabilityRequirements::class);
+        $executor->method('requiredCapabilities')->willReturn(['render']);
+        $executor->method('fixedRequiredCapabilities')->willReturn(['render']);
+        $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+        $executor->method('executePlacement')->willReturn(1);
+        $placement = new ClusterPlacement('a', $mesh, $executor);
+        $this->network->server('a')->registerHostedAgentsTopic($placement);
+        $publisher = $this->hosted('b');
+        $pipe = $this->connect('b', 'a');
+        $this->start('b', 'a', self::HOSTED);
+        $this->awaitHostedSnapshot('a', 'b');
+        $source = $this->session('a', 'b');
+        $topic = $source->placementTopic(self::HOSTED);
+        $writer = $source->writer();
+        self::assertNotNull($writer);
+        self::assertFalse($writer->remoteIdentity()->hasCapability('render'));
+
+        $skipped = new PeerPlacedAgentEntry('render', 'A', new PlacementId('previous', 7, 1), PlacementState::Started, workerStarted: true);
+        $first = new PeerPlacedAgentEntry('render', 'B', new PlacementId('previous', 7, 2), PlacementState::Started, workerStarted: true);
+        $next = new PeerPlacedAgentEntry('render', 'C', new PlacementId('previous', 7, 3), PlacementState::Started, workerStarted: true);
+        $changes = [];
+        $server = $this->network->server('b');
+        $this->network->within('b', static function () use ($server, $publisher, $skipped, $first, $next, &$changes): void {
+            // Hold the normal fan-out so the test can deliver only selected versions before repair.
+            $server->captureBroadcastDelivery(static function () use ($publisher, $skipped, $first, $next, &$changes): void {
+                foreach ([$skipped, $first, $next, new HostedAgentRemoval('render', 'B', $first->placementId)] as $fact) {
+                    $changes[] = $publisher->publish(new HostedAgentsChange($fact));
+                }
+            });
+        });
+        [$older, $gap, $later, $removal] = $changes;
+        $this->sendFrame('b', 'a', $gap);
+        $this->network->run();
+        self::assertNull($topic->freshPicture());
+        self::assertSame(PeerTopicSnapshotDTO::FIRST_VERSION, $topic->copyVersion());
+        self::assertSame($source, $this->session('a', 'b'));
+        $this->network->within('a', static function () use ($placement): void {
+            $placement->onBecameLeader(1000.0, 8);
+            $placement->placeAgentOnNode('render', 'B', 'a');
+        });
+        self::assertNull($placement->registry()->get('render:B'));
+
+        $this->sendFrame('b', 'a', $later);
+        $this->sendFrame('b', 'a', $older);
+        $this->sendFrame('b', 'a', $removal);
+        $this->sendFrame('b', 'a', new PeerTopicSnapshotDTO(
+            self::HOSTED, $later->version, new HostedAgentsPicture([$skipped, $first, $next], null),
+        ));
+        $this->network->run();
+        self::assertNull($topic->freshPicture());
+        self::assertTrue($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'B')));
+        self::assertFalse($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'A')));
+        $this->network->within('a', static function () use ($placement): void {
+            $placement->placeAgentOnNode('render', 'C', 'a');
+            $placement->placeAgentOnNode('render', 'D', 'a');
+        });
+        self::assertNull($placement->registry()->get('render:C'));
+        self::assertSame('a', $placement->registry()->get('render:D')?->nodeId);
+
+        if ($end) {
+            $this->network->within('a', static fn () => $source->session->end(PeerSessionEndReason::Left));
+            $this->tick('a');
+            self::assertFalse($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'B')));
+            self::assertFalse($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'C')));
+            return;
+        }
+
+        $last = $source->session->counters()->sent;
+        $this->tick('a');
+        $this->awaitHostedSnapshot('a', 'b', $removal->version);
+        $requests = array_filter($this->numberedAfter($pipe, 'a', $last),
+            static fn (array $frame): bool => $frame[PeerDTO::TYPE] === PeerTopicResyncDTO::MESSAGE_TYPE);
+        self::assertCount(1, $requests);
+        self::assertSame($source, $this->session('a', 'b'));
+        self::assertFalse($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'B')));
+        self::assertTrue($topic->hasObservedHostedAddress(PeerLink::orderAgentId('render', 'C')));
+        $this->network->within('a', static fn () => $placement->tick(1001.0));
+        self::assertSame('a', $placement->registry()->get('render:B')?->nodeId);
+        self::assertSame('b', $placement->registry()->get('render:C')?->nodeId);
     }
 
     /** @param ?int $prefix Bytes allowed through from the first report, or null to leave it queued */

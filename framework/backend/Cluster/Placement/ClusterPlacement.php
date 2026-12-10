@@ -48,9 +48,11 @@ use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Leadership;
 use Hilos\Cluster\LeadershipTerm;
+use Hilos\Cluster\NodeIdentity;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\TimeConstants;
+use Hilos\Core\Agent\AgentId;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
@@ -205,6 +207,9 @@ final class ClusterPlacement implements WorkerPlacement
 
     /** @var ?Closure(PeerNodeSession): ?Closure Refusal-dependent Stop route on the observed session */
     private ?Closure $hostedRefusalRoute = null;
+
+    /** @var ?Closure(string, string): ?NodeIdentity First-hand identity of an unconfirmed former host */
+    private ?Closure $hostedPlacementIdentity = null;
 
     private ?HostedPlacementBasis $hostedPlacement = null;
 
@@ -7956,12 +7961,15 @@ final class ClusterPlacement implements WorkerPlacement
      * @param PeerPlacementTopic $topic Registered publisher seeded with the current author picture
      * @param Closure(): iterable<?PeerNodeSession> $sources Exact peer session roster
      * @param ?Closure(PeerNodeSession): ?Closure $refusalRoute Dependent Stop route after refusal publication
+     * @param ?Closure(string, string): ?NodeIdentity $identity Live handshake identity for a host and address without contrary evidence
      */
-    public function bindHostedAgentsTopic(PeerPlacementTopic $topic, Closure $sources, ?Closure $refusalRoute = null): void
-    {
+    public function bindHostedAgentsTopic(
+        PeerPlacementTopic $topic, Closure $sources, ?Closure $refusalRoute = null, ?Closure $identity = null,
+    ): void {
         $this->hostedAgentsTopic = $topic;
         $this->hostedPlacementSources = $sources;
         $this->hostedRefusalRoute = $refusalRoute;
+        $this->hostedPlacementIdentity = $identity;
     }
 
     /**
@@ -9095,10 +9103,11 @@ final class ClusterPlacement implements WorkerPlacement
 
     /**
      * @param PlacementSelection $selection Demand, authority and exact registry basis
+     * @param ?list<string> $fixedRequirements Immutable metadata already read for this admission check
      * @return bool Whether an address is held, or this selection lost its right to issue
      * @throws EventLoopException When rechecking the operation restores a departure deadline
      */
-    private function hostedPlacementHolds(PlacementSelection $selection): bool
+    private function hostedPlacementHolds(PlacementSelection $selection, ?array $fixedRequirements = null): bool
     {
         if ($this->hostedAgentsTopic === null) {
             return false;
@@ -9110,18 +9119,20 @@ final class ClusterPlacement implements WorkerPlacement
         }
 
         $agentId = $selection->agentId;
+        $localAdmission = isset($basis->localAdmissions[$agentId]);
         $nodes = [];
         $held = $this->buildingHostedPlacement || $this->hostedRecoveryHolds($basis, $agentId)
-            || (!$basis->rosterKnown && !isset($basis->localAdmissions[$agentId]))
+            || (!$basis->rosterKnown && !$localAdmission)
             || $this->hasPendingLocalStop($agentId) || isset($this->hostedStops[$agentId]);
         $own = $this->hostedFacts[$agentId] ?? null;
         if ($own !== null && $selection->issued !== $own && $selection->record !== $own
             && !($selection->record?->nodeId === $this->selfNodeId && $this->hasLiveHostedPlacement($selection->record))) {
             $held = true;
         }
-        $possibleHosts = isset($basis->localAdmissions[$agentId])
-            ? $basis->sources($agentId) + $basis->pendingSources($agentId)
-            : $basis->possibleHosts + $basis->sources($agentId);
+        $addressSources = $basis->sources($agentId);
+        $possibleHosts = $localAdmission
+            ? $addressSources + $basis->pendingSources($agentId)
+            : $basis->possibleHosts + $addressSources;
         $old = $basis->inherited[$agentId] ?? null;
         if ($old?->nodeId !== null && $old->nodeId !== $this->selfNodeId) {
             $possibleHosts[$old->nodeId] = true;
@@ -9150,9 +9161,28 @@ final class ClusterPlacement implements WorkerPlacement
                         && $selection->failover === null)) {
                     $nodes[$nodeId] = true;
                 }
-            } elseif ($picture === null || ($entry !== null && !($record?->nodeId === (string)$nodeId
+            } elseif ($picture === null) {
+                if (!$localAdmission && !isset($addressSources[$nodeId]) && $old?->nodeId !== (string)$nodeId
+                    && $record?->nodeId !== (string)$nodeId && $previous?->nodeId !== (string)$nodeId
+                    && ($basis->historicalRecords[$agentId]->nodeId ?? null) !== (string)$nodeId
+                    && !$basis->hasPendingAddressEvidence((string)$nodeId, $agentId)
+                    && $this->hostedPlacementIdentity !== null && $this->executor instanceof PlacementCapabilityRequirements) {
+                    if ($fixedRequirements === null) {
+                        $address = AgentId::fromId($agentId);
+                        $requirements = $this->agentId($address->type, $address->index) === $agentId
+                            ? $this->executor->fixedRequiredCapabilities($address->type, $address->index) : [];
+                        // The daemon factory is a project port. Read the authority and evidence again after it returns.
+                        return $this->hostedPlacementHolds($selection, $requirements);
+                    }
+                    $identity = $fixedRequirements === [] ? null : ($this->hostedPlacementIdentity)((string)$nodeId, $agentId);
+                    if ($identity !== null && array_diff($fixedRequirements, $identity->capabilities) !== []) {
+                        continue;
+                    }
+                }
+                $nodes[$nodeId] = true;
+            } elseif ($entry !== null && !($record?->nodeId === (string)$nodeId
                 && ($entry->placementId?->equals($record->placementId) ?? $record->placementId === null)
-                && $this->hasLiveHostedPlacement($record)))) {
+                && $this->hasLiveHostedPlacement($record))) {
                 $nodes[$nodeId] = true;
             }
         }

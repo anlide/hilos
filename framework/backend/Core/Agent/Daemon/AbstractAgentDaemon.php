@@ -50,15 +50,24 @@ abstract class AbstractAgentDaemon implements AgentDaemonInterface
     }
 
     /**
-     * Default implementation - no required capabilities.
-     *
-     * Returns an empty list so an agent runs on any node by default. An agent that needs a
-     * node to advertise a capability (a GPU, a licensed binary, a region) overrides this to
-     * return the required tags, and the leader hard-checks them before placing it.
+     * The leader hard-checks these tags before choosing a host. Overrides may add
+     * requirements that depend on the current placement profile.
      *
      * @return list<string> Required capability tags; empty runs anywhere
      */
     public function requiredCapabilities(): array
+    {
+        return $this->fixedRequiredCapabilities();
+    }
+
+    /**
+     * Opts an address into placement with immutable requirements. Every declared
+     * tag must stay mandatory for this address on every node throughout its process start,
+     * and every override of requiredCapabilities() must include these tags.
+     *
+     * @return list<string> Fixed mandatory tags derived only from the address and constants
+     */
+    public function fixedRequiredCapabilities(): array
     {
         return [];
     }

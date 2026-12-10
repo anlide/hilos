@@ -28,12 +28,14 @@ use Hilos\Cluster\Peer\Topic\PlacementView;
 use Hilos\Cluster\Peer\Topic\PlacementViewChange;
 use Hilos\Cluster\Peer\Topic\PlacementViewPicture;
 use Hilos\Cluster\Placement\ClusterPlacement;
+use Hilos\Cluster\Placement\PlacementCapabilityRequirements;
 use Hilos\Cluster\Placement\PlacementPolicy;
 use Hilos\Cluster\Placement\PlacementRecord;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Placement\PlacementRefusal;
 use Hilos\Cluster\Placement\PlacementSnapshot;
 use Hilos\Cluster\Placement\PlacementState;
+use Hilos\Cluster\Placement\ResourceProfile;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Hilos;
@@ -152,6 +154,97 @@ final class ClusterPlacementSnapshotTest extends TestCase
             } else {
                 self::assertSame([['render', 'B'], ['render', 'B'], ['render', 'A']], $executor->executed);
             }
+        } finally {
+            $network->close();
+        }
+    }
+
+    #[TestWith([true, false, false], 'exact live start lacks the required tag')]
+    #[TestWith([false, false, false], 'the current requirement has no immutable declaration')]
+    #[TestWith([true, true, false], 'the retained report contradicts exclusion')]
+    #[TestWith([true, false, true], 'the start changes before deferred peer admission')]
+    #[TestWith([true, false, false, true], 'the current session has no working writer')]
+    public function testANewLeaderRequiresExactEvidenceToExcludeAFormerHost(
+        bool $declared, bool $positive, bool $restartBeforeAdmission, bool $cutWriter = false,
+    ): void {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('leader');
+            $network->addNode('p');
+            $network->addNode('q', capabilities: ['render']);
+            $mesh = new FakePlacementMesh(
+                ['leader' => ['render', 'slots=10'], 'p' => [], 'q' => ['render', 'slots=10']],
+                linked: ['q'], online: ['leader', 'p', 'q'],
+            );
+            $executor = $this->createMock(PlacementCapabilityRequirements::class);
+            $executor->method('requiredCapabilities')->willReturnCallback(static fn (string $type, ?string $index): array =>
+                $index === 'B' ? ['render'] : []);
+            $executor->method('fixedRequiredCapabilities')->willReturnCallback(static fn (string $type, ?string $index): array =>
+                $declared && $index === 'B' ? ['render'] : []);
+            $executor->method('placementProfile')->willReturn(ResourceProfile::none());
+            $startsLocally = $declared && !$positive && !$restartBeforeAdmission && !$cutWriter;
+            $start = $executor->expects($startsLocally ? self::once() : self::never())->method('executePlacement');
+            if ($startsLocally) {
+                $start->with('render', 'B')->willReturn(1);
+            }
+            $placement = new ClusterPlacement('leader', $mesh, $executor);
+            $network->server('leader')->registerHostedAgentsTopic($placement);
+            $writerLink = $network->link('p', 'leader');
+            $network->link('q', 'leader');
+            $network->run();
+
+            $oldA = new PlacementId('previous', 7, 1);
+            $a = new PeerPlacedAgentEntry('render', 'A', $oldA, PlacementState::Started, workerStarted: true);
+            $entries = $positive
+                ? [$a, new PeerPlacedAgentEntry('render', 'B', new PlacementId('previous', 7, 2), PlacementState::Started, workerStarted: true)]
+                : [$a];
+            $this->hostedPicture($network, 'p', PeerTopicSnapshotDTO::FIRST_VERSION, $entries);
+            $this->hostedPicture($network, 'q', PeerTopicSnapshotDTO::FIRST_VERSION);
+            $source = $this->topicSession($network, 'leader', 'p');
+            $topic = $source->placementTopic(PeerTopicName::HostedAgents);
+            self::assertInstanceOf(HostedAgentsPicture::class, $topic?->freshPicture());
+            $this->sendHostedFrame($network, 'p', new PeerTopicChangeDTO(
+                PeerTopicName::HostedAgents, 3,
+                new HostedAgentsChange(new PlacementSnapshot('previous', 7, 1, [])),
+            ));
+            self::assertNull($topic->freshPicture());
+            self::assertSame($source, $this->topicSession($network, 'leader', 'p'));
+            self::assertNotNull($source->writer());
+            if ($cutWriter) {
+                $writerLink->cut();
+                $network->run();
+                self::assertSame($source, $this->topicSession($network, 'leader', 'p'));
+                self::assertNull($source->writer());
+            }
+
+            $placement->onBecameLeader(1000.0, 8);
+            $placement->placeAgentOnNode('render', 'A', 'leader');
+            $mesh->holdPlaceAdmission = $restartBeforeAdmission;
+            $placement->placeAgentOnNode('render', 'B', $restartBeforeAdmission ? 'q' : 'leader');
+            self::assertNull($placement->registry()->get('render:A'));
+
+            if ($restartBeforeAdmission) {
+                self::assertSame(PlacementState::Placing, $placement->registry()->get('render:B')?->state);
+                $network->restart('p', capabilities: ['render']);
+                $network->link('p', 'leader');
+                $network->run();
+                $replacement = $this->topicSession($network, 'leader', 'p');
+                self::assertNotSame($source->remoteStart, $replacement->remoteStart);
+                self::assertTrue($replacement->writer()?->remoteIdentity()?->hasCapability('render'));
+                $mesh->releasePlaceAdmissions();
+                self::assertSame([], $mesh->sent);
+                self::assertNull($placement->registry()->get('render:B'));
+                $this->hostedPicture($network, 'p', PeerTopicSnapshotDTO::FIRST_VERSION, [$a]);
+                $placement->tick(1001.0);
+                $mesh->releasePlaceAdmissions();
+                self::assertCount(1, $mesh->sent);
+                self::assertInstanceOf(PeerPlaceAgentDTO::class, $mesh->sent[0][1]);
+                self::assertSame('B', $mesh->sent[0][1]->agentIndex);
+            } else {
+                self::assertSame($startsLocally ? 'leader' : null, $placement->registry()->get('render:B')?->nodeId);
+                self::assertSame([], $mesh->sent);
+            }
+            self::assertSame([], $placement->placementRefusals());
         } finally {
             $network->close();
         }

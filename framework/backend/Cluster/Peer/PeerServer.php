@@ -143,6 +143,8 @@ use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Placement\PlacementMesh;
 use Hilos\Cluster\Probe\AddresseeProbeAgent;
 use Hilos\Cluster\Probe\ClusterProbe;
+use Hilos\Cluster\Probe\FleetProbeAgent;
+use Hilos\Cluster\Probe\ProbeHostedGate;
 use Hilos\Cluster\Probe\ProbeSignalGate;
 use Hilos\Cluster\Probe\SenderProbeAgent;
 use Hilos\Cluster\DbSyncMesh;
@@ -386,6 +388,9 @@ final class PeerServer extends AbstractTlsServer implements
 
     /** Test-only hold of one outgoing probe on this master. */
     private ?ProbeSignalGate $probeSignalGate = null;
+
+    /** Test-only hold on a single incoming hosted topic. */
+    private ?ProbeHostedGate $probeHostedGate = null;
 
     private ?ReadyWork $dialReconcileReady = null;
 
@@ -828,6 +833,11 @@ final class PeerServer extends AbstractTlsServer implements
             $this->probeSignalGate = new ProbeSignalGate();
             $this->probeSignalGate->bind($this->dialLoop);
             Hilos::$cluster->registerProbeSignalGate($this->probeSignalGate);
+            if (AgentRegistry::workerClass($agents[HilosAgentType::HILOS_PROBE_FLEET] ?? null) === FleetProbeAgent::class) {
+                $this->probeHostedGate = new ProbeHostedGate($this->hostedGateSession(...));
+                $this->probeHostedGate->bind($this->dialLoop);
+                Hilos::$cluster->registerProbeHostedGate($this->probeHostedGate);
+            }
         }
 
         if ($this->localIdentity->role === NodeRole::Master && Hilos::$cluster !== null) {
@@ -1340,6 +1350,7 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->retireConnectionsTopic($session);
                 $this->retireRtClaimsTopic($session);
                 $this->retireRtClaimRefusalsTopic($session);
+                $this->probeHostedGate?->retire($session);
                 try {
                     $session->retirePlacementTopics();
                 } catch (Throwable $raised) {
@@ -1443,6 +1454,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->detachEventLoop();
         $this->dialLoop = $loop;
         $this->probeSignalGate?->bind($loop);
+        $this->probeHostedGate?->bind($loop);
         $this->peerCleanup->bind($loop);
         $this->freezeTopic->bindDeliveryLoop($loop);
         $this->nodeReportWake = $loop->createReadyWork(static function (): void {});
@@ -1480,6 +1492,7 @@ final class PeerServer extends AbstractTlsServer implements
     public function detachEventLoop(): void
     {
         $this->probeSignalGate?->bind(null);
+        $this->probeHostedGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: true);
         foreach ($this->sessions as $held) {
             $held->bindPlacementTopics(null);
@@ -1572,10 +1585,11 @@ final class PeerServer extends AbstractTlsServer implements
         }
     }
 
-    /** Releases the probe hold, disconnected session timers and dial cues before closing pending sockets. */
+    /** Releases probe holds, disconnected session timers and dial cues before closing pending sockets. */
     private function closePeerWaits(): void
     {
         $this->probeSignalGate?->bind(null);
+        $this->probeHostedGate?->bind(null);
         $this->releaseDisconnectTimers(keepDeadline: false);
         $failure = null;
         try {
@@ -2946,6 +2960,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->retireRtClaimRefusalsTopic($ended);
         $this->retireRtClaimsTopic($ended);
         $this->hostedStopPlacement?->closeHostedSnapshotWait($ended);
+        $this->probeHostedGate?->retire($ended);
         try {
             $ended->retirePlacementTopics();
         } catch (RandomException $raised) {
@@ -3261,12 +3276,32 @@ final class PeerServer extends AbstractTlsServer implements
             $placement->needsHostedStopCover(...),
             $placement->hasHostedSnapshotWork(...),
         );
-        $placement->bindHostedAgentsTopic($topic, $this->peerTopicSessionCandidates(...), $this->hostedRefusalStopRoute(...));
+        $placement->bindHostedAgentsTopic(
+            $topic, $this->peerTopicSessionCandidates(...), $this->hostedRefusalStopRoute(...), $this->hostedPlacementIdentity(...),
+        );
         if ($rejoinStops) {
             $this->hostedStopPlacement = $placement;
             $placement->enableHostedStopRejoin();
         }
         return $topic;
+    }
+
+    /**
+     * @param string $nodeId Possible former host
+     * @param string $agentId Address whose prior hosting would prevent exclusion
+     * @return ?NodeIdentity First-hand identity of the current start when the session has no contrary address evidence
+     */
+    private function hostedPlacementIdentity(string $nodeId, string $agentId): ?NodeIdentity
+    {
+        $writer = $this->activeLinkToNode($nodeId);
+        $held = $writer?->nodeSession();
+        $identity = $writer?->remoteIdentity();
+        if ($held === null || $held->nodeId !== $nodeId || $identity?->nodeId !== $nodeId || $held->announcedLeave
+            || $writer->remoteStart() !== $held->remoteStart || !$this->isCurrentPeerSession($held, $writer)
+            || $held->placementTopic(PeerTopicName::HostedAgents)?->hasObservedHostedAddress($agentId)) {
+            return null;
+        }
+        return $identity;
     }
 
     /**
@@ -3395,6 +3430,16 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param string $nodeId Source of hosted facts inspected by the probe
+     * @return ?PeerNodeSession Current logical session, including during a writer handover
+     */
+    private function hostedGateSession(string $nodeId): ?PeerNodeSession
+    {
+        $held = $this->sessions[$nodeId] ?? null;
+        return $held !== null && !$held->announcedLeave && $this->isCurrentPeerSession($held) ? $held : null;
+    }
+
+    /**
      * @param PeerNodeSession $held Exact source or recipient
      * @param PeerTopicName $topic Installed placement topic
      * @return ?PeerPlacementTopicSession Transport state for this live exact session
@@ -3415,6 +3460,19 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
+     * @param PeerNodeSession $held Source that already took the transport position
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Numbered placement fact
+     * @throws PeerTransportException When the frame does not belong to this copy
+     */
+    private function receivePlacementTopic(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): void
+    {
+        $reader = $this->placementTopicSession($held, $frame->topic);
+        if ($reader !== null && $this->probeHostedGate?->suppresses($held, $reader, $frame) !== true) {
+            $reader->receive($frame);
+        }
+    }
+
+    /**
      * @param PeerLink|PeerNodeSession $source Authenticated frame source
      * @param PeerTopicSnapshotDTO $frame Complete picture at the start of this session
      * @throws HilosException When applying a peer fact or publishing membership fails
@@ -3427,7 +3485,7 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         if ($frame->topic->supportsResync()) {
-            $this->placementTopicSession($held, $frame->topic)?->receive($frame);
+            $this->receivePlacementTopic($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::SourceInterest) {
@@ -3479,7 +3537,7 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         if ($frame->topic->supportsResync()) {
-            $this->placementTopicSession($held, $frame->topic)?->receive($frame);
+            $this->receivePlacementTopic($held, $frame);
             return;
         }
         if ($frame->topic === PeerTopicName::SourceInterest) {

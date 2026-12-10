@@ -349,11 +349,37 @@ final class PeerPlacementTopicSession
             }
             return;
         }
+        $this->queueResync($wasFresh);
+    }
+
+    /**
+     * Resumes the normal snapshot request after a local probe skipped a numbered publication.
+     *
+     * @param int $version Highest version skipped by the probe
+     * @param bool $snapshotMissed Whether a skipped snapshot may have answered the outstanding request
+     */
+    public function recoverMissedPublication(int $version, bool $snapshotMissed): void
+    {
+        if ($this->closed || $this->held->session->endReason() !== null) {
+            return;
+        }
+        $wasFresh = $this->copy->fresh;
+        $this->copy->noteMissingVersion($version);
+        if ($snapshotMissed) {
+            $this->resyncOutstanding = false;
+        }
+        $this->resyncWarned = false;
+        $this->queueResync($wasFresh && !$this->copy->fresh);
+    }
+
+    /** @param bool $withdrewCopy Whether readers must hear that the previously fresh copy is stale */
+    private function queueResync(bool $withdrewCopy): void
+    {
         if (!$this->resyncOutstanding && !$this->resyncWarned && $this->copy->needsResync()) {
             $this->resyncReady = true;
             $this->wake();
         }
-        if ($wasFresh) {
+        if ($withdrewCopy) {
             ($this->topic->observe)($this->held, null, $this->copy->version);
         }
     }
@@ -362,6 +388,17 @@ final class PeerPlacementTopicSession
     public function freshPicture(): ?PeerTopicPicture
     {
         return $this->copy->isFreshFor($this->held) ? $this->copy->picture : null;
+    }
+
+    /**
+     * Address evidence from the exact live session can prevent host exclusion during repair.
+     *
+     * @param string $agentId Address whose hosting or failure was reported
+     * @return bool Whether this session reports the address in a picture or an uncovered change
+     */
+    public function hasObservedHostedAddress(string $agentId): bool
+    {
+        return !$this->closed && $this->held->session->endReason() === null && $this->copy->hasObservedHostedAddress($agentId);
     }
 
     /** @return int Version of the last accepted copy, including across a temporary gap */

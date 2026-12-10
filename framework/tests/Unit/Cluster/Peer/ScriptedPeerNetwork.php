@@ -143,11 +143,13 @@ final class ScriptedPeerNetwork
      * @param bool $silently Whether neighbors keep their old links open
      * @param ?RtContext $rt Runtime mounted for the replacement process
      * @param ?Closure(): int $requestNowMs Request clock for this incarnation
+     * @param ?list<string> $capabilities Changed startup tags, or null to reuse the original configuration
      */
-    public function restart(string $nodeId, bool $silently = false, ?RtContext $rt = null, ?Closure $requestNowMs = null): void
-    {
+    public function restart(
+        string $nodeId, bool $silently = false, ?RtContext $rt = null, ?Closure $requestNowMs = null, ?array $capabilities = null,
+    ): void {
         $old = $this->node($nodeId);
-        $replacement = new ScriptedPeerNode($nodeId, $old->role, $old->capabilities, null, $rt, $requestNowMs);
+        $replacement = new ScriptedPeerNode($nodeId, $old->role, $capabilities ?? $old->capabilities, null, $rt, $requestNowMs);
         try {
             $old->within($silently ? $old->vanish(...) : $old->disconnect(...));
         } finally {

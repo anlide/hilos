@@ -32,9 +32,13 @@ final class AddresseeProbeAgentDaemon extends AbstractAgentDaemon
         return false;
     }
 
-    /** @return list<string> Required capability tags for placement on the data plane */
-    public function requiredCapabilities(): array
+    /** @return list<string> Mandatory data-plane tags fixed by the probe address */
+    public function fixedRequiredCapabilities(): array
     {
+        if ($this->agentIndex === '62') {
+            return [ClusterProbe::CAPABILITY_WORKER, 'scenario62'];
+        }
+
         return [ClusterProbe::CAPABILITY_WORKER];
     }
 }

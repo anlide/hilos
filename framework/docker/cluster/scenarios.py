@@ -2821,6 +2821,1019 @@ def assert_probe_worker_death_order(token, taken_at, request_not_before, request
                          f"unknown={unknown_at.isoformat()}")
 
 
+def peer_session(views, node, peer, field="peerSessions"):
+    return next((row for row in (views.get(node) or {}).get(field, []) if row["nodeId"] == peer), {})
+
+
+class Scenario62StepFailure(AssertionError):
+    """A final failure in one of the two steps that follow the retryable setup."""
+
+
+class Scenario62StandUnusable(StandUnusable):
+    """Recovery of a final step could not establish a safe stand."""
+
+
+def _scenario62_diagnosis(action, error):
+    return f"{action}: {type(error).__name__}" + (f": {error}" if str(error) else "")
+
+
+def _scenario62_failure(step, error):
+    if isinstance(error, KeyboardInterrupt):
+        return error
+    failure = Scenario62StepFailure(_scenario62_diagnosis(step, error))
+    failure.__cause__ = error
+    return failure
+
+
+def _scenario62_finish(step, failure, secondary, health, report):
+    secondary = list(dict.fromkeys(secondary))
+    for reason in secondary:
+        report(f"secondary: {reason}")
+    if health:
+        diagnosis = "\n    ".join(dict.fromkeys([*health, *secondary]))
+        raise Scenario62StandUnusable(f"{step} cleanup failed: {diagnosis}", failure) from failure
+    if failure is not None:
+        raise failure
+    if secondary:
+        raise Scenario62StepFailure(f"{step} cleanup or final proof failed: {'; '.join(secondary)}")
+
+
+def _scenario62_clock():
+    before = time.monotonic()
+    utc = datetime.now(timezone.utc)
+    return before, utc, time.monotonic()
+
+
+SCENARIO62_LOG_TICK = timedelta(milliseconds=1)
+
+
+def _scenario62_clock_offset(samples):
+    """Bound the UTC offset from one monotonic origin, or refuse a clock discontinuity."""
+    origin = samples[0][0]
+    lower = max(utc - timedelta(seconds=after - origin) - SCENARIO62_LOG_TICK
+                for _, utc, after in samples)
+    upper = min(utc - timedelta(seconds=before - origin) + SCENARIO62_LOG_TICK
+                for before, utc, _ in samples)
+    return (lower, upper) if lower <= upper else None
+
+
+def _scenario62_b_order(ack, start, deadline, opened, observed, request, reply, repaired, seen_before_release):
+    """Classify a missed observation window using whole UTC log milliseconds."""
+    before_release = "worker start confirmed before release; confirmation within the held window was not observed"
+    offset = _scenario62_clock_offset((opened, observed, request, reply, repaired))
+    if offset is None:
+        if seen_before_release:
+            return before_release
+        return "start/release order unproven: UTC and monotonic samples disagree"
+    if ack is None:
+        return before_release if seen_before_release else "start/release order unproven: no comparable worker timestamp"
+    lower, upper = offset
+    origin = opened[0]
+    cutoff_upper = upper + timedelta(seconds=deadline - origin)
+    request_lower = lower + timedelta(seconds=request[0] - origin)
+    reply_upper = upper + timedelta(seconds=reply[2] - origin)
+    if seen_before_release or ack + SCENARIO62_LOG_TICK <= request_lower:
+        if start is not None and cutoff_upper <= start <= ack:
+            return "late worker start before release"
+        if ack >= cutoff_upper:
+            return "late worker acknowledgment before release; start time unproven"
+        return before_release
+    if ack >= reply_upper:
+        if start is not None and reply_upper <= start <= ack:
+            return "worker start after confirmed release"
+        return "worker acknowledged after release; start/release order unproven"
+    return "start/release order unproven: worker acknowledgment and release bounds overlap"
+
+
+def elect_with_stale_hosted_copy():
+    """Keep a live former host uncertain across a real election."""
+    from delivery import active_workers
+
+    started = time.monotonic()
+    source, target = SLAVES
+    b_index = "62"
+    address_b = f"{ADDRESSEE_AGENT_TYPE}:{b_index}"
+
+    def report(message):
+        print(f"    election +{time.monotonic() - started:.3f}s: {message}", flush=True)
+
+    def roster_row(views, reader, node):
+        return next((row for row in views[reader]["nodes"] if row["nodeId"] == node), {})
+
+    def check_capabilities(views, leader):
+        rows = {node: roster_row(views, node, node) for node in SLAVES}
+        for node, row in rows.items():
+            expected = {CAPABILITY_WORKER, f"{RESOURCE_RAM}=10", f"{RESOURCE_SLOTS}=64"}
+            if node == target:
+                expected.add("scenario62")
+            tags = row.get("capabilities")
+            assert views[node]["localNodeId"] == node and row.get("online") is True \
+                and isinstance(tags, list) and set(tags) == expected, f"{node} capabilities: {row}"
+            seen = roster_row(views, leader, node)
+            assert seen.get("online") is True and seen.get("capabilities") == tags, \
+                f"{leader} sees different capabilities for {node}: {seen} vs {row}"
+        assert all(CAPABILITY_WORKER not in declared_capabilities(views, node) for node in MASTERS), \
+            "scenario 62 needs masters without worker capability"
+        return rows
+
+    def snapshot_record(views, leader, address):
+        kind, index = address.split(":")
+        snapshot = views[leader].get("placementSnapshot") or {}
+        return next((row for row in snapshot.get("records", [])
+                     if (row["agentType"], row["agentIndex"]) == (kind, index)), {})
+
+    def request_address(leader, address):
+        kind, index = address.split(":")
+        result = control.client(STAND, leader, "test:cluster:agent:place", kind, index)
+        assert result.code == 0, f"{leader} did not accept {address}: {result}"
+        report(f"{leader} accepted placement request for {address}: {result.out.strip()}")
+
+    def gate(node, operation):
+        reply = control.client(STAND, node, "test:cluster:hosted:gate", operation, source, tokens[node])
+        assert reply.code == 0, f"{node} hosted gate {operation}: {reply}"
+        return json.loads(reply.out)
+
+    def binding(status):
+        return status["nodeId"], status["sessionId"], status["remoteStart"]
+
+    def link_pair(current, master):
+        return {master: peer_session(current, master, source), source: peer_session(current, source, master)}
+
+    initial = {}
+    links = {}
+
+    def check_gate(node, status, phases):
+        assert status["phase"] in phases and status["token"] == tokens[node] \
+            and binding(status) == binding(initial[node]), f"{node} hosted gate lost its original binding: {status}"
+        if status["phase"] == "held":
+            assert status["fresh"] is False, f"{node} reported held with a fresh hosted copy: {status}"
+        return status
+
+    def check_links(current, node):
+        pair = link_pair(current, node)
+        for endpoint, row in pair.items():
+            original = links[node][endpoint]
+            assert row.get("linked") is True and (row["sessionId"], row["linkLosses"]) == (
+                original["sessionId"], original["linkLosses"]
+            ), f"{node}–{source} session or link losses changed on {endpoint}: {original} -> {row}"
+        return pair
+
+    def check_a_assignment(current, leader):
+        record = snapshot_record(current, leader, address_a)
+        if record:
+            assert record["nodeId"] == source and record.get("placementId") == a_record["placementId"], \
+                f"{leader} changed A's original assignment: {a_record} -> {record}"
+        return record.get("state") == "started" and record.get("workerStarted") is True
+
+    def worker_events(allow_old_restart=False):
+        starts_b = []
+        for node, mark in marks.items():
+            journal = node_log_since(node, mark)
+            current = node_log_mark(node)
+            if not (allow_old_restart and node == old_leader):
+                assert current.inode == mark.inode and current.size >= mark.size \
+                    and "Daemon started with epoll" not in journal, f"{node} changed its journal after {mark}"
+            assert f"Agent '{address_a}' started on worker #" not in journal \
+                and f"Agent '{address_a}' stopped on worker #" not in journal, f"{node} started or stopped {address_a}"
+            for loss in WORKER_DIED_HOSTING.finditer(journal):
+                assert address_a not in loss[2].split(", ") and (node, int(loss[1])) != (source, a_worker), \
+                    f"{node} lost A's worker: {loss[0]}"
+            starts_b.extend((node, line) for line in journal.splitlines()
+                            if f"Agent '{address_b}' started on worker #" in line)
+        assert len(starts_b) <= 1 and all(node == target for node, _ in starts_b), \
+            f"unexpected worker starts for {address_b}: {starts_b}"
+        return starts_b
+
+    def prepared(current):
+        assert leaders(current) == [old_leader] and current[old_leader]["term"] == old_term \
+            and current[old_leader]["hasQuorum"] is True, "the old leader changed before the scheduled election"
+        for node in successors:
+            check_links(current, node)
+        statuses = {node: check_gate(node, gate(node, "status"), ("armed", "held")) for node in successors}
+        return statuses if all(status["phase"] == "held" for status in statuses.values()) else None
+
+    def cleanup():
+        for node, key in attached.items():
+            try:
+                result = control.client(STAND, node, "test:cluster:client:detach", key)
+                assert result.code == 0, f"{node} did not detach {key}: {result}"
+            except (Exception, KeyboardInterrupt) as error:
+                secondary.append(_scenario62_diagnosis(f"{node} detach {key}", error))
+        for node in armed:
+            try:
+                status = gate(node, "cancel")
+                assert status["phase"] == "idle" and status["token"] is None, f"{node} did not cancel: {status}"
+                report(f"{node} gate canceled: {status}")
+            except (Exception, KeyboardInterrupt) as error:
+                secondary.append(_scenario62_diagnosis(f"{node} cancel", error))
+        if restart_leader:
+            try:
+                result = control.execute(STAND, "start", old_leader)
+                assert result.code == 0, f"could not return {old_leader}: {result}"
+                report(f"returned {old_leader}")
+            except (Exception, KeyboardInterrupt) as error:
+                secondary.append(_scenario62_diagnosis(f"{old_leader} start", error))
+
+    def verify_cleanup():
+        mesh_ready = converged(ALL_NODES)
+        problems = []
+
+        def healthy(_current):
+            problems.clear()
+            statuses = {}
+            for node in armed:
+                try:
+                    statuses[node] = gate(node, "status")
+                except (Exception, KeyboardInterrupt) as error:
+                    secondary.append(_scenario62_diagnosis(f"{node} cleanup status", error))
+                    problems.append(f"{node} cleanup status unavailable")
+            current = inspect_all(ALL_NODES)
+            if not (all(current.get(node) for node in ALL_NODES) and mesh_ready(current)
+                    and current[leaders(current)[0]].get("hasQuorum") is True and fleet_started(current)):
+                problems.append(f"need all five online with quorum and a full fleet after election cleanup: "
+                                f"{summarize(current)}")
+            if attached and not all(peer_session(current, node, peer).get("linked") is True
+                                    and indexed_for(current, node, peer) == indexed_before[node]
+                                    for node, peer in peers.items()):
+                problems.append("connection fixtures removed from both peer indexes not confirmed")
+            starts = set()
+            for node, status in statuses.items():
+                session = status.get("sessionId")
+                original = initial[node]
+                if (status.get("phase") != "idle" or status.get("token") is not None
+                        or status.get("fresh") is not True or status.get("nodeId") != source
+                        or not session or not status.get("remoteStart")
+                        or session == original["sessionId"] and status["remoteStart"] != original["remoteStart"]
+                        or not all(row.get("linked") is True and row.get("sessionId") == session
+                                   for row in link_pair(current, node).values())):
+                    problems.append(f"{node} lacks a fresh unheld copy on the live pair: {status}")
+                starts.add(status.get("remoteStart"))
+            if len(starts) > 1:
+                problems.append(f"gate readers disagree about {source}'s current start: {statuses}")
+            return not problems
+
+        try:
+            wait_until(healthy, CONVERGE_TIMEOUT, "one healthy election cleanup snapshot", nodes=[])
+        except (Exception, KeyboardInterrupt) as error:
+            health.extend([*problems, _scenario62_diagnosis("final election health", error)])
+        else:
+            report("cleanup complete: all five online with quorum, a full fleet, both indexes and live fresh gates")
+
+    preparation_restart_requested = False
+    armed = []
+    attached = {}
+    restart_leader = False
+    failure = None
+    secondary = []
+    health = []
+    repaired_b = None
+    phase = "preparation"
+    try:
+        views = wait_until(lambda v: converged(ALL_NODES)(v) and fleet_started(v),
+                           CONVERGE_TIMEOUT, "the full fleet before the election step")
+        old_leader = leaders(views)[0]
+        old_term = views[old_leader]["term"]
+        assert views[old_leader]["hasQuorum"] is True, f"{old_leader} lacks the initial quorum"
+        report(f"initial {old_leader} term {old_term} capabilities: {check_capabilities(views, old_leader)}")
+        assert not placement_row(views, address_b) and not snapshot_record(views, old_leader, address_b), \
+            f"{address_b} was already requested"
+
+        # The preceding island can leave the entire restored fleet on s2.
+        for address in sorted(hosted_by(views, target))[:max(0, 2 - len(hosted_by(views, source)))]:
+            # A refusal or a lost reply can follow a stop.
+            preparation_restart_requested = True
+            result = control.client(STAND, old_leader, "agent:restart", address, f"--node={target}")
+            assert result.code == 0, f"could not return {address} to {source}: {result}"
+            views = wait_until(lambda v: (leaders(v) == [old_leader] and v[old_leader]["term"] == old_term
+                                          and fleet_started(v) and address in hosted_by(v, source)),
+                               CONVERGE_TIMEOUT, f"{address} started on {source} after ordinary restart")
+            report(f"prepared the initial fleet on {source}: {result.out.strip()}")
+
+        local_workers = {node: active_workers(control.node_log(STAND.node(node), incarnation=True))
+                         for node in ALL_NODES}
+        assert all(address_b not in workers for workers in local_workers.values()), f"{address_b} was already running"
+        fleet_on_source = sorted(hosted_by(views, source) & local_workers[source].keys())
+        assert len(fleet_on_source) >= 2, f"{source} needs A and a separate fleet member to restart: {local_workers[source]}"
+        address_a, *preparation = fleet_on_source
+        a_worker = local_workers[source][address_a]
+        assert [node for node in ALL_NODES if address_a in local_workers[node]] == [source], \
+            f"{address_a} did not start as a single worker agent on {source}"
+        a_log = node_log_path(source).with_name(f"worker-regular-{a_worker}.log")
+        a_log_inode = a_log.stat().st_ino
+        a_record = snapshot_record(views, old_leader, address_a)
+        assert a_record.get("nodeId") == source and a_record.get("workerStarted") is True and a_record.get("placementId"), \
+            f"no initial assignment with worker proof for {address_a}: {a_record}"
+        marks = {node: node_log_mark(node) for node in ALL_NODES}
+        assert all(mark.inode is not None for mark in marks.values()), f"missing daemon logs: {marks}"
+        report(f"A={address_a} {source}/worker #{a_worker}, assignment={a_record['placementId']}; "
+               f"marks={marks}; B={address_b} absent from the registry and all five worker journals")
+
+        successors = [node for node in MASTERS if node != old_leader]
+        survivors = [node for node in ALL_NODES if node != old_leader]
+        tokens = {node: f"scenario-62-hosted-{uuid.uuid4().hex}" for node in successors}
+
+        phase = "observation"
+        # Capture both readers while still fresh, before either arm can affect publication.
+        for node in successors:
+            status = gate(node, "status")
+            assert status["phase"] == "idle" and status["fresh"] is True and status["token"] is None \
+                and status["nodeId"] == source and status["sessionId"] and status["remoteStart"], \
+                f"{node} lacks the original fresh hosted copy: {status}"
+            initial[node] = status
+            links[node] = link_pair(views, node)
+            assert all(row.get("linked") is True and row["sessionId"] == status["sessionId"]
+                       for row in links[node].values()), f"{node} lacks the live pair for {status}: {links[node]}"
+            report(f"{node} initial gate={status}, pair={links[node]}")
+        assert len({status["remoteStart"] for status in initial.values()}) == 1, \
+            f"the two readers disagree about {source}'s start: {initial}"
+        for node in successors:
+            armed.append(node)
+            check_gate(node, gate(node, "arm"), ("armed",))
+
+        # Stopping and confirming a restart on the same slave publish two real changes.
+        # If best fit moves the first member, restart a second independent source member.
+        for address in preparation[:2]:
+            prep_mark = node_log_mark(source)
+            result = control.client(STAND, old_leader, "agent:restart", address, f"--node={source}")
+            assert result.code == 0, f"could not restart preparation member {address}: {result}"
+            events = [line for line in node_log_since(source, prep_mark).splitlines()
+                      if f"Agent '{address}' " in line]
+            assert any("stopped on worker #" in line for line in events), \
+                f"{source} did not report the preparation stop for {address}: {events}"
+            report(f"ordinary restart for {address}: {result.out.strip()}, {source} events={events}")
+            current = inspect_all()
+            if prepared(current) or placement_row(current, address).get("nodeId") == source:
+                break
+
+        wait_until(prepared, FAILOVER_TIMEOUT, "both readers held with stale hosted copies")
+        held = prepared(inspect_all())
+        assert held and not worker_events(), "the two readers must hold while B is still absent"
+        report(f"both successors held before the old leader exits: {held}")
+        offsets = {node: node_log_size(node) for node in successors}
+        restart_leader = True
+        result = control.execute(STAND, "kill", old_leader)
+        assert result.code == 0, f"could not kill old leader {old_leader}: {result}"
+        report(f"killed {old_leader} in term {old_term}")
+
+        def leader_ready(current):
+            elected = leaders(current)
+            if len(elected) != 1:
+                return False
+            node = elected[0]
+            view = current[node]
+            snapshot = view.get("placementSnapshot") or {}
+            return (view["hasQuorum"] is True and view["term"] > old_term
+                    and snapshot.get("leaderNodeId") == node and snapshot.get("term") == view["term"]
+                    and all(current.get(peer) and node_online(current, peer) for peer in survivors))
+
+        views = wait_until(leader_ready, ELECTION_TIMEOUT, "a different leader with quorum and a current registry",
+                           nodes=survivors)
+        leader = leaders(views)[0]
+        term = views[leader]["term"]
+        assert_reelection_logged(leader, term, successors, offsets)
+
+        def observe_held(current):
+            assert leaders(current) == [leader] and current[leader]["term"] == term and leader_ready(current), \
+                f"{leader} lost its term or quorum: {summarize(current)}"
+            pair = check_links(current, leader)
+            status = check_gate(leader, gate(leader, "status"), ("held",))
+            for node, peer in ((leader, target), (target, leader)):
+                assert peer_session(current, node, peer).get("linked") is True, f"{node} lost its link to {peer}"
+            check_a_assignment(current, leader)
+            return status, pair
+
+        status, before = observe_held(views)
+        report(f"elected {leader} term {term}, quorum=true; held={status}; "
+               f"capabilities={check_capabilities(views, leader)}; B absent={not worker_events()}")
+        assert not placement_row(views, address_b) and not worker_events(), f"{address_b} appeared before request"
+        report(f"paired exchange baseline before A and B: {before}")
+        request_address(leader, address_a)
+        request_address(leader, address_b)
+        report_offset = a_log.stat().st_size
+
+        # A quiet pair need not send numbered traffic on its own. Publish one ordinary
+        # browser connection change from each endpoint through the existing test fixture.
+        peers = {leader: source, source: leader}
+        indexed_before = {node: indexed_for(views, node, peer) for node, peer in peers.items()}
+        for node in peers:
+            attached[node] = f"scenario-62-connection-{uuid.uuid4().hex}"
+            assert client(node, "test:cluster:client:attach", attached[node]), \
+                f"could not announce a connection from {node}: {attached[node]}"
+        report(f"announced connection fixtures {attached}; prior remote index counts={indexed_before}")
+        last = {}
+
+        def exchange_progressed():
+            return all(last["pair"][node]["acknowledged"] > before[node]["sent"]
+                       and last["indexed"][node] == indexed_before[node] + 1 for node in peers)
+
+        def observe_work(current):
+            status, pair = observe_held(current)
+            assert not placement_refusal(current, address_b), f"{leader} refused placement of {address_b}"
+            with a_log.open("rb") as stream:
+                assert os.fstat(stream.fileno()).st_ino == a_log_inode, f"{source} replaced A's worker journal"
+                stream.seek(report_offset)
+                reports = [line for line in stream.read().decode("utf-8", errors="replace").splitlines()
+                           if f"Worker {address_a} finished " in line]
+            line = reports[-1] if reports else None
+            starts = worker_events()
+            sampled = _scenario62_clock()
+            last.update(gate=status, pair=pair, a_report=line, b_starts=starts,
+                        sampled=sampled,
+                        b_view=placement_row(current, address_b),
+                        indexed={node: indexed_for(current, node, peer) for node, peer in peers.items()})
+            return line and exchange_progressed()
+
+        opened = _scenario62_clock()
+        deadline = opened[2] + FAILOVER_TIMEOUT
+        while True:
+            held_evidence = observe_work(inspect_all(survivors))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or held_evidence and last["b_starts"]:
+                break
+            time.sleep(min(POLL_INTERVAL, remaining))
+        observed = last["sampled"]
+        timely_b = held_evidence and last["b_starts"] and observed[2] <= deadline
+        assert held_evidence, f"incomplete held evidence: {last}"
+
+        # The worker read precedes this fresh held check and the sole normal release request.
+        observe_held(inspect_all(survivors))
+        report(f"before release {leader} term {term}, exchange before={before}; evidence={last}; "
+               f"observation window=[{opened[2]:.6f}, {deadline:.6f}] monotonic")
+        requested = _scenario62_clock()
+        released = check_gate(leader, gate(leader, "release"), ("released",))
+        replied = _scenario62_clock()
+        report(f"release bounds: request={requested}, confirmed reply={replied}")
+
+        repair = {}
+
+        def recovered(current):
+            assert leaders(current) == [leader] and current[leader]["term"] == term and leader_ready(current), \
+                f"{leader} lost its term or quorum during recovery: {summarize(current)}"
+            pair = check_links(current, leader)
+            status = check_gate(leader, gate(leader, "status"), ("released",))
+            b_record = snapshot_record(current, leader, address_b)
+            if not (status["fresh"] is True and check_a_assignment(current, leader)
+                    and b_record.get("nodeId") == target and b_record.get("workerStarted") is True
+                    and b_record.get("state") == "started"):
+                return False
+            starts = worker_events()
+            if not starts:
+                return False
+            repair.update(fresh=status, pair=pair, a=snapshot_record(current, leader, address_a),
+                          b=b_record, starts=starts, sampled=_scenario62_clock())
+            return True
+
+        wait_until(recovered, FAILOVER_TIMEOUT, "same-session repair and both worker assignments", nodes=survivors)
+        repaired_b = repair["starts"]
+        report(f"release reply={released}; fresh={repair['fresh']}; links={repair['pair']}; "
+               f"A={repair['a']}; B={repair['b']}; B worker={repaired_b}")
+        if not timely_b:
+            ack = start = None
+            try:
+                ack, = started_on_worker_at(repaired_b[0][1], address_b)
+                starts = re.findall(rf"^\[([^\]]+)\].*Agent started '{ADDRESSEE_AGENT_TYPE}'$",
+                                    agent_log(target, address_b), re.M)
+                if len(starts) == 1:
+                    start = log_time(starts[0])
+            except (OSError, ValueError) as error:
+                secondary.append(_scenario62_diagnosis("B timestamp evidence", error))
+            order = _scenario62_b_order(ack, start, deadline, opened, observed, requested, replied,
+                                        repair["sampled"], bool(last["b_starts"]))
+            failure = Scenario62StepFailure(f"{address_b}: {order}; {leader} held {source}'s hosted copy; "
+                                            f"{target} start={start}, worker acknowledgment={ack}")
+        try:
+            fresh = check_gate(leader, gate(leader, "status"), ("released",))
+            assert fresh["fresh"] is True, f"{leader} lost the recovered copy: {fresh}"
+            assert worker_events() == repaired_b, "B worker evidence changed after repair"
+        except (Exception, KeyboardInterrupt) as error:
+            if failure is None:
+                raise
+            secondary.append(_scenario62_diagnosis("repair recheck", error))
+    except (Exception, KeyboardInterrupt) as error:
+        failure = _scenario62_failure(f"election {phase}", error)
+
+    if preparation_restart_requested or armed:
+        cleanup()
+        if repaired_b:
+            try:
+                assert worker_events(allow_old_restart=True) == repaired_b, "B worker evidence changed after cleanup"
+            except (Exception, KeyboardInterrupt) as error:
+                if failure is None:
+                    failure = _scenario62_failure("election late worker_events", error)
+                else:
+                    secondary.append(_scenario62_diagnosis("late worker_events", error))
+        verify_cleanup()
+    _scenario62_finish("election", failure, secondary, health, report)
+
+
+def recover_missed_freeze_release():
+    """Prove that a cut-off slave applies the one normal release after rejoining."""
+    from delivery import active_workers
+
+    started = time.monotonic()
+    operation = f"scenario-62-{uuid.uuid4().hex}"
+    backup_type = "hilos_backup"
+
+    def report(message):
+        print(f"    freeze release +{time.monotonic() - started:.3f}s: {message}", flush=True)
+
+    def authority(current):
+        elected = leaders(current)
+        if len(elected) == 1 and current[elected[0]].get("hasQuorum") is True:
+            return elected[0]
+        return None
+
+    def is_open(row):
+        return (row.get("rtMounted") is True and row.get("phase") == "inactive"
+                and row.get("agentStartGateClosed") is False)
+
+    def fully_open(row):
+        return is_open(row) and row.get("stoppedAgents") == []
+
+    def fleet_ready(current):
+        return (all(current.get(node) for node in ALL_NODES) and authority(current)
+                and mesh_ready(current) and fleet_started(current))
+
+    def started_placements(current):
+        return {row["agentId"]: row["nodeId"] for row in leader_placements(current) if row["state"] == "started"}
+
+    def observe_placements(current):
+        placement_addresses.update(row["agentId"] for row in leader_placements(current))
+        return started_placements(current)
+
+    def resume_targets(stops, placements):
+        expected = {node: set() for node in ALL_NODES}
+        missing = set()
+        for node, agents in stops.items():
+            for agent in agents:
+                host = placements.get(agent) if agent in placement_addresses else node
+                if host in expected:
+                    expected[host].add(agent)
+                else:
+                    missing.add(agent)
+        return expected, missing
+
+    def links(current):
+        return {node: peer_session(current, node, peer) for node, peer in pair.items()}
+
+    def link_identity(current):
+        return {node: (row.get("sessionId"), row.get("linkLosses")) for node, row in links(current).items()}
+
+    def both_links(current, linked):
+        if not all(isinstance((current.get(node) or {}).get("peerSessions"), list) for node in pair):
+            return False
+        left, right = links(current).values()
+        if linked:
+            return (left.get("linked") is True and right.get("linked") is True
+                    and bool(left.get("sessionId")) and left["sessionId"] == right.get("sessionId"))
+        return not any(row.get("linked") for row in (left, right))
+
+    mesh_ready = converged(ALL_NODES)
+    try:
+        views = wait_until(fleet_ready, CONVERGE_TIMEOUT, "all five online with quorum and a running fleet",
+                           nodes=ALL_NODES)
+        leader = authority(views)
+        term = views[leader]["term"]
+        backup = started_slave_placement(views, backup_type)
+        initiator = backup["nodeId"]
+        isolated, = [node for node in SLAVES if node != initiator]
+        pair = {leader: isolated, isolated: leader}
+        assert both_links(views, True), f"no initial working links between {leader} and {isolated}: {links(views)}"
+        wait_protected_mode(fully_open, "every node open before the freeze", nodes=ALL_NODES)
+    except Exception as error:
+        raise _scenario62_failure("freeze release preparation", error)
+
+    def same_quorum(current):
+        assert authority(current) == leader and current[leader]["term"] == term, \
+            f"{leader} did not retain quorum in term {term}: {summarize(current)}"
+        observe_placements(current)
+        return True
+
+    def own_round(row):
+        return (row.get("operation") == operation and row.get("initiatorNodeId") == initiator
+                and row.get("initiatorAgentType") == backup_type and row.get("initiatorAgentIndex", "") is None)
+
+    def own_closed_round(row):
+        return (row.get("rtMounted") is True
+                and row.get("agentStartGateClosed") is True and own_round(row) and row.get("startedAt") is not None)
+
+    def frozen_round(row):
+        return row.get("phase") == "active" and own_closed_round(row)
+
+    cut_requested = mend_requested = routes_restored = False
+    enter_resolved = open_unconfirmed = False
+
+    def change_routes(action):
+        nonlocal cut_requested, mend_requested, routes_restored
+        if action == "cut":
+            cut_requested = True
+        else:
+            mend_requested = True
+        reply = control.execute(STAND, action, isolated)
+        assert reply.code == 0, f"{action} of {isolated} failed: {reply}"
+        if action == "mend":
+            routes_restored = True
+        report(reply.out.strip())
+
+    def definitive_refusal(reply):
+        # An agent can answer with its own deadline or an unknown delivery outcome.
+        # Only the synchronous no-action refusals here rule out a pending mutation.
+        return reply.err.strip().startswith((
+            "Refused: Backup subsystem busy", "Refused: no freeze is active here",
+            "Refused: the freeze was initiated by ", "Refused: enable request failed:",
+            "Refused: release request failed:",
+        ))
+
+    def open_freeze():
+        nonlocal open_unconfirmed
+        open_unconfirmed = True
+        reply = control.client(STAND, initiator, "test:backup:freeze-open")
+        confirmed = reply.code == 0 and "(phase: inactive)" in reply.out
+        open_unconfirmed = not (confirmed or definitive_refusal(reply))
+        assert confirmed, f"BackupAgent on {initiator} refused lift: {reply}"
+        report(f"open reply on {initiator}: {reply.out.strip()}")
+
+    def daemon_launch(node, container):
+        processes = _daemon_hang_processes(container)["masters"]
+        assert len(processes) == 1 and processes[0]["state"] != "Z", f"{node} needs one live daemon: {processes}"
+        process, = processes
+        return container, process["pid"], process["startTicks"]
+
+    def check_daemon_launches():
+        journals = {}
+        for node, mark in stop_marks.items():
+            launch = daemon_launch(node, containers[node])
+            journal = node_log_since(node, mark)
+            current = node_log_mark(node)
+            assert current.inode == mark.inode and current.size >= mark.size \
+                and "Daemon started with epoll" not in journal, f"{node} changed its daemon journal after {mark}"
+            assert launch == launches[node], f"{node} changed daemon launch: {launches[node]} -> {launch}"
+            journals[node] = journal
+        return journals
+
+    def check_frozen(node, row):
+        assert row and frozen_round(row) and row["startedAt"] == round_starts[node], \
+            f"{node} did not retain its original freeze: {frozen[node]} -> {row}"
+
+    def observe_round(node, row):
+        if row and own_round(row):
+            known_stops[node].update(row.get("stoppedAgents") or ())
+            if row.get("startedAt") is not None:
+                round_starts.setdefault(node, row["startedAt"])
+        return row
+
+    def check_local_resume(journal, mend_journal, agent_logs):
+        if not affected:
+            return
+        marker = re.compile(rf"^\[([^\]]+)\].*Peer (?:joined: {re.escape(leader)} role=|"
+                            rf"session to {re.escape(leader)} resumed with )[^\n]*$", re.M)
+        restored_links = list(marker.finditer(mend_journal))
+        assert restored_links, f"{isolated} did not journal its restored peer session to {leader}"
+        joined = restored_links[-1]
+        offset = _scenario62_clock_offset((mend_begin, mend_end, _scenario62_clock()))
+        assert offset is not None, f"{isolated} mend/worker order unproven: UTC and monotonic samples disagree"
+        _, upper = offset
+        joined_at = log_time(joined[1])
+        assert joined_at >= upper, f"{isolated} peer restoration overlaps or precedes the mend request"
+
+        # Stop, peer restoration and worker acknowledgments share the daemon journal.
+        restored = journal.rfind(joined[0])
+        assert restored >= 0, f"{isolated} lost the peer restoration marker from its resume journal"
+        assert journal.startswith(isolated_stop_journal), f"{isolated} lost its original stop journal"
+        proof = {}
+        for agent in sorted(affected):
+            before = agent_logs_before.get(agent)
+            log = agent_logs[agent]
+            assert before is not None and log.startswith(before), \
+                f"{isolated} resume order unproven for {agent}: cannot link the agent journal to before enter"
+            kind = agent.split(":", 1)[0]
+            starts = [log_time(stamp) for stamp in re.findall(
+                rf"^\[([^\]]+)\].*Agent started '{re.escape(kind)}'$", log[len(before):], re.M)]
+            after_stop = 0
+            if agent in stopped[isolated]:
+                stop_line = re.compile(
+                    rf"^\[([^\]]+)\].*Agent '{re.escape(agent)}' stopped on worker #\d+$",
+                    re.M)
+                stops = list(stop_line.finditer(isolated_stop_journal, len(isolated_before_enter)))
+                assert len(stops) == 1 and stops[0].end() <= restored, \
+                    f"{isolated} resume order unproven for {agent}: expected one stop in the freeze before peer restoration"
+                stop, = stops
+                after_stop = stop.end()
+                stopped_at = log_time(stop[1])
+                # The agent journal can also contain work between the pre-enter read and this stop.
+                starts = [start for start in starts if start + SCENARIO62_LOG_TICK > stopped_at]
+                assert all(stopped_at + SCENARIO62_LOG_TICK <= start for start in starts), \
+                    f"{isolated} resume order unproven for {agent}: stop={stop[1]}, starts={starts}"
+            early = started_on_worker_at(journal[after_stop:restored], agent)
+            assert not early, f"{isolated} resumed work before peer restoration: {agent}, acks={early}"
+            if any(start + SCENARIO62_LOG_TICK <= joined_at for start in starts):
+                raise AssertionError(f"{isolated} resumed work before peer restoration: {agent}, starts={starts}, "
+                                     f"peer={joined[1]}")
+            assert all(joined_at + SCENARIO62_LOG_TICK <= start for start in starts), \
+                f"{isolated} resume order unproven for {agent}: peer={joined[1]}, starts={starts}"
+            acknowledgments = started_on_worker_at(journal[restored:], agent)
+            local_owner = agent in resumed[isolated]
+            assert len(acknowledgments) <= len(starts) and (not local_owner or len(starts) == len(acknowledgments) == 1), \
+                f"{isolated} resume order unproven for {agent}: starts={starts}, acks={acknowledgments}"
+            for index, ack in enumerate(acknowledgments):
+                start = starts[index]
+                # The worker logs before onStart, and another start must not overlap this pair.
+                assert start <= ack and (index + 1 == len(starts) or ack + SCENARIO62_LOG_TICK <= starts[index + 1]), \
+                    f"{isolated} resume order unproven for {agent}: starts={starts}, acks={acknowledgments}"
+                if local_owner:
+                    proof[agent] = (start.isoformat(timespec="milliseconds"), ack.isoformat(timespec="milliseconds"))
+        report(f"{isolated} peer restoration={joined[1]}; agent start and daemon acknowledgment={proof}")
+
+    def emergency_cleanup():
+        report("emergency cleanup begins")
+
+        def diagnostic(action, check, errors):
+            try:
+                return check()
+            except (Exception, KeyboardInterrupt) as error:
+                errors.append(_scenario62_diagnosis(action, error))
+                return None
+
+        def read_routes(errors):
+            routes = diagnostic(f"read isolation routes for {isolated}",
+                                lambda: control.check_island_routes(STAND, isolated), errors)
+            if routes is None:
+                return False, False
+            if routes.code == 0:
+                return True, False
+            blocked = any(line.startswith("cluster: blackhole routes remain to ") for line in routes.err.splitlines())
+            state = "residual blackhole routes" if blocked else "could not read isolation routes"
+            errors.append(f"{isolated} {state}: {routes}")
+            return False, blocked
+
+        safe_routes = not cut_requested or routes_restored
+        emergency_mend_attempted = False
+
+        def refresh_routes():
+            nonlocal safe_routes, emergency_mend_attempted
+            if safe_routes:
+                return
+            blocked = False
+            if mend_requested:
+                safe_routes, blocked = read_routes(secondary)
+            if not emergency_mend_attempted and (not mend_requested or blocked):
+                emergency_mend_attempted = True
+                diagnostic(f"emergency mend of {isolated}", lambda: change_routes("mend"), secondary)
+                safe_routes, _ = read_routes(secondary)
+
+        def read_gate(node):
+            def read():
+                row = observe_round(node, protected_mode(node))
+                assert row is not None, "no local protected-mode snapshot"
+                if not (is_open(row) or own_round(row) and row.get("startedAt") == round_starts.get(node)):
+                    health.append(f"{node} has a different freeze round: {row}")
+                return row
+
+            return diagnostic(f"{node} cleanup inspect", read, secondary)
+
+        def open_gates():
+            gates.update({node: read_gate(node) for node in ALL_NODES})
+            return all(row is not None and fully_open(row) for row in gates.values())
+
+        def cleanup_quorum():
+            current = inspect_all(ALL_NODES)
+            assert all(current.get(node) for node in ALL_NODES) and authority(current) and both_links(current, True), \
+                f"quorum and restored links not confirmed: {summarize(current)}; {links(current)}"
+            return current
+
+        def can_open(local):
+            return (not emergency_open_attempted and not open_unconfirmed and safe_routes and not health
+                    and local and local.get("phase") in ("activating", "active") and own_closed_round(local)
+                    and local["startedAt"] == round_starts[initiator]
+                    and time.monotonic() < gate_deadline)
+
+        def restore_gates(_current):
+            nonlocal emergency_open_attempted
+            refresh_routes()
+            if open_gates():
+                return safe_routes
+            if can_open(gates[initiator]):
+                quorum = diagnostic("cleanup quorum and peer links", cleanup_quorum, secondary)
+                if quorum:
+                    gates[initiator] = read_gate(initiator)
+                    if can_open(gates[initiator]):
+                        emergency_open_attempted = True
+                        report(f"emergency open requested on {initiator}; current leader is {authority(quorum)}")
+                        diagnostic("emergency open", open_freeze, secondary)
+            return False
+
+        def worker_recovery(current):
+            missing_work.clear()
+            after = observe_placements(current)
+            if not fleet_ready(current) or not both_links(current, True):
+                missing_work.append("all five with quorum, restored links and a full fleet are required")
+            absent = initial_placements - after.keys()
+            if absent:
+                missing_work.append(f"initial placements still missing: {sorted(absent)}")
+            active = {}
+            new_starts = {}
+            for node in ALL_NODES:
+                def worker_state():
+                    container = container_id(node)
+                    assert container, "no live daemon container"
+                    launch = daemon_launch(node, container)
+                    life = control.node_log(STAND.node(node), incarnation=True)
+                    workers = active_workers(life)
+                    tail = node_log_since(node, stop_marks[node])
+                    if launch != launches[node]:
+                        # The live incarnation's own acknowledgments establish the new work.
+                        assert "Daemon started with epoll" in tail and "Daemon started with epoll" in life, \
+                            "no new journal startup for the replacement daemon"
+                        missing_local = workers_before[node].keys() - placement_addresses - workers.keys()
+                        for agent in sorted(missing_local):
+                            missing_work.append(f"{node} has no live worker acknowledgment for initial local agent {agent}")
+                        return workers, workers
+                    mark = node_log_mark(node)
+                    assert mark.inode == stop_marks[node].inode and mark.size >= stop_marks[node].size, \
+                        "cannot link current worker records to the pre-enter journal"
+                    assert "Daemon started with epoll" not in tail, "unexpected new daemon in the original journal"
+                    known_stops[node].update(agent for agent in workers_before[node]
+                                             if f"Agent '{agent}' stopped on worker #" in tail)
+                    return workers, active_workers("] Daemon started with epoll\n" + tail)
+
+                found = diagnostic(f"{node} worker evidence", worker_state, missing_work)
+                active[node], new_starts[node] = found if found is not None else ({}, {})
+            for agent in initial_placements & after.keys():
+                host = after[agent]
+                if agent not in active.get(host, {}):
+                    missing_work.append(f"{host} has no live worker acknowledgment for {agent}")
+            expected, unplaced = resume_targets(known_stops, after)
+            if unplaced:
+                missing_work.append(f"stopped placements have no current started host: {sorted(unplaced)}")
+            for host, agents in expected.items():
+                for agent in sorted(agents):
+                    if agent not in active[host] or new_starts[host].get(agent) != active[host][agent]:
+                        missing_work.append(f"{host} has no resumed worker acknowledgment for {agent}")
+            return not missing_work
+
+        refresh_routes()
+        gates = {}
+        emergency_open_attempted = False
+        gate_deadline = time.monotonic() + CONVERGE_TIMEOUT
+        diagnostic("local gates after emergency cleanup", lambda: wait_until(
+            restore_gates, CONVERGE_TIMEOUT, "all five open after emergency cleanup", nodes=[]), secondary)
+        missing_work = []
+        diagnostic("worker recovery after emergency cleanup", lambda: wait_until(
+            worker_recovery, CONVERGE_TIMEOUT, "all five and their stopped work restored after cleanup"), secondary)
+
+        # The last worker poll can outlive an earlier healthy gate or quorum observation.
+        current = diagnostic("freeze cleanup placements", lambda: inspect_all(ALL_NODES), health)
+        if current is not None and not diagnostic(
+                "final worker recovery", lambda: worker_recovery(current), missing_work):
+            health.extend(missing_work)
+        if not open_gates():
+            local = gates[initiator]
+            if local and not is_open(local) and own_round(local) and not emergency_open_attempted:
+                secondary.append(f"{initiator} still closed without proven prerequisites for emergency open")
+            health.append(f"local gates not all open: {gates}")
+        if not enter_resolved and not round_starts:
+            health.append("freeze-enter outcome is unknown; an inactive snapshot cannot settle the request")
+        final = diagnostic("final freeze health", lambda: inspect_all(ALL_NODES), health)
+        if (final is not None and (not fleet_ready(final) or not both_links(final, True)
+                                  or started_placements(final) != started_placements(current or {}))):
+            health.append(f"fleet, placements or peer links changed during recovery: {summarize(final)}")
+        if not safe_routes:
+            read_routes(health)
+        if not health:
+            report("emergency cleanup complete")
+
+    try:
+        initial_placements = started_placements(views).keys()
+        ordinary = initial_placements & worker_placements(views).keys()
+        placement_addresses = {row["agentId"] for row in leader_placements(views)}
+        stop_marks = {node: node_log_mark(node) for node in ALL_NODES}
+        containers = {node: container_id(node) for node in ALL_NODES}
+        assert all(containers.values()) and all(mark.inode is not None for mark in stop_marks.values()), \
+            f"missing daemon containers or logs: {containers}, {stop_marks}"
+        launches = {node: daemon_launch(node, containers[node]) for node in ALL_NODES}
+        workers_before = {node: active_workers(control.node_log(STAND.node(node), incarnation=True))
+                          for node in ALL_NODES}
+        initial_workers = set().union(*(workers.keys() for workers in workers_before.values()))
+        agent_logs_before = {agent: agent_log(isolated, agent)
+                             for agent in initial_workers | placement_addresses}
+        report(f"leader={leader} term={term} quorum=true; BackupAgent={initiator}; isolate={isolated}; links={links(views)}")
+        report(f"original daemon PID/start ticks={launches}; journal marks={stop_marks}")
+        # Preparation can overlap normal restarts. Begin the stop proof at the freeze request.
+        isolated_before_enter = node_log_since(isolated, stop_marks[isolated])
+    except Exception as error:
+        raise _scenario62_failure("freeze release preparation", error)
+    known_stops = {node: set() for node in ALL_NODES}
+    round_starts = {}
+    failure = None
+    secondary = []
+    health = []
+    try:
+        entered = control.client(STAND, initiator, "test:backup:freeze-enter", operation)
+        confirmed = entered.code == 0 and "(phase: active)" in entered.out
+        enter_resolved = confirmed or definitive_refusal(entered)
+        assert confirmed, f"BackupAgent refused entry: {entered}"
+        report(f"enter reply on {initiator}: {entered.out.strip()}")
+        frozen = {}
+
+        def all_frozen(_current):
+            frozen.update({node: observe_round(node, protected_mode(node)) for node in ALL_NODES})
+            return all(row and frozen_round(row) for row in frozen.values())
+
+        wait_until(all_frozen, CONVERGE_TIMEOUT, f"every node active in {operation} with its start gate closed",
+                   nodes=[])
+        stopped = {node: set(row["stoppedAgents"]) for node, row in frozen.items()}
+        affected = set().union(*stopped.values())
+        assert ordinary <= affected, f"the freeze did not stop its ordinary fleet: {ordinary - affected}"
+        wait_worker_agent_reports(stopped, stop_marks, "stopped")
+        isolated_stop_mark = node_log_mark(isolated)
+        isolated_stop_journal = check_daemon_launches()[isolated]
+        assert isolated_stop_journal.startswith(isolated_before_enter), f"{isolated} lost its pre-enter journal"
+        for node in ALL_NODES:
+            check_frozen(node, protected_mode(node))
+        report(f"all five frozen and workers stopped: {frozen}")
+
+        report(f"cut begins for {isolated}")
+        change_routes("cut")
+        disconnected = wait_until(lambda current: same_quorum(current) and both_links(current, False),
+                                  FAILOVER_TIMEOUT, f"{leader} and {isolated} both see the cut", nodes=ALL_NODES)
+        report(f"both daemons see the cut; {leader} term={term} quorum=true; links={links(disconnected)}")
+
+        resume_marks = {node: isolated_stop_mark if node == isolated else node_log_mark(node) for node in ALL_NODES}
+        report(f"one normal open requested on {initiator}")
+        open_freeze()
+        leader_open = wait_protected_mode(is_open, f"{leader} locally open while {isolated} is cut",
+                                          nodes=[leader])[leader]
+        slave_frozen = protected_mode(isolated)
+        check_frozen(isolated, slave_frozen)
+        still_cut = inspect_all(ALL_NODES)
+        same_quorum(still_cut)
+        assert both_links(still_cut, False), \
+            f"links restored before the local release gap was recorded: {links(still_cut)}"
+        check_daemon_launches()
+        report(f"before mend: {leader}={leader_open}; {isolated}={slave_frozen}; links={links(still_cut)}")
+
+        report(f"mend begins for {isolated}")
+        check_frozen(isolated, protected_mode(isolated))
+        mend_mark = node_log_mark(isolated)
+        mend_begin = _scenario62_clock()
+        change_routes("mend")
+        mend_end = _scenario62_clock()
+        rejoined = wait_until(lambda current: same_quorum(current) and both_links(current, True),
+                              CONVERGE_TIMEOUT, f"{leader} and {isolated} both see restored links", nodes=ALL_NODES)
+        report(f"both daemons see restored links: {links(rejoined)}")
+        opened = wait_protected_mode(fully_open, "all five opened after the one normal release", nodes=ALL_NODES)
+        check_daemon_launches()
+        report(f"all five open after the one normal release: {opened}")
+        # A long cut can expire the slave's placements. Node-local agents resume in place;
+        # each stopped cluster agent must start on the host the leader now names.
+        def all_stopped_work_placed(current):
+            _, missing = resume_targets(stopped, observe_placements(current))
+            return fleet_ready(current) and not missing
+
+        recovered = wait_until(all_stopped_work_placed,
+                               CONVERGE_TIMEOUT, "all five and their stopped placements recovered", nodes=ALL_NODES)
+        placements_after = observe_placements(recovered)
+        resumed, _ = resume_targets(stopped, placements_after)
+        moved = {agent: (node, placements_after[agent]) for node, agents in stopped.items()
+                 for agent in sorted(agents & placement_addresses) if node != placements_after[agent]}
+        report(f"stopped placements that moved: {moved}")
+        wait_worker_agent_reports(resumed, resume_marks, "started")
+        agent_logs = {agent: agent_log(isolated, agent) for agent in affected}
+        mend_journal = node_log_since(isolated, mend_mark)
+        journals = {node: node_log_since(node, resume_marks[node]) for node in ALL_NODES}
+        current_journals = check_daemon_launches()
+        check_local_resume(current_journals[isolated], mend_journal, agent_logs)
+        # A later journal read can already show that a resume acknowledgment lost its worker.
+        for node, agents in resumed.items():
+            live = active_workers("] Daemon started with epoll\n" + journals[node])
+            current = active_workers("] Daemon started with epoll\n" + current_journals[node])
+            missing = sorted(agent for agent in agents if agent not in live or current.get(agent) != live[agent])
+            assert not missing, f"{node} has no live worker acknowledgment for {missing}"
+        # The gates, pair and placements must still hold after collecting worker evidence.
+        final_gates = {node: protected_mode(node) for node in ALL_NODES}
+        assert all(row and fully_open(row) for row in final_gates.values()), \
+            f"local gates changed during worker proof: {final_gates}"
+        final_views = inspect_all(ALL_NODES)
+        same_quorum(final_views)
+        assert (fleet_ready(final_views) and both_links(final_views, True)
+                and link_identity(final_views) == link_identity(rejoined)), \
+            f"fleet or peer session changed during worker proof: {summarize(final_views)}; {links(final_views)}"
+        current_placements = started_placements(final_views)
+        final_targets, missing = resume_targets(stopped, current_placements)
+        assert not missing and final_targets == resumed, \
+            f"placement changed during worker proof: {placements_after} -> {current_placements}"
+        report("all five confirmed their worker resumptions in the original daemon launches")
+        report("step complete")
+    except (Exception, KeyboardInterrupt) as error:
+        failure = _scenario62_failure("freeze release proof", error)
+        report(_scenario62_diagnosis("proof failed before emergency cleanup", error))
+        try:
+            emergency_cleanup()
+        except (Exception, KeyboardInterrupt) as cleanup_error:
+            health.append(_scenario62_diagnosis("emergency cleanup", cleanup_error))
+    _scenario62_finish("freeze release", failure, secondary, health, report)
+
+
 def scenario_62_session_and_outcome_guarantees():
     """Distinguish a resumed link, a new daemon, a lost worker and an unreachable addressee."""
     index = "1"
@@ -2880,9 +3893,6 @@ def scenario_62_session_and_outcome_guarantees():
     def assert_taken_once(host, token):
         takes = [node for node in ALL_NODES for _ in probe_matches(node, addressee, PROBE_PING_TAKEN, token)]
         assert takes == [host], f"{token} expected one take on {host}/{addressee}, got {takes}"
-
-    def peer_session(views, node, peer, field="peerSessions"):
-        return next((row for row in (views.get(node) or {}).get(field, []) if row["nodeId"] == peer), {})
 
     def assert_same_leader(views, leader, term):
         assert leaders(views) == [leader] and views[leader]["term"] == term, \
@@ -3159,7 +4169,12 @@ def scenario_62_session_and_outcome_guarantees():
     restart_addressee_node()
     kill_addressee_worker()
     cut_slave_island()
-    return "link resumed, daemon seen as restarted, worker and island outcomes reported, fleet restored"
+    started = time.monotonic()
+    elect_with_stale_hosted_copy()
+    print(f"    election step completed in {time.monotonic() - started:.3f}s", flush=True)
+    recover_missed_freeze_release()
+    return ("link, daemon, worker and island outcomes verified; election and hosted recovery verified; "
+            "isolated slave applied the single freeze release after rejoining")
 
 
 def scenario_10_cross_node_browser():
@@ -8616,10 +9631,11 @@ def run_scenario(name, fn):
     reporting a successful retry once through hilos-unstable for the suite runner,
     or raises the FIRST failure (hard invariant assertions are never retried).
 
-    If no attempt succeeds, a later failure cannot replace the first. A retry runs
+    If no attempt succeeds, a later failure usually cannot replace the first. A retry runs
     on a stand the first attempt left skewed, so what it trips over is usually a
     precondition of its own making - and naming that in the summary hides the
-    cause behind its consequence and burns the retry budget getting there.
+    cause behind its consequence and burns the retry budget getting there. The final
+    steps of 62 report their own proof failure and retain the earlier timeout as history.
 
     The branch order is load-bearing: ScenarioTimeout subclasses AssertionError,
     so the narrow except must come first or the broad one would swallow every
@@ -8633,6 +9649,10 @@ def run_scenario(name, fn):
             if first_failure is not None:
                 print(f"hilos-unstable: 1 (cluster/scenario-{name.split()[0]})")
             return detail
+        except (Scenario62StepFailure, Scenario62StandUnusable):
+            if first_failure is not None:
+                print(f"  Previous attempt timeout: {first_failure}")
+            raise
         except StandUnusable as error:
             if first_failure is not None:
                 error.original = first_failure

@@ -76,6 +76,7 @@ final class CommandClientTestOnlyGateTest extends TestCase
             [CliCommands::CLUSTER_TEST_CLOCK_SHIFT],
             [CliCommands::CLUSTER_TEST_LINK_CUT],
             [CliCommands::CLUSTER_TEST_SIGNAL_GATE],
+            [CliCommands::CLUSTER_TEST_HOSTED_GATE],
             [CliCommands::CLUSTER_TEST_UPLOAD_POOL],
             [CliCommands::CLUSTER_TEST_CLIENT_ATTACH],
             [CliCommands::CLUSTER_TEST_CLIENT_DETACH],

@@ -19,6 +19,7 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
+use Hilos\Cluster\Placement\PlacementCapabilityRequirements;
 use Hilos\Cluster\Placement\PlacementExecutor;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -52,6 +53,7 @@ use Hilos\Core\Daemon\PageAgentRestartDoor;
 use Hilos\Core\Daemon\ProtectedModeSnapshotSource;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentScope;
+use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
@@ -152,7 +154,7 @@ use Hilos\Socket\Worker\DTO\WorkerTestOrmForgetDTO;
  * @extends AbstractServer<WorkerClientInterface>
  */
 abstract class WorkerServer extends AbstractServer implements
-    PlacementExecutor,
+    PlacementCapabilityRequirements,
     ProtectedModeAgentFreezer
 {
     /** Second wave of a stop: the first wave still has workers running. */
@@ -6182,6 +6184,21 @@ abstract class WorkerServer extends AbstractServer implements
     public function requiredCapabilities(string $agentType, ?string $agentIndex): array
     {
         return $this->agentManager->instantiateAgentDaemon($agentType, $agentIndex)->requiredCapabilities();
+    }
+
+    /**
+     * @param string $agentType Agent type
+     * @param ?string $agentIndex Exact address index, or null for a singleton
+     * @return list<string> Immutable mandatory tags if the daemon supplies them
+     */
+    public function fixedRequiredCapabilities(string $agentType, ?string $agentIndex): array
+    {
+        try {
+            $daemon = $this->agentManager->instantiateAgentDaemon($agentType, $agentIndex);
+            return $daemon instanceof AbstractAgentDaemon ? $daemon->fixedRequiredCapabilities() : [];
+        } catch (HilosException) {
+            return [];
+        }
     }
 
     /**

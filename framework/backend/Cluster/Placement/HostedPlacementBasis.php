@@ -466,6 +466,20 @@ final class HostedPlacementBasis
     }
 
     /**
+     * @param string $nodeId Possible former host of the address
+     * @param string $agentId Address whose evidence must be applied before admission
+     * @return bool Whether addressed work from this host is still pending
+     */
+    public function hasPendingAddressEvidence(string $nodeId, string $agentId): bool
+    {
+        $work = $this->snapshotWork[$nodeId] ?? null;
+        return $work !== null && (isset($work->changed[$agentId]) || isset($work->heldAddresses[$agentId])
+            || isset($work->removals[$agentId]) || $work->stopRemovals->awaitsCover($agentId)
+            || (!isset($work->checked[$agentId]) && (isset($work->picture->entriesByOrderKey()[$agentId])
+                || isset($work->picture->failuresByAddress()[$agentId]) || isset($work->previous?->entriesByOrderKey()[$agentId]))));
+    }
+
+    /**
      * @param string $agentId Address whose earlier local admission already excluded silent peers
      * @return array<string, true> Hosts reporting a reservation still waiting for its addressed application
      */

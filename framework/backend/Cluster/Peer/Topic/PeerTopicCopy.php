@@ -6,12 +6,13 @@ namespace Hilos\Cluster\Peer\Topic;
 
 use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Utils\Logger;
 
-/** The last complete version received from one topic owner, with session-scoped freeze facts. */
+/** The last complete version received from one topic owner, with evidence scoped to its session. */
 final class PeerTopicCopy
 {
     public private(set) int $version = 0;
@@ -19,6 +20,9 @@ final class PeerTopicCopy
     public private(set) ?PeerTopicPicture $picture = null;
     private ?PeerNodeSession $session = null;
     private int $seenVersion = 0;
+
+    /** @var array<string, true> Addresses with hosting or failure evidence awaiting a covering snapshot */
+    private array $uncoveredHostedAddresses = [];
 
     /**
      * @param PeerTopicName $topic Topic of the copy
@@ -49,6 +53,7 @@ final class PeerTopicCopy
                 return;
             }
             $this->seenVersion = $snapshot->version;
+            $this->uncoveredHostedAddresses = [];
         }
         if ($snapshot->picture instanceof FreezePicture) {
             if ($snapshot->picture->intent !== null) {
@@ -89,8 +94,12 @@ final class PeerTopicCopy
                 return null;
             }
             $this->seenVersion = $frame->version;
-            if ($frame->version !== $this->version + 1) {
+            if (!$this->fresh || $frame->version !== $this->version + 1) {
                 $this->fresh = false;
+                if ($frame->change instanceof HostedAgentsChange
+                    && ($frame->change->value instanceof PeerPlacedAgentEntry || $frame->change->value instanceof HostedAgentFailure)) {
+                    $this->uncoveredHostedAddresses[$frame->change->agentKey()] = true;
+                }
                 return null;
             }
         }
@@ -113,6 +122,30 @@ final class PeerTopicCopy
     }
 
     /**
+     * @param string $agentId Address whose hosting or failure was reported
+     * @return bool Whether the retained picture or an uncovered change mentions the address
+     */
+    public function hasObservedHostedAddress(string $agentId): bool
+    {
+        return isset($this->uncoveredHostedAddresses[$agentId])
+            || ($this->picture instanceof HostedAgentsPicture
+                && (isset($this->picture->entriesByOrderKey()[$agentId]) || isset($this->picture->failuresByAddress()[$agentId])));
+    }
+
+    /**
+     * Includes a skipped publication in the version floor a recovery snapshot must cover.
+     *
+     * @param int $version Version deliberately skipped on this recovery copy's own session
+     */
+    public function noteMissingVersion(int $version): void
+    {
+        if ($version > $this->version) {
+            $this->seenVersion = max($this->seenVersion, $version);
+            $this->fresh = false;
+        }
+    }
+
+    /**
      * @param PeerNodeSession $session Session carrying the owner's facts
      * @return bool Whether the complete copy belongs to this exact session and has no gap
      */
@@ -130,6 +163,9 @@ final class PeerTopicCopy
     /** @param PeerNodeSession $session Session that ended or lost its contiguous copy */
     public function markStale(PeerNodeSession $session): void
     {
+        if ($session === $this->recoverySession) {
+            $this->uncoveredHostedAddresses = [];
+        }
         if ($this->session === $session) {
             $this->session = null;
             $this->fresh = false;

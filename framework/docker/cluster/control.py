@@ -1164,13 +1164,15 @@ def heal(stand, node_id):
 
 
 def _blackhole(node, verb, ips):
-    """Lay (`add`) or lift (`del`) a blackhole route to each address in one node's network
-    namespace, from a throwaway container that shares it. For deletion, check the resulting
-    routing table so that a recreated node succeeds and any route left behind is reported."""
+    """Lay, lift or inspect blackhole routes in one node's network namespace.
+
+    Both deletion and a read-only check report routes still in the table."""
     if verb == "add":
         script = " && ".join(f"ip route add blackhole {ip}/32" for ip in ips)
-    else:
+    elif verb == "del":
         script = "; ".join(f"ip route del blackhole {ip}/32 2>/dev/null" for ip in ips) + "; ip -4 route show"
+    else:
+        script = "ip -4 route show"
     outcome = _run(["docker", "run", "--rm", "--network", f"container:{node.container}", "--cap-add", "NET_ADMIN",
                     NETNS_IMAGE, "sh", "-c", script])
     if verb == "add" or outcome.code != 0:
@@ -1199,18 +1201,37 @@ def _island(stand, node_ids, command):
 
 
 def _route_island(island, rest, verb, failed):
-    """Lay or lift the blackhole routes on both sides of an island: in each node of the island to
+    """Lay, lift or inspect the blackhole routes on both sides of an island: in each node of the island to
     every node of the rest, and in each node of the rest back to the island. The nodes are visited
     at once, one docker run each: one after another the runs took their sum, 17-23 s for five nodes
     on a quiet box and up to 59 s on a loaded one, while scenario 62 holds a signal across the cut
     for 30 s. Every node is visited even after one refuses, so that lifting leaves no route behind;
-    the first refusal in the order of the sides answers."""
+    the first refusal in the order of the sides answers for mutations. Read-only inspection
+    keeps every failed observation so a read error cannot hide a confirmed residual route."""
     sides = [*((node, rest) for node in island), *((node, island) for node in rest)]
+
+    def route_side(side):
+        node, others = side
+        try:
+            return _blackhole(node, verb, [other.ip for other in others])
+        except OSError as error:
+            if verb != "show":
+                raise
+            return Outcome(1, "", repr(error))
+
     with ThreadPoolExecutor(max_workers=len(sides)) as pool:
-        outcomes = list(pool.map(lambda side: _blackhole(side[0], verb, [other.ip for other in side[1]]), sides))
+        outcomes = list(pool.map(route_side, sides))
+    failures = []
     for (node, _others), outcome in zip(sides, outcomes):
-        if outcome.code != 0:
-            return outcome._replace(out="", err=outcome.err + f"cluster: could not {failed} {node.container}\n")
+        if outcome.code == 0:
+            continue
+        location = f"cluster: could not {failed} {node.container}\n"
+        if verb != "show":
+            return outcome._replace(out="", err=outcome.err + location)
+        details = outcome.err.rstrip("\r\n")
+        failures.append(outcome._replace(out="", err=f"{details}\n{location}" if details else location))
+    if failures:
+        return failures[0]._replace(err="".join(outcome.err for outcome in failures))
     return None
 
 
@@ -1236,6 +1257,12 @@ def mend(stand, *node_ids):
         return refused
     return Outcome(0, f"cluster: mended {', '.join(node.id for node in island)} "
                       f"with {', '.join(node.id for node in rest)}\n", "")
+
+
+def check_island_routes(stand, *node_ids):
+    """Confirm both sides of a cut have no isolation routes, without sending another mend."""
+    island, rest = _island(stand, node_ids, "mend")
+    return _route_island(island, rest, "show", "verify routes on") or Outcome(0, "", "")
 
 
 def _database_island(stand, services, command):
