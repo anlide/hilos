@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Hilos\Auth\Session\SessionToken;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
@@ -35,6 +36,8 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
 
     private string|false $previousAppEnv = false;
 
+    private string|false $previousCookieDomain = false;
+
     protected function setUp(): void
     {
         $this->previousSignalRouter = Hilos::$sr;
@@ -42,6 +45,8 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
         $this->previousEnv = Hilos::$env;
         Hilos::$env = new EnvAccessor();
         $this->previousAppEnv = getenv('APP_ENV');
+        $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv('HILOS_SESSION_COOKIE_NAME=hilos_session_token');
     }
 
@@ -51,6 +56,9 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
         Hilos::$env = $this->previousEnv;
         putenv('HILOS_SESSION_COOKIE_NAME');
         putenv('HILOS_SESSION_COOKIE_MAX_AGE');
+        $this->previousCookieDomain === false
+            ? putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name)
+            : putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
         // The suite itself runs under an APP_ENV; putting the captured value back rather
         // than unsetting it keeps a case in this file from deciding what the next file reads.
         $this->previousAppEnv === false
@@ -122,6 +130,35 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
         $this->assertStringContainsString('; SameSite=Strict', $line);
     }
 
+    public function testCookieCarriesDomainWhenHostMatchesDeclaredSessionCookieDomain(): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $subdomainLine = $this->setCookieLine($this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes());
+        $exactLine = $this->setCookieLine($this->handshakenProbe(host: 'example.org')->outboundBytes());
+
+        $this->assertStringContainsString('; Domain=example.org', $subdomainLine);
+        $this->assertStringContainsString('; Domain=example.org', $exactLine);
+    }
+
+    public function testCookieOmitsDomainWhenHostIsOutsideDeclaredSessionCookieDomain(): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $line = $this->setCookieLine($this->handshakenProbe(host: 'other.org:8092')->outboundBytes());
+
+        $this->assertStringNotContainsString('; Domain=', $line);
+    }
+
+    public function testCookieOmitsDomainWhenSessionCookieDomainIsNotDeclared(): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+
+        $line = $this->setCookieLine($this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes());
+
+        $this->assertStringNotContainsString('; Domain=', $line);
+    }
+
     /**
      * Secure follows APP_ENV and nothing else (HIL-582).
      *
@@ -164,22 +201,24 @@ final class WebSocketClientHandshakeSessionCookieTest extends TestCase
     }
 
     /**
-     * Drive a probe through a complete handshake, optionally sending a cookie.
+     * Drive a probe through a complete handshake, optionally sending a cookie and Host header.
      *
      * @param ?string $cookieValue Session cookie value to send, or null for a client that has none
+     * @param ?string $host HTTP Host header value; defaults to localhost:8092
      * @return WebSocketClientTestProbe Probe with a completed handshake
      */
-    private function handshakenProbe(?string $cookieValue = null): WebSocketClientTestProbe
+    private function handshakenProbe(?string $cookieValue = null, ?string $host = null): WebSocketClientTestProbe
     {
         $probe = WebSocketClientTestProbe::createSocketless();
         $key = base64_encode('0123456789abcdef');
+        $hostHeader = $host ?? 'localhost:8092';
         $cookieHeader = $cookieValue === null
             ? ''
             : 'Cookie: ' . self::COOKIE_NAME . '=' . $cookieValue . "\r\n";
 
         $probe->feed(
             "GET /ws HTTP/1.1\r\n"
-            . "Host: localhost:8092\r\n"
+            . "Host: {$hostHeader}\r\n"
             . "Upgrade: websocket\r\n"
             . "Connection: Upgrade\r\n"
             . "Sec-WebSocket-Key: {$key}\r\n"

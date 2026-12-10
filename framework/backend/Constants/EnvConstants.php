@@ -391,6 +391,17 @@ enum EnvConstants
     case HILOS_SESSION_COOKIE_MAX_AGE;
 
     /**
+     * Domain attribute for the session cookie and its rotation ticket cookie
+     * when the page host and the WebSocket host are separate subdomains under a
+     * shared parent (e.g. `example.org` for `app.example.org` and
+     * `ws.example.org`). Empty when unset (host-only cookies, as before).
+     *
+     * Trust boundary: every host under this domain receives the session token;
+     * they share one trust zone, so never host untrusted content under it.
+     */
+    case HILOS_SESSION_COOKIE_DOMAIN;
+
+    /**
      * Internal nginx location the files directory is served from (HIL-138). Set,
      * a file served by id answers with an empty body and X-Accel-Redirect to
      * this location plus the stored name, and nginx sends the bytes. Empty, the

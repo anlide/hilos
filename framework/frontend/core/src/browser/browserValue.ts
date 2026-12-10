@@ -11,10 +11,12 @@
 // BROWSER-VALUE-DECLARED guard is what turns "sees" into "cannot forget", and it
 // matches this call by name, the way WIRE-KEY-CASE matches its own declaring form.
 
-/** What a key that the deployment names, rather than the framework, is built from. */
+/** What deployment-named keys and cookie attributes are built from. */
 export interface HilosBrowserValueContext {
   /** The session cookie name the welcome frame named, or undefined before a welcome. */
   sessionCookieName: string | undefined
+  /** The shared session cookie domain the welcome frame named, or undefined when host-only. */
+  sessionCookieDomain?: string | undefined
 }
 
 /** One value this frontend keeps in the browser, declared where it is written. */

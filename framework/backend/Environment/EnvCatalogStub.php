@@ -315,6 +315,11 @@ final class EnvCatalogStub implements CatalogProviderInterface
                 730 * 24 * 60 * 60,
                 emptyIsMissing: true,
             ),
+            EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name => self::entry(
+                EnvCatalogConstants::TYPE_STRING,
+                '', // Empty default keeps host-only cookies
+                emptyIsMissing: true,
+            ),
             // No emptyIsMissing: the empty value is the choice of the daemon sending the bytes itself.
             EnvConstants::HILOS_FILES_XACCEL_LOCATION->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
             EnvConstants::HILOS_DATA_EXPORT_XACCEL_LOCATION->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),

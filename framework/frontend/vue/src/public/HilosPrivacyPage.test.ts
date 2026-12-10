@@ -37,12 +37,13 @@ function handle(done: Promise<{ message?: string }>): ActionHandle {
   return { requestId: '1', loading: createSignal(false), done }
 }
 
-/** The connection the page reads a cookie name from and drops a pass on. */
-function fakeConnection(): HilosConnection {
+/** The connection the page reads cookie attributes from and drops a pass on. */
+function fakeConnection(sessionCookieDomain?: string): HilosConnection {
   return {
     ...legalContext({} as ActionLifecycle, { page: 'hilos_privacy', data: {} })
       .context.connection,
     sessionCookieName: 'hilos_session_token',
+    sessionCookieDomain,
     forgetProtectedModePass: vi.fn(),
   } as unknown as HilosConnection
 }
@@ -207,6 +208,29 @@ describe('HilosPrivacyPage', () => {
     expect(order).toEqual(['forget', 'dispatch'])
   })
 
+  it('expires the rotation cookie on the connection shared domain alongside host-only', async () => {
+    const cookieWrites: string[] = []
+    const cookieSpy = vi
+      .spyOn(document, 'cookie', 'set')
+      .mockImplementation((written: string) => {
+        cookieWrites.push(written)
+      })
+    try {
+      const wrapper = mountPage(
+        fakeConnection('example.org'),
+        fakeActions(Promise.resolve({})),
+      )
+      await erase(wrapper)
+
+      expect(cookieWrites).toEqual([
+        'hilos_session_token_rotate=; Max-Age=0; Path=/',
+        'hilos_session_token_rotate=; Max-Age=0; Path=/; Domain=example.org',
+      ])
+    } finally {
+      cookieSpy.mockRestore()
+    }
+  })
+
   it('holds the confirmation from the first moment of the erase, keeps Erase looking live until its spinner, and sends once (HIL-1766)', async () => {
     vi.useFakeTimers()
     const connection = fakeConnection()
@@ -348,6 +372,7 @@ async function drawPolicy(
   })
   Object.assign(world.context.connection, {
     sessionCookieName: 'hilos_session_token',
+    sessionCookieDomain: undefined,
     forgetProtectedModePass: vi.fn(),
   })
   bindSessionScope(world.context.connection, world.context.scopes)

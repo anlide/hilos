@@ -44,11 +44,14 @@ export type SignalBatchEnvelope = z.infer<typeof signalBatchEnvelopeSchema>
  * the freeze notice, which the pushed frame would repeat anyway.
  * `projectTimeZone` is the same kind of extra field: an older welcome sends none,
  * and an empty or non-string value becomes undefined rather than costing the
- * welcome. The build stays required.
+ * welcome. `sessionCookieDomain` carries the shared cookie domain for split-host
+ * sessions, or `null` when cookies stay host-only; absent, empty, or non-string
+ * values become undefined for the same reason. The build stays required.
  */
 export const handshakeSignalDataSchema = z.looseObject({
   build: z.string().min(1),
   sessionCookieName: z.string().min(1).optional().catch(undefined),
+  sessionCookieDomain: z.string().min(1).nullable().optional().catch(undefined),
   projectTimeZone: z.string().min(1).optional().catch(undefined),
   protectedMode: protectedModeBlockSchema.optional().catch(undefined),
 })

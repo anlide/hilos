@@ -30,6 +30,9 @@ use Hilos\ProtectedMode\ProtectedModeStubCopy;
  * whose name is derived from it ({@see SessionRotationTicket::cookieName()}). The name is
  * a property of the deployment rather than of the rotation, so it rides the welcome every
  * connection already gets instead of the rotation signal almost none of them ever see.
+ * Beside it rides the session cookie Domain attribute resolved for this handshake's Host,
+ * or null when cookies stay host-only (HIL-2559), so a split-host tab writes the rotation
+ * cookie with the same Domain that the server sets and clears.
  *
  * The same frame names the project time zone. The startup guard has already refused a
  * name that is not an IANA zone; this payload requires the field to be present and a
@@ -40,6 +43,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
     // Field name constants
     public const string BUILD = 'build';
     public const string SESSION_COOKIE_NAME = 'sessionCookieName';
+    public const string SESSION_COOKIE_DOMAIN = 'sessionCookieDomain';
     public const string PROJECT_TIME_ZONE = 'projectTimeZone';
     public const string PROTECTED_MODE = 'protectedMode';
     public const string PROTECTED_MODE_ACTIVE = 'active';
@@ -53,6 +57,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
     /**
      * @param string $build Daemon build timestamp ('dev' when not configured)
      * @param string $sessionCookieName Name of this deployment's session cookie
+     * @param ?string $sessionCookieDomain Lowercase Domain attribute applied to the session cookie for this Host, or null for host-only
      * @param string $projectTimeZone Project time zone this welcome tells the client
      * @param bool $protectedModeActive Whether this connection is locked out by an active protected-mode freeze
      * @param ?string $protectedModeOperation Operation the freeze protects; null when no freeze holds
@@ -77,6 +82,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
     public function __construct(
         public readonly string $build,
         public readonly string $sessionCookieName,
+        public readonly ?string $sessionCookieDomain,
         public readonly string $projectTimeZone,
         public readonly bool $protectedModeActive = false,
         public readonly ?string $protectedModeOperation = null,
@@ -89,13 +95,14 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
     }
 
     /**
-     * @return array<string, mixed>
+     * @return array<string, mixed> Wire payload of this welcome
      */
     public function toArray(): array
     {
         return [
             self::BUILD => $this->build,
             self::SESSION_COOKIE_NAME => $this->sessionCookieName,
+            self::SESSION_COOKIE_DOMAIN => $this->sessionCookieDomain,
             self::PROJECT_TIME_ZONE => $this->projectTimeZone,
             self::PROTECTED_MODE => [
                 self::PROTECTED_MODE_ACTIVE => $this->protectedModeActive,
@@ -118,18 +125,26 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
      * freeze holds - and each of the two audiences leaves the other's null even while one
      * does - so they are read as the optional text they are, and a value
      * of another type is refused rather than quietly dropped, which is what the
-     * private reader this replaced used to do. The project time zone is required the
-     * same way the build is: absent or not a string, the frame is refused. An empty
-     * string is still a string; the startup guard is what refuses a zone the
-     * installation cannot use.
+     * private reader this replaced used to do. The session cookie domain is null for
+     * host-only cookies or a non-empty string; an empty string or a non-string is refused.
+     * The project time zone is required the same way the build is: absent or not a string,
+     * the frame is refused. An empty string is still a string; the startup guard is what
+     * refuses a zone the installation cannot use.
      *
      * @param array<string, mixed> $data Wire payload of one welcome
      * @return static Welcome restored from that payload
-     * @throws InvalidFormatException When the welcome carries no build, session cookie name, project time zone, or protected-mode block
+     * @throws InvalidFormatException When the welcome carries no build, session cookie name, project time zone,
+     *                                or protected-mode block, or carries an empty or non-string session cookie domain
      */
     public static function fromArray(array $data): static
     {
         $protectedMode = self::requireArray($data, self::PROTECTED_MODE);
+        $sessionCookieDomain = self::optionalString($data, self::SESSION_COOKIE_DOMAIN);
+        if ($sessionCookieDomain === '') {
+            throw new InvalidFormatException(
+                'Payload carries an empty string under key ' . self::SESSION_COOKIE_DOMAIN,
+            );
+        }
 
         return new static(
             build: self::requireString($data, self::BUILD),
@@ -137,6 +152,7 @@ class HandshakeWelcomeSignalData extends BaseDTO implements SignalDataInterface
             // frame the frontend could not rotate on, and an empty name would produce an
             // auxiliary cookie called `_rotate` on every deployment that ever saw one.
             sessionCookieName: self::requireString($data, self::SESSION_COOKIE_NAME),
+            sessionCookieDomain: $sessionCookieDomain,
             // Presence and type only. A name that is not an IANA zone never reaches a
             // live welcome: the startup guard refuses it before the process accepts work.
             projectTimeZone: self::requireString($data, self::PROJECT_TIME_ZONE),

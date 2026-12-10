@@ -256,12 +256,17 @@ keyed by code, and the `mainHost` — only while its address names its language;
 everywhere else the node is null. The door is `sendHilosLanguageChoice` in
 `@hilos/core/base`, the one every view framework presses; without a
 connection a move is refused as the ordinary choice is, with nothing sent.
-Every host keeps a session of its own, its cookie set with no domain, so a
-signed-in person arrives on another address as a guest; one session across
-the addresses is P-1375. In the language window on an address a person's choice
-counts only when it is of the tab's own language: a choice of another language
-(Russian in the account on a German address) does not take effect and is not
-marked — the address's language is marked without a region.
+When an installation declares `HILOS_SESSION_COOKIE_DOMAIN`, every host equal to
+or under that domain receives the session cookie with `Domain=<domain>` and
+shares one session with every other address under it; any host outside that
+domain — and every installation that leaves it unset — receives a host-only
+cookie and keeps a session of its own. Everything under the declared session
+domain receives the session token: the domain is a single trust zone, so do not
+host third-party or untrusted content under it. In the language window on an
+address a person's choice counts only when it is of the tab's own language: a
+choice of another language (Russian in the account on a German address) does not
+take effect and is not marked — the address's language is marked without a
+region.
 
 On the main address both ladders and a person's choice work as
 [Core Rule](#core-rule) and [A Person's Choice](#a-persons-choice) say.

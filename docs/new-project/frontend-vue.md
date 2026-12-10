@@ -44,8 +44,13 @@ The src root stays thin and the boot wiring lives in `src/bootstrap/`
 - `src/bootstrap/connection.ts`: `createHilosConnection({ url:
   import.meta.env.VITE_WS_URL })` from `@hilos/core/base` — one connection for the
   app, the same-origin `/ws` by default, the framework schemas merged and the
-  stale-build reload wired by the call itself. It exports `connection`,
-  `actionErrors` and `actions`.
+  stale-build reload wired by the call itself. When `VITE_WS_URL` targets a
+  separate socket host, declare `HILOS_SESSION_COOKIE_DOMAIN` in the daemon
+  environment, keep both the page host and the socket host at or under that
+  domain (same site for the shared `SameSite=Strict` session cookie), and have
+  the reverse proxy forward the socket's real `Host` header so the daemon can
+  decide `Domain`; cross-site deployments (different registrable domains) are
+  not supported. It exports `connection`, `actionErrors` and `actions`.
 - `src/bootstrap/session.ts`: the app's `ScopeManager` and the session
   selectors over it (`sessionUserName`, `sessionUserId`, `sessionUserIsAdmin`,
   `sessionPendingAuthStep`, `sessionPendingAck`).

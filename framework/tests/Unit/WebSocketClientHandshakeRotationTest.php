@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Auth\Session\SessionRotationTicket;
 use Hilos\Auth\Session\SessionToken;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\ConnectionDropper;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\SourceChange;
@@ -55,6 +56,8 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
 
     private ?RtContext $previousRt = null;
 
+    private string|false $previousCookieDomain = false;
+
     private string $logFile = '';
 
     protected function setUp(): void
@@ -65,6 +68,8 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         Hilos::$sr = new SignalRouter();
         $this->previousEnv = Hilos::$env;
         Hilos::$env = new EnvAccessor();
+        $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv('HILOS_SESSION_COOKIE_NAME=hilos_session_token');
         $this->previousRt = Hilos::$rt;
         Hilos::$rt = new RotationTestRtContext();
@@ -86,6 +91,9 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         Hilos::$sr = $this->previousSignalRouter;
         Hilos::$env = $this->previousEnv;
         putenv('HILOS_SESSION_COOKIE_NAME');
+        $this->previousCookieDomain === false
+            ? putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name)
+            : putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
     }
 
     public function testALiveTicketIssuesTheRotatedTokenInsteadOfTheCookieItWasSent(): void
@@ -201,6 +209,34 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
         }
     }
 
+    public function testPresentedTicketErasureCarriesDomainWhenHostMatchesDeclaredSessionCookieDomain(): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+        $this->announceRotation();
+
+        $matchingOutbound = $this->handshakenProbe(
+            SessionToken::mint(),
+            self::TICKET,
+            host: 'ws.example.org:8092',
+        )->outboundBytes();
+
+        $this->assertStringContainsString(
+            'Set-Cookie: ' . self::ROTATE_COOKIE_NAME . "=; Path=/; SameSite=Strict; Max-Age=0; Domain=example.org\r\n",
+            $matchingOutbound,
+        );
+
+        $foreignOutbound = $this->handshakenProbe(
+            SessionToken::mint(),
+            self::TICKET,
+            host: 'other.org:8092',
+        )->outboundBytes();
+
+        $this->assertStringContainsString(
+            'Set-Cookie: ' . self::ROTATE_COOKIE_NAME . "=; Path=/; SameSite=Strict; Max-Age=0\r\n",
+            $foreignOutbound,
+        );
+    }
+
     public function testAHandshakeThatPresentsNoTicketSetsOneCookieAsBefore(): void
     {
         $outbound = $this->handshakenProbe(SessionToken::mint())->outboundBytes();
@@ -254,17 +290,20 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
      * @param string $sessionCookie Session cookie value the client sends
      * @param ?string $ticket Auxiliary rotation cookie value, or null for a client carrying none
      * @param ?ConnectionDropper $dropper Drop seam the accepting server would have wired in
+     * @param ?string $host HTTP Host header value; defaults to localhost:8092
      * @return WebSocketClientTestProbe Probe with a completed handshake
      */
     private function handshakenProbe(
         string $sessionCookie,
         ?string $ticket = null,
         ?ConnectionDropper $dropper = null,
+        ?string $host = null,
     ): WebSocketClientTestProbe {
         $probe = WebSocketClientTestProbe::createSocketless();
         if ($dropper !== null) {
             $probe->setConnectionDropper($dropper);
         }
+        $hostHeader = $host ?? 'localhost:8092';
         $cookies = self::COOKIE_NAME . '=' . $sessionCookie;
         if ($ticket !== null) {
             $cookies .= '; ' . self::ROTATE_COOKIE_NAME . '=' . $ticket;
@@ -272,7 +311,7 @@ final class WebSocketClientHandshakeRotationTest extends TestCase
 
         $probe->feed(
             "GET /ws HTTP/1.1\r\n"
-            . "Host: localhost:8092\r\n"
+            . "Host: {$hostHeader}\r\n"
             . "Upgrade: websocket\r\n"
             . "Connection: Upgrade\r\n"
             . 'Sec-WebSocket-Key: ' . base64_encode('0123456789abcdef') . "\r\n"

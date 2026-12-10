@@ -184,6 +184,10 @@ services:
       - FRONTEND_HTML_PORT=8093
       - FRONTEND_DIST_PATH=/app/frontend/dist
       - HILOS_FILES_XACCEL_LOCATION=/__hilos_files
+      # Shared-site cookie domain for the separate WebSocket host e2e
+      # (chat.test + ws.chat.test, HIL-2559). Other specs reach chat-nginx-test,
+      # which does not match this domain and stays host-only.
+      - HILOS_SESSION_COOKIE_DOMAIN=chat.test
       # WebAuthn / passkey (HIL-284): pin the Relying Party to the in-network e2e
       # host so passkey.spec.ts's round-trip verifies. The runner reaches the app
       # as https://chat-nginx-test, so the browser scopes the credential to that RP
@@ -328,6 +332,11 @@ services:
     networks:
       hilos-chat-test-network:
         ipv4_address: ${DOCKER_TEST_NGINX_IP:-10.${HILOS_STAND_NET_CHAT:-186}.0.12}
+        # Separate page and WebSocket hosts under one site, for the split-host
+        # session e2e (HIL-2559). This one nginx answers every name.
+        aliases:
+          - chat.test
+          - ws.chat.test
 
   chat-cli-test:
     cpu_shares: ${HILOS_STAND_CPU_SHARES:-0}

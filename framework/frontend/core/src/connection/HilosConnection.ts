@@ -276,13 +276,15 @@ export interface WebSocketLike {
 const WEB_SOCKET_OPEN = 1
 
 /**
- * A session-token rotation waiting for its cookie: the one-time ticket, and the name of
- * the cookie to put it in. The name is derived from the session cookie name the welcome
- * frame announced, because that is deployment configuration rather than a constant.
+ * A session-token rotation waiting for its cookie: the one-time ticket, the name of
+ * the cookie to put it in, and the optional shared cookie domain when the session
+ * spans separate page and socket hosts. Both name and domain come from the welcome
+ * frame because they are deployment configuration rather than constants.
  */
 export interface SessionRotation {
   ticket: string
   cookieName: string
+  cookieDomain?: string
 }
 
 /** Build-version mismatch detected on a welcome frame (wire-protocol.md forced-refresh check). */
@@ -639,6 +641,8 @@ export class HilosConnection {
   private buildValue: string | undefined
   /** Session cookie name from the last welcome; the auxiliary cookie's name derives from it. */
   private sessionCookieNameValue: string | undefined
+  /** Shared session cookie domain from the last welcome; cleared when a welcome names none. */
+  private sessionCookieDomainValue: string | undefined
   /** Project time zone from the last welcome; cleared when a welcome omits the field. */
   private projectTimeZoneValue: string | undefined
   /**
@@ -808,6 +812,18 @@ export class HilosConnection {
    */
   get sessionCookieName(): string | undefined {
     return this.sessionCookieNameValue
+  }
+
+  /**
+   * The shared session cookie domain named by the last welcome, when the session
+   * spans separate page and socket hosts.
+   *
+   * Undefined until the first welcome, and whenever the last welcome carried
+   * `null` or omitted the field (host-only cookie). Every welcome replaces it,
+   * so a reconnect without a domain clears any domain the previous welcome stored.
+   */
+  get sessionCookieDomain(): string | undefined {
+    return this.sessionCookieDomainValue
   }
 
   /**
@@ -2028,6 +2044,9 @@ export class HilosConnection {
     if (signal.sessionCookieName !== undefined) {
       this.sessionCookieNameValue = signal.sessionCookieName
     }
+    // Null or absent domain is an answer (host-only cookie), unlike the cookie
+    // name above: every welcome replaces the domain the previous welcome stored.
+    this.sessionCookieDomainValue = signal.sessionCookieDomain
     // An omitted zone is an answer, unlike the cookie above: a welcome that
     // names none clears the zone the previous welcome stored.
     this.projectTimeZoneValue = signal.projectTimeZone
@@ -2064,10 +2083,17 @@ export class HilosConnection {
     if (cookieName === undefined) {
       return
     }
-    const rotation = {
-      ticket: signal.ticket,
-      cookieName: `${cookieName}${SESSION_ROTATE_COOKIE_SUFFIX}`,
-    }
+    const rotation: SessionRotation =
+      this.sessionCookieDomainValue === undefined
+        ? {
+            ticket: signal.ticket,
+            cookieName: `${cookieName}${SESSION_ROTATE_COOKIE_SUFFIX}`,
+          }
+        : {
+            ticket: signal.ticket,
+            cookieName: `${cookieName}${SESSION_ROTATE_COOKIE_SUFFIX}`,
+            cookieDomain: this.sessionCookieDomainValue,
+          }
     const generation = this.generation
     this.emitter.emit('sessionRotate', rotation)
     if (generation === this.generation) {

@@ -828,7 +828,12 @@ the handshake is served by the ordinary cookie rule, and the auxiliary cookie is
 erased all the same, so it is never presented twice. The session cookie name
 rides the `handshake` welcome frame (`sessionCookieName`) because it is
 deployment configuration, and without it the client cannot name the cookie it
-has to write.
+has to write. The welcome frame also always carries `sessionCookieDomain`
+(`string | null`, `null` when the session cookie is host-only): the server
+reports the `Domain` attribute it applied to `Set-Cookie` on this handshake so
+the tab writes the auxiliary rotation-ticket cookie with the same `Domain` when
+the socket lives on another host of the same site, and so `/privacy` erases that
+cookie with the same `Domain` in addition to its host-only erasure.
 
 **A live access-loss reason travels with the frame that removes the identity.**
 The existing `hilos_session_state.accessLossReason` is reflected in

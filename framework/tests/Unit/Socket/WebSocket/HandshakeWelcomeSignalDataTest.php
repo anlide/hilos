@@ -24,6 +24,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: 'dev',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
         );
 
@@ -31,6 +32,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
             [
                 HandshakeWelcomeSignalData::BUILD => 'dev',
                 HandshakeWelcomeSignalData::SESSION_COOKIE_NAME => 'hilos_session_token',
+                HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN => null,
                 HandshakeWelcomeSignalData::PROJECT_TIME_ZONE => 'UTC',
                 HandshakeWelcomeSignalData::PROTECTED_MODE => [
                     HandshakeWelcomeSignalData::PROTECTED_MODE_ACTIVE => false,
@@ -53,6 +55,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: '20260101',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
             protectedModeActive: false,
             protectedModeOperation: 'restore',
@@ -74,6 +77,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: '20260101',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
             protectedModeActive: true,
         );
@@ -89,6 +93,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: '20260101',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
             protectedModeActive: true,
             protectedModeOperation: 'restore',
@@ -110,6 +115,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: 'dev',
             sessionCookieName: 'renamed_session',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
         );
 
@@ -191,6 +197,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: 'dev',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
             protectedModeActive: true,
             protectedModeAcceptsPass: true,
@@ -208,6 +215,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: 'dev',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'UTC',
             protectedModeActive: true,
             protectedModeAcceptsPass: true,
@@ -243,6 +251,7 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
         $welcome = new HandshakeWelcomeSignalData(
             build: 'dev',
             sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
             projectTimeZone: 'Europe/Kyiv',
         );
 
@@ -253,6 +262,79 @@ final class HandshakeWelcomeSignalDataTest extends TestCase
             'Europe/Kyiv',
             $restored->toArray()[HandshakeWelcomeSignalData::PROJECT_TIME_ZONE],
         );
+    }
+
+    public function testWelcomeRoundTripsTheSessionCookieDomain(): void
+    {
+        $welcome = new HandshakeWelcomeSignalData(
+            build: 'dev',
+            sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: 'example.org',
+            projectTimeZone: 'UTC',
+        );
+
+        $payload = $welcome->toArray();
+        $restored = HandshakeWelcomeSignalData::fromArray($payload);
+
+        $this->assertSame('example.org', $payload[HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN]);
+        $this->assertSame('example.org', $restored->sessionCookieDomain);
+        $this->assertSame(
+            'example.org',
+            $restored->toArray()[HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN],
+        );
+    }
+
+    public function testWelcomeRoundTripsANullSessionCookieDomain(): void
+    {
+        $welcome = new HandshakeWelcomeSignalData(
+            build: 'dev',
+            sessionCookieName: 'hilos_session_token',
+            sessionCookieDomain: null,
+            projectTimeZone: 'UTC',
+        );
+
+        $payload = $welcome->toArray();
+        $restored = HandshakeWelcomeSignalData::fromArray($payload);
+
+        $this->assertArrayHasKey(HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN, $payload);
+        $this->assertNull($payload[HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN]);
+        $this->assertNull($restored->sessionCookieDomain);
+    }
+
+    public function testWelcomeFromArrayRefusesAnEmptySessionCookieDomain(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage(HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN);
+
+        HandshakeWelcomeSignalData::fromArray([
+            HandshakeWelcomeSignalData::BUILD => 'dev',
+            HandshakeWelcomeSignalData::SESSION_COOKIE_NAME => 'hilos_session_token',
+            HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN => '',
+            HandshakeWelcomeSignalData::PROJECT_TIME_ZONE => 'UTC',
+            HandshakeWelcomeSignalData::PROTECTED_MODE => [
+                HandshakeWelcomeSignalData::PROTECTED_MODE_ACTIVE => false,
+                HandshakeWelcomeSignalData::PROTECTED_MODE_ACCEPTS_PASS => false,
+                HandshakeWelcomeSignalData::PROTECTED_MODE_PASS_ISSUED => false,
+            ],
+        ]);
+    }
+
+    public function testWelcomeFromArrayRefusesASessionCookieDomainThatIsNotText(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage(HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN);
+
+        HandshakeWelcomeSignalData::fromArray([
+            HandshakeWelcomeSignalData::BUILD => 'dev',
+            HandshakeWelcomeSignalData::SESSION_COOKIE_NAME => 'hilos_session_token',
+            HandshakeWelcomeSignalData::SESSION_COOKIE_DOMAIN => 42,
+            HandshakeWelcomeSignalData::PROJECT_TIME_ZONE => 'UTC',
+            HandshakeWelcomeSignalData::PROTECTED_MODE => [
+                HandshakeWelcomeSignalData::PROTECTED_MODE_ACTIVE => false,
+                HandshakeWelcomeSignalData::PROTECTED_MODE_ACCEPTS_PASS => false,
+                HandshakeWelcomeSignalData::PROTECTED_MODE_PASS_ISSUED => false,
+            ],
+        ]);
     }
 
     public function testWelcomeFromArrayRefusesAFrameWithoutItsProjectTimeZone(): void

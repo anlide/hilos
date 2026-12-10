@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Core\Daemon;
 
 use Hilos\Auth\AccountOperation\AccountErasureCoverageGuard;
+use Hilos\Auth\Session\SessionCookieDomain;
 use Hilos\Backup\Anonymization\AnonymizationStartupGuard;
 use Hilos\Cluster\NodeName;
 use Hilos\Constants\EnvConstants;
@@ -101,6 +102,7 @@ final class DaemonApplication
 
             DefaultLanguage::assertConfiguredFor($hilosClass);
             LanguageAddresses::assertConfiguredFor($hilosClass);
+            SessionCookieDomain::assertConfigured();
 
             // A refusal that the log directory belongs to another daemon cannot be written into
             // that daemon's journal. Logger without a file writes to stdout/stderr — a terminal, or

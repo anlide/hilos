@@ -272,6 +272,29 @@ export function dropSocket(page: Page): Promise<void> {
   }, DROP_SOCKET_HOOK)
 }
 
+/**
+ * Wraps the page's WebSocket constructor so every socket it opens connects to
+ * `host` instead of the page's own host, preserving scheme, path, and query.
+ * Call it before the page loads: a socket opened before the wrap keeps its
+ * original host.
+ *
+ * @param page The page whose sockets are pointed at another host.
+ * @param host The target host (and optional port) for every WebSocket URL.
+ */
+export async function armSocketHost(page: Page, host: string): Promise<void> {
+  await page.addInitScript((targetHost: string) => {
+    const NativeWebSocket = window.WebSocket
+    class RewrittenWebSocket extends NativeWebSocket {
+      constructor(url: string | URL, protocols?: string | string[]) {
+        const parsed = new URL(String(url), window.location.href)
+        parsed.host = targetHost
+        super(parsed.toString(), protocols)
+      }
+    }
+    window.WebSocket = RewrittenWebSocket
+  }, host)
+}
+
 /** An installed, page-local reconnect controller. Await operations in order. */
 export interface SocketReconnectControl {
   /** Hold future reconnects without interrupting the current live socket. */

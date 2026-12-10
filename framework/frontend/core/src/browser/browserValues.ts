@@ -68,7 +68,7 @@ const COOKIE_ERASE_ATTRIBUTES = '; Max-Age=0; Path=/'
  * not reported as swept, because it was not.
  *
  * @param values The framework's declarations plus whatever the project handed in.
- * @param context What a key the deployment names is built from.
+ * @param context What deployment-named keys and any shared cookie domain come from.
  * @returns The labels actually swept, in declaration order.
  */
 export function eraseBrowserValues(
@@ -82,7 +82,7 @@ export function eraseBrowserValues(
     if (key === undefined) {
       continue
     }
-    if (eraseBrowserValue(value.store, key)) {
+    if (eraseBrowserValue(value.store, key, context.sessionCookieDomain)) {
       swept.push(value.label)
       announceBrowserValueErased(key)
     }
@@ -96,14 +96,16 @@ export function eraseBrowserValues(
  *
  * @param store Which of the browser's three stores the value lives in.
  * @param key The key to remove.
+ * @param cookieDomain Optional shared cookie domain to expire alongside host-only.
  * @returns Whether the removal reached the store.
  */
 function eraseBrowserValue(
   store: HilosBrowserValue['store'],
   key: string,
+  cookieDomain: string | undefined,
 ): boolean {
   if (store === 'cookie') {
-    return eraseCookie(key)
+    return eraseCookie(key, cookieDomain)
   }
 
   const storage =
@@ -130,18 +132,23 @@ function eraseBrowserValue(
  * A cookie is deleted by being written back with no lifetime left, so this is a
  * write to `document.cookie` like any other — and the reason this file is named in
  * the BROWSER-VALUE-DECLARED guard's exclusions: it erases declarations, it does
- * not make any.
+ * not make any. When a shared session cookie domain is known, both the host-only
+ * cookie and the domain-scoped cookie are expired so neither survives.
  *
  * @param name The cookie name to expire.
+ * @param cookieDomain Optional shared cookie domain to expire alongside host-only.
  * @returns Whether the write reached the document.
  */
-function eraseCookie(name: string): boolean {
+function eraseCookie(name: string, cookieDomain: string | undefined): boolean {
   if (typeof globalThis.document === 'undefined') {
     return false
   }
 
   try {
     globalThis.document.cookie = `${name}=${COOKIE_ERASE_ATTRIBUTES}`
+    if (cookieDomain !== undefined) {
+      globalThis.document.cookie = `${name}=${COOKIE_ERASE_ATTRIBUTES}; Domain=${cookieDomain}`
+    }
 
     return true
   } catch {

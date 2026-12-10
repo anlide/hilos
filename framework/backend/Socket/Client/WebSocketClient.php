@@ -6,6 +6,7 @@ namespace Hilos\Socket\Client;
 
 use Closure;
 use Generator;
+use Hilos\Auth\Session\SessionCookieDomain;
 use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionRotationTicket;
 use Hilos\Auth\Session\SessionToken;
@@ -138,6 +139,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** Inclusive object and array nesting limit for a browser message, counting the root. */
     private const int MAX_INBOUND_JSON_DEPTH = SocketConstants::MAX_JSON_DEPTH - self::FORWARD_ENVELOPE_DEPTH;
+
+    /** Set-Cookie Domain attribute prefix appended when a shared session cookie domain applies. */
+    private const string COOKIE_DOMAIN_ATTRIBUTE = '; Domain=';
 
     /** @var string Daemon-minted connection identifier, assigned at handshake (not the RFC Sec-WebSocket-Accept value) */
     public string $acceptKey {
@@ -767,6 +771,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
         $cookies = $this->parseCookies($headers);
         $sessionCookieName = SessionCookieName::resolve();
+        $cookieDomain = SessionCookieDomain::forHost(HttpHeaderHelper::get($headers, HttpConstants::HEADER_HOST));
 
         // A browser that just logged in comes back carrying the ticket its rotation was
         // announced with; anyone else carries nothing here and is served exactly as before.
@@ -804,11 +809,11 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $response .= HttpConstants::HEADER_UPGRADE . ": " . HttpConstants::WEBSOCKET_PROTOCOL . HttpConstants::HTTP_LINE_SEPARATOR;
         $response .= HttpConstants::HEADER_CONNECTION . ": " . HttpConstants::HEADER_UPGRADE . HttpConstants::HTTP_LINE_SEPARATOR;
         $response .= HttpConstants::HEADER_SEC_WEBSOCKET_ACCEPT . ": " . $secWebSocketAccept . HttpConstants::HTTP_LINE_SEPARATOR;
-        $response .= $this->buildSessionCookieHeader($sessionCookieName, $sessionToken);
+        $response .= $this->buildSessionCookieHeader($sessionCookieName, $sessionToken, $cookieDomain);
         if ($presentedTicket !== null) {
             // Presented, therefore spent: whether it bought a rotation or was stale, garbage
             // or already burned, the browser must not carry it into the next handshake.
-            $response .= $this->buildRotationCookieClearedHeader($rotateCookieName);
+            $response .= $this->buildRotationCookieClearedHeader($rotateCookieName, $cookieDomain);
         }
         $response .= HttpConstants::HTTP_LINE_SEPARATOR;
 
@@ -821,7 +826,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
             }
         };
         $finish = function (?bool $locksOut, bool $admitImmediately, ?string $prepared = null) use (
-            $headers, $acceptKey, $cookies, $queryParams, $sessionToken, $response, $livenessConfig, $sessionCookieName, $spendRotation, $passHash,
+            $headers, $acceptKey, $cookies, $queryParams, $sessionToken, $response, $livenessConfig, $sessionCookieName, $cookieDomain,
+            $spendRotation, $passHash,
         ): void {
             if ($prepared !== null) {
                 $this->enforceOutboundCap(strlen($prepared));
@@ -838,13 +844,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 $this->admitProtectedModePass($passHash);
             }
             if ($prepared === null) {
-                $this->sendHandshakeWelcome($acceptKey, $sessionCookieName, $locksOut);
+                $this->sendHandshakeWelcome($acceptKey, $sessionCookieName, $locksOut, $cookieDomain);
             }
             $spendRotation();
         };
-        $complete = fn (?Closure $verdict) => $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, $verdict);
+        $complete = fn (?Closure $verdict) => $this->completeProtectedModeUpgrade(
+            $acceptKey, $sessionCookieName, $response, $finish, $verdict, cookieDomain: $cookieDomain,
+        );
         if (!$this->holdProtectedModeWelcome($acceptKey, $passHash, $complete)) {
-            $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, null, admitImmediately: true);
+            $this->completeProtectedModeUpgrade(
+                $acceptKey, $sessionCookieName, $response, $finish, null, admitImmediately: true, cookieDomain: $cookieDomain,
+            );
         }
         if ($this->waitingForWelcome) {
             $spendRotation();
@@ -911,16 +921,23 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param Closure(?bool, bool, ?string=): void $finish Queues the 101 and completes the worker handshake
      * @param ?Closure(): ?bool $verdict Current decision of the local verification window
      * @param bool $admitImmediately Whether the synchronous path can still present its original pass
+     * @param ?string $cookieDomain Lowercase Domain attribute applied to the session cookie, or null for host-only
      * @throws EnvException When the build timestamp or project time zone cannot be read
      * @throws NativeLogicException When an installed code list cannot be read
      */
     private function completeProtectedModeUpgrade(
-        string $acceptKey, string $sessionCookieName, string $response, Closure $finish, ?Closure $verdict, bool $admitImmediately = false,
+        string $acceptKey,
+        string $sessionCookieName,
+        string $response,
+        Closure $finish,
+        ?Closure $verdict,
+        bool $admitImmediately = false,
+        ?string $cookieDomain = null,
     ): void {
         $locksOut = $verdict?->__invoke();
         if ($verdict !== null && $locksOut === null) {
             if ($this->holdProtectedModeWelcome($acceptKey, null, fn (Closure $next) =>
-                $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, $next))) {
+                $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, $next, cookieDomain: $cookieDomain))) {
                 return;
             }
             $verdict = null;
@@ -953,9 +970,10 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $this->waitingForWelcome = true;
         $isLive = $this->welcomeSocketGuard();
         $ready = $this->welcomeSocketReady($isLive);
-        $prepared = $this->prepareProtectedModeUpgrade($response, $sessionCookieName, $locksOut, $phase, $passIssued, $operation);
+        $prepared = $this->prepareProtectedModeUpgrade($response, $sessionCookieName, $locksOut, $phase, $passIssued, $operation, $cookieDomain);
         $work->enqueue((function () use (
             $prepared, $isLive, $isCurrent, $ready, $finish, $locksOut, $acceptKey, $sessionCookieName, $response, $admitImmediately,
+            $cookieDomain,
         ): Generator {
             try {
                 foreach ($prepared as $bytes) {
@@ -973,10 +991,12 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                 });
                 return;
             }
-            $ready(function () use ($prepared, $isCurrent, $finish, $locksOut, $acceptKey, $sessionCookieName, $response, $admitImmediately): void {
+            $ready(function () use (
+                $prepared, $isCurrent, $finish, $locksOut, $acceptKey, $sessionCookieName, $response, $admitImmediately, $cookieDomain,
+            ): void {
                 if ($prepared->valid() || !$isCurrent()) {
                     $this->completeProtectedModeUpgrade($acceptKey, $sessionCookieName, $response, $finish, static fn (): ?bool => null,
-                        $admitImmediately);
+                        $admitImmediately, $cookieDomain);
                     return;
                 }
                 $finish($locksOut, $admitImmediately, $prepared->getReturn());
@@ -991,16 +1011,25 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param string $phase Installed protected-mode phase
      * @param bool $passIssued Whether the current window has a pass
      * @param ?RtRowValues $operation Installed immutable operation text
+     * @param ?string $cookieDomain Lowercase Domain attribute applied to the session cookie, or null for host-only
      * @return Generator<int, int, mixed, string> Complete HTTP response and first WebSocket frame
      * @throws EnvException When the build timestamp or project time zone cannot be read
      * @throws InvalidFormatException When the installed operation is not text
      * @throws NativeLogicException When the installed operation lease has closed
      */
     private function prepareProtectedModeUpgrade(
-        string $response, string $cookieName, bool $locksOut, string $phase, bool $passIssued, ?RtRowValues $operation,
+        string $response,
+        string $cookieName,
+        bool $locksOut,
+        string $phase,
+        bool $passIssued,
+        ?RtRowValues $operation,
+        ?string $cookieDomain = null,
     ): Generator {
         [$name, $copy] = yield from ProtectedModeStubCopy::prepare($operation);
-        $welcome = $this->handshakeWelcome($cookieName, $locksOut, $name, $copy, $phase === ProtectedModeRuntime::PHASE_VERIFYING, $passIssued);
+        $welcome = $this->handshakeWelcome(
+            $cookieName, $locksOut, $name, $copy, $phase === ProtectedModeRuntime::PHASE_VERIFYING, $passIssued, $cookieDomain,
+        );
         $json = '';
         try {
             $writer = new FreezeJsonWriter($welcome, FreezePayloadRetirement::BYTES_PER_STEP,
@@ -1558,18 +1587,23 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * row's expiry slides on each handshake, so the cookie has to slide with it
      * or an active visitor loses the session the row still considers alive.
      * HttpOnly and SameSite=Strict always; Secure wherever the deployment is
-     * production-like (HIL-582).
+     * production-like (HIL-582); Domain whenever a declared session cookie domain
+     * covers the request Host (HIL-2559).
      *
      * @param string $name Cookie name
      * @param string $token Session token value
+     * @param ?string $cookieDomain Lowercase Domain attribute value, or null for host-only
      * @return string Set-Cookie header line including the trailing separator
      * @throws EnvException When the cookie max-age or the environment name cannot be read
      */
-    private function buildSessionCookieHeader(string $name, string $token): string
+    private function buildSessionCookieHeader(string $name, string $token, ?string $cookieDomain = null): string
     {
         $cookie = $name . '=' . $token
             . '; Path=/; HttpOnly; SameSite=Strict'
             . '; Max-Age=' . Hilos::$env[EnvConstants::HILOS_SESSION_COOKIE_MAX_AGE]->int();
+        if ($cookieDomain !== null) {
+            $cookie .= self::COOKIE_DOMAIN_ATTRIBUTE . $cookieDomain;
+        }
         if (self::cookiesAreSecured()) {
             $cookie .= '; Secure';
         }
@@ -1587,12 +1621,17 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * erasure and leave the spent ticket in place.
      *
      * @param string $name Auxiliary cookie name
+     * @param ?string $cookieDomain Lowercase Domain attribute value, or null for host-only
      * @return string Set-Cookie header line including the trailing separator
      */
-    private function buildRotationCookieClearedHeader(string $name): string
+    private function buildRotationCookieClearedHeader(string $name, ?string $cookieDomain = null): string
     {
-        return HttpConstants::HEADER_SET_COOKIE . ': ' . $name . '=; Path=/; SameSite=Strict; Max-Age=0'
-            . HttpConstants::HTTP_LINE_SEPARATOR;
+        $cookie = $name . '=; Path=/; SameSite=Strict; Max-Age=0';
+        if ($cookieDomain !== null) {
+            $cookie .= self::COOKIE_DOMAIN_ATTRIBUTE . $cookieDomain;
+        }
+
+        return HttpConstants::HEADER_SET_COOKIE . ': ' . $cookie . HttpConstants::HTTP_LINE_SEPARATOR;
     }
 
     /**
@@ -1627,7 +1666,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * Append the framework welcome frame right behind the 101 response bytes.
      *
      * First frame of every connection:
-     * {type: 'handshake', data: {build, sessionCookieName, projectTimeZone, protectedMode}}.
+     * {type: 'handshake', data: {build, sessionCookieName, sessionCookieDomain, projectTimeZone, protectedMode}}.
      * `build` carries the HILOS_BUILD_TIMESTAMP env value the frontend compares on every
      * (re)connect to force a page refresh on mismatch; `protectedMode.active` tells a
      * connection caught by a cluster freeze that it is locked out, and the copy beside it
@@ -1640,7 +1679,9 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * light; the copy comes from a facade constant, not the database, which a restore is
      * rewriting underneath us. `sessionCookieName` is the name of the cookie this same 101
      * just set, told to the frontend so a token rotation can write the auxiliary cookie
-     * beside it (HIL-582). `projectTimeZone` is the installation's zone, read from the
+     * beside it (HIL-582); `sessionCookieDomain` carries the Domain attribute applied to
+     * those cookies for this handshake's Host, or null for host-only cookies (HIL-2559).
+     * `projectTimeZone` is the installation's zone, read from the
      * environment on this same path and from nowhere else: no database, no runtime row,
      * no file.
      * Written directly to the write buffer so the 101 response and the welcome leave in
@@ -1649,11 +1690,13 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param string $acceptKey This connection's accept key, compared against the initiator's inside the verification window
      * @param string $sessionCookieName Name of this deployment's session cookie
      * @param ?bool $locksOut Prepared live verdict when the cluster owned the decision
+     * @param ?string $cookieDomain Lowercase Domain attribute applied to the session cookie, or null for host-only
      * @throws EnvException When the build timestamp or the project time zone cannot be read
      * @throws NativeLogicException When an installed code list cannot be read
      */
-    private function sendHandshakeWelcome(string $acceptKey, string $sessionCookieName, ?bool $locksOut): void
-    {
+    private function sendHandshakeWelcome(
+        string $acceptKey, string $sessionCookieName, ?bool $locksOut, ?string $cookieDomain = null,
+    ): void {
         $locksOut ??= $this->protectedModeLocksOut($acceptKey);
         // Resolved whenever the mode holds this node AT ALL, rather than only when it holds this
         // connection out: the verification window is the phase where somebody is inside a system
@@ -1662,7 +1705,7 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
         $operation = $modeHolds ? Hilos::$rt?->hilosProtectedModeRuntime?->operation : null;
         $copy = $modeHolds ? ProtectedModeStubCopy::forOperation($operation) : null;
         $message = $this->handshakeWelcome($sessionCookieName, $locksOut, $operation, $copy, $this->protectedModePhaseIsVerifying(),
-            $this->protectedModePassIssued());
+            $this->protectedModePassIssued(), $cookieDomain);
         $messageJson = json_encode($message, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
         if ($messageJson === false) {
             Logger::error('Failed to encode the handshake welcome frame');
@@ -1679,15 +1722,23 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
      * @param ?ProtectedModeStubCopy $copy Configured copy for that operation
      * @param bool $verifying Whether the window is open
      * @param bool $passIssued Whether the window already has a code
+     * @param ?string $cookieDomain Lowercase Domain attribute applied to the session cookie, or null for host-only
      * @return array<string, mixed> Standard handshake envelope
      * @throws EnvException When the build timestamp or project time zone cannot be read
      */
     private function handshakeWelcome(
-        string $sessionCookieName, bool $locksOut, ?string $operation, ?ProtectedModeStubCopy $copy, bool $verifying, bool $passIssued,
+        string $sessionCookieName,
+        bool $locksOut,
+        ?string $operation,
+        ?ProtectedModeStubCopy $copy,
+        bool $verifying,
+        bool $passIssued,
+        ?string $cookieDomain = null,
     ): array {
         $welcome = new HandshakeWelcomeSignalData(
             build: Hilos::$env[EnvConstants::HILOS_BUILD_TIMESTAMP]->string(),
             sessionCookieName: $sessionCookieName,
+            sessionCookieDomain: $cookieDomain,
             projectTimeZone: Hilos::$env[EnvConstants::HILOS_PROJECT_TIME_ZONE]->string(),
             protectedModeActive: $locksOut,
             protectedModeOperation: $operation,

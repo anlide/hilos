@@ -163,6 +163,7 @@ async function onConfirm(): Promise<void> {
   // absent or refuses is reported as nothing swept rather than as an error.
   const erased = eraseBrowserValues(registry.value, {
     sessionCookieName: props.context.connection.sessionCookieName,
+    sessionCookieDomain: props.context.connection.sessionCookieDomain,
   })
 
   // 2. The pass the connection also holds IN MEMORY and re-presents on every

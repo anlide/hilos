@@ -63,6 +63,24 @@ const WELCOME = JSON.stringify({
   data: { build: 'dev', sessionCookieName: 'hilos_session_token' },
 })
 
+const WELCOME_WITH_COOKIE_DOMAIN = JSON.stringify({
+  type: 'handshake',
+  data: {
+    build: 'dev',
+    sessionCookieName: 'hilos_session_token',
+    sessionCookieDomain: 'chat.test',
+  },
+})
+
+const WELCOME_WITH_NULL_COOKIE_DOMAIN = JSON.stringify({
+  type: 'handshake',
+  data: {
+    build: 'dev',
+    sessionCookieName: 'hilos_session_token',
+    sessionCookieDomain: null,
+  },
+})
+
 const WELCOME_WITHOUT_COOKIE_NAME = JSON.stringify({
   type: 'handshake',
   data: { build: 'dev' },
@@ -100,6 +118,7 @@ beforeEach(() => {
 })
 
 afterEach(() => {
+  vi.unstubAllGlobals()
   MockWebSocket.instances = []
 })
 
@@ -277,6 +296,57 @@ describe('session rotation (HIL-582)', () => {
     ])
   })
 
+  it('tracks sessionCookieDomain across welcomes and forwards it on rotation', () => {
+    const connection = new HilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: (url) => new MockWebSocket(url),
+      random: () => 1,
+    })
+    const rotations: SessionRotation[] = []
+    connection.on('sessionRotate', (rotation) => rotations.push(rotation))
+
+    expect(connection.sessionCookieDomain).toBeUndefined()
+
+    connection.connect()
+    MockWebSocket.last.emit('open')
+    MockWebSocket.last.emit('message', { data: WELCOME_WITH_COOKIE_DOMAIN })
+
+    expect(connection.sessionCookieDomain).toBe('chat.test')
+
+    MockWebSocket.last.emit('message', { data: ROTATE })
+
+    expect(rotations).toEqual([
+      {
+        ticket: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+        cookieName: 'hilos_session_token_rotate',
+        cookieDomain: 'chat.test',
+      },
+    ])
+
+    // A later welcome with null clears the domain and omits cookieDomain on rotation.
+    MockWebSocket.last.emit('open')
+    MockWebSocket.last.emit('message', {
+      data: WELCOME_WITH_NULL_COOKIE_DOMAIN,
+    })
+    expect(connection.sessionCookieDomain).toBeUndefined()
+
+    MockWebSocket.last.emit('message', { data: ROTATE })
+    expect(rotations[1]).toEqual({
+      ticket: 'a1b2c3d4e5f60718293a4b5c6d7e8f90',
+      cookieName: 'hilos_session_token_rotate',
+    })
+    expect('cookieDomain' in rotations[1]).toBe(false)
+
+    // Re-establishing the domain and then receiving a welcome that omits it clears it too.
+    MockWebSocket.last.emit('open')
+    MockWebSocket.last.emit('message', { data: WELCOME_WITH_COOKIE_DOMAIN })
+    expect(connection.sessionCookieDomain).toBe('chat.test')
+
+    MockWebSocket.last.emit('message', { data: WELCOME })
+    expect(connection.sessionCookieDomain).toBeUndefined()
+    connection.close()
+  })
+
   it('opens the next socket at once, without waiting out a backoff delay', () => {
     connected()
     const before = MockWebSocket.last
@@ -451,4 +521,61 @@ describe('session rotation (HIL-582)', () => {
       'hilos_session_token_rotate=a1b2c3d4e5f60718293a4b5c6d7e8f90',
     ])
   })
+
+  it.each([
+    {
+      label: 'includes Domain when the welcome announced sessionCookieDomain',
+      welcome: WELCOME_WITH_COOKIE_DOMAIN,
+      protocol: 'http:',
+      expected:
+        'hilos_session_token_rotate=a1b2c3d4e5f60718293a4b5c6d7e8f90; Path=/; SameSite=Strict; Max-Age=30; Domain=chat.test',
+    },
+    {
+      label: 'includes Domain and Secure on https with sessionCookieDomain',
+      welcome: WELCOME_WITH_COOKIE_DOMAIN,
+      protocol: 'https:',
+      expected:
+        'hilos_session_token_rotate=a1b2c3d4e5f60718293a4b5c6d7e8f90; Path=/; SameSite=Strict; Max-Age=30; Domain=chat.test; Secure',
+    },
+    {
+      label: 'omits Domain when the welcome carried no sessionCookieDomain',
+      welcome: WELCOME,
+      protocol: 'http:',
+      expected:
+        'hilos_session_token_rotate=a1b2c3d4e5f60718293a4b5c6d7e8f90; Path=/; SameSite=Strict; Max-Age=30',
+    },
+    {
+      label: 'omits Domain when the welcome carried null sessionCookieDomain',
+      welcome: WELCOME_WITH_NULL_COOKIE_DOMAIN,
+      protocol: 'http:',
+      expected:
+        'hilos_session_token_rotate=a1b2c3d4e5f60718293a4b5c6d7e8f90; Path=/; SameSite=Strict; Max-Age=30',
+    },
+  ])(
+    'default rotation cookie writer $label',
+    ({ welcome, protocol, expected }) => {
+      const cookies: string[] = []
+      vi.stubGlobal('location', { protocol })
+      vi.stubGlobal('document', {
+        get cookie(): string {
+          return cookies.join('; ')
+        },
+        set cookie(value: string) {
+          cookies.push(value)
+        },
+      })
+
+      const { connection } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: (url) => new MockWebSocket(url),
+      })
+      connection.connect()
+      MockWebSocket.last.emit('open')
+      MockWebSocket.last.emit('message', { data: welcome })
+      MockWebSocket.last.emit('message', { data: ROTATE })
+
+      expect(cookies).toEqual([expected])
+      connection.close()
+    },
+  )
 })

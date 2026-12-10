@@ -91,6 +91,8 @@ export type ParsedSignal =
       build: string
       /** Session cookie name of this deployment; absent from an older daemon's welcome. */
       sessionCookieName: string | undefined
+      /** Shared cookie domain announced for split-host sessions; undefined when host-only or absent. */
+      sessionCookieDomain: string | undefined
       /** Project time zone from the welcome; absent, or dropped when the field is empty or not a string. */
       projectTimeZone: string | undefined
       protectedMode: ProtectedModeStatus
@@ -377,6 +379,7 @@ export function parseSignalValue(
           kind: 'handshake',
           build: data.data.build,
           sessionCookieName: data.data.sessionCookieName,
+          sessionCookieDomain: data.data.sessionCookieDomain ?? undefined,
           projectTimeZone: data.data.projectTimeZone,
           protectedMode: toProtectedModeStatus(data.data.protectedMode),
           envelope: envelope.data,

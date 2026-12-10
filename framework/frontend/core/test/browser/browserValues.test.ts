@@ -290,6 +290,45 @@ describe('eraseBrowserValues', () => {
     ])
   })
 
+  it('expires the rotation cookie both host-only and on the shared domain once per entry', () => {
+    const erased: string[] = []
+    const stop = onBrowserValueErased((key) => erased.push(key))
+    try {
+      const swept = eraseBrowserValues(HILOS_BROWSER_VALUES, {
+        sessionCookieName: 'hilos_session_token',
+        sessionCookieDomain: 'example.org',
+      })
+
+      expect(cookieWrites).toEqual([
+        'hilos_session_token_rotate=; Max-Age=0; Path=/',
+        'hilos_session_token_rotate=; Max-Age=0; Path=/; Domain=example.org',
+      ])
+      expect(
+        swept.filter(
+          (label) =>
+            label === 'A one-time ticket for renewing the sign-in cookie',
+        ),
+      ).toEqual(['A one-time ticket for renewing the sign-in cookie'])
+      expect(
+        erased.filter((key) => key === 'hilos_session_token_rotate'),
+      ).toEqual(['hilos_session_token_rotate'])
+    } finally {
+      stop()
+    }
+  })
+
+  it('writes only the host-only expiry when the shared cookie domain is undefined', () => {
+    const swept = eraseBrowserValues(HILOS_BROWSER_VALUES, {
+      sessionCookieName: 'hilos_session_token',
+      sessionCookieDomain: undefined,
+    })
+
+    expect(cookieWrites).toEqual([
+      'hilos_session_token_rotate=; Max-Age=0; Path=/',
+    ])
+    expect(swept).toContain('A one-time ticket for renewing the sign-in cookie')
+  })
+
   it('skips an entry whose key the deployment has not named, and does not report it', () => {
     const swept = eraseBrowserValues(
       [
@@ -348,6 +387,27 @@ describe('eraseBrowserValues', () => {
     )
 
     expect(swept).toEqual([])
+  })
+
+  it('does not report a cookie as swept when writing document.cookie throws', () => {
+    installBrowser({ throws: true })
+
+    const swept = eraseBrowserValues(
+      [
+        browserValue({
+          store: 'cookie',
+          key: 'hilos_session_token_rotate',
+          label: 'A ticket',
+        }),
+      ],
+      {
+        sessionCookieName: 'hilos_session_token',
+        sessionCookieDomain: 'example.org',
+      },
+    )
+
+    expect(swept).toEqual([])
+    expect(cookieWrites).toEqual([])
   })
 
   it('reports a store as not reached when the browser refuses even to name it', () => {

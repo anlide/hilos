@@ -187,8 +187,40 @@ describe('parseSignal', () => {
       expect(result.signal).toMatchObject({
         kind: 'handshake',
         build: '1718000000',
+        sessionCookieDomain: undefined,
         projectTimeZone: undefined,
       })
+    }
+  })
+
+  it('reads a session cookie domain and normalizes null or unusable values to undefined', () => {
+    const withDomain = parseSignal(
+      '{"type":"handshake","data":{"build":"1718000000","sessionCookieDomain":"chat.test"}}',
+    )
+    expect(withDomain.ok).toBe(true)
+    if (withDomain.ok) {
+      expect(withDomain.signal).toMatchObject({
+        kind: 'handshake',
+        build: '1718000000',
+        sessionCookieDomain: 'chat.test',
+      })
+    }
+
+    for (const raw of [
+      '{"type":"handshake","data":{"build":"1718000000"}}',
+      '{"type":"handshake","data":{"build":"1718000000","sessionCookieDomain":null}}',
+      '{"type":"handshake","data":{"build":"1718000000","sessionCookieDomain":""}}',
+      '{"type":"handshake","data":{"build":"1718000000","sessionCookieDomain":3}}',
+    ]) {
+      const result = parseSignal(raw)
+      expect(result.ok, raw).toBe(true)
+      if (result.ok) {
+        expect(result.signal, raw).toMatchObject({
+          kind: 'handshake',
+          build: '1718000000',
+          sessionCookieDomain: undefined,
+        })
+      }
     }
   })
 

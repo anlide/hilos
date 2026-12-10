@@ -20,7 +20,7 @@ use ReflectionProperty;
 /**
  * Unit tests for the framework handshake welcome frame and the minted accept key.
  *
- * The welcome `{type: 'handshake', data: {build, sessionCookieName, projectTimeZone, protectedMode}}`
+ * The welcome `{type: 'handshake', data: {build, sessionCookieName, sessionCookieDomain, projectTimeZone, protectedMode}}`
  * must be the first frame behind the 101 response; the accept key must be a random
  * server-minted identifier, not the client-derivable RFC 6455 Sec-WebSocket-Accept
  * value. With no protected-mode runtime mounted the freeze flag reads inert (false).
@@ -35,6 +35,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
 
     private ?ClusterContext $previousCluster = null;
 
+    private string|false $previousCookieDomain = false;
+
     /** Preserve the facade and isolate standalone handshakes from cluster state. */
     protected function setUp(): void
     {
@@ -42,6 +44,8 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         Hilos::$sr = new SignalRouter();
         $this->previousEnv = Hilos::$env;
         Hilos::$env = new EnvAccessor();
+        $this->previousCookieDomain = getenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name);
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
         $this->previousCluster = Hilos::$cluster;
         Hilos::$cluster = null;
@@ -55,6 +59,9 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
         Hilos::$cluster = $this->previousCluster;
         putenv('HILOS_BUILD_TIMESTAMP');
         putenv('HILOS_SESSION_COOKIE_NAME');
+        $this->previousCookieDomain === false
+            ? putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name)
+            : putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=' . $this->previousCookieDomain);
         putenv(EnvConstants::HILOS_PROJECT_TIME_ZONE->name);
     }
 
@@ -69,6 +76,7 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
                 'data' => [
                     'build' => 'dev',
                     'sessionCookieName' => SessionCookieName::resolve(),
+                    'sessionCookieDomain' => null,
                     'projectTimeZone' => TimeConstants::UTC_TIME_ZONE,
                     'protectedMode' => [
                         'active' => false,
@@ -93,6 +101,34 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
 
         $welcome = $this->decodeFirstFrameAfter101($probe->outboundBytes());
         $this->assertSame('custom_session_token', $welcome['data']['sessionCookieName'] ?? null);
+    }
+
+    public function testWelcomeCarriesSessionCookieDomainWhenHostMatchesDeclaredDomain(): void
+    {
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $welcome = $this->decodeFirstFrameAfter101(
+            $this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes(),
+        );
+
+        $this->assertSame('example.org', $welcome['data']['sessionCookieDomain'] ?? null);
+    }
+
+    public function testWelcomeCarriesNullSessionCookieDomainWhenUnsetOrHostIsForeign(): void
+    {
+        $unsetWelcome = $this->decodeFirstFrameAfter101(
+            $this->handshakenProbe(host: 'ws.example.org:8092')->outboundBytes(),
+        );
+        $this->assertArrayHasKey('sessionCookieDomain', $unsetWelcome['data']);
+        $this->assertNull($unsetWelcome['data']['sessionCookieDomain']);
+
+        putenv(EnvConstants::HILOS_SESSION_COOKIE_DOMAIN->name . '=example.org');
+
+        $foreignWelcome = $this->decodeFirstFrameAfter101(
+            $this->handshakenProbe(host: 'other.org:8092')->outboundBytes(),
+        );
+        $this->assertArrayHasKey('sessionCookieDomain', $foreignWelcome['data']);
+        $this->assertNull($foreignWelcome['data']['sessionCookieDomain']);
     }
 
     public function testWelcomeCarriesUtcWhenTheProjectZoneIsUnset(): void
@@ -167,16 +203,18 @@ final class WebSocketClientHandshakeWelcomeTest extends TestCase
      * Drive a probe through a complete handshake.
      *
      * @param ?string $key Sec-WebSocket-Key value; defaults to a fixed test key
+     * @param ?string $host HTTP Host header value; defaults to localhost:8092
      * @return WebSocketClientTestProbe Probe with a completed handshake
      */
-    private function handshakenProbe(?string $key = null): WebSocketClientTestProbe
+    private function handshakenProbe(?string $key = null, ?string $host = null): WebSocketClientTestProbe
     {
         $probe = WebSocketClientTestProbe::createSocketless();
         $key ??= base64_encode('0123456789abcdef');
+        $hostHeader = $host ?? 'localhost:8092';
 
         $probe->feed(
             "GET /ws HTTP/1.1\r\n"
-            . "Host: localhost:8092\r\n"
+            . "Host: {$hostHeader}\r\n"
             . "Upgrade: websocket\r\n"
             . "Connection: Upgrade\r\n"
             . "Sec-WebSocket-Key: {$key}\r\n"

@@ -13,7 +13,10 @@ import {
   submitRegistrationCode,
   uniqueEmail,
   armSocketDrop,
+  armSocketHost,
+  downloadBytes,
   dropSocket,
+  expectPageReady,
   expectWelcomedSockets,
   watchHeight,
   watchOpenedSockets,
@@ -28,6 +31,7 @@ import {
   createTestUser,
   grantAdminToSelf,
 } from '../../../../../framework/frontend/e2e/index.js'
+import { DATA_EXPORT_DOWNLOAD_PATH } from '../../../../../framework/frontend/core/src/base/index.js'
 import { setAdmin } from '../../../../../framework/frontend/scripts/adminGrant.mjs'
 import { readRegisterCode } from '../../../../../framework/frontend/scripts/mail.mjs'
 import { seedTestUser } from '../../../../../framework/frontend/scripts/testUser.mjs'
@@ -48,7 +52,9 @@ import { logout } from '../helpers/session.js'
 //   - re-deciding open admin and profile pages on logout in place;
 //   - receiving an admin grant while sign-in replaces the socket, without reload;
 //   - the browser's own time zone named on every socket, a guest's and a
-//     signed-in person's alike (HIL-1582).
+//     signed-in person's alike (HIL-1582);
+//   - keeping the session across rotation, reload, and page-host downloads when
+//     the socket uses another host on the same site (HIL-2559).
 
 test('registers with stable steps and resumes the gated profile on registration and login', async ({
   page,
@@ -463,4 +469,97 @@ test('re-decides an open profile when the person signs out, in place', async ({
   await expect(page.getByTestId('profile-name')).toHaveCount(0)
   expect(new URL(page.url()).pathname).toBe('/profile')
   expect(fullLoads).toBe(0)
+})
+
+const SPLIT_PAGE_HOST = 'chat.test'
+const SPLIT_PAGE_ORIGIN = `https://${SPLIT_PAGE_HOST}`
+const SPLIT_SOCKET_HOST = 'ws.chat.test'
+
+test('keeps the session across rotation, reload, and page-host downloads when the socket uses another host on the same site', async ({
+  page,
+}) => {
+  await armSocketHost(page, SPLIT_SOCKET_HOST)
+  const sockets = watchOpenedSockets(page)
+
+  // Open the gated profile on chat.test while every WebSocket connects to
+  // ws.chat.test. The first socket is a guest's and must be welcomed on the
+  // separate socket host before registration begins.
+  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile`)
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+  await expect(page.getByTestId('profile-name')).toHaveCount(0)
+  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  await expectWelcomedSockets(expect, sockets, 1)
+  expect(sockets.map(({ url }) => url.host)).toEqual([SPLIT_SOCKET_HOST])
+
+  // A guest on chat.test cannot download personal data exports.
+  const asGuest = await page.evaluate(async (path: string) => {
+    const response = await fetch(path)
+    return { host: new URL(response.url).host, status: response.status }
+  }, DATA_EXPORT_DOWNLOAD_PATH)
+  expect(asGuest).toEqual({ host: SPLIT_PAGE_HOST, status: 401 })
+
+  // Register with a password (passkey RP is pinned to chat-nginx-test).
+  // Signing in rotates the session over ws.chat.test; the browser must carry
+  // the rotation cookie from chat.test to ws.chat.test and resume the gated
+  // profile without a document reload.
+  let fullLoads = 0
+  page.on('load', () => {
+    fullLoads += 1
+  })
+  await register(expect, page, uniqueEmail(), PASSWORD)
+  await expect(page.getByTestId('profile-name')).toBeVisible()
+  await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  expect(new URL(page.url()).pathname).toBe('/profile')
+  expect(fullLoads).toBe(0)
+  await expectWelcomedSockets(expect, sockets, 2)
+  expect(sockets.map(({ url }) => url.host)).toEqual([
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+  ])
+
+  // Reloading the page (F5) must keep the person signed in over a fresh
+  // ws.chat.test socket.
+  await page.reload()
+  await expectPageReady(expect, page)
+  await expect(page.getByTestId('profile-name')).toBeVisible()
+  await expect(page.getByTestId('auth-surface')).toHaveCount(0)
+  expect(new URL(page.url()).origin).toBe(SPLIT_PAGE_ORIGIN)
+  await expectWelcomedSockets(expect, sockets, 3)
+  expect(sockets.map(({ url }) => url.host)).toEqual([
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+  ])
+
+  // Prepare a personal data export and download it through the browser from
+  // chat.test: refused without the session cookie, ZIP archive with it.
+  await gotoPage(expect, page, `${SPLIT_PAGE_ORIGIN}/profile/data`, PAGE_READY)
+  await expect(page.getByTestId('profile-data-view')).toBeVisible()
+  await expectWelcomedSockets(expect, sockets, 4)
+  expect(sockets.map(({ url }) => url.host)).toEqual([
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+    SPLIT_SOCKET_HOST,
+  ])
+
+  await clickSubmit(expect, page.getByTestId('data-export-prepare'))
+  await typeInto(page.getByTestId('step-up-password'), PASSWORD)
+  await clickSubmit(expect, page.getByTestId('data-export-confirm'))
+  await expect(page.getByTestId('data-export-step-up')).toHaveCount(0)
+  await expect(page.getByTestId('data-export-ready')).toBeVisible()
+
+  const withoutSession = await page.evaluate(async (path: string) => {
+    const response = await fetch(path, { credentials: 'omit' })
+    return { host: new URL(response.url).host, status: response.status }
+  }, DATA_EXPORT_DOWNLOAD_PATH)
+  expect(withoutSession).toEqual({ host: SPLIT_PAGE_HOST, status: 401 })
+
+  const downloadLink = page.getByTestId('data-export-download')
+  await expect(downloadLink).toHaveAttribute('href', DATA_EXPORT_DOWNLOAD_PATH)
+  const { filename, bytes } = await downloadBytes(page, downloadLink)
+  expect(filename).toMatch(/^your-data-\d{4}-\d{2}-\d{2}\.zip$/)
+  expect(bytes.length).toBeGreaterThan(0)
+  expect(bytes.subarray(0, 2).toString()).toBe('PK')
 })

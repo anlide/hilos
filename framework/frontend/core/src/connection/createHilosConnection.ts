@@ -106,16 +106,21 @@ const ROTATE_COOKIE_MAX_AGE_SECONDS = 30
  *
  * Plain (not HttpOnly) because this is the one cookie the client itself has to write, and
  * short-lived because a ticket outliving the reconnect it was minted for protects nothing.
- * `SameSite=Strict` costs nothing here — the socket is same-origin — and `Secure` follows
- * the page, so an https document never hands the ticket to a plain-http request.
+ * `SameSite=Strict` holds here — the page and socket stay on the same site even when they
+ * run on separate hosts under a shared session cookie domain — and `Secure` follows the
+ * page, so an https document never hands the ticket to a plain-http request.
  *
- * @param rotation Ticket to hand back and the cookie name to hand it back in.
+ * @param rotation Ticket to hand back, the cookie name to hand it back in, and the optional shared domain.
  */
 function writeRotationCookie(rotation: SessionRotation): void {
+  const domain =
+    rotation.cookieDomain === undefined
+      ? ''
+      : `; Domain=${rotation.cookieDomain}`
   const secure = location.protocol === 'https:' ? '; Secure' : ''
   document.cookie =
     `${rotation.cookieName}=${rotation.ticket}` +
-    `; Path=/; SameSite=Strict; Max-Age=${ROTATE_COOKIE_MAX_AGE_SECONDS}${secure}`
+    `; Path=/; SameSite=Strict; Max-Age=${ROTATE_COOKIE_MAX_AGE_SECONDS}${domain}${secure}`
 }
 
 /**

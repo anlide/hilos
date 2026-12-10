@@ -64,6 +64,7 @@ export {
 } from './scrollGesture.js'
 export {
   armSocketDrop,
+  armSocketHost,
   controlSocketReconnect,
   countSentFrames,
   createSocketFrameReader,

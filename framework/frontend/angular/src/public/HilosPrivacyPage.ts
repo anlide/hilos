@@ -358,6 +358,7 @@ export class HilosPrivacyPage {
     // is absent or refuses is reported as nothing swept rather than as an error.
     const erased = eraseBrowserValues(this.registry(), {
       sessionCookieName: connection.sessionCookieName,
+      sessionCookieDomain: connection.sessionCookieDomain,
     })
 
     // 2. The pass the connection also holds IN MEMORY and re-presents on every

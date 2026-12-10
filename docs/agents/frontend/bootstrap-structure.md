@@ -69,9 +69,14 @@ backstop, since it is the only layer that can say what to do next.
    `createHilosConnection(...)`. State only the project's endpoint policy
    (defaults to same-origin `/ws`; pass `url: import.meta.env.VITE_WS_URL` when
    supporting environments with a separate WebSocket hostname like preview stacks)
-   and any extra project signal schemas. Export `connection` and `actions` —
-   `actions` goes to `bootHilos` — and `actionErrors` only when the project
-   reads action errors.
+   and any extra project signal schemas. When a deployment serves the socket on
+   a separate host via `VITE_WS_URL`, declare `HILOS_SESSION_COOKIE_DOMAIN`,
+   keep both the page host and the socket host at or under that domain (same
+   site for the shared `SameSite=Strict` session cookie), and configure the
+   reverse proxy to forward the socket's real `Host` header so the daemon can
+   decide `Domain`; cross-site deployments (different registrable domains) are
+   not supported. Export `connection` and `actions` — `actions` goes to
+   `bootHilos` — and `actionErrors` only when the project reads action errors.
 3. **`bootstrap/session.ts`** owns the `ScopeManager` singleton and exports
    `currentUserName` from `sessionUserName(scopes)`. It mints no cookie: the
    daemon issues the session cookie on the WebSocket handshake.
@@ -115,7 +120,9 @@ src/
 import { createHilosConnection } from '@hilos/core/base'
 
 export const { connection } = createHilosConnection({
-  // Optional override; defaults to same-origin /ws (proxied in dev and prod)
+  // Optional override; defaults to same-origin /ws (proxied in dev and prod).
+  // Separate socket host requires HILOS_SESSION_COOKIE_DOMAIN (same site,
+  // proxy forwarding real Host); cross-site hosts are not supported.
   url: import.meta.env.VITE_WS_URL,
 })
 ```
