@@ -19,6 +19,7 @@ use WeakReference;
  */
 final class PeerAfterHold
 {
+    /** Default incoming after-hold byte limit; the per-node ceiling comes from CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES. */
     public const int LIMIT_BYTES = 64 * 1024 * 1024;
     private const int FRAME_LIMIT = 8192;
     private const int GROUP_LIMIT_PER_FRAME = 256;

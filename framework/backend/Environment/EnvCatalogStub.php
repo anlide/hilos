@@ -4,10 +4,13 @@ declare(strict_types=1);
 
 namespace Hilos\Environment;
 
+use Hilos\Cluster\Peer\Session\PeerAfterHold;
+use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
+use Hilos\Core\Daemon\AgentSignalHolds;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Log\LogSettingsCatalog;
 use Hilos\Mail\SmtpSecurity;
@@ -121,11 +124,29 @@ final class EnvCatalogStub implements CatalogProviderInterface
             EnvConstants::WEBSOCKET_PING_INTERVAL_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 50000, emptyIsMissing: true),
             EnvConstants::WEBSOCKET_PROBABLY_OFFLINE_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 120000, emptyIsMissing: true),
             EnvConstants::WEBSOCKET_CLOSE_TIMEOUT_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 600000, emptyIsMissing: true),
+            EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                8388608,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
             EnvConstants::SOCKET_READ_BUFFER_SIZE->name => self::entry(
                 EnvCatalogConstants::TYPE_INTEGER,
                 65536,
                 emptyIsMissing: true,
             ),
+            EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                1073741824,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
+            EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                AgentSignalHolds::MAX_HELD_PER_AGENT,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
             EnvConstants::WORKER_MIN_REGULAR->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 3, emptyIsMissing: true),
             EnvConstants::WORKER_MIN_MONOPOLISTIC->name => self::entry(
                 EnvCatalogConstants::TYPE_INTEGER,
@@ -352,6 +373,24 @@ final class EnvCatalogStub implements CatalogProviderInterface
             EnvConstants::CLUSTER_SLAVE_WORK_GRACE_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 6000, emptyIsMissing: true),
             EnvConstants::CLUSTER_LINK_KEEPALIVE_INTERVAL_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 1000, emptyIsMissing: true),
             EnvConstants::CLUSTER_LINK_TIMEOUT_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 5000, emptyIsMissing: true),
+            EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                8388608,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
+            EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                PeerSession::RESEND_LIMIT_BYTES,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
+            EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name => self::entry(
+                EnvCatalogConstants::TYPE_INTEGER,
+                PeerAfterHold::LIMIT_BYTES,
+                emptyIsMissing: true,
+                perNode: true,
+            ) + [EnvCatalogConstants::CATALOG_ENTRY_MIN_VALUE => 1],
             EnvConstants::CLUSTER_CLOCK_SKEW_THRESHOLD_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 300, emptyIsMissing: true),
             EnvConstants::CLUSTER_FAILOVER_GRACE_MS->name => self::entry(EnvCatalogConstants::TYPE_INTEGER, 8000, emptyIsMissing: true),
             EnvConstants::CLUSTER_TLS_CERT_FILE->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', perNode: true),

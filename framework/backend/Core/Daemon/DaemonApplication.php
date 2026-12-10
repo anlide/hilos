@@ -20,6 +20,7 @@ use Hilos\Database\Schema\JournalCoverageGuard;
 use Hilos\Database\Schema\MountedCollectionKeyGuard;
 use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Environment\Exception\MissingRequiredEnvironmentException;
+use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\LanguageAddresses;
@@ -36,7 +37,8 @@ use Throwable;
  * A daemon.php collapses to a single {@see run()} call naming its Hilos facade, its
  * manager class, and its persistence init. The spine runs the env prelude, checks the
  * environment against the project catalog and refuses to start naming every required value
- * that has no answer, claims the log directory so another daemon cannot share it, points the
+ * that has no answer, checks the node's memory ceilings against their startup ratios, claims the
+ * log directory so another daemon cannot share it, points the
  * logger at the daemon log, refuses a framework entity a project extended by halves, refuses a
  * table that does not declare whose set it is part of, refuses a table nobody answers for in the
  * account erasure, refuses a browser connections roster without its session stage, refuses
@@ -95,6 +97,7 @@ final class DaemonApplication
             }
 
             NodeName::fromEnv();
+            NodeMemoryCeilingsStartupGuard::assertConsistent();
 
             DefaultLanguage::assertConfiguredFor($hilosClass);
             LanguageAddresses::assertConfiguredFor($hilosClass);

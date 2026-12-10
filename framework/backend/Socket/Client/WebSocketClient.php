@@ -59,6 +59,7 @@ use Hilos\Runtime\View\Item\HilosSessionRotation;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\SocketException;
+use Hilos\Socket\Transport\SocketTransportInterface;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
 use Hilos\Socket\WebSocket\Delivery\DeliveryFrame;
 use Hilos\Socket\WebSocket\Delivery\DeliveryPacket;
@@ -222,12 +223,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     /** Convert the process monotonic clock to the delivery queue's milliseconds. */
     private const int NANOSECONDS_PER_MILLISECOND = 1_000_000;
 
-    /**
-     * Outbound backpressure cap of one browser socket: the serialized bytes it is expected to be
-     * sent, the transport buffer and the delivery queue together. Not a promise about PHP memory.
-     */
-    private const int MAX_WRITE_BUFFER_BYTES = 8 * 1024 * 1024;
-
     /** Survivor visits and complete-package emissions per guarded socket write. */
     private const int DELIVERY_PACKING_STEPS_PER_PORTION = 64;
 
@@ -236,9 +231,6 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
 
     /** @var bool Whether WebSocket handshake is completed */
     protected bool $handshakeCompleted = false;
-
-    /** A browser that stops draining is dropped at the cap, whether or not it answers pings. */
-    protected int $maxWriteBufferBytes = self::MAX_WRITE_BUFFER_BYTES;
 
     /**
      * @var ?ConnectionDropper Master seam closing OTHER connections, wired in by the server
@@ -398,6 +390,19 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     private ?UploadMemoryPoolSink $uploadMemoryPoolSink = null;
 
     private ?UploadMemoryInput $uploadMemoryInput = null;
+
+    /**
+     * Create browser socket with read and outbound write buffer limits from env.
+     *
+     * @param resource|object $socket Client socket resource or Socket object
+     * @param ?SocketTransportInterface $transport Transport over that socket, the bare one when null
+     * @throws EnvException When socket buffer env values are missing or invalid
+     */
+    public function __construct($socket, ?SocketTransportInterface $transport = null)
+    {
+        parent::__construct($socket, $transport);
+        $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
+    }
 
     /**
      * Binds the ordinary guarded client portion and one combined protocol deadline.

@@ -191,8 +191,31 @@ enum EnvConstants
      */
     case WEBSOCKET_CLOSE_TIMEOUT_MS;
 
+    /**
+     * @var string Maximum outbound write buffer in bytes for one browser WebSocket connection.
+     * Per-node setting; positive integer with no startup ratio against other ceilings.
+     * Default 8388608.
+     */
+    case WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+
     /** @var string Maximum bytes one read() takes from one socket */
     case SOCKET_READ_BUFFER_SIZE;
+
+    /**
+     * @var string Maximum unread JSON frame buffer in bytes for one socket. Per-node setting.
+     * Startup requires at least 4194304 bytes (one agent signal), and in cluster mode at least
+     * CLUSTER_SESSION_RESEND_WINDOW_BYTES + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES. Operators must
+     * also keep it at or above the largest CLUSTER_SESSION_RESEND_WINDOW_BYTES among the node's
+     * peers; nodes do not check that cross-node floor for one another. Default 1073741824.
+     */
+    case SOCKET_JSON_FRAME_MAX_BYTES;
+
+    /**
+     * @var string Maximum held signals queued per target agent address while its worker is
+     * starting or recovering. Per-node setting; positive integer with no startup ratio against
+     * other ceilings. Default 1000.
+     */
+    case AGENT_SIGNAL_HOLD_MAX_PER_AGENT;
 
     /** @var string Minimum number of regular worker processes to run */
     case WORKER_MIN_REGULAR;
@@ -722,6 +745,30 @@ enum EnvConstants
      * Default 5000.
      */
     case CLUSTER_LINK_TIMEOUT_MS;
+
+    /**
+     * @var string Maximum outbound write buffer in bytes for one peer link connection. Per-node
+     * setting. In cluster mode, startup requires at least 4194304 bytes (one agent signal) and
+     * SOCKET_JSON_FRAME_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES +
+     * CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES. Default 8388608.
+     */
+    case CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES;
+
+    /**
+     * @var string Maximum outbound resend window in bytes for one peer node session. Per-node
+     * setting. In cluster mode, startup requires at least 67108864 bytes (16 agent signals),
+     * SOCKET_JSON_FRAME_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES +
+     * CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES, and
+     * CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES. Default 67108864.
+     */
+    case CLUSTER_SESSION_RESEND_WINDOW_BYTES;
+
+    /**
+     * @var string Maximum inbound held control frames in bytes for one peer node session waiting
+     * for its after-mark. Per-node setting. In cluster mode, startup requires
+     * CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES. Default 67108864.
+     */
+    case CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES;
 
     /**
      * @var string Milliseconds a node's clock may differ from the leader's before the Daemon section

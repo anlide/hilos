@@ -539,6 +539,12 @@ final class PeerServer extends AbstractTlsServer implements
     /** Whether the local union has been published beyond the initial empty picture. */
     private bool $sourceInterestPublished = false;
 
+    /** Per-node session resend window ceiling in bytes. */
+    private readonly int $sessionResendWindowBytes;
+
+    /** Per-node incoming after-hold byte ceiling. */
+    private readonly int $sessionAfterHoldLimitBytes;
+
     /**
      * @param string $host Host to bind the peer listener
      * @param int $port Port to bind the peer listener
@@ -550,6 +556,7 @@ final class PeerServer extends AbstractTlsServer implements
      * @param ?AgentRestartDoor $agentRestartDoor Master receiving peer restart requests
      * @param ?Closure(): int $requestNowMs UTC milliseconds for peer request deadlines
      * @param ?Closure(): float $rtSnapshotNow Monotonic seconds for local RT answer deadlines
+     * @throws EnvException When the peer session resend window or incoming after-hold env values are missing or invalid
      */
     public function __construct(
         string $host,
@@ -565,6 +572,8 @@ final class PeerServer extends AbstractTlsServer implements
     ) {
         parent::__construct($host, $port, $tls->certificateFile, $tls->trustFile);
 
+        $this->sessionResendWindowBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
+        $this->sessionAfterHoldLimitBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
         $this->localIdentity = $localIdentity;
         $server = WeakReference::create($this);
         $this->membershipTopic = new MembershipTopic(
@@ -2561,6 +2570,8 @@ final class PeerServer extends AbstractTlsServer implements
                 $this->onSessionEnded($slot, $ended, $reason, $leftover),
             $this->peerCleanup,
             $slot,
+            $this->sessionResendWindowBytes,
+            $this->sessionAfterHoldLimitBytes,
         );
         $this->sessionsBySlot[$slot] = $session;
         ($this->sessionIndex ??= new SignalHoldIndex())->add($slot);

@@ -8,6 +8,7 @@ use Closure;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
+use Hilos\Cluster\Peer\Session\PeerPayloadSnapshot;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionCounters;
@@ -892,4 +893,74 @@ final class PeerSessionTest extends TestCase
         self::assertFalse($cleanup->hasPending());
     }
 
+    public function testPackedSnapshotChargesCleanupReuseOnlyWhenWindowDiffersOrIndexedBytesRemain(): void
+    {
+        $window = 1024;
+        $cleanup = new PeerCleanup();
+        $session = new PeerSession(null, $this->unexpectedEnd(...), resendLimitBytes: $window, cleanup: $cleanup);
+
+        $retired = PeerPayloadSpan::single(str_repeat('r', 100));
+        $retiredRef = WeakReference::create($retired);
+        $cleanup->retire($retired);
+        unset($retired);
+        self::assertTrue($cleanup->hasPending());
+        self::assertNotNull($retiredRef->get());
+
+        // Matching cleanup and window: pre-charged bytes must not be charged twice.
+        $cleanup->reuse(60, $window);
+        self::assertNotNull($retiredRef->get());
+        $precharged = new PeerPayloadSnapshot(
+            PeerPayloadSpan::single(str_repeat('a', 60)),
+            $cleanup,
+            indexedBytes: 0,
+            packedWindowBytes: $window,
+        );
+        $precharged->sendTo($session);
+        self::assertNotNull($retiredRef->get());
+
+        // Matching cleanup and window with indexedBytes > 0: only indexedBytes are charged, not span->bytes.
+        $partial = new PeerPayloadSnapshot(
+            PeerPayloadSpan::single(str_repeat('b', 80)),
+            $cleanup,
+            indexedBytes: 20,
+            packedWindowBytes: $window,
+        );
+        $partial->sendTo($session);
+        self::assertNotNull($retiredRef->get());
+
+        $completing = new PeerPayloadSnapshot(
+            PeerPayloadSpan::single(str_repeat('c', 80)),
+            $cleanup,
+            indexedBytes: 20,
+            packedWindowBytes: $window,
+        );
+        $completing->sendTo($session);
+        self::assertNull($retiredRef->get());
+        self::assertFalse($cleanup->hasPending());
+
+        // Mismatched packedWindowBytes charges span->bytes against the session's window.
+        $secondRetired = PeerPayloadSpan::single(str_repeat('s', 100));
+        $secondRef = WeakReference::create($secondRetired);
+        $cleanup->retire($secondRetired);
+        unset($secondRetired);
+        $mismatched = new PeerPayloadSnapshot(
+            PeerPayloadSpan::single(str_repeat('d', 100)),
+            $cleanup,
+            indexedBytes: 0,
+            packedWindowBytes: $window * 2,
+        );
+        $mismatched->sendTo($session);
+        self::assertNull($secondRef->get());
+        self::assertFalse($cleanup->hasPending());
+
+        // Omitted (null) packedWindowBytes charges span->bytes against the session's window.
+        $thirdRetired = PeerPayloadSpan::single(str_repeat('t', 100));
+        $thirdRef = WeakReference::create($thirdRetired);
+        $cleanup->retire($thirdRetired);
+        unset($thirdRetired);
+        $uncharged = new PeerPayloadSnapshot(PeerPayloadSpan::single(str_repeat('e', 100)), $cleanup);
+        $uncharged->sendTo($session);
+        self::assertNull($thirdRef->get());
+        self::assertFalse($cleanup->hasPending());
+    }
 }

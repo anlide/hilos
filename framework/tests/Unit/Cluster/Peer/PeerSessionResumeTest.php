@@ -63,6 +63,7 @@ use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerSessionRemainder;
 use Hilos\Cluster\RtSyncSink;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\EventLoop\EventLoop;
@@ -73,6 +74,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\DTO\UploadCreditRequestSignalData;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Files\Upload\UploadMemoryCreditDemand;
@@ -2256,7 +2258,7 @@ final class PeerSessionResumeTest extends TestCase
     /** @return int Native FIFO capacity of the peer link used by the scenario */
     private function socketBufferLimit(): int
     {
-        return Closure::bind(static fn (): int => PeerLink::MAX_WRITE_BUFFER_BYTES, null, PeerLink::class)();
+        return Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
     }
 
     /** Install a recording DB sink in b's current process. */
@@ -2445,4 +2447,111 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame([DeliveryOutcome::NotDelivered], $outcomes);
     }
 
+    public function testWriteBufferCeilingFromEnvPacesOversizedNumberedFrames(): void
+    {
+        $limit = 32768;
+        $previousEnv = Hilos::$env;
+        try {
+            putenv(EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name . '=' . $limit);
+            Hilos::$env = new EnvAccessor();
+            $pipe = $this->network->link('a', 'b', $limit * 4);
+            $this->network->run();
+            $held = $this->session('a', 'b');
+            $writer = $held->link();
+
+            // Single numbered payload larger than the env cap (and far below the 8 MiB default) writes in env-sized portions.
+            $first = $held->session->writtenThrough() + 1;
+            $ack = $held->session->receivedThrough();
+            $offset = count($pipe->deliveredFrames('a'));
+            $oversized = $this->fact('env-oversized', str_repeat('x', $limit * 2 + 1024));
+            $expectedLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $oversized->toJson()));
+            $this->send($oversized);
+
+            $remaining = strlen($expectedLine) + 1;
+            $parts = 0;
+            while ($writer->hasPendingWrite()) {
+                $beforeMoved = $pipe->acceptorEnd()->movedBytes;
+                $this->network->within('a', $writer->write(...));
+                $written = $pipe->acceptorEnd()->movedBytes - $beforeMoved;
+                self::assertSame(min($remaining, $limit), $written);
+                self::assertFalse($writer->shouldClose());
+                $remaining -= $written;
+                ++$parts;
+            }
+            self::assertSame(0, $remaining);
+            self::assertSame(3, $parts);
+
+            $this->network->run();
+            self::assertFalse($writer->shouldClose());
+            self::assertSame($writer, $held->link());
+            self::assertSame(['env-oversized'], $this->delivered);
+            self::assertSame([$expectedLine], array_slice($pipe->deliveredFrames('a'), $offset, 1));
+            self::assertSame($first, $held->session->counters()->acknowledged);
+
+            // A combined span containing a frame over the env cap splits it out and keeps the link open.
+            $spanFirst = $held->session->writtenThrough() + 1;
+            $spanAck = $held->session->receivedThrough();
+            $spanOffset = count($pipe->deliveredFrames('a'));
+            $small = $this->fact('env-span-small', 'ok');
+            $spanLarge = $this->fact('env-span-large', str_repeat('y', $limit + 1024));
+            $resync = new PeerTopicResyncDTO(PeerTopicName::PlacementView);
+            $smallLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst, $spanAck, $small->toJson()));
+            $spanLargeLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst + 1, $spanAck, $spanLarge->toJson()));
+            $resyncLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst + 2, $spanAck, $resync->toJson()));
+            $this->sendSpan($held, [$small, $spanLarge, $resync]);
+
+            $beforeFirst = $pipe->acceptorEnd()->movedBytes;
+            $this->network->within('a', $writer->write(...));
+            self::assertSame(strlen($smallLine) + 1, $pipe->acceptorEnd()->movedBytes - $beforeFirst);
+            self::assertFalse($writer->shouldClose());
+
+            $beforeSecond = $pipe->acceptorEnd()->movedBytes;
+            $this->network->within('a', $writer->write(...));
+            self::assertSame($limit, $pipe->acceptorEnd()->movedBytes - $beforeSecond);
+            self::assertFalse($writer->shouldClose());
+
+            $this->network->run();
+            self::assertFalse($writer->shouldClose());
+            self::assertSame($writer, $held->link());
+            self::assertSame(['env-oversized', 'env-span-small', 'env-span-large'], $this->delivered);
+            self::assertSame([$smallLine, $spanLargeLine, $resyncLine], array_slice($pipe->deliveredFrames('a'), $spanOffset, 3));
+            self::assertSame($spanFirst + 2, $held->session->counters()->acknowledged);
+        } finally {
+            Hilos::$env = $previousEnv;
+        }
+    }
+
+    public function testWriteBufferCeilingFromEnvCapsOrdinaryFrames(): void
+    {
+        $limit = 32768;
+        $previousEnv = Hilos::$env;
+        try {
+            putenv(EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name . '=' . $limit);
+            Hilos::$env = new EnvAccessor();
+            $this->network->link('a', 'b', $limit * 4);
+            $this->network->run();
+            $writer = $this->session('a', 'b')->link();
+
+            $empty = new PeerPingDTO('');
+            $exactPadding = $limit - strlen($empty->toJson()) - 1;
+            $exact = new PeerPingDTO(str_repeat('p', $exactPadding));
+            self::assertSame($limit, strlen($exact->toJson()) + 1);
+
+            self::assertTrue($writer->hasPlacementTopicWriteSpace());
+            $this->network->within('a', static fn () => $writer->sendFrame($exact));
+            self::assertFalse($writer->hasPlacementTopicWriteSpace());
+            $this->network->within('a', $writer->write(...));
+            self::assertFalse($writer->shouldClose());
+            self::assertTrue($writer->hasPlacementTopicWriteSpace());
+            $this->network->run();
+
+            $over = new PeerPingDTO(str_repeat('p', $exactPadding + 1));
+            self::assertSame($limit + 1, strlen($over->toJson()) + 1);
+            $this->network->within('a', static fn () => $writer->sendFrame($over));
+            $this->network->within('a', $writer->write(...));
+            self::assertTrue($writer->shouldClose());
+        } finally {
+            Hilos::$env = $previousEnv;
+        }
+    }
 }

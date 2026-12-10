@@ -129,9 +129,6 @@ use WeakReference;
  */
 final class PeerLink extends AbstractClient
 {
-    /** @var int Outbound-buffer backpressure cap: a peer that stops draining is dropped, not buffered to OOM */
-    private const int MAX_WRITE_BUFFER_BYTES = 8 * 1024 * 1024;
-
     /** Maximum FIFO steps shared by frame handoffs, staged lines and skips in one writer portion. */
     private const int SESSION_FRAMES_PER_WRITE = 64;
 
@@ -271,7 +268,7 @@ final class PeerLink extends AbstractClient
      * @param bool $dialer True for the dialing side, false for the accepting side
      * @param SocketTransportInterface $transport Transport over the socket; the peer channel has no default, and a
      *                                            transport that vouches for nobody makes every handshake refused
-     * @throws EnvException When the socket read buffer or keepalive env values are missing or invalid
+     * @throws EnvException When the socket read buffer, keepalive, or write buffer env values are missing or invalid
      */
     public function __construct($socket, PeerServer $server, NodeIdentity $localIdentity, bool $dialer, SocketTransportInterface $transport)
     {
@@ -284,7 +281,7 @@ final class PeerLink extends AbstractClient
 
         $this->keepaliveIntervalSec = Hilos::$env[EnvConstants::CLUSTER_LINK_KEEPALIVE_INTERVAL_MS]->int() / TimeConstants::MS_PER_SECOND;
         $this->linkTimeoutSec = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
-        $this->maxWriteBufferBytes = self::MAX_WRITE_BUFFER_BYTES;
+        $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
         $this->lastHeardAt = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $this->inputCursor = new JsonFrameCursor();
         $this->inputChunks = new SplQueue();
@@ -504,10 +501,10 @@ final class PeerLink extends AbstractClient
         // during its regular write portions, once the required positions reach the buffer.
         $eager = $this->unconfirmedBoundaries->isEmpty() || $last <= $this->unconfirmedBoundaries->top();
         $size = PeerSessionWire::spanBytes($first, $last, $ack, $payloadBytes);
-        if (!$paced && $first < $last && $size > self::MAX_WRITE_BUFFER_BYTES && $span !== null) {
+        if (!$paced && $first < $last && $size > $this->maxWriteBufferBytes && $span !== null) {
             $start = $first;
             $before = 0;
-            foreach (PeerSessionWire::oversizedFrames($span, $first, $last - $first + 1, $ack, self::MAX_WRITE_BUFFER_BYTES) as $index => $bytes) {
+            foreach (PeerSessionWire::oversizedFrames($span, $first, $last - $first + 1, $ack, $this->maxWriteBufferBytes) as $index => $bytes) {
                 $seq = $first + $index;
                 $wire = PeerSessionWire::spanBytes($seq, $seq, $ack, $bytes);
                 $prefix = $span->prefixBytes($index);
@@ -525,7 +522,7 @@ final class PeerLink extends AbstractClient
             $first = $start;
             $size = PeerSessionWire::spanBytes($first, $last, $ack, $payloadBytes - $before);
         }
-        $this->stageRange($session, $first, $last, $ack, $size, $paced || ($first === $last && $size > self::MAX_WRITE_BUFFER_BYTES), $eager);
+        $this->stageRange($session, $first, $last, $ack, $size, $paced || ($first === $last && $size > $this->maxWriteBufferBytes), $eager);
     }
 
     /**
@@ -543,7 +540,7 @@ final class PeerLink extends AbstractClient
     {
         $queue = $this->nodeSession === null ? $this->replay : $this->control;
         $frames = $last - $first + 1;
-        $fits = $size <= self::MAX_WRITE_BUFFER_BYTES - strlen($this->writeBuffer);
+        $fits = $size <= $this->maxWriteBufferBytes - strlen($this->writeBuffer);
         if ($eager && $fits && $this->canHandOff($frames)) {
             while (($frame = $session->takeNext($last, $ack)) !== null) {
                 $this->queueOutbound(PeerSessionWire::line($frame), PeerWriteLane::Control, $paced, $queue, true, $frame->sequence);
@@ -691,7 +688,7 @@ final class PeerLink extends AbstractClient
             $this->unconfirmedFences[$through] = new SplQueue();
         }
         $this->unconfirmedFences[$through]->enqueue($segment);
-        if ($this->readyUnconfirmedQueue() !== null || $this->ordinaryOutboundBytes > self::MAX_WRITE_BUFFER_BYTES) {
+        if ($this->readyUnconfirmedQueue() !== null || $this->ordinaryOutboundBytes > $this->maxWriteBufferBytes) {
             $this->markReady();
         }
         $this->unconfirmedGroups[$segment->endPosition] = $frame->groups;
@@ -1661,7 +1658,7 @@ final class PeerLink extends AbstractClient
     /** @return bool Whether this writer has physical queue room for another optional control payload */
     public function hasPlacementTopicWriteSpace(): bool
     {
-        return $this->ordinaryOutboundBytes < self::MAX_WRITE_BUFFER_BYTES
+        return $this->ordinaryOutboundBytes < $this->maxWriteBufferBytes
             && count($this->outstanding) < self::SESSION_FRAMES_PER_WRITE && $this->deferredRanges === 0;
     }
 
@@ -1714,7 +1711,7 @@ final class PeerLink extends AbstractClient
         }
         $queue->enqueue($segment);
         // A lower lane may already be queued but waiting for the scheduled RT pass.
-        if (($this->writeBuffer === '' && $queue->count() === 1) || $this->ordinaryOutboundBytes > self::MAX_WRITE_BUFFER_BYTES) {
+        if (($this->writeBuffer === '' && $queue->count() === 1) || $this->ordinaryOutboundBytes > $this->maxWriteBufferBytes) {
             $this->markReady();
         }
     }
@@ -1784,7 +1781,7 @@ final class PeerLink extends AbstractClient
         if ($this->writeBuffer !== '' || $this->shouldClose) {
             return;
         }
-        while (strlen($this->writeBuffer) < self::MAX_WRITE_BUFFER_BYTES) {
+        while (strlen($this->writeBuffer) < $this->maxWriteBufferBytes) {
             // A continuation can finish under a smaller boundary. A new line can reuse
             // its queue until a write portion removes the empty entry at the top.
             if ($this->continuation === null && $this->hasEmptyUnconfirmedBoundary()) {
@@ -1805,7 +1802,7 @@ final class PeerLink extends AbstractClient
                 break;
             }
             if ($segment !== null && $this->writeBuffer !== '' && ($segment->lane === PeerWriteLane::Data
-                || ($segment->range !== null && $segment->remainingBytes > self::MAX_WRITE_BUFFER_BYTES
+                || ($segment->range !== null && $segment->remainingBytes > $this->maxWriteBufferBytes
                     && !$segment->range->needsFrame()))) {
                 break;
             }
@@ -1818,7 +1815,7 @@ final class PeerLink extends AbstractClient
                 $this->nodeSession->uploadStream->writeNext($this);
                 $segment = $queue->bottom();
             }
-            $room = self::MAX_WRITE_BUFFER_BYTES - strlen($this->writeBuffer);
+            $room = $this->maxWriteBufferBytes - strlen($this->writeBuffer);
             $session = $this->nodeSession?->link() === $this ? $this->nodeSession->session : null;
             $bytes = $segment->takeBytes($session, $room);
             $this->appendSpan($segment, $bytes, $segment->range?->skippedBytes ?? 0);

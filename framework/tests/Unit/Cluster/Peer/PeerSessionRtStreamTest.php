@@ -29,6 +29,7 @@ use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\RtSyncSink;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\ContainedFailure;
 use Hilos\Core\Daemon\ContainedFailureSink;
@@ -55,7 +56,6 @@ use Hilos\TruthSource\RtReplicaConfirmation;
 use Hilos\TruthSource\RtReplicaOriginMap;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
-use ReflectionClassConstant;
 use ReflectionProperty;
 use RuntimeException;
 use SplQueue;
@@ -859,7 +859,7 @@ final class PeerSessionRtStreamTest extends TestCase
     #[TestWith(['close'])]
     public function testAnEarlierBoundaryCanArriveDuringAnotherGroupsLine(string $finish): void
     {
-        $limit = new ReflectionClassConstant(PeerLink::class, 'MAX_WRITE_BUFFER_BYTES')->getValue();
+        $limit = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
         $pipe = $this->network->link('a', 'b', $limit * 3);
         $this->network->run();
         $server = $this->network->server('a');

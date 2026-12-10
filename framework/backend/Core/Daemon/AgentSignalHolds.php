@@ -20,6 +20,7 @@ use WeakMap;
  */
 final class AgentSignalHolds
 {
+    /** Default per-agent hold capacity; the node ceiling comes from env `AGENT_SIGNAL_HOLD_MAX_PER_AGENT`. */
     public const int MAX_HELD_PER_AGENT = 1000;
 
     /** Pending placement buckets share the original address index and its worker-loss watermark. */
@@ -114,9 +115,13 @@ final class AgentSignalHolds
     /**
      * @param ?Closure(AgentSignalHold, ?int, ?Closure): void $changed Obligation mutation, recovery successor and optional failed-pause guard
      * @param ?Closure(?SignalDispatch, AgentSignalHold): void $settleCanceled Terminal owner when these holds belong to a dispatcher
+     * @param int $maxHeldPerAgent Maximum held obligations and unwritten IPC slots per addressed agent
      */
-    public function __construct(private readonly ?Closure $changed = null, private readonly ?Closure $settleCanceled = null)
-    {
+    public function __construct(
+        private readonly ?Closure $changed = null,
+        private readonly ?Closure $settleCanceled = null,
+        private readonly int $maxHeldPerAgent = self::MAX_HELD_PER_AGENT,
+    ) {
         $this->cancellations = new WeakMap();
         $this->pending = new SignalHoldIndex();
         $this->placement = new SignalHoldIndex();
@@ -129,7 +134,7 @@ final class AgentSignalHolds
      */
     public function isFull(string $agentId): bool
     {
-        if (($this->heldByAgent[$agentId] ?? 0) < self::MAX_HELD_PER_AGENT) {
+        if (($this->heldByAgent[$agentId] ?? 0) < $this->maxHeldPerAgent) {
             return false;
         }
         $cohorts = $this->capacityCohorts[$agentId] ?? null;
@@ -147,7 +152,7 @@ final class AgentSignalHolds
                 $this->capacityChecked[$agentId] = $this->capacityGeneration;
             }
         }
-        return ($this->heldByAgent[$agentId] ?? 0) >= self::MAX_HELD_PER_AGENT;
+        return ($this->heldByAgent[$agentId] ?? 0) >= $this->maxHeldPerAgent;
     }
 
     /**

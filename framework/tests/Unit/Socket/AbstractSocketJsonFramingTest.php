@@ -6,10 +6,12 @@ namespace Hilos\Tests\Unit\Socket;
 
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\SocketConstants;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\AbstractSocket;
 use Hilos\Socket\Exception\Base\MessageTooLongException;
@@ -190,6 +192,40 @@ JSON;
         } catch (MessageTooLongException) {
             $this->assertTrue($socket->markedForClose);
             $this->assertSame($input, $buffer);
+        }
+    }
+
+    public function testFrameByteCeilingFromEnvAcceptsExactLimitAndRefusesOneByteAbove(): void
+    {
+        $previousEnv = Hilos::$env;
+        try {
+            putenv(EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name . '=16');
+            Hilos::$env = new EnvAccessor();
+
+            $socket = new AbstractSocketJsonFramingTestProbe();
+            $exactPayload = '{"a":"1234567"}';
+            $exactBuffer = $exactPayload . "\n";
+            $this->assertSame(16, strlen($exactBuffer));
+            $this->assertSame($exactPayload, $socket->extract($exactBuffer));
+            $this->assertSame('', $exactBuffer);
+            $this->assertFalse($socket->markedForClose);
+
+            // Raising env afterward does not change the limit cached on this socket.
+            putenv(EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name . '=100');
+            Hilos::$env = new EnvAccessor();
+
+            $overInput = '{"a":"12345678"}' . "\n";
+            $this->assertSame(17, strlen($overInput));
+            $overBuffer = $overInput;
+            try {
+                $socket->extract($overBuffer);
+                $this->fail('Frame exceeding SOCKET_JSON_FRAME_MAX_BYTES must raise');
+            } catch (MessageTooLongException) {
+                $this->assertTrue($socket->markedForClose);
+                $this->assertSame($overInput, $overBuffer);
+            }
+        } finally {
+            Hilos::$env = $previousEnv;
         }
     }
 

@@ -20,9 +20,14 @@ final readonly class PeerPayloadSnapshot
      * @param PeerPayloadSpan $root Version retained by this reader
      * @param PeerCleanup $owner Master responsible for reclaiming surrendered blocks
      * @param int $indexedBytes Portion shared from a prepared index before admission
+     * @param ?int $packedWindowBytes Resend window bytes already charged by the packer, or null when uncharged
      */
-    public function __construct(private PeerPayloadSpan $root, private PeerCleanup $owner, private int $indexedBytes = 0)
-    {
+    public function __construct(
+        private PeerPayloadSpan $root,
+        private PeerCleanup $owner,
+        private int $indexedBytes = 0,
+        private ?int $packedWindowBytes = null,
+    ) {
         $this->frames = $root->frames;
         $this->bytes = $root->bytes;
     }
@@ -65,7 +70,7 @@ final readonly class PeerPayloadSnapshot
      */
     public function sendTo(PeerSession $session, ?Closure $reserve = null): void
     {
-        $session->sendSpan($this->root, $reserve, $this->owner, $this->indexedBytes);
+        $session->sendSpan($this->root, $reserve, $this->owner, $this->indexedBytes, packedWindowBytes: $this->packedWindowBytes);
     }
 
     /** Surrender the reader's ownership when its last alias leaves. */

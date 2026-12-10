@@ -756,6 +756,107 @@ final class DaemonManagerPeerSignalOutcomeTest extends TestCase
         }
     }
 
+    public function testAgentSignalHoldLimitFromEnvAppliesToDispatcherAndWorkerServer(): void
+    {
+        $previousEnv = Hilos::$env;
+        $previousRouter = Hilos::$sr;
+        putenv(EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT->name . '=3');
+        Hilos::$env = new class extends EnvAccessor {
+            public function effectiveValueFor(string $key): mixed
+            {
+                return $key === EnvConstants::DAEMON_LOG_FILE->name
+                    ? sys_get_temp_dir() . '/daemon.log' : parent::effectiveValueFor($key);
+            }
+        };
+
+        $dispatcherSockets = [];
+        $fallbackSockets = [];
+        $dispatcherClient = null;
+        $fallbackClient = null;
+        try {
+            $roster = new SilentWorkerRoster();
+            $workers = new SilentWorkerServer('localhost', 0, 'worker.php', '.', $roster);
+            $master = new SilentWorkerDeliveryMaster($roster, null, $workers);
+            self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $dispatcherSockets));
+            socket_set_nonblock($dispatcherSockets[0]);
+            socket_set_nonblock($dispatcherSockets[1]);
+            $dispatcherClient = new SilentWorkerClient($dispatcherSockets[0], $roster, $workers);
+            $workers->acceptWorker($dispatcherClient);
+            socket_write($dispatcherSockets[1], $workers->launchChild(false)->registration->toJson() . "\n");
+            $this->network->within('b', $dispatcherClient->read(...));
+            self::assertTrue($dispatcherClient->isRegistered());
+
+            $this->network->within('b', static fn () => Hilos::$cluster->registerAgentSignalSink($master));
+            $this->request(40, dispatch: false);
+            $this->request(41, dispatch: false);
+            $this->request(42, dispatch: false);
+            $this->network->within('b', $master->dispatch(...));
+            self::assertSame([], $this->outcomes());
+            self::assertTrue($master->agentSignalHolds()->isFull('hosted'));
+
+            $this->request(43, dispatch: false);
+            $this->network->within('b', $master->dispatch(...));
+            self::assertEquals(
+                [new PeerRequestOutcomeDTO(43, DeliveryOutcome::Refused, DeliveryRefusalReason::HoldFull)],
+                $this->outcomes(),
+            );
+
+            $fallbackRoster = new SilentWorkerRoster();
+            $fallbackWorkers = new SilentWorkerServer('localhost', 0, 'worker.php', '.', $fallbackRoster);
+            $refusals = [];
+            $fallbackWorkers->setAgentSignalOutcomeSink(static function (
+                DeliveryOutcome $outcome,
+                ?DeliveryRefusal $refusal,
+            ) use (&$refusals): void {
+                $refusals[] = [$outcome, $refusal?->reason];
+            });
+            self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $fallbackSockets));
+            socket_set_nonblock($fallbackSockets[0]);
+            socket_set_nonblock($fallbackSockets[1]);
+            $fallbackClient = new SilentWorkerClient($fallbackSockets[0], $fallbackRoster, $fallbackWorkers);
+            $fallbackWorkers->acceptWorker($fallbackClient);
+            socket_write($fallbackSockets[1], $fallbackWorkers->launchChild(false)->registration->toJson() . "\n");
+            $this->network->within('b', $fallbackClient->read(...));
+            self::assertTrue($fallbackClient->isRegistered());
+            $this->network->within('b', static fn () => $fallbackWorkers->requestStart('hosted'));
+            socket_write($fallbackSockets[1], new WorkerAgentStartedDTO('hosted', 'hosted')->toJson() . "\n");
+            $this->network->within('b', $fallbackClient->read(...));
+            self::assertTrue($fallbackRoster->isAgentStarted('hosted'));
+
+            $signal = new SignalDTO(
+                new SignalSource(SignalSource::AGENT),
+                new SignalType(SignalTypeConstants::AGENT_SIGNAL),
+                new SignalName('fallback-limit'),
+                new AgentSignalData(new SignalData(['text' => 'hello'])),
+            );
+            $this->network->within('b', static function () use ($fallbackWorkers, $signal): void {
+                for ($slot = 0; $slot < 3; ++$slot) {
+                    $fallbackWorkers->sendSignalToAgent('hosted', null, new DaemonAgentMessageDTO('hosted', $signal));
+                }
+            });
+            self::assertSame([], $refusals);
+
+            $this->network->within('b', static fn () => $fallbackWorkers->sendSignalToAgent(
+                'hosted',
+                null,
+                new DaemonAgentMessageDTO('hosted', $signal),
+            ));
+            self::assertSame([[DeliveryOutcome::Refused, DeliveryRefusalReason::HoldFull]], $refusals);
+        } finally {
+            $this->network->within('b', fn () => Hilos::$cluster->registerAgentSignalSink($this->master));
+            $dispatcherClient?->close();
+            $fallbackClient?->close();
+            if (isset($dispatcherSockets[1])) {
+                socket_close($dispatcherSockets[1]);
+            }
+            if (isset($fallbackSockets[1])) {
+                socket_close($fallbackSockets[1]);
+            }
+            Hilos::$sr = $previousRouter;
+            Hilos::$env = $previousEnv;
+        }
+    }
+
     public function testHeldLocalDeliveryEndsWhenPlacementNamesAnotherNode(): void
     {
         $this->request(35);

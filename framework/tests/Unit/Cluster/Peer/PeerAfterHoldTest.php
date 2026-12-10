@@ -4,13 +4,21 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
+use Hilos\Cluster\ClusterCommandConstants;
+use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
+use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
 use Hilos\Cluster\Peer\Request\PeerRequestReply;
 use Hilos\Cluster\Peer\Request\PeerSignalDeadlines;
 use Hilos\Cluster\Peer\Session\PeerAfterHold;
 use Hilos\Cluster\Peer\Session\PeerAfterHoldFrame;
+use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Socket\DeliveryOutcome;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -200,6 +208,39 @@ final class PeerAfterHoldTest extends TestCase
         $this->work->advance();
         self::assertSame([], array_filter($frames, static fn (WeakReference $frame): bool => $frame->get() !== null));
         self::assertFalse($this->work->hasPending());
+    }
+
+    public function testIncomingAfterHoldLimitFromEnvEndsItsExactGeneration(): void
+    {
+        $limit = 4096;
+        putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=' . $limit);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('b');
+            $held = Closure::bind(fn (): PeerNodeSession => $this->sessions['a'], $server, PeerServer::class)();
+            $dispatch = static fn () => self::fail('Neither held frame can dispatch without RT progress');
+
+            $held->acceptIncoming(new PeerAfterHoldFrame($limit, 1, ['agent:reader' => true], $dispatch));
+            self::assertNull($held->session->endReason());
+
+            $received = $held->session->receivedThrough();
+            $status = PeerAgentStatusDTO::started('reader', null, 1);
+            $outcome = new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status);
+            self::assertTrue($network->within('a', static fn () => $network->server('a')->sendToNode('b', $outcome)));
+            $network->run();
+
+            self::assertSame(PeerSessionEndReason::AfterHoldFull, $held->session->endReason());
+            self::assertSame($received, $held->session->receivedThrough(), 'An unadmitted frame earns no receipt');
+            self::assertNull($server->sessionClaimFor('a'));
+            $ended = $server->inspectPeerSessions()[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS];
+            self::assertSame(PeerSessionEndReason::AfterHoldFull->value, $ended[0][ClusterCommandConstants::FIELD_SESSION_END_REASON]);
+        } finally {
+            $network->close();
+        }
     }
 
     private function hold(int $limit = PeerAfterHold::LIMIT_BYTES): PeerAfterHold

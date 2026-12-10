@@ -83,6 +83,7 @@ use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\SqlIndexType;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Runtime\State\Collection\RtStates;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
@@ -99,9 +100,17 @@ use RuntimeException;
  */
 final class TopologyValidatorTest extends TestCase
 {
+    private ?EnvAccessor $previousEnv = null;
+
+    protected function setUp(): void
+    {
+        parent::setUp();
+        $this->previousEnv = HilosFacade::$env;
+    }
+
     protected function tearDown(): void
     {
-        HilosFacade::$env = null;
+        HilosFacade::$env = $this->previousEnv;
         HilosFacade::$db = null;
         HilosFacade::$setting = null;
         HilosFacade::$rt = null;

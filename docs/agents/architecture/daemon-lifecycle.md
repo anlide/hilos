@@ -34,7 +34,34 @@ is the daemon's own check of required names, in step 1, after the prelude.
    `docker.php` is the watchdog and runs `daemon.php` as its child, so the containerized
    start passes through here anyway, and the worker comes up under a daemon that already
    answered.
-2. `LogRootOwnershipGuard::claimLogRoot()` claims this daemon as the owner of the log
+2. `NodeMemoryCeilingsStartupGuard::assertConsistent()` validates the node's
+   per-node memory ceilings right after `NodeName::fromEnv()` and **ahead of**
+   `LogRootOwnershipGuard::claimLogRoot()` and `Logger::setLogFile()`. It always
+   reads the three non-cluster keys (`SOCKET_JSON_FRAME_MAX_BYTES`,
+   `WEBSOCKET_WRITE_BUFFER_MAX_BYTES`, `AGENT_SIGNAL_HOLD_MAX_PER_AGENT`) so
+   their catalog bounds (`>= 1`, integer) fail at startup rather than on the
+   first connection, and requires
+   `SOCKET_JSON_FRAME_MAX_BYTES >= SocketConstants::MAX_AGENT_SIGNAL_BYTES`
+   (4 MiB). On a standalone node (`CLUSTER_ENABLED=false`) the three cluster
+   ceiling keys are neither read nor checked. In cluster mode
+   (`CLUSTER_ENABLED=true`) it also reads `CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES`,
+   `CLUSTER_SESSION_RESEND_WINDOW_BYTES`, and
+   `CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES` and checks four cluster ratios:
+   `CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES >= SocketConstants::MAX_AGENT_SIGNAL_BYTES`,
+   `CLUSTER_SESSION_RESEND_WINDOW_BYTES >= 16 * SocketConstants::MAX_AGENT_SIGNAL_BYTES`
+   (64 MiB),
+   `SOCKET_JSON_FRAME_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES + CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES`,
+   and
+   `CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES`.
+   Every violated ratio is collected into one `EnvInvalidValueException` naming
+   the participating keys and read values. The guard checks only this node's own
+   values (there is no cross-node check). Because it stands before
+   `Logger::setLogFile()`, a refusal lands on stdout/stderr (`docker logs` or
+   the daemon's raw output pair quoted by the watchdog). Only
+   `DaemonApplication::run()` runs it: workers inherit the decision of an
+   already validated daemon, and the CLI skips it so an operator can repair
+   the environment.
+3. `LogRootOwnershipGuard::claimLogRoot()` claims this daemon as the owner of the log
    directory, or refuses the start when a marker already names another environment or
    node, or cannot be read. It runs after the required-environment check — `APP_ENV` and
    `DAEMON_LOG_FILE` are present — and **ahead of** `Logger::setLogFile()`. A refusal
@@ -51,7 +78,7 @@ is the daemon's own check of required names, in step 1, after the prelude.
    its reader is the author of a migration, and the refusal belongs in the daemon log
    where that author will look for it. Here the reader is the operator of the stand.
    The worker inherits the decision, and the CLI is where a stand is repaired.
-3. `FrameworkExtensionGuard::assertMountedExtensionsWhole()` refuses the start of a node
+4. `FrameworkExtensionGuard::assertMountedExtensionsWhole()` refuses the start of a node
    whose chain of subclasses under a framework key is not whole, did not keep the base's
    declaration, carries a column with two verdicts or a new one with none — in any project,
    backup or not — or whose table is mounted by two chains; a framework key written over past the
@@ -60,7 +87,7 @@ is the daemon's own check of required names, in step 1, after the prelude.
    over a half-extended chain they would judge the framework's class in the project's
    place and say nothing. Only the daemon carries it; the worker inherits the decision and
    the CLI is where a chain is repaired ([../orm/inheritance.md](../orm/inheritance.md)).
-4. `SetOwnershipGuard::assertMountedSetsDeclared()` refuses the start of a node whose
+5. `SetOwnershipGuard::assertMountedSetsDeclared()` refuses the start of a node whose
    mounted tables do not declare whose set their rows belong to. It reads class constants
    only and stands right after the framework-extension guard and before the three others,
    so the cheap wiring questions are answered first. Right after it,
@@ -69,16 +96,16 @@ is the daemon's own check of required names, in step 1, after the prelude.
    no exemption names, or whose project directory names a collection it does not mount;
    it reads constants and the mounted map only
    ([account-operations.md](account-operations.md#erasure)).
-5. `SessionStageStartupGuard::assertRosterCarriesSessions()` refuses the start of a node
+6. `SessionStageStartupGuard::assertRosterCarriesSessions()` refuses the start of a node
    whose browser connections roster stands on the presence stage instead of carrying
    session tokens. It reads only the in-memory map of mounted runtime collections and
    stands between the constant-only set-ownership guard and the live-schema query.
-6. `DatabaseGuaranteeStartupGuard::assertDeclared()` refuses the start of a node whose
+7. `DatabaseGuaranteeStartupGuard::assertDeclared()` refuses the start of a node whose
    project facade does not state both `DatabaseGuarantee` cases in `DATABASE_GUARANTEES`
    (HIL-1206), naming every missing one with what it obliges. It reads the facade's
    constant only — no query — and stands ahead of the first guard that asks the live
    schema ([../app-topology.md](../app-topology.md), *Database Guarantees*).
-7. `AnonymizationStartupGuard::assertLiveSchemaClassified()` refuses the start of a node
+8. `AnonymizationStartupGuard::assertLiveSchemaClassified()` refuses the start of a node
    whose live schema is not classified for anonymization. Only a project declaring
    `HilosFeature::BACKUP` is asked at all — such a node keeps copies of a database it
    promises to be able to anonymize, and the promise is only as good as the verdict on the
@@ -89,12 +116,12 @@ is the daemon's own check of required names, in step 1, after the prelude.
    seen by no peer; and after `Logger::setLogFile()`, so the refusal lands in the daemon
    log where that author will look for it. In a container it therefore speaks on the very
    start whose migrations opened the gap — `docker.php` applies them before this runs.
-8. `DaemonManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManagerDaemon`
-9. `daemon.php` registers servers: `HttpServer`, `WorkerServer`, `WebSocketServer` (optionally `FrontendHtmlServer`);
+9. `DaemonManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManagerDaemon`
+10. `daemon.php` registers servers: `HttpServer`, `WorkerServer`, `WebSocketServer` (optionally `FrontendHtmlServer`);
    in cluster mode `PeerModule` reads the database marker, the marker of every cluster
    directory and the admin view mode variable before the peer port opens
    (*The database both ends read* below)
-10. The end of `DaemonManager::boot()` decides the admin view mode of the node
+11. The end of `DaemonManager::boot()` decides the admin view mode of the node
    (`AdminViewModeStartup`, HIL-1249) and writes it into the node-local runtime row
    `hilosAdminViewModeRuntime` — before the first socket is bound and the first worker
    started, so the snapshot every worker is handed when it comes up already carries the
@@ -103,8 +130,8 @@ is the daemon's own check of required names, in step 1, after the prelude.
    the database: a one-time bootstrap read, which the master is allowed before its loop.
    It never refuses the start: a latch it cannot read keeps the mode off with an ERROR
    ([admin-view-mode.md](admin-view-mode.md), *The Switch And Its Prod Latch*).
-11. `daemon->run()` → creates `EventLoop`, sets up error/signal handlers, enters main loop
-12. WebSocket opens on every cluster master and never on a slave; the leader waits for required startup agents, while follower masters wait for the leader's open-WebSocket heartbeat (see below)
+12. `daemon->run()` → creates `EventLoop`, sets up error/signal handlers, enters main loop
+13. WebSocket opens on every cluster master and never on a slave; the leader waits for required startup agents, while follower masters wait for the leader's open-WebSocket heartbeat (see below)
 
 ## Container watchdog and crash recovery (HIL-450)
 

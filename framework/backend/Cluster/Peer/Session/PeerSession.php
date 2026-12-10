@@ -26,11 +26,8 @@ use WeakReference;
  */
 final class PeerSession
 {
-    /** Maximum payload bytes admitted for transmission and replay until acknowledged. */
+    /** Default resend window in bytes; the per-node ceiling comes from CLUSTER_SESSION_RESEND_WINDOW_BYTES. */
     public const int RESEND_LIMIT_BYTES = 64 * 1024 * 1024;
-
-    /** Waiting payloads may occupy at most one additional resend window. */
-    private const int WAITING_LIMIT_BYTES = self::RESEND_LIMIT_BYTES;
 
     /** @var ?Closure(PeerSessionEnvelope): void Writer of the currently attached connection */
     private ?Closure $write = null;
@@ -164,7 +161,7 @@ final class PeerSession
         if ($this->retired || $this->endReason !== null || $this->overflowing) {
             return false;
         }
-        return $bytes <= min(self::WAITING_LIMIT_BYTES, $this->resendLimitBytes) - $this->waitingBytes
+        return $bytes <= $this->resendLimitBytes - $this->waitingBytes
             || ($this->admittedThrough === $this->lastSequence && $bytes <= $this->resendLimitBytes - $this->resendBytes);
     }
 
@@ -203,18 +200,25 @@ final class PeerSession
      * @param array<string, int> $groups Local order keys and their latest zero-based payload offsets
      * @param ?Closure(int, PeerSendAdmission): void $committed Records the first position and disposition without invoking ports
      * @param ?Closure(Throwable, bool): void $offerFailed Handles an admission notification failure before session-end callbacks run
+     * @param ?int $packedWindowBytes Resend window bytes already charged by the packer, or null when uncharged
      * @return PeerSendAdmission Disposition of the last payload in this turn
      * @throws LogicException If the session already ended
      * @throws InvalidArgumentException If an admitted position cannot form an envelope
      */
     public function sendSpan(
-        PeerPayloadSpan $span, ?Closure $reserve = null, ?PeerCleanup $packedBy = null, int $indexedBytes = 0, array $groups = [],
-        ?Closure $committed = null, ?Closure $offerFailed = null,
+        PeerPayloadSpan $span,
+        ?Closure $reserve = null,
+        ?PeerCleanup $packedBy = null,
+        int $indexedBytes = 0,
+        array $groups = [],
+        ?Closure $committed = null,
+        ?Closure $offerFailed = null,
+        ?int $packedWindowBytes = null,
     ): PeerSendAdmission {
         if ($this->retired || $this->endReason !== null || $this->overflowing) {
             throw new LogicException('Cannot send a payload after the peer session ended');
         }
-        if ($packedBy !== $this->cleanup || $this->resendLimitBytes !== self::RESEND_LIMIT_BYTES) {
+        if ($packedBy !== $this->cleanup || $packedWindowBytes !== $this->resendLimitBytes) {
             $this->cleanup->reuse($span->bytes, $this->resendLimitBytes);
         } elseif ($indexedBytes > 0) {
             $this->cleanup->reuse($indexedBytes, $this->resendLimitBytes);
@@ -222,7 +226,7 @@ final class PeerSession
         $first = $this->lastSequence + 1;
         $fit = $this->admittedThrough === $this->lastSequence ? $span->fitting($this->resendLimitBytes - $this->resendBytes) : 0;
         $admitted = $span->prefixBytes($fit);
-        $capacity = min(self::WAITING_LIMIT_BYTES, $this->resendLimitBytes) - $this->waitingBytes + $admitted;
+        $capacity = $this->resendLimitBytes - $this->waitingBytes + $admitted;
         $overflow = $span->bytes > $capacity;
         $admission = PeerSendAdmission::Accepted;
         if ($overflow) {

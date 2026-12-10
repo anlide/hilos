@@ -30,6 +30,7 @@ use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\SignalName;
 use Hilos\Socket\WebSocket\DTO\WebSocketFrameBinarySignalDTO;
 use Hilos\Cluster\Exception\PeerTransportException;
+use Hilos\Constants\EnvConstants;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Files\Upload\DTO\UploadMemoryReservationData;
 use Hilos\Files\Upload\UploadFrame;
@@ -893,7 +894,7 @@ final class PeerUploadMemoryTransportTest extends TestCase
             $this->links['A']->write();
             self::assertTrue($this->links['A']->hasPendingWrite());
             self::assertSame(5, $this->used('A'));
-            $cap = new ReflectionClass(PeerLink::class)->getConstant('MAX_WRITE_BUFFER_BYTES');
+            $cap = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
             $this->links['A']->sendFrame(new PeerPingDTO(str_repeat('x', $cap)));
             $this->links['A']->write();
             self::assertTrue($this->links['A']->shouldClose());

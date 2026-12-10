@@ -332,6 +332,9 @@ abstract class WorkerServer extends AbstractServer implements
     /** @var int Maximum number of regular workers */
     private int $maxRegular;
 
+    /** @var int Maximum held obligations and unwritten IPC slots per addressed agent */
+    private int $maxHeldSignalsPerAgent = AgentSignalHolds::MAX_HELD_PER_AGENT;
+
     /** @var AgentManagerDaemon Agent manager daemon instance */
     private AgentManagerDaemon $agentManager;
 
@@ -566,6 +569,7 @@ abstract class WorkerServer extends AbstractServer implements
         $this->minRegular = Hilos::$env[EnvConstants::WORKER_MIN_REGULAR]->int();
         $this->minMonopolistic = Hilos::$env[EnvConstants::WORKER_MIN_MONOPOLISTIC]->int();
         $this->maxRegular = Hilos::$env[EnvConstants::WORKER_MAX_REGULAR]->int();
+        $this->maxHeldSignalsPerAgent = Hilos::$env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
 
         // Ensure log directory exists at startup to avoid repeated is_dir() checks
         $this->ensureLogDirectory();
@@ -4282,7 +4286,7 @@ abstract class WorkerServer extends AbstractServer implements
         $signal = $messageDto->signal;
         if (SignalDelivery::usesAgentOrder($signal) && $messageDto->uploadReceiptId === null
             && $workerClient->isRegistered() && $this->agentManager->isAgentStarted($agentId)) {
-            $holds = $this->agentSignalHolds ??= new AgentSignalHolds();
+            $holds = $this->agentSignalHolds();
             if ($messageDto->holdSlot === null && $holds->isFull($agentId)) {
                 $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::HoldFull);
                 return;
@@ -4359,7 +4363,7 @@ abstract class WorkerServer extends AbstractServer implements
         $refuse = $this->undeliveredActionFactory?->__invoke($signal);
         $slot = $messageDto->holdSlot;
         if ($slot === null) {
-            $holds = $this->agentSignalHolds ??= new AgentSignalHolds();
+            $holds = $this->agentSignalHolds();
             if ($holds->isFull($agentId)) {
                 $this->reportAgentSignalRefusal($messageDto, DeliveryRefusalReason::HoldFull);
                 return;
@@ -4775,7 +4779,7 @@ abstract class WorkerServer extends AbstractServer implements
             deliveryId: $boundChannel === null ? ++$this->agentDeliverySequence : null,
             deadlineAtMs: $boundChannel === null ? $this->agentSignalTimeMs() + self::AGENT_DELIVERY_TIMEOUT_MS : null,
             senderAgentId: $original->senderAgentId,
-            holdSlot: $original->holdSlot ?? ($this->agentSignalHolds ??= new AgentSignalHolds())->reserveSlot($original->agentId),
+            holdSlot: $original->holdSlot ?? $this->agentSignalHolds()->reserveSlot($original->agentId),
             peerReply: $original->peerReply, localSend: $original->localSend, addressPosition: $position, boundChannel: $boundChannel,
         );
         $original->holdSlot?->retain();
@@ -4783,6 +4787,12 @@ abstract class WorkerServer extends AbstractServer implements
             $boundChannel->boundSignals[$position] = $message;
         }
         return $message;
+    }
+
+    /** @return AgentSignalHolds Fallback hold owner when no master dispatcher wired one */
+    private function agentSignalHolds(): AgentSignalHolds
+    {
+        return $this->agentSignalHolds ??= new AgentSignalHolds(maxHeldPerAgent: $this->maxHeldSignalsPerAgent);
     }
 
     /**

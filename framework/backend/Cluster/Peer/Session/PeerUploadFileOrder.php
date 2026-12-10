@@ -26,9 +26,14 @@ final class PeerUploadFileOrder
     private int $waitingBytes = 0;
     private bool $closed = false;
 
-    /** @param PeerCleanup $cleanup Master's shared allowance for ready and abandoned queues */
-    public function __construct(private readonly PeerCleanup $cleanup)
-    {
+    /**
+     * @param PeerCleanup $cleanup Master's shared allowance for ready and abandoned queues
+     * @param int $limitBytes Maximum waiting bytes shared by this direction's deferred actions
+     */
+    public function __construct(
+        private readonly PeerCleanup $cleanup,
+        private readonly int $limitBytes = PeerSession::RESEND_LIMIT_BYTES,
+    ) {
     }
 
     /**
@@ -53,7 +58,7 @@ final class PeerUploadFileOrder
      */
     public function holdBytes(int $bytes): bool
     {
-        if ($this->closed || $bytes > PeerSession::RESEND_LIMIT_BYTES - $this->waitingBytes) {
+        if ($this->closed || $bytes > $this->limitBytes - $this->waitingBytes) {
             return false;
         }
         $this->waitingBytes += $bytes;

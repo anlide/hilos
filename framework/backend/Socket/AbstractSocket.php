@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Socket;
 
+use Hilos\Constants\EnvConstants;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
 use Hilos\Socket\Exception\Base\AccessDeniedException;
 use Hilos\Socket\Exception\Base\AddressFamilyNotSupportedException;
 use Hilos\Socket\Exception\Base\AddressInUseException;
@@ -47,9 +50,6 @@ use Throwable;
  */
 abstract class AbstractSocket
 {
-    /** @var resource|object|null Socket resource (client socket for clients, server socket for servers) */
-    protected $socket = null;
-
     /** Socket error code constants (Linux/Unix codes) */
     protected const int ERR_NO_ERROR            = 0;    // No error
     protected const int ERR_PERM                = 1;    // EPERM
@@ -97,6 +97,12 @@ abstract class AbstractSocket
     protected const int WSA_TIMEDOUT        = 10060;   // WSAETIMEDOUT
     protected const int WSA_CONN_REFUSED    = 10061;   // WSAECONNREFUSED
     protected const int WSA_HOST_UNREACH    = 10065;   // WSAEHOSTUNREACH
+
+    /** @var resource|object|null Socket resource (client socket for clients, server socket for servers) */
+    protected $socket = null;
+
+    /** Per-socket unread JSON frame byte ceiling, read once from env on first parse. */
+    private ?int $jsonFrameMaxBytes = null;
 
     /**
      * Handle socket error (unified method for all socket operations)
@@ -330,6 +336,7 @@ abstract class AbstractSocket
      * @param string $readBuffer Read buffer (will be modified to remove extracted message)
      * @return ?string Complete JSON message or null if incomplete
      * @throws SocketException If buffer size or JSON depth exceeds limits
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
      */
     protected function extractCompleteJsonMessage(string &$readBuffer): ?string
     {
@@ -348,11 +355,13 @@ abstract class AbstractSocket
      * @param int $queuedBytes Later chunks held by the same reader
      * @return bool Whether the current frame can be consumed
      * @throws MessageTooLongException When the framing limits require closing this socket
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
      */
     protected function hasCompleteJsonMessage(string $buffer, JsonFrameCursor $cursor, int $queuedBytes = 0): bool
     {
+        $maxUnreadBytes = $this->jsonFrameMaxBytes ??= Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
         try {
-            return $cursor->complete($buffer, $queuedBytes);
+            return $cursor->complete($buffer, $queuedBytes, $maxUnreadBytes);
         } catch (MessageTooLongException $failure) {
             $this->markShouldClose();
             throw $failure;

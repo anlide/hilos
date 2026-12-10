@@ -466,6 +466,84 @@ final class PeerSessionWaitTest extends TestCase
         self::assertSame($pageOutcome ? ['b'] : [], $unwritten);
     }
 
+    public function testResendWindowCeilingFromEnvGovernsSessionAndUploadFileOrder(): void
+    {
+        $window = 16384;
+        putenv(EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name . '=' . $window);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('a');
+            $held = Closure::bind(fn (): PeerNodeSession => $this->sessions['b'], $server, PeerServer::class)();
+            $pipe->cut();
+            $network->run();
+
+            foreach ([$held->sentUploadFiles, $held->receivedUploadFiles] as $order) {
+                self::assertTrue($order->holdBytes($window));
+                self::assertFalse($order->holdBytes(1));
+                $order->releaseBytes($window);
+            }
+
+            $before = $held->session->counters()->sent;
+            $full = $this->fact('env-full', str_repeat('x', $window - strlen($this->fact('env-full', '')->toJson())));
+            self::assertSame($window, strlen($full->toJson()));
+            self::assertTrue($server->sendToNode('b', $full));
+            self::assertSame(
+                [$window, 0],
+                Closure::bind(fn (): array => [$this->resendBytes, $this->waitingBytes], $held->session, PeerSession::class)(),
+            );
+            self::assertTrue($held->session->canRetainPayload($window));
+            self::assertFalse($held->session->canRetainPayload($window + 1));
+
+            self::assertTrue($server->sendToNode('b', $full));
+            self::assertNull($held->session->endReason());
+            self::assertSame(
+                [$window, $window],
+                Closure::bind(fn (): array => [$this->resendBytes, $this->waitingBytes], $held->session, PeerSession::class)(),
+            );
+            self::assertFalse($held->session->canRetainPayload(1));
+            self::assertSame($before + 2, $held->session->counters()->sent);
+
+            $overflow = PeerPayloadSpan::single('x', PeerDbSyncDTO::MESSAGE_TYPE);
+            self::assertSame(PeerSendAdmission::RetainedOnOverflow, $held->session->sendSpan($overflow));
+            self::assertSame(PeerSessionEndReason::ResendBufferFull, $held->session->endReason());
+            self::assertSame($before + 3, $held->session->counters()->sent);
+        } finally {
+            $network->close();
+        }
+    }
+
+    public function testWaitingWindowFromEnvExceedsDefaultLimitWithoutAllocating(): void
+    {
+        $window = PeerSession::RESEND_LIMIT_BYTES + 1024;
+        putenv(EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name . '=' . $window);
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('a');
+            $network->addNode('b');
+            $pipe = $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('a');
+            $held = Closure::bind(fn (): PeerNodeSession => $this->sessions['b'], $server, PeerServer::class)();
+            $pipe->cut();
+            $network->run();
+
+            // Occupy part of the resend window so canRetainPayload($window) must succeed through the waiting window alone.
+            self::assertTrue($server->sendToNode('b', $this->fact('small')));
+            self::assertTrue($held->session->canRetainPayload($window));
+            self::assertFalse($held->session->canRetainPayload($window + 1));
+
+            self::assertTrue($held->sentUploadFiles->holdBytes($window));
+            self::assertFalse($held->sentUploadFiles->holdBytes(1));
+            $held->sentUploadFiles->releaseBytes($window);
+        } finally {
+            $network->close();
+        }
+    }
+
     /** @param bool $restart Whether the new writer belongs to a fresh generation */
     #[TestWith([false])]
     #[TestWith([true])]

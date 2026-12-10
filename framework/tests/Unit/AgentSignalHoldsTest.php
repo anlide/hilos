@@ -14,6 +14,7 @@ use Hilos\Core\Daemon\ParkedAgentSignal;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\SignalDispatchPhase;
+use Hilos\Core\Exception\LogicException;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -435,6 +436,37 @@ final class AgentSignalHoldsTest extends TestCase
         self::assertTrue($holds->isFull('owner'));
         $holds->settle($replacement->id);
         self::assertFalse($holds->isFull('owner'));
+    }
+
+    public function testCustomMaxHeldPerAgentConstructorLimitIsEnforced(): void
+    {
+        $holds = new AgentSignalHolds(maxHeldPerAgent: 3);
+        $first = $this->hold($holds, 'first');
+        self::assertFalse($holds->isFull('owner'));
+        $this->hold($holds, 'second');
+        self::assertFalse($holds->isFull('owner'));
+        $page = $this->pageHold($holds, 'socket', 'room');
+        self::assertTrue($holds->isFull('owner'));
+        self::assertFalse($holds->isFull('other'));
+
+        try {
+            $this->hold($holds, 'fourth');
+            self::fail('Adding past maxHeldPerAgent must throw LogicException');
+        } catch (LogicException $failure) {
+            self::assertSame('Agent signal hold is full for owner', $failure->getMessage());
+        }
+
+        $cleanup = $holds->cancelConnection('socket', 'room');
+        self::assertFalse($holds->isFull('owner'));
+        $replacement = $this->pageHold($holds, 'socket', 'room');
+        self::assertTrue($holds->isFull('owner'));
+        iterator_to_array($cleanup);
+        self::assertNull($holds->get($page->id));
+        self::assertTrue($holds->isFull('owner'));
+
+        $holds->settle($first->id);
+        self::assertFalse($holds->isFull('owner'));
+        $holds->settle($replacement->id);
     }
 
     public function testASuspendedScalarIndexSkipsDeletedMembersWithoutCapturingFutureAdmissions(): void

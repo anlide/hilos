@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
 use Hilos\Constants\SignalTypeConstants;
@@ -32,6 +33,7 @@ use Hilos\Socket\WebSocket\Exception\InvalidFrameException;
 use Hilos\Socket\WebSocket\Exception\ReservedOpcodeException;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLiveness;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessConfig;
+use Hilos\Utils\Logger;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\MockObject\MockObject;
 use PHPUnit\Framework\TestCase;
@@ -343,6 +345,45 @@ final class WebSocketClientInboundLimitTest extends TestCase
 
         self::assertTrue($client->shouldClose());
         self::assertSame("\x81\x05first\x81\x06second" . self::CLOSE_FRAME, $written);
+    }
+
+    public function testOutboundWriteBufferCapFromEnvKeepsExactLimitAndClosesOneByteAbove(): void
+    {
+        $previousEnv = Hilos::$env;
+        $logFile = tempnam(sys_get_temp_dir(), 'hilos-ws-cap-');
+        self::assertIsString($logFile);
+        try {
+            putenv(EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES->name . '=20');
+            Hilos::$env = new EnvAccessor();
+            Logger::setLogFile($logFile);
+
+            $transport = $this->createStub(SocketTransportInterface::class);
+            $transport->method('write')->willReturn(0);
+
+            $exact = new InboundLimitTestClient(new stdClass(), $transport);
+            $exact->establish();
+            $exact->sendFrameBinary(str_repeat('a', 18));
+            self::assertSame(20, strlen($exact->outboundBytes()));
+            self::assertFalse($exact->shouldClose());
+            self::assertTrue($exact->hasPendingWrite());
+            self::assertStringNotContainsString('Outbound buffer exceeded', (string)file_get_contents($logFile));
+
+            $over = new InboundLimitTestClient(new stdClass(), $transport);
+            $over->establish();
+            $over->sendFrameBinary(str_repeat('a', 19));
+            self::assertTrue($over->shouldClose());
+            self::assertFalse($over->hasPendingWrite());
+            self::assertStringContainsString(
+                'Outbound buffer exceeded 20 bytes; dropping the link to shed backpressure',
+                (string)file_get_contents($logFile),
+            );
+        } finally {
+            Logger::resetLogFile();
+            if (is_file($logFile)) {
+                unlink($logFile);
+            }
+            Hilos::$env = $previousEnv;
+        }
     }
 
     public function testCloseFollowsCappedOutputWithARetainedPrefix(): void

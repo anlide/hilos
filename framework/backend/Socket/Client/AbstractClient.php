@@ -522,6 +522,7 @@ abstract class AbstractClient extends AbstractSocket implements ClientInterface
      * @param int $processed Complete messages already handled in this portion
      * @return ?string Next message, or null when incomplete or deferred to the next portion
      * @throws SocketException When input exceeds the existing framing limits
+     * @throws EnvException When socket JSON frame limit env value is missing or invalid
      */
     protected function extractReadBufferJsonMessage(int $processed): ?string
     {

@@ -21,13 +21,14 @@ final class JsonFrameCursor
     /**
      * @param string $buffer Current contiguous input
      * @param int $queuedBytes Later unread chunks on the same stream
+     * @param int $maxUnreadBytes Maximum unread bytes allowed for this socket frame
      * @return bool Whether a full JSON value and its LF are present
      * @throws MessageTooLongException When unread bytes or JSON depth exceed the framing limit
      */
-    public function complete(string $buffer, int $queuedBytes = 0): bool
+    public function complete(string $buffer, int $queuedBytes, int $maxUnreadBytes): bool
     {
         $length = strlen($buffer);
-        if ($length - $this->consumed + $queuedBytes > SocketConstants::MAX_READ_BUFFER_SIZE) {
+        if ($length - $this->consumed + $queuedBytes > $maxUnreadBytes) {
             throw new MessageTooLongException();
         }
         while ($this->end === null && $this->scan < $length) {

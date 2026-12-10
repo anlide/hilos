@@ -4,8 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Constants;
 
-use Hilos\Cluster\Peer\PeerLink;
-use Hilos\Cluster\Peer\Session\PeerSession;
+use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 
 /**
  * SocketConstants - Socket-related constants.
@@ -14,12 +13,11 @@ use Hilos\Cluster\Peer\Session\PeerSession;
  */
 final class SocketConstants
 {
-    /** @var int Maximum read buffer size in bytes (1GB) */
-    public const int MAX_READ_BUFFER_SIZE = 1073741824;
-
     /**
-     * Maximum worker agent signal line in bytes, including LF. One sixteenth of {@see PeerSession::RESEND_LIMIT_BYTES}
-     * fits within a connection's {@see PeerLink::MAX_WRITE_BUFFER_BYTES}.
+     * Maximum worker agent signal line in bytes, including LF.
+     *
+     * Startup ratios between this contractual ceiling and per-node socket and cluster
+     * memory ceilings are enforced by {@see NodeMemoryCeilingsStartupGuard}.
      */
     public const int MAX_AGENT_SIGNAL_BYTES = 4_194_304;
 

@@ -149,6 +149,7 @@ final class PeerNodeSession
 
     /** @var array<string, stdClass> Exact hold periods reported by the stream */
     private array $rtRowHolds = [];
+
     /**
      * @param PeerServer $server Peer server of this node: the ports of the session's RT stream
      * @param string $nodeId Certified peer node
@@ -157,6 +158,8 @@ final class PeerNodeSession
      * @param Closure(self, PeerSessionEndReason, PeerSessionRemainder): void $ended Reports the session and its outstanding frames
      * @param PeerCleanup $cleanup Server-owned release queue
      * @param ?int $slot Monotone server roster slot, retained through writer changes
+     * @param int $resendLimitBytes Maximum resend window and waiting payload bytes for this session
+     * @param int $incomingHoldLimitBytes Maximum combined incoming after-hold bytes for this session
      */
     public function __construct(
         private readonly PeerServer $server,
@@ -166,13 +169,15 @@ final class PeerNodeSession
         Closure $ended,
         private readonly PeerCleanup $cleanup = new PeerCleanup(),
         public readonly ?int $slot = null,
+        int $resendLimitBytes = PeerSession::RESEND_LIMIT_BYTES,
+        private readonly int $incomingHoldLimitBytes = PeerAfterHold::LIMIT_BYTES,
     ) {
         $this->deferredReplies = new WeakMap();
         $this->uploadRefusals = new WeakMap();
         $this->actionRelayRefusals = new WeakMap();
         $this->actionRefusals = new WeakMap();
-        $this->sentUploadFiles = new PeerUploadFileOrder($cleanup);
-        $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup);
+        $this->sentUploadFiles = new PeerUploadFileOrder($cleanup, $resendLimitBytes);
+        $this->receivedUploadFiles = new PeerUploadFileOrder($cleanup, $resendLimitBytes);
         $this->rtSnapshotEnd = new PeerRtSnapshotEnd();
         $this->session = new PeerSession(
             null,
@@ -181,6 +186,7 @@ final class PeerNodeSession
                 $this->server->recordRtSnapshotEnd($this);
                 $ended($this, $reason, $leftover);
             },
+            resendLimitBytes: $resendLimitBytes,
             cleanup: $cleanup,
             onReceipt: $this->placementTopicProgress(...),
         );
@@ -963,6 +969,7 @@ final class PeerNodeSession
                 $session->get()?->session->end(PeerSessionEndReason::AfterHoldFull);
             },
             $this->rtSyncStream?->incomingCompletedThrough() ?? 0,
+            limitBytes: $this->incomingHoldLimitBytes,
         );
     }
 

@@ -24,6 +24,7 @@ use Hilos\Cluster\Placement\PlacementPause;
 use Hilos\Cluster\Placement\PlacementProofMap;
 use Hilos\Cluster\Placement\PlacementRecovery;
 use Hilos\Constants\AgentConstants;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
@@ -61,6 +62,7 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\View\Context\RtContext;
@@ -211,6 +213,9 @@ class SignalDispatcher
     /** Sole local payload owner for blocked, released and active one-agent obligations. */
     private ?AgentSignalHolds $agentSignalHolds = null;
 
+    /** Per-agent hold ceiling read once from env on dispatcher creation. */
+    private readonly int $maxHeldSignalsPerAgent;
+
     /** Exact native base used only by this attachment's timers. */
     private ?EventLoop $eventLoop = null;
 
@@ -223,6 +228,7 @@ class SignalDispatcher
         $this->placementSignalDeadlines = new WeakMap();
         $this->placementRefusals = new PlacementProofMap();
         $this->placementRefusalCleanup = new PeerCleanup();
+        $this->maxHeldSignalsPerAgent = self::resolveMaxHeldPerAgent();
     }
 
     /** @return ?SignalDispatchState Current progress without creating or rebinding it */
@@ -2910,7 +2916,7 @@ class SignalDispatcher
             }
             $this->rearmPlacementSignalTimer($hold->agentId, $unarmed, reportOrdinaryFailure: false);
             $this->signalDispatchWake?->markReady();
-        }, $this->settleEffectHold(...));
+        }, $this->settleEffectHold(...), $this->maxHeldSignalsPerAgent);
     }
 
     /** @return IdentitySignalIndex Scalar index over this master's original parked and ready arrays */
@@ -3672,5 +3678,29 @@ class SignalDispatcher
             $this->host->answerSignalAgentOutcome(null, $parked->signal, AgentDeliveryOutcome::AdmissionFailed, $parked->agentId, false);
         }
         return AgentDeliveryOutcome::Delivered;
+    }
+
+    /**
+     * Reads the per-agent hold ceiling once on dispatcher creation.
+     *
+     * Daemon startup validates this key in {@see NodeMemoryCeilingsStartupGuard};
+     * catching here preserves constructor and lifecycle sink contracts if a dispatcher
+     * is created outside daemon startup with an unreadable env value.
+     *
+     * @return int Maximum held obligations per addressed agent
+     */
+    private static function resolveMaxHeldPerAgent(): int
+    {
+        $env = Hilos::$env;
+        if ($env === null) {
+            return AgentSignalHolds::MAX_HELD_PER_AGENT;
+        }
+        try {
+            return $env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
+        } catch (EnvException $failure) {
+            Logger::error('Agent signal hold ceiling is unreadable; using default', ['error' => $failure->getMessage()]);
+
+            return AgentSignalHolds::MAX_HELD_PER_AGENT;
+        }
     }
 }

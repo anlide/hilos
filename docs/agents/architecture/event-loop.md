@@ -291,9 +291,10 @@ involved. Nothing this side writes counts, a ping it sent included.
   transport buffer past the delivery queue, as the pong is, so it leaves the
   queue, its window and any held subscription as they were.
 
-**Outbound cap: 8 MiB.** A socket whose browser stays alive but does not read is
-not caught by silence, because it keeps answering pings. `WebSocketClient` therefore
-caps what is queued to it at `MAX_WRITE_BUFFER_BYTES` (8 MiB), counted as the
+**Outbound cap (default 8 MiB).** A socket whose browser stays alive but does not
+read is not caught by silence, because it keeps answering pings. `WebSocketClient`
+therefore caps what is queued to it at `WEBSOCKET_WRITE_BUFFER_MAX_BYTES` (default
+8 MiB, per-node, read once when `WebSocketClient` is constructed), counted as the
 transport buffer plus `DeliveryQueue::getPendingBytes()`: what `drain()` would hand
 the socket for everything held now, a held subscription included, with batch
 wrappers, separators and frame headers. The queue keeps that count as it changes,
@@ -305,8 +306,9 @@ before the drain, because with the queue held or not yet due the transport buffe
 may be empty and `AbstractClient::write()` would return before its own check; after
 a frame is queued; and after a ping, a pong or a binary frame is appended. A socket
 already marked to close takes nothing more. An uncapped client (`0`, the default of
-an HTTP response) is never dropped here; the cluster peer link and the browser
-socket set a cap.
+an HTTP response) is never dropped here; the cluster peer link
+(`CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES`, default 8 MiB) and the browser socket set
+a cap.
 
 ## What blocks the loop
 
