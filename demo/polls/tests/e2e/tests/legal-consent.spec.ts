@@ -187,73 +187,70 @@ test('registers after reading consent and inspects personal agreements history',
   })
 })
 
-// FIXME(F-143, 2026-11-30): provider sign-up Continue was read once as disabled before it enabled · foreign · attempt 7 · HIL-2360
-test(
-  'returns from provider consent before accepting and signing in again',
-  { tag: '@quarantine:F-143' },
-  async ({ page }) => {
-    const email = uniqueEmail()
-    const account = await declareOAuthAccount('github', {
-      email,
-      name: 'Provider Newcomer',
-    })
+test('returns from provider consent before accepting and signing in again', async ({
+  page,
+}) => {
+  const email = uniqueEmail()
+  const account = await declareOAuthAccount('github', {
+    email,
+    name: 'Provider Newcomer',
+  })
 
-    await test.step('Back from provider consent creates nothing and the next sign-in asks again', async () => {
-      await gotoPage(expect, page, '/profile')
-      await expect(page.getByTestId('auth-surface')).toBeVisible()
+  await test.step('Back from provider consent creates nothing and the next sign-in asks again', async () => {
+    await gotoPage(expect, page, '/profile')
+    await expect(page.getByTestId('auth-surface')).toBeVisible()
 
-      const first = signInAs(page, account)
-      await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
-      await first
-      await expect(page.getByTestId('legal-consent')).toBeVisible()
-      await clickSubmit(expect, page.getByTestId('auth-restart'))
-      await expect(page.getByTestId('auth-identifier')).toBeVisible()
-      await expect(page.getByTestId('auth-identifier')).toHaveValue('')
-      await expect(page.getByTestId('auth-consent-provider')).toHaveCount(0)
+    const first = signInAs(page, account)
+    await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
+    await first
+    await expect(page.getByTestId('legal-consent')).toBeVisible()
+    await clickSubmit(expect, page.getByTestId('auth-restart'))
+    await expect(page.getByTestId('auth-identifier')).toBeVisible()
+    await expect(page.getByTestId('auth-identifier')).toHaveValue('')
+    await expect(page.getByTestId('auth-consent-provider')).toHaveCount(0)
 
-      const second = signInAs(page, account)
-      await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
-      await second
-      await expect(page.getByTestId('legal-consent')).toBeVisible()
-      await expect(page.getByTestId('auth-consent-provider')).toBeVisible()
-    })
+    const second = signInAs(page, account)
+    await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
+    await second
+    await expect(page.getByTestId('legal-consent')).toBeVisible()
+    await expect(page.getByTestId('auth-consent-provider')).toBeVisible()
+  })
 
-    await test.step('creates a new provider account only after consent and records both agreements', async () => {
-      const plaque = page.getByTestId('auth-consent-provider')
-      await expect(plaque).toHaveAttribute('data-provider', 'oauth:github')
-      await expect(plaque).toHaveText(email)
-      await expect(page.getByTestId('auth-consent-identifier')).toHaveCount(0)
+  await test.step('creates a new provider account only after consent and records both agreements', async () => {
+    const plaque = page.getByTestId('auth-consent-provider')
+    await expect(plaque).toHaveAttribute('data-provider', 'oauth:github')
+    await expect(plaque).toHaveText(email)
+    await expect(page.getByTestId('auth-consent-identifier')).toHaveCount(0)
 
-      await acceptTermsAsNewAccount(page)
-      await expect(page.getByTestId('profile-name')).toHaveText(account.login)
-      await gotoPage(expect, page, '/profile/agreements')
-      await expect(page.getByTestId('legal-agreement-state')).toHaveText([
-        /^\s*Revision of .+ · accepted .+\s*$/,
-        /^\s*Revision of .+ · accepted .+\s*$/,
-      ])
-      const terms = page.locator(
-        '[data-id="legal-agreement-row"][data-document="terms"]',
-      )
-      const privacy = page.locator(
-        '[data-id="legal-agreement-row"][data-document="privacy"]',
-      )
-      await expect(terms.getByTestId('legal-agreement-state')).toHaveText(
-        /^\s*Revision of 07\.10\.2026 · accepted /,
-      )
-      await expect(privacy.getByTestId('legal-agreement-state')).toHaveText(
-        /^\s*Revision of 09\.10\.2026 · accepted /,
-      )
+    await acceptTermsAsNewAccount(page)
+    await expect(page.getByTestId('profile-name')).toHaveText(account.login)
+    await gotoPage(expect, page, '/profile/agreements')
+    await expect(page.getByTestId('legal-agreement-state')).toHaveText([
+      /^\s*Revision of .+ · accepted .+\s*$/,
+      /^\s*Revision of .+ · accepted .+\s*$/,
+    ])
+    const terms = page.locator(
+      '[data-id="legal-agreement-row"][data-document="terms"]',
+    )
+    const privacy = page.locator(
+      '[data-id="legal-agreement-row"][data-document="privacy"]',
+    )
+    await expect(terms.getByTestId('legal-agreement-state')).toHaveText(
+      /^\s*Revision of 07\.10\.2026 · accepted /,
+    )
+    await expect(privacy.getByTestId('legal-agreement-state')).toHaveText(
+      /^\s*Revision of 09\.10\.2026 · accepted /,
+    )
 
-      await logout(expect, page)
-      await gotoPage(expect, page, '/profile')
-      const returning = signInAs(page, account)
-      await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
-      await returning
-      await expect(page.getByTestId('profile-name')).toHaveText(account.login)
-      await expect(page.getByTestId('legal-consent')).toHaveCount(0)
-    })
-  },
-)
+    await logout(expect, page)
+    await gotoPage(expect, page, '/profile')
+    const returning = signInAs(page, account)
+    await clickSubmit(expect, page.getByTestId('auth-icon-oauth-github'))
+    await returning
+    await expect(page.getByTestId('profile-name')).toHaveText(account.login)
+    await expect(page.getByTestId('legal-consent')).toHaveCount(0)
+  })
+})
 
 test('provider consent names GitHub when it reports no email', async ({
   page,
