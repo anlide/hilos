@@ -11,6 +11,7 @@ use Hilos\Auth\Code\DTO\AuthCodeSendSignalData;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldExpiredSignalData;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldReleaseSignalData;
 use Hilos\Auth\Library\DTO\OAuthLoginReadySignalData;
 use Hilos\Auth\OAuth\Agent\AbstractOAuthAgent;
@@ -153,6 +154,11 @@ final class AgentSignalPayloadGuardTest extends TestCase
                 PayloadGuardSessionsLibraryAgent::class,
                 HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_EXPIRED,
                 AuthRegistrationHoldExpiredSignalData::class,
+            ],
+            'HILOS_AUTH_REGISTRATION_HOLD_MOVED' => [
+                PayloadGuardSessionsLibraryAgent::class,
+                HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED,
+                AuthRegistrationHoldMovedSignalData::class,
             ],
             'HILOS_AUTH_CODE_MINT' => [
                 PayloadGuardUsersLibraryAgent::class,

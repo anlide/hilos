@@ -1401,6 +1401,79 @@ final class MainPageMagicLinkTest extends IntegrationTestCase
     }
 
     /**
+     * A link asked for a free address in one tab sends the tab on another address's code back (HIL-2560).
+     *
+     * The link holds the address it is asked for, and a session holds one registration: the
+     * code screen of the older address is closed under the tab still standing on it. That tab
+     * is told, under its own address; and a tab opening afterwards is not resumed anywhere,
+     * because the link has no code screen behind it.
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testALinkToAFreeAddressSendsTheCodeTabOfAnotherAddressBack(): void
+    {
+        $agent = $this->bootAgent();
+        $registered = $this->uniqueEmail();
+        $linked = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'link-moved-code-ak');
+        $this->openSession($agent, 'link-moved-link-ak', $token);
+
+        try {
+            $this->register($agent, 'link-moved-code-ak', $registered);
+            $this->drainConvergeSignals();
+
+            $this->requestLink($agent, 'link-moved-link-ak', $linked);
+            $converged = $this->drainConvergeSignals();
+
+            $this->assertArrayHasKey('link-moved-code-ak', $converged, 'The tab on the older code screen is told');
+            $this->assertSame($registered, $converged['link-moved-code-ak']->identifier);
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $converged['link-moved-code-ak']->step);
+            $this->assertSame(AuthFlowIntent::REGISTER, $converged['link-moved-code-ak']->intent);
+            $this->assertSame(AuthFlowOutcome::CODE_REGISTRATION_MOVED, $converged['link-moved-code-ak']->code);
+            $this->assertArrayNotHasKey('link-moved-link-ak', $converged, 'The tab that asked is answered by its reply');
+
+            $this->openSession($agent, 'link-moved-new-ak', $token);
+            $this->assertNull(
+                $this->drainHandshakeResponses()['link-moved-new-ak']?->pendingAuthStep,
+                'A tab opened afterwards is resumed onto no code screen',
+            );
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A link to a member's address takes no hold, so the session's registration stays put (HIL-2560).
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testALinkToAMembersAddressLeavesTheCodeTabWhereItWas(): void
+    {
+        $agent = $this->bootAgent();
+        $registered = $this->uniqueEmail();
+        $member = $this->uniqueEmail();
+        $this->seedPasswordlessAccount($member);
+        $token = $this->openSession($agent, 'link-member-code-ak');
+        $this->openSession($agent, 'link-member-link-ak', $token);
+
+        try {
+            $this->register($agent, 'link-member-code-ak', $registered);
+            $this->drainConvergeSignals();
+
+            $this->requestLink($agent, 'link-member-link-ak', $member);
+
+            $this->assertArrayNotHasKey('link-member-code-ak', $this->drainConvergeSignals(), 'Nobody is sent away');
+            $this->assertSame(
+                $registered,
+                Hilos::$db->sessions->findByToken($token)?->pendingRegistrationIdentifier,
+                'The session still waits on the address it registers',
+            );
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
      * Empties the signal queue and returns the handshake responses it held, by target.
      *
      * @return array<string, HandshakeResponseSignalData> Handshake payload by target accept key

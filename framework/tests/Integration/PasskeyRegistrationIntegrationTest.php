@@ -550,6 +550,32 @@ final class PasskeyRegistrationIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
+     * An address the session moved away from says the registration moved, before the prompt (HIL-2560).
+     *
+     * Another tab of the browser proved a second address, which took the first one's hold; the
+     * tab still naming the first learns it here, with the reason, rather than as an expired hold.
+     *
+     * @throws HilosException When a command or a lookup fails
+     */
+    public function testAnAddressTheSessionMovedFromAnswersRegistrationMovedBeforeThePrompt(): void
+    {
+        $this->seedProvenHold($this->uniqueEmail());
+
+        $this->assertRefusal(
+            $this->library->onAgentAction(
+                self::ACCEPT_KEY,
+                HilosSignalConstants::HILOS_REGISTRATION_PASSKEY_OPTIONS,
+                new RegistrationPasskeyOptionsActionDTO($this->uniqueEmail(), LegalConsentProjector::acceptance()),
+            ),
+            AuthFlowOutcome::CODE_REGISTRATION_MOVED,
+            AuthFlowIntent::REGISTER,
+            AuthMessages::REGISTRATION_MOVED,
+        );
+        $this->assertNull($this->queuedOptions(), 'No device prompt opens for the address the session left');
+        $this->assertNothingWritten();
+    }
+
+    /**
      * A challenge minted for the road with a code does not become the road without one.
      *
      * The installation allows the road without a code, and the hold ran out: the second submit

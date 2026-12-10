@@ -405,6 +405,36 @@ abstract class AbstractLibraryCommands
     }
 
     /**
+     * The refusal a submit on an address gets when its session went on to hold another (HIL-2560).
+     *
+     * A session holds one registration, so another tab of the browser starting one on a
+     * different address takes the hold away from this one. The sessions holder sends this
+     * tab back to the address field when that happens; a tab that missed the frame learns it
+     * here instead, at its next submit, and hears the same answer rather than "expired". A
+     * hold that is gone with nothing in its place, or one on the same address, is not a move:
+     * the caller's own refusal stands for those.
+     *
+     * @param ActingSession $acting Browser that submitted on the address
+     * @param string $identifier Normalized address the submit names
+     * @return ?AuthFlowOutcome The move back to the address field, or null when the session holds no other address
+     * @throws HilosException When the reservation lookup fails
+     */
+    protected function registrationMovedOutcome(ActingSession $acting, string $identifier): ?AuthFlowOutcome
+    {
+        $held = new RegistrationReservationService()->findActiveForSession($acting->sessionToken);
+        if ($held === null || $held->identifier === $identifier) {
+            return null;
+        }
+
+        return AuthFlowOutcome::rejectTo(
+            AuthFlowOutcome::CODE_REGISTRATION_MOVED,
+            AuthFlowStep::IDENTIFIER,
+            AuthFlowIntent::REGISTER,
+            AuthMessages::REGISTRATION_MOVED,
+        );
+    }
+
+    /**
      * Whether an identifier of either kind already belongs to an account (HIL-1104).
      *
      * The same question as {@see emailBelongsToAccount()}, asked by the first door that meets

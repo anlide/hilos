@@ -7,7 +7,9 @@ namespace Hilos\Tests\Integration;
 use Hilos\Auth\Flow\AuthFlowIntent;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Hilos\Auth\Flow\AuthFlowStep;
+use Hilos\Auth\Flow\DTO\AuthConvergeSignalData;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthSessionGrantSignalData;
@@ -17,6 +19,7 @@ use Hilos\Constants\TimeConstants;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Database\Actions\Item\SessionActions;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseException;
@@ -401,6 +404,55 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
     }
 
     /**
+     * A hold moved onto another address sends the tab left on the old one back to the address
+     * field and lets go of everything it waited on (HIL-2560).
+     *
+     * @throws HilosException When the park or the eviction fails
+     * @throws DatabaseException When seeding or reading the rows fails
+     */
+    public function testAHoldMovedElsewhereSendsTheOldAddressTabBack(): void
+    {
+        self::seedSession(self::FRESH_TOKEN, null, self::CREATED_AT, null);
+        $this->park(self::ACCEPT_KEY, self::IDENTIFIER, self::FRESH_TOKEN);
+        $this->drainConverges();
+
+        $this->moveHold(self::FRESH_TOKEN, self::OTHER_IDENTIFIER, 'accept-that-moved-it');
+        $converged = $this->drainConverges();
+
+        $this->assertNull(Hilos::$rt?->hilosRegistrationWaiters[self::ACCEPT_KEY], 'The tab no longer waits on the old address');
+        $this->assertNull(self::waitIdentifier(self::FRESH_TOKEN), 'Nor does the session');
+        $this->assertArrayHasKey(self::ACCEPT_KEY, $converged, 'The tab left on the old address is told');
+        $this->assertSame(self::IDENTIFIER, $converged[self::ACCEPT_KEY]->identifier);
+        $this->assertSame(AuthFlowStep::IDENTIFIER, $converged[self::ACCEPT_KEY]->step);
+        $this->assertSame(AuthFlowIntent::REGISTER, $converged[self::ACCEPT_KEY]->intent);
+        $this->assertSame('registration_moved', $converged[self::ACCEPT_KEY]->code);
+        $this->assertSame(
+            'You started another registration in another tab, so this one was closed.',
+            $converged[self::ACCEPT_KEY]->message,
+        );
+        $this->assertNull($this->handshakeStep(self::FRESH_TOKEN, 'accept-coming-back'), 'A reconnect is handed no step');
+    }
+
+    /**
+     * A hold that stays on the address the tab waits on moves nothing (HIL-2560).
+     *
+     * @throws HilosException When the park or the frame fails
+     * @throws DatabaseException When seeding or reading the rows fails
+     */
+    public function testAHoldOnTheSameAddressTouchesNothing(): void
+    {
+        self::seedSession(self::FRESH_TOKEN, null, self::CREATED_AT, null);
+        $this->park(self::ACCEPT_KEY, self::IDENTIFIER, self::FRESH_TOKEN);
+        $this->drainConverges();
+
+        $this->moveHold(self::FRESH_TOKEN, self::IDENTIFIER, 'accept-that-moved-it');
+
+        $this->assertSame([], $this->drainConverges(), 'Nobody is told anything');
+        $this->assertSame(self::IDENTIFIER, Hilos::$rt?->hilosRegistrationWaiters[self::ACCEPT_KEY]?->identifier);
+        $this->assertSame(self::IDENTIFIER, self::waitIdentifier(self::FRESH_TOKEN));
+    }
+
+    /**
      * The code agent's word that a code went out to a free number leaves the session waiting on
      * it - written by this library, which owns the row, and no longer by the agent (HIL-1044).
      *
@@ -453,6 +505,58 @@ final class SessionPendingRegistrationTest extends HilosSessionIntegrationTestCa
             self::waitIdentifier(self::ABANDONED_TOKEN),
             'A session that belongs to somebody stands on no registration',
         );
+    }
+
+    /**
+     * Parks one connection on an address through the users library's frame.
+     *
+     * @param string $acceptKey Accept key of the waiting connection
+     * @param string $identifier Normalized identifier it waits on
+     * @param string $token Session cookie token it waits under
+     * @throws HilosException When the park fails
+     */
+    private function park(string $acceptKey, string $identifier, string $token): void
+    {
+        new SessionPendingRegistrationTestAgent()->onSignalAgent(
+            new AgentSignalData(data: new AuthRegistrationWaitMovedSignalData($acceptKey, $identifier, $token)),
+            'test',
+            HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_MOVED,
+        );
+    }
+
+    /**
+     * Tells the holder a session's registration hold now stands on an address.
+     *
+     * @param string $token Session cookie token whose hold moved
+     * @param string $identifier Normalized identifier the hold stands on now
+     * @param string $initiatorAcceptKey Accept key of the connection that moved it
+     * @throws HilosException When the eviction fails
+     */
+    private function moveHold(string $token, string $identifier, string $initiatorAcceptKey): void
+    {
+        new SessionPendingRegistrationTestAgent()->onSignalAgent(
+            new AgentSignalData(data: new AuthRegistrationHoldMovedSignalData($token, $identifier, $initiatorAcceptKey)),
+            'test',
+            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED,
+        );
+    }
+
+    /**
+     * Takes the converges queued so far off the router, by the accept key each is addressed to.
+     *
+     * @return array<string, AuthConvergeSignalData> Converges by accept key
+     */
+    private function drainConverges(): array
+    {
+        $converged = [];
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $payload = $signal->data instanceof WebSocketSignalData ? $signal->data->data : null;
+            if ($payload instanceof AuthConvergeSignalData) {
+                $converged[$payload->acceptKey] = $payload;
+            }
+        }
+
+        return $converged;
     }
 
     /**

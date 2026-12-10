@@ -19,6 +19,7 @@ use Hilos\Database\View\Item\AccountOperationAssignment;
 use Hilos\Database\View\Item\AccountOperationResult;
 use Hilos\Auth\Code\DTO\AuthCodeMintSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldExpiredSignalData;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldReleaseSignalData;
 use Hilos\Auth\Registration\RegistrationReservationSweeper;
 use Hilos\Database\Object\Item\RegistrationReservation as ObjectRegistrationReservation;
@@ -2436,6 +2437,28 @@ abstract class AbstractUsersLibraryAgent extends AbstractAgent
         $this->sendToAgent(
             HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_MOVED,
             new AuthRegistrationWaitMovedSignalData($acting->acceptKey, $identifier, $acting->sessionToken),
+        );
+    }
+
+    /**
+     * Tells the session holder that one session's registration hold now stands on another address (HIL-2560).
+     *
+     * Taking the hold has already evicted the session's older one, silently. The tabs still
+     * standing on the older address are the holder's to send back to the address field, and
+     * the connection that took the hold is named so it is not told twice: its own action reply
+     * answers it. Sent by the number and the sign-in link; a password registration says the
+     * same thing through {@see announceRegistrationWaitMoved()}.
+     *
+     * @param string $sessionToken Session token whose hold moved
+     * @param string $identifier Normalized identifier the hold stands on now
+     * @param string $initiatorAcceptKey Accept key of the connection that took the hold
+     * @throws InvalidArgumentException When the frame cannot be named or queued
+     */
+    public function announceRegistrationHoldMoved(string $sessionToken, string $identifier, string $initiatorAcceptKey): void
+    {
+        $this->sendToAgent(
+            HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED,
+            new AuthRegistrationHoldMovedSignalData($sessionToken, $identifier, $initiatorAcceptKey),
         );
     }
 

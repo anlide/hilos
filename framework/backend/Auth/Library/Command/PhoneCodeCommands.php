@@ -189,6 +189,12 @@ final class PhoneCodeCommands extends AbstractLibraryCommands
             $reason = HilosCodeSendAttempt::REASON_SEND_FAILED;
         }
 
+        // The hold stands once it is written, whether the send then went out or not: the
+        // session's older registration is gone either way, and its tabs are owed the news.
+        if ($registration) {
+            $this->library->announceRegistrationHoldMoved($request->sessionToken, $request->identifier, $request->acceptKey);
+        }
+
         $this->library->sendToAgent(
             HilosSignalConstants::HILOS_AUTH_CODE_MINTED,
             new AuthCodeMintedSignalData($request, $mint->probeToken, $code, $reason, $resendAt, $expiresAt, $registration),
@@ -261,7 +267,7 @@ final class PhoneCodeCommands extends AbstractLibraryCommands
 
         $held = new RegistrationReservationService()->findActiveForSession($acting->sessionToken);
         if ($held?->identifier !== $phone) {
-            return AuthFlowOutcome::rejectTo(
+            return $this->registrationMovedOutcome($acting, $phone) ?? AuthFlowOutcome::rejectTo(
                 AuthFlowOutcome::CODE_RESERVATION_EXPIRED,
                 AuthFlowStep::IDENTIFIER,
                 AuthFlowIntent::REGISTER,

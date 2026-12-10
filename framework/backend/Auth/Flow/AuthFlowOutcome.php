@@ -38,6 +38,12 @@ final class AuthFlowOutcome extends ActionReplyDTO
     /** The registration hold on the identifier ran out: the surface moves to the expired-code step. */
     public const string CODE_RESERVATION_EXPIRED = 'reservation_expired';
 
+    /**
+     * The session took its registration hold onto another address in another tab: this one
+     * goes back to the address field (HIL-2560).
+     */
+    public const string CODE_REGISTRATION_MOVED = 'registration_moved';
+
     public const string CODE_CONSENT_REQUIRED = 'consent_required';
     public const string CODE_CONSENT_REVISED = 'consent_revised';
     public const string CODE_OAUTH_SIGN_IN_EXPIRED = 'oauth_sign_in_expired';

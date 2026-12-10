@@ -843,12 +843,14 @@ test('gives the code back to a tab that returns to an address another tab of the
     'Before you continue',
   )
 
-  // Tab A holds the address and sends the one code. Taking a hold broadcasts
-  // nothing to the other tabs of the session: hilos_auth_converge only fires on
-  // cancel, confirmed code, created account, or expiry (cancelRegistration(),
-  // grantRegistrationToSession(), convergeRegistration() and
-  // rollBackRegistrationWaiters() in AbstractSessionsLibraryAgent.php), so tab B
-  // remains un-moved on its terms screen.
+  // Tab A holds the address and sends the one code. Taking a hold on the same
+  // address broadcasts nothing to the other tabs of the session:
+  // hilos_auth_converge fires on cancel, confirmed code, created account, expiry
+  // (cancelRegistration(), grantRegistrationToSession(), convergeRegistration()
+  // and rollBackRegistrationWaiters() in AbstractSessionsLibraryAgent.php), and
+  // on a hold taken on ANOTHER address, which sends the tabs of the older one
+  // back to the field (HIL-2560, the test below). Tab B stands on no older
+  // registration, so it remains un-moved on its terms screen.
   await submitRegistration(expect, page, email)
   const code = await readRegisterCode(email)
 
@@ -883,6 +885,43 @@ test('gives the code back to a tab that returns to an address another tab of the
 
   // Exactly one letter for both tabs: no second code was mailed.
   expect(await mailsTo(email)).toHaveLength(1)
+})
+
+test('sends a tab back to its address when another tab of the browser starts registering a different one', async ({
+  page,
+  context,
+}) => {
+  // HIL-2560. A session holds one registration, so tab B registering another
+  // address takes tab A's hold away; tab A is told at once and leaves its code
+  // screen for the field, keeping its own address and saying why.
+  const abandoned = uniqueEmail()
+  const taken = uniqueEmail()
+
+  await gotoPage(expect, page, '/profile')
+  await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  // Tab B opens the surface BEFORE tab A holds an address: a tab that arrives
+  // while the session holds one is handed that registration's code screen.
+  const second = await context.newPage()
+  await gotoPage(expect, second, '/')
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-identifier')).toBeVisible()
+
+  await submitRegistration(expect, page, abandoned)
+  await expect(page.getByTestId('auth-code')).toBeVisible()
+
+  await submitRegistration(expect, second, taken)
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+
+  await expect(page.getByTestId('auth-code')).toHaveCount(0)
+  await expect(page.getByTestId('auth-identifier')).toHaveValue(abandoned)
+  await expect(page.getByTestId('auth-notice')).toContainText(
+    'another registration',
+  )
+
+  // The tab that moved keeps the registration it started.
+  await expect(second.getByTestId('auth-code')).toBeVisible()
 })
 
 test('carries a proved registration to its password screen, in every tab, and leaves nothing behind if it is dropped', async ({

@@ -23,6 +23,7 @@ use Hilos\Auth\Library\DTO\AuthRecoveryWaitMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationCanceledSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationLandedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationProvenSignalData;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthSecondFactorCancelSignalData;
@@ -2365,6 +2366,20 @@ final class HilosSignalConstants
      * {@see AuthRegistrationWaitHeldSignalData}.
      */
     public const string HILOS_AUTH_REGISTRATION_WAIT_HELD = 'hilos_auth_registration_wait_held';
+
+    /**
+     * Users library → the session holder: this session's registration hold now stands on THAT
+     * address (HIL-2560).
+     *
+     * A session holds one registration at a time, so taking a hold on a new address silently
+     * evicts the older one. The tabs still standing on the older address would learn nothing
+     * and meet an expired registration at their next code; the holder sends them back to the
+     * address field instead and lets go of what they waited on. Sent wherever the hold is
+     * taken outside the password registration, whose moved wait already says it - the number
+     * and the sign-in link - and it names the connection that asked, which is answered by its
+     * own action reply. Carried by {@see AuthRegistrationHoldMovedSignalData}.
+     */
+    public const string HILOS_AUTH_REGISTRATION_HOLD_MOVED = 'hilos_auth_registration_hold_moved';
 
     /**
      * Users library → sessions holder: roll back the session whose hold expired.

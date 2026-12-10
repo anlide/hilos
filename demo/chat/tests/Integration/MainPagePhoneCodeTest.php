@@ -9,6 +9,7 @@ use Demo\Chat\Constants\PageConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Database\Entity\Item\EventUserRegistration as EntityEventUserRegistration;
 use Demo\Chat\Hilos;
+use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\ConfirmPhoneCodeActionDTO;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Flow\AuthFlowIntent;
@@ -138,6 +139,43 @@ final class MainPagePhoneCodeTest extends IntegrationTestCase
                 'A code with no hold behind it registers nobody',
             );
             $this->assertNull(Hilos::$rt->connections['expired-ak']->userId);
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A code returned for a number the session moved away from says the registration moved (HIL-2560).
+     *
+     * Another tab of the browser held a second number, which took the first one's hold; the
+     * tab still on the first learns it here, with the reason, rather than as an expired wait.
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testConfirmOnANumberTheSessionMovedFromAnswersRegistrationMoved(): void
+    {
+        $agent = $this->bootAgent();
+        $abandoned = $this->uniquePhone();
+        $held = $this->uniquePhone();
+        $this->openSession($agent, 'moved-number-ak');
+
+        try {
+            $this->holdNumber('moved-number-ak', $abandoned);
+            $this->seedKnownCode($abandoned);
+            $this->holdNumber('moved-number-ak', $held);
+
+            $outcome = $this->confirmCode($agent, 'moved-number-ak', $abandoned);
+
+            $this->assertFalse($outcome->ok);
+            $this->assertSame(AuthFlowOutcome::CODE_REGISTRATION_MOVED, $outcome->code);
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $outcome->step);
+            $this->assertSame(AuthFlowIntent::REGISTER, $outcome->intent);
+            $this->assertSame(AuthMessages::REGISTRATION_MOVED, $outcome->message);
+            $this->assertNull(
+                Hilos::$db->identities->findByIdentity(IdentityType::SMS, $abandoned),
+                'The number the session moved from registers nobody',
+            );
+            $this->assertSame($held, $this->holdOf('moved-number-ak')?->identifier, 'The newer hold stands');
         } finally {
             $this->cleanUp();
         }

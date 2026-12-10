@@ -10,6 +10,7 @@ use Demo\Chat\Core\Router\ChatSignalRouter;
 use Hilos\Constants\TimeConstants;
 use Hilos\Database\Entity\Item\User as EntityUser;
 use Demo\Chat\Hilos;
+use Hilos\Auth\Library\Command\AuthMessages;
 use Hilos\Auth\Library\DTO\CancelRegistrationActionDTO;
 use Hilos\Auth\Library\DTO\CompleteRegistrationActionDTO;
 use Hilos\Auth\Library\DTO\CompleteRegistrationPasswordlessActionDTO;
@@ -1460,6 +1461,223 @@ final class MainPageRegisterTest extends IntegrationTestCase
                 'One browser holds one registration: the newer address evicts the older',
             );
             $this->assertSame(0, $this->reservationRowCount($first), 'The abandoned attempt leaves no hold behind');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A tab left on the address the session just abandoned is sent back to the address field (HIL-2560).
+     *
+     * The case above evicts the older hold silently, and that was the defect: the tab still
+     * standing on the old address learned nothing, and its next code came back as an expired
+     * registration. Two tabs of one session register two addresses; the older one is told,
+     * under its own address and the code that names why, and the tab that moved is answered
+     * by its own action reply.
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testARegistrationInAnotherTabSendsTheOldAddressTabBackToTheAddress(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'moved-old-ak');
+        $this->openSession($agent, 'moved-new-ak', $token);
+
+        try {
+            $this->register($agent, 'moved-old-ak', $first);
+            $this->drainConvergeSignals();
+
+            $this->register($agent, 'moved-new-ak', $second);
+            $converged = $this->drainConvergeSignals();
+
+            $this->assertArrayHasKey('moved-old-ak', $converged, 'The tab on the abandoned address is told');
+            $this->assertSame($first, $converged['moved-old-ak']->identifier, 'Under the address it was standing on');
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $converged['moved-old-ak']->step);
+            $this->assertSame(AuthFlowIntent::REGISTER, $converged['moved-old-ak']->intent);
+            $this->assertSame('registration_moved', $converged['moved-old-ak']->code);
+            $this->assertArrayNotHasKey(
+                'moved-new-ak',
+                $converged,
+                'The tab that moved is answered by its action reply, not by a converge',
+            );
+            $this->assertSame($second, $this->waitOf($token), 'The session waits on the newer address');
+            $this->assertNull(
+                Hilos::$rt->hilosRegistrationWaiters['moved-old-ak'],
+                'The tab that was sent away no longer waits on anything',
+            );
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A tab on the password step with no row of its own is sent back too (HIL-2560).
+     *
+     * The listener reached the password step without a row, as in the cancel case, so the
+     * address that names it is the one the session was waiting on. A third tab registering
+     * another address closes that registration under both tabs that stood on it.
+     *
+     * @throws HilosException When setup or the handling fails
+     */
+    public function testARegistrationInAnotherTabSendsARowlessPasswordTabBack(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'rowless-listener-ak');
+        $this->openSession($agent, 'rowless-actor-ak', $token);
+        $this->openSession($agent, 'rowless-mover-ak', $token);
+
+        try {
+            $this->register($agent, 'rowless-actor-ak', $first);
+            $this->seedKnownCode($first);
+            $this->drainConvergeSignals();
+
+            ExecutionContext::setCurrentAcceptKey('rowless-actor-ak');
+            $this->confirm($agent, 'rowless-actor-ak', $first, self::CODE);
+            $this->drainConvergeSignals();
+            $this->assertNull(Hilos::$rt->hilosRegistrationWaiters['rowless-listener-ak'], 'The listener holds no row');
+
+            $this->register($agent, 'rowless-mover-ak', $second);
+            $converged = $this->drainConvergeSignals();
+
+            foreach (['rowless-listener-ak', 'rowless-actor-ak'] as $acceptKey) {
+                $this->assertArrayHasKey($acceptKey, $converged, "{$acceptKey} stood on the older registration and is told");
+                $this->assertSame($first, $converged[$acceptKey]->identifier);
+                $this->assertSame(AuthFlowStep::IDENTIFIER, $converged[$acceptKey]->step);
+                $this->assertSame(AuthFlowIntent::REGISTER, $converged[$acceptKey]->intent);
+                $this->assertSame(AuthFlowOutcome::CODE_REGISTRATION_MOVED, $converged[$acceptKey]->code);
+            }
+            $this->assertArrayNotHasKey('rowless-mover-ak', $converged, 'The tab that moved is answered by its reply');
+            $this->assertSame($second, $this->waitOf($token));
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * The same address asked for again from another tab moves nothing (HIL-2560).
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testTheSameAddressFromAnotherTabSendsNobodyBack(): void
+    {
+        $agent = $this->bootAgent();
+        $email = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'same-first-ak');
+        $this->openSession($agent, 'same-second-ak', $token);
+
+        try {
+            $this->register($agent, 'same-first-ak', $email);
+            $this->drainConvergeSignals();
+
+            $this->register($agent, 'same-second-ak', $email);
+
+            $this->assertSame([], $this->drainConvergeSignals(), 'Nobody is told anything');
+            $this->assertSame($email, Hilos::$rt->hilosRegistrationWaiters['same-first-ak']?->identifier, 'The row stands');
+            $this->assertSame($email, $this->waitOf($token));
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A session moving off an address leaves another session on that address alone (HIL-2560).
+     *
+     * @throws HilosException When setup or the request handling fails
+     */
+    public function testMovingOffAnAddressLeavesAnotherSessionOnItAlone(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'mover-old-ak');
+        $this->openSession($agent, 'mover-new-ak', $token);
+        $stranger = $this->openSession($agent, 'stranger-on-first-ak');
+
+        try {
+            $this->register($agent, 'mover-old-ak', $first);
+            $this->register($agent, 'stranger-on-first-ak', $first);
+            $this->drainConvergeSignals();
+
+            $this->register($agent, 'mover-new-ak', $second);
+            $converged = $this->drainConvergeSignals();
+
+            $this->assertArrayHasKey('mover-old-ak', $converged, 'The own tab on the older address is told');
+            $this->assertArrayNotHasKey('stranger-on-first-ak', $converged, 'Another browser on that address is not');
+            $this->assertSame(
+                $first,
+                Hilos::$rt->hilosRegistrationWaiters['stranger-on-first-ak']?->identifier,
+                'Its row stands',
+            );
+            $this->assertSame($first, $this->waitOf($stranger), 'And its session still waits on the address');
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A code entered on the address another tab moved away from says the registration moved (HIL-2560).
+     *
+     * The tab missed the frame that would have sent it back, so its submit is where it learns:
+     * the same move to the address field, with the reason, rather than "expired".
+     *
+     * @throws HilosException When setup or confirm handling fails
+     */
+    public function testConfirmOnTheAddressAnotherTabMovedFromAnswersRegistrationMoved(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'moved-confirm-old-ak');
+        $this->openSession($agent, 'moved-confirm-new-ak', $token);
+
+        try {
+            $this->register($agent, 'moved-confirm-old-ak', $first);
+            $this->seedKnownCode($first);
+            $this->register($agent, 'moved-confirm-new-ak', $second);
+
+            $outcome = $this->confirm($agent, 'moved-confirm-old-ak', $first, self::CODE);
+
+            $this->assertFalse($outcome->ok);
+            $this->assertSame(AuthFlowOutcome::CODE_REGISTRATION_MOVED, $outcome->code);
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $outcome->step);
+            $this->assertSame(AuthFlowIntent::REGISTER, $outcome->intent);
+            $this->assertSame(AuthMessages::REGISTRATION_MOVED, $outcome->message);
+            $this->assertSame($second, $this->holdOf('moved-confirm-new-ak')?->identifier, 'The newer registration stands');
+            $this->assertNull(Hilos::$db->identities->findByIdentity(IdentityType::PASSWORD, $first));
+        } finally {
+            $this->cleanUp();
+        }
+    }
+
+    /**
+     * A resend on the address another tab moved away from says the registration moved (HIL-2560).
+     *
+     * @throws HilosException When setup or resend handling fails
+     */
+    public function testResendOnTheAddressAnotherTabMovedFromAnswersRegistrationMoved(): void
+    {
+        $agent = $this->bootAgent();
+        $first = $this->uniqueEmail();
+        $second = $this->uniqueEmail();
+        $token = $this->openSession($agent, 'moved-resend-old-ak');
+        $this->openSession($agent, 'moved-resend-new-ak', $token);
+
+        try {
+            $this->register($agent, 'moved-resend-old-ak', $first);
+            $this->register($agent, 'moved-resend-new-ak', $second);
+
+            $outcome = $this->resend($agent, 'moved-resend-old-ak', $first);
+
+            $this->assertFalse($outcome->ok);
+            $this->assertSame(AuthFlowOutcome::CODE_REGISTRATION_MOVED, $outcome->code);
+            $this->assertSame(AuthFlowStep::IDENTIFIER, $outcome->step);
+            $this->assertSame(AuthFlowIntent::REGISTER, $outcome->intent);
+            $this->assertSame(AuthMessages::REGISTRATION_MOVED, $outcome->message);
+            $this->assertSame($second, $this->holdOf('moved-resend-new-ak')?->identifier, 'The newer registration stands');
         } finally {
             $this->cleanUp();
         }

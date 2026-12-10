@@ -38,6 +38,7 @@ use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 use Hilos\Auth\AccountOperation\Exception\AccountMergedSignInException;
 use Hilos\Auth\AccountOperation\Exception\AccountOperationStepRefusedException;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldExpiredSignalData;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationHoldReleaseSignalData;
 use Hilos\DataExport\DTO\DataExportStateSignalData;
 use Hilos\DataExport\DataExportStateProjector;
@@ -549,6 +550,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
         HilosSignalConstants::HILOS_OAUTH_TRIP_ENDED => OAuthTripEndedSignalData::class,
         HilosSignalConstants::HILOS_AGENTS_GONE => AgentsGoneSignalData::class,
         HilosSignalConstants::HILOS_AUTH_REGISTRATION_WAIT_HELD => AuthRegistrationWaitHeldSignalData::class,
+        HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED => AuthRegistrationHoldMovedSignalData::class,
         HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_EXPIRED => AuthRegistrationHoldExpiredSignalData::class,
         HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_MISSED => AuthSecondFactorMissedSignalData::class,
         HilosSignalConstants::HILOS_AUTH_SECOND_FACTOR_SETUP_PROVEN => AuthSecondFactorSetupProvenSignalData::class,
@@ -4417,6 +4419,73 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
     }
 
     /**
+     * Sends back to the address field the tabs of a session left on an address it no longer
+     * registers (HIL-2560).
+     *
+     * A session holds one registration at a time, so the hold it just took on a new address
+     * has already evicted the older one - silently, and the tabs still standing on the older
+     * address would meet an expired registration at their next code. They are found the two
+     * ways {@see self::cancelRegistration()} finds them: a parked row naming another address,
+     * and a tab with no row at all, named by the address the session was waiting on. A tab
+     * whose row already names the new address is this registration's own and is left alone.
+     *
+     * Unlike a cancel, the send-progress line and the recovery rows are not touched: the line
+     * belongs to the attempt that moved the hold, and a recovery is not a registration.
+     *
+     * @param string $sessionToken Session token whose registration hold moved
+     * @param string $identifier Normalized identifier the hold stands on now
+     * @param string $initiatorAcceptKey Accept key that moved it, answered by its own action reply
+     * @throws HilosException On runtime or database failure
+     */
+    private function leaveRegistrationAddress(string $sessionToken, string $identifier, string $initiatorAcceptKey): void
+    {
+        $session = Hilos::$db->sessions->findByToken($sessionToken);
+
+        // Read in full before the release below, as in a cancel: the durable memory has to
+        // be let go between reading who waits and telling them.
+        $left = [];
+        foreach (Hilos::$rt->hilosRegistrationWaiters as $waiter) {
+            if ($waiter->sessionToken === $sessionToken && $waiter->identifier !== $identifier) {
+                $left[$waiter->acceptKey] = $waiter->identifier;
+            }
+        }
+
+        // The address has to be read here, before the release below clears it.
+        $waited = $session?->pendingRegistrationIdentifier;
+        if ($waited !== null && $waited !== $identifier) {
+            foreach ($this->sessionConnectionKeys($sessionToken) as $acceptKey) {
+                if (!isset(Hilos::$rt->hilosRegistrationWaiters[$acceptKey])) {
+                    $left[$acceptKey] = $waited;
+                }
+            }
+
+            // Ahead of the signals, so a tab reconnecting a moment later is not handed back
+            // the code screen of the address it was just sent away from.
+            $session->actions->releasePendingRegistration();
+        }
+
+        foreach ($left as $acceptKey => $leftIdentifier) {
+            Hilos::$rt->hilosRegistrationWaiters->actions->release($acceptKey);
+            if ($acceptKey === $initiatorAcceptKey) {
+                continue;
+            }
+
+            $this->sendToUser(
+                HilosSignalConstants::HILOS_AUTH_CONVERGE,
+                $acceptKey,
+                new AuthConvergeSignalData(
+                    $acceptKey,
+                    $leftIdentifier,
+                    AuthFlowStep::IDENTIFIER,
+                    AuthFlowIntent::REGISTER,
+                    AuthMessages::forNoticeCode(AuthFlowOutcome::CODE_REGISTRATION_MOVED),
+                    AuthFlowOutcome::CODE_REGISTRATION_MOVED,
+                ),
+            );
+        }
+    }
+
+    /**
      * Opens the password step in the other tabs of a session that just proved its address (HIL-825).
      *
      * The registration twin of {@see grantRecoveryToSession()}. A code accepted in one tab
@@ -4996,6 +5065,16 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
                 }
 
                 $this->holdRegistrationWait($waitHeld);
+
+                return;
+
+            case HilosSignalConstants::HILOS_AUTH_REGISTRATION_HOLD_MOVED:
+                $holdMoved = $data->data;
+                if (!$holdMoved instanceof AuthRegistrationHoldMovedSignalData) {
+                    throw new InvalidAgentSignalPayloadException($name, AuthRegistrationHoldMovedSignalData::class, $holdMoved);
+                }
+
+                $this->leaveRegistrationAddress($holdMoved->sessionToken, $holdMoved->identifier, $holdMoved->initiatorAcceptKey);
 
                 return;
 
@@ -10157,7 +10236,9 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * Nothing is answered. The browser that asked was told its code went out by the
      * library itself, because that answer never stood on the wait: the row is what a
-     * converge reaches the OTHER tabs of the session through.
+     * converge reaches the OTHER tabs of the session through. The tabs of the session still
+     * standing on the address it left are sent back to the address field between the two
+     * writes, while the session row still names that address (HIL-2560).
      *
      * @param AuthRegistrationWaitMovedSignalData $frame Connection, address, and session it waits on now
      * @throws HilosException On runtime or database failure
@@ -10169,6 +10250,7 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
             $frame->identifier,
             $frame->sessionToken,
         );
+        $this->leaveRegistrationAddress($frame->sessionToken, $frame->identifier, $frame->acceptKey);
         $this->writeRegistrationWait($frame->sessionToken, $frame->identifier);
     }
 

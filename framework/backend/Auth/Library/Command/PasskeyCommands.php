@@ -283,7 +283,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
                 return $this->identifierTakenOutcome($kind);
             }
             if (new RegistrationReservationService()->findProvenForSession($acting->sessionToken)?->identifier !== $normalized) {
-                return $this->reservationExpiredOutcome();
+                return $this->registrationMovedOutcome($acting, $normalized) ?? $this->reservationExpiredOutcome();
             }
         } elseif (!PasskeyAddressPolicy::allowsUnproven()) {
             return $this->addressUnprovenOutcome();
@@ -397,7 +397,7 @@ final class PasskeyCommands extends AbstractLibraryCommands
                 return $this->identifierTakenOutcome($kind);
             }
             if (new RegistrationReservationService()->findProvenForSession($acting->sessionToken)?->identifier !== $normalized) {
-                return $this->reservationExpiredOutcome();
+                return $this->registrationMovedOutcome($acting, $normalized) ?? $this->reservationExpiredOutcome();
             }
         } elseif (!PasskeyAddressPolicy::allowsUnproven()) {
             return $this->addressUnprovenOutcome();

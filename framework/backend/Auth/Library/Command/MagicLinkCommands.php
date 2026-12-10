@@ -62,7 +62,7 @@ final class MagicLinkCommands extends AbstractLibraryCommands
      *     delivered to the address
      * @throws InvalidArgumentException When the transport's send signal cannot be named or queued
      * @throws RandomException When the platform CSPRNG cannot produce a token
-     * @throws HilosException When identity lookup, the hold, or token issuing fails
+     * @throws HilosException When identity lookup, the hold, reading it back, or token issuing fails
      */
     public function requestMagicLink(string $acceptKey, RequestMagicLinkActionDTO $dto): AuthFlowOutcome
     {
@@ -82,6 +82,11 @@ final class MagicLinkCommands extends AbstractLibraryCommands
         }
         $ticket = $this->openCodeSendLine($acting, StateHilosCodeSendAttempt::CHANNEL_EMAIL);
         $outcome = new MagicLinkService()->send($email, $acting->sessionToken, $ticket, $accepted);
+        // Asked of the hold itself rather than of the address: a free address is held by the
+        // send, and a session whose hold stands here has let go of any other it had (HIL-2560).
+        if (new RegistrationReservationService()->findActiveForSession($acting->sessionToken)?->identifier === $email) {
+            $this->library->announceRegistrationHoldMoved($acting->sessionToken, $email, $acting->acceptKey);
+        }
         $this->closeRefusedCodeSendLine($ticket, StateHilosCodeSendAttempt::CHANNEL_EMAIL, $outcome);
 
         if ($outcome->capReached) {

@@ -99,6 +99,13 @@ final class AuthMessages
      */
     public const string RESERVATION_EXPIRED = 'That registration expired, please start again';
 
+    /**
+     * Message for a tab whose registration the session moved onto another address (HIL-2560).
+     * One sentence for the converge and the action reply alike: both say the same thing to
+     * the same person, unlike the two wordings of an expired hold.
+     */
+    public const string REGISTRATION_MOVED = 'You started another registration in another tab, so this one was closed.';
+
     public const string CONSENT_REVISED =
         'The terms were updated while you were reading. Review the differences and accept again.';
     public const string TERMS_UNPUBLISHED =
@@ -316,6 +323,7 @@ final class AuthMessages
         return match ($code) {
             AuthFlowOutcome::CODE_IDENTIFIER_TAKEN => 'That address already has an account — sign in instead.',
             AuthFlowOutcome::CODE_RESERVATION_EXPIRED => 'That registration expired. Ask for a new code.',
+            AuthFlowOutcome::CODE_REGISTRATION_MOVED => self::REGISTRATION_MOVED,
             AuthFlowOutcome::CODE_RESET_CODE_EXPIRED => 'That reset code has expired. Ask for a new one.',
             AuthFlowOutcome::CODE_PASSWORD_ALREADY_CHANGED =>
                 'The password was already changed on another device. Sign in with the new one.',

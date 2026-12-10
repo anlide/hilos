@@ -284,7 +284,7 @@ final class PasswordCommands extends AbstractLibraryCommands
 
         $reservations = new RegistrationReservationService();
         if ($reservations->findActiveForSession($acting->sessionToken)?->identifier !== $email) {
-            return AuthFlowOutcome::rejectTo(
+            return $this->registrationMovedOutcome($acting, $email) ?? AuthFlowOutcome::rejectTo(
                 AuthFlowOutcome::CODE_RESERVATION_EXPIRED,
                 AuthFlowStep::CODE_EXPIRED,
                 AuthFlowIntent::REGISTER,
@@ -405,7 +405,7 @@ final class PasswordCommands extends AbstractLibraryCommands
 
         $reservations = new RegistrationReservationService();
         if ($reservations->findActiveForSession($acting->sessionToken)?->identifier !== $email) {
-            return AuthFlowOutcome::rejectTo(
+            return $this->registrationMovedOutcome($acting, $email) ?? AuthFlowOutcome::rejectTo(
                 AuthFlowOutcome::CODE_RESERVATION_EXPIRED,
                 AuthFlowStep::CODE_EXPIRED,
                 AuthFlowIntent::REGISTER,
@@ -420,8 +420,9 @@ final class PasswordCommands extends AbstractLibraryCommands
         if (!$reservations->markProven($acting->sessionToken, $email)) {
             // The hold was checked at the top of this method and went away since - swept,
             // or evicted by another socket of this browser submitting a different address.
-            // The truthful answer is the one an expired hold gets.
-            return AuthFlowOutcome::rejectTo(
+            // A hold taken on another address answers as the move it was; one that is simply
+            // gone gets the answer an expired hold gets.
+            return $this->registrationMovedOutcome($acting, $email) ?? AuthFlowOutcome::rejectTo(
                 AuthFlowOutcome::CODE_RESERVATION_EXPIRED,
                 AuthFlowStep::CODE_EXPIRED,
                 AuthFlowIntent::REGISTER,

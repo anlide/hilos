@@ -13,6 +13,7 @@ use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Auth\Code\AuthCodeAgent;
 use Hilos\Auth\Code\DTO\AuthCodeSendSignalData;
 use Hilos\Auth\Code\DTO\CodeSendStepSignalData;
+use Hilos\Auth\Library\DTO\AuthRegistrationHoldMovedSignalData;
 use Hilos\Auth\Library\DTO\AuthRegistrationWaitHeldSignalData;
 use Hilos\Auth\CodeChannel\CodeChannel;
 use Hilos\Auth\Registration\RegistrationReservationService;
@@ -97,6 +98,9 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
 
     /** @var array<string, string> Number each session was said to wait on, by session token */
     private array $waitsHeld = [];
+
+    /** @var list<AuthRegistrationHoldMovedSignalData> Moved holds the library told the session holder of, in order */
+    private array $holdsMoved = [];
 
     /** @var list<SignalDTO> Progress and wait frames retained while carrying the mint exchange */
     private array $reported = [];
@@ -366,6 +370,28 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
     }
 
     /**
+     * Holding a free number tells the session holder where the session's hold stands now (HIL-2560).
+     *
+     * The hold on the number has evicted whatever older registration the session had, and the
+     * tabs left on that address are the holder's to send back; the frame names the connection
+     * that asked, which its own reply answers.
+     *
+     * @throws HilosException When a reservation, wait or verification query fails
+     */
+    public function testHoldingAFreeNumberTellsTheHolderWhereTheHoldNowStands(): void
+    {
+        $phone = $this->uniquePhone();
+
+        $this->request(new CodeChannelTestAgent(new CodeChannelTestChannel('moved', reachable: true)), $phone, 'moved');
+
+        self::assertSame(HilosCodeSendAttempt::REASON_CODE_SENT, $this->takeResultReason());
+        self::assertEquals(
+            [new AuthRegistrationHoldMovedSignalData(self::SESSION_TOKEN, $phone, self::ACCEPT_KEY)],
+            $this->holdsMoved,
+        );
+    }
+
+    /**
      * Consent refusals must leave neither a reservation nor a delivered code.
      *
      * @throws HilosException When the fixture, catalog or action cannot be evaluated
@@ -472,6 +498,24 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
             'There is nothing left to reserve about a number somebody already owns',
         );
         self::assertNull($this->waitOf(self::SESSION_TOKEN), 'A sign-in leaves no unfinished registration behind');
+    }
+
+    /**
+     * A code to a number somebody owns takes no hold, so it moves none (HIL-2560).
+     *
+     * @throws HilosException When an identity, reservation or wait query fails
+     */
+    public function testANumberWithAnAccountMovesNoHold(): void
+    {
+        $phone = $this->uniquePhone();
+        Hilos::$db?->identities->createSmsIdentity(self::EXISTING_USER_ID, $phone);
+
+        $this->request(
+            new CodeChannelTestAgent(new CodeChannelTestChannel('known', reachable: true)), $phone, 'known', acceptedRevisions: null,
+        );
+
+        self::assertSame(HilosCodeSendAttempt::REASON_CODE_SENT, $this->takeResultReason());
+        self::assertSame([], $this->holdsMoved, 'A sign-in leaves the session\'s registration where it was');
     }
 
     /**
@@ -611,6 +655,10 @@ final class CodeChannelSendIntegrationTest extends FrameworkIntegrationTestCase
             $inner = $payload->data;
             if ($inner instanceof AuthRegistrationWaitHeldSignalData) {
                 $this->waitsHeld[$inner->sessionToken] = $inner->identifier;
+                continue;
+            }
+            if ($inner instanceof AuthRegistrationHoldMovedSignalData) {
+                $this->holdsMoved[] = $inner;
                 continue;
             }
             if ($inner instanceof CodeSendStepSignalData && $inner->reason !== null) {
