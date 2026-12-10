@@ -1,6 +1,6 @@
 ---
 name: hilos-admin-scaffold
-description: Generate the activation of a framework-owned admin feature — settings, hilos-users, backup, the maintenance section, the languages and countries section (i18n), the Daemon section, Analytics, Moderation, Integrations, or a future one like roles — in a Hilos project. Use when wiring one of these sections into a project, generating the project-side binding it requires (catalog, presence source, table subclass, thin page, agent pair, or SDK view mount), or stepping through the per-feature activation order. This covers framework-owned features only; a project's own divergent admin table is Mode-2 authoring — use $hilos-admin-features for that.
+description: Generate the activation of a framework-owned admin feature — settings, hilos-users, backup, the maintenance section, the languages and countries section (i18n), the Daemon section, Analytics, Moderation, Integrations, Contacts, or a future one like roles — in a Hilos project. Use when wiring one of these sections into a project, generating the project-side binding it requires (catalog, presence source, table subclass, thin page, agent pair, or SDK view mount), or stepping through the per-feature activation order. This covers framework-owned features only; a project's own divergent admin table is Mode-2 authoring — use $hilos-admin-features for that.
 ---
 
 # Hilos Admin Scaffold
@@ -30,6 +30,7 @@ the recipe before generating code.
   `docs/agents/architecture/moderation.md` and the Moderation recipe in
   `docs/agents/architecture/admin-feature-scaffold.md`
 - What Integrations is — service keys and the section: `docs/agents/architecture/service-keys.md` and the Integrations recipe in `docs/agents/architecture/admin-feature-scaffold.md`
+- What Contacts is — blocks, contacts, closed contact types, one library writer, the intro-line setting, live /contacts and /hilos/contacts — and its activation recipe: `docs/agents/architecture/contacts.md` and the Contacts recipe in `docs/agents/architecture/admin-feature-scaffold.md`
 - Browser table / source fan-out mechanics:
   `docs/agents/architecture/browser-source-fanout.md`
 - Topology registration (PAGES / TABLES / PAGE_TABLES): `docs/agents/app-topology.md`
@@ -55,6 +56,10 @@ the recipe before generating code.
    thin backend page; its browser tables and SDK views are in the same recipe).
    Moderation has a kind directory, framework rules and a moderator agent pair;
    follow its recipe and leaf markers before generating against that contract.
+   Contacts brings two journaled framework tables behind one library, a settings
+   catalog fragment for the intro line, the public /contacts page and the
+   /hilos/contacts admin page; follow its recipe and leaf markers before
+   generating against that contract.
    Read the available base class; generate what it leaves abstract.
 2. Generate against the framework base classes and their extension points, never
    by copying another project. The engine — table merge, page subscribe, action

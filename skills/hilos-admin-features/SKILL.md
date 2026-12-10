@@ -1,6 +1,6 @@
 ---
 name: hilos-admin-features
-description: Graduate or build a Hilos admin feature — an admin page backed by a browser table and its actions (settings, hilos-users, roles, or a project's own admin table). Use when moving admin table/page/action code between framework and project, deciding the framework/project boundary, choosing framework-owned (activate/configure/use) vs project-owned-by-pattern, abstracting a presence source, or designing extension points for an admin entity, or when an action of the feature changes an entity the page does not own and you need to know what closes it. Use it too when an admin page, table, or action must hold up in the admin view mode — what a non-admin viewer is shown and may not do — or when redrawing a section or entity head and moving its owner to the shared head. Also use when working on Status components, the outage machine, or public file reading under freeze and disconnection beside its gated admin mutations. Use it too when declaring a key to an outside service, making one settable from Integrations, or pointing a section at a key kept there.
+description: Graduate or build a Hilos admin feature — an admin page backed by a browser table and its actions (settings, hilos-users, roles, or a project's own admin table). Use when moving admin table/page/action code between framework and project, deciding the framework/project boundary, choosing framework-owned (activate/configure/use) vs project-owned-by-pattern, abstracting a presence source, or designing extension points for an admin entity, or when an action of the feature changes an entity the page does not own and you need to know what closes it. Use it too when an admin page, table, or action must hold up in the admin view mode — what a non-admin viewer is shown and may not do — or when redrawing a section or entity head and moving its owner to the shared head. Also use when working on Status components, the outage machine, or public file reading under freeze and disconnection beside its gated admin mutations. Use it too when declaring a key to an outside service, making one settable from Integrations, or pointing a section at a key kept there. Use it too when working on the Contacts admin section or the public /contacts page — contact blocks, contacts, closed contact types, the single library writer, or live guest delivery.
 ---
 
 # Hilos Admin Features
@@ -45,6 +45,7 @@ read the canonical spec before editing.
   (section "The Admin Section")
 - Status components, outage ownership and the public file reader under freeze:
   `docs/agents/architecture/status-page.md`
+- Contact blocks, contacts, contact types, the Contacts library, the public /contacts page and the /hilos/contacts section: `docs/agents/architecture/contacts.md`
 
 ## Workflow
 

@@ -1,9 +1,9 @@
 # Architecture: Admin Feature Scaffold
 
 Read this before generating the activation of a framework-owned admin feature —
-settings, hilos-users, Status, Analytics, Moderation, Integrations and future ones like roles
-— in a project. Moderation's recipe below marks the code still owned by future
-leaves. This is a generation recipe for an AI agent: given a framework admin
+settings, hilos-users, Status, Analytics, Moderation, Integrations, Contacts and future ones like roles
+— in a project. The Moderation and Contacts recipes below mark the code still
+owned by future leaves. This is a generation recipe for an AI agent: given a framework admin
 feature, produce the project-side code that activates it. The normative
 boundary and the two modes live in [admin-features.md](admin-features.md); this
 file is the per-feature generation order.
@@ -932,6 +932,44 @@ pages in Vue. React mounts the section in `tasks`, `solar-system-model`,
 `ecommerce-shop` and `file-gallery-manager`. Angular mounts it in `polls`,
 `online-testing`, `concert-tickets` and `preferans`.
 For the section's rules, read [service-keys.md](service-keys.md).
+
+### contacts — the Contacts section
+
+Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature
+(not in the code yet — HIL-2488). Its full rules live in
+[contacts.md](contacts.md). Activate it in five steps:
+
+1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge the Contacts
+   intro-line settings catalog fragment into `SETTINGS_CATALOG`, and run
+   `db:framework:pull` for the two framework Contacts tables
+   (not in the code yet — HIL-2488).
+2. Register the framework Contacts library agent pair with
+   `AgentPlacement::POLICY` (with no project subclass) and the shared
+   `SettingsLibraryAgent` pair in `Hilos::AGENTS`
+   (not in the code yet — HIL-2488).
+3. Register the thin public `/contacts` page (`PageAccessLevel::PUBLIC`) on the
+   project's index agent in `Hilos::PAGES` and bind its live lists in
+   `Hilos::BROWSER_LISTS` and `Hilos::PAGE_LISTS`
+   (not in the code yet — HIL-2490).
+4. Register the thin `/hilos/contacts` section page (`PageAccessLevel::ADMIN`)
+   on the project's index agent in `Hilos::PAGES` and bind the section's lists
+   (including hidden contacts) in `Hilos::BROWSER_LISTS` and
+   `Hilos::PAGE_LISTS`, holding up the [admin view mode](admin-view-mode.md)
+   (not in the code yet — HIL-2491).
+5. Mount the `/contacts` and `/hilos/contacts` views of the chosen SDK through
+   thin wrappers: Vue `/contacts` (not in the code yet — HIL-2490) and
+   `/hilos/contacts` (not in the code yet — HIL-2491) with its actions
+   (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
+   (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
+   (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
+   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
+   (not in the code yet — HIL-2500), React (not in the code yet — HIL-2501)
+   (not in the code yet — HIL-2502), and Angular
+   (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
+
+Do not generate against unbuilt class names: each marked leaf supplies its
+concrete contract, and the detailed behavior stays in
+[contacts.md](contacts.md).
 
 ### a future framework feature (roles, …)
 
