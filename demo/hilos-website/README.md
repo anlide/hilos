@@ -20,16 +20,14 @@ root.
 | Address | Heading | What the page shows | Its text lives in |
 |---|---|---|---|
 | `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom (not built yet: HIL-2519) | `frontend/src/views/Main/Main.vue` |
-| `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation (not built yet: HIL-2513) | — |
-| `/factory/pipeline` | "How a task travels" | A page of the factory section (not built yet: HIL-2514) | — |
-| `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | — |
-| `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | — |
+| `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation | `frontend/src/views/Factory/Factory.vue` |
+| `/factory/pipeline` | "How a task travels" | A page of the factory section (not built yet: HIL-2514) | `frontend/src/views/Factory/Pipeline.vue` |
+| `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | `frontend/src/views/Factory/Checks.vue` |
+| `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | `frontend/src/views/Factory/Dark.vue` |
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" (not built yet: HIL-2517) | `frontend/src/views/Main/DemoCatalog.vue` |
 | `/video` | "Video" | The video about Hilos (not built yet: HIL-2518) | `frontend/src/views/Main/HomeVideo.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab (not built yet: HIL-2521) | `frontend/src/views/History/History.vue` |
 | `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom (not built yet: HIL-2522) | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
-
-A dash in the last column means the text of the page is not in the tree.
 
 Terms, Privacy and License — with their revision histories and Dependencies —
 are framework pages that carry the site's text; they open from the footer's
@@ -68,7 +66,7 @@ There is no sign-in button. Static brand assets come from
   Dependencies are tied by the same mechanism
   (`frontend/src/views/License/License.vue`). The line "Pages of this section"
   that closes `/factory` is text of the page. The nested addresses are served
-  as ready HTML (not built yet: HIL-2513).
+  as ready HTML.
 
 ### Around the pages
 
@@ -142,10 +140,11 @@ History is the sample; each step names its place there.
     line, as for `history`.
 11. A nested address (`/factory/pipeline`) is prerendered and served as ready
     HTML too; the build writes its files in
-    `frontend/scripts/prerenderEntry.ts` (not built yet: HIL-2513).
+    `frontend/scripts/prerenderEntry.ts`.
 12. A page of a section with tabs passes `navigation` to its frame, as
     `frontend/src/views/License/License.vue` does; the factory section is the
-    first such section of the site (not built yet: HIL-2513).
+    first such section of the site, and its tab row,
+    `frontend/src/views/Factory/factorySection.ts`, is the sample.
 13. The page's own description, canonical URL and link preview
     (not built yet: HIL-2523).
 14. This README — the row of the page in the table; a task that builds what a

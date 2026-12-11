@@ -27,8 +27,19 @@ import type { Component } from 'vue'
 import AuthSurface from './auth/AuthSurface.vue'
 import { connection } from './bootstrap/connection.js'
 import { currentUserName } from './bootstrap/session.js'
-import { PAGE_HISTORY, PAGE_MAIN } from './pages/keys.js'
+import {
+  PAGE_FACTORY,
+  PAGE_FACTORY_CHECKS,
+  PAGE_FACTORY_DARK,
+  PAGE_FACTORY_PIPELINE,
+  PAGE_HISTORY,
+  PAGE_MAIN,
+} from './pages/keys.js'
 import About from './views/About/About.vue'
+import Checks from './views/Factory/Checks.vue'
+import Dark from './views/Factory/Dark.vue'
+import Factory from './views/Factory/Factory.vue'
+import Pipeline from './views/Factory/Pipeline.vue'
 import History from './views/History/History.vue'
 import License from './views/License/License.vue'
 import LicenseDependencies from './views/LicenseDependencies/LicenseDependencies.vue'
@@ -48,7 +59,7 @@ import TermsHistory from './views/TermsHistory/TermsHistory.vue'
 const props = defineProps<{ authGate: AuthGate }>()
 
 // The page-key → view map HilosView renders from: the home, the site's own
-// history page, the framework admin defaults (hilosAdminViews, of which only the
+// history page and the four pages of its factory section, the framework admin defaults (hilosAdminViews, of which only the
 // dashboard is served by this backend), and then exactly the other pages the
 // backend serves (Hilos.php PAGES): the Analytics and Settings sections and the
 // delivery journal — mapped by the site itself, because those pages need the
@@ -59,6 +70,10 @@ const props = defineProps<{ authGate: AuthGate }>()
 const pages: Record<string, PageView<Component>> = {
   [PAGE_MAIN]: Main,
   [PAGE_HISTORY]: History,
+  [PAGE_FACTORY]: Factory,
+  [PAGE_FACTORY_PIPELINE]: Pipeline,
+  [PAGE_FACTORY_CHECKS]: Checks,
+  [PAGE_FACTORY_DARK]: Dark,
   ...hilosAdminViews(),
   [HilosPages.SETTINGS]: lazyPage(() =>
     import('./views/Hilos/Settings/Settings.vue').then((m) => m.default),

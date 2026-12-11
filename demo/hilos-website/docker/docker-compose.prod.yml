@@ -130,9 +130,10 @@ services:
       - build
 
   # Nginx for serving frontend production build (HTTPS-only). The Vite build
-  # emits a flat dist — index.html (SPA shell) plus one <route>.html per
-  # prerendered public page (docs/agents/frontend/build-and-docker.md) — and
-  # the installation's media/ is served read-only at /media/.
+  # emits dist — index.html (SPA shell) plus one <route>.html per prerendered
+  # public page, a nested address in its own directory (factory/pipeline.html)
+  # (docs/agents/frontend/build-and-docker.md) — and the installation's media/
+  # is served read-only at /media/.
   hilos-website-frontend-prod:
     build:
       context: .

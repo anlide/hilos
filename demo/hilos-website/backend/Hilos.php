@@ -29,6 +29,10 @@ use Demo\HilosWebsite\Fs\HilosWebsiteFsContext;
 use Demo\HilosWebsite\Groups\Hilos\NotificationsGroup;
 use Demo\HilosWebsite\Legal\HilosWebsiteLegalCatalog;
 use Demo\HilosWebsite\Notification\HilosWebsiteDeliveryChannelRegistry;
+use Demo\HilosWebsite\Pages\FactoryPage;
+use Demo\HilosWebsite\Pages\Factory\ChecksPage;
+use Demo\HilosWebsite\Pages\Factory\DarkPage;
+use Demo\HilosWebsite\Pages\Factory\PipelinePage;
 use Demo\HilosWebsite\Pages\Hilos\AboutPage;
 use Demo\HilosWebsite\Pages\Hilos\DashboardPage;
 use Demo\HilosWebsite\Pages\Hilos\AnalyticsPage;
@@ -110,6 +114,10 @@ final class Hilos extends HilosFacade
     public const array PAGES = [
         MainPage::PAGE => MainPage::class,
         HistoryPage::PAGE => HistoryPage::class,
+        FactoryPage::PAGE => FactoryPage::class,
+        PipelinePage::PAGE => PipelinePage::class,
+        ChecksPage::PAGE => ChecksPage::class,
+        DarkPage::PAGE => DarkPage::class,
         DashboardPage::PAGE => DashboardPage::class,
         AnalyticsPage::PAGE => AnalyticsPage::class,
         BrowserSessionsPage::PAGE => BrowserSessionsPage::class,

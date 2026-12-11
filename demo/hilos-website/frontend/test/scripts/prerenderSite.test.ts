@@ -111,6 +111,10 @@ describe('renderSite', () => {
     expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual([
       '<loc>https://hilos-dev.org/</loc>',
       '<loc>https://hilos-dev.org/about</loc>',
+      '<loc>https://hilos-dev.org/factory/checks</loc>',
+      '<loc>https://hilos-dev.org/factory/dark</loc>',
+      '<loc>https://hilos-dev.org/factory/pipeline</loc>',
+      '<loc>https://hilos-dev.org/factory</loc>',
       '<loc>https://hilos-dev.org/history</loc>',
       '<loc>https://hilos-dev.org/license</loc>',
       '<loc>https://hilos-dev.org/privacy</loc>',
@@ -122,6 +126,10 @@ describe('renderSite', () => {
       'privacy.html',
       'license.html',
       'history.html',
+      'factory.html',
+      'factory/pipeline.html',
+      'factory/checks.html',
+      'factory/dark.html',
     ]) {
       expect(files[filename]).toContain('<div id="app"><')
     }
@@ -143,6 +151,22 @@ describe('renderSite', () => {
     expect(document.querySelectorAll('#app h2')).toHaveLength(6)
     expect(document.querySelector('#app blockquote')).not.toBeNull()
     await window.happyDOM.close()
+  })
+
+  it('titles the tab of each factory page', async () => {
+    const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
+    for (const [filename, title] of Object.entries({
+      'factory.html': 'The factory · Hilos',
+      'factory/pipeline.html': 'How a task travels · Hilos',
+      'factory/checks.html': 'Checks and acceptance · Hilos',
+      'factory/dark.html': 'Dark factory · Hilos',
+    })) {
+      const window = new Window()
+      window.document.write(files[filename])
+
+      expect(window.document.title).toBe(title)
+      await window.happyDOM.close()
+    }
   })
 
   it('escapes the origin in HTML attributes and XML URLs', async () => {

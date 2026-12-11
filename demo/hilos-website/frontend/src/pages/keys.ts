@@ -7,3 +7,7 @@
 
 export const PAGE_MAIN = 'main'
 export const PAGE_HISTORY = 'history'
+export const PAGE_FACTORY = 'factory'
+export const PAGE_FACTORY_PIPELINE = 'factory_pipeline'
+export const PAGE_FACTORY_CHECKS = 'factory_checks'
+export const PAGE_FACTORY_DARK = 'factory_dark'

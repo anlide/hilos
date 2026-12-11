@@ -69,6 +69,10 @@ use Demo\HilosWebsite\Pages\Hilos\LicensePage;
 use Demo\HilosWebsite\Pages\Hilos\PrivacyPage;
 use Demo\HilosWebsite\Pages\Hilos\SettingsPage;
 use Demo\HilosWebsite\Pages\Hilos\TermsPage;
+use Demo\HilosWebsite\Pages\Factory\ChecksPage;
+use Demo\HilosWebsite\Pages\Factory\DarkPage;
+use Demo\HilosWebsite\Pages\Factory\PipelinePage;
+use Demo\HilosWebsite\Pages\FactoryPage;
 use Demo\HilosWebsite\Pages\HistoryPage;
 use Demo\HilosWebsite\Pages\MainPage;
 use Demo\HilosWebsite\Runtime\View\Context\HilosWebsiteRtContext;
@@ -282,6 +286,10 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         $this->assertSame([
             MainPage::PAGE => MainPage::class,
             HistoryPage::PAGE => HistoryPage::class,
+            FactoryPage::PAGE => FactoryPage::class,
+            PipelinePage::PAGE => PipelinePage::class,
+            ChecksPage::PAGE => ChecksPage::class,
+            DarkPage::PAGE => DarkPage::class,
             DashboardPage::PAGE => DashboardPage::class,
             AnalyticsPage::PAGE => AnalyticsPage::class,
             BrowserSessionsPage::PAGE => BrowserSessionsPage::class,
@@ -392,6 +400,18 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         $this->assertSame(AgentType::WEBSITE, HistoryPage::SUBSCRIPTION_AGENT_TYPE);
     }
 
+    public function testFactoryPagesAreOwnedByTheAppAgent(): void
+    {
+        $this->assertSame(FactoryPage::class, Hilos::PAGES[PageConstants::FACTORY]);
+        $this->assertSame(PipelinePage::class, Hilos::PAGES[PageConstants::FACTORY_PIPELINE]);
+        $this->assertSame(ChecksPage::class, Hilos::PAGES[PageConstants::FACTORY_CHECKS]);
+        $this->assertSame(DarkPage::class, Hilos::PAGES[PageConstants::FACTORY_DARK]);
+        $this->assertSame(AgentType::WEBSITE, FactoryPage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(AgentType::WEBSITE, PipelinePage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(AgentType::WEBSITE, ChecksPage::SUBSCRIPTION_AGENT_TYPE);
+        $this->assertSame(AgentType::WEBSITE, DarkPage::SUBSCRIPTION_AGENT_TYPE);
+    }
+
     public function testHilosPagesAreOwnedByTheIndexAgent(): void
     {
         $hilosPages = [
@@ -428,6 +448,14 @@ final class HilosWebsiteTopologyRegistryTest extends TestCase
         $this->assertSame([], MainPage::SIGNALS);
         $this->assertSame([], HistoryPage::ACTIONS);
         $this->assertSame([], HistoryPage::SIGNALS);
+        $this->assertSame([], FactoryPage::ACTIONS);
+        $this->assertSame([], FactoryPage::SIGNALS);
+        $this->assertSame([], PipelinePage::ACTIONS);
+        $this->assertSame([], PipelinePage::SIGNALS);
+        $this->assertSame([], ChecksPage::ACTIONS);
+        $this->assertSame([], ChecksPage::SIGNALS);
+        $this->assertSame([], DarkPage::ACTIONS);
+        $this->assertSame([], DarkPage::SIGNALS);
         $this->assertSame(
             [HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class],
             HilosWebsiteAgent::AGENT_SIGNALS,

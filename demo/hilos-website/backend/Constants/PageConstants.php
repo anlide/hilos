@@ -24,4 +24,16 @@ final class PageConstants
 
     /** @var string HilosWebsite history page */
     public const string HISTORY = 'history';
+
+    /** @var string HilosWebsite factory section page */
+    public const string FACTORY = 'factory';
+
+    /** @var string HilosWebsite factory pipeline page */
+    public const string FACTORY_PIPELINE = 'factory_pipeline';
+
+    /** @var string HilosWebsite factory checks page */
+    public const string FACTORY_CHECKS = 'factory_checks';
+
+    /** @var string HilosWebsite dark factory page */
+    public const string FACTORY_DARK = 'factory_dark';
 }

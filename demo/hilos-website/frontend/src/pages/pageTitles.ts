@@ -4,7 +4,14 @@
 // pages are listed here; bootHilos merges them with `appName` into the
 // navigator's currentTitle for the tab and the page-change announcement
 // (WCAG 2.4.2).
-import { PAGE_HISTORY, PAGE_MAIN } from './keys.js'
+import {
+  PAGE_FACTORY,
+  PAGE_FACTORY_CHECKS,
+  PAGE_FACTORY_DARK,
+  PAGE_FACTORY_PIPELINE,
+  PAGE_HISTORY,
+  PAGE_MAIN,
+} from './keys.js'
 
 /** The application name composed into every document title. */
 export const appName = 'Hilos'
@@ -13,4 +20,8 @@ export const appName = 'Hilos'
 export const pageTitles: Record<string, string> = {
   [PAGE_MAIN]: 'Real-time PHP framework',
   [PAGE_HISTORY]: 'History',
+  [PAGE_FACTORY]: 'The factory',
+  [PAGE_FACTORY_PIPELINE]: 'How a task travels',
+  [PAGE_FACTORY_CHECKS]: 'Checks and acceptance',
+  [PAGE_FACTORY_DARK]: 'Dark factory',
 }

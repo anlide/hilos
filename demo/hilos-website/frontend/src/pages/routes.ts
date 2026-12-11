@@ -7,7 +7,14 @@ import {
   type HilosRouteDeclaration,
 } from '@hilos/core/base'
 
-import { PAGE_HISTORY, PAGE_MAIN } from './keys.js'
+import {
+  PAGE_FACTORY,
+  PAGE_FACTORY_CHECKS,
+  PAGE_FACTORY_DARK,
+  PAGE_FACTORY_PIPELINE,
+  PAGE_HISTORY,
+  PAGE_MAIN,
+} from './keys.js'
 
 /**
  * The demo's own pages keyed to the URL path template each answers and whether
@@ -17,6 +24,10 @@ import { PAGE_HISTORY, PAGE_MAIN } from './keys.js'
 const APP_ROUTES: Record<string, HilosRouteDeclaration> = {
   [PAGE_MAIN]: { path: '/', admin: false },
   [PAGE_HISTORY]: { path: '/history', admin: false },
+  [PAGE_FACTORY]: { path: '/factory', admin: false },
+  [PAGE_FACTORY_PIPELINE]: { path: '/factory/pipeline', admin: false },
+  [PAGE_FACTORY_CHECKS]: { path: '/factory/checks', admin: false },
+  [PAGE_FACTORY_DARK]: { path: '/factory/dark', admin: false },
 }
 
 /**
