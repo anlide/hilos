@@ -837,280 +837,263 @@ test(
   },
 )
 
-// FIXME(F-053, 2026-10-29): public Status loss window ends with worker state S instead of T · чужой · попытка 1 · HIL-1736
-test(
-  'published public facts survive lost sockets, real file polling, recovery and a cold guest without handshake',
-  { tag: '@quarantine:F-053' },
-  async ({ page, browser, baseURL }) => {
-    test.slow() // Real loss/publication, recovery and two independent guests.
-    await grantAdminToSelf(expect, page)
-    const guestContext = await browser.newContext({
-      baseURL,
-      ignoreHTTPSErrors: true,
-      colorScheme: 'light',
-      timezoneId: 'Africa/Nairobi',
-    })
-    const coldContext = await browser.newContext({
-      baseURL,
-      ignoreHTTPSErrors: true,
-      colorScheme: 'light',
-    })
-    const guest = await guestContext.newPage()
-    const cold = await coldContext.newPage()
-    const socket = await controlSocketReconnect(guest)
-    const coldSocket = await controlSocketReconnect(cold)
-    const log = watchPublicStatus(guest)
-    const coldLog = watchPublicStatus(cold)
-    const admin = watchStatusFrames(page)
-    const workers = await page.context().newPage()
-    const text = `<b>Public ${Date.now()}</b> & plain text`
-    let detectedAt: number | undefined
-    const recovery: Record<string, number> = {}
-    try {
-      await gotoPage(expect, page, STATUS_PATH, PAGE_READY)
-      await gotoPublicStatus(expect, guest)
-      await expect(guest.getByTestId('conn-state')).toHaveText('connected')
-      await expectPublicStatusPair(
+test('published public facts survive lost sockets, real file polling, recovery and a cold guest without handshake', async ({
+  page,
+  browser,
+  baseURL,
+}) => {
+  test.slow() // Real loss/publication, recovery and two independent guests.
+  await grantAdminToSelf(expect, page)
+  const guestContext = await browser.newContext({
+    baseURL,
+    ignoreHTTPSErrors: true,
+    colorScheme: 'light',
+    timezoneId: 'Africa/Nairobi',
+  })
+  const coldContext = await browser.newContext({
+    baseURL,
+    ignoreHTTPSErrors: true,
+    colorScheme: 'light',
+  })
+  const guest = await guestContext.newPage()
+  const cold = await coldContext.newPage()
+  const socket = await controlSocketReconnect(guest)
+  const coldSocket = await controlSocketReconnect(cold)
+  const log = watchPublicStatus(guest)
+  const coldLog = watchPublicStatus(cold)
+  const admin = watchStatusFrames(page)
+  const workers = await page.context().newPage()
+  const text = `<b>Public ${Date.now()}</b> & plain text`
+  let detectedAt: number | undefined
+  const recovery: Record<string, number> = {}
+  try {
+    await gotoPage(expect, page, STATUS_PATH, PAGE_READY)
+    await gotoPublicStatus(expect, guest)
+    await expect(guest.getByTestId('conn-state')).toHaveText('connected')
+    await expectPublicStatusPair(
+      expect,
+      guest,
+      log,
+      ({ status }) =>
+        status.candidates.length === 0 &&
+        status.components.every(
+          (component) => component.state === 'operational',
+        ),
+    )
+    await expect(page.getByTestId('hilos-status-operational')).toBeVisible()
+    await markDocument(guest)
+    await withStatusAgentLoss(expect, workers, admin, async (untilReported) => {
+      const expect = pausedExpect
+      await untilReported(() => {
+        expect(admin.latest()?.incidents?.length).toBe(1)
+      })
+      const incident = admin.latest()!.incidents![0]
+      detectedAt = incident.detectedAt
+      await page
+        .getByTestId(`hilos-status-publish-now-${incident.incidentId}`)
+        .click()
+      await submitStatusIncident(
         expect,
-        guest,
-        log,
-        ({ status }) =>
-          status.candidates.length === 0 &&
-          status.components.every(
-            (component) => component.state === 'operational',
-          ),
-      )
-      await expect(page.getByTestId('hilos-status-operational')).toBeVisible()
-      await markDocument(guest)
-      await withStatusAgentLoss(
-        expect,
-        workers,
+        page,
         admin,
-        async (untilReported) => {
-          const expect = pausedExpect
-          await untilReported(() => {
-            expect(admin.latest()?.incidents?.length).toBe(1)
-          })
-          const incident = admin.latest()!.incidents![0]
-          detectedAt = incident.detectedAt
-          await page
-            .getByTestId(`hilos-status-publish-now-${incident.incidentId}`)
-            .click()
-          await submitStatusIncident(
-            expect,
-            page,
-            admin,
-            'hilos_status_publish_now',
-            incident.incidentId,
-          )
-          await dismissToasts(page)
-          await page
-            .getByTestId(`hilos-status-add-update-${incident.incidentId}`)
-            .click()
-          const field = page.getByTestId('hilos-status-update-text')
-          await typeInto(field, text)
-          await submitStatusIncident(
-            expect,
-            page,
-            admin,
-            'hilos_status_add_update',
-            incident.incidentId,
-          )
-          const published = await expectPublicStatusPair(
-            expect,
-            guest,
-            log,
-            ({ status }) =>
-              status.outages.some(
-                (outage) =>
-                  outage.detectedAt === detectedAt &&
-                  outage.resolvedAt === null,
-              ),
-          )
-          const outage = published.status.outages.find(
-            (item) => item.detectedAt === detectedAt,
-          )!
-          expect(outage).toMatchObject({
-            componentKey: STATUS_FAULT_COMPONENT,
-            severity: 'major_outage',
-            publishedAt: incident.publishedAt ?? expect.any(Number),
-            resolvedAt: null,
-          })
-          await expect(
-            guest.getByTestId('public-status-component-state'),
-          ).toHaveText('Major outage')
-        },
+        'hilos_status_publish_now',
+        incident.incidentId,
       )
-      // The restart reply precedes the collector's next whole node report, and
-      // the owner rebuilds the pair only after it: settle the real recovery
-      // first, so the guest's waits below cover only that rebuild.
-      await expect
-        .poll(() => admin.latest())
-        .toMatchObject({
-          healthKnown: true,
-          components: { operationalCount: 1, totalCount: 1 },
-          maintenance: null,
-          incidents: [],
-        })
-      recovery.observedAt = performance.now()
-      // The active coherent pair above must arrive before CONT. The committed
-      // team's text may reach only a later file publication; the bounded loss
-      // window does not wait for it. The open pair shows it among the outages
-      // and the resolved pair in its history, so either one satisfies this.
-      const publishedText = guest
-        .getByTestId('public-status-outages')
-        .or(guest.getByTestId('public-status-history'))
-        .filter({ hasText: text })
-      await expect(publishedText).toContainText(text)
-      await expect(publishedText.locator('b')).toHaveCount(0)
-      const resolved = await expectPublicStatusPair(
+      await dismissToasts(page)
+      await page
+        .getByTestId(`hilos-status-add-update-${incident.incidentId}`)
+        .click()
+      const field = page.getByTestId('hilos-status-update-text')
+      await typeInto(field, text)
+      await submitStatusIncident(
+        expect,
+        page,
+        admin,
+        'hilos_status_add_update',
+        incident.incidentId,
+      )
+      const published = await expectPublicStatusPair(
         expect,
         guest,
         log,
         ({ status }) =>
           status.outages.some(
             (outage) =>
-              outage.detectedAt === detectedAt &&
-              outage.resolvedAt !== null &&
-              outage.updates.some(
-                (update) => update.source === 'team' && update.text === text,
-              ),
-          ) &&
-          status.components.every(
-            (component) => component.state === 'operational',
+              outage.detectedAt === detectedAt && outage.resolvedAt === null,
           ),
       )
-      await expect(guest.getByTestId('public-status-outages')).toHaveCount(0)
-      await expect(guest.getByTestId('public-status-history')).toContainText(
-        text,
-      )
+      const outage = published.status.outages.find(
+        (item) => item.detectedAt === detectedAt,
+      )!
+      expect(outage).toMatchObject({
+        componentKey: STATUS_FAULT_COMPONENT,
+        severity: 'major_outage',
+        publishedAt: incident.publishedAt ?? expect.any(Number),
+        resolvedAt: null,
+      })
       await expect(
-        guest.getByTestId('public-status-history').locator('b'),
-      ).toHaveCount(0)
-      const labels = await guest
-        .getByTestId('public-status-days-90')
-        .getByRole('button')
-        .evaluateAll((buttons) =>
-          buttons.map((button) => button.getAttribute('aria-label')),
-        )
-      expect(
-        resolved.status.outages.find(
-          (outage) => outage.detectedAt === detectedAt,
-        ),
-      ).toMatchObject({ severity: 'major_outage' })
-      const { timeZone, ...today } = await guest.evaluate(() => {
-        const now = new Date()
-        return {
-          timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-          start: new Date(
-            now.getFullYear(),
-            now.getMonth(),
-            now.getDate(),
-          ).getTime(),
-          end: now.getTime(),
-        }
+        guest.getByTestId('public-status-component-state'),
+      ).toHaveText('Major outage')
+    })
+    // The restart reply precedes the collector's next whole node report, and
+    // the owner rebuilds the pair only after it: settle the real recovery
+    // first, so the guest's waits below cover only that rebuild.
+    await expect
+      .poll(() => admin.latest())
+      .toMatchObject({
+        healthKnown: true,
+        components: { operationalCount: 1, totalCount: 1 },
+        maintenance: null,
+        incidents: [],
       })
-      const label = readerMillisecondMoment(today.start, timeZone, {
-        kind: 'date',
-      })
-      const expectedDays = expectedPublicStatusArchiveDays(
-        [`${label} · Major outage`],
-        resolved.status,
-        [{ ...today, label }],
-        resolved.status.schemaVersion === 4
-          ? resolved.status.silencePeriods
-          : [],
-        today.end,
-      )
-      expect(labels.at(-1)).toBe(expectedDays.at(-1))
-      const archive = await guest
-        .getByTestId('public-status-history')
-        .innerText()
-      expect(
-        log.wire.packets
-          .flatMap((packet) => packet.frames)
-          .some(
-            ({ wire }) => deliveryObject(wire).type === 'status_files_changed',
-          ),
-      ).toBe(true)
-
-      await socket.drop()
-      await expect(guest.getByTestId('public-status-connection')).toHaveText(
-        'Your live connection to the site is lost — the system is up',
-      )
-      await expect(guest.getByTestId('public-status-banner')).toHaveText(
-        'All systems operational',
-      )
-      await expect(guest.getByTestId('public-status-history')).toHaveText(
-        archive,
-        {
-          useInnerText: true,
-        },
-      )
-      await expectDocumentUnchanged(expect, guest)
-
-      // No poll is waited out: the last read came over the live socket. A new
-      // GET within one poll interval of it proves the usable-socket transition
-      // triggered the reread.
-      const beforeRelease = log.reads[0].length
-      recovery.lastPollAt = log.reads[0].at(-1)!.requestedAt
-      recovery.releasedAt = performance.now()
-      await socket.release()
-      await expect(guest.getByTestId('conn-state')).toHaveText('connected')
-      await expect
-        .poll(() => log.reads[0].length)
-        .toBeGreaterThan(beforeRelease)
-      recovery.rereadAt = log.reads[0][beforeRelease].requestedAt
-      expect(recovery.rereadAt).toBeLessThan(
-        recovery.lastPollAt + resolved.status.config.pollIntervalSeconds * 1000,
-      )
-      await expect(guest.getByTestId('public-status-connection')).toHaveCount(0)
-
-      await coldSocket.hold()
-      await gotoPublicStatus(expect, cold)
-      await expectPublicStatusPair(expect, cold, coldLog, ({ status }) =>
+    recovery.observedAt = performance.now()
+    // The active coherent pair above must arrive before CONT. The committed
+    // team's text may reach only a later file publication; the bounded loss
+    // window does not wait for it. The open pair shows it among the outages
+    // and the resolved pair in its history, so either one satisfies this.
+    const publishedText = guest
+      .getByTestId('public-status-outages')
+      .or(guest.getByTestId('public-status-history'))
+      .filter({ hasText: text })
+    await expect(publishedText).toContainText(text)
+    await expect(publishedText.locator('b')).toHaveCount(0)
+    const resolved = await expectPublicStatusPair(
+      expect,
+      guest,
+      log,
+      ({ status }) =>
         status.outages.some(
           (outage) =>
-            outage.detectedAt === detectedAt && outage.resolvedAt !== null,
+            outage.detectedAt === detectedAt &&
+            outage.resolvedAt !== null &&
+            outage.updates.some(
+              (update) => update.source === 'team' && update.text === text,
+            ),
+        ) &&
+        status.components.every(
+          (component) => component.state === 'operational',
         ),
+    )
+    await expect(guest.getByTestId('public-status-outages')).toHaveCount(0)
+    await expect(guest.getByTestId('public-status-history')).toContainText(text)
+    await expect(
+      guest.getByTestId('public-status-history').locator('b'),
+    ).toHaveCount(0)
+    const labels = await guest
+      .getByTestId('public-status-days-90')
+      .getByRole('button')
+      .evaluateAll((buttons) =>
+        buttons.map((button) => button.getAttribute('aria-label')),
       )
-      await expect(cold.getByTestId('public-status-history')).toContainText(
-        text,
-      )
-      await expect(cold.getByTestId('public-status-banner')).toHaveText(
-        'All systems operational',
-      )
-      await expect(cold.getByTestId('public-status-connection')).toHaveText(
-        'Your live connection to the site is lost — the system is up',
-      )
-      expect(coldLog.wire.packets).toEqual([])
-      expectPublicStatusReadOnly(expect, log)
-      expectPublicStatusReadOnly(expect, coldLog)
-    } finally {
-      admin.stop()
-      const cleanup = await Promise.allSettled([
-        log.stop(),
-        coldLog.stop(),
-        workers.close(),
-        guestContext.close(),
-        coldContext.close(),
-      ])
-      await socket.dispose()
-      await coldSocket.dispose()
-      await test.info().attach('public-status-published-poll-recovery', {
-        body: JSON.stringify({
-          public: log,
-          cold: coldLog,
-          recovery,
-          admin: admin.frames,
-        }),
-        contentType: 'application/json',
-      })
-      const failed = cleanup.filter((result) => result.status === 'rejected')
-      expect(failed, 'Public Status cleanup failed').toEqual([])
-    }
-  },
-)
+    expect(
+      resolved.status.outages.find(
+        (outage) => outage.detectedAt === detectedAt,
+      ),
+    ).toMatchObject({ severity: 'major_outage' })
+    const { timeZone, ...today } = await guest.evaluate(() => {
+      const now = new Date()
+      return {
+        timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+        start: new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate(),
+        ).getTime(),
+        end: now.getTime(),
+      }
+    })
+    const label = readerMillisecondMoment(today.start, timeZone, {
+      kind: 'date',
+    })
+    const expectedDays = expectedPublicStatusArchiveDays(
+      [`${label} · Major outage`],
+      resolved.status,
+      [{ ...today, label }],
+      resolved.status.schemaVersion === 4 ? resolved.status.silencePeriods : [],
+      today.end,
+    )
+    expect(labels.at(-1)).toBe(expectedDays.at(-1))
+    const archive = await guest.getByTestId('public-status-history').innerText()
+    expect(
+      log.wire.packets
+        .flatMap((packet) => packet.frames)
+        .some(
+          ({ wire }) => deliveryObject(wire).type === 'status_files_changed',
+        ),
+    ).toBe(true)
+
+    await socket.drop()
+    await expect(guest.getByTestId('public-status-connection')).toHaveText(
+      'Your live connection to the site is lost — the system is up',
+    )
+    await expect(guest.getByTestId('public-status-banner')).toHaveText(
+      'All systems operational',
+    )
+    await expect(guest.getByTestId('public-status-history')).toHaveText(
+      archive,
+      {
+        useInnerText: true,
+      },
+    )
+    await expectDocumentUnchanged(expect, guest)
+
+    // No poll is waited out: the last read came over the live socket. A new
+    // GET within one poll interval of it proves the usable-socket transition
+    // triggered the reread.
+    const beforeRelease = log.reads[0].length
+    recovery.lastPollAt = log.reads[0].at(-1)!.requestedAt
+    recovery.releasedAt = performance.now()
+    await socket.release()
+    await expect(guest.getByTestId('conn-state')).toHaveText('connected')
+    await expect.poll(() => log.reads[0].length).toBeGreaterThan(beforeRelease)
+    recovery.rereadAt = log.reads[0][beforeRelease].requestedAt
+    expect(recovery.rereadAt).toBeLessThan(
+      recovery.lastPollAt + resolved.status.config.pollIntervalSeconds * 1000,
+    )
+    await expect(guest.getByTestId('public-status-connection')).toHaveCount(0)
+
+    await coldSocket.hold()
+    await gotoPublicStatus(expect, cold)
+    await expectPublicStatusPair(expect, cold, coldLog, ({ status }) =>
+      status.outages.some(
+        (outage) =>
+          outage.detectedAt === detectedAt && outage.resolvedAt !== null,
+      ),
+    )
+    await expect(cold.getByTestId('public-status-history')).toContainText(text)
+    await expect(cold.getByTestId('public-status-banner')).toHaveText(
+      'All systems operational',
+    )
+    await expect(cold.getByTestId('public-status-connection')).toHaveText(
+      'Your live connection to the site is lost — the system is up',
+    )
+    expect(coldLog.wire.packets).toEqual([])
+    expectPublicStatusReadOnly(expect, log)
+    expectPublicStatusReadOnly(expect, coldLog)
+  } finally {
+    admin.stop()
+    const cleanup = await Promise.allSettled([
+      log.stop(),
+      coldLog.stop(),
+      workers.close(),
+      guestContext.close(),
+      coldContext.close(),
+    ])
+    await socket.dispose()
+    await coldSocket.dispose()
+    await test.info().attach('public-status-published-poll-recovery', {
+      body: JSON.stringify({
+        public: log,
+        cold: coldLog,
+        recovery,
+        admin: admin.frames,
+      }),
+      contentType: 'application/json',
+    })
+    const failed = cleanup.filter((result) => result.status === 'rejected')
+    expect(failed, 'Public Status cleanup failed').toEqual([])
+  }
+})
 
 // FIXME(F-091, 2026-11-11): Public Status freeze heartbeat aliveAt lags behind beatStatusHeartbeat · чужой · попытка 2 · HIL-1973
 test(
