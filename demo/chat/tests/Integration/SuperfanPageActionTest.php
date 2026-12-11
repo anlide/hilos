@@ -23,6 +23,9 @@ use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use RuntimeException;
 
@@ -37,6 +40,8 @@ use RuntimeException;
  */
 final class SuperfanPageActionTest extends IntegrationTestCase
 {
+    use ChatClientActionRequest;
+
     private const string TEST_AGENT_ID = 'test-agent';
 
     private const string UNKNOWN_SUPERFAN_ID = 'no-such-superfan';
@@ -168,6 +173,81 @@ final class SuperfanPageActionTest extends IntegrationTestCase
     }
 
     /**
+     * The chat client reads the sample's start as the page's own payload; an administrator's start is answered with the
+     * sample's success, and a start the agent throws on with its refusal. No browser sends it yet (HIL-345).
+     */
+    public function testRunStartAnswersTheFramesOfItsWireContractSample(): void
+    {
+        $this->registerAdmin('superfan-admin-ak');
+        $this->drainQueuedSignals();
+
+        WireContract::read('action/superfan_agent_run_start.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'request' => function (WireContractCase $case): void {
+                $this->assertChatClientReceives($case, 'superfan-admin-ak');
+            },
+            'started' => function (WireContractCase $case): void {
+                $agent = new DemoHilosSuperfanAgent();
+                $this->startAgent($agent);
+                try {
+                    $case->assertSent($this->answer(
+                        $agent,
+                        ChatSignalConstants::SUPERFAN_AGENT_RUN_START,
+                        SuperfanAiAgentId::cases()[0]->value,
+                    ));
+                } finally {
+                    $this->stopAgent($agent);
+                }
+            },
+            'refused' => function (WireContractCase $case): void {
+                $agent = new FailingSuperfanAgent();
+                RtTruthSourceRegistry::register(ChatRtContext::superfanAgentStatuses, TruthSourceKeys::all(), $agent->getId());
+                try {
+                    $case->assertSent($this->answer($agent, ChatSignalConstants::SUPERFAN_AGENT_RUN_START, FailingSuperfanAgent::SUPERFAN_ID));
+                } finally {
+                    $this->stopAgent($agent);
+                }
+            },
+        ]);
+    }
+
+    /**
+     * The chat client reads the sample's stop as the page's own payload; an administrator's stop of a running superfan
+     * is answered with the sample's success, and a stop the agent throws on with its refusal. No browser sends it yet
+     * (HIL-345).
+     */
+    public function testRunStopAnswersTheFramesOfItsWireContractSample(): void
+    {
+        $this->registerAdmin('superfan-admin-ak');
+        $this->drainQueuedSignals();
+
+        WireContract::read('action/superfan_agent_run_stop.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'request' => function (WireContractCase $case): void {
+                $this->assertChatClientReceives($case, 'superfan-admin-ak');
+            },
+            'stopped' => function (WireContractCase $case): void {
+                $agent = new DemoHilosSuperfanAgent();
+                $this->startAgent($agent);
+                $superfanId = SuperfanAiAgentId::cases()[0]->value;
+                try {
+                    $this->answer($agent, ChatSignalConstants::SUPERFAN_AGENT_RUN_START, $superfanId);
+                    $case->assertSent($this->answer($agent, ChatSignalConstants::SUPERFAN_AGENT_RUN_STOP, $superfanId));
+                } finally {
+                    $this->stopAgent($agent);
+                }
+            },
+            'refused' => function (WireContractCase $case): void {
+                $agent = new FailingSuperfanAgent();
+                RtTruthSourceRegistry::register(ChatRtContext::superfanAgentStatuses, TruthSourceKeys::all(), $agent->getId());
+                try {
+                    $case->assertSent($this->answer($agent, ChatSignalConstants::SUPERFAN_AGENT_RUN_STOP, FailingSuperfanAgent::SUPERFAN_ID));
+                } finally {
+                    $this->stopAgent($agent);
+                }
+            },
+        ]);
+    }
+
+    /**
      * Sends one superfan action frame through the real page router, as the agent serving the page.
      *
      * @param AbstractAgent $agent Agent the page is served by
@@ -193,6 +273,31 @@ final class SuperfanPageActionTest extends IntegrationTestCase
         $frame = new WebSocketActionSignalDTO($acceptKey, $action, ['agentId' => $superfanId], $requestId);
 
         $this->underAgent($agent, static fn () => $router->dispatchAction($frame, 'websocket'));
+    }
+
+    /**
+     * Sends one tracked superfan action of an administrator and takes the answer it is given.
+     *
+     * @param AbstractAgent $agent Agent the page is served by
+     * @param string $action Superfan action name
+     * @param string $superfanId Superfan agent id the frame names
+     * @return string Text of the one frame the action is answered with
+     */
+    private function answer(AbstractAgent $agent, string $action, string $superfanId): string
+    {
+        $this->drainQueuedSignals();
+        $this->dispatch($agent, 'superfan-admin-ak', $action, $superfanId, '1');
+
+        $answers = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $name = $signal->signalName->getName();
+            if ($name === SignalConstants::ACTION_SUCCESS || $name === SignalConstants::ACTION_ERROR) {
+                $answers[] = $signal;
+            }
+        }
+        $this->assertCount(1, $answers);
+
+        return WireContractServer::frame($answers[0]);
     }
 
     /**
@@ -267,7 +372,7 @@ final class SuperfanPageActionTest extends IntegrationTestCase
 }
 
 /**
- * Superfan agent whose every start throws, standing in for a run that fails once begun.
+ * Superfan agent whose every start and stop throws, standing in for a run that fails once begun or once asked to end.
  */
 final class FailingSuperfanAgent extends AbstractHilosSuperfanAgent
 {
@@ -283,6 +388,18 @@ final class FailingSuperfanAgent extends AbstractHilosSuperfanAgent
     public function startSuperfanRun(string $agentId): SuperfanRunStatus
     {
         throw new RuntimeException("Superfan run {$agentId} failed to start.");
+    }
+
+    /**
+     * Throws the way a stop that broke on the way would.
+     *
+     * @param string $agentId Superfan agent identifier
+     * @return SuperfanRunStatus Never returned
+     * @throws RuntimeException Always
+     */
+    public function stopSuperfanRun(string $agentId): SuperfanRunStatus
+    {
+        throw new RuntimeException("Superfan run {$agentId} failed to stop.");
     }
 
     /**

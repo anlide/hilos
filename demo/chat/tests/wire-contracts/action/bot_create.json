@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "bot_create",
+        "data": {
+          "name": "Helper Bot",
+          "description": "Answers questions about the chat",
+          "style": "friendly",
+          "topics": "help",
+          "personality": "patient",
+          "active": true
+        },
+        "requestId": "1"
+      }
+    },
+    "created": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "bot_create",
+          "requestId": "1",
+          "message": "Bot \"Helper Bot\" created."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "bot_create",
+          "reason": "Bot name cannot be empty",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

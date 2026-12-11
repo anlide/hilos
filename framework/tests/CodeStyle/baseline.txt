@@ -405,17 +405,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_sil_user_history.json 1 
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_superfan.json 1 # HIL-2593
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_superfans.json 1 # HIL-2593
 # HIL-2594 chat
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/bot_create.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/bot_delete.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/bot_update.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/message.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/page/admin.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/page/admin_bots.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/page/bot.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/page/main.json 1 # HIL-2594
-WIRE-CONTRACT demo/chat/tests/wire-contracts/page/user.json 1 # HIL-2594
 # HIL-2595 ecommerce-shop
 WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/action/cart_apply_voucher.json 1 # HIL-2595
 WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/action/cart_remove_line.json 1 # HIL-2595
@@ -449,3 +438,6 @@ WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/page/admin_warehouses.jso
 WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/page/category.json 1 # HIL-2595
 WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/page/main.json 1 # HIL-2595
 # HIL-2596 strict guard
+# superfan run actions: no browser speaks them yet — the superfans screen is not built (HIL-345); server halves are proven (HIL-2594)
+WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_start.json 1 # HIL-2596
+WIRE-CONTRACT demo/chat/tests/wire-contracts/action/superfan_agent_run_stop.json 1 # HIL-2596

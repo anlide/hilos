@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "bot_delete",
+        "data": {
+          "id": 7
+        },
+        "requestId": "1"
+      }
+    },
+    "deleted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "bot_delete",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "bot_delete",
+          "reason": "Bot #999999 not found",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

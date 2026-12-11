@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "superfan_agent_run_stop",
+        "data": {
+          "agentId": "formatter_linter_orchestrator"
+        },
+        "requestId": "1"
+      }
+    },
+    "stopped": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "superfan_agent_run_stop",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "superfan_agent_run_stop",
+          "reason": "The action could not be completed.",
+          "requestId": "1",
+          "errorType": "RuntimeException",
+          "errorDetail": "Superfan run hil-1252-failing-superfan failed to stop."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

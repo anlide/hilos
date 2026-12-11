@@ -1,0 +1,121 @@
+{
+  "cases": {
+    "signed-in": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "main",
+          "payload": {
+            "data": {
+              "selfConnection": {
+                "acceptKey": "main-page-answer-person",
+                "userId": 1,
+                "connectedAt": 1797022260482,
+                "sessionId": null,
+                "outboundModerationPhase": "",
+                "outboundModerationMessage": null,
+                "outboundModerationReason": null,
+                "outboundModerationState": null,
+                "id": 1,
+                "name": "Main page person",
+                "lastOutboundSubmittedAt": 0,
+                "messageRateLimitSecondsRemaining": 0
+              }
+            },
+            "lists": {
+              "mainEvents": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "events": {
+                        "id": 1,
+                        "type": "chat_started",
+                        "timestamp": 1797022260469
+                      },
+                      "eventAttachments": []
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "events": {
+                        "id": 2,
+                        "type": "message_sent",
+                        "timestamp": 1797022260479
+                      },
+                      "eventMessages": {
+                        "eventId": 2,
+                        "authorUserId": 1,
+                        "authorBotId": null,
+                        "message": "Hello from the main page"
+                      },
+                      "eventAttachments": []
+                    }
+                  }
+                ]
+              },
+              "mainUsers": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "users": {
+                        "id": 1,
+                        "name": "Main page person",
+                        "lastActivity": 1797022260474
+                      },
+                      "connections": {
+                        "userId": 1,
+                        "presence": "online",
+                        "onlineSessionCount": 1
+                      }
+                    }
+                  }
+                ]
+              },
+              "mainBots": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "bots": {
+                        "id": 1,
+                        "name": "Main page bot",
+                        "description": "Answers on the main page",
+                        "style": "plain",
+                        "topics": "testing",
+                        "personality": "patient",
+                        "active": true
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/data/selfConnection/userId": "id",
+        "/data/payload/data/selfConnection/connectedAt": "time",
+        "/data/payload/data/selfConnection/id": "id",
+        "/data/payload/lists/mainEvents/items/0/itemKey": "id",
+        "/data/payload/lists/mainEvents/items/0/slots/events/id": "id",
+        "/data/payload/lists/mainEvents/items/0/slots/events/timestamp": "time",
+        "/data/payload/lists/mainEvents/items/1/itemKey": "id",
+        "/data/payload/lists/mainEvents/items/1/slots/events/id": "id",
+        "/data/payload/lists/mainEvents/items/1/slots/events/timestamp": "time",
+        "/data/payload/lists/mainEvents/items/1/slots/eventMessages/eventId": "id",
+        "/data/payload/lists/mainEvents/items/1/slots/eventMessages/authorUserId": "id",
+        "/data/payload/lists/mainUsers/items/0/itemKey": "id",
+        "/data/payload/lists/mainUsers/items/0/slots/users/id": "id",
+        "/data/payload/lists/mainUsers/items/0/slots/users/lastActivity": "time",
+        "/data/payload/lists/mainUsers/items/0/slots/connections/userId": "id",
+        "/data/payload/lists/mainBots/items/0/itemKey": "id",
+        "/data/payload/lists/mainBots/items/0/slots/bots/id": "id"
+      }
+    }
+  }
+}

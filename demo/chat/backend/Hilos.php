@@ -106,7 +106,6 @@ use Demo\Chat\Legal\LegalCatalog;
 use Demo\Chat\Moderation\ChatModerationKindDirectory;
 use Demo\Chat\Notification\ChatDeliveryChannelRegistry;
 use Demo\Chat\Pages\AdminBotsPage;
-use Demo\Chat\Pages\AdminPage;
 use Demo\Chat\Pages\BotPage;
 use Demo\Chat\Pages\DTO\BotPageSubscribeParams;
 use Demo\Chat\Pages\DTO\UserPageSubscribeParams;
@@ -447,7 +446,6 @@ final class Hilos extends HilosFacade
         ProfileDevicesPage::PAGE => ProfileDevicesPage::class,
         ChatUserPage::PAGE => ChatUserPage::class,
         BotPage::PAGE => BotPage::class,
-        AdminPage::PAGE => AdminPage::class,
         AdminBotsPage::PAGE => AdminBotsPage::class,
         DashboardPage::PAGE => DashboardPage::class,
         SettingsPage::PAGE => SettingsPage::class,

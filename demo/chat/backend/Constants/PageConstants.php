@@ -25,9 +25,6 @@ final class PageConstants
     /** @var string Bot page */
     public const string BOT = 'bot';
 
-    /** @var string Admin page */
-    public const string ADMIN = 'admin';
-
     /** @var string Admin bots page */
     public const string ADMIN_BOTS = 'admin_bots';
 

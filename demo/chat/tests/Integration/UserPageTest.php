@@ -31,6 +31,9 @@ use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Object\Item\User;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /**
@@ -39,6 +42,9 @@ use Hilos\TruthSource\RtTruthSourceRegistry;
 final class UserPageTest extends IntegrationTestCase
 {
     private const string ACCEPT_KEY = 'user-page-guest';
+
+    /** Connection of the person whose card is opened, so the card finds them online. */
+    private const string PERSON_KEY = 'user-page-person';
 
     private const string CONNECTIONS_OWNER = 'user-page-connections';
 
@@ -61,7 +67,7 @@ final class UserPageTest extends IntegrationTestCase
 
     protected function tearDown(): void
     {
-        $this->releaseGuest();
+        $this->releaseConnections();
         RtTruthSourceRegistry::unregisterAgent(self::CONNECTIONS_OWNER);
         ExecutionContext::setCurrentAgentId(null);
         foreach ($this->userIds as $userId) {
@@ -102,6 +108,21 @@ final class UserPageTest extends IntegrationTestCase
             is_int($listedSlot[User::lastActivity]) || $listedSlot[User::lastActivity] === null,
             'lastActivity in lists must be int or null',
         );
+    }
+
+    public function testExistingIdAnswersTheFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('page/user.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'existing' => function (WireContractCase $case): void {
+                $userId = $this->createUser('Target user');
+                $this->createUser('Neighbour user');
+                $this->underConnectionsOwner(static function () use ($userId): void {
+                    Hilos::$rt->connections->actions->register(self::PERSON_KEY, $userId);
+                });
+
+                $case->assertSent(WireContractServer::frame($this->pageResponseSignal($this->subscribe($userId))));
+            },
+        ]);
     }
 
     public function testRenamingTheOpenUserReachesTheCardAsAUserProfileDelta(): void
@@ -159,22 +180,31 @@ final class UserPageTest extends IntegrationTestCase
     private function holdConnections(): void
     {
         RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::CONNECTIONS_OWNER);
-        $previous = ExecutionContext::currentAgentId();
-        ExecutionContext::setCurrentAgentId(self::CONNECTIONS_OWNER);
-        try {
+        $this->underConnectionsOwner(static function (): void {
             Hilos::$rt->connections[self::ACCEPT_KEY]?->actions->unregister();
             Hilos::$rt->connections->actions->register(self::ACCEPT_KEY, null);
-        } finally {
-            ExecutionContext::setCurrentAgentId($previous);
-        }
+        });
     }
 
-    private function releaseGuest(): void
+    private function releaseConnections(): void
+    {
+        $this->underConnectionsOwner(static function (): void {
+            Hilos::$rt->connections[self::ACCEPT_KEY]?->actions->unregister();
+            Hilos::$rt->connections[self::PERSON_KEY]?->actions->unregister();
+        });
+    }
+
+    /**
+     * Runs one change of the connection table as the agent holding it.
+     *
+     * @param callable(): void $change Connection change
+     */
+    private function underConnectionsOwner(callable $change): void
     {
         $previous = ExecutionContext::currentAgentId();
         ExecutionContext::setCurrentAgentId(self::CONNECTIONS_OWNER);
         try {
-            Hilos::$rt->connections[self::ACCEPT_KEY]?->actions->unregister();
+            $change();
         } finally {
             ExecutionContext::setCurrentAgentId($previous);
         }
@@ -272,6 +302,19 @@ final class UserPageTest extends IntegrationTestCase
      */
     private function pageResponse(array $signals): PageResponseSignalData
     {
+        $data = $this->pageResponseSignal($signals)->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $data);
+        self::assertInstanceOf(PageResponseSignalData::class, $data->data);
+
+        return $data->data;
+    }
+
+    /**
+     * @param list<SignalDTO> $signals Signals one subscribe queued
+     * @return SignalDTO The one page response among them, as the server queued it for the socket
+     */
+    private function pageResponseSignal(array $signals): SignalDTO
+    {
         $response = null;
         foreach ($signals as $signal) {
             $name = $signal->signalName->getName();
@@ -282,11 +325,11 @@ final class UserPageTest extends IntegrationTestCase
             self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
             self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
             self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+            self::assertSame(UserPage::PAGE, $signal->data->data->pageKey);
             self::assertNull($response);
-            $response = $signal->data->data;
+            $response = $signal;
         }
-        self::assertInstanceOf(PageResponseSignalData::class, $response);
-        self::assertSame(UserPage::PAGE, $response->pageKey);
+        self::assertInstanceOf(SignalDTO::class, $response);
 
         return $response;
     }

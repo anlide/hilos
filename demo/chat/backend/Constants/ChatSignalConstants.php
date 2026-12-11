@@ -33,9 +33,6 @@ final class ChatSignalConstants
     /** @var string Subscription page bot signal name */
     public const string SUBSCRIPTION_PAGE_BOT = 'subscription_page_bot';
 
-    /** @var string Subscription page admin signal name */
-    public const string SUBSCRIPTION_PAGE_ADMIN = 'subscription_page_admin';
-
     /** @var string Subscription page admin bots signal name */
     public const string SUBSCRIPTION_PAGE_ADMIN_BOTS = 'subscription_page_admin_bots';
 

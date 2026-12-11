@@ -1,0 +1,96 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "admin_bots",
+          "payload": {
+            "data": {
+              "pageLabel": "Bots",
+              "pageLead": "Library bots: profiles, status, and behavior.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "admin_bots",
+                  "label": "Bots"
+                }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "admin_bots",
+                "label": "Bots",
+                "lead": "Library bots: profiles, status, and behavior."
+              },
+              "pageTabs": [
+                {
+                  "page": "admin_bots",
+                  "label": "Overview"
+                }
+              ]
+            },
+            "windows": {
+              "bots": {
+                "rows": [
+                  {
+                    "rowKey": 1,
+                    "slots": {
+                      "bots": {
+                        "id": 1,
+                        "name": "Helper Bot",
+                        "description": "Helpful assistant",
+                        "style": "formal",
+                        "topics": "support,help",
+                        "personality": "kind",
+                        "active": true,
+                        "reactionDelayMin": 5,
+                        "reactionDelayMax": 30,
+                        "reactionChance": 80,
+                        "topicMatchRequired": true,
+                        "cooldownAfterMessage": 60,
+                        "priority": 0,
+                        "messageCount": 0
+                      },
+                      "botAgentStatuses": {
+                        "status": null
+                      }
+                    }
+                  }
+                ],
+                "sort": [
+                  {
+                    "field": "name",
+                    "direction": "asc"
+                  }
+                ],
+                "filter": {},
+                "limit": 10,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": {
+                  "name": "Helper Bot",
+                  "id": 1
+                },
+                "lastAnchor": {
+                  "name": "Helper Bot",
+                  "id": 1
+                },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/windows/bots/rows/0/rowKey": "id",
+        "/data/payload/windows/bots/rows/0/slots/bots/id": "id",
+        "/data/payload/windows/bots/firstAnchor/id": "id",
+        "/data/payload/windows/bots/lastAnchor/id": "id"
+      }
+    }
+  }
+}

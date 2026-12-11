@@ -13,14 +13,22 @@ use Demo\Chat\Moderation\ChatModerationKindKey;
 use Demo\Chat\Pages\DTO\Main\MessageActionDTO;
 use Demo\Chat\Pages\MainPage;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
+use Hilos\Constants\SignalConstants;
 use Hilos\Core\Exception\EmptyValueException;
 use Hilos\Core\Exception\ItemNotFoundForUpdateException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Files\Upload\ProfilePhotoUploadTarget;
 use Hilos\HilosException;
 use Hilos\Runtime\State\Item\HilosUpload;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -32,6 +40,7 @@ final class MainPageMessageValidationTest extends IntegrationTestCase
     private const string ACCEPT_KEY = 'message-ak';
 
     use ChatModerationFixture;
+    use ChatClientActionRequest;
 
     private int $userId;
 
@@ -160,6 +169,25 @@ final class MainPageMessageValidationTest extends IntegrationTestCase
         self::assertSame(['done'], $check->clientUploadIds);
     }
 
+    /**
+     * The chat client reads the sample's message as the page's own payload, and a message with neither text nor files is
+     * refused with the sample's frame - an untracked one, since the composer sends the message without a request id.
+     */
+    public function testAnswersTheFramesOfItsWireContractSample(): void
+    {
+        $this->assertSignedIn();
+        $this->drainSignals();
+
+        WireContract::read('action/message.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'request' => function (WireContractCase $case): void {
+                $this->assertChatClientReceives($case, self::ACCEPT_KEY);
+            },
+            'refused' => function (WireContractCase $case): void {
+                $case->assertSent($this->refusal(['content' => '   ', 'attachments' => []]));
+            },
+        ]);
+    }
+
     /** Confirms the fixture uses the person's persisted session. */
     private function assertSignedIn(): void
     {
@@ -213,5 +241,37 @@ final class MainPageMessageValidationTest extends IntegrationTestCase
         } finally {
             ExecutionContext::setCurrentAcceptKey(null);
         }
+    }
+
+    /**
+     * Sends one untracked message frame through the real page router and takes the refusal it is answered with.
+     *
+     * @param array<string, mixed> $payload Message payload as the composer sends it
+     * @return string Text of the one action-error frame the page answers the connection with
+     */
+    private function refusal(array $payload): string
+    {
+        $agent = new ChatAgent();
+        $router = new PageSignalRouter(
+            new HilosPageFactory($agent, Hilos::class),
+            new ActionRouteConfig([ChatSignalConstants::MESSAGE => MainPage::PAGE]),
+        );
+        $this->underAgent(
+            $agent,
+            static fn () => $router->dispatchAction(
+                new WebSocketActionSignalDTO(self::ACCEPT_KEY, ChatSignalConstants::MESSAGE, $payload),
+                'websocket',
+            ),
+        );
+
+        $refusals = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === SignalConstants::ACTION_ERROR) {
+                $refusals[] = $signal;
+            }
+        }
+        self::assertCount(1, $refusals);
+
+        return WireContractServer::frame($refusals[0]);
     }
 }

@@ -1,0 +1,60 @@
+{
+  "cases": {
+    "existing": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "bot",
+          "payload": {
+            "entities": {
+              "bot": {
+                "id": 26,
+                "name": "Present bot",
+                "description": "Described for the card",
+                "style": "plain",
+                "topics": "testing",
+                "personality": "patient",
+                "active": true
+              }
+            },
+            "data": {
+              "botStatus": {
+                "botId": 26,
+                "status": "joined",
+                "updatedAt": 1797022259
+              }
+            },
+            "lists": {
+              "botProfile": {
+                "items": [
+                  {
+                    "itemKey": 26,
+                    "slots": {
+                      "bots": {
+                        "id": 26,
+                        "name": "Present bot",
+                        "description": "Described for the card",
+                        "style": "plain",
+                        "topics": "testing",
+                        "personality": "patient",
+                        "active": true
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/entities/bot/id": "id",
+        "/data/payload/data/botStatus/botId": "id",
+        "/data/payload/data/botStatus/updatedAt": "time",
+        "/data/payload/lists/botProfile/items/0/itemKey": "id",
+        "/data/payload/lists/botProfile/items/0/slots/bots/id": "id"
+      }
+    }
+  }
+}

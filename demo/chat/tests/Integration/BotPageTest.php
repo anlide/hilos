@@ -37,6 +37,9 @@ use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /**
@@ -104,6 +107,19 @@ final class BotPageTest extends IntegrationTestCase
         );
         self::assertSame($before, $response->payload->data[BotStatusBrowserData::DATA]);
         self::assertSame($before, Hilos::$rt->botAgentStatuses[(string)$botId]->toArray());
+    }
+
+    public function testExistingIdAnswersTheFrameOfItsWireContractSample(): void
+    {
+        WireContract::read('page/bot.json', dirname(__DIR__) . '/wire-contracts')->prove([
+            'existing' => function (WireContractCase $case): void {
+                $botId = $this->createBot('Present bot', true);
+                $this->createBot('Neighbour bot', true);
+                $this->writeStatus($botId, StateBotAgentStatus::STATUS_JOINED);
+
+                $case->assertSent(WireContractServer::frame($this->pageResponseSignal($this->subscribe($botId))));
+            },
+        ]);
     }
 
     public function testNoStatusRowArrivesEmptyAndDoesNotStartTheBot(): void
@@ -411,6 +427,19 @@ final class BotPageTest extends IntegrationTestCase
      */
     private function pageResponse(array $signals): PageResponseSignalData
     {
+        $data = $this->pageResponseSignal($signals)->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $data);
+        self::assertInstanceOf(PageResponseSignalData::class, $data->data);
+
+        return $data->data;
+    }
+
+    /**
+     * @param list<SignalDTO> $signals Signals one subscribe queued
+     * @return SignalDTO The one page response among them, as the server queued it for the socket
+     */
+    private function pageResponseSignal(array $signals): SignalDTO
+    {
         $response = null;
         foreach ($signals as $signal) {
             $name = $signal->signalName->getName();
@@ -422,11 +451,11 @@ final class BotPageTest extends IntegrationTestCase
             self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
             self::assertSame(self::ACCEPT_KEY, $signal->data->targetAcceptKey);
             self::assertInstanceOf(PageResponseSignalData::class, $signal->data->data);
+            self::assertSame(BotPage::PAGE, $signal->data->data->pageKey);
             self::assertNull($response);
-            $response = $signal->data->data;
+            $response = $signal;
         }
-        self::assertInstanceOf(PageResponseSignalData::class, $response);
-        self::assertSame(BotPage::PAGE, $response->pageKey);
+        self::assertInstanceOf(SignalDTO::class, $response);
 
         return $response;
     }

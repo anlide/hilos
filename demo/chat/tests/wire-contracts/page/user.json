@@ -1,0 +1,55 @@
+{
+  "cases": {
+    "existing": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "user",
+          "payload": {
+            "entities": {
+              "user": {
+                "id": 8,
+                "name": "Target user",
+                "lastActivity": 1797022260550
+              }
+            },
+            "data": {
+              "userPresence": {
+                "userId": 8,
+                "presence": "online",
+                "onlineSessionCount": 1
+              },
+              "userMerge": [],
+              "personPhoto": []
+            },
+            "lists": {
+              "userProfile": {
+                "items": [
+                  {
+                    "itemKey": 8,
+                    "slots": {
+                      "users": {
+                        "id": 8,
+                        "name": "Target user",
+                        "lastActivity": 1797022260550
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/entities/user/id": "id",
+        "/data/payload/entities/user/lastActivity": "time",
+        "/data/payload/data/userPresence/userId": "id",
+        "/data/payload/lists/userProfile/items/0/itemKey": "id",
+        "/data/payload/lists/userProfile/items/0/slots/users/id": "id",
+        "/data/payload/lists/userProfile/items/0/slots/users/lastActivity": "time"
+      }
+    }
+  }
+}

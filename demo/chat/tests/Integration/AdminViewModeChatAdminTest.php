@@ -65,7 +65,7 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
     private const string TEST_AGENT = 'admin-view-mode-chat-admin-test';
     private const string SUPERFAN_AGENT_ID = 'test-superfan-agent-id';
 
-    private int $botId;
+    private ?int $botId = null;
 
     /**
      * Initializes the chat browser context, registers truth sources, enables the view mode, and seeds data.
@@ -107,11 +107,16 @@ final class AdminViewModeChatAdminTest extends IntegrationTestCase
     }
 
     /**
-     * Disables the view mode, clears runtime collections, and resets router and truth-source claims.
+     * Disables the view mode, removes the bot of the case, clears runtime collections, and resets router and
+     * truth-source claims. The bot goes because the bots page lists the whole table: a bot left behind by one case
+     * would stand in the window of every later one.
      */
     protected function tearDown(): void
     {
         Hilos::$rt->hilosAdminViewModeRuntime?->actions->set(false);
+        if ($this->botId !== null && isset(Hilos::$db->bots[$this->botId])) {
+            Hilos::$db->bots[$this->botId]->actions->delete();
+        }
         RtTruthSourceRegistry::unregisterDaemon(AdminViewModeRuntime::RT_ITEM);
         Hilos::$rt->superfanAgentStatuses->actions->clear();
         Hilos::initBrowser();

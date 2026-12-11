@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "message",
+        "data": {
+          "content": "Hello, chat",
+          "attachments": []
+        }
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "message",
+          "reason": "Message cannot be empty"
+        },
+        "outcome": "fail"
+      }
+    }
+  }
+}
