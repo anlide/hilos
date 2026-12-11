@@ -74,13 +74,11 @@ abstract class RtItem
     }
 
     /**
-     * Since when this row's source has been unreachable, if it has (HIL-711).
+     * Since when this copy stopped being kept current (HIL-711).
      *
-     * On a cluster a row may be a replica of another node's, and a broken link leaves that copy
-     * exactly as it was — served, and no longer kept up to date. This is the only way to ask how
-     * old it may be, and the one a reader consults before an irreversible decision; a reader that
-     * only displays the row is welcome to ignore it, which is why the mark refuses nothing on its
-     * own. A row this node writes itself is always fresh, and so is every row off a cluster.
+     * After the origin node's session ends, a replica still serves its last value alongside
+     * this mark. A refused RT write can also mark the affected copy. A reader making an
+     * irreversible decision can consult the mark and a display can keep showing the value.
      *
      * A standalone state item — a framework singleton with no collection around it — answers
      * fresh: nothing replicates it, since every master writes its own node's copy.

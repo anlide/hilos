@@ -35,9 +35,8 @@ use Hilos\Hilos;
  * incarnation of it is speaking — so this map does not try: the double start is placement's to
  * catch, and it is caught by the registry re-check a firing deadline makes (HIL-719) and, for a
  * copy left on a node that stayed linked, by that node checking the leader's placement view
- * against what it hosts (HIL-976). Carrying
- * the fact that a node came back as a NEW process on the handshake is separate work again
- * (proposal P-222).
+ * against what it hosts (HIL-976). The handshake's start value identifies the node process.
+ * A changed value ends the old session with NewStart. Placement checks the agent incarnation.
  *
  * An agent declared {@see AgentScope::NODE} is outside all of that, both halves of it. Placement
  * does not place it, so it never moves and its id standing on every node is the declaration

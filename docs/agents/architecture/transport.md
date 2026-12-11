@@ -48,8 +48,7 @@ This page defines one rule, in three parts:
     worker's lifecycle report. Loss of that worker ends the wait for its report;
 - The framework repeats nothing on a sender's behalf, and whether to send again
   is the sender's decision, made from the outcome it was told:
-  - the resends a subsystem makes after a replaced link are gone
-    (not in the code yet — HIL-2370);
+  - the resends a subsystem makes after a replaced link are gone;
   - an agent may send a confirmed signal again based on its outcome. An
     unconfirmed signal has no outcome and is not retried by the framework.
 

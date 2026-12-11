@@ -22,11 +22,12 @@ use WeakReference;
 /**
  * Which RT rows this process holds a frozen copy of, and since when.
  *
- * A replica whose owner became unreachable is still served — refusing everything on a broken
- * link would replace a stale answer with an empty one, which is no more true (HIL-711). What
- * changes is that the row now carries an answer to "is its source still reachable": frozen since
- * moment T, or fresh. What a reader does with that answer is the reader's own decision, and only
- * one of them in the framework refuses outright ({@see HilosSessionRotations::claimable()}).
+ * When the origin node's session ends, readers still receive the last replica and can see
+ * when it stopped being kept current (HIL-711). The same session can resume with a replacement
+ * writer after a brief outage. After session loss, a snapshot, delta, or holder offer can
+ * confirm the replica. A refused RT write marks the affected copy until a snapshot supplies
+ * a new base. Readers decide how to use a frozen row, and one framework reader refuses outright
+ * ({@see HilosSessionRotations::claimable()}).
  *
  * The mark lives BESIDE the rows rather than in them. A row is the owner's copy, byte for byte
  * as it was handed over, and a housekeeping field added to it would travel into the projection
@@ -43,11 +44,10 @@ use WeakReference;
  * the master that recorded the observation. So the question a mark answers is about the subject
  * of the row, never about who put the row here.
  *
- * The store lives in BOTH processes and is read the same way in both. In the master it is filled
- * when a link drops - from the origin map ({@see RtReplicaOriginMap}), and from the id of the
- * node that went away; in a worker it is filled by the frame the master sends. Static for the
- * reason {@see RtSnapshot} is: there is one runtime per process, and this is a fact about that
- * process's copy of it.
+ * The master marks replicas at session end using the departing node's id and the origin map
+ * ({@see RtReplicaOriginMap}). Workers receive the marks from the master. The store is static
+ * for the same reason as {@see RtSnapshot}: there is one runtime per process, and the marks
+ * describe that process's copy of it.
  *
  * Time is measured by the receiver's clock. Node clocks are not synchronised, and the reader's
  * question is "how long have I been unable to hear about this", not "when did the owner last
@@ -204,13 +204,12 @@ final class RtStaleness
     /**
      * Marks the named rows of a collection as frozen since a moment.
      *
-     * The earliest mark on a row wins: a row already frozen stays frozen from when it first
-     * was, because that is when the reader stopped hearing about it. A second link dropping
-     * cannot make a row younger.
+     * An already frozen row keeps the earliest loss moment. A later session end can mark the
+     * same row again while the copy still awaits confirmation.
      *
      * @param string $collectionKey RT collection the rows belong to
-     * @param list<string> $stateIds Rows whose source became unreachable
-     * @param float $since Microtime of the receiver's clock when it did
+     * @param list<string> $stateIds Rows whose copies stopped being kept current
+     * @param float $since Loss moment as microtime on the receiver's clock
      */
     public static function mark(string $collectionKey, array $stateIds, float $since): void
     {

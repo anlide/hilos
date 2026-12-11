@@ -5007,11 +5007,10 @@ abstract class BrowserContext
     /**
      * Whether any of the items a slot was built from is a copy that stopped being updated.
      *
-     * The question is asked of the item and not of the collection it came from: on a cluster a
-     * collection holds this node's own rows beside replicas of somebody else's, and only some of
-     * the replicas are behind a link that dropped ({@see RtItem::staleSince()}). A database item
-     * is never asked, because a cluster shares one database and a database row has no other copy
-     * to fall behind (HIL-800).
+     * Freshness is checked per RT item ({@see RtItem::staleSince()}). A collection can hold
+     * local rows and replicas from several nodes, and only some copies may be stale after an
+     * origin's session ends or an RT write is refused. The cluster shares one database, so a
+     * database row has no other copy to fall behind (HIL-800).
      *
      * One frozen item is enough for the whole slot. A slot built out of many rows shows one value
      * assembled from all of them, and a value assembled partly out of frozen rows is a frozen

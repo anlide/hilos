@@ -23,18 +23,15 @@ use WeakReference;
  * directions — ownership from the workers' reports about their own agents, origin from the
  * frames the peer transport delivers — and asked in opposite situations.
  *
- * What it exists for is a question a node cannot otherwise answer: when a link drops, which of
- * the rows this node holds have just stopped being kept up to date. A replica is written into
- * the same collection as everything else, so after the write it is indistinguishable from a row
- * this node produced itself; only the frame knew where it came from, and the frame is gone by
- * the time the link closes. Written down here, the answer survives it ({@see RtStaleness}).
+ * When an origin node's session ends, the map identifies which replicas need a stale mark
+ * ({@see RtStaleness}). Replicas and locally written rows share the same collection. The map
+ * retains the origin carried by the frame after the frame has been processed.
  *
  * Keyed by row and not by collection, because with ownership by keys (HIL-589) one collection
  * has several remote owners at once: a fleet member writes the rows it named and its neighbours
  * write theirs. Losing one of them must freeze its rows and leave the others alone.
  *
- * Rows written locally are simply absent, and that is the whole of what "fresh" means here: this
- * node holds them itself, so no link can stop them being current.
+ * Rows written locally are absent from this origin index.
  */
 final class RtReplicaOriginMap
 {
@@ -99,7 +96,7 @@ final class RtReplicaOriginMap
     }
 
     /**
-     * @param string $nodeId Origin whose last link closed
+     * @param string $nodeId Origin whose session ended
      * @param float $at Receiver's loss moment, also applicable to rows not yet applied
      */
     public function loseConfirmations(string $nodeId, float $at): void
@@ -267,9 +264,9 @@ final class RtReplicaOriginMap
     /**
      * Every row this node holds a replica of that one node wrote.
      *
-     * The question asked the moment a link to that node closes: those rows are the ones whose
-     * source has just become unreachable ({@see DaemonManager::noteNodeUnreachable()}), and the
-     * transport knows only the node id ({@see RtSyncSink}).
+     * On departure, the transport supplies the node id and the ended session
+     * ({@see RtSyncSink::noteNodeUnreachable()}). The rows are indexed by origin node id,
+     * which identifies the replicas to consider for freezing ({@see DaemonManager::noteNodeUnreachable()}).
      * Only the requested origin's index is visited. Original collection and row positions are
      * sorted once after an older position moves here; later reads reuse that order.
      *

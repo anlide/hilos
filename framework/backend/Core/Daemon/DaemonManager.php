@@ -882,12 +882,6 @@ abstract class DaemonManager extends BaseManager implements
     private RtClusterClaimRegistry $rtClaimRegistry;
     private ?int $rtClaimElectionPendingTerm = null;
 
-    /** @var array<string, RtClaimRefusalList> Last normalized decisions per remote recipient in this authority */
-    private array $preparedRemoteRtClaimRefusals = [];
-
-    /** @var ?WeakMap<RtClaimRefusal, bool> Exact remote handoffs, false while the placement call is on the stack */
-    private ?WeakMap $remoteRtClaimRefusalHandoffs = null;
-
     /** @var CommandReplyOrigins Node holding each console connection answered on this node */
     private readonly CommandReplyOrigins $commandReplyOrigins;
 
@@ -9376,10 +9370,10 @@ abstract class DaemonManager extends BaseManager implements
      * snapshot of the collection by a node linked now was published here, an offer of rows that node
      * wrote is passed over too ({@see RtCopyConfirmation::wasHandedOver()}): that node brings its own
      * rows - on the handshake and in answer to the announcement - and a holder's copy of one may be a
-     * row it deleted since. The rows of a node whose link closed come from the holders alone, and so do
-     * the rows of a linked node no snapshot of the collection came from: an owner short of an operation
-     * hands nothing over (HIL-696) - even beside another node's snapshot of its own area of the same
-     * collection - and its rows have no other way here.
+     * row it deleted since. Once the origin's session ends, its snapshots from that session can no
+     * longer arrive and holders can supply the missing rows. Holders also supply rows of a linked
+     * node that sends no snapshot of the collection: an owner short of an operation hands nothing
+     * over (HIL-696), even beside another node's snapshot of its own area of the same collection.
      *
      * @param PeerNodeSession $session Exact session of the holder offering these rows
      * @param string $originNodeId Id of the node that wrote these rows
@@ -12209,11 +12203,11 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Thaws the peer's router row when its link is restored.
+     * Thaws the peer's router row when the full hand-over restores reachability.
      *
-     * Implements {@see RtSyncSink}. A link does not confirm each replica, so it leaves their
-     * stale marks in place. Snapshots, row deltas, and holder offers clear them when received.
-     * A row none of these paths sends remains marked until its next write (HIL-1178).
+     * Implements {@see RtSyncSink}. Each replica keeps its mark until a snapshot, row delta,
+     * or holder offer confirms it. A row none of these paths sends remains marked until its
+     * next write (HIL-1178).
      *
      * The node's own router row thaws here too, the mirror of the freeze above (HIL-876).
      * {@see self::clearStaleness()} decides by itself whether a frame is owed, so there is no
@@ -12221,8 +12215,7 @@ abstract class DaemonManager extends BaseManager implements
      *
      * The rows of that node this one holds of a collection it does not read are dropped
      * ({@see self::dropRtCopy()}): they stayed, frozen, when the last reader here went while the node
-     * was out of reach, and now that it is back nothing here needs them, or their mark. The link by
-     * itself lifts no mark; only that drop takes the rows nobody needs.
+     * was out of reach, and now that it is back nothing here needs the rows or their marks.
      *
      * @param string $nodeId Node this one can reach again
      */

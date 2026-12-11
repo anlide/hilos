@@ -28,10 +28,9 @@ final class HilosUserPresenceSummary
     /**
      * Creates a runtime summary for one user's active connections.
      *
-     * The count and the freshness answer two different questions and neither stands in for the
-     * other: on a cluster the connections of a user can be replicas of another node's, and a
-     * broken link leaves the last count served and no longer moving. Saying `online: 2` about a
-     * node nobody can hear from is the reading this second member exists to qualify (HIL-800).
+     * The count still includes a node's last known connections after its session ends.
+     * The separate freshness flag shows whether the count includes a stale copy (HIL-800),
+     * including a copy marked stale after a refused RT write.
      *
      * The default is fresh, so a presence source that knows nothing of clusters keeps the
      * constructor it had and answers the truth for a single node.
