@@ -1316,14 +1316,17 @@ session-cookie name helpers (`sessionCookie.ts`) live in
 
 The helpers of the stand's residents live in the same two homes, once for every
 demo that reaches the stand: `standGateway.mjs`, `standOAuth.mjs`, `standSms.mjs`,
-`standTelegram.mjs`, `standModel.mjs` and `standMailbox.mjs` in
-`framework/frontend/scripts/`, and the person at the OAuth consent window in
-`framework/frontend/e2e/standOAuthUser.ts`. A resident's helper is born here with
-its first leaf; a demo does not copy it, and keeps only a wrapper that turns a
-resident's raw answer into its own terms. The framework parses a moderation
-verdict, so its wrapper `dictateModerationVerdict(key, allow, reason)` lives in
-`standModel.mjs` beside `dictateModelAnswer`. The addresses — `STAND_GATEWAY_URL` and
-`MAILPIT_URL` — come from the environment of the demo's runner, and the resident
+`standTelegram.mjs`, `standModel.mjs`, `standExternalModel.mjs` and
+`standMailbox.mjs` in `framework/frontend/scripts/`, and the person at the OAuth
+consent window in `framework/frontend/e2e/standOAuthUser.ts`. A resident's helper
+is born here with its first leaf; a demo does not copy it, and keeps only a
+wrapper that turns a resident's raw answer into its own terms. The framework
+parses a moderation verdict, so its wrapper
+`dictateModerationVerdict(key, allow, reason)` lives in `standModel.mjs` beside
+`dictateModelAnswer`, and its external model twin
+`dictateExternalModerationVerdict(key, allow, reason, usage)` in
+`standExternalModel.mjs` beside `dictateExternalModelAnswer`. The addresses —
+`STAND_GATEWAY_URL` and `MAILPIT_URL` — come from the environment of the demo's runner, and the resident
 itself is described in [stand-services.md](../stand-services.md).
 
 ### `dismissToasts(page)` — when the notice is in the way

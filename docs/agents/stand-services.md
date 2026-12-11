@@ -21,7 +21,7 @@ Polls sets both roles to the same `/model` resident on its test stand.
 Concert-tickets wires both roles to this resident on its cluster browser stand;
 the gateway and browser runner are provided by that stand's `e2e` profile.
 This reuses `/model`; it does not introduce a moderator stub or a new container.
-See [the external model resident](#the-external-model-resident) for the planned
+See [the external model resident](#the-external-model-resident) for the
 OpenAI-compatible and Claude Messages entrances.
 
 ## Why a Stand Emulates Rather Than Stubs
@@ -75,7 +75,8 @@ uses must not need a package.
 
 A resident is a **route prefix**. `SmsRoutes::CHANNEL` is `sms`,
 `TelegramRoutes::CHANNEL` is `telegram`, `OAuthRoutes::CHANNEL` is `oauth`,
-`ModelRoutes::CHANNEL` is `model`, and every route of the resident hangs under
+`ModelRoutes::CHANNEL` is `model`, `ExternalModelRoutes::CHANNEL` is
+`external-model`, and every route of the resident hangs under
 `/<channel>/…`, registered by an exact method and path through
 `src/GatewayRoutes.php` — the routes of ONE connection.
 The gateway builds them for every connection it accepts
@@ -238,9 +239,11 @@ result; or the browser.
    are this kind. The local model has moved in (HIL-925): prefix `model`, the
    completion protocol (`POST /model/api/generate`, answered in Ollama's
    envelope, of which the product reads only `response`), and the answer is
-   dictated by the spec (`POST /model/test/answer`). See
-   [the external model resident](#the-external-model-resident) for the next
-   interlocutor.
+   dictated by the spec (`POST /model/test/answer`). The external model is
+   the second interlocutor (HIL-263): prefix `external-model`, Chat Completions
+   and Claude Messages at one entrance per destination, the answer dictated by
+   the spec (`POST /external-model/test/answer`) — see
+   [the external model resident](#the-external-model-resident).
 3. **A redirect through the browser.** The participant is not the daemon but the
    browser: it leaves for the emulator's page and comes back on the callback
    with a code, and the daemon then exchanges that code for a token over HTTP.
@@ -273,26 +276,84 @@ mistake this page is written to prevent.
 
 ### The External Model Resident
 
-The external model resident supports OpenAI-compatible Chat Completions and
-Claude Messages. Use the [profile's protocol and address](architecture/llm-routing.md#3-the-router-api--one-seam-above-clientfactory)
-to send a real request to the corresponding stand entrance. The stand lets
-the scenario distinguish OpenAI from a separately configured compatible
-service even though both use Chat Completions
-(not in the code yet — HIL-263).
+The external model resident (`src/ExternalModelRoutes.php`, prefix
+`external-model`, HIL-263) speaks OpenAI-compatible Chat Completions and Claude
+Messages at three entrances, one per destination, so a scenario tells OpenAI
+from a separately configured compatible service even though both speak Chat
+Completions. Use the [profile's protocol and address](architecture/llm-routing.md#3-the-router-api--one-seam-above-clientfactory)
+to send a real request to the corresponding stand entrance:
 
-Give each scenario its own correlation key. Dictate a reply and its input and
-output token counts, or arrange a provider error. Trigger a text or image call
-through the product and read the scoped request observations. Check which
-entrance and destination received it, which model was requested and whether
-the expected text or image arrived. Observations identify the test credential
-by an identifier and omit its value. Use the same scoped observations to
-check whether a [moderation refusal](architecture/moderation.md#finding-a-check-in-logs)
-sent a model request (not in the code yet — HIL-263).
+| Entrance | Destination | Protocol |
+|---|---|---|
+| `POST /external-model/openai/v1/chat/completions` | `openai` | `chat-completions` |
+| `POST /external-model/compatible/v1/chat/completions` | `compatible` | `chat-completions` |
+| `POST /external-model/claude/v1/messages` | `claude` | `messages` |
 
-Clean up the scenario's observations, unused answers and behaviors by its
-correlation key, following the [local model's route split](#the-halves-of-a-residents-routes).
-Cleanup is scoped to the scenario so parallel scenarios retain their own
-state (not in the code yet — HIL-263).
+An entrance refuses what its provider refuses, in the provider's error
+envelope, before it looks for an answer, and a refused call spends nothing.
+Chat Completions without `Authorization: Bearer <credential>` gets 401
+`invalid_api_key`; Messages without `x-api-key` gets 401 `authentication_error`,
+and without `anthropic-version` 400. Both refuse with 400
+`invalid_request_error` a call whose `model` is not a nonempty string, whose
+`messages` is not a nonempty list or which asks for `stream: true`; Messages
+also a `max_tokens` that is not an integer above zero. Streaming, tools and
+`/v1/models` are not emulated. The key is found as on the local model, as a
+substring — here of the conversation's text: the string content or the `text`
+parts of every message, and for Messages the `system` prompt before them.
+
+**A dictation names no destination.** `POST /external-model/test/answer` with
+`{key, response, inputTokens?, outputTokens?, stopReason?}` and
+`POST /external-model/test/error` with `{key, status}` (400–599) both join ONE
+queue of the key, and the next call whose text carries the key takes what is
+first in it at whichever entrance it arrives. The spec does not need to know
+where the product routes its call; the observations tell it afterwards. An
+answer comes back in the entrance's envelope — a `chat.completion` with
+`usage` `prompt_tokens`, `completion_tokens` and `total_tokens`, or a Messages
+`message` with `usage` `input_tokens` and `output_tokens`; a count not dictated
+has no key, and with neither there is no `usage`. `stopReason` is the
+`finish_reason` or `stop_reason` (`stop` or `end_turn` when left out), and
+`refusal` makes a Messages answer a refusal. An error comes back in the
+protocol's error envelope with the dictated status — a 429 is
+`rate_limit_exceeded` in Chat Completions and `rate_limit_error` in Messages.
+Play a provider's error with this route, not with the
+[`status` lever](#behavior-handles): the lever answers the house's
+`STATUS_DICTATED` body instead of the protocol's envelope, and a dictation under
+the same key stays queued for the next call. A call nobody dictated for gets
+`503 {"ok":false,"error":"ANSWER_NOT_DICTATED"}`, as on the local model. A
+refused dictation is a 400 `{"ok":false,"error":<code>}` with `FIELD_UNKNOWN`,
+`KEY_REQUIRED`, `RESPONSE_REQUIRED`, `COUNT_INVALID`, `STOP_REASON_INVALID` or
+`STATUS_OUT_OF_RANGE`.
+
+`GET /external-model/test/requests?key=<test-key>` reads only that key's
+arrivals, in order, as `{ordinal, key, destination, protocol, model, credential,
+imageHashes}`: the entrance the call reached, the `model` it asked for (null
+when it named none as a string), the credential as the first eight hex
+characters of its SHA-256 (null when the call carried none) and the SHA-256 of
+each decoded inline image. Neither the text nor the credential itself is kept.
+A call is observed when its text carries a key the resident knows — one with an
+answer or an error still queued, or a behavior declared for the entrance — and
+before the levers and the entrance's checks play out, so a refused call is
+observed too; a call that carries no such key gets the entrance's refusal, or
+the 503 when it passes the checks, and leaves no trace either way.
+Check through them which destination and model a text or image call reached,
+with which credential, and whether a
+[moderation refusal](architecture/moderation.md#finding-a-check-in-logs) sent a
+model request at all.
+
+`POST /external-model/test/forget` with `{key}` idempotently removes only that
+key's observations, unspent answers and errors, and the behaviors declared for
+it on the three entrances, following the
+[local model's route split](#the-halves-of-a-residents-routes); parallel
+scenarios keep their own state. The spec helper is
+`framework/frontend/scripts/standExternalModel.mjs`:
+`dictateExternalModelAnswer()`, `dictateExternalModelError()`,
+`dictateExternalModerationVerdict()`, `readExternalModelRequests()`,
+`forgetExternalModelKey()`, `credentialId()` for the fingerprint of a known
+credential, and `EXTERNAL_MODEL_PATHS` for `dictateGatewayBehavior()`. The key
+is `modelKey()` of `standModel.mjs`. The resident is held to its contract by
+`framework/tests/Unit/StandGateway/ExternalModelRoutesTest.php` over socket
+pairs, and through the real gateway by
+`demo/chat/tests/e2e/tests/stand-external-model.spec.ts`.
 
 ## What a Resident Catches Is Read as Mail
 
@@ -605,7 +666,8 @@ and name it before writing.
    under `/<channel>/…` through `provider()`, naming the key of each route, and the
    test half under `/<channel>/test/…` through `test()`. No test half when there is
    nothing to arrange up front, as with SMS. For an interlocutor the test half is
-   where the spec dictates the answer (`POST /model/test/answer`). A resident a
+   where the spec dictates the answer (`POST /model/test/answer`,
+   `POST /external-model/test/answer`). A resident a
    BROWSER visits registers its screens through `page()` instead — no key, no
    levers, and no declaration can name such a path.
 3. **One entry in the `$residents` list of `StandGatewayTlsServer`'s
@@ -663,13 +725,16 @@ and name it before writing.
    helper is a `waitFor<Channel>…()` that reads the letter by recipient (through
    `standMailbox.mjs`), and one function per test handle; for an interlocutor,
    the one function that dictates the answer (`dictateModelAnswer()` in
-   `standModel.mjs`), with the key coined by `modelKey()` of the same module.
+   `standModel.mjs`, `dictateExternalModelAnswer()` in `standExternalModel.mjs`),
+   with the key coined by `modelKey()` of `standModel.mjs` for both.
    A wrapper that turns the resident's raw answer into somebody's terms lives
    with whoever PARSES the answer, because the gateway hands back raw text and
    belongs to no demo. The moderation verdict is parsed by the framework's
    moderator, whichever demo asks, so its wrapper
    `dictateModerationVerdict(key, allow, reason)` lives in `standModel.mjs`
-   beside `dictateModelAnswer()`. A demo keeps a wrapper of its own only when
+   beside `dictateModelAnswer()`, and the external model's
+   `dictateExternalModerationVerdict(key, allow, reason, usage)` in
+   `standExternalModel.mjs`. A demo keeps a wrapper of its own only when
    its own product parses the answer. The price is paid by every spec with a
    moderated action — a message, a new name, a picture: it dictates a verdict
    BEFORE the action, one for each check the action starts, and one that does
@@ -687,8 +752,10 @@ and name it before writing.
 What a resident does NOT bring:
 
 - its own container, its own port, its own image;
-- its own way of reading delivered messages — those go to Mailpit; the model's
-  scoped arrival observations above carry only ordinals and image hashes;
+- its own way of reading delivered messages — those go to Mailpit; the models'
+  scoped arrival observations above carry no text — ordinals and image hashes,
+  and on the external model the entrance, the model and a credential
+  fingerprint;
 - its own state file or its own reset;
 - a new in-process stub in the framework "for the unit tests". That is the
   sunset rule, next.
@@ -738,7 +805,7 @@ The eight directions, and where each stands. This table is also the epic's map:
 | OAuth — `framework/backend/Auth/OAuth/HttpOAuthProvider.php` | the emulator, `/oauth/<profile>`; the three demos sign in through it | — | closed (HIL-923, HIL-924) |
 | Code delivery — `framework/backend/Auth/Verification/LogVerificationDeliverer.php` | writes the code to the log, sunset | delivery through the stand | no leaf yet; leaves with whatever touches it |
 | Local model — `framework/backend/LLM/Local/Chat/AsyncOllamaChatProvider.php` | the stand gateway, `/model`; chat moderation asks it | — | closed (HIL-925 the channel, HIL-927 moderation) |
-| External model | — | [OpenAI-compatible and Claude Messages emulation](#the-external-model-resident) | (not in the code yet — HIL-263) |
+| External model — `framework/backend/LLM/External/Chat/AsyncOpenAIChatProvider.php` | the resident stands in the stand gateway, `/external-model` ([OpenAI-compatible and Claude Messages emulation](#the-external-model-resident)); no demo profile calls it yet — HIL-332, HIL-2532 and HIL-2533 bring them to it | — | closed (HIL-263) |
 | Web Push — `framework/backend/Push/WebPushRequestFactory.php`, `Push/Delivery/PushEndpointSend.php` | nothing | does not settle by address substitution | a separate interview of HIL-918, [below](#what-the-house-cannot-house-yet) |
 
 An emulator proves the route, not the provider behind it; what only a real

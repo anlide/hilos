@@ -12,9 +12,9 @@ use Closure;
  * Which numbers are declared absent from Telegram, how a provider route answers the calls
  * a spec declared a behavior for, the releases a spec sent for held answers, the world of the
  * OAuth emulator - which accounts exist at a provider, which codes and tokens it has handed
- * out, and the orders for expired codes - and what the local model answers next live in one
- * JSON file under an exclusive lock. That is the whole of the storage design, and it is
- * enough: one runner, a few writes per suite. A resident keeps no store of its own.
+ * out, and the orders for expired codes - and what the local and the external model answer
+ * next live in one JSON file under an exclusive lock. That is the whole of the storage design,
+ * and it is enough: one runner, a few writes per suite. A resident keeps no store of its own.
  *
  * The file was forced by PHP's built-in server, which re-entered the script for every
  * request and kept nothing in memory. The gateway has been one long-lived process since
@@ -23,7 +23,9 @@ use Closure;
  *
  * What arrived is deliberately NOT here (HIL-653). A caught message leaves as a letter
  * to Mailpit, so the readable side of every channel is the inbox a person already
- * opens. The model alone keeps scoped arrival ordinals and image hashes here, without prompts or bytes.
+ * opens. The two models alone keep scoped observations here - arrival ordinals and image hashes, and
+ * for the external one the destination, the model asked for and a fingerprint of the credential -
+ * without prompts, bytes or the value of a key.
  *
  * The file is deliberately not a volume. State that outlives the container would
  * make a spec's outcome depend on what an earlier run left behind, which is exactly
@@ -45,6 +47,8 @@ final class Store
         'oauthExpiredCodes' => [],
         'answers' => [],
         'modelRequests' => [],
+        'externalAnswers' => [],
+        'externalRequests' => [],
     ];
 
     /** @var array<string, array<string, array<int, Closure(): void>>> Process-local wait handles, never stored rows */
@@ -361,6 +365,158 @@ final class Store
     }
 
     /**
+     * Puts a dictation for the external model at the end of the queue of one key.
+     *
+     * One queue holds both kinds - an answer and a provider error - because a spec writes "first a
+     * 429, then the answer" as two dictations on one key, and they must play out in that order.
+     * The entrance is not part of the key: a dictation answers whichever entrance the product's
+     * call with the key arrives at, and the observation says which one it was.
+     *
+     * @param string $key String the dictation is keyed by, looked for in the text of a call
+     * @param array{kind: string, response?: string, inputTokens?: int, outputTokens?: int, stopReason?: string, status?: int} $answer
+     *     Dictation as {@see ExternalModelRoutes} shaped it, a key it did not dictate absent
+     */
+    public static function pushExternalAnswer(string $key, array $answer): void
+    {
+        self::mutate(static function (array $state) use ($key, $answer): array {
+            $state['externalAnswers'][$key][] = $answer;
+
+            return $state;
+        });
+    }
+
+    /**
+     * Takes the external model dictation made next for one key.
+     *
+     * A key nothing is dictated for is answered off the shared lock and does not rewrite the file.
+     * A taken dictation is gone, and an emptied queue is removed with it.
+     *
+     * @param string $key String the dictation is keyed by
+     * @return ?array{kind: string, response?: string, inputTokens?: int, outputTokens?: int, stopReason?: string, status?: int}
+     *     Dictation to answer the call with, null when none is dictated
+     */
+    public static function takeExternalAnswer(string $key): ?array
+    {
+        if (!isset(self::read()['externalAnswers'][$key])) {
+            return null;
+        }
+
+        $taken = null;
+        self::mutate(static function (array $state) use ($key, &$taken): array {
+            if (!isset($state['externalAnswers'][$key])) {
+                return $state;
+            }
+
+            $taken = array_shift($state['externalAnswers'][$key]);
+            if ($state['externalAnswers'][$key] === []) {
+                unset($state['externalAnswers'][$key]);
+            }
+
+            return $state;
+        });
+
+        return $taken;
+    }
+
+    /**
+     * Records a real external model request before its answer can be delayed or refused.
+     *
+     * Neither the text of the call nor the value of its credential is kept: the spec reads what it
+     * coined itself, and a fingerprint is enough to tell which credential the product sent.
+     *
+     * @param string $key Announced correlation key matched by the entrance
+     * @param string $destination Entrance the call arrived at: openai, compatible or claude
+     * @param string $protocol Protocol of that entrance: chat-completions or messages
+     * @param ?string $model Model the call asked for, null when the call named none as a string
+     * @param ?string $credential Fingerprint of the credential the call carried, null when it carried none
+     * @param list<string> $imageHashes Hashes of the decoded image bytes, empty for text
+     */
+    public static function observeExternalRequest(
+        string $key,
+        string $destination,
+        string $protocol,
+        ?string $model,
+        ?string $credential,
+        array $imageHashes,
+    ): void {
+        self::mutate(static function (array $state) use ($key, $destination, $protocol, $model, $credential, $imageHashes): array {
+            $state['externalRequests'][$key][] = [
+                'ordinal' => count($state['externalRequests'][$key] ?? []) + 1,
+                'key' => $key,
+                'destination' => $destination,
+                'protocol' => $protocol,
+                'model' => $model,
+                'credential' => $credential,
+                'imageHashes' => $imageHashes,
+            ];
+
+            return $state;
+        });
+    }
+
+    /**
+     * @param string $key Test whose observations are requested
+     * @return list<array{ordinal: int, key: string, destination: string, protocol: string, model: ?string, credential: ?string,
+     *     imageHashes: list<string>}> Requests in arrival order
+     */
+    public static function externalRequests(string $key): array
+    {
+        return self::read()['externalRequests'][$key] ?? [];
+    }
+
+    /**
+     * Forgets only one test's external model observations and unspent arrangements, its unspent
+     * behaviors and releases on every entrance among them. The local model's answers and
+     * observations stay: they are another resident's, even under the same key.
+     *
+     * @param list<string> $paths Entrances whose behaviors and releases are removed
+     * @param string $key Test whose arrangements and observations are removed
+     */
+    public static function forgetExternal(array $paths, string $key): void
+    {
+        self::mutate(static function (array $state) use ($paths, $key): array {
+            unset($state['externalRequests'][$key], $state['externalAnswers'][$key]);
+            foreach ($paths as $path) {
+                unset($state['behaviors'][$path][$key], $state['releases'][$path][$key]);
+                if (($state['behaviors'][$path] ?? null) === []) {
+                    unset($state['behaviors'][$path]);
+                }
+                if (($state['releases'][$path] ?? null) === []) {
+                    unset($state['releases'][$path]);
+                }
+            }
+
+            return $state;
+        });
+    }
+
+    /**
+     * The first announced key the text of an external model call contains.
+     *
+     * Searched the way {@see keyAnnouncedIn()} searches a prompt: the keys of external dictations
+     * first, then the keys of behaviors declared for the entrance, the first key the text contains
+     * as a substring winning. The local model's answers are not searched - a key dictated to one
+     * model does not answer a call to the other.
+     *
+     * @param string $path Entrance whose behaviors are searched too
+     * @param string $text Text of the call, its parts joined
+     * @return ?string First announced key the text contains, null when it contains none
+     */
+    public static function externalKeyAnnouncedIn(string $path, string $text): ?string
+    {
+        $state = self::read();
+        $keys = [...array_keys($state['externalAnswers']), ...array_keys($state['behaviors'][$path] ?? [])];
+
+        foreach ($keys as $key) {
+            if (str_contains($text, (string)$key)) {
+                return (string)$key;
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Declares one account of a provider's world, replacing whatever was declared for that id.
      *
      * @param string $profile Value of the {@see OAuthProfile} case the account lives at
@@ -554,7 +710,8 @@ final class Store
 
     /**
      * Forgets every declared number, every declared behavior and every unspent release, the whole world of the OAuth
-     * emulator and its orders for expired codes, every dictated model answer and every model observation.
+     * emulator and its orders for expired codes, every dictated model answer and every model observation, and every
+     * dictation and observation of the external model.
      */
     public static function reset(): void
     {
@@ -571,7 +728,11 @@ final class Store
      *     oauthTokens: array<string, array{profile: string, subject: string, clientId: string, redirectUri: string, scope: string, issuedAt: int}>,
      *     oauthExpiredCodes: array<string, array<string, int>>,
      *     answers: array<string, list<string>>,
-     *     modelRequests: array<string, list<array{ordinal: int, key: string, imageHashes: list<string>}>>
+     *     modelRequests: array<string, list<array{ordinal: int, key: string, imageHashes: list<string>}>>,
+     *     externalAnswers: array<string, list<array{kind: string, response?: string, inputTokens?: int, outputTokens?: int,
+     *         stopReason?: string, status?: int}>>,
+     *     externalRequests: array<string, list<array{ordinal: int, key: string, destination: string, protocol: string,
+     *         model: ?string, credential: ?string, imageHashes: list<string>}>>
      * } Current state
      */
     private static function read(): array
