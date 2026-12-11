@@ -1,6 +1,6 @@
 ---
 name: hilos-frontend-editing
-description: Implement or change a frontend edit form or a modal for a mutation with a parameter. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle.
+description: Implement or change a frontend edit form, a modal for a mutation with a parameter, or a delete button and its confirmation modal. Use when adding, porting, or reviewing edit/rename/update forms, known-place creation observed through a live carrier row, new-entity creation, or run-with-an-option dialogs in Vue/React/Angular, deciding inline vs modal, or wiring the draft, merge, and save lifecycle. Use it too when adding or reviewing a delete or remove button — where it stands and the confirmation modal it opens.
 ---
 
 # Hilos Frontend Data Editing
@@ -9,14 +9,19 @@ Use this skill whenever you implement, change, port, or review a frontend surfac
 that edits and saves entity data, or asks for the parameter of any other
 mutation — a creation, a run with an option. Start with `agents.md`, then read
 the canonical rules below. Every edit surface is a modal — never an inline form
-— and so is any mutation that takes a parameter.
+— and so is any mutation that takes a parameter. A deletion is not an edit
+surface: it is a button on the row or the overview — a trash unless the
+surface's approved mockup draws another face — with a confirmation modal of
+its own (section E).
 
 ## Read First
 
 - What an edit does to a live table — a value applies at once, only a move or a
   removal waits behind Apply, plus own-change correlation:
   `docs/agents/frontend/table-subscription.md`
-- Mutations and modals (rule catalog, section E): `docs/agents/frontend/rules-and-violations.md`
+- Mutations and modals, deletion included — where the delete button stands and
+  the confirmation modal it opens (rule catalog, section E):
+  `docs/agents/frontend/rules-and-violations.md`
 - The modal edit session and three-way merge (canonical), starting with
   "Creation in a known place": `docs/agents/frontend/conflict-resolution.md`
 - The row-edit session for edits and creation in a known place, and the window
@@ -66,9 +71,16 @@ the canonical rules below. Every edit surface is a modal — never an inline for
    block save, set the primary button to "Deleted", and keep the draft
    extractable. Removing a value under an open edit does not return it to
    creation; an initially empty known place is not a deleted row.
-6. When porting the edit view — or the dialog of any mutation with a
-   parameter — to another framework, re-check it against section E and
-   `conflict-resolution.md`; do not copy an inline form forward.
+6. Keep deletion out of the edit modal. Put the delete button on the row of the
+   table or on the entity's overview, and have it open a confirmation modal
+   shaped after the moderation rule delete (`HilosModerationRuleDelete`, opened
+   from a row of `HilosModerationKindRulesPage`). Deleting without that modal
+   is the owner's decision with its trace beside the button, not yours to make
+   (section E).
+7. When porting the edit view — or the dialog of any mutation with a
+   parameter, or a deletion's confirmation — to another framework, re-check it
+   against section E and `conflict-resolution.md`; do not copy an inline form
+   forward.
 
 ## Hard Rules
 
@@ -80,7 +92,14 @@ the canonical rules below. Every edit surface is a modal — never an inline for
 - Edit only in a modal, and ask for the parameter of any other mutation in one
   too — a creation, a run with an option; inline forms are forbidden. Use
   `HilosModal` or a descendant — the parent owns the form. A mutation that
-  takes no parameter — a per-row toggle — needs no dialog of its own.
+  takes no parameter and takes nothing away — a per-row toggle — needs no
+  dialog of its own; a deletion does need one.
+- A deletion is a button on the row or on the entity's overview, not a button
+  inside the edit modal, and it opens a confirmation modal before anything is
+  deleted. Its face is a trash; another face comes only with the surface's
+  approved mockup handed in with the task, never by your choice. Deleting
+  without that modal is the owner's decision, not the implementer's
+  (`docs/agents/frontend/rules-and-violations.md`, section E).
 - Edits and creation in a known live place take the core row-edit session for
   the modal's baseline / draft / incoming merge; a view that assembles the
   merge itself is a gross violation, and the linter refuses the import. New

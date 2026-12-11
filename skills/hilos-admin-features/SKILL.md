@@ -88,6 +88,9 @@ implementation status in `docs/agents/architecture/page-head.md`.
   all — it shows as a progress bar. Data rows stay gated even when this feature's
   own action created them (`docs/agents/frontend/table-subscription.md`,
   *What applies at once and what waits*).
+- Deleting a row of an admin table is a trash button on that row, which opens a
+  confirmation modal — not a button inside the row's edit modal
+  (`docs/agents/frontend/rules-and-violations.md`, section E).
 
 - Never run `git commit` or `git push`.
 - Do not copy a framework admin table's query/merge/mutation/action code into a

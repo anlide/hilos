@@ -189,8 +189,46 @@ Topic documents are referenced by filename; several are still being authored.
 - **Ask in a modal, never on the page.** Any mutation that takes a
   parameter asks for it in a modal: an edit of an entity, and equally a
   creation or a run that carries an option. Inline forms are forbidden.
-  A mutation that takes no parameter — a per-row toggle — needs no dialog
-  of its own. See [conflict-resolution.md](conflict-resolution.md).
+  A mutation that takes no parameter and takes nothing away — a per-row
+  toggle — needs no dialog of its own; a deletion does need one (the next
+  rule). See [conflict-resolution.md](conflict-resolution.md).
+- **A deletion asks first, from its row or its overview.** A deletion is a
+  press after which something the person saved, or something saved for them,
+  is gone: a row, a cart line, a binding such as an applied voucher, a file, a
+  photo, an account. The line is drawn by what the press takes away, not by
+  the word on the button: taking a person off the maintenance circle,
+  resetting a service key to its environment value and unbinding a device are
+  deletions too — a saved binding or a saved value is gone. Switching
+  something off with a toggle, closing, signing out — of this tab, of another
+  session or of every other one — and clearing a filter are not deletions; a
+  press that is not one may still ask, and that stays its feature's decision.
+  Whatever its face, the delete button stands on the row of the table, or on
+  the entity's overview — not inside the entity's edit modal — and it opens a
+  confirmation modal, a `HilosModal`: the title names the action, the body
+  names what will be gone, and the footer carries Cancel (`btn-secondary`,
+  through `requestClose`) and a red confirm button (`LoadingButton`,
+  `btn-danger`) that stays busy while the server answers. The modal closes on
+  the server's success only, never optimistically; a refusal is shown in its
+  body in the server's words — by `HilosActionError`, or by the
+  `HilosFormError` it is built on — and the modal stays open
+  ([wire-protocol.md](wire-protocol.md)). A deleted
+  row leaves its table by the ordinary removal model and Apply
+  ([table-subscription.md](table-subscription.md)), not by the modal's hand.
+  The button's face is a trash. Another face — the arrow that resets a service
+  key, the word Remove that unbinds a device — comes only with the approved
+  mockup of that surface handed in with the task; the implementer does not
+  choose it. A deletion without the modal is the owner's decision, not the
+  implementer's. Its trace stands in the code beside the button — one comment
+  line with the ticket key and the date of the decision — and as a sentence
+  in the doc or README of that surface, worded as the docs already word such
+  a trace: `the owner's decision of <date>`. The worked example is the
+  moderation rule delete: the trash on a row of
+  `HilosModerationKindRulesPage` opens `HilosModerationRuleDelete`, in all
+  three frameworks, with its words in `@hilos/core`
+  (`HILOS_MODERATION_RULE_DELETE_COPY`); on an overview, the trash on the
+  language card (`HilosI18nLanguagePage`, in React and Angular). How the
+  modal keeps its row while it is open:
+  [A row an open dialog holds in focus](table-subscription.md#a-row-an-open-dialog-holds-in-focus).
 - **The modal owns a baseline / draft / incoming 3-way merge.** On open, freeze
   a snapshot of the shown values and clone it into an editable draft. This
   applies to edits and to creation in a place already addressed by the opening

@@ -75,6 +75,12 @@ reports the pending flag to that connection: `true` when the check opens,
 (`PROFILE_PHOTO_KIND`, `SIGNAL_MODERATION_CHECK` and `moderationCheckSchema`
 from `@hilos/core`) and ignores a malformed frame.
 
+"Remove photo" in the photo dialog sends `hilos_profile_photo_remove` at once,
+without the confirmation modal that section E of
+[rules-and-violations.md](../frontend/rules-and-violations.md#e-mutations-and-modals)
+requires of a deletion. This is a known departure from that rule, not an
+exception to it, and it waits for a leaf of its own.
+
 Approval asks the files registry
 to publish; its `hilos_profile_photo_published` answer carries the registry
 file id. The write and the removal go to the person's agent as
