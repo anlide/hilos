@@ -22,7 +22,8 @@ use PHPUnit\Framework\TestCase;
  * running entry level across the cut so a stack trace keeps its ERROR, {@see LogLineReader::size()}
  * answers through the same traversal guard as a read, and {@see LogLineReader::size()} reports growth
  * appended by another process — the master writes an agent's log — on the very next call rather than
- * from this process's stat cache (HIL-874).
+ * from this process's stat cache (HIL-874). {@see LogLineReader::lastLineStart()} names where the line
+ * being written begins, the only position a follower may be moved to (HIL-2564).
  */
 final class LogLineReaderAppendedTest extends TestCase
 {
@@ -243,6 +244,92 @@ final class LogLineReaderAppendedTest extends TestCase
         $this->assertNull($outside);
         $this->assertNull($missing);
         $this->assertNull((new LogLineReader(null))->size('worker-1.log'));
+    }
+
+    public function testLastLineStartIsTheStartOfTheLineBeingWritten(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n");
+        $reader = new LogLineReader($this->root);
+        $whole = strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n");
+
+        $atLineEnd = $reader->lastLineStart('worker-1.log', 0, $whole);
+        $this->append('worker-1.log', '[2026-07-28T12:00:00.003Z] thi');
+        $midLine = $reader->lastLineStart('worker-1.log', 0, $whole + strlen('[2026-07-28T12:00:00.003Z] thi'));
+        $insideAnEarlierLine = $reader->lastLineStart(
+            'worker-1.log',
+            0,
+            strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec"),
+        );
+
+        $this->assertSame($whole, $atLineEnd);
+        $this->assertSame($whole, $midLine);
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n"), $insideAnEarlierLine);
+    }
+
+    public function testLastLineStartFindsALineEndMoreThanAChunkBack(): void
+    {
+        $unfinished = '[2026-07-28T12:00:00.002Z] ' . str_repeat('x', 70000);
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n" . $unfinished);
+        $reader = new LogLineReader($this->root);
+
+        $start = $reader->lastLineStart(
+            'worker-1.log',
+            0,
+            strlen("[2026-07-28T12:00:00.001Z] first\n" . $unfinished),
+        );
+
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n"), $start);
+    }
+
+    public function testLastLineStartWithoutALineEndInItsRangeIsNull(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec");
+        $this->write('worker-2.log', '[2026-07-28T12:00:00.001Z] fir');
+        $reader = new LogLineReader($this->root);
+
+        $pastTheLastLineEnd = $reader->lastLineStart(
+            'worker-1.log',
+            strlen("[2026-07-28T12:00:00.001Z] first\n"),
+            strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec"),
+        );
+        $noLineEndAtAll = $reader->lastLineStart('worker-2.log', 0, strlen('[2026-07-28T12:00:00.001Z] fir'));
+
+        $this->assertNull($pastTheLastLineEnd);
+        $this->assertNull($noLineEndAtAll);
+    }
+
+    public function testLastLineStartOfAFileItCannotReadIsNull(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n");
+        $reader = new LogLineReader($this->root);
+
+        $missing = $reader->lastLineStart('does-not-exist.log', 0, strlen("[2026-07-28T12:00:00.001Z] first\n"));
+        $unresolved = (new LogLineReader(null))->lastLineStart('worker-1.log', 0, strlen("[2026-07-28T12:00:00.001Z] first\n"));
+
+        $this->assertNull($missing);
+        $this->assertNull($unresolved);
+    }
+
+    /**
+     * An end past the file is held to its size before the search is measured: what the search may read, and so
+     * what it declares, is the file and not the gap behind it.
+     */
+    public function testLastLineStartHoldsAnEndPastTheFileToItsSize(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n");
+        $declared = [];
+        $reader = new LogLineReader(
+            $this->root,
+            longOperation: static function (string $what, float $seconds, Closure $read) use (&$declared): mixed {
+                $declared[] = [$what, $seconds];
+                return $read();
+            },
+        );
+
+        $start = $reader->lastLineStart('worker-1.log', 0, 2 * 1_048_576);
+
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n"), $start);
+        $this->assertSame([], $declared);
     }
 
     /**

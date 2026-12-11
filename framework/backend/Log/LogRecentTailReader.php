@@ -24,7 +24,9 @@ use Hilos\Utils\Logger;
  *
  * A line without a timestamp is dropped rather than shown with a made-up time. Such lines may occur
  * in an ordinary stream or an error stream and are dropped from both: an entry that cannot be ordered
- * cannot be cut off by the panel's window either, so silence is the honest answer.
+ * cannot be cut off by the panel's window either, so silence is the honest answer. Nor does a line
+ * the writer has not finished become an entry: a stream read here is still being written, and its
+ * tail without a newline turns into one only once the newline arrives (HIL-2564).
  *
  * When a line was written is {@see LogLineReader::stampMilliseconds()}'s answer, not this reader's.
  * Holds no state; an unreadable or missing file yields an empty list, not a refusal.
@@ -67,7 +69,13 @@ final class LogRecentTailReader
     {
         $page = $this->lineReader->read(
             $basename,
-            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: $limit, levelFilter: $level, maxWindowBytes: $maxWindowBytes),
+            new LogReadQuery(
+                LogReadQuery::ANCHOR_TAIL,
+                limit: $limit,
+                levelFilter: $level,
+                maxWindowBytes: $maxWindowBytes,
+                stillWritten: true,
+            ),
         );
 
         $entries = [];

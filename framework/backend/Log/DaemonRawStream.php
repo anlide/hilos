@@ -14,7 +14,8 @@ use Hilos\Core\Daemon\DockerManager;
  * follows the inode it was opened on: once rotation renames `daemon.log` away, everything PHP
  * prints past the Logger — a fatal, a warning, a trace — lands in the closed batch while the live
  * file stays empty. The raw output therefore gets a pair of files of its own, derived from the two
- * env paths, which runtime rotation leaves in place and only a daemon restart replaces.
+ * env paths, which runtime rotation leaves in place and only the start of the node (the watchdog's
+ * start rotation) replaces: a daemon the watchdog restarts appends to the same pair.
  *
  * Three callers have to agree on that name: {@see DockerManager} pointing the descriptors at it,
  * {@see LogStoreReader} classifying it as a daemon stream, and {@see LogRotator} keeping it out of

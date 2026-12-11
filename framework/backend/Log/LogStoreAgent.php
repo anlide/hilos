@@ -179,7 +179,7 @@ final class LogStoreAgent extends AbstractAgent
     /** @var int Lines one follower is sent per round, the rest waiting for the next one */
     private const int FOLLOW_PUSH_MAX_LINES = 200;
 
-    /** @var int Backlog in bytes past which the owner jumps to the end instead of catching up */
+    /** @var int Backlog in bytes past which the owner jumps to the line being written instead of catching up */
     private const int FOLLOW_CATCHUP_MAX_BYTES = 1048576;
 
     /** @var float Seconds after which the index is reported even though nothing about it changed */
@@ -707,8 +707,10 @@ final class LogStoreAgent extends AbstractAgent
      *
      * That file is the one thing runtime rotation may not touch, so it is also the one that can
      * grow without bound. In a healthy node it is empty and this never speaks; a node printing
-     * warnings past the Logger between restarts gets told once, and hears nothing more until the
-     * restart that replaces the file brings it back under the threshold.
+     * warnings past the Logger gets told once per run of this owner. The memory of having said it
+     * does not outlive the run, while the file does: a daemon the watchdog restarts appends to the
+     * same one, so the node is told again after each restart until the start of the node replaces
+     * the file and brings it back under the threshold.
      */
     private function complainAboutRawStreams(): void
     {
@@ -731,7 +733,7 @@ final class LogStoreAgent extends AbstractAgent
             $mebibytes = intdiv($bytes, self::BYTES_PER_MEBIBYTE);
             $this->logAgentWarning(
                 "The daemon raw output {$basename} has grown to {$mebibytes} MiB "
-                . 'and is only rotated when the daemon restarts',
+                . 'and is only rotated when the node starts',
             );
         }
     }
@@ -1099,6 +1101,7 @@ final class LogStoreAgent extends AbstractAgent
             self::READ_PAGE_LINES,
             $request->level,
             $request->substring,
+            stillWritten: $request->source === LogsReadLinesActionDTO::SOURCE_LIVE,
         ));
 
         return $request->anchorAtMs === null
@@ -1109,13 +1112,17 @@ final class LogStoreAgent extends AbstractAgent
     /**
      * Starts following one live file, answering with the page that ends where the follow begins.
      *
-     * The size is taken BEFORE the first read and is the position the follow continues from. Taken
-     * after, it would skip whatever the writer appended while the page was being read; reading
-     * from the end of the file and then taking it would send those lines twice.
+     * The first page itself names the position the follow continues from: the end of its last
+     * whole line ({@see LogLinePage::$endCursor}), measured in the one opening of the file the page
+     * is read through (HIL-2564). A line the writer has not finished is not on the page and is not
+     * behind the position either, so it comes whole with the first push after its newline; whatever
+     * is appended while the page is being read lies past the position and comes the same way -
+     * nothing is skipped and nothing is sent twice.
      *
      * A file that is not there is not a refusal and does not cancel the follow: a worker may not
      * have started yet, and its log will appear under the name the viewer already chose. The first
-     * page simply says it could not be read, and the follow picks the file up when it exists.
+     * page simply says it could not be read, the follow starts from the beginning, and picks the
+     * file up when it exists.
      *
      * @param LogsFollowStartSignalData $request Follow request, carrying whom to answer
      * @throws InvalidArgumentException When the success or failure ack cannot be named
@@ -1124,13 +1131,12 @@ final class LogStoreAgent extends AbstractAgent
     {
         try {
             $reader = LogLineReader::fromEnv($this->longOperation(...));
-            $size = $reader->size($request->stream);
             $page = $reader->read($request->stream, new LogReadQuery(
                 LogReadQuery::ANCHOR_TAIL,
-                cursor: $size,
                 limit: self::READ_PAGE_LINES,
                 levelFilter: $request->level,
                 substring: $request->substring,
+                stillWritten: true,
             ));
 
             $this->followers[$request->acceptKey] = new LogFollowWatcher(
@@ -1140,7 +1146,7 @@ final class LogStoreAgent extends AbstractAgent
                 level: $request->level,
                 substring: $request->substring,
                 hideText: $request->hideText,
-                offset: $size ?? 0,
+                offset: $page->readable ? $page->endCursor : 0,
             );
             $this->sendActionSuccess(
                 $request->acceptKey,
@@ -1495,7 +1501,11 @@ final class LogStoreAgent extends AbstractAgent
      * file that has not grown says nothing at all: silence under a level filter is the right
      * answer. A backlog past {@see self::FOLLOW_CATCHUP_MAX_BYTES} is jumped over rather than
      * shipped, because a tail showing the day before yesterday is lying about the word "now", and
-     * a queue of unshown lines grows faster than a reader drains it.
+     * a queue of unshown lines grows faster than a reader drains it. The jump lands on the start
+     * of the last line within that last stretch of the file, so the follow goes on from a whole
+     * line and the frame says exactly how many bytes it passed over (HIL-2564); a line longer
+     * than the stretch that has no newline yet is still being written, and the follow stays
+     * silent until its newline arrives.
      *
      * @param LogLineReader $reader Reader bound to this node's log root
      * @param LogFollowWatcher $watcher Viewer to serve, whose position this advances
@@ -1514,10 +1524,15 @@ final class LogStoreAgent extends AbstractAgent
             return;
         }
 
-        $behind = $size - $watcher->offset();
-        if ($behind > self::FOLLOW_CATCHUP_MAX_BYTES) {
-            $watcher->jumpTo($size);
-            $this->sendFrame($watcher, LogsLinesAppendedSignalData::skipped($watcher->requestId, $behind));
+        if ($size - $watcher->offset() > self::FOLLOW_CATCHUP_MAX_BYTES) {
+            $lineStart = $reader->lastLineStart($watcher->stream, $size - self::FOLLOW_CATCHUP_MAX_BYTES, $size);
+            if ($lineStart === null) {
+                return;
+            }
+
+            $skipped = $lineStart - $watcher->offset();
+            $watcher->jumpTo($lineStart);
+            $this->sendFrame($watcher, LogsLinesAppendedSignalData::skipped($watcher->requestId, $skipped));
 
             return;
         }

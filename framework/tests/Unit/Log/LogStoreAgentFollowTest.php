@@ -18,6 +18,7 @@ use Hilos\Hilos;
 use Hilos\Log\DTO\LogsFollowStartSignalData;
 use Hilos\Log\DTO\LogsFollowStopSignalData;
 use Hilos\Log\DTO\LogsLinesAppendedSignalData;
+use Hilos\Log\DaemonRawStream;
 use Hilos\Log\LogFollowWatcher;
 use Hilos\Log\LogStoreAgent;
 use Hilos\Pages\Logs\DTO\LogsReadLinesReplyDTO;
@@ -35,11 +36,11 @@ use ReflectionProperty;
  * Tests the owner's half of following a live log file (HIL-389).
  *
  * The agent is the only process that may touch the file, so everything a follow means happens
- * here: it takes the end of the file as the position to continue from, and once a round it says
- * the ONE thing that happened since - lines arrived, the file was replaced, the viewer fell too
- * far behind, or the follow ended. A round with nothing to say sends nothing, which is why the
- * cases below assert absence as often as presence: a frame per second per viewer would be traffic
- * and blocking file I/O spent on saying that nothing occurred.
+ * here: it takes the end of the file's last whole line as the position to continue from, and once
+ * a round it says the ONE thing that happened since - lines arrived, the file was replaced, the
+ * viewer fell too far behind, or the follow ended. A round with nothing to say sends nothing,
+ * which is why the cases below assert absence as often as presence: a frame per second per viewer
+ * would be traffic and blocking file I/O spent on saying that nothing occurred.
  *
  * The round is driven directly rather than through {@see LogStoreAgent::onTick()}, the way the
  * walks are: the tick is a clock, and a test of what a round reads should not have to wait one.
@@ -130,6 +131,75 @@ final class LogStoreAgentFollowTest extends TestCase
         $this->assertFalse($frame->rotated);
         $this->assertNull($frame->skippedBytes);
         $this->assertFalse($frame->stopped);
+    }
+
+    /**
+     * The raw size of a file being written may fall inside a line its writer has not finished. The
+     * follow starts where the first page's last whole line ends, so that line is on neither side of
+     * the start twice: it is not on the page, and it arrives whole once its newline does (HIL-2564).
+     */
+    public function testAStartInsideAnUnfinishedLineSendsThatLineWholeOnceItEnds(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] finished\n[2026-08-01T00:00:01.000Z] half writ");
+        $agent = $this->following();
+
+        $this->assertSame(
+            ['finished'],
+            array_column($this->acked(self::REQUEST_ID)[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
+        );
+
+        $this->append("ten\n");
+        $agent->pushAppendedLines();
+
+        $frame = $this->frame(self::ACCEPT_KEY);
+        $this->assertSame(['half written'], array_column($frame->lines, LogsReadLinesReplyDTO::text));
+        $this->assertNull($frame->skippedBytes);
+
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'The line was sent once and nothing else was written');
+    }
+
+    /**
+     * A filter that matches nothing still reads the first page to the end of the file, and that end
+     * is where the follow goes on from - not the start of the file, which would leave the viewer
+     * a backlog to be jumped over on the very next round.
+     */
+    public function testAFilteredStartWithoutAMatchOnALargeFileStaysSilentUntilTheFileGrows(): void
+    {
+        $this->write(str_repeat("[2026-08-01T00:00:00.000Z] nothing to see\n", 30000));
+        $agent = $this->following(level: Logger::LEVEL_ERROR);
+
+        $reply = $this->acked(self::REQUEST_ID);
+        $this->assertTrue($reply[LogsReadLinesReplyDTO::readable]);
+        $this->assertSame([], $reply[LogsReadLinesReplyDTO::lines]);
+
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'Nothing was written after the start, so nothing was skipped');
+    }
+
+    /**
+     * The fragment a crashed daemon left in its raw output has no newline, and the next daemon
+     * appends to the same file. Neither half is a line on its own: the fragment is not on the first
+     * page, and once the next daemon ends a line the two come as the one line the file now holds.
+     */
+    public function testACrashedDaemonFragmentInTheRawStreamArrivesGluedToTheNextLine(): void
+    {
+        $raw = DaemonRawStream::pathFor('daemon.log');
+        $this->write("PHP Warning:  an earlier warning\nPHP Fatal error:  Allowed memory size exhausted in", $raw);
+        $agent = $this->following(stream: $raw);
+
+        $this->assertSame(
+            ['PHP Warning:  an earlier warning'],
+            array_column($this->acked(self::REQUEST_ID)[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
+        );
+
+        $this->append("PHP Warning:  the next daemon speaks\n", $raw);
+        $agent->pushAppendedLines();
+
+        $this->assertSame(
+            ['PHP Fatal error:  Allowed memory size exhausted inPHP Warning:  the next daemon speaks'],
+            array_column($this->frame(self::ACCEPT_KEY)->lines, LogsReadLinesReplyDTO::text),
+        );
     }
 
     public function testAViewerFollowHidesTheFirstPageAndEachAppendedLine(): void
@@ -273,6 +343,64 @@ final class LogStoreAgentFollowTest extends TestCase
 
         $agent->pushAppendedLines();
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'The jump lands at the end, so nothing remains');
+    }
+
+    /**
+     * A backlog that ends inside an unfinished line is jumped to the start of that line, not to
+     * the raw end of the file: the follow goes on from a whole line, the frame counts exactly the
+     * bytes passed over, and the line arrives whole once it ends (HIL-2564).
+     */
+    public function testAJumpIntoAnUnfinishedLineLandsOnItsStartAndSendsItWholeOnceItEnds(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->following();
+        $this->acked(self::REQUEST_ID);
+
+        $flood = str_repeat("[2026-08-01T00:00:01.000Z] flooding the log\n", 30000);
+        $this->append($flood . '[2026-08-01T00:00:02.000Z] half writ');
+        $agent->pushAppendedLines();
+
+        $frame = $this->frame(self::ACCEPT_KEY);
+        $this->assertSame(strlen($flood), $frame->skippedBytes, 'The unfinished line is not counted as skipped');
+        $this->assertSame([], $frame->lines);
+
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'The line is still being written');
+
+        $this->append("ten\n");
+        $agent->pushAppendedLines();
+
+        $this->assertSame(
+            ['half written'],
+            array_column($this->frame(self::ACCEPT_KEY)->lines, LogsReadLinesReplyDTO::text),
+        );
+    }
+
+    /**
+     * A single line longer than the catch-up limit that has no newline yet gives the jump nowhere
+     * whole to land, so the follow says nothing until the line ends - and then one skip, counted
+     * to the byte, past it.
+     */
+    public function testALineLongerThanTheCatchUpLimitKeepsTheFollowSilentUntilItEnds(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->following();
+        $this->acked(self::REQUEST_ID);
+
+        $longLine = '[2026-08-01T00:00:01.000Z] ' . str_repeat('x', 1100000);
+        $this->append($longLine);
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'No whole line to land on yet');
+
+        $this->append("\n");
+        $agent->pushAppendedLines();
+
+        $frame = $this->frame(self::ACCEPT_KEY);
+        $this->assertSame(strlen($longLine) + 1, $frame->skippedBytes);
+        $this->assertSame([], $frame->lines);
+
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'The jump lands past the line, so nothing remains');
     }
 
     /**

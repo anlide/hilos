@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Log;
 
+use Closure;
 use Hilos\Core\Daemon\DaemonCrashReason;
 use Hilos\Core\Daemon\DaemonOutputQuote;
 use Hilos\Log\LogLine;
@@ -22,7 +23,8 @@ use PHPUnit\Framework\TestCase;
  * cursors, the per-line level heuristic, continuation inheritance (so an ERROR filter also carries the
  * stack trace), the level and substring filters, and the traversal/availability guard. Also locks the
  * window ceiling a backward scan may be given, the stamp of a line, and the search for the line an entry
- * was written on (HIL-868).
+ * was written on (HIL-868), and a backward read of a file still being written, which leaves the line being
+ * written out and ends at the last whole line (HIL-2564).
  */
 final class LogLineReaderTest extends TestCase
 {
@@ -251,6 +253,150 @@ final class LogLineReaderTest extends TestCase
         } while ($page->hasMore);
 
         $this->assertSame(array_column(self::FIXTURE, 'text'), array_merge(...$pages));
+    }
+
+    public function testALiveTailLeavesTheLineBeingWrittenOutAndEndsAtTheLastWholeLine(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.007Z] half wri');
+        $reader = new LogLineReader($this->root);
+
+        $page = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3, stillWritten: true));
+
+        $this->assertSame(
+            [self::FIXTURE[5]['text'], self::FIXTURE[6]['text'], self::FIXTURE[7]['text']],
+            array_map(static fn (LogLine $line): string => $line->text, $page->lines),
+        );
+        $this->assertSame($this->writtenBytes(array_column(self::FIXTURE, 'text')), $page->endCursor);
+    }
+
+    public function testAFinalTailKeepsAFragmentWithoutNewlineAsItsLastLine(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.007Z] written without a newline');
+        $reader = new LogLineReader($this->root);
+
+        $page = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3));
+
+        $this->assertSame(
+            [self::FIXTURE[6]['text'], self::FIXTURE[7]['text'], '[2026-07-28T12:00:00.007Z] written without a newline'],
+            array_map(static fn (LogLine $line): string => $line->text, $page->lines),
+        );
+        $this->assertNull($page->endCursor);
+    }
+
+    public function testALiveTailOfOneUnfinishedLineOrOfAnEmptyFileEndsAtTheStart(): void
+    {
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.001Z] half wri');
+        file_put_contents($this->root . DIRECTORY_SEPARATOR . 'worker-2.log', '');
+        $reader = new LogLineReader($this->root);
+        $query = new LogReadQuery(LogReadQuery::ANCHOR_TAIL, stillWritten: true);
+
+        $unfinished = $reader->read('worker-1.log', $query);
+        $empty = $reader->read('worker-2.log', $query);
+
+        $this->assertSame([], $unfinished->lines);
+        $this->assertSame(0, $unfinished->endCursor);
+        $this->assertSame([], $empty->lines);
+        $this->assertSame(0, $empty->endCursor);
+    }
+
+    public function testALiveTailWithoutAMatchStillEndsAtTheLastWholeLine(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.007Z] needle half wri');
+        $reader = new LogLineReader($this->root);
+
+        $page = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, substring: 'needle', stillWritten: true),
+        );
+
+        $this->assertSame([], $page->lines);
+        $this->assertFalse($page->hasMore);
+        $this->assertSame($this->writtenBytes(array_column(self::FIXTURE, 'text')), $page->endCursor);
+    }
+
+    public function testAnEarlierPageOfALiveFileIsTheSameAsOfAFinalOne(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.007Z] half wri');
+        $reader = new LogLineReader($this->root);
+        $latest = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3, stillWritten: true));
+
+        $live = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, cursor: $latest->nextCursor, limit: 3, stillWritten: true),
+        );
+        $final = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, cursor: $latest->nextCursor, limit: 3),
+        );
+
+        $this->assertEquals($final, $live);
+        $this->assertSame(
+            [self::FIXTURE[2]['text'], self::FIXTURE[3]['text'], self::FIXTURE[4]['text']],
+            array_map(static fn (LogLine $line): string => $line->text, $live->lines),
+        );
+        $this->assertNull($live->endCursor);
+    }
+
+    /**
+     * A line being written that outgrows two window steps and the 1 MiB a pass reads undeclared: its end is searched
+     * for once, back from the end of the file, under one declaration — a search that grew windows over it would
+     * declare each of them.
+     */
+    public function testALiveTailWhoseLineBeingWrittenOutgrowsTwoWindowsIsSearchedOnceAndDeclared(): void
+    {
+        $lines = [
+            '[2026-07-28T12:00:00.001Z] first',
+            '[2026-07-28T12:00:00.002Z] second',
+            '[2026-07-28T12:00:00.003Z] third',
+            '[2026-07-28T12:00:00.004Z] fourth',
+        ];
+        $this->writeLines('worker-1.log', $lines);
+        $this->appendUnfinished('worker-1.log', str_repeat('x', 1_048_576 + 2 * self::WINDOW_STEP_BYTES));
+        $declared = [];
+        $reader = new LogLineReader(
+            $this->root,
+            longOperation: static function (string $what, float $seconds, Closure $read) use (&$declared): mixed {
+                $declared[] = [$what, $seconds];
+                return $read();
+            },
+        );
+
+        $page = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3, stillWritten: true));
+
+        $this->assertSame(array_slice($lines, -3), array_map(static fn (LogLine $line): string => $line->text, $page->lines));
+        $this->assertSame($this->writtenBytes($lines), $page->endCursor);
+        $this->assertSame([['scan log file', 2.0]], $declared);
+    }
+
+    public function testALiveTailOfALargeFileWhoseLineBeingWrittenIsShortDeclaresNothing(): void
+    {
+        $lines = [
+            str_repeat('x', 1_048_576),
+            '[2026-07-28T12:00:00.001Z] first',
+            '[2026-07-28T12:00:00.002Z] second',
+            '[2026-07-28T12:00:00.003Z] third',
+            '[2026-07-28T12:00:00.004Z] fourth',
+        ];
+        $this->writeLines('worker-1.log', $lines);
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:00.005Z] half wri');
+        $declared = [];
+        $reader = new LogLineReader(
+            $this->root,
+            longOperation: static function (string $what, float $seconds, Closure $read) use (&$declared): mixed {
+                $declared[] = [$what, $seconds];
+                return $read();
+            },
+        );
+
+        $page = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3, stillWritten: true));
+
+        $this->assertSame(array_slice($lines, -3), array_map(static fn (LogLine $line): string => $line->text, $page->lines));
+        $this->assertSame($this->writtenBytes($lines), $page->endCursor);
+        $this->assertSame([], $declared);
     }
 
     public function testLevelIsDetectedPerLine(): void
@@ -632,6 +778,53 @@ final class LogLineReaderTest extends TestCase
         $this->assertFalse($rest->hasMore);
     }
 
+    public function testALiveTailUnderACeilingWindowsBackFromTheLastWholeLine(): void
+    {
+        $lines = $this->needlesAroundPadding();
+        $this->writeLines('worker-1.log', $lines);
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:03.000Z] needle half wri');
+        $reader = new LogLineReader($this->root);
+
+        $page = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(
+                LogReadQuery::ANCHOR_TAIL,
+                limit: 3,
+                substring: 'needle',
+                maxWindowBytes: self::CEILING_BYTES,
+                stillWritten: true,
+            ),
+        );
+
+        // Cut back to the last whole line, the file reads as if the line being written were not there yet: the same
+        // window, the same boundary handed back as on the file without it.
+        $this->assertSame(
+            [$lines[count($lines) - 1]],
+            array_map(static fn (LogLine $line): string => $line->text, $page->lines),
+        );
+        $this->assertTrue($page->hasMore);
+        $windowStart = $this->writtenBytes($lines) - self::CEILING_BYTES;
+        $this->assertSame(
+            min(array_filter($this->lineOffsets($lines), static fn (int $offset): bool => $offset > $windowStart)),
+            $page->nextCursor,
+        );
+        $this->assertSame($this->writtenBytes($lines), $page->endCursor);
+    }
+
+    public function testALiveTailWithNoWholeLineUnderItsCeilingIsAnEmptyPage(): void
+    {
+        $this->writeLines('worker-1.log', ['[2026-07-28T12:00:00.001Z] server started']);
+        $this->appendUnfinished('worker-1.log', '[2026-07-28T12:00:01.000Z] ' . str_repeat('x', self::CEILING_BYTES));
+        $reader = new LogLineReader($this->root);
+
+        $page = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, maxWindowBytes: self::CEILING_BYTES, stillWritten: true),
+        );
+
+        $this->assertEquals(new LogLinePage(true, [], null, false, null), $page);
+    }
+
     public function testTailWithoutACeilingStillAnswersByTheMatchPastThePage(): void
     {
         $lines = $this->needlesAroundPadding();
@@ -807,6 +1000,29 @@ final class LogLineReaderTest extends TestCase
     private function writeLines(string $name, array $lines): void
     {
         file_put_contents($this->root . DIRECTORY_SEPARATOR . $name, implode("\n", $lines) . "\n");
+    }
+
+    /**
+     * Append bytes with no newline after them, as a writer half-way through a line leaves them.
+     *
+     * @param string $name File basename, created when missing
+     * @param string $fragment Bytes of the line being written
+     */
+    private function appendUnfinished(string $name, string $fragment): void
+    {
+        file_put_contents($this->root . DIRECTORY_SEPARATOR . $name, $fragment, FILE_APPEND);
+    }
+
+    /**
+     * Where the last of these lines ends once written by {@see writeLines()}.
+     *
+     * @param list<string> $lines Lines in file order
+     *
+     * @return int Byte offset just past the newline of the last line
+     */
+    private function writtenBytes(array $lines): int
+    {
+        return strlen(implode("\n", $lines) . "\n");
     }
 
     /**

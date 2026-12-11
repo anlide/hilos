@@ -80,8 +80,9 @@ final class LogFollowWatcher
      * Moves the position without reading what is in between, and forgets the inherited level.
      *
      * Both jumps use it: back to the start of a file that rotation replaced, and forward to the
-     * end of one the viewer fell too far behind. Neither carries a known entry level; the next read
-     * detects one from the stream or at most one read step behind its new position.
+     * start of the last line of one the viewer fell too far behind. Neither carries a known entry
+     * level; the next read detects one from the stream or at most one read step behind its new
+     * position.
      *
      * @param int $offset Byte offset to continue from
      */

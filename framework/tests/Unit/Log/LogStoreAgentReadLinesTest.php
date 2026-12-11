@@ -121,6 +121,29 @@ final class LogStoreAgentReadLinesTest extends TestCase
         );
     }
 
+    /**
+     * A live file is still being written, so its tail without a newline is a line in the making
+     * and stays off the page; a batch file is final, and the same tail is its last line (HIL-2564).
+     */
+    public function testALiveFileHidesItsUnfinishedTailThatTheSameBatchFileShows(): void
+    {
+        $contents = "[2026-08-01T00:00:00.000Z] finished\n[2026-08-01T00:00:01.000Z] cut short";
+        $this->write('worker-0.log', $contents);
+        $this->writeBatch('worker-0.log', $contents);
+
+        $this->read($this->request(LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log'));
+        $this->assertSame(
+            ['finished'],
+            array_column($this->acked()[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
+        );
+
+        $this->read($this->request(LogsReadLinesActionDTO::SOURCE_BATCH, $this->batchTimestamp(), 'worker-0.log'));
+        $this->assertSame(
+            ['finished', 'cut short'],
+            array_column($this->acked()[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
+        );
+    }
+
     public function testWideFilteredSearchDeclaresEachLargeWindowAndReturnsTheMatch(): void
     {
         $message = "[2026-08-01T00:00:00.000Z] ERROR: first\n";

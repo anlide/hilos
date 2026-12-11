@@ -19,8 +19,10 @@ use Hilos\Utils\Logger;
  * the error-stream name or the entry head at most one read step behind the cut, falling back to INFO
  * (HIL-1025). {@see $maxWindowBytes} caps a backward scan alone and means "read no further back than this":
  * a scan looking for a level a healthy stream rarely holds would otherwise read that stream whole on every
- * pass (HIL-868); null grows the window to the start of the file, as before. Internal read value-object,
- * not a signal payload.
+ * pass (HIL-868); null grows the window to the start of the file, as before. {@see $stillWritten} says
+ * whether the file is still being written: then a trailing fragment without a newline is not a line yet, and a
+ * backward read names where the last whole line ends ({@see LogLinePage::$endCursor}) — the position a
+ * follower starts from (HIL-2564). Internal read value-object, not a signal payload.
  */
 final class LogReadQuery
 {
@@ -42,6 +44,10 @@ final class LogReadQuery
      * @param ?int $maxWindowBytes Furthest a backward scan reads back from where it starts, in bytes, or null to grow
      *     to the start of the file; ignored by a forward read
      * @param ?int $headEnd Exclusive byte position already measured for a forward read, or null to use the open file size
+     * @param bool $stillWritten True when the file is still being written: a trailing fragment without a newline is not a
+     *     line, and a backward read names where the last whole line ends ({@see LogLinePage::$endCursor}); false when the
+     *     file is final, so a trailing fragment without a newline is its last line. A forward read
+     *     ({@see ANCHOR_HEAD}) behaves as if this were true whatever it says
      */
     public function __construct(
         public readonly string $anchor,
@@ -52,6 +58,7 @@ final class LogReadQuery
         public readonly ?string $inheritedLevel = null,
         public readonly ?int $maxWindowBytes = null,
         public readonly ?int $headEnd = null,
+        public readonly bool $stillWritten = false,
     ) {
     }
 }

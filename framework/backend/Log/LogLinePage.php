@@ -18,7 +18,12 @@ use Hilos\Utils\Logger;
  * {@see $nextCursor} answers "is there another page" and is null at the end of the file, so a live tail
  * cannot follow it; {@see $endCursor} and {@see $endLevel} answer "where did this read stop, and what
  * level does the next line inherit". A readable forward read always fills the cursor; it fills the
- * level after consuming a complete line or when the query supplied one (HIL-389, HIL-1025).
+ * level after consuming a complete line or when the query supplied one (HIL-389, HIL-1025). A backward read
+ * fills the cursor only for a file still being written ({@see LogReadQuery::$stillWritten}) and from its end,
+ * where it names the end of the last whole line, and never fills the level; a backward read of a final file or
+ * from a cursor, and an unavailable file, leave both null, and so does a read of a file still being written
+ * whose ceiling ({@see LogReadQuery::$maxWindowBytes}) stops short of the file's start with no line end in
+ * reach (HIL-2564).
  */
 final class LogLinePage
 {
@@ -32,10 +37,11 @@ final class LogLinePage
      *     forward read carries a weaker promise — it stopped on the limit with bytes still unread, which under a
      *     filter need not hold another match
      * @param ?int $endCursor Byte offset just past the last complete line this read consumed, or null when the
-     *     read direction does not track one (a backward tail scan, or an unavailable file)
+     *     read does not track one: a backward read of a final file or from a cursor, a read of a file still being
+     *     written whose ceiling stops short of its start with no line end in reach, or an unavailable file
      * @param ?string $endLevel Running entry level (a {@see Logger} `LEVEL_*` value) at {@see $endCursor}, to be
-     *     passed back as {@see LogReadQuery::$inheritedLevel}; null when {@see $endCursor} is null or a forward read
-     *     received no inherited level and consumed no complete line
+     *     passed back as {@see LogReadQuery::$inheritedLevel}; null when {@see $endCursor} is null, the read went
+     *     backward, or a forward read received no inherited level and consumed no complete line
      */
     public function __construct(
         public readonly bool $readable,

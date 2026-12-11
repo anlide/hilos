@@ -82,6 +82,32 @@ final class LogRecentTailReaderTest extends TestCase
         $this->assertSame($this->milliseconds('2026-09-06 10:00:00', 2), $entries[2]->atMs);
     }
 
+    /**
+     * The stream is still being written, so its tail without a newline is a line in the making and
+     * not an entry: a message cut mid-word would sit in the panel as if that were all it said
+     * (HIL-2564).
+     */
+    public function testALineTheWriterHasNotFinishedBecomesAnEntryOnlyOnceItEnds(): void
+    {
+        $this->write([
+            $this->entryLine('2026-09-06T10:00:00.001Z', 'first'),
+            $this->entryLine('2026-09-06T10:00:00.002Z', 'second'),
+        ]);
+        $this->append($this->entryLine('2026-09-06T10:00:00.003Z', 'third, half writ'));
+
+        $this->assertSame(
+            ['second', 'first'],
+            array_map(static fn (LogRecentEntry $entry): string => $entry->message, $this->reader()->readStream(self::STREAM, 10)),
+        );
+
+        $this->append("ten\n");
+
+        $this->assertSame(
+            ['third, half written', 'second', 'first'],
+            array_map(static fn (LogRecentEntry $entry): string => $entry->message, $this->reader()->readStream(self::STREAM, 10)),
+        );
+    }
+
     public function testALineWithoutATimestampIsDropped(): void
     {
         $this->write([
@@ -186,6 +212,37 @@ final class LogRecentTailReaderTest extends TestCase
         );
     }
 
+    /**
+     * The warnings tab reads under a window ceiling, and the ceiling does not make a line in the
+     * making whole: the unfinished warning stays out until its newline arrives (HIL-2564).
+     */
+    public function testUnderAWindowCeilingAnUnfinishedWarningBecomesAnEntryOnlyOnceItEnds(): void
+    {
+        $this->write([
+            $this->entryLine('2026-09-06T10:00:00.001Z', 'WARNING: finished'),
+            $this->entryLine('2026-09-06T10:00:00.002Z', 'request served'),
+        ], self::ORDINARY_STREAM);
+        $this->append($this->entryLine('2026-09-06T10:00:00.003Z', 'WARNING: half writ'), self::ORDINARY_STREAM);
+
+        $this->assertSame(
+            ['finished'],
+            array_map(
+                static fn (LogRecentEntry $entry): string => $entry->message,
+                $this->reader()->readStream(self::ORDINARY_STREAM, 10, Logger::LEVEL_WARNING, self::WINDOW_BYTES),
+            ),
+        );
+
+        $this->append("ten\n", self::ORDINARY_STREAM);
+
+        $this->assertSame(
+            ['half written', 'finished'],
+            array_map(
+                static fn (LogRecentEntry $entry): string => $entry->message,
+                $this->reader()->readStream(self::ORDINARY_STREAM, 10, Logger::LEVEL_WARNING, self::WINDOW_BYTES),
+            ),
+        );
+    }
+
     public function testTheLevelPrefixIsLeftOutOfTheMessageInEitherForm(): void
     {
         $this->write([
@@ -229,6 +286,17 @@ final class LogRecentTailReaderTest extends TestCase
             $this->root . DIRECTORY_SEPARATOR . $stream,
             implode("\n", $lines) . "\n",
         );
+    }
+
+    /**
+     * Appends bytes to a stream the way a running writer does, with no newline of its own.
+     *
+     * @param string $bytes Bytes to append
+     * @param string $stream Basename of the stream written, {@see STREAM} unless a case reads another
+     */
+    private function append(string $bytes, string $stream = self::STREAM): void
+    {
+        file_put_contents($this->root . DIRECTORY_SEPARATOR . $stream, $bytes, FILE_APPEND);
     }
 
     /**

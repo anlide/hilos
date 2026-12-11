@@ -444,16 +444,28 @@ the owner sends the hidden mark in `text` and leaves time, level and continuatio
 visible. The page removes a viewer's substring before forwarding it, since a
 search result would reveal something about hidden text (HIL-1257).
 
+A line counts once it ends with a newline (HIL-2564). The tail of a live file
+that has none yet is still being written and is not returned — not by a read,
+not by the first follow page, not by the recent-failures panel — and comes
+whole once its newline arrives. A batch file is final, so a backward read
+returns its tail without a newline as its last line. The fragment a crashed
+daemon left in its live raw stream shows only when the next daemon appends a
+line with a newline there, as one glued line; the crashed daemon's last words
+are quoted by the watchdog's own entry.
+
 - `logs_follow_start` is one action, not two, because "show me the end, now
   follow it" as two calls would lose whatever was written between them. The
-  owner takes the file size **before** the first read and continues from there;
-  taken after, it would skip what the writer appended during the read, and a
-  read from the end followed by the size would send those lines twice.
+  first page itself says where its last whole line ends, and the follow
+  continues from there: one opening of the file, so nothing is skipped and
+  nothing is sent twice. A file that is not there yet is followed from its
+  start.
 - Once a second the owner reads what each followed file gained and sends the one
   thing that happened as a `logs_lines_appended` frame — lines appended, the
   file rotated away and reading restarted at the start of the new one, the
-  viewer so far behind that the owner jumped to the end and says how much it
-  skipped, or the follow ended on the owner's side. A file that has not grown
+  viewer so far behind that the owner jumped to the start of the last line
+  within the last 1 MiB and says exactly how much it skipped, or the follow
+  ended on the owner's side. A line longer than 1 MiB that is still being
+  written keeps the follow silent until its newline. A file that has not grown
   sends nothing: silence under a level filter is the right answer, not a fault.
   Every frame is stamped with the request id of the start, so a viewer that has
   since switched stream or node drops the frames of the follow it left behind.
@@ -510,9 +522,12 @@ they deliberately do not share a factory:
   and trace PHP prints past the Logger lands in the closed batch while the live
   file stays empty. So the raw output has files of its own, derived from the two
   env paths in exactly one place — three callers name them, and three
-  computations would part ways on the first edit — which only a daemon restart
-  replaces. The owner says one line when a raw stream has grown past a fixed
-  size, and nothing more while it stays grown.
+  computations would part ways on the first edit — which only the node's start
+  replaces: a daemon the watchdog restarts keeps appending to the same pair.
+  The owner says one line when a raw stream has grown past a fixed size, and
+  nothing more while that run of the owner lasts and the stream stays grown.
+  A restarted daemon starts a new run, which says the line again if the
+  stream is still grown.
 
 The trigger rides the walk and has no clock of its own: the size axis reads a
 weight the walk just measured instead of globbing the directory a second time,

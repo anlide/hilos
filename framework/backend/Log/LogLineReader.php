@@ -41,7 +41,11 @@ use Hilos\Utils\Logger;
  *
  * A forward read serves the live tail too (HIL-389) and is therefore append-aware: a trailing line with no
  * newline yet is half-written, so it is neither returned nor counted into {@see LogLinePage::$endCursor} —
- * the next read picks it up whole once the writer has finished it.
+ * the next read picks it up whole once the writer has finished it. A backward read is append-aware only when
+ * the query says the file is still being written ({@see LogReadQuery::$stillWritten}): read from the end of the
+ * file, it then leaves the half-written trailing line out and names the end of the last whole line as its
+ * {@see LogLinePage::$endCursor}, the position a follower starts from; for a final file the trailing fragment is
+ * its last line (HIL-2564).
  *
  * A missing/unreadable file, or a path escaping the log root via {@see realpath()} validation, yields
  * {@see LogLinePage::unavailable()} rather than a fatal. Every answer the reader gives about a file is
@@ -321,6 +325,48 @@ final class LogLineReader
     }
 
     /**
+     * Find where the line that is being written now begins (HIL-2564).
+     *
+     * A followed position is always the start of a whole line: the raw size of a growing file may fall in the
+     * middle of a line the writer has not finished, and a follower parked there would hand the rest of that line
+     * out as a line of its own. The answer is the position just past the last newline in `[$floor, $end)`, found
+     * walking back from `$end` one {@see CHUNK_SIZE} chunk at a time, each byte read once. `$end` is held to the
+     * size of the file the search opens, and `$floor` to the range `[0, $end]`.
+     *
+     * @param string $relativePath Path of the target file relative to the log root
+     * @param int $floor Earliest offset the search may inspect
+     * @param int $end Exclusive end of the search
+     *
+     * @return ?int Byte offset where the line being written now begins, or null when the range holds no line end
+     *     or the file is not readable
+     */
+    public function lastLineStart(string $relativePath, int $floor, int $end): ?int
+    {
+        $path = $this->resolveReadablePath($relativePath);
+        if ($path === null) {
+            return null;
+        }
+
+        try {
+            return FsPath::readWith($path, function ($handle) use ($floor, $end): ?int {
+                $fileSize = self::openFileSize($handle);
+                if ($fileSize === null) {
+                    return null;
+                }
+
+                $searchEnd = max(0, min($end, $fileSize));
+                $searchFloor = max(0, min($floor, $searchEnd));
+                return $this->scanWindow(
+                    $searchEnd - $searchFloor,
+                    static fn (): ?int => self::wholeLinesEnd($handle, $searchFloor, $searchEnd),
+                );
+            });
+        } catch (FsException) {
+            return null;
+        }
+    }
+
+    /**
      * @param resource $handle Open log stream
      * @param int $atMs Timestamp sought, in Unix milliseconds
      * @param int $end Measured end of the file
@@ -364,6 +410,34 @@ final class LogLineReader
             $end = $start;
         }
         return $placeStamp === $atMs ? $placeOffset : null;
+    }
+
+    /**
+     * Walk back from `$end` one {@see CHUNK_SIZE} chunk at a time, reading each byte once, to the last newline.
+     *
+     * @param resource $handle Open log stream
+     * @param int $floor Earliest offset the search may inspect
+     * @param int $end Exclusive end of the search
+     * @return ?int Offset just past the last newline in `[$floor, $end)`, or null when the range holds none
+     */
+    private static function wholeLinesEnd($handle, int $floor, int $end): ?int
+    {
+        while ($end > $floor) {
+            $start = max($floor, $end - self::CHUNK_SIZE);
+            fseek($handle, $start);
+            $chunk = fread($handle, $end - $start);
+            if ($chunk === false) {
+                return null;
+            }
+
+            $lastNewline = strrpos($chunk, "\n");
+            if ($lastNewline !== false) {
+                return $start + $lastNewline + 1;
+            }
+            $end = $start;
+        }
+
+        return null;
     }
 
     /**
@@ -521,12 +595,19 @@ final class LogLineReader
      * rather than replacing either (HIL-868): a window that holds the extra match still answers by it, and only a
      * window that reaches the ceiling without one answers from its boundary ({@see tailPageAtCeiling()}).
      *
+     * A file still being written ({@see LogReadQuery::$stillWritten}) and read from its end is first cut back to
+     * the end of its last whole line, and that end is the page's {@see LogLinePage::$endCursor} (HIL-2564). One
+     * byte, the last, is read first: when it is a newline there is no search. Otherwise the search walks back to
+     * the last newline one {@see CHUNK_SIZE} chunk at a time, reading each byte once, and stays under the query's
+     * ceiling: a file with no newline in reach is a single unfinished line, or nothing whole under the ceiling.
+     *
      * @param string $path Canonical file path
-     * @param LogReadQuery $query Query providing the cursor and filters
+     * @param LogReadQuery $query Query providing the cursor, the filters and whether the file is still being written
      * @param int $limit Positive page size
      * @param bool $errorStream Whether every line of the file carries the ERROR level
      *
-     * @return LogLinePage The last `$limit` matched lines in file order plus the next backward cursor
+     * @return LogLinePage The last `$limit` matched lines in file order plus the next backward cursor, and the end
+     *     of the last whole line for a file still being written read from its end
      */
     private function readTail(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
@@ -539,8 +620,28 @@ final class LogLineReader
 
                 $end = $query->cursor ?? $fileSize;
                 $end = max(0, min($end, $fileSize));
+                $tracksEnd = $query->stillWritten && $end === $fileSize;
+                if ($tracksEnd && $end > 0) {
+                    fseek($handle, $end - 1);
+                    if (fread($handle, 1) !== "\n") {
+                        $floor = $query->maxWindowBytes === null ? 0 : max(0, $fileSize - $query->maxWindowBytes);
+                        // A line being written is short as a rule, so its end is looked for in one chunk first,
+                        // undeclared like the first window; only a longer one makes the search a scan of its own,
+                        // allowed time for all of it.
+                        $recentFloor = max($floor, $fileSize - self::CHUNK_SIZE);
+                        $whole = self::wholeLinesEnd($handle, $recentFloor, $fileSize) ?? $this->scanWindow(
+                            $fileSize - $floor,
+                            static fn (): ?int => self::wholeLinesEnd($handle, $floor, $recentFloor),
+                        );
+                        if ($whole === null && $floor > 0) {
+                            return new LogLinePage(true, [], null, false, null);
+                        }
+                        $end = $whole ?? 0;
+                    }
+                }
+                $endCursor = $tracksEnd ? $end : null;
                 if ($end === 0) {
-                    return new LogLinePage(true, [], null, false);
+                    return new LogLinePage(true, [], null, false, $endCursor);
                 }
 
                 $ceiling = $query->maxWindowBytes === null ? $end : min($end, max(1, $query->maxWindowBytes));
@@ -550,7 +651,16 @@ final class LogLineReader
                     $windowStart = $end - $windowSize;
                     $page = $this->scanWindow(
                         $windowSize,
-                        static fn (): ?LogLinePage => self::tailWindow($handle, $query, $limit, $errorStream, $windowStart, $windowSize, $ceiling),
+                        static fn (): ?LogLinePage => self::tailWindow(
+                            $handle,
+                            $query,
+                            $limit,
+                            $errorStream,
+                            $windowStart,
+                            $windowSize,
+                            $ceiling,
+                            $endCursor,
+                        ),
                     );
                     if ($page !== null) {
                         return $page;
@@ -572,6 +682,8 @@ final class LogLineReader
     {
         // The small backward windows together read at most 8.5 MiB before the first declaration.
         // Each wider pass rereads the overlap, so its allowance covers the complete window.
+        // The search for the end of the last whole line never declares its first chunk. The rest comes here with
+        // the whole search range as its size, so it is declared only when that range is above 1 MiB.
         if ($this->longOperation === null || $bytes <= self::SCAN_FLOOR_BYTES_PER_SECOND) {
             return $read();
         }
@@ -587,6 +699,7 @@ final class LogLineReader
      * @param int $windowStart Offset of the first byte in this pass
      * @param int $windowSize Number of bytes in this pass, including overlap with preceding passes
      * @param int $ceiling Largest window this request permits
+     * @param ?int $endCursor End of the last whole line to report, or null when this read does not track one
      * @return ?LogLinePage Completed page, or null to continue growing the window
      */
     private static function tailWindow(
@@ -597,6 +710,7 @@ final class LogLineReader
         int $windowStart,
         int $windowSize,
         int $ceiling,
+        ?int $endCursor,
     ): ?LogLinePage {
         fseek($handle, $windowStart);
         $buffer = fread($handle, $windowSize);
@@ -632,10 +746,10 @@ final class LogLineReader
             $errorStream,
         );
         if (count($matches) > $limit || $windowStart === 0) {
-            return self::tailPageFromMatches($matches, $limit);
+            return self::tailPageFromMatches($matches, $limit, $endCursor);
         }
         if ($windowSize === $ceiling) {
-            return self::tailPageAtCeiling($matches, $buffer, $windowStart);
+            return self::tailPageAtCeiling($matches, $buffer, $windowStart, $endCursor);
         }
 
         return null;
@@ -760,21 +874,22 @@ final class LogLineReader
      *
      * @param list<array{offset: int, line: LogLine}> $matches Matched lines with offsets, in file order
      * @param int $limit Positive page size
+     * @param ?int $endCursor End of the last whole line to report, or null when this read does not track one
      *
      * @return LogLinePage Last `$limit` lines in file order; cursor is the earliest kept line's offset when an older MATCH remains
      */
-    private static function tailPageFromMatches(array $matches, int $limit): LogLinePage
+    private static function tailPageFromMatches(array $matches, int $limit, ?int $endCursor): LogLinePage
     {
         $kept = count($matches) > $limit ? array_slice($matches, -$limit) : $matches;
         if ($kept === []) {
-            return new LogLinePage(true, [], null, false);
+            return new LogLinePage(true, [], null, false, $endCursor);
         }
 
         $earliestOffset = $kept[0]['offset'];
         $lines = array_map(static fn (array $match): LogLine => $match['line'], $kept);
         $hasMore = count($matches) > $limit;
 
-        return new LogLinePage(true, $lines, $hasMore ? $earliestOffset : null, $hasMore);
+        return new LogLinePage(true, $lines, $hasMore ? $earliestOffset : null, $hasMore, $endCursor);
     }
 
     /**
@@ -790,17 +905,18 @@ final class LogLineReader
      * @param list<array{offset: int, line: LogLine}> $matches Matched lines with offsets, in file order, no more than the page holds
      * @param string $buffer Raw bytes of the window
      * @param int $windowStart Absolute byte offset the buffer begins at, above zero
+     * @param ?int $endCursor End of the last whole line to report, or null when this read does not track one
      *
      * @return LogLinePage Every match in file order, flagged as possibly preceded by older ones before the boundary
      */
-    private static function tailPageAtCeiling(array $matches, string $buffer, int $windowStart): LogLinePage
+    private static function tailPageAtCeiling(array $matches, string $buffer, int $windowStart, ?int $endCursor): LogLinePage
     {
         $firstNewline = strpos($buffer, "\n");
         $firstWholeLine = $firstNewline === false ? null : $windowStart + $firstNewline + 1;
         $boundary = $firstWholeLine === null || $firstWholeLine === $windowStart + strlen($buffer) ? $windowStart : $firstWholeLine;
         $lines = array_map(static fn (array $match): LogLine => $match['line'], $matches);
 
-        return new LogLinePage(true, $lines, $boundary, true);
+        return new LogLinePage(true, $lines, $boundary, true, $endCursor);
     }
 
     /**
