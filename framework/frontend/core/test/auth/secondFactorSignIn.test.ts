@@ -540,8 +540,10 @@ describe('the step every tab of a browser follows', () => {
         'Too many wrong codes. Sign in again.',
       ),
     )
+    // A registration of ANOTHER address: the same one would take the field on
+    // to its code (HIL-2563).
     flow.followReportedStep({
-      identifier: 'ada@b.com',
+      identifier: 'bob@b.com',
       kind: 'email',
       intent: 'register',
       step: 'code',

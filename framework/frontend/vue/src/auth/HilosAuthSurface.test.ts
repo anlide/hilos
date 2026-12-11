@@ -543,13 +543,18 @@ function heldIdentifierContext(): {
 }
 
 /**
- * A context that starts at a free registrable address and answers a proven
- * address afterwards on return (HIL-825).
+ * A context that starts at a free registrable address and answers, afterwards on
+ * return, an address this browser already holds a code for or already proved
+ * (HIL-651, HIL-825).
  *
+ * @param returned What the lookup answers after the first time.
  * @param dispatched Optional array to log dispatches.
  * @returns The context to mount with.
  */
-function provenOnReturnContext(dispatched?: Dispatched): HilosAuthContext {
+function onReturnContext(
+  returned: 'pending' | 'proven',
+  dispatched?: Dispatched,
+): HilosAuthContext {
   let answered = false
   const connection = {
     on: vi.fn().mockReturnValue(() => undefined),
@@ -564,7 +569,7 @@ function provenOnReturnContext(dispatched?: Dispatched): HilosAuthContext {
           identifier,
           normalized: identifier,
           kind: 'email',
-          status: answered ? 'proven' : 'none',
+          status: answered ? returned : 'none',
           methods: [],
           registerable: answered ? [] : [PASSWORD_METHOD_KEY],
           registrationBlock: null,
@@ -1604,20 +1609,55 @@ describe('HilosAuthSurface', () => {
     expect(wrapper.find('[data-id="auth-identifier"]').exists()).toBe(true)
   })
 
-  it('leaves a screen alone when the step that arrives names no reason', async () => {
+  it('takes an empty open window to the code of a step with no reason, announcing nothing', async () => {
     const { context } = passwordOnlyContext()
     const wrapper = mount(HilosAuthSurface, { props: { context } })
     await flush(wrapper)
 
-    // An ordinary unfinished step, arriving on a reconnect while somebody is on
-    // the identifier field. It is restored on MOUNT and nowhere else: rebuilding
-    // the screen under their hands is exactly what the narrowing is for.
+    // An ordinary unfinished step, arriving while the field is empty. A window
+    // with nothing to lose shows what a reload would (HIL-2563), and the step is
+    // no news to announce: the session simply stands there.
     context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, RESUMED_CODE_STEP)
+    await flush(wrapper)
+
+    expect(wrapper.find('[data-id="auth-code"]').exists()).toBe(true)
+    expect(wrapper.find('[data-id="auth-identifier"]').exists()).toBe(false)
+    expect(wrapper.find('[data-id="auth-notice"]').exists()).toBe(false)
+  })
+
+  it('takes a window that followed its session to the code back to the field on a converge about the address it never typed', async () => {
+    const { context, emitProjectSignal } = passwordOnlyContext()
+    const wrapper = mount(HilosAuthSurface, { props: { context } })
+    await flush(wrapper)
+
+    // Nobody typed here: the address on this window is the one the session
+    // wrote in when the window followed it to the code (HIL-2563).
+    context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, RESUMED_CODE_STEP)
+    await flush(wrapper)
+    expect(wrapper.find('[data-id="auth-code"]').exists()).toBe(true)
+
+    // A converge about another address is somebody else's news.
+    const canceled = {
+      identifier: 'other@example.com',
+      step: 'identifier',
+      intent: 'register',
+      code: null,
+      message: null,
+    }
+    emitProjectSignal({ type: AUTH_CONVERGE_SIGNAL, data: canceled })
+    await flush(wrapper)
+    expect(wrapper.find('[data-id="auth-code"]').exists()).toBe(true)
+
+    // The registration of this address is canceled in another tab, and the
+    // window that only followed it goes back to the field like every other.
+    emitProjectSignal({
+      type: AUTH_CONVERGE_SIGNAL,
+      data: { ...canceled, identifier: RESUMED_CODE_STEP.identifier },
+    })
     await flush(wrapper)
 
     expect(wrapper.find('[data-id="auth-code"]').exists()).toBe(false)
     expect(wrapper.find('[data-id="auth-identifier"]').exists()).toBe(true)
-    expect(wrapper.find('[data-id="auth-notice"]').exists()).toBe(false)
   })
 
   it('stands both live regions up empty before anything has been said', () => {
@@ -3712,7 +3752,7 @@ describe('HilosAuthSurface server refusal copy (HIL-1516)', () => {
     },
   )
 
-  it('keeps ordinary resume from rebuilding the form even if it carries words', async () => {
+  it('leaves a window on another address where it stands, password and all, even if the step carries words', async () => {
     vi.useFakeTimers()
     const { context } = passwordOnlyContext()
     wrapper = mount(HilosAuthSurface, { props: { context } })
@@ -3724,6 +3764,7 @@ describe('HilosAuthSurface server refusal copy (HIL-1516)', () => {
 
     context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
       ...RESUMED_CODE_STEP,
+      identifier: 'other@example.com',
       message: 'An ordinary resume does not announce this.',
     })
     await flush(wrapper)
@@ -3968,7 +4009,7 @@ describe('HilosAuthSurface loads real consent (HIL-499)', () => {
     vi.useFakeTimers()
     const dispatched: Dispatched = []
     const wrapper = mount(HilosAuthSurface, {
-      props: { context: provenOnReturnContext(dispatched) },
+      props: { context: onReturnContext('proven', dispatched) },
     })
 
     await wrapper
@@ -4016,7 +4057,7 @@ describe('HilosAuthSurface loads real consent (HIL-499)', () => {
   it('disables cancel button on proven_identifier when detection is outdated', async () => {
     vi.useFakeTimers()
     const wrapper = mount(HilosAuthSurface, {
-      props: { context: provenOnReturnContext() },
+      props: { context: onReturnContext('proven') },
     })
 
     await wrapper
@@ -4038,6 +4079,53 @@ describe('HilosAuthSurface loads real consent (HIL-499)', () => {
       .setValue('newcomer@example.co')
     await flush(wrapper)
     expect(cancel.attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('offers the code a returning browser already holds, and goes back to it sending nothing', async () => {
+    vi.useFakeTimers()
+    const dispatched: Dispatched = []
+    const wrapper = mount(HilosAuthSurface, {
+      props: { context: onReturnContext('pending', dispatched) },
+    })
+
+    // A free registrable address goes to the terms screen, and the plain return
+    // to the field asks the lookup again — which now hears that this browser
+    // holds a code for the address, so the field offers that code rather than a
+    // second registration (HIL-651).
+    await wrapper
+      .find('[data-id="auth-identifier"]')
+      .setValue('newcomer@example.com')
+    await vi.advanceTimersByTimeAsync(DEFAULT_DETECT_DEBOUNCE_MS + 1)
+    await flush(wrapper)
+    await wrapper.get('form').trigger('submit')
+    await flush(wrapper)
+    await wrapper.get('[data-id="auth-restart"]').trigger('click')
+    await flush(wrapper)
+
+    expect(wrapper.get('[data-id="auth-heading"]').text()).toBe(
+      'You already have a code',
+    )
+    expect(
+      (wrapper.get('[data-id="auth-identifier"]').element as HTMLInputElement)
+        .value,
+    ).toBe('newcomer@example.com')
+    expect(wrapper.find('[data-id="auth-password"]').exists()).toBe(false)
+    const resume = wrapper.get('[data-id="auth-resume-code"]')
+    expect(resume.text()).toBe('Enter the code')
+    expect(resume.attributes('disabled')).toBeUndefined()
+
+    // The way back is purely local: the code is already on its way, so nothing
+    // is sent and no second letter is ordered.
+    const sent = dispatched.length
+    await resume.trigger('click')
+    await flush(wrapper)
+
+    expect(wrapper.find('[data-id="auth-code"]').exists()).toBe(true)
+    expect(wrapper.get('[data-id="auth-heading"]').text()).toBe(
+      'Confirm your email',
+    )
+    expect(dispatched).toHaveLength(sent)
     wrapper.unmount()
   })
 

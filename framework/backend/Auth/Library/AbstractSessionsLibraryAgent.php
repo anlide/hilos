@@ -9246,9 +9246,11 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * The same state frame a handshake answers with, carrying {@see pendingAuthStepFor()} - the
      * answer a reload would get. Sent when the session takes up or lets go of a step, so a tab
-     * that connected before the address was taken opens its window on the code instead of empty.
-     * The tab that started the step is not left out: the project widens the frame to every socket
-     * of the session anyway, and the frame does not know which tab started it.
+     * that connected before the address was taken opens its window on the code instead of empty,
+     * and a window already open goes to the step at once when it has nothing to lose: an empty
+     * field, an address the session wrote in, or the same address on a screen of the flow
+     * (HIL-2563). The tab that started the step is not left out: the project widens the frame to
+     * every socket of the session anyway, and the frame does not know which tab started it.
      *
      * A step with a reason is not sent live: the frame carries null in its place. Such a step comes
      * from one of two places. A race for the address that the session lost
@@ -9262,7 +9264,8 @@ abstract class AbstractSessionsLibraryAgent extends AbstractAgent
      *
      * Null is sent rather than nothing because a tab that was told a code step before must lose it:
      * its closed window then opens empty, as it would on a reload, instead of on a dead code screen.
-     * An open window does nothing on null, so the reason still reaches nobody here.
+     * An open window does not move on null - it only stops holding off a step it called off itself
+     * (HIL-2563) - so the reason still reaches nobody here.
      *
      * @param string $sessionToken Session cookie token whose tabs are told
      * @throws InvalidArgumentException When the state frame cannot be named, or the loaded session

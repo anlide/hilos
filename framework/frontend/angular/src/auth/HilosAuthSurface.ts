@@ -2930,8 +2930,11 @@ export class HilosAuthSurface {
       const reported = this.pendingAuthStep()
       // The second-factor wait is followed as it happens (HIL-494): a sign-in
       // held in another tab brings this one to the code step, and a wait let go
-      // takes it back. After the reasons, so a coded return is announced by the
-      // step it already made.
+      // takes it back. So are the code and the password of a registration or a
+      // recovery, the steps with no reason (HIL-2563): the core moves an open
+      // window there only when it has nothing to lose — an empty field, an
+      // address the session wrote in, or the same address. After the reasons, so
+      // a coded return is announced by the step it already made.
       onCleanup(
         subscribeSignal(reported, (step) => {
           this.applyReportedStep(auth, step)
@@ -3436,9 +3439,14 @@ export class HilosAuthSurface {
    * (HIL-833): the address this browser was registering went to somebody else
    * while it was away, and the handshake says so by naming a REASON on the step.
    *
-   * Narrow on purpose. A step with no reason is an ordinary resume — the code
-   * screen a session is still standing on — and applying one anywhere but on
-   * mount would rebuild the screen under the hands of somebody typing on it.
+   * Narrow on purpose: only a step WITH a reason is applied here, whatever the
+   * open window holds. A step with no reason is an ordinary resume — the code or
+   * the password screen a session is still standing on — and it is the core's to
+   * follow (`followReportedStep()`, HIL-2563): an open window goes there only
+   * when it has nothing to lose — an empty field, an address the session wrote
+   * in, or the same address on a screen of the flow — because applying it
+   * anywhere else would rebuild the screen under the hands of somebody typing on
+   * it.
    *
    * @param auth The machine the step is applied to.
    * @param step The step the session stands on, or `null` when it stands on

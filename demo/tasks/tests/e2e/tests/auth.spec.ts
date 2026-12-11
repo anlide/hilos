@@ -778,13 +778,25 @@ test('resumes a held registration and completes it with the first mailed code', 
 
 test('frees the address when the way out is pressed, and starts over on it', async ({
   page,
+  context,
 }) => {
   const email = uniqueEmail()
 
   await gotoPage(expect, page, '/profile')
   await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  // A second tab of the browser stands on an empty field when the registration
+  // begins: with nothing to lose, it follows the session onto the code
+  // (HIL-2563), and so it is a tab the way out has to take back.
+  const second = await context.newPage()
+  await gotoPage(expect, second, '/')
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-identifier')).toBeVisible()
+
   await submitRegistration(expect, page, email)
   await readRegisterCode(email)
+  await expect(second.getByTestId('auth-code')).toBeVisible()
 
   // Pressed, not walked away from: the person said this registration is not
   // wanted, so the hold goes with the wait (HIL-829). The control says as much,
@@ -793,6 +805,11 @@ test('frees the address when the way out is pressed, and starts over on it', asy
   await expect(wayOut).toHaveText('Cancel registration')
   await wayOut.click()
   await expect(page.getByTestId('auth-identifier')).toBeVisible()
+
+  // The wait is the session's, so it leaves the tab that only followed it too:
+  // that tab is back on the field, not left on a code nobody waits on.
+  await expect(second.getByTestId('auth-identifier')).toBeVisible()
+  await expect(second.getByTestId('auth-code')).toHaveCount(0)
 
   // The proof the address is free again is what the lookup answers about it: a
   // free address it offers to register, where a held one would have offered the
@@ -810,84 +827,6 @@ test('frees the address when the way out is pressed, and starts over on it', asy
   expect(await mailsTo(email)).toHaveLength(1)
 })
 
-test('gives the code back to a tab that returns to an address another tab of the browser just held', async ({
-  page,
-  context,
-}) => {
-  // A held address is reached via two tabs because every exit from the code
-  // screen frees the address (HIL-829), which took away the old single-tab way
-  // back. The screen itself is kept: when tab B returns to a field whose address
-  // tab A just held, it is told its browser already holds a code.
-  const email = uniqueEmail()
-
-  // Tab A opens first so the session already exists when tab B arrives.
-  await gotoPage(expect, page, '/profile')
-  await expect(page.getByTestId('auth-surface')).toBeVisible()
-
-  // Tab B opens the surface on the landing modal, standing on an empty field.
-  const second = await context.newPage()
-  await gotoPage(expect, second, '/')
-  await expect(second.getByTestId('conn-state')).toHaveText('connected')
-  await openSignIn(expect, second)
-
-  // Tab B must step off the field onto the terms screen BEFORE tab A holds the
-  // address: typing an address that is ALREADY held immediately moves the
-  // machine to the code step (applyDetection, HIL-651), bypassing held_identifier.
-  // Continuing to terms is a purely local transition and sends nothing.
-  await typeInto(second.getByTestId('auth-identifier'), email)
-  await expect(second.getByTestId('auth-heading')).toHaveText(
-    'Create your account',
-  )
-  await clickSubmit(expect, second.getByTestId('auth-submit'))
-  await expect(second.getByTestId('auth-heading')).toHaveText(
-    'Before you continue',
-  )
-
-  // Tab A holds the address and sends the one code. Taking a hold on the same
-  // address sends no hilos_auth_converge to the other tabs of the session:
-  // that fires on cancel, confirmed code, created account, expiry
-  // (cancelRegistration(), grantRegistrationToSession(), convergeRegistration()
-  // and rollBackRegistrationWaiters() in AbstractSessionsLibraryAgent.php), and
-  // on a hold taken on ANOTHER address, which sends the tabs of the older one
-  // back to the field (HIL-2560). The step the session now waits on does reach
-  // every tab, as a state frame (HIL-2561, the second test below), but a surface
-  // already open does not follow it: tab B stays on its terms screen.
-  await submitRegistration(expect, page, email)
-  const code = await readRegisterCode(email)
-
-  // Tab B goes back to the identifier field. Returning from terms invokes
-  // backToIdentifier() in authFlow.ts, which re-asks the lookup without
-  // advancing the step, and screenKeyOf() draws the screen its answer names.
-  // Because the address was held while B was away, the lookup answers pending —
-  // rendering the held_identifier screen.
-  await second.getByTestId('auth-restart').click()
-  await expect(second.getByTestId('auth-heading')).toHaveText(
-    'You already have a code',
-  )
-  await expect(second.getByTestId('auth-identifier')).toHaveValue(email)
-  await expect(second.getByTestId('auth-password')).toHaveCount(0)
-  await expect(second.getByTestId('auth-resume-code')).toHaveText(
-    'Enter the code',
-  )
-
-  // The way back to the code screen sends nothing and requests no second code:
-  // it resumes the held registration locally.
-  await clickSubmit(expect, second.getByTestId('auth-resume-code'))
-  await expect(second.getByTestId('auth-code')).toBeVisible()
-  await expect(second.getByTestId('auth-heading')).toHaveText(
-    'Confirm your email',
-  )
-
-  // The code from the FIRST letter carries tab B through to completion.
-  await submitRegistrationCode(expect, second, code)
-  await submitFirstPassword(expect, second, PASSWORD)
-  await continueFromDone(expect, second)
-  await expect(second.getByTestId('self-user')).toHaveText(nameFromEmail(email))
-
-  // Exactly one letter for both tabs: no second code was mailed.
-  expect(await mailsTo(email)).toHaveLength(1)
-})
-
 test('sends a tab back to its address when another tab of the browser starts registering a different one', async ({
   page,
   context,
@@ -901,16 +840,26 @@ test('sends a tab back to its address when another tab of the browser starts reg
   await gotoPage(expect, page, '/profile')
   await expect(page.getByTestId('auth-surface')).toBeVisible()
 
-  // Tab B opens the surface BEFORE tab A holds an address: a tab that arrives
-  // while the session holds one is handed that registration's code screen.
+  // Tab B types its own address BEFORE tab A holds one: a field of the session
+  // that stands empty follows the registration onto its code (HIL-2563), an
+  // address typed in it does not.
   const second = await context.newPage()
   await gotoPage(expect, second, '/')
   await expect(second.getByTestId('conn-state')).toHaveText('connected')
   await openSignIn(expect, second)
-  await expect(second.getByTestId('auth-identifier')).toBeVisible()
+  await typeInto(second.getByTestId('auth-identifier'), taken)
+  await expect(second.getByTestId('auth-heading')).toHaveText(
+    'Create your account',
+  )
 
   await submitRegistration(expect, page, abandoned)
   await expect(page.getByTestId('auth-code')).toBeVisible()
+  // The holder tells the tabs their step before the letter goes out, so its last
+  // state on tab A is the point by which tab B has been told; only then does tab
+  // B type its address over again and leave the field empty for a keystroke.
+  await expect(page.getByTestId('auth-send-progress')).toContainText(
+    `Sent to ${abandoned}`,
+  )
 
   await submitRegistration(expect, second, taken)
   await expect(second.getByTestId('auth-code')).toBeVisible()
@@ -1010,26 +959,29 @@ test('carries a proved registration to its password screen, in every tab, and le
   await stranger.close()
 })
 
-test('moves a tab already standing on the address onto the password screen when another tab of the browser proves the code', async ({
+test('takes an empty tab of the browser onto the code another tab asks for, and lets it finish the registration there', async ({
   page,
   context,
 }) => {
-  // HIL-1065, the live half of the step the test above proves at the handshake.
-  // The step belongs to the SESSION, so a tab that was open before the
-  // registration began, and never asked for a code, follows it without a reload.
+  // HIL-2563, the live half of the step the tests above prove at the handshake
+  // and on a closed surface. The step belongs to the SESSION, so a surface that
+  // is already OPEN and has nothing to lose - an empty field - follows it
+  // without a reload, while one with another address typed stays where it is.
+  // The old word that an open tab with no address typed is not moved (HIL-1065)
+  // is revoked by this leaf.
   const email = uniqueEmail()
+  const other = uniqueEmail()
 
   // Tab A opens first so the session already exists when the other tabs arrive.
   await gotoPage(expect, page, '/profile')
   await expect(page.getByTestId('auth-surface')).toBeVisible()
 
-  // Tab B types the address BEFORE tab A holds it: typing an address that is
-  // already held jumps straight to the code step (HIL-651).
+  // Tab B types an address of its own BEFORE tab A holds one.
   const second = await context.newPage()
   await gotoPage(expect, second, '/')
   await expect(second.getByTestId('conn-state')).toHaveText('connected')
   await openSignIn(expect, second)
-  await typeInto(second.getByTestId('auth-identifier'), email)
+  await typeInto(second.getByTestId('auth-identifier'), other)
   await expect(second.getByTestId('auth-heading')).toHaveText(
     'Create your account',
   )
@@ -1041,37 +993,47 @@ test('moves a tab already standing on the address onto the password screen when 
   await openSignIn(expect, third)
   await expect(third.getByTestId('auth-identifier')).toBeVisible()
 
-  // Tab A holds the address and the one letter goes out; taking the hold moves
-  // nobody.
+  // Tab A holds the address and the one letter goes out. Tab C is carried onto
+  // its code screen, naming the address it never typed; nothing is sent for it.
   await submitRegistration(expect, page, email)
   const code = await readRegisterCode(email)
-  await expect(second.getByTestId('auth-heading')).toHaveText(
-    'Create your account',
-  )
+  await expect(third.getByTestId('auth-code')).toBeVisible()
+  await expect(third.getByTestId('auth-surface')).toContainText(email)
+  expect(await mailsTo(email)).toHaveLength(1)
 
-  // Tab A proves the code, and tab B follows it with no reload.
-  await submitRegistrationCode(expect, page, code)
-  await expect(page.getByTestId('auth-heading')).toHaveText('Choose a password')
-  await expect(second.getByTestId('auth-heading')).toHaveText(
+  // Tab B stays on its own address. Asserted after tab C moved, so the step has
+  // had its moment to reach tab B as well.
+  await expect(second.getByTestId('auth-identifier')).toHaveValue(other)
+  await expect(second.getByTestId('auth-code')).toHaveCount(0)
+
+  // The tab that typed no address is a real screen, not a drawing: the code
+  // from the FIRST letter proves the registration there, and tab A, on the code
+  // of the same address, follows it onto the password.
+  await submitRegistrationCode(expect, third, code)
+  await expect(third.getByTestId('auth-heading')).toHaveText(
     'Choose a password',
   )
-  await expect(second.getByTestId('auth-new-password')).toBeVisible()
+  await expect(page.getByTestId('auth-new-password')).toBeVisible()
 
-  // Tab C stays where it was. Asserted after tab B moved, so the frame has had
-  // its moment to arrive: it now reaches tab C too, and only the client drops it
-  // for naming an address that is not on screen.
-  await expect(third.getByTestId('auth-identifier')).toHaveValue('')
-  await expect(third.getByTestId('auth-new-password')).toHaveCount(0)
+  // And it finishes there, signing the session in on the account it made.
+  await submitFirstPassword(expect, third, PASSWORD)
+  await continueFromDone(expect, third)
+  await expect(third.getByTestId('self-user')).toHaveText(nameFromEmail(email))
+
+  // Exactly one letter for all three tabs: no second code was mailed.
+  expect(await mailsTo(email)).toHaveLength(1)
 })
 
-test('opens a fresh tab on the new-password step once the code is accepted', async ({
+test('takes an empty tab of the browser along a recovery to the new-password step, and keeps it there across a reload', async ({
   page,
   context,
 }) => {
-  // HIL-648. The recovery leg's own case is the one that recovers a forgotten
-  // password (:159); this case is here because the defect is here: a tab opened
-  // AFTER the code was accepted was drawing the code screen again, a step its
-  // session had already passed.
+  // HIL-648 and HIL-2563. The recovery leg's own case is the one that recovers a
+  // forgotten password and signs in with the new one; this case is here because
+  // the defects are here.
+  // The grant belongs to the session, so a tab with nothing to lose follows the
+  // recovery as it happens, and a tab that comes back stands where the SESSION
+  // stands - it was drawing the code screen again, a step already passed.
   const email = uniqueEmail()
 
   await createTestUser(expect, page, { email })
@@ -1079,26 +1041,38 @@ test('opens a fresh tab on the new-password step once the code is accepted', asy
   await expect(page.getByTestId('profile-name')).toBeVisible()
   await logout(expect, page)
 
-  // Tab A recovers as far as the accepted code: the key icon beside the password
-  // is what starts it, and the mailed code buys the password screen.
   await gotoPage(expect, page, '/profile')
   await expect(page.getByTestId('auth-surface')).toBeVisible()
+
+  // Tab B opens the same session's surface BEFORE the recovery is asked for,
+  // and types nothing.
+  const second = await context.newPage()
+  await gotoPage(expect, second, '/')
+  await expect(second.getByTestId('conn-state')).toHaveText('connected')
+  await openSignIn(expect, second)
+  await expect(second.getByTestId('auth-identifier')).toBeVisible()
+
+  // Tab A asks for the code: the key icon beside the password is what starts the
+  // recovery, and tab B is carried onto the same code screen.
   await typeInto(page.getByTestId('auth-identifier'), email)
   await expect(page.getByTestId('auth-password')).toBeVisible()
   await page.getByTestId('auth-recovery').click()
   await expect(page.getByTestId('auth-code')).toBeVisible()
+  await expect(second.getByTestId('auth-code')).toBeVisible()
+
+  // The mailed code buys the password screen in tab A, and tab B follows it.
   await typeInto(
     page.getByTestId('auth-code'),
     await readPasswordResetCode(email),
   )
   await clickSubmit(expect, page.getByTestId('auth-submit'))
   await expect(page.getByTestId('auth-new-password')).toBeVisible()
+  await expect(second.getByTestId('auth-new-password')).toBeVisible()
+  await expect(second.getByTestId('auth-code')).toHaveCount(0)
 
-  // Tab B opens the same session's surface and lands where the SESSION stands -
-  // on the new password, not back on the code it never typed. The grant belongs
-  // to the session, so the step is answered to every tab of it.
-  const second = await context.newPage()
-  await gotoPage(expect, second, '/')
+  // A reload of tab B lands on the new password again, not back on the code it
+  // never typed: the handshake answers the step the session stands on.
+  await second.reload()
   await expect(second.getByTestId('conn-state')).toHaveText('connected')
   await openSignIn(expect, second)
   await expect(second.getByTestId('auth-new-password')).toBeVisible()

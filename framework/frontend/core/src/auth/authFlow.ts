@@ -693,6 +693,11 @@ export interface AuthFlow {
    * they are doing. A step is only ever taken AWAY by the server saying so
    * (the converge signal), never by a handshake that had nothing to say.
    *
+   * This is the mount's move. A surface already OPEN is moved by
+   * {@link followReportedStep}, and only when it has nothing to lose: an empty
+   * field, an address the session wrote in, or the same address on a screen of
+   * the flow (HIL-2563).
+   *
    * A sign-in held on its second factor names no identifier (HIL-494): the
    * person is known to the server, and the screen asks for nothing about them.
    * The field keeps whatever it holds, and the step's own data comes along.
@@ -702,24 +707,43 @@ export interface AuthFlow {
    */
   resume(pending: PendingAuthStep | null): void
   /**
-   * Follow a step the session was moved to while this surface is OPEN, when
-   * that step is the second-factor wait's (HIL-494) — the one kind of move the
-   * session reports to every tab as it happens, rather than only at the next
-   * handshake.
+   * Follow a step the session was moved to while this surface is OPEN. The
+   * session tells its tabs the step it stands on when it is moved to one, though
+   * not on every move it makes: a registration or a recovery step with a reason
+   * goes out as no step at all. A surface follows two kinds of steps.
    *
-   * Every tab of a browser stands where the wait stands: a sign-in held on its
-   * factor takes all of them to the code step, and a wait let go — another tab
-   * stepped back, the factor was switched off, the attempts ran out — takes
-   * them all back to the field. Anything else the session reports is left to
-   * {@link resume} and to the reasons a surface already reads, because
-   * rebuilding a registration screen under somebody's hands is the defect
-   * {@link resume} is careful about.
+   * The second-factor wait (HIL-494): every tab of a browser stands where the
+   * wait stands. A sign-in held on its factor takes all of them to the code
+   * step, and a wait let go — another tab stepped back, the factor was switched
+   * off, the attempts ran out — takes them all back to the field.
+   *
+   * A registration or a recovery on its code or its new password (HIL-2563):
+   * a surface goes there only if it has nothing to lose, and then it shows what
+   * a reload would show. Nothing to lose is the field standing empty, or
+   * holding an address the session wrote in that the person has neither changed
+   * nor pressed anything after; or the SAME address — typed or as the lookup
+   * normalized it, whatever the case — on the field, the terms, a code or the
+   * password screen; an address the person typed stays theirs after such a
+   * move, so a later report of another address does not take it. Another
+   * address typed, a ceremony still running, the magic-link wait and every
+   * screen that ends a flow are left where they are. The owner's word of
+   * 22.08.2026 (HIL-1065), that a tab without an address typed is not moved, is
+   * revoked (HIL-2563).
+   *
+   * A report of the screen already on show, under the same flow, only brings
+   * its data up to date — the deadline, the second factor's days — and the typed
+   * code and the secret on screen stay. A code that already ran out here is not
+   * brought back by a report naming a deadline that has passed. A report of the
+   * step this surface called off itself ({@link backToIdentifier}) is not
+   * followed either: the way out does not wait for the server, and the report
+   * may still be on its way. The next report of no step, of another one or any
+   * press of the person's ends that. The server sends no report after the
+   * cancel itself, so until one of those the window stays on the field, even
+   * when the session takes up that step of the same address again.
    *
    * Nothing moves while a dispatch of this surface is in flight: the answer to
    * it is behind the report and names where to go, and following the report
-   * first would flash the screen it is about to leave. A report of the screen
-   * already on show only brings its data up to date — the typed code and the
-   * secret on screen stay.
+   * first would flash the screen it is about to leave.
    *
    * @param pending The step the session reports, or `null` when it stands on none.
    */
@@ -1051,6 +1075,20 @@ const SECOND_FACTOR_STEPS: readonly AuthStep[] = [
   'second_factor_codes',
   'second_factor_reset',
   'second_factor_reset_requested',
+]
+
+/**
+ * The screens an open window may be taken from onto the step its session
+ * reports, when the window stands on the same address (HIL-2563): the field,
+ * the terms and the code and password screens of a flow under way. The
+ * ceremony park and the screens that end a flow are not among them.
+ */
+const SESSION_STEP_FOLLOWERS: readonly AuthStep[] = [
+  'identifier',
+  'consent',
+  'code',
+  'code_expired',
+  'set_password',
 ]
 
 /**
@@ -1872,6 +1910,20 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
   // Vue, React and Angular would each hold a copy of it, and their clocks tick
   // for the m:ss text alone.
   let expiryTimer: ReturnType<typeof setTimeout> | null = null
+  // The address in the field was written there by the session, and the person
+  // has neither changed anything nor pressed anything in this window since
+  // (HIL-2563): a field like that has nothing of theirs to lose, and a step the
+  // session reports may take it as it would an empty one.
+  let identifierFromSession = false
+  // The step of the session this window walked away from itself, with the flow
+  // it was under (HIL-2563); the address is the one the window still stands on.
+  // The way out does not wait for the server, and the server tells the tab that
+  // left nothing, so a report of that step still on its way would otherwise put
+  // the window back on the code just called off.
+  let leftSessionStep: {
+    readonly step: 'code' | 'set_password'
+    readonly intent: AuthIntent
+  } | null = null
 
   function cancelDetect(): void {
     detectSeq += 1
@@ -2247,6 +2299,48 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     if (pending.step === 'identifier') {
       refreshDetect()
     }
+    // The address is the session's now, until the person does anything here
+    // (HIL-2563). followReportedStep() takes that back where the field was
+    // already the person's.
+    if (pending.identifier !== null) {
+      identifierFromSession = true
+    }
+  }
+
+  /**
+   * Whether an address names the one this window stands on — typed in the
+   * field or as the lookup normalized it, whatever the case and the spaces
+   * around it (HIL-2563). The same comparison the surfaces make of a converge.
+   * The lookup counts only by its reply about the field as it stands: the reply
+   * about the address before stays on show while the new one is asked
+   * (HIL-646), and it names an address the person has just typed away from.
+   *
+   * @param identifier The address a step names.
+   * @returns Whether it is the one in this window.
+   */
+  function namesThisWindow(identifier: string): boolean {
+    const named = identifier.trim().toLowerCase()
+    const result = detection.get().result
+    const normalized =
+      result !== null && isCurrentReply(result.identifier)
+        ? result.normalized.toLowerCase()
+        : null
+
+    return (
+      named === form.get().identifier.trim().toLowerCase() ||
+      named === normalized
+    )
+  }
+
+  /**
+   * The person did something in this window: whatever is in the field is
+   * theirs from now on, and a step this window called off is no longer the
+   * last word about it (HIL-2563). Called by every change of a value and by
+   * every press that reaches the machine — never by what the server says.
+   */
+  function personActed(): void {
+    identifierFromSession = false
+    leftSessionStep = null
   }
 
   /**
@@ -2614,8 +2708,27 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       void runDetect(seq, identifier, kind, false)
     },
     followReportedStep(reported: PendingAuthStep | null): void {
-      if (reported === null || pending.get()) {
+      if (pending.get()) {
         return
+      }
+      if (reported === null) {
+        // The session stands on nothing: whatever this window called off is
+        // over on the server as well, and the next report is news again.
+        leftSessionStep = null
+
+        return
+      }
+      // Only the step this window called off itself, under the same flow and
+      // address, is held off (HIL-2563); a report of any other ends the hold.
+      const left = leftSessionStep
+      const calledOff =
+        left !== null &&
+        reported.identifier !== null &&
+        left.step === reported.step &&
+        left.intent === reported.intent &&
+        namesThisWindow(reported.identifier)
+      if (!calledOff) {
+        leftSessionStep = null
       }
       const state = flow.get()
       if (
@@ -2655,6 +2768,63 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       ) {
         returnToIdentifier()
       }
+      // A registration or a recovery under way (HIL-2563): a window with nothing
+      // to lose shows the step a reload would show.
+      if (
+        (reported.step !== 'code' && reported.step !== 'set_password') ||
+        reported.identifier === null
+      ) {
+        return
+      }
+      if (calledOff) {
+        // The report of the step this window has just called off, still on its
+        // way when the person left it.
+        return
+      }
+      const typed = form.get().identifier.trim()
+      const blank =
+        state.step === 'identifier' && (typed === '' || identifierFromSession)
+      const same =
+        namesThisWindow(reported.identifier) &&
+        SESSION_STEP_FOLLOWERS.includes(state.step) &&
+        ceremony === null &&
+        state.methodKey !== MAGIC_LINK_METHOD_KEY
+      if (!blank && !same) {
+        return
+      }
+      if (
+        same &&
+        state.step === reported.step &&
+        state.intent === reported.intent
+      ) {
+        // Already there: only the deadline is brought up to date, and the code
+        // being typed stays.
+        expiresAt.set(reported.expiresAt)
+        armExpiry(reported.expiresAt)
+
+        return
+      }
+      if (
+        state.step === 'code_expired' &&
+        reported.step === 'code' &&
+        (reported.expiresAt === null || reported.expiresAt <= Date.now())
+      ) {
+        // The code ran out here first; a report still naming it would flash the
+        // code screen until the server's sweep catches up.
+        return
+      }
+      error.set(null)
+      if (reported.step === 'code') {
+        // A code typed for another challenge must not come back on this one —
+        // a sign-in code moving on to the recovery code of the same address
+        // included.
+        form.set({ ...form.get(), code: '' })
+      }
+      const nothingOfTheirs = typed === '' || identifierFromSession
+      restore(reported)
+      // An address the person typed stays theirs after the window has followed
+      // a report of it (HIL-2563).
+      identifierFromSession = nothingOfTheirs
     },
     setField<F extends AuthFlowField>(field: F, value: AuthFlowForm[F]): void {
       if (field === 'identifier') {
@@ -2669,6 +2839,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
 
           return
         }
+        personActed()
         // Editing the identifier itself restarts the flow, clears the rest of
         // the form (input-preservation rule: ONLY an identifier change clears —
         // stepping forward never does), and orphans any in-flight dispatch (its
@@ -2688,9 +2859,13 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
 
         return
       }
+      if (value !== form.get()[field]) {
+        personActed()
+      }
       form.set({ ...form.get(), [field]: value })
     },
     async submit(): Promise<AuthFlowContinueCompletion | void> {
+      personActed()
       if (
         pending.get() ||
         (flow.get().step === 'consent' && !submittable.get())
@@ -2812,6 +2987,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       }
     },
     async finishWithoutPassword(): Promise<void> {
+      personActed()
       if (pending.get() || !canFinishWithoutPassword.get()) {
         return
       }
@@ -2820,12 +2996,14 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       )
     },
     async finishWithPasskey(): Promise<void> {
+      personActed()
       if (pending.get() || !canFinishWithPasskey.get()) {
         return
       }
       await submitPasskeyAccount()
     },
     createWithPasskey(): void {
+      personActed()
       if (!canCreateWithPasskey.get()) {
         return
       }
@@ -2866,6 +3044,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       })
     },
     async resend(): Promise<void> {
+      personActed()
       if (pending.get() || isResendBlocked()) {
         return
       }
@@ -2877,6 +3056,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       }
     },
     async renewCode(): Promise<void> {
+      personActed()
       if (pending.get() || isResendBlocked()) {
         return
       }
@@ -2907,6 +3087,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       moveFlow({ ...flow.get(), step: 'code' })
     },
     async chooseMethod(key: string): Promise<void> {
+      personActed()
       if (pending.get()) {
         return
       }
@@ -2993,6 +3174,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       }
     },
     async chooseChannel(key: string): Promise<void> {
+      personActed()
       if (pending.get() || isResendBlocked()) {
         return
       }
@@ -3020,6 +3202,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       await sendPhoneCodeFrom(state.step)
     },
     startRecovery(): void {
+      personActed()
       error.set(null)
       resendAvailableAt.set(null)
       expiresAt.set(null)
@@ -3040,6 +3223,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
     },
     backToIdentifier(): void {
       const leaving = flow.get()
+      personActed()
       if (ceremony !== null) {
         // Calling a registration off while its passkey ending runs (HIL-1104) has
         // to END the ceremony, as a cancel and a reset do: an open device prompt a
@@ -3052,6 +3236,20 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       // late "code sent" would put the screen back on the code just left (HIL-1319).
       dispatchSeq += 1
       pending.set(false)
+      // Calling off a registration or a recovery is told to the server and not
+      // waited for, so a report of the step left may still be on its way
+      // (HIL-2563).
+      if (
+        (leaving.step === 'code' ||
+          leaving.step === 'code_expired' ||
+          leaving.step === 'set_password') &&
+        leaving.intent !== 'login'
+      ) {
+        leftSessionStep = {
+          step: leaving.step === 'set_password' ? 'set_password' : 'code',
+          intent: leaving.intent,
+        }
+      }
       returnToIdentifier()
       if (SECOND_FACTOR_WAIT_STEPS.includes(leaving.step)) {
         // Told, not waited for: the person is on the field already, and the
@@ -3060,6 +3258,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       }
     },
     startSecondFactorReset(): void {
+      personActed()
       const state = flow.get()
       if (state.step !== 'second_factor') {
         return
@@ -3068,6 +3267,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       moveFlow({ ...state, step: 'second_factor_reset' })
     },
     backToSecondFactor(): void {
+      personActed()
       const state = flow.get()
       if (state.step !== 'second_factor_reset') {
         return
@@ -3084,9 +3284,11 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       )
     },
     resumeHeldRegistration(): void {
+      personActed()
       moveFlow({ ...flow.get(), step: 'code', intent: 'register' })
     },
     resumeProvenRegistration(): void {
+      personActed()
       moveFlow({ ...flow.get(), step: 'set_password', intent: 'register' })
     },
     reportSendProgress(progress: CodeSendProgress | null): void {
@@ -3096,6 +3298,7 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       moveFlow({ ...flow.get(), sendProgress: progress })
     },
     cancelMethod(): void {
+      personActed()
       endMethod(null)
     },
     failMethod(message: string): void {
@@ -3128,6 +3331,8 @@ export function createAuthFlow(options: AuthFlowOptions): AuthFlow {
       expiresAt.set(null)
       disarmExpiry()
       holdSecondFactor(null)
+      identifierFromSession = false
+      leftSessionStep = null
     },
   }
 }

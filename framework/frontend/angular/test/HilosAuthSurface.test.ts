@@ -210,14 +210,17 @@ function magicLinkWorld(
 }
 
 /**
- * A world whose lookup answers active on the first request, then none on any
- * subsequent request, mimicking the return to a proven address where the lookup
- * answers with an existing session waiting for a password (HIL-825).
+ * A world whose lookup answers a free registrable address on the first request
+ * and, on every request after it, an address this browser already holds a code
+ * for or already proved — what a return to the field hears once the browser
+ * registered it (HIL-651, HIL-825).
  *
+ * @param returned What the lookup answers after the first request.
  * @param dispatched Optional array to log dispatches.
  * @returns The context to mount with and a gate that does nothing.
  */
-function provenOnReturnWorld(
+function onReturnWorld(
+  returned: 'pending' | 'proven',
   dispatched?: Array<{ action: string; payload: Record<string, unknown> }>,
 ): { context: HilosAuthContext; gate: AuthGate } {
   let answered = false
@@ -234,7 +237,7 @@ function provenOnReturnWorld(
           identifier,
           normalized: identifier,
           kind: 'email',
-          status: answered ? 'proven' : 'none',
+          status: answered ? returned : 'none',
           methods: [],
           registerable: answered ? [] : [PASSWORD_METHOD_KEY],
           registrationBlock: null,
@@ -2370,7 +2373,64 @@ describe('HilosAuthSurface server refusal copy (HIL-1516)', () => {
     },
   )
 
-  it('keeps ordinary resume from rebuilding the form even if it carries words', async () => {
+  it('takes an empty open window to the code of a step with no reason, announcing nothing', async () => {
+    const world = surfaceWorld()
+    const fixture = mountSurface(world)
+    await flush(fixture)
+
+    // An ordinary unfinished step, arriving while the field is empty. A window
+    // with nothing to lose shows what a reload would (HIL-2563), and the step is
+    // no news to announce: the session simply stands there.
+    world.context.scopes.session.data.set(
+      PENDING_AUTH_STEP_SLOT,
+      RESUMED_CODE_STEP,
+    )
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+    expect(byId(fixture, 'auth-identifier')).toBeNull()
+    expect(byId(fixture, 'auth-notice')).toBeNull()
+  })
+
+  it('takes a window that followed its session to the code back to the field on a converge about the address it never typed', async () => {
+    const world = surfaceWorld()
+    const fixture = mountSurface(world)
+    await flush(fixture)
+
+    // Nobody typed here: the address on this window is the one the session
+    // wrote in when the window followed it to the code (HIL-2563).
+    world.context.scopes.session.data.set(
+      PENDING_AUTH_STEP_SLOT,
+      RESUMED_CODE_STEP,
+    )
+    await flush(fixture)
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+
+    // A converge about another address is somebody else's news.
+    const canceled = {
+      identifier: 'other@example.com',
+      step: 'identifier',
+      intent: 'register',
+      code: null,
+      message: null,
+    }
+    world.emitProjectSignal({ type: AUTH_CONVERGE_SIGNAL, data: canceled })
+    await flush(fixture)
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+
+    // The registration of this address is canceled in another tab, and the
+    // window that only followed it goes back to the field like every other.
+    world.emitProjectSignal({
+      type: AUTH_CONVERGE_SIGNAL,
+      data: { ...canceled, identifier: RESUMED_CODE_STEP.identifier },
+    })
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-code')).toBeNull()
+    expect(byId(fixture, 'auth-identifier')).not.toBeNull()
+  })
+
+  it('leaves a window on another address where it stands, password and all, even if the step carries words', async () => {
     vi.useFakeTimers()
     const world = magicLinkWorld()
     const fixture = mountSurface(world)
@@ -2380,6 +2440,7 @@ describe('HilosAuthSurface server refusal copy (HIL-1516)', () => {
 
     world.context.scopes.session.data.set(PENDING_AUTH_STEP_SLOT, {
       ...RESUMED_CODE_STEP,
+      identifier: 'other@example.com',
       message: 'An ordinary resume does not announce this.',
     })
     await flush(fixture)
@@ -2515,7 +2576,7 @@ it('renders red cancel button on proven_identifier and cancelling dispatches hil
     action: string
     payload: Record<string, unknown>
   }> = []
-  const world = provenOnReturnWorld(dispatched)
+  const world = onReturnWorld('proven', dispatched)
   const fixture = mountSurface(world)
   try {
     const input = byId(fixture, 'auth-identifier') as HTMLInputElement
@@ -2574,7 +2635,7 @@ it('renders red cancel button on proven_identifier and cancelling dispatches hil
 
 it('disables cancel button on proven_identifier when detection is outdated', async () => {
   vi.useFakeTimers()
-  const world = provenOnReturnWorld()
+  const world = onReturnWorld('proven')
   const fixture = mountSurface(world)
   try {
     const input = byId(fixture, 'auth-identifier') as HTMLInputElement
@@ -2604,6 +2665,60 @@ it('disables cancel button on proven_identifier when detection is outdated', asy
       (byId(fixture, 'auth-cancel-registration') as HTMLButtonElement | null)
         ?.disabled,
     ).toBe(true)
+  } finally {
+    fixture.destroy()
+    TestBed.resetTestingModule()
+    vi.useRealTimers()
+  }
+})
+
+it('offers the code a returning browser already holds, and goes back to it sending nothing', async () => {
+  vi.useFakeTimers()
+  const dispatched: Array<{
+    action: string
+    payload: Record<string, unknown>
+  }> = []
+  const world = onReturnWorld('pending', dispatched)
+  const fixture = mountSurface(world)
+  try {
+    // A free registrable address goes to the terms screen, and the plain return
+    // to the field asks the lookup again — which now hears that this browser
+    // holds a code for the address, so the field offers that code rather than a
+    // second registration (HIL-651).
+    const input = byId(fixture, 'auth-identifier') as HTMLInputElement
+    input.value = 'newcomer@example.com'
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+    await vi.advanceTimersByTimeAsync(DEFAULT_DETECT_DEBOUNCE_MS + 1)
+    await flush(fixture)
+    byId(fixture, 'auth-submit')!
+      .closest('form')!
+      .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }))
+    await flush(fixture)
+    byId(fixture, 'auth-restart')!.click()
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-heading')?.textContent?.trim()).toBe(
+      'You already have a code',
+    )
+    expect((byId(fixture, 'auth-identifier') as HTMLInputElement).value).toBe(
+      'newcomer@example.com',
+    )
+    expect(byId(fixture, 'auth-password')).toBeNull()
+    const resume = byId(fixture, 'auth-resume-code') as HTMLButtonElement | null
+    expect(resume?.textContent?.trim()).toBe('Enter the code')
+    expect(resume?.disabled).toBe(false)
+
+    // The way back is purely local: the code is already on its way, so nothing
+    // is sent and no second letter is ordered.
+    const sent = dispatched.length
+    resume?.click()
+    await flush(fixture)
+
+    expect(byId(fixture, 'auth-code')).not.toBeNull()
+    expect(byId(fixture, 'auth-heading')?.textContent?.trim()).toBe(
+      'Confirm your email',
+    )
+    expect(dispatched).toHaveLength(sent)
   } finally {
     fixture.destroy()
     TestBed.resetTestingModule()

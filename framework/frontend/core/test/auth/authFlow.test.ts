@@ -20,6 +20,8 @@ import { applyServerTime } from '../../src/session/serverClock.js'
 // HIL-427 moves the method set to the server: the machine builds its
 // descriptors from the live set and reads every reply through it, so a switch
 // reshapes the surface without the lookup being asked again.
+// HIL-2563 adds the open window that follows the step its session stands on
+// when it has nothing to lose, and stays where it is when it has.
 import { consentTerms } from '../legal/consentFixture.js'
 
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -60,7 +62,10 @@ import {
   type ConnectionState,
   type HilosConnection,
 } from '../../src/connection/HilosConnection.js'
-import { type AuthMethodEntry } from '../../src/session/sessionScope.js'
+import {
+  type AuthMethodEntry,
+  type PendingAuthStep,
+} from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { createSignal } from '../../src/state/signal.js'
 import { bindPageScope } from '../../src/subscription/bindPageScope.js'
@@ -3444,6 +3449,465 @@ describe('resuming an unfinished auth step', () => {
     await vi.advanceTimersByTimeAsync(6 * SECOND_MS)
 
     expect(flow.flow.get().step).toBe('code')
+  })
+})
+
+/**
+ * The step a session stands on, as its live frame or a handshake reports it: a
+ * registration of `ada@b.com` on its code, ten seconds before the code runs out,
+ * unless a row says otherwise.
+ *
+ * @param overrides The fields the row changes.
+ */
+function sessionStep(
+  overrides: Partial<PendingAuthStep> = {},
+): PendingAuthStep {
+  return {
+    identifier: 'ada@b.com',
+    kind: 'email',
+    intent: 'register',
+    step: 'code',
+    channel: null,
+    expiresAt: Date.now() + 10 * SECOND_MS,
+    code: null,
+    message: null,
+    secondFactor: null,
+    acceptedRevisions: null,
+    ...overrides,
+  }
+}
+
+/**
+ * The lookup of an address nobody has an account on, the one a registration
+ * starts from.
+ *
+ * @param identifier The address asked about.
+ */
+async function unclaimed(identifier: string): Promise<IdentifierDetection> {
+  return detected({ identifier, status: 'none', methods: [] })
+}
+
+describe('an open window follows the step of its session (HIL-2563)', () => {
+  it.each([
+    { intent: 'register', step: 'code' },
+    { intent: 'register', step: 'set_password' },
+    { intent: 'recovery', step: 'code' },
+    { intent: 'recovery', step: 'set_password' },
+  ] as const)(
+    'takes an empty field to the $intent $step step with its address and deadline',
+    ({ intent, step }) => {
+      const acceptedRevisions =
+        intent === 'register'
+          ? { terms: 'terms-1', privacy: 'privacy-1' }
+          : null
+      const flow = setup()
+
+      flow.followReportedStep(sessionStep({ intent, step, acceptedRevisions }))
+
+      expect(flow.flow.get()).toMatchObject({
+        step,
+        intent,
+        identifierKind: 'email',
+      })
+      expect(flow.form.get().identifier).toBe('ada@b.com')
+      expect(flow.form.get().acceptedRevisions).toEqual(acceptedRevisions)
+      expect(flow.expiresAt.get()).toBe(Date.now() + 10 * SECOND_MS)
+    },
+  )
+
+  it.each([
+    {
+      typed: 'ada@b.com',
+      normalized: 'ada@b.com',
+      kind: 'email',
+      reported: 'ada@b.com',
+    },
+    {
+      typed: 'Ada@B.com',
+      normalized: 'Ada@B.com',
+      kind: 'email',
+      reported: 'ada@b.com',
+    },
+    {
+      typed: '+7 999 123-45-67',
+      normalized: '+79991234567',
+      kind: 'phone',
+      reported: '+79991234567',
+    },
+  ] as const)(
+    'takes the field holding $typed on to the code of $reported',
+    async ({ typed, normalized, kind, reported }) => {
+      const flow = setup({
+        onDetect: async (identifier) =>
+          detected({
+            identifier,
+            normalized,
+            kind,
+            status: 'none',
+            methods: [],
+          }),
+      })
+      await typeAndDetect(flow, typed)
+
+      flow.followReportedStep(sessionStep({ identifier: reported, kind }))
+
+      expect(flow.flow.get()).toMatchObject({
+        step: 'code',
+        intent: 'register',
+      })
+      expect(flow.form.get().identifier).toBe(reported)
+    },
+  )
+
+  it('takes the terms screen of the same address on to its code', async () => {
+    const flow = setup({ onDetect: unclaimed })
+    await typeAndDetect(flow, 'ada@b.com')
+    await flow.submit()
+    expect(flow.flow.get().step).toBe('consent')
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+  })
+
+  it('leaves the field and the terms of another address where they stand', async () => {
+    const flow = setup({ onDetect: unclaimed })
+    await typeAndDetect(flow, 'bob@b.com')
+
+    flow.followReportedStep(sessionStep())
+    expect(flow.flow.get().step).toBe('identifier')
+
+    await flow.submit()
+    flow.followReportedStep(sessionStep())
+    expect(flow.flow.get().step).toBe('consent')
+    expect(flow.form.get().identifier).toBe('bob@b.com')
+  })
+
+  it('leaves a field changed to another address while its lookup is out', async () => {
+    const flow = setup({
+      onDetect: async (identifier) =>
+        detected({
+          identifier,
+          normalized: identifier,
+          status: 'none',
+          methods: [],
+        }),
+    })
+    await typeAndDetect(flow, 'ada@b.com')
+    flow.setField('identifier', 'adam@b.com')
+    // The reply about the address before stays on show until the new one lands.
+    expect(flow.detection.get().result?.normalized).toBe('ada@b.com')
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.form.get().identifier).toBe('adam@b.com')
+  })
+
+  it('only brings the deadline of the step on show up to date', async () => {
+    const flow = setup()
+    flow.resume(sessionStep())
+    flow.setField('code', '12')
+
+    flow.followReportedStep(
+      sessionStep({ expiresAt: Date.now() + 60 * SECOND_MS }),
+    )
+
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.form.get().code).toBe('12')
+    expect(flow.expiresAt.get()).toBe(Date.now() + 60 * SECOND_MS)
+    // The deadline the screen was restored on no longer flips it.
+    await vi.advanceTimersByTimeAsync(11 * SECOND_MS)
+    expect(flow.flow.get().step).toBe('code')
+  })
+
+  it('counts the flow in what stands: a sign-in code moves on to the recovery code', async () => {
+    const flow = setup()
+    await typeAndDetect(flow, 'ada@b.com')
+    flow.applyExternal({ step: 'code', intent: 'login' })
+    flow.setField('code', '12')
+
+    flow.followReportedStep(sessionStep({ intent: 'recovery' }))
+
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'recovery' })
+    // The digits of the sign-in code would spend an attempt of the recovery.
+    expect(flow.form.get().code).toBe('')
+  })
+
+  it.each([
+    { deadline: 'ahead', offset: 10 * SECOND_MS, step: 'code' },
+    { deadline: 'behind', offset: -SECOND_MS, step: 'code_expired' },
+  ] as const)(
+    'answers a run-out code with a code whose deadline is $deadline with $step',
+    async ({ offset, step }) => {
+      const flow = setup()
+      flow.resume(sessionStep({ expiresAt: Date.now() + SECOND_MS }))
+      await vi.advanceTimersByTimeAsync(SECOND_MS)
+      expect(flow.flow.get().step).toBe('code_expired')
+
+      flow.followReportedStep(sessionStep({ expiresAt: Date.now() + offset }))
+
+      expect(flow.flow.get().step).toBe(step)
+    },
+  )
+
+  it('does not bring back the digits of the code that opened the password', async () => {
+    const flow = setup({
+      onSubmit: async () => ({
+        ok: true,
+        next: { step: 'set_password' as const },
+      }),
+    })
+    flow.resume(sessionStep())
+    flow.setField('code', '123456')
+    await flow.submit()
+    expect(flow.flow.get().step).toBe('set_password')
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.form.get().code).toBe('')
+  })
+
+  it('takes the inline error of the screen it leaves along', async () => {
+    const flow = setup({
+      onSubmit: async () => ({ ok: false, message: 'Wrong code' }),
+    })
+    flow.resume(sessionStep())
+    flow.setField('code', '000000')
+    await flow.submit()
+    expect(flow.error.get()?.message).toBe('Wrong code')
+
+    flow.followReportedStep(sessionStep({ step: 'set_password' }))
+
+    expect(flow.flow.get().step).toBe('set_password')
+    expect(flow.error.get()).toBeNull()
+  })
+
+  it('moves nothing while this window waits for its own answer', async () => {
+    const flow = setup({
+      onSubmit: () => new Promise<AuthFlowSubmitOutcome>(() => undefined),
+    })
+    await typeAndDetect(flow, 'ada@b.com')
+    flow.setField('password', 'secret-1')
+    void flow.submit()
+    expect(flow.pending.get()).toBe(true)
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('identifier')
+  })
+
+  it('leaves a field alone while a send it orphaned still runs', async () => {
+    const flow = setup({
+      onDetect: unclaimed,
+      onMethodAction: () => new Promise<AuthFlowSubmitOutcome>(() => undefined),
+    })
+    await typeAndDetect(flow, 'bob@b.com')
+    await flow.chooseMethod(MAGIC_LINK_METHOD_KEY)
+    await Promise.resolve()
+    flow.setField('consentAccepted', true)
+    void flow.submit()
+    // An address edit orphans the send without ending it.
+    await typeAndDetect(flow, 'ada@b.com')
+    expect(flow.pending.get()).toBe(false)
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('identifier')
+  })
+
+  it('leaves the magic-link wait of the same address alone', async () => {
+    const flow = setup({ onDetect: unclaimed })
+    await typeAndDetect(flow, 'ada@b.com')
+    await flow.chooseMethod(MAGIC_LINK_METHOD_KEY)
+    await Promise.resolve()
+    flow.setField('consentAccepted', true)
+    await flow.submit()
+    expect(flow.screenKey.get()).toBe('check_inbox')
+
+    flow.followReportedStep(sessionStep({ step: 'set_password' }))
+
+    expect(flow.screenKey.get()).toBe('check_inbox')
+  })
+
+  it('leaves the terms of an account with no address where they stand', () => {
+    const flow = setup()
+    flow.createWithPasskey()
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get()).toMatchObject({
+      step: 'consent',
+      methodKey: 'passkey',
+    })
+    expect(flow.form.get().identifier).toBe('')
+  })
+
+  it('takes the screen of an address this browser holds on to its code', async () => {
+    const flow = setup({
+      onDetect: async (identifier) =>
+        detected({ identifier, status: 'pending', methods: [] }),
+    })
+    await typeAndDetect(flow, 'ada@b.com')
+    // Sent back to the field by the session rather than by this window.
+    flow.applyExternal({ step: 'identifier' })
+    await settleRefresh()
+    expect(flow.screenKey.get()).toBe('held_identifier')
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+  })
+
+  it('does not follow a late report of the step this window called off', () => {
+    const flow = setup()
+    flow.resume(sessionStep())
+    flow.backToIdentifier()
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.form.get().identifier).toBe('ada@b.com')
+  })
+
+  it('follows again once the session stands on no step', () => {
+    const flow = setup()
+    flow.resume(sessionStep())
+    flow.backToIdentifier()
+
+    flow.followReportedStep(null)
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get().step).toBe('code')
+  })
+
+  it('follows a step other than the one it called off', () => {
+    const flow = setup()
+    flow.resume(sessionStep())
+    flow.backToIdentifier()
+
+    flow.followReportedStep(sessionStep({ step: 'set_password' }))
+
+    expect(flow.flow.get().step).toBe('set_password')
+  })
+
+  it('follows the step it called off once a report of another step came between', () => {
+    const flow = setup()
+    flow.resume(sessionStep())
+    flow.backToIdentifier()
+    // A wait let go: the field, naming nobody, which moves nothing here.
+    flow.followReportedStep(
+      sessionStep({
+        identifier: null,
+        kind: null,
+        intent: 'login',
+        step: 'identifier',
+        expiresAt: null,
+      }),
+    )
+    expect(flow.flow.get().step).toBe('identifier')
+
+    flow.followReportedStep(sessionStep())
+
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'register' })
+  })
+})
+
+describe('an address the session wrote into the field (HIL-2563)', () => {
+  /**
+   * A window that followed its session onto the code of `ada@b.com` and was sent
+   * back to the field by the session, so the address there is the session's.
+   */
+  function followedBack() {
+    const flow = setup()
+    flow.followReportedStep(sessionStep())
+    flow.applyExternal({ step: 'identifier', intent: 'login' })
+
+    return flow
+  }
+
+  it('is followed onto the code of another address', () => {
+    const flow = followedBack()
+
+    flow.followReportedStep(sessionStep({ identifier: 'bob@b.com' }))
+
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.form.get().identifier).toBe('bob@b.com')
+  })
+
+  it("stays the session's through the next step of the same address", () => {
+    const flow = setup()
+    flow.followReportedStep(sessionStep())
+    flow.followReportedStep(sessionStep({ step: 'set_password' }))
+    expect(flow.flow.get().step).toBe('set_password')
+    flow.applyExternal({ step: 'identifier', intent: 'login' })
+
+    flow.followReportedStep(sessionStep({ identifier: 'bob@b.com' }))
+
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.form.get().identifier).toBe('bob@b.com')
+  })
+
+  it("a typed address stays the person's after the window followed it", () => {
+    const flow = setup()
+    flow.setField('identifier', 'ada@b.com')
+    flow.followReportedStep(sessionStep({ intent: 'recovery' }))
+    expect(flow.flow.get()).toMatchObject({ step: 'code', intent: 'recovery' })
+    flow.applyExternal({ step: 'identifier', intent: 'login' })
+
+    flow.followReportedStep(sessionStep({ identifier: 'bob@b.com' }))
+
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.form.get().identifier).toBe('ada@b.com')
+  })
+
+  it.each([
+    {
+      act: 'an edit of the address',
+      run: async (flow: ReturnType<typeof createAuthFlow>) =>
+        flow.setField('identifier', 'ada@b.org'),
+      kept: 'ada@b.org',
+    },
+    {
+      act: 'a typed password',
+      run: async (flow: ReturnType<typeof createAuthFlow>) =>
+        flow.setField('password', 'secret-1'),
+      kept: 'ada@b.com',
+    },
+    {
+      act: 'a press',
+      run: async (flow: ReturnType<typeof createAuthFlow>) => {
+        await flow.submit()
+      },
+      kept: 'ada@b.com',
+    },
+  ])("becomes the person's after $act", async ({ run, kept }) => {
+    const flow = followedBack()
+    await run(flow)
+
+    flow.followReportedStep(sessionStep({ identifier: 'bob@b.com' }))
+
+    expect(flow.flow.get().step).toBe('identifier')
+    expect(flow.form.get().identifier).toBe(kept)
+  })
+
+  it("is the session's when a handshake put it there", () => {
+    const flow = setup()
+    flow.resume(
+      sessionStep({
+        intent: 'login',
+        step: 'identifier',
+        expiresAt: null,
+        code: 'identifier_taken',
+        message: 'That address already has an account — sign in instead.',
+      }),
+    )
+
+    flow.followReportedStep(sessionStep({ identifier: 'bob@b.com' }))
+
+    expect(flow.flow.get().step).toBe('code')
+    expect(flow.form.get().identifier).toBe('bob@b.com')
   })
 })
 

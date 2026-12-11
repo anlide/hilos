@@ -124,6 +124,15 @@ expired" screen), because it concerns the whole session. The handshake, the
 cookie credential, and the server-side session store are specified in
 [wire-protocol.md](wire-protocol.md).
 
+The step of an unfinished sign-in belongs to the session, not to a tab. An open
+sign-in window follows it only when it has nothing to lose: an empty field or an
+address the session wrote in and the person has not touched, or the same address
+on the field, the terms, a code or the password screen. Another address typed, a
+running ceremony, a screen that ends a flow and the window's own action in flight
+stay. Leaving a step is the server's to tell: it sends the other tabs of the
+session back to the field, naming the address. The rule lives in
+`followReportedStep()` of `framework/frontend/core/src/auth/authFlow.ts`.
+
 ### Authorization — permission, per resource
 
 `allowed / forbidden`, evaluated per page, action, or resource, and dynamic. An
