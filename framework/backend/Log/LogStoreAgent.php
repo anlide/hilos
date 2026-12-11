@@ -1127,6 +1127,9 @@ final class LogStoreAgent extends AbstractAgent
      * moment is newer than the file — and all three answer with the ordinary page from the tail,
      * flagged as not found.
      *
+     * A cursor comes with the label of the file it was measured in, and a rotation that has put
+     * another file under the name since answers with no lines, flagged as rotated (HIL-2566).
+     *
      * @param LogsReadLinesSignalData $request Read request naming the file and the slice
      * @return LogsReadLinesReplyDTO Reply carrying the page, an unavailable one when the request names no file
      */
@@ -1157,6 +1160,7 @@ final class LogStoreAgent extends AbstractAgent
             $request->level,
             $request->substring,
             stillWritten: $request->source === LogsReadLinesActionDTO::SOURCE_LIVE,
+            fileId: $request->fileId,
         ));
 
         return $request->anchorAtMs === null

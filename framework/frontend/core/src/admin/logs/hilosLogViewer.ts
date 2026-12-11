@@ -141,6 +141,11 @@ const logsReadLinesReplySchema = z.looseObject({
   hasMore: z.boolean(),
   // Absent from a reply to a read that named no anchor, null from an owner saying so.
   anchorFound: z.boolean().nullable().optional(),
+  // Optional like anchorFound, though the owner sends both on every page: a reply
+  // without them is a page with no cursor to continue, so a missing label can only
+  // make Earlier refused out loud, never put another file's lines above the feed.
+  fileId: z.string().nullable().optional(),
+  rotated: z.boolean().optional(),
 })
 
 /** One line as it comes off the wire, before it is keyed and laid out. */
@@ -864,7 +869,11 @@ export interface HilosLogViewer {
  * Every change of the file is a read from the tail with the cursor thrown away,
  * because a byte offset means nothing in another file. A reconnect is the same
  * thing for the same reason: a rotation may have happened while the socket was
- * down, and the old offset would then point inside a file that has moved.
+ * down, and the old offset would then point inside a file that has moved. A
+ * rotation that happens while the viewer stays put is caught by the label every
+ * page carries: Earlier sends it back with the cursor, and a file that is no
+ * longer the one labeled answers with an empty page marked rotated instead of
+ * its own lines.
  *
  * @param context The project context (connection and action lifecycle).
  * @param address The navigator whose address names the file being read.
@@ -906,6 +915,9 @@ export function createHilosLogViewer(
   const pendingLines = createSignal(0)
   const teardown: Unsubscribe[] = []
   let cursor: number | null = null
+  // The label of the file the cursor was measured in, opaque here; it travels
+  // back with the cursor so the owner can tell a rotated file from the same one.
+  let fileId: string | null = null
   // The line the anchored read found, drawn highlighted; null when the viewer was
   // not opened on an entry, did not find it, or has moved off it.
   let anchoredLineId: string | null = null
@@ -1124,6 +1136,7 @@ export function createHilosLogViewer(
             level: level.get() === '' ? null : level.get(),
             substring: substring.get() === '' ? null : substring.get(),
             cursor: older ? cursor : null,
+            fileId: older ? fileId : null,
             // Only when there is one: an ordinary read says nothing about an anchor.
             ...(anchorAtMs === null ? {} : { anchorAtMs }),
           },
@@ -1146,6 +1159,9 @@ export function createHilosLogViewer(
         readable.set(reply.readable)
         hasMore.set(reply.hasMore)
         cursor = reply.nextCursor
+        // The label belongs to the cursor: with nothing left to continue there is
+        // no file for it to name.
+        fileId = cursor === null ? null : (reply.fileId ?? null)
         if (starts && followId === handle.requestId) {
           // The id and not the generation: lowering the switch stops the follow
           // without asking for anything, so it leaves the generation where it is
@@ -1155,6 +1171,22 @@ export function createHilosLogViewer(
         }
         const items = store(reply.lines)
         if (older) {
+          if (reply.rotated === true) {
+            // The cursor was measured in a file that has since been rotated away,
+            // so the open file has nothing older for it. Said at the top, where
+            // the reader pressed and the older lines would have gone, with where
+            // they went instead; the reply carries no cursor, so Earlier is out.
+            publish([
+              note(
+                'rotated',
+                'The file was rotated. Its older lines moved to a batch.',
+              ),
+              ...feed.get(),
+            ])
+
+            return
+          }
+
           // Older lines go ABOVE what is shown, and the view holds its scroll
           // position, so the page the operator was reading does not move.
           publish([...items, ...feed.get()])
@@ -1241,6 +1273,11 @@ export function createHilosLogViewer(
           'The file was rotated. Reading continues from the start of the new one.',
         ),
       ]
+      // The cursor was measured in the file that has just gone, so Earlier stops
+      // here whether the note lands in the feed or in the buffer.
+      cursor = null
+      fileId = null
+      hasMore.set(false)
     } else if (frame.skippedBytes !== null) {
       items = [jumpNote(frame.skippedBytes)]
     } else if (frame.stopped) {

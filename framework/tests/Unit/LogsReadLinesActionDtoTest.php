@@ -237,6 +237,80 @@ final class LogsReadLinesActionDtoTest extends TestCase
     }
 
     /**
+     * A cursor into the live file names the file it was measured in, and the label reaches the
+     * owner on the other node as it was sent (HIL-2566).
+     */
+    public function testALiveCursorTravelsWithTheLabelOfItsFile(): void
+    {
+        $dto = LogsReadLinesActionDTO::fromArray($this->live([
+            LogsReadLinesActionDTO::cursor => 4096,
+            LogsReadLinesActionDTO::fileId => '2049:1835012',
+        ]));
+
+        $this->assertSame('2049:1835012', $dto->fileId);
+        $this->assertSame('2049:1835012', $dto->toArray()[LogsReadLinesActionDTO::fileId]);
+        $signal = LogsReadLinesSignalData::fromAction($dto, 'accept', $dto->getAction(), 'request', false);
+        $this->assertSame('2049:1835012', LogsReadLinesSignalData::fromArray($signal->toArray())->fileId);
+    }
+
+    /**
+     * A batch file is final, so its offsets hold whatever inode a move gives it: a label beside a
+     * batch read is dropped rather than carried and ignored (HIL-2566).
+     */
+    public function testABatchReadDropsAFileLabelSentBesideIt(): void
+    {
+        $dto = LogsReadLinesActionDTO::fromArray($this->live([
+            LogsReadLinesActionDTO::source => LogsReadLinesActionDTO::SOURCE_BATCH,
+            LogsReadLinesActionDTO::batchTimestamp => 1774000000000,
+            LogsReadLinesActionDTO::cursor => 4096,
+            LogsReadLinesActionDTO::fileId => '2049:1835012',
+        ]));
+
+        $this->assertNull($dto->fileId);
+        $this->assertNull($dto->toArray()[LogsReadLinesActionDTO::fileId]);
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, string}> Live read fields and the refusal they earn */
+    public static function unpairedCursorsAndLabels(): iterable
+    {
+        yield 'cursor without a label' => [
+            [LogsReadLinesActionDTO::cursor => 4096],
+            'A cursor into the live file travels with the file it was measured in',
+        ];
+        yield 'label without a cursor' => [
+            [LogsReadLinesActionDTO::fileId => '2049:1835012'],
+            'A file id continues a page from a cursor',
+        ];
+    }
+
+    /**
+     * A cursor is a byte offset into one file and a label names that file, so on the live source
+     * either one alone is refused rather than read against whatever file is under the name now.
+     *
+     * @param array<string, mixed> $fields Fields of the live read
+     * @param string $refusal Message the read is refused with
+     */
+    #[DataProvider('unpairedCursorsAndLabels')]
+    public function testALiveCursorAndItsFileLabelOnlyTravelTogether(array $fields, string $refusal): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage($refusal);
+
+        LogsReadLinesActionDTO::fromArray($this->live($fields));
+    }
+
+    public function testAnEmptyFileLabelIsRefused(): void
+    {
+        $this->expectException(InvalidFormatException::class);
+        $this->expectExceptionMessage('A file id names a file');
+
+        LogsReadLinesActionDTO::fromArray($this->live([
+            LogsReadLinesActionDTO::cursor => 4096,
+            LogsReadLinesActionDTO::fileId => '  ',
+        ]));
+    }
+
+    /**
      * Builds a minimal live read, overridden field by field.
      *
      * @param array<string, mixed> $overrides Fields to replace or add

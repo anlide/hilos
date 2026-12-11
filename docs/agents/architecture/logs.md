@@ -381,7 +381,7 @@ and the archive layout is known in exactly one process.
 A read goes the long way round, and the page steps out of its own action:
 
 ```
-browser: logs_read_lines(nodeId, source, batchTimestamp, stream, cursor | anchorAtMs, level, substring)
+browser: logs_read_lines(nodeId, source, batchTimestamp, stream, cursor + fileId | anchorAtMs, level, substring)
   → AbstractHilosLogsViewPage::onAction()   checks the node still exists, DEFERS its ack
   → logs_agent_read_lines                   NODE_FIELD = nodeId → forwarded over the peer channel
   → LogStoreAgent::handleReadLines()        reads the page, acks the browser's socket directly
@@ -433,7 +433,31 @@ find — the rotation took the file, the entry is beyond the search, the moment 
 newer than the file — answers with the ordinary tail and `anchorFound` false.
 The anchor is a time and not a byte offset because an offset stops meaning
 anything at the next rotation, and a cursor and an anchor never travel together:
-one continues a page, the other starts one. Following is a different mechanism:
+one continues a page, the other starts one.
+
+A cursor into the live file travels with the label of the file it was measured
+in (HIL-2566). Every reply — the first page, an anchored page, the start of a
+follow — carries `fileId`, `"<dev>:<ino>"` taken by `fstat` from the same
+opening the page was read through, and *Earlier* sends it back beside the
+cursor; to the browser it is opaque. Rotation moves the file away and a new one
+takes its name, so without the label an offset counted in the old file would be
+read in the new one and its lines would stand above the feed as older ones. An
+owner that finds another file under the name reads nothing and answers with an
+empty page marked `rotated`; the viewer puts a note at the top of the feed,
+where the older lines would have gone, saying they moved to a batch, and
+*Earlier* goes out. A `rotated` follow frame turns *Earlier* out as well, since
+the cursor the viewer holds was counted in the file that has just gone. A live
+read with a cursor and no label, or a label without a cursor, is refused, so a
+viewer that lost the label is told so and never shown another file's lines. A
+batch read drops the label: a batch is final, and one carried to another volume
+gets a new inode while its offsets stay right. The label is fooled only when
+the old file's inode is reused after the file is deleted. With the archive on
+the same volume the batch holds that inode until retention removes it. With the
+archive on another volume the carrier deletes each staged file as soon as it is
+copied, so a tab that reads nothing through a second rotation can already meet
+it, or through one if nothing was written under the name until that deletion.
+The default schedule rotates daily and every start rotates too, so two restarts
+put two rotations minutes apart. Following is a different mechanism:
 
 Each returned line, in a read reply, the first follow page and an appended frame,
 has `{time, text, level, isContinuation}`. `time` is the file's local stamp without

@@ -16,7 +16,7 @@ use Hilos\Pages\Logs\DTO\LogsReadLinesActionDTO;
 /**
  * Viewer page → {@see LogStoreAgent} payload for the logs_agent_read_lines signal.
  *
- * The read request as it travels to the node that owns the file: the eight fields the browser
+ * The read request as it travels to the node that owns the file: the nine fields the browser
  * asked with, plus the three that let the answer find its way back. The page does not answer
  * this action itself ({@see AbstractHilosLogsViewPage::onAction()} defers it), so the owner is
  * the last step and needs the accept key, the action name and the request id the browser minted.
@@ -52,6 +52,7 @@ final class LogsReadLinesSignalData extends BaseDTO implements SignalDataInterfa
      * @param string $action Action name the reply acknowledges
      * @param ?string $requestId Request id the browser minted, or null when the read was not tracked
      * @param bool $hideText Whether the owner must hide line text
+     * @param ?string $fileId Label of the live file the cursor was measured in, or null without a cursor or for a batch
      */
     public function __construct(
         public readonly string $nodeId,
@@ -66,6 +67,7 @@ final class LogsReadLinesSignalData extends BaseDTO implements SignalDataInterfa
         public readonly string $action,
         public readonly ?string $requestId,
         public readonly bool $hideText,
+        public readonly ?string $fileId = null,
     ) {
     }
 
@@ -99,6 +101,7 @@ final class LogsReadLinesSignalData extends BaseDTO implements SignalDataInterfa
             action: $action,
             requestId: $requestId,
             hideText: $hideText,
+            fileId: $dto->fileId,
         );
     }
 
@@ -122,6 +125,7 @@ final class LogsReadLinesSignalData extends BaseDTO implements SignalDataInterfa
             self::action => $this->action,
             self::requestId => $this->requestId,
             self::hideText => $this->hideText,
+            LogsReadLinesActionDTO::fileId => $this->fileId,
         ];
     }
 
@@ -151,6 +155,7 @@ final class LogsReadLinesSignalData extends BaseDTO implements SignalDataInterfa
             action: self::requireString($data, self::action),
             requestId: self::optionalString($data, self::requestId),
             hideText: self::requireBool($data, self::hideText),
+            fileId: self::optionalString($data, LogsReadLinesActionDTO::fileId),
         );
     }
 }

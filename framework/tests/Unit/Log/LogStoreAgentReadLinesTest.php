@@ -219,12 +219,14 @@ final class LogStoreAgentReadLinesTest extends TestCase
         );
         $this->assertSame(strlen($lines[0]) + strlen($lines[1]) + 2, $reply[LogsReadLinesReplyDTO::nextCursor]);
         $this->assertTrue($reply[LogsReadLinesReplyDTO::hasMore]);
+        $this->assertSame($this->fileLabel('worker-0.log'), $reply[LogsReadLinesReplyDTO::fileId]);
 
         $this->read($this->request(
             LogsReadLinesActionDTO::SOURCE_LIVE,
             null,
             'worker-0.log',
             cursor: $reply[LogsReadLinesReplyDTO::nextCursor],
+            fileId: $reply[LogsReadLinesReplyDTO::fileId],
         ));
 
         $earlier = $this->acked();
@@ -356,6 +358,85 @@ final class LogStoreAgentReadLinesTest extends TestCase
         $this->assertTrue($reply[LogsReadLinesReplyDTO::hasMore]);
         $this->assertSame(strlen(implode("\n", array_slice($lines, 0, $firstShown))) + 1, $reply[LogsReadLinesReplyDTO::nextCursor]);
         $this->assertNull($reply[LogsReadLinesReplyDTO::anchorFound]);
+    }
+
+    public function testALivePageCarriesTheLabelOfTheFileItWasReadFrom(): void
+    {
+        $this->write('worker-0.log', "[2026-08-01T00:00:00.000Z] first\n[2026-08-01T00:00:01.000Z] second\n");
+
+        $this->read($this->request(LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log'));
+
+        $reply = $this->acked();
+        $this->assertSame($this->fileLabel('worker-0.log'), $reply[LogsReadLinesReplyDTO::fileId]);
+        $this->assertFalse($reply[LogsReadLinesReplyDTO::rotated]);
+    }
+
+    /**
+     * The Earlier button sends back the label of the page it continues; while the same file is under
+     * the name, the page is the one the cursor alone always gave (HIL-2566).
+     */
+    public function testEarlierOnTheSameFileIsThePageItAlwaysWas(): void
+    {
+        $lines = [];
+        for ($index = 0; $index < self::ONE_PAST_A_PAGE_LINES; $index++) {
+            $lines[] = "[2026-08-01T00:00:00.000Z] line {$index}";
+        }
+        $this->write('worker-0.log', implode("\n", $lines) . "\n");
+        $this->read($this->request(LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log'));
+        $first = $this->acked();
+
+        $this->read($this->request(
+            LogsReadLinesActionDTO::SOURCE_LIVE,
+            null,
+            'worker-0.log',
+            cursor: $first[LogsReadLinesReplyDTO::nextCursor],
+            fileId: $first[LogsReadLinesReplyDTO::fileId],
+        ));
+
+        $earlier = $this->acked();
+        $this->assertSame(
+            array_map(static fn(int $index): string => "line {$index}", range(0, self::ONE_PAST_A_PAGE_LINES - 201)),
+            array_column($earlier[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
+        );
+        $this->assertFalse($earlier[LogsReadLinesReplyDTO::rotated]);
+        $this->assertSame($first[LogsReadLinesReplyDTO::fileId], $earlier[LogsReadLinesReplyDTO::fileId]);
+    }
+
+    /**
+     * Between two pages the rotation renamed the live file away and a new one took the name. The
+     * cursor belongs to the old file, so Earlier reads nothing of the new one and says so, with the
+     * newcomer's label (HIL-2566).
+     */
+    public function testEarlierAfterARotationAnswersRotatedAndReadsNothing(): void
+    {
+        $lines = [];
+        for ($index = 0; $index < self::ONE_PAST_A_PAGE_LINES; $index++) {
+            $lines[] = "[2026-08-01T00:00:00.000Z] old line {$index}";
+        }
+        $this->write('worker-0.log', implode("\n", $lines) . "\n");
+        $this->read($this->request(LogsReadLinesActionDTO::SOURCE_LIVE, null, 'worker-0.log'));
+        $first = $this->acked();
+        $this->assertTrue($first[LogsReadLinesReplyDTO::hasMore]);
+        rename($this->dir . DIRECTORY_SEPARATOR . 'worker-0.log', $this->dir . DIRECTORY_SEPARATOR . 'worker-0.log.rotated');
+        $this->write('worker-0.log', "[2026-08-01T00:00:02.000Z] new first\n[2026-08-01T00:00:03.000Z] new second\n");
+
+        $this->read($this->request(
+            LogsReadLinesActionDTO::SOURCE_LIVE,
+            null,
+            'worker-0.log',
+            cursor: $first[LogsReadLinesReplyDTO::nextCursor],
+            fileId: $first[LogsReadLinesReplyDTO::fileId],
+        ));
+
+        $earlier = $this->acked();
+        $this->assertTrue($earlier[LogsReadLinesReplyDTO::rotated]);
+        $this->assertTrue($earlier[LogsReadLinesReplyDTO::readable]);
+        $this->assertSame([], $earlier[LogsReadLinesReplyDTO::lines]);
+        $this->assertNull($earlier[LogsReadLinesReplyDTO::nextCursor]);
+        $this->assertFalse($earlier[LogsReadLinesReplyDTO::hasMore]);
+        $this->assertNull($earlier[LogsReadLinesReplyDTO::anchorFound]);
+        $this->assertSame($this->fileLabel('worker-0.log'), $earlier[LogsReadLinesReplyDTO::fileId]);
+        $this->assertNotSame($first[LogsReadLinesReplyDTO::fileId], $earlier[LogsReadLinesReplyDTO::fileId]);
     }
 
     /**
@@ -539,6 +620,7 @@ final class LogStoreAgentReadLinesTest extends TestCase
      * @param ?int $cursor Byte offset to continue from, or null for the first page
      * @param ?int $anchorAtMs Unix milliseconds of the entry to open the file on, or null for a read from the tail
      * @param bool $hideText Whether the answer must hide line text
+     * @param ?string $fileId Label of the file the cursor was measured in, or null without a cursor
      * @return LogsReadLinesSignalData Frame the owner receives
      */
     private function request(
@@ -550,6 +632,7 @@ final class LogStoreAgentReadLinesTest extends TestCase
         ?int $cursor = null,
         ?int $anchorAtMs = null,
         bool $hideText = false,
+        ?string $fileId = null,
     ): LogsReadLinesSignalData {
         return new LogsReadLinesSignalData(
             nodeId: '',
@@ -564,6 +647,7 @@ final class LogStoreAgentReadLinesTest extends TestCase
             action: HilosSignalConstants::LOGS_READ_LINES,
             requestId: $requestId,
             hideText: $hideText,
+            fileId: $fileId,
         );
     }
 
@@ -639,6 +723,22 @@ final class LogStoreAgentReadLinesTest extends TestCase
     private function write(string $name, string $contents): void
     {
         file_put_contents($this->dir . DIRECTORY_SEPARATOR . $name, $contents);
+    }
+
+    /**
+     * Label `"<dev>:<ino>"` of the live file now under this name, asked of the path afresh.
+     *
+     * @param string $name Basename of the live file
+     * @return string Device and inode of the file, joined by a colon
+     */
+    private function fileLabel(string $name): string
+    {
+        $path = $this->dir . DIRECTORY_SEPARATOR . $name;
+        clearstatcache(true, $path);
+        $stat = stat($path);
+        $this->assertNotFalse($stat);
+
+        return $stat['dev'] . ':' . $stat['ino'];
     }
 
     /**

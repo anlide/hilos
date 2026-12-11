@@ -49,6 +49,18 @@ use Hilos\Utils\Logger;
  * whole line as its {@see LogLinePage::$endCursor}, the position a follower starts from; for a final file the
  * trailing fragment is its last line (HIL-2564).
  *
+ * Each {@see read()} opens the file once and labels the page with the device and inode of what it opened
+ * ({@see LogLinePage::$fileId}). A cursor is a byte offset into one file, and a rotation puts a new file under
+ * the same name, so a query carrying the label of the file its cursor came from ({@see LogReadQuery::$fileId}) is
+ * checked against the opened file before anything is read, and another file answers
+ * {@see LogLinePage::replaced()} (HIL-2566). The label is as unique as the inode: a file system may give the
+ * inode of a deleted file to a new one, so a label held past the deletion of its file could match a stranger. A
+ * rotation ({@see LogRotator}) only renames the live file into staging, which keeps its inode taken. Carrying the
+ * batch on ({@see LogBatchCarrier}) is another rename when the archive is on the same device, but to another
+ * device it copies and deletes the staged file: the inode is then free soon after the rotation, and a label that
+ * stays unread through a second rotation can be fooled by a new file. One rotation is enough when nothing is
+ * written under the name until the staged file is gone, since the new live file appears with its first write.
+ *
  * A missing/unreadable file, or a path escaping the log root via {@see realpath()} validation, yields
  * {@see LogLinePage::unavailable()} rather than a fatal. Every answer the reader gives about a file is
  * taken from the OS live rather than from this process's stat cache: the log file is written by the master
@@ -132,12 +144,19 @@ final class LogLineReader
     /**
      * Read one page of lines from a log file under the log root.
      *
+     * The file is opened once for both directions, and the label of what was opened — `"<dev>:<ino>"`, asked of
+     * the handle ({@see openFileId()}) — is checked in that same opening before a byte is read: a query naming
+     * another file ({@see LogReadQuery::$fileId}) gets {@see LogLinePage::replaced()}, since its cursor was
+     * measured in a file a rotation has moved off the name. A page that was read carries the label, so the
+     * cursor it gives can travel with it (HIL-2566).
+     *
      * @param string $relativePath Path of the target file relative to the log root (e.g.
      *     `worker-1.log` or `archive/2026-03-23-19-01-20Z/worker-1.log`)
-     * @param LogReadQuery $query Anchor, cursor, limit and filters for this page
+     * @param LogReadQuery $query Anchor, cursor, limit, filters and the label of the file the cursor belongs to
      *
-     * @return LogLinePage Matched lines plus the adjacent-page cursor, or {@see LogLinePage::unavailable()}
-     *                     when the file is missing/unreadable or the path escapes the log root
+     * @return LogLinePage Matched lines plus the adjacent-page cursor and the file's label,
+     *     {@see LogLinePage::replaced()} when the query named another file than the one under the name, or
+     *     {@see LogLinePage::unavailable()} when the file is missing/unreadable or the path escapes the log root
      */
     public function read(string $relativePath, LogReadQuery $query): LogLinePage
     {
@@ -149,9 +168,25 @@ final class LogLineReader
         $limit = max(1, $query->limit);
         $errorStream = $this->store !== null && $this->store->isErrorStream(basename($relativePath));
 
-        return $query->anchor === LogReadQuery::ANCHOR_TAIL
-            ? $this->readTail($path, $query, $limit, $errorStream)
-            : $this->readHead($path, $query, $limit, $errorStream);
+        try {
+            return FsPath::readWith($path, function ($handle) use ($query, $limit, $errorStream): LogLinePage {
+                $fileId = self::openFileId($handle);
+                if ($fileId === null) {
+                    return LogLinePage::unavailable();
+                }
+                if ($query->fileId !== null && $query->fileId !== $fileId) {
+                    return LogLinePage::replaced($fileId);
+                }
+
+                $page = $query->anchor === LogReadQuery::ANCHOR_TAIL
+                    ? $this->readTail($handle, $query, $limit, $errorStream)
+                    : $this->readHead($handle, $query, $limit, $errorStream);
+
+                return $page->readable ? $page->withFileId($fileId) : $page;
+            });
+        } catch (FsException) {
+            return LogLinePage::unavailable();
+        }
     }
 
     /**
@@ -589,20 +624,16 @@ final class LogLineReader
      * writer is still appending it, and handing out half of it now would deliver the other half as a separate line on
      * the next read. Only a held file marked final hands such a fragment out as its last line ({@see readHeld()}).
      *
-     * @param string $path Canonical file path
+     * @param resource $handle Open read handle of the file, the one {@see read()} checked the label of
      * @param LogReadQuery $query Query providing the cursor, the inherited level and the filters
      * @param int $limit Positive page size
      * @param bool $errorStream Whether every line of the file carries the ERROR level
      *
      * @return LogLinePage Matched lines in file order plus the next forward cursor and the read's end position
      */
-    private function readHead(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
+    private function readHead($handle, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
-        try {
-            return FsPath::readWith($path, fn ($handle): LogLinePage => $this->readForward($handle, $query, $limit, $errorStream, false));
-        } catch (FsException) {
-            return LogLinePage::unavailable();
-        }
+        return $this->readForward($handle, $query, $limit, $errorStream, false);
     }
 
     /**
@@ -714,7 +745,7 @@ final class LogLineReader
      * the last newline one {@see CHUNK_SIZE} chunk at a time, reading each byte once, and stays under the query's
      * ceiling: a file with no newline in reach is a single unfinished line, or nothing whole under the ceiling.
      *
-     * @param string $path Canonical file path
+     * @param resource $handle Open read handle of the file, the one {@see read()} checked the label of
      * @param LogReadQuery $query Query providing the cursor, the filters and whether the file is still being written
      * @param int $limit Positive page size
      * @param bool $errorStream Whether every line of the file carries the ERROR level
@@ -722,66 +753,60 @@ final class LogLineReader
      * @return LogLinePage The last `$limit` matched lines in file order plus the next backward cursor, and the end
      *     of the last whole line for a file still being written read from its end
      */
-    private function readTail(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
+    private function readTail($handle, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
-        try {
-            return FsPath::readWith($path, function ($handle) use ($query, $limit, $errorStream): LogLinePage {
-                $fileSize = self::openFileSize($handle);
-                if ($fileSize === null) {
-                    return LogLinePage::unavailable();
-                }
-
-                $end = $query->cursor ?? $fileSize;
-                $end = max(0, min($end, $fileSize));
-                $tracksEnd = $query->stillWritten && $end === $fileSize;
-                if ($tracksEnd && $end > 0) {
-                    fseek($handle, $end - 1);
-                    if (fread($handle, 1) !== "\n") {
-                        $floor = $query->maxWindowBytes === null ? 0 : max(0, $fileSize - $query->maxWindowBytes);
-                        // A line being written is short as a rule, so its end is looked for in one chunk first,
-                        // undeclared like the first window; only a longer one makes the search a scan of its own,
-                        // allowed time for all of it.
-                        $recentFloor = max($floor, $fileSize - self::CHUNK_SIZE);
-                        $whole = self::wholeLinesEnd($handle, $recentFloor, $fileSize) ?? $this->scanWindow(
-                            $fileSize - $floor,
-                            static fn (): ?int => self::wholeLinesEnd($handle, $floor, $recentFloor),
-                        );
-                        if ($whole === null && $floor > 0) {
-                            return new LogLinePage(true, [], null, false, null);
-                        }
-                        $end = $whole ?? 0;
-                    }
-                }
-                $endCursor = $tracksEnd ? $end : null;
-                if ($end === 0) {
-                    return new LogLinePage(true, [], null, false, $endCursor);
-                }
-
-                $ceiling = $query->maxWindowBytes === null ? $end : min($end, max(1, $query->maxWindowBytes));
-                $windowSize = 0;
-                while (true) {
-                    $windowSize = min($ceiling, $windowSize + self::CHUNK_SIZE);
-                    $windowStart = $end - $windowSize;
-                    $page = $this->scanWindow(
-                        $windowSize,
-                        static fn (): ?LogLinePage => self::tailWindow(
-                            $handle,
-                            $query,
-                            $limit,
-                            $errorStream,
-                            $windowStart,
-                            $windowSize,
-                            $ceiling,
-                            $endCursor,
-                        ),
-                    );
-                    if ($page !== null) {
-                        return $page;
-                    }
-                }
-            });
-        } catch (FsException) {
+        $fileSize = self::openFileSize($handle);
+        if ($fileSize === null) {
             return LogLinePage::unavailable();
+        }
+
+        $end = $query->cursor ?? $fileSize;
+        $end = max(0, min($end, $fileSize));
+        $tracksEnd = $query->stillWritten && $end === $fileSize;
+        if ($tracksEnd && $end > 0) {
+            fseek($handle, $end - 1);
+            if (fread($handle, 1) !== "\n") {
+                $floor = $query->maxWindowBytes === null ? 0 : max(0, $fileSize - $query->maxWindowBytes);
+                // A line being written is short as a rule, so its end is looked for in one chunk first,
+                // undeclared like the first window; only a longer one makes the search a scan of its own,
+                // allowed time for all of it.
+                $recentFloor = max($floor, $fileSize - self::CHUNK_SIZE);
+                $whole = self::wholeLinesEnd($handle, $recentFloor, $fileSize) ?? $this->scanWindow(
+                    $fileSize - $floor,
+                    static fn (): ?int => self::wholeLinesEnd($handle, $floor, $recentFloor),
+                );
+                if ($whole === null && $floor > 0) {
+                    return new LogLinePage(true, [], null, false, null);
+                }
+                $end = $whole ?? 0;
+            }
+        }
+        $endCursor = $tracksEnd ? $end : null;
+        if ($end === 0) {
+            return new LogLinePage(true, [], null, false, $endCursor);
+        }
+
+        $ceiling = $query->maxWindowBytes === null ? $end : min($end, max(1, $query->maxWindowBytes));
+        $windowSize = 0;
+        while (true) {
+            $windowSize = min($ceiling, $windowSize + self::CHUNK_SIZE);
+            $windowStart = $end - $windowSize;
+            $page = $this->scanWindow(
+                $windowSize,
+                static fn (): ?LogLinePage => self::tailWindow(
+                    $handle,
+                    $query,
+                    $limit,
+                    $errorStream,
+                    $windowStart,
+                    $windowSize,
+                    $ceiling,
+                    $endCursor,
+                ),
+            );
+            if ($page !== null) {
+                return $page;
+            }
         }
     }
 
@@ -883,6 +908,23 @@ final class LogLineReader
         $stat = fstat($handle);
 
         return $stat === false ? null : $stat['size'];
+    }
+
+    /**
+     * Label of the file a read holds open — its device and inode — asked of the handle rather than the path.
+     *
+     * The same rename that keeps {@see openFileSize()} honest is what this label tells apart: after a rotation
+     * the name leads to a new file with a new inode, while the handle a read holds still names the one it opened.
+     *
+     * @param resource $handle Open read handle
+     *
+     * @return ?string Label `"<dev>:<ino>"`, or null when the descriptor does not answer
+     */
+    private static function openFileId($handle): ?string
+    {
+        $stat = fstat($handle);
+
+        return $stat === false ? null : $stat['dev'] . ':' . $stat['ino'];
     }
 
     /**

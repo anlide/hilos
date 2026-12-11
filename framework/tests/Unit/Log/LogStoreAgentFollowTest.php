@@ -141,6 +141,7 @@ final class LogStoreAgentFollowTest extends TestCase
             ['before the follow'],
             array_column($reply[LogsReadLinesReplyDTO::lines], LogsReadLinesReplyDTO::text),
         );
+        $this->assertSame($this->fileLabel(), $reply[LogsReadLinesReplyDTO::fileId], 'Earlier sends this label back with its cursor');
 
         $this->append("[2026-08-01T00:00:01.000Z] after the follow\n");
         $agent->pushAppendedLines();
@@ -1031,6 +1032,18 @@ final class LogStoreAgentFollowTest extends TestCase
     private function path(string $stream = self::STREAM): string
     {
         return $this->dir . DIRECTORY_SEPARATOR . $stream;
+    }
+
+    /**
+     * @return string Label `"<dev>:<ino>"` of the followed file now under its name, asked of the path afresh
+     */
+    private function fileLabel(): string
+    {
+        clearstatcache(true, $this->path());
+        $stat = stat($this->path());
+        $this->assertNotFalse($stat);
+
+        return $stat['dev'] . ':' . $stat['ino'];
     }
 
     /**

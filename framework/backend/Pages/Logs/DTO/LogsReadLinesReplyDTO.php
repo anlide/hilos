@@ -31,6 +31,11 @@ use Hilos\Log\LogLineReader;
  * Not finding it is a state as well, and the page is then the ordinary one from the tail: the
  * flag is what lets the screen say this is not the place it asked for, rather than show the tail
  * as if it were.
+ *
+ * Every page carries the label of the file it was read from ({@see $fileId}, HIL-2566), for the
+ * Earlier button to send back beside the cursor. A rotation that has put a new file under the live
+ * name since answers that request with no lines, no cursor and {@see $rotated} raised: the cursor
+ * belongs to a file no longer under the name, and the label is then the new file's.
  */
 final class LogsReadLinesReplyDTO extends ActionReplyDTO
 {
@@ -48,6 +53,12 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
 
     /** Reply key: whether the anchor the read asked for was found; null when it asked for none (HIL-868). */
     public const string anchorFound = 'anchorFound';
+
+    /** Reply key: label of the file the page was read from, null when it could not be read (HIL-2566). */
+    public const string fileId = 'fileId';
+
+    /** Reply key: whether the cursor sent belongs to a file a rotation has moved off the name (HIL-2566). */
+    public const string rotated = 'rotated';
 
     /** Line key: UTC ISO timestamp with milliseconds and Z, or null for an unstamped line. */
     public const string time = 'time';
@@ -67,6 +78,8 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
      * @param ?int $nextCursor Byte offset of the page before this one, or null when none remains
      * @param bool $hasMore Whether older matching lines remain beyond this page
      * @param ?bool $anchorFound Whether the anchor the read asked for was found, or null when it asked for none
+     * @param ?string $fileId Label of the file the page was read from, or null when it could not be read
+     * @param bool $rotated Whether the cursor sent belongs to another file than the one now under the name
      */
     public function __construct(
         public readonly bool $readable,
@@ -74,6 +87,8 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
         public readonly ?int $nextCursor,
         public readonly bool $hasMore,
         public readonly ?bool $anchorFound = null,
+        public readonly ?string $fileId = null,
+        public readonly bool $rotated = false,
     ) {
     }
 
@@ -91,6 +106,8 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
             lines: self::linesFromPage($page, $hideText),
             nextCursor: $page->nextCursor,
             hasMore: $page->hasMore,
+            fileId: $page->fileId,
+            rotated: $page->replaced,
         );
     }
 
@@ -116,6 +133,7 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
             nextCursor: $anchorOffset > 0 ? $anchorOffset : null,
             hasMore: $anchorOffset > 0,
             anchorFound: true,
+            fileId: $page->fileId,
         );
     }
 
@@ -137,6 +155,7 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
             nextCursor: $page->nextCursor,
             hasMore: $page->hasMore,
             anchorFound: false,
+            fileId: $page->fileId,
         );
     }
 
@@ -202,6 +221,8 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
             nextCursor: self::optionalInt($data, self::nextCursor),
             hasMore: self::requireBool($data, self::hasMore),
             anchorFound: self::optionalBool($data, self::anchorFound),
+            fileId: self::optionalString($data, self::fileId),
+            rotated: self::requireBool($data, self::rotated),
         );
     }
 
@@ -216,6 +237,8 @@ final class LogsReadLinesReplyDTO extends ActionReplyDTO
             self::nextCursor => $this->nextCursor,
             self::hasMore => $this->hasMore,
             self::anchorFound => $this->anchorFound,
+            self::fileId => $this->fileId,
+            self::rotated => $this->rotated,
         ];
     }
 }

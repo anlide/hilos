@@ -22,7 +22,10 @@ use Hilos\Utils\Logger;
  * pass (HIL-868); null grows the window to the start of the file, as before. {@see $stillWritten} says
  * whether the file is still being written: then a trailing fragment without a newline is not a line yet, and a
  * backward read names where the last whole line ends ({@see LogLinePage::$endCursor}) — the position a
- * follower starts from (HIL-2564). Internal read value-object, not a signal payload.
+ * follower starts from (HIL-2564). {@see $fileId} names the file {@see $cursor} was measured in — the
+ * {@see LogLinePage::$fileId} of the page that gave it: a rotation may have put another file under the same name
+ * since, and a read that finds another file there answers {@see LogLinePage::replaced()} (HIL-2566). Internal read
+ * value-object, not a signal payload.
  */
 final class LogReadQuery
 {
@@ -50,6 +53,9 @@ final class LogReadQuery
      *     ({@see ANCHOR_HEAD}) behaves as if this were true whatever it says: whether the trailing fragment of a
      *     forward read is final is decided by the held file, not by the query ({@see LogHeldFile::isFinal()},
      *     {@see LogLineReader::readHeld()}, HIL-2565)
+     * @param ?string $fileId Label of the file {@see $cursor} was measured in (the {@see LogLinePage::$fileId} of the page
+     *     that gave it), or null to read whatever file is under the name; a read finding another file there answers
+     *     {@see LogLinePage::replaced()}
      */
     public function __construct(
         public readonly string $anchor,
@@ -61,6 +67,7 @@ final class LogReadQuery
         public readonly ?int $maxWindowBytes = null,
         public readonly ?int $headEnd = null,
         public readonly bool $stillWritten = false,
+        public readonly ?string $fileId = null,
     ) {
     }
 }

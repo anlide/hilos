@@ -117,6 +117,29 @@ final class LogsViewPageReadLinesTest extends TestCase
         $this->assertTrue($page->actionReplyDeferred());
     }
 
+    /**
+     * The label of the live file a cursor was measured in goes to the owner with the cursor: the
+     * owner is the one that opens the file and can tell whether it is still the same one (HIL-2566).
+     */
+    public function testALiveReadHandsTheLabelOfItsFileToTheOwner(): void
+    {
+        $this->dispatchingPage()->onAction(
+            self::ACCEPT_KEY,
+            HilosSignalConstants::LOGS_READ_LINES,
+            LogsReadLinesActionDTO::fromArray([
+                'nodeId' => '',
+                'source' => 'live',
+                'stream' => 'worker-0.log',
+                'cursor' => 4096,
+                'fileId' => '2049:1835012',
+            ]),
+        );
+
+        $forwarded = $this->sentToOwner();
+        $this->assertSame(4096, $forwarded->cursor);
+        $this->assertSame('2049:1835012', $forwarded->fileId);
+    }
+
     public function testAViewerReadIsMarkedForHidingAndLosesItsSubstringBeforeForwarding(): void
     {
         $this->browser->viewer = true;

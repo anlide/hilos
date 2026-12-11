@@ -1158,6 +1158,7 @@ describe('createHilosLogViewer', () => {
       level: null,
       substring: null,
       cursor: null,
+      fileId: null,
     })
   })
 
@@ -1733,6 +1734,17 @@ describe('the live tail', () => {
     }
   }
 
+  /** The first page of a live file: a cursor to continue from and the label of the file it counts in. */
+  const LIVE_PAGE = {
+    readable: true,
+    lines: [wireLine('newest entry')],
+    nextCursor: 4096,
+    hasMore: true,
+    anchorFound: null,
+    fileId: '2049:1835012',
+    rotated: false,
+  }
+
   it('starts the tail instead of reading a page when the switch is up on a live file', () => {
     // The reply to the start IS the first page: a read before it would cost a
     // round trip and still leave a gap between the page and the watching.
@@ -1903,6 +1915,68 @@ describe('the live tail', () => {
       notice: 'rotated',
       text: 'The file was rotated. Reading continues from the start of the new one.',
     })
+  })
+
+  it.each([true, false])(
+    'stops Earlier at a rotation, stuck to the tail or not (%s)',
+    async (stuck) => {
+      // The cursor was counted in the file that has just gone: whether the note
+      // lands in the feed or waits in the buffer, there is nothing older to read.
+      const { view, actions, connection, followId } = following()
+      actions.answer(followId, LIVE_PAGE)
+      await Promise.resolve()
+      view.setPinned(stuck)
+      expect(view.hasMore.get()).toBe(true)
+
+      connection.sendAppended({ followId, rotated: true })
+
+      expect(view.hasMore.get()).toBe(false)
+    },
+  )
+
+  it('sends Earlier with the label of the file its cursor was counted in', async () => {
+    // An offset means something only in the file it was counted in; the label
+    // is how the owner tells that file from the one rotated into its place.
+    const { view, actions, followId } = following()
+    actions.answer(followId, LIVE_PAGE)
+    await Promise.resolve()
+
+    view.readOlder()
+
+    expect(actions.sent.at(-1)?.action).toBe(LOGS_READ_LINES_ACTION)
+    expect(actions.lastRead()).toMatchObject({
+      source: 'live',
+      cursor: 4096,
+      fileId: '2049:1835012',
+    })
+  })
+
+  it('says where the older lines went when Earlier finds the file rotated', async () => {
+    const { view, actions, followId } = following()
+    actions.answer(followId, LIVE_PAGE)
+    await Promise.resolve()
+
+    view.readOlder()
+    actions.answer(actions.sent.at(-1)?.requestId, {
+      readable: true,
+      lines: [],
+      nextCursor: null,
+      hasMore: false,
+      anchorFound: null,
+      fileId: '2049:1835019',
+      rotated: true,
+    })
+    await Promise.resolve()
+
+    // At the top, where the reader pressed; what was shown stays below it.
+    expect(view.rows.get()).toHaveLength(2)
+    expect(view.rows.get()[0]).toMatchObject({
+      kind: 'notice',
+      notice: 'rotated',
+      text: 'The file was rotated. Its older lines moved to a batch.',
+    })
+    expect(asEntry(view.rows.get()[1]).text).toBe('newest entry')
+    expect(view.hasMore.get()).toBe(false)
   })
 
   it('notes a jump with the size of what was jumped over', () => {

@@ -23,8 +23,9 @@ use PHPUnit\Framework\TestCase;
  * cursors, the per-line level heuristic, continuation inheritance (so an ERROR filter also carries the
  * stack trace), the level and substring filters, and the traversal/availability guard. Also locks the
  * window ceiling a backward scan may be given, the stamp of a line, and the search for the line an entry
- * was written on (HIL-868), and a backward read of a file still being written, which leaves the line being
- * written out and ends at the last whole line (HIL-2564).
+ * was written on (HIL-868), a backward read of a file still being written, which leaves the line being
+ * written out and ends at the last whole line (HIL-2564), and the label of the file a page was read from,
+ * against which a cursor taken from a rotated file is refused (HIL-2566).
  */
 final class LogLineReaderTest extends TestCase
 {
@@ -822,7 +823,7 @@ final class LogLineReaderTest extends TestCase
             new LogReadQuery(LogReadQuery::ANCHOR_TAIL, maxWindowBytes: self::CEILING_BYTES, stillWritten: true),
         );
 
-        $this->assertEquals(new LogLinePage(true, [], null, false, null), $page);
+        $this->assertEquals(new LogLinePage(true, [], null, false, null, null, $this->fileLabel('worker-1.log')), $page);
     }
 
     public function testTailWithoutACeilingStillAnswersByTheMatchPastThePage(): void
@@ -992,6 +993,78 @@ final class LogLineReaderTest extends TestCase
     }
 
     /**
+     * Both directions name the file they opened by its device and inode, so a cursor can travel with the file
+     * it was measured in (HIL-2566).
+     */
+    public function testAPageCarriesTheLabelOfTheFileItWasReadFrom(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $reader = new LogLineReader($this->root);
+
+        $head = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_HEAD, limit: 3));
+        $tail = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3));
+
+        $this->assertSame($this->fileLabel('worker-1.log'), $head->fileId);
+        $this->assertSame($this->fileLabel('worker-1.log'), $tail->fileId);
+        $this->assertFalse($head->replaced);
+        $this->assertFalse($tail->replaced);
+    }
+
+    public function testACursorCarryingTheLabelOfItsOwnFileReadsAsBefore(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $reader = new LogLineReader($this->root);
+        $first = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3));
+
+        $unlabeled = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, $first->nextCursor, 3));
+        $labeled = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, $first->nextCursor, 3, fileId: $first->fileId),
+        );
+
+        $this->assertEquals($unlabeled, $labeled);
+        $this->assertSame(
+            [self::FIXTURE[2]['text'], self::FIXTURE[3]['text'], self::FIXTURE[4]['text']],
+            array_map(static fn (LogLine $line): string => $line->text, $labeled->lines),
+        );
+        $this->assertFalse($labeled->replaced);
+    }
+
+    /**
+     * A rotation renames the file away and a new one takes the name: a cursor measured in the old file means
+     * nothing in the new one, so neither direction reads a byte of it and the page names the newcomer (HIL-2566).
+     */
+    public function testACursorFromARotatedFileReadsNothingOfTheFileNowUnderTheName(): void
+    {
+        $this->writeFixture('worker-1.log');
+        $reader = new LogLineReader($this->root);
+        $first = $reader->read('worker-1.log', new LogReadQuery(LogReadQuery::ANCHOR_TAIL, limit: 3));
+        rename($this->root . DIRECTORY_SEPARATOR . 'worker-1.log', $this->root . DIRECTORY_SEPARATOR . 'worker-1.log.rotated');
+        $this->writeFixture('worker-1.log');
+        $newcomer = $this->fileLabel('worker-1.log');
+        $this->assertNotSame($first->fileId, $newcomer);
+
+        $backward = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_TAIL, $first->nextCursor, 3, fileId: $first->fileId),
+        );
+        $forward = $reader->read(
+            'worker-1.log',
+            new LogReadQuery(LogReadQuery::ANCHOR_HEAD, $first->nextCursor, 3, fileId: $first->fileId),
+        );
+
+        foreach ([$backward, $forward] as $page) {
+            $this->assertTrue($page->readable);
+            $this->assertSame([], $page->lines);
+            $this->assertNull($page->nextCursor);
+            $this->assertNull($page->endCursor);
+            $this->assertFalse($page->hasMore);
+            $this->assertSame($newcomer, $page->fileId);
+            $this->assertTrue($page->replaced);
+        }
+    }
+
+    /**
      * Write the given lines to a log file under the temp root.
      *
      * @param string $name File basename
@@ -1011,6 +1084,23 @@ final class LogLineReaderTest extends TestCase
     private function appendUnfinished(string $name, string $fragment): void
     {
         file_put_contents($this->root . DIRECTORY_SEPARATOR . $name, $fragment, FILE_APPEND);
+    }
+
+    /**
+     * Label `"<dev>:<ino>"` of the file now under this name, asked of the path afresh.
+     *
+     * @param string $name File basename
+     *
+     * @return string Device and inode of the file, joined by a colon
+     */
+    private function fileLabel(string $name): string
+    {
+        $path = $this->root . DIRECTORY_SEPARATOR . $name;
+        clearstatcache(true, $path);
+        $stat = stat($path);
+        $this->assertNotFalse($stat);
+
+        return $stat['dev'] . ':' . $stat['ino'];
     }
 
     /**
