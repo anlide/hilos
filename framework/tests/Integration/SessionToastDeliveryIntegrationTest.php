@@ -37,6 +37,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Users\AccountStandingResolver;
 
 /**
  * The road a session's toast travels, from the sender's raise to the tabs and back (HIL-768).
@@ -55,14 +56,16 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
     /**
      * @var list<string> Framework tables the handshake case needs. `hilos_setting` is the one
      *     framework collection loaded eagerly, so mounting the context reaches for it. The tick
-     *     tells each signed-in person's standing, which reads their row and their deletion
-     *     request - without those two the case leaned on a verdict an earlier case left in memory.
+     *     tells each signed-in person's standing, which reads their row, their deletion request
+     *     and whether they were merged (`hilos_user_merge`) - without those tables the case
+     *     leaned on a verdict an earlier case left in memory.
      */
     private const array TABLES = [
         'hilos_user',
         'hilos_session',
         'hilos_setting',
         'hilos_account_deletion',
+        'hilos_user_merge',
     ];
 
     private const string SESSION_TOKEN = '0123456789abcdef0123456789abcdef';
@@ -108,10 +111,12 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
         // The tick sweeps the rotations too, and a sweep of a collection nobody claimed is
         // refused: the library claims both at start, so the fixture does the same.
         RtTruthSourceRegistry::registerDaemon(StateHilosSessionRotation::RT_COLLECTION);
+        AccountStandingResolver::forgetAll();
     }
 
     protected function tearDown(): void
     {
+        AccountStandingResolver::forgetAll();
         RtTruthSourceRegistry::unregisterDaemon(StateHilosSessionToastStack::RT_COLLECTION);
         RtTruthSourceRegistry::unregisterDaemon(StateHilosSessionRotation::RT_COLLECTION);
         SourceChangeBus::reset();
@@ -466,13 +471,6 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
 
     public function testTheTickTakesTheRowOfASessionWhoseTabsAllClosed(): void
     {
-        // FIXME(2026-10-04): parked on the owner's word ahead of the HIL-1186 and HIL-1232 full runs,
-        // a flake foreign to both. Red once in a full run (0675, 2026-09-30) on "Table
-        // 'hilos-framework-test.hilos_account_deletion' doesn't exist" in the standing read, and
-        // green on the rerun of the same sha - the test database was not all there yet. Paid off by
-        // finding which setup races the schema, this skip removed, and the test green in
-        // test:framework:all.
-        $this->markTestSkipped('FIXME(2026-10-04): flaky - once read a table the test database did not have yet (run 0675)');
         $agent = new SessionToastDeliveryTestAgent();
         $agent->onSignalAgent(
             new AgentSignalData(data: $this->raise()),
