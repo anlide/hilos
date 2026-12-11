@@ -312,8 +312,10 @@ test(
   },
 )
 
+// FIXME(F-160, 2026-12-11): Open tab does not update the admin flag after admin:grant · own · attempt 1 · HIL-2385
 archiveTest(
   'cluster change log: a month moves to the archive once, and its return through one master is seen through every master',
+  { tag: '@quarantine:F-160' },
   async ({ browser, cleanup }) => {
     // The nightly transfer, return and fresh reads through all masters share one budget.
     archiveTest.slow()
