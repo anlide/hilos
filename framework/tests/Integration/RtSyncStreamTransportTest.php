@@ -6,7 +6,10 @@ namespace Hilos\Tests\Integration;
 
 use Hilos\Core\Daemon\AgentRestartDoor;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
+use Hilos\Cluster\Connections\ClusterClientLocation;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Hilos\Core\Daemon\SignalDispatch;
@@ -2466,23 +2469,29 @@ final class RtSyncStreamTransportTest extends TestCase
     {
         $loop = new EventLoop();
         try {
+            [$local, $remote, [$here, $there]] = $this->replacementServers(browserConnections: true);
+            $this->master->registerServer($local);
             new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
             new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
-            [$local, $remote, [$here, $there]] = $this->replacementServers();
-            $this->master->registerServer($local);
-            Hilos::$cluster?->registerClientSignalSink($this->master);
+            Hilos::$cluster->registerClientSignalSink($this->master);
             $this->reader->received = [];
 
             $there[0]->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
                 ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
-            $remote->broadcastPageAccessReassess(new SignalDTO(new SignalSource(SignalSource::DAEMON),
-                new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
-                new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
-                new PageAccessReassessConnectionsSignalData(['accept-1'])));
-            $this->assertSame([PeerRtSyncStreamDTO::class, PeerPageAccessReassessDTO::class],
-                $this->frameTypes($this->relayReplacement($there, $here)));
+            $remote->broadcastPageAccessReassess($this->reassessConnection('accept-1'));
+            $remote->broadcastConnectionsDelta(['new-tab'], []);
+            $early = $this->relayReplacement($there, $here, wire: $wire);
+            $this->assertSame([PeerRtSyncStreamDTO::class, PeerTopicChangeDTO::class, PeerTopicChangeDTO::class], $this->frameTypes($early));
+            $this->assertSame(PeerTopicName::BrowserConnections, $early[1]->topic);
+            $this->assertSame(ConnectionsOrderKind::ReassessConnection, $early[1]->change->putOrders[0]->kind);
+            $this->assertSame('accept-1', $early[1]->change->putOrders[0]->acceptKey);
+            $this->assertSame(1, PeerSessionWire::afterOf($early[1], json_decode($wire[1], true)));
+            $this->assertSame($early[1]->version + 1, $early[2]->version);
             $local->onTick();
+            $this->dispatchToReader(1);
             $this->assertSame([], $this->reader->received);
+            $this->assertNull(Hilos::$cluster->clientConnections()->announcingNode('new-tab'));
+
             $this->relayReplacement($here, $there);
             $this->drain($here[0]->rtSyncStream());
             $this->relayReplacement($here, $there);
@@ -2492,12 +2501,116 @@ final class RtSyncStreamTransportTest extends TestCase
             $local->onTick();
             $this->dispatchToReader(3);
 
+            $this->assertSame('node-b', Hilos::$cluster->clientConnections()->announcingNode('new-tab'));
             $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, WorkerPageAccessReassessConnectionsMessageDTO::class],
                 $this->reader->received, 'The reading worker gets both parts of the write before the re-decision sent after it');
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
             $loop->close();
         }
+    }
+
+    public function testAFreshSessionWaitsForTheRestoredCopyOnTheOriginalReadingIpc(): void
+    {
+        [$local, $remote, [$oldHere, $oldThere]] = $this->replacementServers(browserConnections: true);
+        $this->master->registerServer($local);
+        Hilos::$cluster->registerClientSignalSink($this->master);
+        $remote->broadcastPageAccessReassess($this->reassessConnection('accept-1'));
+        $old = $oldHere[0]->nodeSession();
+        $old->session->end(PeerSessionEndReason::Left);
+        $oldThere[0]->nodeSession()->session->end(PeerSessionEndReason::Left);
+
+        $collection = DaemonManagerRtSyncPeerTestRtContext::ROWS;
+        $runtime = new DaemonManagerRtSyncPeerTestRtContext();
+        $runtime->configure();
+        Hilos::$rt = $runtime;
+        $gate = $this->master->rtCopyConfirmation();
+        $gate->awaitPeers(true);
+        $local->announceSourceInterest(
+            PeerSourceInterestFrames::snapshot([$collection], [])->picture,
+            static fn (?int $version) => $gate->announce([$collection], [$collection], $version),
+            $gate->addressed(...),
+        );
+
+        $loop = new EventLoop();
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+        try {
+            [$here, $there] = $this->openBrowserPeerSession($local, $remote);
+            $new = $here[0]->nodeSession();
+            $this->assertNotSame($old->session, $new->session);
+            $this->assertSame($old->remoteStart, $new->remoteStart);
+            $received = $this->relayReplacement($there, $here, wire: $wire);
+            foreach ($received as $offset => $frame) {
+                if ($frame instanceof PeerTopicSnapshotDTO && $frame->picture instanceof ConnectionsPicture) {
+                    $this->assertSame(0, PeerSessionWire::afterOf($frame, json_decode($wire[$offset], true)));
+                    $this->assertSame(['accept-1'], array_column($frame->picture->orders, 'acceptKey'));
+                    $orderId = $frame->picture->orders[0]->id;
+                }
+            }
+            $this->assertTrue(isset($orderId));
+
+            $this->reader->received = [];
+            $this->reader->send(new WorkerSourceInterestDTO([self::COLLECTION, $collection], [], 2));
+            $this->readerLink->read();
+            $this->dispatchToReader(1);
+            $this->assertTrue($gate->isAwaited($collection));
+            $this->assertSame([], $this->reader->received);
+            $this->assertNull(RtSnapshot::row($collection, 'row-1'));
+
+            $outbound = $this->wireLines(PeerTestSession::drainWriter(...$here));
+            $interestVersion = null;
+            foreach (array_map(PeerDTO::fromWire(...), $outbound) as $frame) {
+                if ($frame instanceof PeerTopicSnapshotDTO && $frame->topic === PeerTopicName::SourceInterest) {
+                    $interestVersion = $frame->version;
+                }
+                $this->assertFalse($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange
+                    && $frame->change->putApplied !== []);
+            }
+            $this->assertNotNull($interestVersion);
+
+            $remoteRuntime = new DaemonManagerRtSyncPeerTestRtContext();
+            $remoteRuntime->configure();
+            $row = ['id' => 'row-1', 'name' => 'restored'];
+            Hilos::$rt = $remoteRuntime;
+            RtSnapshot::replace($collection, ['row-1' => $row]);
+            $stream = $there[0]->rtSyncStream();
+            $remote->setRtSyncStreamWake(static function (): void {
+            });
+            $stream->sendSnapshot($collection, RtSnapshotScope::whole(), 'node-b');
+            Hilos::$rt = $runtime;
+            $remote->sendSourceInterestAnswered($there[0]->nodeSession(), $interestVersion, []);
+            $this->relayReplacement($there, $here, scheduledStream: $stream);
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+            for ($pass = 0; $pass < 128 && count($this->reader->received) < 3; ++$pass) {
+                $dispatch->invoke($this->master);
+                $local->onTick();
+                $this->deliverToReader();
+            }
+            $this->assertSame($row, RtSnapshot::row($collection, 'row-1'));
+            $this->assertSame([['row-1' => $row]], array_slice($this->reader->snapshotRows, 1));
+            $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, WorkerPageAccessReassessConnectionsMessageDTO::class],
+                $this->reader->received);
+            $this->master->drain();
+
+            $answered = array_map(PeerDTO::fromWire(...), $this->wireLines(PeerTestSession::drainWriter(...$here)));
+            $applied = [];
+            foreach ($answered as $frame) {
+                if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                    array_push($applied, ...array_column($frame->change->putApplied, 'id'));
+                }
+            }
+            $this->assertSame([$orderId], $applied);
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    private function reassessConnection(string $key): SignalDTO
+    {
+        return new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+            new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS), new PageAccessReassessConnectionsSignalData([$key]));
     }
 
     /**
@@ -3952,9 +4065,10 @@ final class RtSyncStreamTransportTest extends TestCase
 
     /**
      * @param ?AgentRestartDoor $door Local master entry point for peer restarts
+     * @param bool $browserConnections Whether both endpoints publish browser connection pictures
      * @return array{PeerServer, PeerServer, array{array{PeerLink, Socket}, array{PeerLink, Socket}}} Real initial handshake
      */
-    private function replacementServers(?AgentRestartDoor $door = null): array
+    private function replacementServers(?AgentRestartDoor $door = null, bool $browserConnections = false): array
     {
         Hilos::$cluster = new ClusterContext();
         Hilos::$cluster->registerRtSyncSink($this->master);
@@ -3962,8 +4076,32 @@ final class RtSyncStreamTransportTest extends TestCase
         $a = $this->replacementServer('node-a', $door);
         $b = $this->replacementServer('node-b');
         $this->hostOnReader();
+        if ($browserConnections) {
+            Hilos::$cluster->registerClientConnections(new ClusterClientLocation('node-a'));
+            [$here, $there] = $this->openBrowserPeerSession($a, $b);
+            $this->relayReplacement($there, $here);
+            $this->relayReplacement($here, $there);
+            return [$a, $b, [$here, $there]];
+        }
 
         return [$a, $b, $this->replacementPair($a, $b, false)];
+    }
+
+    /**
+     * @param PeerServer $local Receiver of the browser order
+     * @param PeerServer $remote Publisher dialing the link
+     * @return array{array{PeerLink, Socket}, array{PeerLink, Socket}} Endpoints before the publisher sends its snapshots
+     */
+    private function openBrowserPeerSession(PeerServer $local, PeerServer $remote): array
+    {
+        $here = $this->replacementEndpoint($local, 'node-a', 'node-b', false);
+        $there = $this->replacementEndpoint($remote, 'node-b', 'node-a', true);
+        $there[0]->startHandshake();
+        $this->assertInstanceOf(PeerHelloDTO::class, $this->relayReplacement($there, $here)[0]);
+        $welcome = $this->relayReplacement($here, $there)[0];
+        $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
+        $this->assertTrue($welcome->keepNew);
+        return [$here, $there];
     }
 
     /**
@@ -4008,8 +4146,8 @@ final class RtSyncStreamTransportTest extends TestCase
             }
             $dialerFrames ??= [];
         } else {
-            $acceptorFrames ??= $this->freshTopicFrames('node-a', 'node-b');
-            $dialerFrames ??= [new PeerSessionAckDTO(4), ...$this->freshTopicFrames('node-b', 'node-a')];
+            $acceptorFrames ??= $this->freshTopicFrames('node-a', $a->localStart(), 'node-b', $b->localStart());
+            $dialerFrames ??= [new PeerSessionAckDTO(4), ...$this->freshTopicFrames('node-b', $b->localStart(), 'node-a', $a->localStart())];
         }
         $welcome = $this->relayReplacement($acceptor, $dialer, $acceptorFrames, behindWelcome: true)[0];
         $this->assertInstanceOf(PeerWelcomeDTO::class, $welcome);
@@ -4033,17 +4171,19 @@ final class RtSyncStreamTransportTest extends TestCase
 
     /**
      * @param string $owner Node sending its first topic snapshots
+     * @param string $ownerStart Start of the publisher's process
      * @param string $peer Node the owner learns about from the handshake
+     * @param string $peerStart Start authenticated in the peer handshake
      * @return list<PeerSessionEnvelope> Membership snapshot, freeze snapshot, the new member, then the initial reader
      *         interest before receipts
      */
-    private function freshTopicFrames(string $owner, string $peer): array
+    private function freshTopicFrames(string $owner, string $ownerStart, string $peer, string $peerStart): array
     {
         $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, new MembershipPicture(
-            [new PeerNodeEntry($owner, $owner, NodeRole::Master, [], null)], new MembershipLeadershipClaim(0, false), null,
+            [new PeerNodeEntry($owner, $owner, NodeRole::Master, [], null, $ownerStart)], new MembershipLeadershipClaim(0, false), null,
         ));
         $change = new PeerTopicChangeDTO(PeerTopicName::Membership, 2, new MembershipChange(
-            new PeerNodeEntry($peer, $peer, NodeRole::Master, [], null),
+            new PeerNodeEntry($peer, $peer, NodeRole::Master, [], null, $peerStart),
         ));
 
         $freeze = new PeerFreezePartDTO(1, PeerFreezePartDTO::SNAPSHOT, 0, true, base64_encode((new FreezePicture(null, null))->toJson()));
@@ -4113,6 +4253,7 @@ final class RtSyncStreamTransportTest extends TestCase
      * @param ?list<PeerDTO|PeerSessionEnvelope> $expected Complete expected wire sequence, including session positions
      * @param bool $behindWelcome Whether the sequence is expected behind a welcome, which the caller checks itself
      * @param ?RtSyncStreamChannel $scheduledStream Outgoing stream to advance when the case drives its scheduled passes
+     * @param ?list<string> $wire Physical lines including transport metadata
      * @return list<PeerDTO> Frames delivered byte for byte
      */
     private function relayReplacement(
@@ -4121,6 +4262,7 @@ final class RtSyncStreamTransportTest extends TestCase
         ?array $expected = null,
         bool $behindWelcome = false,
         ?RtSyncStreamChannel $scheduledStream = null,
+        ?array &$wire = null,
     ): array {
         $bytes = '';
         do {
@@ -4135,7 +4277,7 @@ final class RtSyncStreamTransportTest extends TestCase
         }
         PeerTestSession::readAvailable($to[0]);
 
-        $lines = $this->wireLines($bytes);
+        $lines = $wire = $this->wireLines($bytes);
         if ($expected !== null) {
             $this->assertSame(array_map(static fn (PeerDTO|PeerSessionEnvelope $frame): string =>
                 $frame instanceof PeerDTO ? $frame->toJson() : PeerSessionWire::line($frame), $expected),

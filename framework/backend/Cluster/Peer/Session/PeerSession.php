@@ -207,7 +207,7 @@ final class PeerSession
     }
 
     /**
-     * @param string $payload Bytes to retain until the peer acknowledges their position
+     * @param string|PeerMarkedPayload $payload Bytes to retain until the peer acknowledges their position
      * @param string|PeerFrameReply|null $slot Packed type or compact reply of the peer DTO
      * @param array<string, true> $groups Local order keys shared with link-local control
      * @param ?Closure(int, PeerSendAdmission): void $committed Records the disposition before the writer is notified
@@ -218,7 +218,7 @@ final class PeerSession
      * @throws InvalidArgumentException If a buffered position cannot form a numbered envelope
      */
     public function send(
-        string $payload, string|PeerFrameReply|null $slot = null, array $groups = [], ?Closure $committed = null,
+        string|PeerMarkedPayload $payload, string|PeerFrameReply|null $slot = null, array $groups = [], ?Closure $committed = null,
         ?Closure $offerFailed = null, bool $freezeTransport = false,
     ): PeerSendAdmission {
         return $this->sendSpan(
@@ -637,7 +637,7 @@ final class PeerSession
             return null;
         }
         $sequence = $this->nextToWrite;
-        $payload = $this->outstanding->payload($sequence - $this->acknowledgedThrough - 1, $reply);
+        $payload = $this->outstanding->retainedPayload($sequence - $this->acknowledgedThrough - 1, $reply);
         $envelope = PeerSessionEnvelope::numbered($sequence, $acknowledged, $payload);
         ++$this->nextToWrite;
         $this->lastAcknowledgementWritten = max($this->lastAcknowledgementWritten, $acknowledged);

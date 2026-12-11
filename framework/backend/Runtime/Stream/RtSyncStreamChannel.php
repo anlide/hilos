@@ -829,23 +829,24 @@ final class RtSyncStreamChannel
      * Keeps a window reassessment at its original RT revision until the shared freeze allowance can release it.
      *
      * @param Closure(): void $write Check exact authority and release the turn
-     * @param EventLoop $loop Master dispatch owning this link
+     * @param ?EventLoop $loop Master dispatch owning this link, absent on the unbound path
      * @param Closure(): bool $reserve Reserve the complete physical step before checking authority
      * @param int $bytes Wire bytes held until the turn is written or retired
+     * @param ?Closure(): void $unwritten Optional continuation for a lost peer publication turn
      */
-    public function writeWindowInTurn(Closure $write, EventLoop $loop, Closure $reserve, int $bytes): void
+    public function writeWindowInTurn(Closure $write, ?EventLoop $loop, Closure $reserve, int $bytes, ?Closure $unwritten = null): void
     {
         if ($this->closed || $this->workerOutgoingRetired) {
             return;
         }
         $this->observeReplicaFreezePreparation();
-        $reservation = fn (): bool => $this->reserveWindowTurn($loop, $reserve);
+        $reservation = $loop === null ? $reserve : fn (): bool => $this->reserveWindowTurn($loop, $reserve);
         if (!$this->hasBehindWrites() && $this->encoder === null && $this->outbox->isEmpty() && $reservation()) {
             $write();
             return;
         }
         ($this->windowTurns ??= new SplQueue())->enqueue(new RtWindowTurn(
-            $this->revision, $this->behindTaken + $this->behind->count(), $write, $reservation, $bytes,
+            $this->revision, $this->behindTaken + $this->behind->count(), $write, $reservation, $bytes, unwritten: $unwritten,
         ));
     }
 
@@ -857,6 +858,8 @@ final class RtSyncStreamChannel
     private function reserveWindowTurn(EventLoop $loop, Closure $reserve): bool
     {
         if ($this->windowTurnLoop === $loop && $this->windowTurnBlockedAt === $loop->dispatchNumber()) {
+            // An earlier RT wake may have spent this dispatch before the queued budget wake runs.
+            $this->windowTurnWake?->markReady();
             return false;
         }
         if ($reserve()) {
@@ -937,7 +940,7 @@ final class RtSyncStreamChannel
                     $ready->dequeue();
                 }
             } elseif ($windows !== null && !$windows->isEmpty() && $windows->bottom()->afterWrites <= $taken) {
-                $windows->dequeue();
+                $unwritten = $windows->dequeue()->unwritten;
             } else {
                 $followers = $writes->bottom()[4] ?? null;
                 if ($followers !== null && !$followers->isEmpty()) {
@@ -961,7 +964,7 @@ final class RtSyncStreamChannel
     {
         while (!$windows->isEmpty()) {
             yield $windows->bottom()->bytes;
-            $windows->dequeue();
+            $windows->dequeue()->unwritten?->__invoke();
         }
     }
 

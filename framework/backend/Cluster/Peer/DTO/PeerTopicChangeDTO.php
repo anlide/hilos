@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\FreezePayload;
 use Hilos\Cluster\Peer\Topic\PeerTopicChange;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
@@ -60,7 +61,7 @@ final class PeerTopicChangeDTO extends PeerDTO
     /** @return PeerFrameDelivery State delivery with this topic's ordering */
     public function frameDelivery(): PeerFrameDelivery
     {
-        return $this->topic->frameDelivery();
+        return $this->topic->frameDelivery($this->change);
     }
 
     /** @return array<string, mixed> The versioned change on the wire */
@@ -99,6 +100,9 @@ final class PeerTopicChangeDTO extends PeerDTO
             if ($json !== null) {
                 $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_CHANGE);
                 PlacementTopicPayload::requireEnvelopeShape($topic, $json, self::FIELD_CHANGE);
+                if ($topic === PeerTopicName::BrowserConnections) {
+                    ConnectionsChange::requireEnvelopeShape($json, self::FIELD_CHANGE);
+                }
             }
             $version = self::requireInt($data, self::FIELD_VERSION);
             $changeClass = $topic->changeClass();

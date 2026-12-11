@@ -7,7 +7,6 @@ namespace Hilos\Cluster\Peer\Topic;
 use Generator;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
-use Hilos\Constants\SocketConstants;
 use Hilos\ProtectedMode\WorkerCirclePhoto;
 use JsonException;
 
@@ -139,8 +138,7 @@ final class FreezeJsonReader
         switch ($byte) {
             case '{':
             case '[':
-                $limit = $this->root->readsReassessment() ? SocketConstants::MAX_JSON_DEPTH : self::MAX_DEPTH;
-                if (count($this->stack) === $limit) {
+                if (count($this->stack) === self::MAX_DEPTH) {
                     throw new PeerTransportException('Freeze JSON is nested too deeply');
                 }
                 $this->stack[] = $container->openValue($byte === '{');

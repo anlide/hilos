@@ -308,7 +308,7 @@ final class DaemonManagerParkedReleaseEventLoopTest extends TestCase
         $this->observeMaster('leader', 0);
         $agentId = HeldAgentSignalTestRouter::COLD_AGENT;
         $group = HeldAgentSignalTestRouter::COLD_PUSH;
-        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO('tab', $group));
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO('tab', $group), membershipGeneration: 0);
         Hilos::$sr->queueSignal(new SignalSource(SignalSource::WEBSOCKET), new SignalType(SignalTypeConstants::GROUP_UPDATE_SUBSCRIPTION),
             new SignalName($group), new WebSocketGroupUpdateSubscriptionSignalDTO('tab', $group, ['seat' => 'new']));
         $this->settle();

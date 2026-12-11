@@ -23,17 +23,20 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
 {
     public const string acceptKeys = 'acceptKeys';
     public const string exceptWorkerIndex = 'exceptWorkerIndex';
+    public const string throughMembershipGeneration = 'throughMembershipGeneration';
 
     /**
      * Creates a leave-all announcement.
      *
      * @param list<string> $acceptKeys Connections leaving every group; never empty
+     * @param int $throughMembershipGeneration Largest membership generation to remove
      * @param ?int $exceptWorkerIndex Worker the master does not forward the frame to - the one that
      *     sent it, which has already cleared its mirror and may have joined again since; null from
      *     the sending worker and on the frame the master hands its workers
      */
     public function __construct(
         public readonly array $acceptKeys,
+        public readonly int $throughMembershipGeneration,
         public readonly ?int $exceptWorkerIndex = null,
     ) {
     }
@@ -41,13 +44,14 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
     /**
      * Converts the announcement to its array payload.
      *
-     * @return array<string, mixed> DTO payload in the `{acceptKeys, exceptWorkerIndex}` form
+     * @return array<string, mixed> DTO payload carrying the original membership cutoff
      */
     public function toArray(): array
     {
         return [
             self::acceptKeys => $this->acceptKeys,
             self::exceptWorkerIndex => $this->exceptWorkerIndex,
+            self::throughMembershipGeneration => $this->throughMembershipGeneration,
         ];
     }
 
@@ -74,9 +78,15 @@ final class GroupLeaveAllSignalData extends BaseDTO implements SignalDataInterfa
             }
         }
 
+        $generation = self::requireInt($data, self::throughMembershipGeneration);
+        if ($generation < 0) {
+            throw new InvalidFormatException('Group leave-all generation must be non-negative');
+        }
+
         return new static(
             acceptKeys: $acceptKeys,
             exceptWorkerIndex: self::optionalInt($data, self::exceptWorkerIndex),
+            throughMembershipGeneration: $generation,
         );
     }
 }

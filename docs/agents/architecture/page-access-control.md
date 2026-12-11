@@ -529,25 +529,28 @@ than the 403, because the same gate answers *view* there
 (HIL-644). The pages of one person are spread across workers of every node, while who
 is behind a connection can be answered only where a browser context is mounted — in a
 worker. So the writing worker announces, the master fans the announcement out to
-every local worker link and broadcasts `peer_page_access_reassess` to every other
-node, slaves included (HIL-1306). A receiving node does not forward it: the
+every local worker link and publishes a `reassessUser` order in its
+`browser_connections` topic for every remote node known at issue time, slaves
+included (HIL-1306). A receiving node does not republish it: the
 subscription mirror lives in a worker of the node serving the page's agent. It
-writes the announcement to its workers through the master's effect queue. The
-native framing, decoding, worker roster walk and physical IPC offers share the
-[freeze dispatch budget](transport.md#freeze-dispatch-budget) for both criteria.
-Each worker receives the announcement after its preceding RT writes and sweeps
-the mirror it owns. The re-decision therefore
+writes the announcement to its workers at once when the master's effect queue is
+empty, and otherwise after the frames that arrived before it. Each worker sweeps
+the mirror it owns. The topic order waits for the restored RT copy and for complete
+delivery to the original worker links. The publisher keeps its order across
+link and logical session loss. During an active verification window, receiving
+workers share the [freeze dispatch budget](transport.md#freeze-dispatch-budget)
+for visits, encoding and physical IPC writes. The re-decision therefore
 reaches every open page of that person, wherever it is served, and not merely
 the pages of the worker that happened to write the rights.
 
-The master's local part is one buffered write per worker, plus one peer broadcast. It
+The master's local part is one buffered write per worker. It
 resolves no identity, walks no registry, and holds no reverse "connections of user X"
 lookup — that would be a second source of truth beside
 `BrowserContext::connectionIdentity`. The local announcement is queued in the master
 rather than acted on at receipt, because the database sync of the flag that was just
 written rides the same queue in front of it; a local frame acted on at receipt would
 overtake the sync and set a worker re-deciding against a flag it has not seen change. A
-peer announcement enters the same master effect queue as incoming facts and
+received topic order enters the same master effect queue as incoming facts and
 agent signals, so the order of one line is preserved.
 
 **A downgrade is the second trigger, and it carries its own criterion** (HIL-652).
@@ -608,11 +611,17 @@ and the accept keys of those tabs are known to nobody who writes the phase.
 `page_access_reassess_session` announcement, and unlike its twins it is queued BY the
 master and consumed BY the master: which sockets carry a session is answered where the
 sockets were accepted. The dispatch pass walks its WebSocket clients exactly as
-`sendToSessionClients()` does, collects the accept keys whose hash matches, and hands
-every worker the existing `page_access_reassess_connections` frame — so the worker half
-is the by-connection sweep, unchanged, and nothing new reaches the wire. A session with no
-connection on the node announces nothing. The keys found on this node also go to every
-other node as a by-connection announcement (HIL-1306). The one caller is
+`sendToSessionClients()` does, collects the accept keys whose hash matches, and turns
+the session criterion into those exact keys. It hands every worker the existing
+`page_access_reassess_connections` frame and publishes `reassessConnection` orders
+for those keys in `browser_connections`; the worker half remains the same
+by-connection sweep. A session with no connection on the node announces nothing.
+The keys found on this node also go to every other known node as by-connection
+orders (HIL-1306). For a verification-window notice, the sender checks the exact
+tab and window after the preceding RT writes before each topic publication.
+A pending check wakes on application or revocation. Once published, the
+recipient re-decides from its current data and reports completion through the
+topic. Local notices check authority through the first IPC byte. The one caller is
 `DaemonProtectedModeExecutor::enterVerifying()`, through the
 `ProtectedModeClientNotifier::reassessPagesOfSession()` seam, and it calls AFTER the
 agents are resumed: a page is answered by the agent that serves it, and while the agents

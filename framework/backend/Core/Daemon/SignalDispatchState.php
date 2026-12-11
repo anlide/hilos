@@ -74,6 +74,9 @@ final class SignalDispatchState
     /** @var array<int, SignalDispatch> Guarded work in admission order, including local worker bookkeeping */
     public array $effects = [];
 
+    /** @var array<int, true> Independent ordinary RT pumps allowed to run while the effect head waits for freeze capacity */
+    public array $independentRtEffects = [];
+
     /** @var array<int, CommandSignalCancellation> Finite cancellation debt, ordered by captured input tail */
     public array $commandCancellations = [];
 
@@ -322,7 +325,8 @@ final class SignalDispatchState
                 $failure ??= $disposalFailure;
             }
         }
-        foreach (['peers', 'effects', 'causalEffects', 'effectCohortCounts', 'identities', 'identityDiscoveries', 'agentDiscoveries', 'retired',
+        foreach (['peers', 'effects', 'causalEffects', 'independentRtEffects', 'effectCohortCounts', 'identities',
+            'identityDiscoveries', 'agentDiscoveries', 'retired',
             'suspendedReleases', 'priorInputs', 'lastRetired',
             'commandCancellations', 'abandonedCommands'] as $field) {
             try {

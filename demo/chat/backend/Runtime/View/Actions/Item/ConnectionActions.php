@@ -7,7 +7,6 @@ namespace Demo\Chat\Runtime\View\Actions\Item;
 use Demo\Chat\Constants\ConnectionRuntimeConstants;
 use Demo\Chat\Runtime\State\Item\Connection as StateConnection;
 use Demo\Chat\Runtime\View\Item\Connection as RuntimeConnection;
-use Hilos\Core\Group\GroupMembership;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\TruthSource\RtTruthSourceWriteNotAllowedException;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
@@ -149,16 +148,11 @@ final class ConnectionActions extends HilosConnectionActions
      */
     public function applySessionIdentity(?int $sessionId, ?int $userId, string $token): void
     {
-        $this->ensureCanWrite();
-        $personChanged = $this->state->userId !== $userId;
-        $this->applyDiffWithSync([
+        $this->writeConnectionIdentity([
             StateConnection::sessionId => $sessionId,
             StateConnection::sessionToken => $token,
             StateConnection::userId => $userId,
-        ]);
-        if ($personChanged) {
-            GroupMembership::leaveAll($this->state->acceptKey);
-        }
+        ], $this->state->userId !== $userId);
     }
 
     /**

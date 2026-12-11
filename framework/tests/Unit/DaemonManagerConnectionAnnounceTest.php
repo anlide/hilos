@@ -252,7 +252,7 @@ final class DaemonManagerConnectionAnnounceTestMesh implements ClientMesh
     /**
      * @param list<string> $acceptKeys Connections leaving every group
      */
-    public function broadcastGroupLeaveAll(array $acceptKeys): void
+    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void
     {
     }
 

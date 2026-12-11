@@ -8,20 +8,22 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
@@ -34,6 +36,7 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\WorkerDTO;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -87,15 +90,13 @@ final class PeerClientFramesTest extends TestCase
 
     public function testASnapshotRejectsAMissingKeyList(): void
     {
+        $data = (new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])))->toArray();
+        unset($data[PeerTopicSnapshotDTO::FIELD_PICTURE][ConnectionsPicture::FIELD_ACCEPT_KEYS]);
+
         $this->expectException(PeerTransportException::class);
         $this->expectExceptionMessage("Peer connections picture is missing the 'acceptKeys' list");
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerTopicSnapshotDTO::MESSAGE_TYPE,
-            PeerTopicSnapshotDTO::FIELD_TOPIC => PeerTopicName::BrowserConnections->value,
-            PeerTopicSnapshotDTO::FIELD_VERSION => 1,
-            PeerTopicSnapshotDTO::FIELD_PICTURE => [],
-        ]));
+        PeerDTO::fromWire(json_encode($data, JSON_THROW_ON_ERROR));
     }
 
     public function testASnapshotRejectsABlankAcceptKey(): void
@@ -117,6 +118,85 @@ final class PeerClientFramesTest extends TestCase
         self::assertSame(PeerTopicName::BrowserConnections, $parsed->topic);
         self::assertSame(2, $parsed->version);
         self::assertEquals(new ConnectionsChange(['ak-2'], ['ak-1']), $parsed->change);
+    }
+
+    public function testConnectionsRecordsRoundTripInBothTopicBodies(): void
+    {
+        $topic = PeerTopicName::BrowserConnections;
+        $orders = [
+            new ConnectionsOrder(1, 'recipient', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'tab-a'),
+            new ConnectionsOrder(2, 'recipient', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'tab-b', throughMembershipGeneration: 3),
+            new ConnectionsOrder(3, 'recipient', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'tab-c'),
+            new ConnectionsOrder(4, 'recipient', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 7),
+        ];
+        $applied = new ConnectionsApplied('origin', 'start-a', 8);
+        $removed = new ConnectionsApplied('origin', 'previous-start', 8);
+        $snapshot = new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture(['open'], array_reverse($orders), [$applied]));
+        $change = new PeerTopicChangeDTO($topic, 2, new ConnectionsChange(['new'], ['open'], $orders, [9], [$applied], [$removed]));
+        $orderFields = ['to' => 'recipient', 'toStart' => 'start-b'];
+        $orderList = [
+            ['id' => 1] + $orderFields + ['kind' => 'close', 'acceptKey' => 'tab-a'],
+            ['id' => 2] + $orderFields + ['kind' => 'leaveGroups', 'acceptKey' => 'tab-b', 'throughMembershipGeneration' => 3],
+            ['id' => 3] + $orderFields + ['kind' => 'reassessConnection', 'acceptKey' => 'tab-c'],
+            ['id' => 4] + $orderFields + ['kind' => 'reassessUser', 'userId' => 7],
+        ];
+        $appliedFields = ['originNodeId' => 'origin', 'originStart' => 'start-a', 'id' => 8];
+        self::assertSame(
+            ['acceptKeys' => ['open'], 'orders' => $orderList, 'applied' => [$appliedFields]],
+            json_decode($snapshot->toJson(), true, flags: JSON_THROW_ON_ERROR)[PeerTopicSnapshotDTO::FIELD_PICTURE],
+        );
+        self::assertSame(
+            [
+                'opened' => ['new'], 'closed' => ['open'], 'putOrders' => $orderList, 'removeOrders' => [9], 'putApplied' => [$appliedFields],
+                'removeApplied' => [['originNodeId' => 'origin', 'originStart' => 'previous-start', 'id' => 8]],
+            ],
+            json_decode($change->toJson(), true, flags: JSON_THROW_ON_ERROR)[PeerTopicChangeDTO::FIELD_CHANGE],
+        );
+        self::assertEquals($snapshot, PeerDTO::fromWire($snapshot->toJson()));
+        self::assertEquals($change, PeerDTO::fromWire($change->toJson()));
+    }
+
+    /**
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Complete frame before a list is omitted
+     * @param string $body Envelope key for the body
+     * @param string $missing List omitted by the producer
+     */
+    #[DataProvider('connectionsLists')]
+    public function testConnectionsRecordsRequireTheWholeSetOfLists(
+        PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $body, string $missing,
+    ): void {
+        $data = $frame->toArray();
+        unset($data[$body][$missing]);
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage($missing);
+
+        PeerDTO::fromWire(json_encode($data, JSON_THROW_ON_ERROR));
+    }
+
+    /** @return iterable<string, array{PeerTopicSnapshotDTO|PeerTopicChangeDTO, string, string}> Required new lists */
+    public static function connectionsLists(): iterable
+    {
+        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([]));
+        yield 'orders' => [$snapshot, PeerTopicSnapshotDTO::FIELD_PICTURE, ConnectionsPicture::FIELD_ORDERS];
+        yield 'applied' => [$snapshot, PeerTopicSnapshotDTO::FIELD_PICTURE, ConnectionsPicture::FIELD_APPLIED];
+        $change = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['open'], []));
+        yield 'orders added' => [$change, PeerTopicChangeDTO::FIELD_CHANGE, ConnectionsChange::FIELD_PUT_ORDERS];
+        yield 'orders removed' => [$change, PeerTopicChangeDTO::FIELD_CHANGE, ConnectionsChange::FIELD_REMOVE_ORDERS];
+        yield 'applied added' => [$change, PeerTopicChangeDTO::FIELD_CHANGE, ConnectionsChange::FIELD_PUT_APPLIED];
+        yield 'applied removed' => [$change, PeerTopicChangeDTO::FIELD_CHANGE, ConnectionsChange::FIELD_REMOVE_APPLIED];
+    }
+
+    public function testEmptyAppliedListMustUseAJsonArray(): void
+    {
+        $frame = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([]));
+        $data = $frame->toArray();
+        $data[PeerTopicSnapshotDTO::FIELD_PICTURE][ConnectionsPicture::FIELD_APPLIED] = (object) [];
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage('applied');
+
+        PeerDTO::fromWire(json_encode($data, JSON_THROW_ON_ERROR));
     }
 
     public function testAChangeCarriesAnEmptySideAsAnEmptyList(): void
@@ -320,105 +400,99 @@ final class PeerClientFramesTest extends TestCase
         ]));
     }
 
-    public function testAConnectionDropRoundTripsThroughTheWire(): void
-    {
-        $frame = new PeerConnectionDropDTO('node-A', ['ak-1', 'ak-2']);
-
-        $parsed = PeerDTO::fromWire($frame->toJson());
-
-        $this->assertInstanceOf(PeerConnectionDropDTO::class, $parsed);
-        $this->assertSame('node-A', $parsed->originNodeId);
-        $this->assertSame(['ak-1', 'ak-2'], $parsed->acceptKeys);
-    }
-
-    public function testAConnectionDropRejectsAMissingOriginNodeId(): void
+    /**
+     * @param array<string, mixed> $legacyFrame Complete frame from the former browser connection wire
+     */
+    #[DataProvider('retiredConnectionFrames')]
+    public function testARetiredConnectionFrameHasAnUnknownType(array $legacyFrame): void
     {
         $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage("Unknown peer frame type: '" . $legacyFrame[PeerDTO::TYPE] . "'");
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionDropDTO::MESSAGE_TYPE,
-            PeerConnectionDropDTO::FIELD_ACCEPT_KEYS => ['ak-1'],
-        ]));
+        PeerDTO::fromWire(json_encode($legacyFrame, JSON_THROW_ON_ERROR));
     }
 
-    public function testAConnectionDropRejectsAnEmptyKeyList(): void
+    /** @return iterable<string, array{array<string, mixed>}> Former connection messages with their original fields */
+    public static function retiredConnectionFrames(): iterable
     {
-        $this->expectException(PeerTransportException::class);
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionDropDTO::MESSAGE_TYPE,
-            PeerConnectionDropDTO::FIELD_ORIGIN_NODE_ID => 'node-A',
-            PeerConnectionDropDTO::FIELD_ACCEPT_KEYS => [],
-        ]));
-    }
-
-    public function testAConnectionDropRejectsANonStringKey(): void
-    {
-        $this->expectException(PeerTransportException::class);
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerConnectionDropDTO::MESSAGE_TYPE,
-            PeerConnectionDropDTO::FIELD_ORIGIN_NODE_ID => 'node-A',
-            PeerConnectionDropDTO::FIELD_ACCEPT_KEYS => ['ak-1', 3],
-        ]));
-    }
-
-    public function testAPageAccessReassessRoundTripsWithItsSignal(): void
-    {
+        $numbered = [PeerSessionWire::FIELD_SEQUENCE => 1, PeerSessionWire::FIELD_ACKNOWLEDGED => 0];
+        yield 'connection drop' => [$numbered + [PeerDTO::TYPE => 'peer_connection_drop', 'originNodeId' => 'node-A', 'acceptKeys' => ['ak-1']]];
+        yield 'group leave all' => [$numbered + [PeerDTO::TYPE => 'peer_group_leave_all', 'originNodeId' => 'node-A', 'acceptKeys' => ['ak-1']]];
         $signal = new SignalDTO(
             new SignalSource(SignalSource::WORKER),
             new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
             new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_USER),
             new PageAccessReassessUserSignalData(41),
         );
-
-        $parsed = PeerDTO::fromWire((new PeerPageAccessReassessDTO('node-A', $signal))->toJson());
-
-        $this->assertInstanceOf(PeerPageAccessReassessDTO::class, $parsed);
-        $this->assertSame('node-A', $parsed->originNodeId);
-        $this->assertSame(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER, $parsed->signal->signalType->getType());
-        $this->assertInstanceOf(PageAccessReassessUserSignalData::class, $parsed->signal->data);
-        $this->assertSame(41, $parsed->signal->data->userId);
+        yield 'page access reassessment' => [$numbered + [
+            PeerDTO::TYPE => 'peer_page_access_reassess',
+            'originNodeId' => 'node-A',
+            'signal' => $signal->toArray(),
+            PeerSessionWire::FIELD_AFTER => 0,
+        ]];
     }
 
-    public function testAPageAccessReassessRejectsAMissingInnerSignal(): void
+    /**
+     * @param ConnectionsOrder $order Complete order before a field is omitted or replaced
+     * @param string $field Order field serialized incorrectly
+     * @param mixed $value Replacement value, or null to omit the field
+     * @param string $message Error reported for the malformed order
+     */
+    #[DataProvider('incompleteConnectionOrders')]
+    public function testConnectionOrdersRequireTheFieldsForTheirKind(ConnectionsOrder $order, string $field, mixed $value, string $message): void
     {
-        $this->expectException(PeerTransportException::class);
+        $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([], [$order]));
+        $change = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [], putOrders: [$order]));
+        $orderData = $order->toArray();
+        if ($value === null) {
+            unset($orderData[$field]);
+        } else {
+            $orderData[$field] = $value;
+        }
+        $bodies = [
+            [PeerTopicSnapshotDTO::FIELD_PICTURE, ConnectionsPicture::FIELD_ORDERS, $snapshot],
+            [PeerTopicChangeDTO::FIELD_CHANGE, ConnectionsChange::FIELD_PUT_ORDERS, $change],
+        ];
 
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerPageAccessReassessDTO::MESSAGE_TYPE,
-            PeerPageAccessReassessDTO::FIELD_ORIGIN_NODE_ID => 'node-A',
-        ]));
+        foreach ($bodies as [$body, $orders, $frame]) {
+            $data = $frame->toArray();
+            $data[$body][$orders] = [$orderData];
+            try {
+                PeerDTO::fromWire(json_encode($data, JSON_THROW_ON_ERROR));
+                self::fail("A malformed order was accepted in {$frame->getType()}");
+            } catch (PeerTransportException $failure) {
+                self::assertStringContainsString($message, $failure->getMessage());
+            }
+        }
     }
 
-    public function testAGroupLeaveAllRoundTripsThroughTheWire(): void
+    /** @return iterable<string, array{ConnectionsOrder, string, mixed, string}> Errors in order arguments */
+    public static function incompleteConnectionOrders(): iterable
     {
-        $parsed = PeerDTO::fromWire((new PeerGroupLeaveAllDTO('node-A', ['ak-1', 'ak-2']))->toJson());
+        $close = new ConnectionsOrder(1, 'node-B', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'ak-1');
+        $leave = new ConnectionsOrder(2, 'node-B', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'ak-2', throughMembershipGeneration: 3);
+        $user = new ConnectionsOrder(3, 'node-B', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 41);
+        $connection = new ConnectionsOrder(4, 'node-B', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'ak-3');
 
-        $this->assertInstanceOf(PeerGroupLeaveAllDTO::class, $parsed);
-        $this->assertSame('node-A', $parsed->originNodeId);
-        $this->assertSame(['ak-1', 'ak-2'], $parsed->acceptKeys);
+        yield 'close without recipient' => [$close, ConnectionsOrder::FIELD_TO, null, ConnectionsOrder::FIELD_TO];
+        yield 'close without a key' => [$close, ConnectionsOrder::FIELD_ACCEPT_KEY, null, ConnectionsOrder::FIELD_ACCEPT_KEY];
+        yield 'close with a numeric key' => [$close, ConnectionsOrder::FIELD_ACCEPT_KEY, 3, ConnectionsOrder::FIELD_ACCEPT_KEY];
+        yield 'leave without a key' => [$leave, ConnectionsOrder::FIELD_ACCEPT_KEY, null, ConnectionsOrder::FIELD_ACCEPT_KEY];
+        yield 'leave without a recipient start' => [$leave, ConnectionsOrder::FIELD_TO_START, null, ConnectionsOrder::FIELD_TO_START];
+        yield 'leave without a cutoff' => [
+            $leave, ConnectionsOrder::FIELD_THROUGH_MEMBERSHIP_GENERATION, null, ConnectionsOrder::FIELD_THROUGH_MEMBERSHIP_GENERATION,
+        ];
+        yield 'reassess without a user' => [$user, ConnectionsOrder::FIELD_USER_ID, null, ConnectionsOrder::FIELD_USER_ID];
+        yield 'reassess without a key' => [$connection, ConnectionsOrder::FIELD_ACCEPT_KEY, null, ConnectionsOrder::FIELD_ACCEPT_KEY];
     }
 
-    public function testAGroupLeaveAllRejectsAnEmptyKeyList(): void
+    public function testTheWorkerJoinCarriesTheAdmittedGeneration(): void
     {
-        $this->expectException(PeerTransportException::class);
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerGroupLeaveAllDTO::MESSAGE_TYPE,
-            PeerGroupLeaveAllDTO::FIELD_ORIGIN_NODE_ID => 'node-A',
-            PeerGroupLeaveAllDTO::FIELD_ACCEPT_KEYS => [],
-        ]));
-    }
-
-    public function testAGroupLeaveAllRejectsAMissingOriginNodeId(): void
-    {
-        $this->expectException(PeerTransportException::class);
-
-        PeerDTO::fromWire(json_encode([
-            PeerDTO::TYPE => PeerGroupLeaveAllDTO::MESSAGE_TYPE,
-            PeerGroupLeaveAllDTO::FIELD_ACCEPT_KEYS => ['ak-1'],
-        ]));
+        $frame = new WorkerGroupJoinDTO(new GroupJoinSignalData('fixture-group', 'ak-1', ['sort' => 'name'], 5));
+        $parsed = WorkerDTO::factoryWorkerDTO($frame->toJson());
+        self::assertInstanceOf(WorkerGroupJoinDTO::class, $parsed);
+        self::assertEquals($frame->data, $parsed->data);
+        self::assertSame(5, $parsed->data->membershipGeneration);
     }
 
     /**
@@ -428,14 +502,17 @@ final class PeerClientFramesTest extends TestCase
     public function testAWorkerGroupLeaveAllRoundTripsThroughTheWorkerLink(): void
     {
         $parsed = WorkerDTO::factoryWorkerDTO(
-            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], exceptWorkerIndex: 2)))->toJson(),
+            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], exceptWorkerIndex: 2, throughMembershipGeneration: 3)))->toJson(),
         );
 
         $this->assertInstanceOf(WorkerGroupLeaveAllDTO::class, $parsed);
         $this->assertSame(['ak-1'], $parsed->data->acceptKeys);
         $this->assertSame(2, $parsed->data->exceptWorkerIndex);
+        $this->assertSame(3, $parsed->data->throughMembershipGeneration);
 
-        $bare = WorkerDTO::factoryWorkerDTO((new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'])))->toJson());
+        $bare = WorkerDTO::factoryWorkerDTO(
+            (new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(['ak-1'], throughMembershipGeneration: 0)))->toJson(),
+        );
         $this->assertInstanceOf(WorkerGroupLeaveAllDTO::class, $bare);
         $this->assertNull($bare->data->exceptWorkerIndex);
     }

@@ -1161,7 +1161,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
                 // Another worker's connection changed person, or another node's (HIL-1284): this
                 // mirror drops every group of it, as the master's registry already has.
                 foreach ($data->data->acceptKeys as $acceptKey) {
-                    Hilos::$sr?->unsubscribeFromAllGroups($acceptKey);
+                    Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $data->data->throughMembershipGeneration);
                 }
                 break;
 
@@ -6722,7 +6722,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // not decide a join itself - it knows neither the identity behind the socket nor the
             // full name that identity builds (HIL-721).
             if ($signalType === SignalTypeConstants::GROUP_JOIN) {
-                if ($signal->data instanceof GroupJoinSignalData) {
+                if ($signal->data instanceof GroupJoinSignalData && $signal->data->membershipGeneration !== null) {
                     $this->sendToDaemon(new WorkerGroupJoinDTO($signal->data));
                 } else {
                     Logger::error('dispatchQueuedSignalsToDaemon - group join carries invalid data: ' . get_class($signal->data));

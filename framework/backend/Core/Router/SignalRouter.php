@@ -40,6 +40,7 @@ use Hilos\Core\Agent\Exception\InvalidCommandPayloadException;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Group\GroupNameMatch;
 use Hilos\Core\Daemon\DaemonManager;
@@ -79,6 +80,8 @@ use Hilos\Hilos;
 use Hilos\Mail\HilosMailer;
 use Hilos\Moderation\DTO\ModerationVerdictSignalData;
 use Hilos\Moderation\ModerationKind;
+use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
+use Hilos\Runtime\Exception\Rt\RtCollectionNotReadableException;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
@@ -188,6 +191,9 @@ class SignalRouter
 
     /** @var string Separates the parts of a destination dedupe key; never appears inside a part */
     private const string DESTINATION_KEY_SEPARATOR = '|';
+
+    /** The membership admitted by the immediately preceding local group subscription. */
+    private ?GroupJoinSignalData $admittedGroupJoin = null;
 
     /** @var SplQueue<SignalDTO|LocalClientSignalBatch> Original FIFO; local batches occupy one finite obligation */
     private SplQueue $queuedSignals;
@@ -568,6 +574,15 @@ class SignalRouter
         SignalNameInterface $signalName,
         SignalDataInterface $signalData,
     ): void {
+        $admittedJoin = $this->admittedGroupJoin;
+        $this->admittedGroupJoin = null;
+        if ($signalData instanceof GroupJoinSignalData && $signalData->membershipGeneration === null) {
+            if ($admittedJoin === null || $admittedJoin->acceptKey !== $signalData->acceptKey
+                || $admittedJoin->group !== $signalData->group || $admittedJoin->params !== $signalData->params) {
+                return;
+            }
+            $signalData = $admittedJoin;
+        }
         $incoming = $this->incomingWorkerSignal;
         $received = $incoming !== null && $incoming->data === $signalData && $incoming->signalName === $signalName
             && $incoming->signalSource === $signalSource && $incoming->signalType === $signalType;
@@ -1926,14 +1941,35 @@ class SignalRouter
     }
 
     /**
-     * Subscribe user to group.
+     * Records an admitted group at the generation of its connection row.
      *
      * @param string $group Group identifier
      * @param WebSocketGroupSubscribeSignalDTO $data Subscribe signal (acceptKey, params)
+     * @param ?int $membershipGeneration Generation already captured at a worker, or null on local admission
      */
-    public function subscribeToGroup(string $group, WebSocketGroupSubscribeSignalDTO $data): void
-    {
-        $this->subscriptions->subscribeToGroup($data->acceptKey, $group, $data->params);
+    public function subscribeToGroup(
+        string $group, WebSocketGroupSubscribeSignalDTO $data, ?int $membershipGeneration = null,
+    ): void {
+        if ($membershipGeneration !== null) {
+            $this->subscriptions->subscribeToGroup($data->acceptKey, $group, $data->params, $membershipGeneration);
+            return;
+        }
+
+        $this->admittedGroupJoin = null;
+        try {
+            $connection = Hilos::$rt?->connectionsRegistry()[$data->acceptKey] ?? null;
+        } catch (RtCollectionNotReadableException | RtActionsStateCollectionNullException $failure) {
+            Logger::warning('Group membership admission could not read the connection registry: ' . $failure->getMessage());
+            return;
+        }
+        if ($connection === null) {
+            return;
+        }
+        $generation = $connection->membershipGeneration;
+        $this->subscriptions->subscribeToGroup($data->acceptKey, $group, $data->params, $generation);
+        if ($this->subscriptions->groupMembershipGeneration($data->acceptKey, $group) === $generation) {
+            $this->admittedGroupJoin = new GroupJoinSignalData($group, $data->acceptKey, $data->params, $generation);
+        }
     }
 
     /**
@@ -2036,10 +2072,11 @@ class SignalRouter
      * the `group_leave_all` frame.
      *
      * @param string $acceptKey Client accept key
+     * @param ?int $throughMembershipGeneration Largest generation to remove, or null for connection cleanup
      */
-    public function unsubscribeFromAllGroups(string $acceptKey): void
+    public function unsubscribeFromAllGroups(string $acceptKey, ?int $throughMembershipGeneration = null): void
     {
-        $this->subscriptions->unsubscribeFromAllGroups($acceptKey);
+        $this->subscriptions->unsubscribeFromAllGroups($acceptKey, $throughMembershipGeneration);
     }
 
     /**

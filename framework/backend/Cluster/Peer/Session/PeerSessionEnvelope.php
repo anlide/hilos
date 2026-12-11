@@ -12,23 +12,23 @@ final class PeerSessionEnvelope
     /**
      * @param ?int $sequence Payload position in the sender's session, null for a standalone acknowledgment
      * @param int $acknowledged Last position the sender has received from its peer
-     * @param ?string $payload Bytes carried at this position, null for a standalone acknowledgment
+     * @param string|PeerMarkedPayload|null $payload Bytes carried at this position, null for a standalone acknowledgment
      */
     private function __construct(
         public readonly ?int $sequence,
         public readonly int $acknowledged,
-        public readonly ?string $payload,
+        public readonly string|PeerMarkedPayload|null $payload,
     ) {
     }
 
     /**
      * @param int $sequence Payload position, starting at one
      * @param int $acknowledged Last received position, zero before the first receipt
-     * @param string $payload Bytes for the receiving session's owner
+     * @param string|PeerMarkedPayload $payload Original payload held by the session
      * @return self Numbered payload with the sender's current acknowledgment
      * @throws InvalidArgumentException If either position is outside its range
      */
-    public static function numbered(int $sequence, int $acknowledged, string $payload): self
+    public static function numbered(int $sequence, int $acknowledged, string|PeerMarkedPayload $payload): self
     {
         if ($sequence < 1 || $acknowledged < 0) {
             throw new InvalidArgumentException("Invalid peer session positions (sequence {$sequence}, acknowledged {$acknowledged})");

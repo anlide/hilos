@@ -64,8 +64,49 @@ final class MembershipTopic
     public function recordFirstHand(PeerNodeSession $source, PeerNodeEntry $entry): void
     {
         if ($entry->nodeId === $source->nodeId && ($this->isCurrent)($source)) {
-            $this->publishNode($entry);
+            $this->publishNode($entry->withStart($source->remoteStart));
         }
+    }
+
+    /**
+     * @param string $nodeId Node whose start is needed
+     * @return ?string Last start authenticated locally for this node
+     */
+    public function directStart(string $nodeId): ?string
+    {
+        return ($this->firstHand[$nodeId] ?? null)?->start;
+    }
+
+    /**
+     * @param string $nodeId Node whose start is needed for an order
+     * @param array<string, PeerNodeSession> $sessions Current generations held by the peer server
+     * @return ?string Witnessed start, absent when there is no evidence or the indirect evidence disagrees
+     */
+    public function observedStart(string $nodeId, array $sessions): ?string
+    {
+        $direct = $this->directStart($nodeId);
+        if ($direct !== null) {
+            return $direct;
+        }
+
+        $observed = null;
+        foreach ($sessions as $owner) {
+            $copy = $this->copies[$owner->nodeId] ?? null;
+            if (!$copy?->isFreshFor($owner) || !($this->isCurrent)($owner) || !$copy->picture instanceof MembershipPicture) {
+                continue;
+            }
+            foreach ($copy->picture->nodes as $entry) {
+                if ($entry->nodeId !== $nodeId || $entry->start === null) {
+                    continue;
+                }
+                if ($observed !== null && $observed !== $entry->start) {
+                    return null;
+                }
+                $observed = $entry->start;
+            }
+        }
+
+        return $observed;
     }
 
     /**
@@ -154,7 +195,8 @@ final class MembershipTopic
     {
         $previous = $this->firstHand[$entry->nodeId] ?? null;
         if ($previous !== null && $previous->name === $entry->name && $previous->role === $entry->role
-            && $previous->capabilities === $entry->capabilities && $previous->address?->toString() === $entry->address?->toString()) {
+            && $previous->capabilities === $entry->capabilities && $previous->address?->toString() === $entry->address?->toString()
+            && $previous->start === $entry->start) {
             return;
         }
         $this->firstHand[$entry->nodeId] = $entry;

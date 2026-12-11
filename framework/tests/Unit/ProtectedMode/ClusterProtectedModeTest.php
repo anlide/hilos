@@ -136,7 +136,9 @@ use ReflectionProperty;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
 use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
+use Hilos\Cluster\Connections\ClusterClientLocation;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeEnableDTO;
@@ -2989,6 +2991,7 @@ final class ClusterProtectedModeTest extends TestCase
     {
         $loop = new EventLoop();
         $peers = $this->protectedModePeerServer();
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation(self::SELF));
         $peer = $this->protectedModePeerLink($peers, 'page-owner', NodeRole::Slave);
         $held = $peer[0]->nodeSession();
         self::assertNotNull($held);
@@ -3020,12 +3023,16 @@ final class ClusterProtectedModeTest extends TestCase
             $position = $held->session->nextPosition();
             $checks = [];
             $wake = true;
-            self::assertSame(FreezeDispatchBudget::BYTES, $peers->freezeTransportBudget()->takeExact(FreezeDispatchBudget::BYTES));
-            $loop->createReadyWork(static function () use ($shared, $loop): void {
+            $budget = $peers->freezeTransportBudget();
+            self::assertSame(FreezeDispatchBudget::BYTES, $budget->takeExact(FreezeDispatchBudget::BYTES));
+            $blockedSteps = $budget->usedSteps();
+            self::assertGreaterThan(0, $budget->availableSteps());
+            $preparationBytes = strlen('page-owner') + strlen($held->remoteStart) + strlen('first');
+            $loop->createReadyWork(static function () use ($shared, $loop, $preparationBytes, $peerRt, $pump): void {
                 $peer = $shared->peer($loop);
-                while ($peer->availableSteps() > 2) {
-                    $peer->takeExact();
-                }
+                $peer->takeExact($peer->availableBytes() - $preparationBytes);
+                $pump($peerRt);
+                self::assertSame(0, $peer->availableBytes());
                 $worker = $shared->worker($loop);
                 while ($worker->availableSteps() > 2) {
                     $worker->takeExact();
@@ -3058,6 +3065,7 @@ final class ClusterProtectedModeTest extends TestCase
             });
             $pump($workerRt);
             $pump($peerRt);
+            self::assertSame($blockedSteps, $budget->usedSteps());
             self::assertSame([], $checks);
             self::assertSame([], $ordinary);
             self::assertSame($position, $held->session->nextPosition());
@@ -3065,6 +3073,8 @@ final class ClusterProtectedModeTest extends TestCase
             self::assertSame([], $this->peerReassessedKeys($this->protectedModePeerFrames($peer)));
 
             $loop->tick();
+            self::assertSame(0, $peers->freezeTransportBudget()->availableBytes());
+            self::assertSame($position, $held->session->nextPosition());
             self::assertGreaterThan(0, count($checks));
             self::assertLessThan(8, count($checks));
             self::assertSame([], $ordinary);
@@ -3107,6 +3117,7 @@ final class ClusterProtectedModeTest extends TestCase
         try {
             $this->withWindowDelivery(function (ClusterWindowDelivery $delivery) use ($worker, $workerWire, $transition, $send): void {
                 $peers = $this->protectedModePeerServer();
+                Hilos::$cluster->registerClientConnections(new ClusterClientLocation(self::SELF));
                 $delivery->manager->registerServer($peers);
                 $peers->setRtSyncStreamWake(static function (): void {});
                 $readyPeer = $this->protectedModePeerLink($peers, 'page-owner', NodeRole::Slave);
@@ -3153,7 +3164,6 @@ final class ClusterProtectedModeTest extends TestCase
                 $earlier = new RtSyncCreatedSignalData('streamRows', 'row-1', ['owner' => null]);
                 $workerRt->send($earlier);
                 $peerRt->send($earlier, self::SELF);
-                $position = $session->session->nextPosition();
                 $tab = $delivery->connect('verifier');
                 $admissions[] = 'verifier';
                 $admitted = $this->target($freeze, $phase, $direct, true, new FreezeWindow(['code'], $admissions, $circle));
@@ -3173,9 +3183,9 @@ final class ClusterProtectedModeTest extends TestCase
                 $delivery->dispatch();
                 self::assertCount(1, $tab->prepared);
                 self::assertSame([$tab->acceptKey], $delivery->reassessed);
-                self::assertSame([$tab->acceptKey], $this->peerReassessedKeys($this->protectedModePeerFrames($readyPeer)));
-                self::assertSame([], $this->peerReassessedKeys($this->protectedModePeerFrames($waitingPeer)));
-                self::assertSame($position, $session->session->nextPosition());
+                self::assertSame([$tab->acceptKey], $this->peerReassessedKeys($this->protectedModePeerFrames($readyPeer), 'page-owner'));
+                self::assertSame([], $this->peerReassessedKeys($this->protectedModePeerFrames($waitingPeer), 'waiting-page-owner'));
+                $position = $session->session->nextPosition();
                 self::assertTrue($session->hasUnsentTurns());
                 self::assertSame([], $this->workerReassessedKeys($worker, $workerWire));
 
@@ -3263,14 +3273,14 @@ final class ClusterProtectedModeTest extends TestCase
                     [
                         'worker' => $this->workerReassessedKeys($worker, $workerWire),
                         'peer' => $transition === 'transports ended' ? []
-                            : $this->peerReassessedKeys($this->protectedModePeerFrames($waitingPeer)),
+                            : $this->peerReassessedKeys($this->protectedModePeerFrames($waitingPeer), 'waiting-page-owner'),
                     ],
                 );
                 self::assertSame($position + count($expected), $session->session->nextPosition());
                 if ($transition !== 'transports ended') {
                     self::assertFalse($session->hasUnsentTurns());
                 }
-                self::assertSame([], $this->peerReassessedKeys($this->protectedModePeerFrames($readyPeer)));
+                self::assertSame([], $this->peerReassessedKeys($this->protectedModePeerFrames($readyPeer), 'page-owner'));
                 self::assertSame([$tab->acceptKey], $delivery->reassessed);
                 self::assertCount(1, $tab->prepared);
             }, $worker);
@@ -3315,14 +3325,19 @@ final class ClusterProtectedModeTest extends TestCase
 
     /**
      * @param list<PeerDTO> $frames Numbered frames that crossed the real peer link
-     * @return list<string> Exact tab addresses reassessed on this link
+     * @param string $recipient Address of the orders to observe
+     * @return list<string> Exact tab addresses in those orders
      */
-    private function peerReassessedKeys(array $frames): array
+    private function peerReassessedKeys(array $frames, string $recipient = 'page-owner'): array
     {
         $keys = [];
         foreach ($frames as $frame) {
-            if ($frame instanceof PeerPageAccessReassessDTO && $frame->signal->data instanceof PageAccessReassessConnectionsSignalData) {
-                array_push($keys, ...$frame->signal->data->acceptKeys);
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                foreach ($frame->change->putOrders as $order) {
+                    if ($order->to === $recipient && $order->kind === ConnectionsOrderKind::ReassessConnection) {
+                        $keys[] = $order->acceptKey;
+                    }
+                }
             }
         }
         return $keys;

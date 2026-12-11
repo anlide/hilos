@@ -6,6 +6,7 @@ namespace Demo\Chat\Tests\Integration;
 
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
+use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
@@ -24,6 +25,8 @@ use Hilos\I18n\LocaleTemplates;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\FixtureCleanup;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 
 /** Exercises the group join and committed catalog changes through the serving library. */
 final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
@@ -52,7 +55,10 @@ final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
     protected function tearDown(): void
     {
         try {
-            $this->clearFixtures();
+            FixtureCleanup::run(
+                static fn () => Hilos::$rt->connections[self::GUEST]?->actions->unregister(),
+                $this->clearFixtures(...),
+            );
         } finally {
             $this->agent->onStop();
             TruthSourceRegistry::unregisterAgent($this->agent->getId());
@@ -101,6 +107,8 @@ final class I18nAvailableLanguagesGroupTest extends IntegrationTestCase
             $names->createManual($gb, $english, null, '');
         });
 
+        RtTruthSourceRegistry::register(ChatRtContext::connections, TruthSourceKeys::all(), self::INTEGRATION_WRITER);
+        Hilos::$rt->connections->actions->register(self::GUEST, userId: null);
         $this->underAgent($this->agent, function (): void {
             new GroupSubscriptionDispatcher($this->agent)->dispatchSubscribe(
                 new WebSocketGroupSubscribeSignalDTO(self::GUEST, self::GROUP),

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster\Peer;
 
+use Hilos\Cluster\Peer\Session\PeerMarkedPayload;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
@@ -68,16 +69,23 @@ final class PeerSessionRange
             }
             $this->begin($next);
         }
+        $payload = $this->frame->payload;
         $headerSize = strlen($this->prefix);
-        $size = $headerSize + strlen($this->frame->payload);
+        $size = $headerSize + PeerMarkedPayload::length($payload);
         $length = min($size - $this->offset, $limit);
-        $header = substr($this->prefix, $this->offset, $length);
-        $bodyOffset = 1 + max(0, $this->offset - $headerSize);
-        $bytes = $header . substr($this->frame->payload, $bodyOffset, $length - strlen($header));
+        if ($payload instanceof PeerMarkedPayload) {
+            $bytes = $payload->wireSlice($this->prefix, $this->offset, $length);
+        } else {
+            $header = substr($this->prefix, $this->offset, $length);
+            $bodyOffset = 1 + max(0, $this->offset - $headerSize);
+            $bytes = $header . substr($payload, $bodyOffset, $length - strlen($header));
+            if ($this->offset + $length === $size) {
+                $bytes .= "\n";
+            }
+        }
         $this->offset += $length;
         $this->remainingBytes -= $length;
         if ($this->offset === $size) {
-            $bytes .= "\n";
             $this->materializedThrough = $this->frame->sequence;
             if ($this->frame->sequence === $this->through) {
                 $this->skippedBytes = $this->remainingBytes;

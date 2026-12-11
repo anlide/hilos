@@ -6,14 +6,15 @@ namespace Hilos\Tests\Unit;
 
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Group\AbstractGroup;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
 use Hilos\Core\Group\DTO\GroupSubscriptionErrorSignalData;
 use Hilos\Core\Group\GroupErrorCode;
 use Hilos\Core\Group\GroupSubscriptionDispatcher;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Router\Destination\AgentDestination;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Database\Context\HilosDbContext;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -21,11 +22,14 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\TruthSource\TruthSourceKeys;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketGroupUpdateSubscriptionSignalDTO;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -33,10 +37,19 @@ use PHPUnit\Framework\TestCase;
  */
 final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
 {
+    private const string CONNECTION_OWNER = self::class;
+
+    private ?SignalRouter $previousRouter = null;
+
+    protected function setUp(): void
+    {
+        $this->previousRouter = Hilos::$sr;
+    }
+
     protected function tearDown(): void
     {
-        // One test installs a router on the facade; the global has to leave with it.
-        Hilos::$sr = null;
+        // Tests install a router on the facade; restore the previous global.
+        Hilos::$sr = $this->previousRouter;
 
         parent::tearDown();
     }
@@ -184,28 +197,68 @@ final class SignalRouterGroupSubscriptionRoutingTest extends TestCase
         // group a second time (HIL-1079). That refresh stands on this: a join of a group the
         // connection already holds is answered with a fresh frame, not ignored as a duplicate,
         // and the membership is written over by name rather than added twice.
-        Hilos::$sr = new SignalRouterGroupTopologyTestRouter();
-        $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
-        $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterAdmittingTestGroup::GROUP);
+        $previousRt = Hilos::$rt;
+        $previousAgentId = ExecutionContext::currentAgentId();
 
-        $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
-        $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
+        try {
+            Hilos::$rt = new BindUserGroupsRtContext();
+            Hilos::$rt->configure();
+            RtTruthSourceRegistry::register(
+                BindUserGroupsRtContext::connections,
+                TruthSourceKeys::all(),
+                self::CONNECTION_OWNER,
+            );
 
-        $answers = [];
-        while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
-            $name = $queued->signalName->getName();
-            self::assertNotSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $name);
-            if ($name === SignalTypeConstants::GROUP_RESPONSE) {
-                self::assertInstanceOf(WebSocketSignalData::class, $queued->data);
-                $answers[] = $queued->data->targetAcceptKey;
+            // Keep the connection registration's RT-sync messages off the join router.
+            Hilos::$sr = new SignalRouterGroupTopologyTestRouter();
+            ExecutionContext::setCurrentAgentId(self::CONNECTION_OWNER);
+            try {
+                $connection = Hilos::$rt->connectionsRegistry()->actions->register('accept-key', null);
+            } finally {
+                ExecutionContext::setCurrentAgentId($previousAgentId);
             }
-        }
+            $initialMembershipGeneration = $connection->membershipGeneration;
 
-        self::assertSame(['accept-key', 'accept-key'], $answers);
-        self::assertSame(
-            SignalRouterAdmittingTestGroup::GROUP,
-            Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterAdmittingTestGroup::GROUP),
-        );
+            Hilos::$sr = new SignalRouterGroupTopologyTestRouter();
+            $dispatcher = new GroupSubscriptionDispatcher(new SignalRouterGroupTestAgent());
+            $join = new WebSocketGroupSubscribeSignalDTO('accept-key', SignalRouterAdmittingTestGroup::GROUP);
+
+            $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
+            $dispatcher->dispatchSubscribe($join, SignalRouterAdmittingTestGroup::GROUP);
+
+            $answers = [];
+            $joinGenerations = [];
+            while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $name = $queued->signalName->getName();
+                self::assertNotSame(SignalConstants::SUBSCRIPTION_GROUP_ERROR, $name);
+                if ($name === SignalTypeConstants::GROUP_RESPONSE) {
+                    self::assertInstanceOf(WebSocketSignalData::class, $queued->data);
+                    $answers[] = $queued->data->targetAcceptKey;
+                }
+                if ($name === SignalTypeConstants::GROUP_JOIN) {
+                    self::assertInstanceOf(GroupJoinSignalData::class, $queued->data);
+                    $joinGenerations[] = $queued->data->membershipGeneration;
+                }
+            }
+
+            self::assertSame(['accept-key', 'accept-key'], $answers);
+            self::assertSame(
+                [$initialMembershipGeneration, $initialMembershipGeneration],
+                $joinGenerations,
+            );
+            self::assertSame(
+                SignalRouterAdmittingTestGroup::GROUP,
+                Hilos::$sr->groupSubscriptionName('accept-key', SignalRouterAdmittingTestGroup::GROUP),
+            );
+        } finally {
+            RtTruthSourceRegistry::unregister(
+                BindUserGroupsRtContext::connections,
+                self::CONNECTION_OWNER,
+            );
+            ExecutionContext::setCurrentAgentId($previousAgentId);
+            Hilos::$rt = $previousRt;
+            Hilos::$sr = $this->previousRouter;
+        }
     }
 
     /**

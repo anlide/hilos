@@ -123,6 +123,7 @@ final class PeerMembershipTopicTest extends TestCase
             self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
             self::assertSame(1, $frames[0]->version);
             self::assertSame([$owner], array_column($frames[0]->picture->nodes, 'nodeId'));
+            self::assertSame($this->session($receiver, $owner)->remoteStart, $frames[0]->picture->nodes[0]->start);
             self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[1]);
             self::assertSame(PeerTopicName::Freeze, $frames[1]->topic);
             self::assertSame(1, $frames[1]->version);
@@ -130,6 +131,7 @@ final class PeerMembershipTopicTest extends TestCase
             self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
             self::assertSame(2, $frames[2]->version);
             self::assertSame($receiver, $frames[2]->change->value->nodeId);
+            self::assertSame($this->session($owner, $receiver)->remoteStart, $frames[2]->change->value->start);
             self::assertTrue($this->copy($receiver, $owner)->fresh);
             self::assertSame(2, $this->copy($receiver, $owner)->version);
         }
@@ -148,6 +150,36 @@ final class PeerMembershipTopicTest extends TestCase
         self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
         self::assertSame(2, $frames[0]->version);
         self::assertTrue($copy->fresh);
+    }
+
+    /** @param bool $restart Whether the witnessed process restarts before the first direct handshake */
+    #[TestWith([false], 'same process')]
+    #[TestWith([true], 'replacement process')]
+    public function testTheFirstDirectHandshakeEstablishesTheCurrentStart(bool $restart): void
+    {
+        $this->network->addNode('c');
+        $this->network->link('a', 'c');
+        $this->network->link('b', 'c');
+        $this->network->run();
+
+        $topic = $this->topic('a');
+        $viaC = ['c' => $this->session('a', 'c')];
+        $witnessed = $this->session('c', 'b')->remoteStart;
+        self::assertSame($witnessed, $topic->observedStart('b', $viaC));
+        self::assertNull($topic->directStart('b'));
+        self::assertSame(['a', 'c'], array_column($topic->publisher->snapshot()->picture->nodes, 'nodeId'));
+        self::assertSame(['c'], $this->network->membership('a')->joined);
+
+        if ($restart) {
+            $this->network->restart('b');
+        }
+        $this->network->link('a', 'b');
+        $this->network->run();
+
+        $direct = $this->session('a', 'b');
+        self::assertSame($restart, $witnessed !== $direct->remoteStart);
+        self::assertSame($direct->remoteStart, $topic->directStart('b'));
+        self::assertSame($direct->remoteStart, $topic->observedStart('b', $viaC + ['b' => $direct]));
     }
 
     /** Leadership changes made between writers arrive on the resumed session. */

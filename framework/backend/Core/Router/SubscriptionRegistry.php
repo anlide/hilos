@@ -13,6 +13,7 @@ use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Group\Config\GroupAddressSource;
 use Hilos\Core\Page\PageResource;
 use Hilos\Socket\WebSocket\Delivery\DeliveryCleanup;
+use Hilos\Runtime\State\Item\HilosConnection;
 use WeakReference;
 
 /**
@@ -153,6 +154,9 @@ final class SubscriptionRegistry
 
     /** @var array<string, array<string, int>> Latest immutable membership incarnation */
     private array $groupGenerations = [];
+
+    /** @var array<string, int> Highest membership generation removed for each connection in this mirror */
+    private array $groupMembershipCutoffs = [];
 
     /** @var array<string, int> Latest change to each connection's membership set, including removals */
     private array $groupRevisions = [];
@@ -357,10 +361,14 @@ final class SubscriptionRegistry
      * @param string $acceptKey Client accept key
      * @param string $group Group identifier
      * @param array<string, mixed> $params Route params
+     * @param int $membershipGeneration Generation admitted by the worker
      */
-    public function subscribeToGroup(string $acceptKey, string $group, array $params): void
-    {
-        if ($acceptKey === '') {
+    public function subscribeToGroup(
+        string $acceptKey, string $group, array $params, int $membershipGeneration = HilosConnection::INITIAL_MEMBERSHIP_GENERATION,
+    ): void {
+        if ($acceptKey === ''
+            || (isset($this->groupMembershipCutoffs[$acceptKey]) && $membershipGeneration <= $this->groupMembershipCutoffs[$acceptKey])
+            || (isset($this->groups[$acceptKey][$group]) && $membershipGeneration < $this->groups[$acceptKey][$group]->membershipGeneration)) {
             return;
         }
         $this->invalidateGroupOperationBases($acceptKey, $group);
@@ -378,8 +386,18 @@ final class SubscriptionRegistry
             $this->groupNameIndexes[$acceptKey]->add($generation);
         }
         $this->groupGenerations[$acceptKey][$group] = $generation;
-        $this->groups[$acceptKey][$group] = new GroupSubscription($params);
+        $this->groups[$acceptKey][$group] = new GroupSubscription($params, $membershipGeneration);
         $this->groupRevisions[$acceptKey] = $generation;
+    }
+
+    /**
+     * @param string $acceptKey Original connection
+     * @param string $group Admitted group name
+     * @return ?int Generation stored with the admitted membership
+     */
+    public function groupMembershipGeneration(string $acceptKey, string $group): ?int
+    {
+        return ($this->groups[$acceptKey][$group] ?? null)?->membershipGeneration;
     }
 
     /**
@@ -536,11 +554,27 @@ final class SubscriptionRegistry
      * Explicit leave_all revokes all pending group operations even when no memberships remain.
      *
      * @param string $acceptKey Client accept key
+     * @param ?int $throughMembershipGeneration Largest generation to remove, or null for connection cleanup
      */
-    public function unsubscribeFromAllGroups(string $acceptKey): void
+    public function unsubscribeFromAllGroups(string $acceptKey, ?int $throughMembershipGeneration = null): void
     {
         if ($acceptKey === '') {
             return;
+        }
+        if ($throughMembershipGeneration !== null) {
+            if (isset($this->groupMembershipCutoffs[$acceptKey])
+                && $throughMembershipGeneration <= $this->groupMembershipCutoffs[$acceptKey]) {
+                return;
+            }
+            $this->groupMembershipCutoffs[$acceptKey] = $throughMembershipGeneration;
+            foreach ($this->groups[$acceptKey] ?? [] as $group => $subscription) {
+                if ($subscription->membershipGeneration <= $throughMembershipGeneration) {
+                    $this->unsubscribeFromGroup($acceptKey, $group);
+                }
+            }
+            if (isset($this->groups[$acceptKey])) {
+                return;
+            }
         }
 
         if (isset($this->groupOperationNames[$acceptKey])) {

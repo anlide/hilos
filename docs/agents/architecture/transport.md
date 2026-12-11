@@ -344,20 +344,113 @@ continue through their ordinary transport. A freeze applied fact can still
 update the topic copy during drain.
 
 **An obligation that must outlive a session is part of a topic, not an event.**
-An event that was sent once is lost for a node that had no session at that
-moment, and nothing sends it again. Today three such obligations are sent once
-over the links that are up: closing the tabs of a browser session that was
-replaced goes to every linked master (`PeerServer::broadcastConnectionDrop()`),
-and taking a connection out of its groups and re-deciding its access to pages go
-to every linked node. A node out of reach at that moment never learns of them.
+An event sent once is lost for a node that had no session at that moment, and
+nothing sends it again. The master of each node owns that node's one
+`browser_connections` topic. Its common version orders the current accept-key
+index, open and closed keys, outstanding orders, and locally applied records:
 
-- The `browser_connections` topic publishes a node's announced accept keys and
-  their openings and closings. Its fresh snapshot follows membership and
-  includes the empty set. A resumed session replays its changes. A version
-  gap or the end of that session withdraws the node's browser routes.
-- Those three obligations travel as part of that topic, and a node carries all
-  three out when it gets the picture on its next session
-  (not in the code yet — HIL-2385).
+```text
+snapshot picture: {acceptKeys, orders, applied}
+change: {opened, closed, putOrders, removeOrders, putApplied, removeApplied}
+```
+
+The fresh snapshot is the complete accept-key index, including when it is
+empty; a resumed session replays its changes. A version gap or session end
+withdraws the node's browser routes but does not clear order debt. Snapshots
+list outstanding orders in publisher-issued id order, and actions by one
+publisher against the same target keep their order through deltas and partial
+execution.
+
+The publisher fixes the address set when it issues an order, including nodes
+in the registry that are temporarily offline and its authenticated direct
+neighbors, and retains the debt for the lifetime of its process. A node that
+joins later is not added as a recipient. A close for an
+addressed accept key names its one master; an older key form is addressed to
+every remote master then known. Reassessment is addressed to every remote node
+then known, including slaves. Group removal is addressed only to an exact
+`(nodeId, start)` known from a direct authenticated handshake or a published
+membership observation of a neighbor that handshook with that process. Local
+work stays at the issuing master. If only a `nodeId` is known, the publisher
+does not backfill a `leaveGroups` order when a later handshake reveals its
+start.
+
+On a fresh snapshot, a recipient acts only on open orders addressed to its
+node; `leaveGroups` also requires the exact target start. A resumed session
+uses ordinary replay. A gap or stale session does not start work and cannot
+clear an applied record. The recipient records its effect locally before
+publishing `applied`. If that publication is lost, the same process remembers
+the effect across a new logical session and includes the record in its
+snapshot, so it does not repeat the effect. The publisher removes its order
+only after seeing that record. The recipient removes its record only after a
+fresh publisher snapshot confirms the order is absent, or the publisher's
+process start changes. The authenticated start selects the recipient's order
+numbers and applied records before the first incoming picture, even while the
+local outbound freeze snapshot is still in progress. A link cut, session end,
+timeout, or TTL does not settle either side's debt.
+
+For `leaveGroups`, the target start is immutable. On first direct contact,
+compare the authenticated process start with that target. A match executes the
+order once and uses the ordinary applied record. A direct handshake proving a
+new start for the same node confirms that the previous target is absent; the
+new process preserves its own groups even when it reused the same accept key.
+An indirect membership observation or a single link cut does not prove
+absence. When the old process and its resources are known to have ended, the
+new master can confirm the old target's absence; if a live subscription still
+needs reassessment, issue a reassessment to the new process. The issuer's own
+restart is the boundary of this in-memory debt (HIL-2349).
+
+Closing a rotated session's sibling socket completes only after closing the
+exact physical socket or verifying that it is absent. A group-removal order
+completes after the recipient's master cleanup and complete writes to every
+original worker link, or verified absence of those IPCs; partial completion
+keeps the order and its progress. A reassessment also keeps partial progress.
+Its local completion requires the full frame and delimiter to be written to
+the original worker links, or verified absence of the original IPC. The
+recipient publishes `applied` only after its local effect is complete.
+
+Reassessment snapshots and changes that add a reassessment order carry
+`afterWrites`: the snapshot is marked when `orders` contains
+`reassessUser` or `reassessConnection`, and a change is marked when
+`putOrders` adds one. The index, close and `leaveGroups` orders, order
+removals, and applied-record changes do not add the mark by themselves. Keep
+versions of this topic in order; a newer version cannot pass a held earlier
+one. On a fresh session, an old RT position is not proof that the restored RT
+copy is ready. Hold the reassessment until the local readers performing it
+have their restored copy; if the initial RT snapshots are still in flight,
+wait for their normal confirmation without delaying RT restoration. `after: 0`
+is not proof that a missing write arrived.
+
+A verification-window reassessment takes its publication turn after the
+recipient's preceding RT writes. The sender reserves the freeze budget and
+checks the original tab and window for each recipient before publishing its
+order. A pending window check keeps that visit until the usual wake from
+application or revocation. The walk uses the known node ids and authenticated
+neighbors captured at issue time. When the start is still unknown at release,
+the publisher keeps the debt and its window origin in the recipient's FIFO.
+The first direct handshake reserves the cost of binding after preceding RT
+writes. The publisher then assigns the order number and version before that
+session's first snapshot. An ended session leaves a still-unbound order in
+the FIFO. The original release decision stays in force through binding.
+
+An addressed publication pays for preparation and release. A waiting visit
+keeps its prepared body and fills the current version, order number and
+authenticated start in their own fields. Each live recipient visit spends
+from the shared allowance before taking a session position. That position
+keeps its own RT mark and shares the body through write, replay and retirement.
+A fresh session takes an ordinary snapshot at its own version.
+
+The recipient applies a reassessment using its current access data. During
+verification, the local order checks and the selection of worker deliveries
+share the allowance. A delta updates the checked order index from its
+additions and removals. A snapshot installs its complete checked index before
+later versions advance. Route recovery starts as soon as the copy is accepted
+and proceeds while reassessment waits for RT or worker capacity. Each worker
+RT interest is checked under the phase at that step. The IPC turn and writer
+also check the current phase. A line prepared earlier can enter the budget at
+either point and retain its original storage and offset through short writes.
+Completion is the transport's acceptance of the original line through its
+delimiter. The budget also covers release of a line that entered accounting
+after preparation.
 
 When you add an obligation of that kind, put it into the state its owner hands
 over; do not send it as a `reliable` frame and hope the session holds.
@@ -375,9 +468,10 @@ its session.
 `protocolVersion`. The receiver requires exact equality with
 `PeerProtocol::VERSION` before activating the link. Version 47 introduced the two
 placement topics and their repair frame. Version 48 added the receiver-side
-after-write mark on marked control. Version 50 adds numbered freeze parts for
+after-write mark on marked control. Version 50 added numbered freeze parts for
 snapshots and changes, and numbered protected-mode enable and disable with an
-enable result that carries ready.
+enable result that carries ready. Version 51 carries typed orders and applied
+records in `browser_connections`.
 
 **The start number.**
 
@@ -791,7 +885,7 @@ admission. Resending uses the same value.
 - The reader validates the mark before changing session state. A missing
   required key, an extra key, or a value that is null, a string, a fraction,
   a boolean or negative is a protocol error. A future integer position is
-  valid. The shape introduced in version 48 also applies in version 50.
+  valid. The handshake checks the exact protocol version.
 
 **Terminal RT prefix.** The receiving master releases control with
 `after: N` only once every position through N has an `applied`, `refused`
@@ -1806,8 +1900,9 @@ reply survive writer replacement. Placement records a rejoin Stop as sent
 when it acquires a session position, leaving an unsent order eligible for
 the existing replay.
 
-Peer protocol v50 carries multipart freeze versions with window input and the accepted window
-(HIL-2380), and numbers enable and disable with ready nested in the enable outcome (HIL-2381).
+Peer protocol v50 introduced multipart freeze versions with window input and the accepted window
+(HIL-2380), and numbered enable and disable with ready nested in the enable outcome (HIL-2381).
+Version 51 retains those requests and publishes window reassessments in `browser_connections`.
 Every freeze snapshot or change uses `peer_freeze_part`. The target descriptor also carries the
 enable attempt that created the generation. The final part of the closed target takes its position
 on the exact requesting session before the leader numbers the ready outcome. The sender checks
@@ -1832,8 +1927,8 @@ The ordinary session ACK covers the numbered position.
 | `peer_clock_probe` | the series of exchanges stands until the next thing that starts one | `unguaranteed` | `control` | no | — | today |
 | `peer_clock_reply` | as `peer_clock_probe` | `unguaranteed` | `control` | no | — | today |
 | **Topics** | | | | | | |
-| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture. For `hosted_agents` and `placement_view` also repairs the live session | `state` | `control` | by topic, yes for RT claims, RT claim refusals and hosted agents | by topic, `placement` for membership, `agent` for RT claim refusals and hosted agents | topic publishers |
-| `peer_topic_change` | each recipient session receives consecutive subsequent versions, including across a writer change. A missed placement topic version is covered by a correcting snapshot | `state` | `control` | by topic, as for the snapshot | by topic, as for the snapshot | topic publishers |
+| `peer_topic_snapshot` | opens a fresh session with the owner's current version and whole picture. For `hosted_agents` and `placement_view` also repairs the live session | `state` | `control` | yes for RT claims, RT claim refusals and hosted agents. For `browser_connections`, yes when `orders` contains a `reassessConnection` or `reassessUser` order | by topic, `placement` for membership, `agent` for RT claim refusals and hosted agents, `protected_mode` for freeze | topic publishers |
+| `peer_topic_change` | each recipient session receives consecutive subsequent versions, including across a writer change. A missed placement topic version is covered by a correcting snapshot | `state` | `control` | yes for RT claims, RT claim refusals and hosted agents. For `browser_connections`, yes when `putOrders` contains a `reassessConnection` or `reassessUser` order | by topic, as for the snapshot | topic publishers |
 | `peer_topic_resync` | requests the current snapshot for `hosted_agents` or `placement_view` on the exact live session | `reliable` | `control` | no | — | placement topic reader |
 | **Placement** | | | | | | |
 | `peer_place_agent` | a numbered request with a deadline. `done` carries the first `started` or `failed` status for its exact order | `request` | `control` | yes | `agent`, `placement` | today |
@@ -1850,9 +1945,9 @@ The ordinary session ACK covers the numbered position.
 | `peer_client_fanout` | confirmed frames can wait in the peer session; an unconfirmed frame uses only the active connection and may be lost. Neither class reports browser delivery to the agent | of the signal: `reliable` when `confirmed`, with no outcome to the agent; `unguaranteed` when `unconfirmed` | `control` | no | — | today |
 | `peer_http_reply` | the HTTP client waits out its own timeout, and the agent's work may have been done | `reliable` | `control` | no | — | today |
 | `peer_command_reply` | the command's caller gives up after 15 s, and the operation may have run | `reliable` | `control` | yes | — | today |
-| `peer_connection_drop` | the tab of a replaced browser session stays open on that node until its socket closes | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
-| `peer_group_leave_all` | that node keeps the connection in the previous person's groups and keeps sending it their fan-outs | `state` — part of browser connections | `control` | no | — | (not in the code yet — HIL-2385) |
-| `peer_page_access_reassess` | pages on that node keep showing what the person may no longer see until something else re-decides them | `state` — part of browser connections | `control` | yes | — | (not in the code yet — HIL-2385) |
+| close order in `browser_connections` | the recipient closes the exact physical socket or confirms that it is absent | `state` | `control` | no | exact recipient and topic version | today |
+| `leaveGroups` order in `browser_connections` | the exact process start removes memberships through the previous membership generation; partial local-worker completion remains owed | `state` | `control` | no | exact recipient start and topic version | today |
+| reassessment orders in `browser_connections` | local readers wait for the restored RT copy. Complete writes to the original workers precede the applied record | `state` | `control` | yes when a snapshot contains one or a change adds one | exact recipient and topic version | today |
 | `peer_upload_reserve` | `request`, correlated by the upload itself | `data` | no | — | today |
 | `peer_upload_granted` | `reliable`, inside the upload's stream | `data` | no | — | today |
 | `peer_upload_accepted` | `reliable`, inside the upload's stream | `data` | no | — | today |
@@ -1878,8 +1973,7 @@ The ordinary session ACK covers the numbered position.
 
 ### Freeze Part Publications
 
-`peer_freeze_part` is the only carrier for freeze snapshots and changes. Version 50
-uses this frame with the existing handshake. It takes a numbered control position in
+`peer_freeze_part` carries freeze snapshots and changes. It takes a numbered control position in
 `protected_mode` and carries no `after`. Its shape is `{type:"peer_freeze_part", version:int>=1,
 kind:"snapshot"|"change", part:int>=0, last:bool, data:string}`. `data` is standard
 RFC 4648 base64, padded as needed, for the next 1–4096 raw bytes of UTF-8 JSON from the
@@ -1940,9 +2034,10 @@ Why a row stands as it does, where the row itself does not say:
   the rows its predecessor wrote on the sending node. The leader drops a claim
   a node no longer reports, so the `rt_claims` topic is read behind the node's
   writes. The caller receives `peer_command_reply` after the answering
-  session's marked RT prefix has settled. Workers
-  re-decide `peer_page_access_reassess` against their RT copy, where who is
-  behind a connection is a row. A node takes `peer_source_interest_answered`
+  session's marked RT prefix has settled. The `reassessUser` and
+  `reassessConnection` orders in `browser_connections` make workers re-decide
+  against their restored RT copy, where who is behind a connection is a row. A
+  node takes `peer_source_interest_answered`
   as the disposition of an exact interest version or repair after its
   snapshots. An offer follows the terminal RT prefix of the holder's exact
   session. Its `originNodeId` identifies the writer of the rows.

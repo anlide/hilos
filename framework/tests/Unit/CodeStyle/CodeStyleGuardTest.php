@@ -82,7 +82,10 @@ final class CodeStyleGuardTest extends TestCase
      *
      * @var array<string, string>
      */
-    private const array CUT_ROOTS = ['framework/tests' => 'Unit'];
+    private const array CUT_ROOTS = [
+        'framework/backend' => 'Core',
+        'framework/tests' => 'Unit',
+    ];
 
     /**
      * The root the empty-string rule judges by a list of segments rather than whole.

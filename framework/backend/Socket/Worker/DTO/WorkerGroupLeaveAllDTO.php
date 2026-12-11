@@ -75,7 +75,7 @@ class WorkerGroupLeaveAllDTO extends WorkerDTO
      * @param array<string, mixed> $data Source data (payload)
      * @return static DTO instance
      * @throws InvalidArgumentException When the leave-all payload is not an object
-     * @throws InvalidFormatException When the leave-all payload names no connection or a malformed one
+     * @throws InvalidFormatException When the leave-all payload has invalid keys or membership cutoff
      */
     public static function fromArray(array $data): static
     {

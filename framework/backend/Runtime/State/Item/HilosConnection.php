@@ -34,6 +34,8 @@ abstract class HilosConnection extends RtState
     public const string userId = 'userId';
     public const string connectedAt = 'connectedAt';
     public const string probablyOffline = 'probablyOffline';
+    public const string membershipGeneration = 'membershipGeneration';
+    public const int INITIAL_MEMBERSHIP_GENERATION = 0;
 
     /** Full base-stage schema; the session stage extends it for legacy ingress. */
     protected const array BASE_FIELD_TYPES = [
@@ -41,6 +43,7 @@ abstract class HilosConnection extends RtState
         self::userId => '?int',
         self::connectedAt => 'int',
         self::probablyOffline => 'bool',
+        self::membershipGeneration => 'non-negative-int',
     ];
 
     /** Synchronous defaults, never defaults for missing full-row keys. */
@@ -49,6 +52,7 @@ abstract class HilosConnection extends RtState
         self::userId => null,
         self::connectedAt => 0,
         self::probablyOffline => false,
+        self::membershipGeneration => self::INITIAL_MEMBERSHIP_GENERATION,
     ];
 
     /** Project fields accepted at the legacy array boundary. */
@@ -86,6 +90,11 @@ abstract class HilosConnection extends RtState
         set {
             $this->setRowValue(self::probablyOffline, $value);
         }
+    }
+
+    /** Generation of memberships admitted for this connection. */
+    public int $membershipGeneration {
+        get => $this->rowValues()[self::membershipGeneration] ?? self::INITIAL_MEMBERSHIP_GENERATION;
     }
 
     /**
@@ -271,6 +280,7 @@ abstract class HilosConnection extends RtState
         $this->userId = $userId;
         $this->connectedAt = TimeHelper::nowMs();
         $this->probablyOffline = false;
+        $this->setRowValue(self::membershipGeneration, self::INITIAL_MEMBERSHIP_GENERATION);
     }
 
     /**
@@ -307,6 +317,7 @@ abstract class HilosConnection extends RtState
             self::userId => '?int',
             self::connectedAt => 'int',
             self::probablyOffline => 'bool',
+            self::membershipGeneration => self::BASE_FIELD_TYPES[self::membershipGeneration],
         ], true);
     }
 
@@ -329,6 +340,10 @@ abstract class HilosConnection extends RtState
                 if ($patch) {
                     continue;
                 }
+                if ($key === self::membershipGeneration) {
+                    $this->setRowValue($key, self::INITIAL_MEMBERSHIP_GENERATION);
+                    continue;
+                }
                 if (str_starts_with($type, '?')) {
                     $this->setRowValue($key, null);
                     continue;
@@ -343,6 +358,10 @@ abstract class HilosConnection extends RtState
                     continue;
                 }
                 $scalarType = ltrim($type, '?');
+                if ($scalarType === 'non-negative-int' && is_int($scalar) && $scalar >= 0) {
+                    $this->setRowValue($key, $scalar);
+                    continue;
+                }
                 if (($scalarType === 'int' && is_int($scalar)) || ($scalarType === 'bool' && is_bool($scalar))) {
                     $this->setRowValue($key, $scalar);
                     continue;

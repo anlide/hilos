@@ -4,16 +4,23 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit;
 
+use Generator;
 use Hilos\Cluster\ClientMesh;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Socket\Client\WebSocketClient;
+use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\SocketException;
-use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
+use stdClass;
 
 /**
  * A rotated session drops its local sockets and asks every other master for the rest.
@@ -54,43 +61,70 @@ final class DaemonManagerSessionConnectionDropTest extends TestCase
         $this->assertSame(['ak-local'], $daemon->closed);
     }
 
-    public function testAReceivedDropClosesOnlyKeysHeldHereWithoutForwarding(): void
-    {
-        $daemon = new SessionConnectionDropTestManager(['ak-local']);
-        $daemon->mesh = new SessionConnectionDropTestMesh();
-        $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-session-drop-');
-        Logger::setLogFile($logFile);
-
-        try {
-            $daemon->dropConnectionsForNode('node-b', ['ak-remote', 'ak-local']);
-
-            $this->assertSame(['ak-local'], $daemon->closed);
-            $this->assertSame([], $daemon->mesh->drops);
-            $this->assertStringContainsString(
-                'Dropped 1 connection(s) of a rotated session at the request of node node-b',
-                (string)file_get_contents($logFile),
-            );
-        } finally {
-            Logger::resetLogFile();
-            unlink($logFile);
-        }
-    }
-
-    public function testAReceivedDropWithNoLocalKeysEmitsNoInfoLine(): void
+    public function testReceivedCloseOrdersCloseOnlySocketsHeldHereWithoutForwarding(): void
     {
         $daemon = new SessionConnectionDropTestManager([]);
-        $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-session-drop-');
-        Logger::setLogFile($logFile);
+        $daemon->mesh = new SessionConnectionDropTestMesh();
+        $server = new DropOrderTestWebSocketServer('127.0.0.1', 0);
+        $daemon->holdBrowserServer($server);
+        $client = DropOrderTestClient::createSocketless();
+        $client->acceptKey = 'ak-local';
+        $client->testSocket = new stdClass();
+        $server->hold($client);
 
-        try {
-            $daemon->dropConnectionsForNode('node-b', ['ak-remote']);
+        $remote = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::Close, acceptKey: 'ak-remote');
+        $local = new ConnectionsOrder(2, 'node-a', 'local-start', ConnectionsOrderKind::Close, acceptKey: 'ak-local');
+        $isCurrent = static fn (): bool => true;
+        self::assertSame(ConnectionOrderResult::Absent, $this->outcome(
+            $daemon->applyConnectionOrder($remote, new ConnectionsApplied('node-b', 'remote-start', $remote->id), $isCurrent),
+        ));
+        self::assertNotNull($client->getSocket());
+        self::assertSame(ConnectionOrderResult::Closed, $this->outcome(
+            $daemon->applyConnectionOrder($local, new ConnectionsApplied('node-b', 'remote-start', $local->id), $isCurrent),
+        ));
+        self::assertNull($client->getSocket());
+        self::assertSame([], $daemon->mesh->drops);
+    }
 
-            $this->assertSame([], $daemon->closed);
-            $this->assertSame('', (string)file_get_contents($logFile));
-        } finally {
-            Logger::resetLogFile();
-            unlink($logFile);
+    public function testAnOrderRetriesTheExactSocketAfterItsSlotWasRemoved(): void
+    {
+        $daemon = new SessionConnectionDropTestManager([]);
+        $server = new DropOrderTestWebSocketServer('127.0.0.1', 0);
+        $daemon->holdBrowserServer($server);
+        $client = DropOrderTestClient::createSocketless();
+        $client->acceptKey = 'old-tab';
+        $client->testSocket = new stdClass();
+        $client->failures = 2;
+        $server->hold($client);
+
+        $order = new ConnectionsOrder(1, 'b', 'recipient', ConnectionsOrderKind::Close, 'old-tab');
+        $identity = new ConnectionsApplied('a', 'publisher', $order->id);
+        $attempt = static fn (): Generator => $daemon->applyConnectionOrder($order, $identity, static fn (): bool => true);
+        self::assertSame(ConnectionOrderResult::Deferred, $this->outcome($attempt()));
+        self::assertSame([], $server->getClients());
+        self::assertSame(ConnectionOrderResult::Deferred, $this->outcome($attempt()));
+
+        $new = DropOrderTestClient::createSocketless();
+        $new->acceptKey = $client->acceptKey;
+        $new->testSocket = new stdClass();
+        $server->hold($new);
+        self::assertSame(ConnectionOrderResult::Closed, $this->outcome($attempt()));
+        self::assertNull($client->getSocket());
+        self::assertNotNull($new->getSocket());
+        self::assertSame([$new], array_values($server->getClients()));
+
+        $absent = new ConnectionsOrder(2, 'b', 'recipient', ConnectionsOrderKind::Close, 'missing-tab');
+        $absentIdentity = new ConnectionsApplied('a', 'publisher', $absent->id);
+        self::assertSame(ConnectionOrderResult::Absent, $this->outcome(
+            $daemon->applyConnectionOrder($absent, $absentIdentity, static fn (): bool => true),
+        ));
+    }
+
+    private function outcome(Generator $attempt): ConnectionOrderResult
+    {
+        foreach ($attempt as $_) {
         }
+        return $attempt->getReturn();
     }
 
     public function testOneFailedCloseDoesNotPreventTheNextOne(): void
@@ -161,6 +195,11 @@ final class SessionConnectionDropTestManager extends DaemonManager
         parent::dropConnectionsOnPeers($this->mesh ?? $mesh, $acceptKeys);
     }
 
+    public function holdBrowserServer(WebSocketServer $server): void
+    {
+        $this->servers[] = $server;
+    }
+
     protected function createSignalRouter(): SignalRouter
     {
         return new SignalRouter();
@@ -169,6 +208,47 @@ final class SessionConnectionDropTestManager extends DaemonManager
     protected function createAgentManagerDaemon(): AgentManagerDaemon
     {
         return new SessionConnectionDropTestAgentManagerDaemon();
+    }
+}
+
+final class DropOrderTestClient extends WebSocketClientTestProbe
+{
+    public ?stdClass $testSocket = null;
+    public int $failures = 0;
+
+    public function getSocket(): ?stdClass
+    {
+        return $this->testSocket;
+    }
+
+    public function detachEventLoop(): void
+    {
+    }
+
+    public function close(): void
+    {
+        if ($this->failures > 0) {
+            --$this->failures;
+            throw new SocketException('physical close failed');
+        }
+        $this->testSocket = null;
+    }
+}
+
+final class DropOrderTestWebSocketServer extends WebSocketServer
+{
+    public function hold(WebSocketClient $client): void
+    {
+        $this->addClient($client);
+    }
+
+    protected function onCreateClient($socket): WebSocketClient
+    {
+        throw new SocketException('The drop test creates its own clients');
+    }
+
+    protected function onStart(): void
+    {
     }
 }
 
@@ -235,7 +315,7 @@ final class SessionConnectionDropTestMesh implements ClientMesh
     /**
      * @param list<string> $acceptKeys Connections leaving every group
      */
-    public function broadcastGroupLeaveAll(array $acceptKeys): void
+    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void
     {
     }
 

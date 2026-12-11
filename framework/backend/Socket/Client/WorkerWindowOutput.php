@@ -4,14 +4,16 @@ declare(strict_types=1);
 
 namespace Hilos\Socket\Client;
 
+use Closure;
 use Generator;
 use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
+use Hilos\Socket\Worker\WorkerCircleWork;
 use SplQueue;
 
 /** Original IPC fragments once a freeze line needs its own physical turn. */
 final class WorkerWindowOutput
 {
-    /** @var SplQueue<array{string|WorkerWindowFrame, bool}> Serialized lines with their local freeze accounting mark */
+    /** @var SplQueue<array{string|WorkerWindowFrame, bool|Closure(): bool}> Serialized lines with local freeze accounting */
     private readonly SplQueue $chunks;
     private int $offset = 0;
     private int $piece = 0;
@@ -43,10 +45,13 @@ final class WorkerWindowOutput
         $this->bytes += strlen($bytes);
     }
 
-    /** @param WorkerWindowFrame $line One shared line whose pieces must remain adjacent */
-    public function appendFrame(WorkerWindowFrame $line): void
+    /**
+     * @param WorkerWindowFrame $line One shared line whose pieces must remain adjacent
+     * @param ?Closure(): bool $meter Whether this reassessment currently shares the freeze budget
+     */
+    public function appendFrame(WorkerWindowFrame $line, ?Closure $meter): void
     {
-        $this->chunks->enqueue([$line, true]);
+        $this->chunks->enqueue([$line, $meter ?? true]);
         $this->bytes += $line->bytes;
     }
 
@@ -65,7 +70,17 @@ final class WorkerWindowOutput
     /** @return bool Whether the current fragment belongs to a freeze window */
     public function isWindow(): bool
     {
-        return $this->chunks->bottom()[1];
+        $window = $this->chunks->bottom()[1];
+        return $window instanceof Closure ? $window() : $window;
+    }
+
+    /** @param WorkerCircleWork $work The allowance that has accepted work on the original head */
+    public function accountForHeadRetirement(WorkerCircleWork $work): void
+    {
+        $line = $this->chunks->bottom()[0];
+        if ($line instanceof WorkerWindowFrame) {
+            $line->accountForRetirement($work);
+        }
     }
 
     /** @return bool Whether offering the entire remaining head can reuse its original string */
@@ -102,15 +117,23 @@ final class WorkerWindowOutput
         return $this->offset === 0 && $length === strlen($original) ? $original : substr($original, $this->offset, $length);
     }
 
-    /** @return Generator<int, int> Release of the revoked fragment without moving the next fragment */
-    public function detachHead(): Generator
+    /**
+     * @param int $length Logical bytes of the guarded line, which has yet to start
+     * @return Generator<int, int> Release of the revoked line without moving the next line
+     */
+    public function detachHead(int $length): Generator
     {
-        $length = $this->headBytes();
-        [$original] = $this->chunks->dequeue();
-        $this->offset = 0;
-        $this->bytes -= $length;
+        return self::releaseOriginal($this->removeHead($length), $length);
+    }
 
-        return self::releaseOriginal($original, $length);
+    /** @param int $length Logical bytes of an unwritten line that lost its authority outside the window */
+    public function discardUnwrittenLine(int $length): void
+    {
+        if ($this->chunks->bottom()[0] instanceof WorkerWindowFrame) {
+            $this->removeHead($length);
+        } else {
+            $this->consume($length);
+        }
     }
 
     /** @return string Active original bytes at the current position of the head line */
@@ -130,11 +153,24 @@ final class WorkerWindowOutput
     }
 
     /**
-     * @param string $original Original storage retained until paid retirement
+     * @param int $length Logical bytes of an independently queued line
+     * @return string|WorkerWindowFrame The original storage removed from the writer
+     */
+    private function removeHead(int $length): string|WorkerWindowFrame
+    {
+        [$original] = $this->chunks->dequeue();
+        $this->offset = 0;
+        $this->piece = 0;
+        $this->bytes -= $length;
+        return $original;
+    }
+
+    /**
+     * @param string|WorkerWindowFrame $original Original storage retained until paid retirement
      * @param int $length Remaining logical bytes of that fragment
      * @return Generator<int, int> Paid release before dropping the original storage
      */
-    private static function releaseOriginal(string $original, int $length): Generator
+    private static function releaseOriginal(string|WorkerWindowFrame $original, int $length): Generator
     {
         yield from FreezePayloadRetirement::portions($length);
         unset($original);

@@ -9,6 +9,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Random\RandomException;
+use Throwable;
 
 /**
  * Outbound peer port the daemon announces its own browser connections through.
@@ -63,23 +64,20 @@ interface ClientMesh
     public function broadcastClientFanout(SignalDTO $signal): void;
 
     /**
-     * Asks every other master to drop sibling connections of a rotated session.
+     * Records close orders for sibling connections of a rotated session.
      *
-     * The request waits in each master's live session through a cut link. Only a master
-     * without a live session is skipped, and there the stale socket remains until it dies
-     * on its own.
+     * An addressed key names its master. Older keys go to the known remote masters,
+     * including offline ones. The issuer retains each order across peer sessions.
      *
      * @param list<string> $acceptKeys Sibling connection keys not held locally
      */
     public function broadcastConnectionDrop(array $acceptKeys): void;
 
     /**
-     * Sends a page access re-decision announcement to every other node, slaves included.
-     *
-     * The announcement waits in each node's live session through a cut link; only a node
-     * without a live session is skipped.
+     * Records access reassessments for every known remote node, including offline nodes and slaves.
      *
      * @param SignalDTO $signal By-user or by-connection announcement
+     * @throws Throwable When the local topic cannot publish a reassessment
      */
     public function broadcastPageAccessReassess(SignalDTO $signal): void;
 
@@ -87,13 +85,13 @@ interface ClientMesh
      * Asks every other node, slaves included, to drop every group membership of connections
      * whose person changed (HIL-1284).
      *
-     * Broadcast rather than addressed: a membership is written on the master of the node whose
-     * agent admitted the join, which the sender cannot know. The request waits in each node's
-     * live session through a cut link; only a node without a live session is skipped.
+     * Records an order for each remote process start witnessed when the removal is issued.
+     * Each order remains open across cuts until the recipient confirms its outcome.
      *
-     * @param list<string> $acceptKeys Connections leaving every group
+     * @param list<string> $acceptKeys Connections whose memberships changed
+     * @param int $throughMembershipGeneration Largest membership generation to remove
      */
-    public function broadcastGroupLeaveAll(array $acceptKeys): void;
+    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void;
 
     /**
      * Announces which browser connections this node has gained and lost to every other node.

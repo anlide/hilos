@@ -10,10 +10,18 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\MembershipLeaving;
+use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
@@ -165,6 +173,41 @@ final class PeerSessionWireTest extends TestCase
         $line = json_encode($data, JSON_THROW_ON_ERROR);
 
         $this->expectException(PeerTransportException::class);
+        PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data);
+    }
+
+    /** @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Publication adding an order that needs RT */
+    #[DataProvider('connectionsPublicationsNeedingAfter')]
+    public function testConnectionsPublicationsWithAReassessmentRequireTheAfterField(PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): void
+    {
+        $line = $frame->toJson();
+        $data = json_decode($line, true, flags: JSON_THROW_ON_ERROR);
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage(PeerSessionWire::FIELD_AFTER);
+        PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data);
+    }
+
+    /** @return iterable<string, array{PeerTopicSnapshotDTO|PeerTopicChangeDTO}> Marked connection publications */
+    public static function connectionsPublicationsNeedingAfter(): iterable
+    {
+        $topic = PeerTopicName::BrowserConnections;
+        $user = new ConnectionsOrder(1, 'node-b', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 7);
+        $connection = new ConnectionsOrder(2, 'node-b', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'tab-a');
+
+        yield 'snapshot' => [new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture([], [$user]))];
+        yield 'change' => [new PeerTopicChangeDTO($topic, 2, new ConnectionsChange([], [], putOrders: [$connection]))];
+    }
+
+    public function testConnectionsChangeOfAppliedRecordsRejectsAnUnusedAfterField(): void
+    {
+        $applied = new ConnectionsApplied('node-a', 'start-a', 1);
+        $frame = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [], putApplied: [$applied]));
+        $data = $frame->toArray() + [PeerSessionWire::FIELD_AFTER => 18];
+        $line = json_encode($data, JSON_THROW_ON_ERROR);
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage(PeerSessionWire::FIELD_AFTER);
         PeerSessionWire::afterOf(PeerDTO::fromWireData($data, $line), $data);
     }
 

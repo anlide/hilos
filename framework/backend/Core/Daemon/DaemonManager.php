@@ -39,6 +39,10 @@ use Hilos\Core\EventLoop\ReadyWork;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\EventLoop\Exception\EventLoopPollException;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Exception\ClusterDisabledException;
@@ -272,6 +276,7 @@ use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\RtSyncApplicator;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime as StateAdminViewModeRuntime;
 use Hilos\Runtime\State\Item\HilosClusterNode as StateHilosClusterNode;
+use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
@@ -323,7 +328,6 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\WebSocket\Liveness\WebSocketLivenessMoment;
 use Hilos\Socket\Client\WorkerClient;
-use Hilos\Socket\Client\WorkerWindowFrame;
 use Hilos\Socket\Worker\DTO\CronSignalDTO;
 use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\DaemonWorkerSignalDTO;
@@ -540,6 +544,12 @@ abstract class DaemonManager extends BaseManager implements
 
     /** @var list<ServerInterface> registered servers */
     protected array $servers = [];
+
+    /** @var array<string, Closure(): ConnectionOrderResult> Exact transports whose physical close threw */
+    private array $connectionCloseAttempts = [];
+
+    /** @var ?WeakMap<ConnectionsOrder, ConnectionOrderWorkerDelivery> Local progress for each still-open publisher order */
+    private ?WeakMap $connectionOrderDeliveries = null;
 
     /** @var ?HttpRouter HTTP router instance */
     protected ?HttpRouter $httpRouter = null;
@@ -1264,6 +1274,15 @@ abstract class DaemonManager extends BaseManager implements
     {
         $this->policyDeclarations->noteChanged($agentId);
         $this->probeFleetSupervisor->noteChanged($agentId);
+        $this->resumeConnectionsOrdersOnLocalFact();
+    }
+
+    /** Resumes pending effects after local copy or worker readiness advances. */
+    private function resumeConnectionsOrdersOnLocalFact(): void
+    {
+        $this->findPeerServer()?->resumeConnectionsOrdersOnLocalFact(
+            $this->connectionOrderDeliveries !== null && count($this->connectionOrderDeliveries) > 0,
+        );
     }
 
     /**
@@ -5608,14 +5627,14 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * @param Generator<int, void> $reassess The original worker and peer cohorts
+     * @param Generator<int, ?int> $reassess The original worker and peer cohorts
      * @param Closure(): bool $sameTab Whether the original connection still holds the session
-     * @return Generator<int, void> Each paid invitation to an original recipient
+     * @return Generator<int, ?int> Each paid invitation to an original recipient
      */
     private static function walkWindowReassessmentVisits(Generator $reassess, Closure $sameTab): Generator
     {
         while ($reassess->valid()) {
-            yield;
+            yield $reassess->current();
             if (!$sameTab()) {
                 return;
             }
@@ -6931,13 +6950,14 @@ abstract class DaemonManager extends BaseManager implements
      * @param bool $workerLifecycle Whether a live master queues this worker or placement fact for dispatch
      * @param ?PeerRequestReply $peerReply Original answer owned by this addressed delivery effect
      * @param bool $defer Whether admission leaves the first portion for the dispatch pass
+     * @param bool $independentRt Whether this ordinary RT pump can advance past a budget wait
      */
     private function queueSignalEffectInDispatch(
         Closure $work, ?SignalDispatch $origin, ?string $peerApplyContext = null, ?RtReplicaConfirmation $rtConfirmation = null,
-        bool $workerLifecycle = false, ?PeerRequestReply $peerReply = null, bool $defer = false,
+        bool $workerLifecycle = false, ?PeerRequestReply $peerReply = null, bool $defer = false, bool $independentRt = false,
     ): void {
         $effect = $this->signalDispatcher()->queueSignalEffect(
-            $work, $origin, $peerApplyContext, $rtConfirmation, $workerLifecycle,
+            $work, $origin, $peerApplyContext, $rtConfirmation, $workerLifecycle, $independentRt,
         );
         $effect->peerReply = $peerReply;
         if ($peerReply !== null) {
@@ -7162,13 +7182,17 @@ abstract class DaemonManager extends BaseManager implements
         // join, not the node holding the socket.
         if ($signal->signalType->getType() === SignalTypeConstants::GROUP_LEAVE_ALL) {
             if ($signal->data instanceof GroupLeaveAllSignalData) {
+                $data = $signal->data;
+                yield from $this->peerAnnouncementDelivery($peerServer,
+                    fn() => $this->announceGroupLeaveAllToPeers($peerServer, $data->acceptKeys, $data->throughMembershipGeneration));
                 yield from $this->workerFrameDelivery(
                     $workerServer,
-                    new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData($signal->data->acceptKeys)),
-                    exceptWorkerIndex: $signal->data->exceptWorkerIndex,
+                    new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(
+                        $data->acceptKeys,
+                        throughMembershipGeneration: $data->throughMembershipGeneration,
+                    )),
+                    exceptWorkerIndex: $data->exceptWorkerIndex,
                 );
-                yield from $this->peerAnnouncementDelivery($peerServer,
-                    fn() => $this->announceGroupLeaveAllToPeers($peerServer, $signal->data->acceptKeys));
             } else {
                 Logger::error('dispatchSignals - group leave-all carries invalid data: ' . get_class($signal->data));
             }
@@ -7651,7 +7675,10 @@ abstract class DaemonManager extends BaseManager implements
         if ($wakes > 1) {
             return;
         }
-        $this->dispatchSourceWork(fn(SignalDispatch $dispatch): Generator => $this->pumpRtSyncStream($channel, $dispatch), $origin);
+        $this->dispatchSourceWork(
+            fn(SignalDispatch $dispatch): Generator => $this->pumpRtSyncStream($channel, $dispatch),
+            $origin, independentRt: $origin === null,
+        );
     }
 
     /**
@@ -7728,7 +7755,7 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?PeerServer $peerServer Peer transport when clustered
      * @param list<string> $acceptKeys Original connection addresses
      * @param Closure|FreezeWindowReassessment|null $permitted Window authority retained through transport admission
-     * @return Generator<int, void> Effect-free initial yield followed by the ordinary worker and peer visits
+     * @return Generator<int, ?int> Effect-free initial yield followed by the worker and peer visits
      * @throws InvalidArgumentException When the by-connection announcement cannot be named
      */
     private function pageAccessReassessConnectionsDelivery(
@@ -7765,7 +7792,6 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?int $exceptWorkerIndex Worker that already applied the announcement
      * @param bool $preserveThaws Whether a freeze follows confirming writes already queued for its rows
      * @param Closure|FreezeWindowReassessment|null $permitted Local permission for guarded reassessment writes
-     * @param bool $receivedReassessment Whether the peer's accepted reassessment shares the native freeze allowance
      * @return Generator<int, void> Effect-free initial yield, then one physical visit per step
      */
     private function workerFrameDelivery(
@@ -7776,12 +7802,9 @@ abstract class DaemonManager extends BaseManager implements
         ?int $exceptWorkerIndex = null,
         bool $preserveThaws = false,
         Closure|FreezeWindowReassessment|null $permitted = null,
-        bool $receivedReassessment = false,
     ): Generator {
-        $work = $receivedReassessment ? $server->circleWork() : null;
         return $this->walkWorkerFrame(
             $server->clientCandidates(), $dto, $kind, $collectionKey, $exceptWorkerIndex, $preserveThaws, $permitted,
-            $work?->transportLoop() !== null ? $work : null,
         );
     }
 
@@ -7793,7 +7816,6 @@ abstract class DaemonManager extends BaseManager implements
      * @param ?int $exceptWorkerIndex Excluded worker index
      * @param bool $preserveThaws Whether a freeze follows a confirming write already queued for its rows
      * @param Closure|FreezeWindowReassessment|null $permitted Local permission through the first byte of a guarded reassessment
-     * @param ?WorkerCircleWork $work Native allowance for an accepted peer reassessment
      * @return Generator<int, void> One bounded physical visit after the initial yield
      */
     private function walkWorkerFrame(
@@ -7804,12 +7826,7 @@ abstract class DaemonManager extends BaseManager implements
         ?int $exceptWorkerIndex,
         bool $preserveThaws,
         Closure|FreezeWindowReassessment|null $permitted,
-        ?WorkerCircleWork $work,
     ): Generator {
-        if ($work !== null) {
-            yield from $this->walkReceivedReassessment($clients, $dto, $work);
-            return;
-        }
         $frame = null;
         yield;
         foreach ($clients as $client) {
@@ -7837,51 +7854,6 @@ abstract class DaemonManager extends BaseManager implements
                 }
             }
             yield;
-        }
-    }
-
-    /**
-     * @param Generator<int, ?ClientInterface> $clients Original worker roster slots
-     * @param WorkerDTO $dto Accepted reassessment in the existing worker wire format
-     * @param WorkerCircleWork $work Owner of encoding, roster visits and physical IPC
-     * @return Generator<int, void> One retained visit or encoding step
-     */
-    private function walkReceivedReassessment(Generator $clients, WorkerDTO $dto, WorkerCircleWork $work): Generator
-    {
-        $frame = null;
-        $advance = false;
-        yield;
-        try {
-            while (true) {
-                while (!$work->reserveTransport(0)) {
-                    yield;
-                }
-                if ($advance) {
-                    $clients->next();
-                }
-                if (!$clients->valid()) {
-                    return;
-                }
-                $client = $clients->current();
-                $advance = true;
-                if ($client instanceof WorkerClient) {
-                    if ($frame === null) {
-                        $encoding = WorkerWindowFrame::prepare($dto, $work);
-                        while ($encoding->valid()) {
-                            while (!$work->reserveTransport($encoding->current())) {
-                                yield;
-                            }
-                            $encoding->next();
-                            yield;
-                        }
-                        $frame = $encoding->getReturn();
-                    }
-                    $client->sendReceivedReassessmentInTurn($frame);
-                }
-                yield;
-            }
-        } catch (JsonException|InvalidArgumentException $failure) {
-            Logger::warning('Could not prepare peer page access reassessment: ' . $failure->getMessage());
         }
     }
 
@@ -7932,11 +7904,13 @@ abstract class DaemonManager extends BaseManager implements
      * @param Closure(SignalDispatch): Generator<int, void> $work One finite source operation on the existing effect FIFO
      * @param bool $defer Whether admission leaves the first portion for the dispatch pass
      * @param bool $inheritCause Whether worker readiness carries the source operation currently running
+     * @param bool $independentRt Whether this ordinary RT pump can advance past a budget wait
      */
-    private function dispatchSourceWork(Closure $work, ?SignalDispatch $origin, bool $defer = false, bool $inheritCause = false): void
-    {
+    private function dispatchSourceWork(
+        Closure $work, ?SignalDispatch $origin, bool $defer = false, bool $inheritCause = false, bool $independentRt = false,
+    ): void {
         if ($this->signalDispatcher?->isAttached() ?? false) {
-            $this->queueSignalEffectInDispatch($work, $origin, workerLifecycle: $inheritCause, defer: $defer);
+            $this->queueSignalEffectInDispatch($work, $origin, workerLifecycle: $inheritCause, defer: $defer, independentRt: $independentRt);
             return;
         }
         foreach ($work($origin ?? $this->directSignalDispatch(null)) as $_) {
@@ -8267,6 +8241,7 @@ abstract class DaemonManager extends BaseManager implements
     {
         $confirmed = yield from $this->agentManagerDaemon->rtCopyConfirmation()->finishInitialAddress($session);
         yield from $this->sendConfirmedRtCopiesDelivery($confirmed, $dispatch);
+        $this->resumeConnectionsOrdersOnLocalFact();
     }
 
     /**
@@ -8368,6 +8343,8 @@ abstract class DaemonManager extends BaseManager implements
                 );
             }
         }
+        // That exact source can be ready even if other peers still owe the collection.
+        $this->resumeConnectionsOrdersOnLocalFact();
     }
 
     /**
@@ -8472,6 +8449,7 @@ abstract class DaemonManager extends BaseManager implements
                 yield;
             }
         }
+        $this->resumeConnectionsOrdersOnLocalFact();
     }
 
     /**
@@ -14152,123 +14130,191 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Closes only the sibling sockets this master holds on another master's request.
-     *
-     * @param string $originNodeId Id of the master that spent the rotation ticket
-     * @param list<string> $acceptKeys Sibling keys to close when held here
+     * @param ConnectionsOrder $order Local connection effect requested by the publisher
+     * @param ConnectionsApplied $identity Exact publisher and number of the order
+     * @param Closure(): bool $isCurrent Whether this continuation still owns the requested effect
+     * @return Generator<int, ?true, mixed, ConnectionOrderResult> Exact transport outcome, with true marking a budget wait
      */
-    public function dropConnectionsForNode(string $originNodeId, array $acceptKeys): void
+    public function applyConnectionOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator
     {
-        $closed = 0;
-        foreach ($acceptKeys as $acceptKey) {
-            try {
-                if ($this->dropWebSocketConnection($acceptKey)) {
-                    $closed++;
+        $acceptKey = $order->acceptKey;
+        if ($order->kind === ConnectionsOrderKind::LeaveGroups && $acceptKey !== null && $order->throughMembershipGeneration !== null) {
+            return yield from $this->applyConnectionGroupLeave($order, $acceptKey, $order->throughMembershipGeneration, $isCurrent);
+        }
+        if ($order->kind->requiresAfterWrites()) {
+            return yield from $this->applyConnectionReassessment($order, $identity, $isCurrent);
+        }
+        if ($order->kind !== ConnectionsOrderKind::Close || $acceptKey === null) {
+            return ConnectionOrderResult::Deferred;
+        }
+
+        $attempt = $this->connectionCloseAttempts[$acceptKey] ?? null;
+        if ($attempt === null) {
+            foreach ($this->servers as $server) {
+                if (!$server instanceof WebSocketServer) {
+                    continue;
                 }
-            } catch (SocketException | HilosException $exception) {
-                Logger::error('Session rotation could not drop a connection', [
-                    'error' => $exception->getMessage(),
-                    'origin' => $originNodeId,
-                ]);
+                // The delivery index excludes closing slots. A closing socket can still be open.
+                foreach ($server->getClients() as $client) {
+                    if ($client instanceof WebSocketClient && $client->acceptKey === $acceptKey && $client->getSocket() !== null) {
+                        $attempt = static function () use ($server, $client): ConnectionOrderResult {
+                            if ($client->getSocket() === null) {
+                                return ConnectionOrderResult::Absent;
+                            }
+                            $server->dropClient($client);
+                            return $client->getSocket() === null ? ConnectionOrderResult::Closed : ConnectionOrderResult::Deferred;
+                        };
+                        break 2;
+                    }
+                    yield;
+                    if (!$isCurrent()) {
+                        return ConnectionOrderResult::Deferred;
+                    }
+                }
             }
         }
-
-        if ($closed > 0) {
-            Logger::info(sprintf(
-                'Dropped %d connection(s) of a rotated session at the request of node %s',
-                $closed,
-                $originNodeId,
-            ));
+        if (!$isCurrent()) {
+            return ConnectionOrderResult::Deferred;
         }
+        $attempt = $this->connectionCloseAttempts[$acceptKey] ?? $attempt;
+        if ($attempt === null) {
+            return ConnectionOrderResult::Absent;
+        }
+
+        // Retain this transport before dropClient can remove its slot even on failure.
+        $this->connectionCloseAttempts[$acceptKey] = $attempt;
+        try {
+            $result = $attempt();
+        } catch (SocketException | HilosException $exception) {
+            Logger::error('Session rotation could not drop a connection', [
+                'error' => $exception->getMessage(),
+                'origin' => $identity->originNodeId,
+            ]);
+            return ConnectionOrderResult::Deferred;
+        }
+        if (!$isCurrent()) {
+            return ConnectionOrderResult::Deferred;
+        }
+        if ($result !== ConnectionOrderResult::Deferred) {
+            unset($this->connectionCloseAttempts[$acceptKey]);
+        }
+        return $result;
     }
 
     /**
-     * Delivers a remote page access re-decision to this node's workers.
-     *
-     * The announcement rides the same effect queue as incoming RT and DB facts, so the
-     * worker links see it after everything the same peer sent before it. Nothing is
-     * rebroadcast.
-     *
-     * @param string $originNodeId Id of the announcing node
-     * @param SignalDTO $signal By-user or by-connection announcement
+     * @param ConnectionsOrder $order Stable identity of the open order
+     * @param string $acceptKey Connection whose previous memberships must end
+     * @param int $throughMembershipGeneration Largest generation to remove
+     * @param Closure(): bool $isCurrent Authority of the exact publisher copy
+     * @return Generator<int, void, mixed, ConnectionOrderResult> One original worker per portion
      */
-    public function deliverPageAccessReassess(string $originNodeId, SignalDTO $signal): void
+    private function applyConnectionGroupLeave(
+        ConnectionsOrder $order, string $acceptKey, int $throughMembershipGeneration, Closure $isCurrent,
+    ): Generator {
+        $this->connectionOrderDeliveries ??= new WeakMap();
+        $leave = $this->connectionOrderDeliveries[$order] ?? null;
+        if ($leave === null) {
+            $router = Hilos::$sr;
+            $server = $this->findWorkerServer();
+            if ($router === null || $server === null || !$isCurrent()) {
+                return ConnectionOrderResult::Deferred;
+            }
+
+            $router->unsubscribeFromAllGroups($acceptKey, $throughMembershipGeneration);
+            $leave = new ConnectionOrderWorkerDelivery($server, new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData(
+                [$acceptKey],
+                throughMembershipGeneration: $throughMembershipGeneration,
+            )));
+            $this->connectionOrderDeliveries[$order] = $leave;
+        }
+
+        return yield from $leave->deliver($isCurrent);
+    }
+
+    /**
+     * @param ConnectionsOrder $order Stable identity of the open reassessment
+     * @param ConnectionsApplied $identity Publisher and process owning the order
+     * @param Closure(): bool $isCurrent Authority of the exact publisher copy
+     * @return Generator<int, ?true, mixed, ConnectionOrderResult> Outcome of the delivery to the original workers
+     */
+    private function applyConnectionReassessment(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator
     {
-        if ($this->signalDispatcher?->isAttached() ?? false) {
-            $owner = WeakReference::create($this);
-            $this->queueSignalEffectInDispatch(static function (SignalDispatch $dispatch) use ($owner, $originNodeId, $signal): Generator {
-                $manager = $owner->get();
-                if ($manager !== null) {
-                    yield from $manager->deliverPageAccessReassessInDispatch($originNodeId, $signal, metered: true);
+        $meter = static fn (): bool => Hilos::$rt?->hilosProtectedModeRuntime?->phase === StateProtectedModeRuntime::PHASE_VERIFYING;
+        $this->connectionOrderDeliveries ??= new WeakMap();
+        $delivery = $this->connectionOrderDeliveries[$order] ?? null;
+        if ($delivery === null) {
+            $server = $this->findWorkerServer();
+            if ($server === null || !$isCurrent()) {
+                return ConnectionOrderResult::Deferred;
+            }
+            $bytes = strlen((string)($order->userId ?? $order->acceptKey));
+            foreach (FreezePayloadRetirement::portions($bytes) as $portion) {
+                while ($isCurrent() && $meter() && !$server->circleWork()->reserveTransport($portion)) {
+                    yield true;
                 }
-            }, null, peerApplyContext: "page access re-decision from node '{$originNodeId}'");
-            return;
+            }
+            if (!$isCurrent()) {
+                return ConnectionOrderResult::Deferred;
+            }
+
+            $dto = $order->userId !== null
+                ? new WorkerPageAccessReassessMessageDTO($order->userId)
+                : new WorkerPageAccessReassessConnectionsMessageDTO([$order->acceptKey]);
+            $delivery = new ConnectionOrderWorkerDelivery($server, $dto);
+            $this->connectionOrderDeliveries[$order] = $delivery;
         }
-        foreach ($this->deliverPageAccessReassessInDispatch($originNodeId, $signal, metered: false) as $_) {
+
+        $mesh = $this->findPeerServer();
+        $source = $mesh?->pageDeliverySession($identity->originNodeId);
+        if ($mesh !== null && $source?->remoteStart !== $identity->originStart) {
+            return ConnectionOrderResult::Deferred;
         }
+        return yield from $delivery->deliver(
+            $isCurrent,
+            fn (WorkerClient $worker, WorkerCircleWork $work): Generator => $this->reassessmentCopyReady(
+                $worker, $mesh, $source, $work, $isCurrent, $meter,
+            ),
+            meter: $meter,
+        );
     }
 
     /**
-     * @param string $originNodeId Id of the announcing node
-     * @param SignalDTO $signal By-user or by-connection announcement
-     * @param bool $metered Whether the native dispatcher owns this continuation
-     * @return Generator<int, void> The original effect's worker roster and output turns
-     */
-    private function deliverPageAccessReassessInDispatch(string $originNodeId, SignalDTO $signal, bool $metered): Generator
-    {
-        $workerServer = $this->findWorkerServer();
-        if ($workerServer === null) {
-            return;
-        }
-
-        $type = $signal->signalType->getType();
-        $data = $signal->data;
-        if ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_USER && $data instanceof PageAccessReassessUserSignalData) {
-            yield from $this->workerFrameDelivery(
-                $workerServer, new WorkerPageAccessReassessMessageDTO($data->userId), receivedReassessment: $metered,
-            );
-            return;
-        }
-        if ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS
-            && $data instanceof PageAccessReassessConnectionsSignalData
-        ) {
-            yield from $this->workerFrameDelivery(
-                $workerServer, new WorkerPageAccessReassessConnectionsMessageDTO($data->acceptKeys), receivedReassessment: $metered,
-            );
-            return;
-        }
-
-        Logger::warning(sprintf(
-            "Dropping peer page access re-decision from node '%s': carried '%s' with %s"
-            . ' - only a by-user or by-connection announcement is fanned out',
-            $originNodeId,
-            $type,
-            get_class($data),
-        ));
-    }
-
-    /**
-     * Drops every group membership of connections whose person changed on another node (HIL-1284).
+     * The publisher's first address and its copy are separate from the new stream's after mark.
+     * A worker's first copy can also be waiting to enter its IPC while the master's copy is ready.
      *
-     * Applied on arrival, to this master's registry and to every worker of the node: none of them
-     * sent the frame, so none can have joined again since. Not queued and not forwarded - the
-     * announcing node broadcast it to every node itself.
-     *
-     * @param string $originNodeId Id of the announcing node
-     * @param list<string> $acceptKeys Connections leaving every group
+     * @param WorkerClient $worker Original worker receiving the reassessment
+     * @param ?PeerServer $mesh Owner of the exact source when on the mesh
+     * @param ?PeerNodeSession $source Exact publisher of this attempt
+     * @param WorkerCircleWork $work Shared worker allowance
+     * @param Closure(): bool $isCurrent Authority of the exact publisher copy
+     * @param Closure(): bool $meter Whether this step shares the current verification window's allowance
+     * @return Generator<int, ?true, mixed, bool> Whether relevant RT copies can precede delivery, with true marking a budget wait
      */
-    public function deliverGroupLeaveAll(string $originNodeId, array $acceptKeys): void
-    {
-        foreach ($acceptKeys as $acceptKey) {
-            Hilos::$sr->unsubscribeFromAllGroups($acceptKey);
+    private function reassessmentCopyReady(
+        WorkerClient $worker, ?PeerServer $mesh, ?PeerNodeSession $source, WorkerCircleWork $work, Closure $isCurrent, Closure $meter,
+    ): Generator {
+        if ($source === null || $mesh === null) {
+            return true;
         }
 
-        $workerServer = $this->findWorkerServer();
-        if ($workerServer === null) {
-            return;
+        $confirmation = $this->rtCopyConfirmation();
+        foreach ($worker->rtReadInterests() as $collectionKey => $announcement) {
+            $collectionKey = (string)$collectionKey;
+            foreach (FreezePayloadRetirement::portions(strlen($collectionKey)) as $portion) {
+                while ($isCurrent() && $meter() && !$work->reserveTransport($portion)) {
+                    yield true;
+                }
+            }
+            if (!$isCurrent()) {
+                return false;
+            }
+            if (self::isHandedOverInSnapshot($collectionKey) && $worker->awaitsRtSnapshotFor($collectionKey, $announcement)
+                && $confirmation->awaitsReassessmentCopy($source, $collectionKey, $worker, $mesh->hasAdmittedSourceInterest($source))) {
+                return false;
+            }
+            yield;
         }
-
-        $this->writeFrameToWorkers($workerServer, new WorkerGroupLeaveAllDTO(new GroupLeaveAllSignalData($acceptKeys)));
+        return true;
     }
 
     /**
@@ -14748,7 +14794,7 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Broadcasts sibling keys this master could not find to every other master.
+     * Issues remote close orders for sibling keys this master could not find.
      *
      * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
      * @param list<string> $acceptKeys Sibling keys not held here
@@ -14767,6 +14813,7 @@ abstract class DaemonManager extends BaseManager implements
      *
      * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
      * @param SignalDTO $signal By-user or by-connection announcement
+     * @throws Throwable When the local topic cannot publish a reassessment
      */
     protected function announcePageAccessReassessToPeers(?ClientMesh $mesh, SignalDTO $signal): void
     {
@@ -14774,14 +14821,15 @@ abstract class DaemonManager extends BaseManager implements
     }
 
     /**
-     * Broadcasts a group leave-all to every other node, slaves included (HIL-1284).
+     * Issues group removal to remote nodes with a witnessed start, including slaves.
      *
      * @param ?ClientMesh $mesh Peer server of this node, or null off-cluster
-     * @param list<string> $acceptKeys Connections leaving every group
+     * @param list<string> $acceptKeys Connections whose memberships changed
+     * @param int $throughMembershipGeneration Largest generation to remove
      */
-    protected function announceGroupLeaveAllToPeers(?ClientMesh $mesh, array $acceptKeys): void
+    protected function announceGroupLeaveAllToPeers(?ClientMesh $mesh, array $acceptKeys, int $throughMembershipGeneration): void
     {
-        $mesh?->broadcastGroupLeaveAll($acceptKeys);
+        $mesh?->broadcastGroupLeaveAll($acceptKeys, $throughMembershipGeneration);
     }
 
     /**

@@ -39,7 +39,7 @@ final class PeerPayloadSpan
      * @param int $frames Total positions
      * @param int $bytes Total payload bytes
      * @param int $height AVL height, zero for a leaf
-     * @param list<string> $payloads Consecutive payloads in a leaf
+     * @param list<string|PeerMarkedPayload> $payloads Consecutive payloads in a leaf
      * @param ?self $left Earlier span of a branch
      * @param ?self $right Later span of a branch
      * @param ?int $blockMaximum Precomputed largest block of a deferred branch
@@ -63,7 +63,7 @@ final class PeerPayloadSpan
         $this->largestBlockBytes = $blockMaximum ?? ($left === null ? $bytes : max($left->largestBlockBytes, $right->largestBlockBytes));
         $largest = 0;
         foreach ($payloads as $payload) {
-            $largest = max($largest, strlen($payload));
+            $largest = max($largest, PeerMarkedPayload::length($payload));
         }
         $this->largestPayloadBytes = $left === null ? $largest : max($left->largestPayloadBytes, $right->largestPayloadBytes);
     }
@@ -104,14 +104,14 @@ final class PeerPayloadSpan
     }
 
     /**
-     * @param string $payload One original packed frame
+     * @param string|PeerMarkedPayload $payload One original packed frame
      * @param string|PeerFrameReply|null $slot Packed type or compact reply of a numbered peer DTO
      * @param bool $freezeTransport Local freeze work belonging to this position
      * @return self Single-position leaf
      */
-    public static function single(string $payload, string|PeerFrameReply|null $slot = null, bool $freezeTransport = false): self
+    public static function single(string|PeerMarkedPayload $payload, string|PeerFrameReply|null $slot = null, bool $freezeTransport = false): self
     {
-        return new self(1, strlen($payload), 0, [$payload], frameIndex: PeerFrameIndex::uniform(1, $slot, $freezeTransport));
+        return new self(1, PeerMarkedPayload::length($payload), 0, [$payload], frameIndex: PeerFrameIndex::uniform(1, $slot, $freezeTransport));
     }
 
     /**
@@ -186,10 +186,20 @@ final class PeerPayloadSpan
 
     /**
      * @param int $index Zero-based position
-     * @param ?PeerFrameReply $reply Receives the application outcome of this position when present
-     * @return string Original payload at this position
+     * @return string Original payload for consumers of the serialized form
      */
-    public function payload(int $index, ?PeerFrameReply &$reply = null): string
+    public function payload(int $index): string
+    {
+        $payload = $this->retainedPayload($index);
+        return $payload instanceof PeerMarkedPayload ? $payload->line() : $payload;
+    }
+
+    /**
+     * @param int $index Zero-based position
+     * @param ?PeerFrameReply $reply Receives the application outcome of this position when present
+     * @return string|PeerMarkedPayload Original storage at this position
+     */
+    public function retainedPayload(int $index, ?PeerFrameReply &$reply = null): string|PeerMarkedPayload
     {
         if ($this->left === null) {
             $slot = $this->frameIndex->slot($index);
@@ -197,7 +207,7 @@ final class PeerPayloadSpan
             return $this->payloads[$index];
         }
         return $index < $this->left->frames
-            ? $this->left->payload($index, $reply) : $this->right->payload($index - $this->left->frames, $reply);
+            ? $this->left->retainedPayload($index, $reply) : $this->right->retainedPayload($index - $this->left->frames, $reply);
     }
 
     /**
@@ -210,7 +220,7 @@ final class PeerPayloadSpan
             return null;
         }
         if ($this->left === null) {
-            return $this->frameIndex->isFreezePosition($index) ? strlen($this->payloads[$index]) : null;
+            return $this->frameIndex->isFreezePosition($index) ? PeerMarkedPayload::length($this->payloads[$index]) : null;
         }
         return $index < $this->left->frames
             ? $this->left->freezePayloadBytes($index) : $this->right->freezePayloadBytes($index - $this->left->frames);
@@ -233,7 +243,7 @@ final class PeerPayloadSpan
             return;
         }
         for ($index = 0; $index < min($count, $this->frames); ++$index) {
-            $size = strlen($this->payloads[$index]);
+            $size = PeerMarkedPayload::length($this->payloads[$index]);
             if ($size >= $threshold) {
                 yield $offset + $index => $size;
             }
@@ -255,7 +265,7 @@ final class PeerPayloadSpan
                 : $this->left->frames + $this->right->fitting($capacity - $this->left->bytes);
         }
         foreach ($this->payloads as $index => $payload) {
-            $capacity -= strlen($payload);
+            $capacity -= PeerMarkedPayload::length($payload);
             if ($capacity < 0) {
                 return $index;
             }
@@ -279,7 +289,7 @@ final class PeerPayloadSpan
         }
         $bytes = 0;
         for ($i = 0; $i < $frames; ++$i) {
-            $bytes += strlen($this->payloads[$i]);
+            $bytes += PeerMarkedPayload::length($this->payloads[$i]);
         }
         return $bytes;
     }

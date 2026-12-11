@@ -7,6 +7,7 @@ namespace Hilos\Cluster\Peer\DTO;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezePayload;
 use Hilos\Cluster\Peer\Topic\HostedAgentsCover;
 use Hilos\Cluster\Peer\Topic\HostedAgentsPicture;
@@ -63,7 +64,7 @@ final class PeerTopicSnapshotDTO extends PeerDTO
     /** @return PeerFrameDelivery State delivery with this topic's ordering */
     public function frameDelivery(): PeerFrameDelivery
     {
-        return $this->topic->frameDelivery();
+        return $this->topic->frameDelivery($this->picture);
     }
 
     /** @return array<string, mixed> The versioned picture on the wire */
@@ -93,23 +94,30 @@ final class PeerTopicSnapshotDTO extends PeerDTO
      * @param array<string, mixed> $data Decoded topic snapshot
      * @param ?string $json Original JSON, when read from the wire
      * @param ?HostedAgentsCover $hostedCover Local index for a hosted picture that will cover pending Stop proofs
+     * @param bool $deferConnectionsIndex Whether native acceptance will check the reassessment index
      * @return static Restored snapshot
      * @throws PeerTransportException When the topic, version or picture is invalid
      */
-    public static function fromArray(array $data, ?string $json = null, ?HostedAgentsCover $hostedCover = null): static
-    {
+    public static function fromArray(
+        array $data, ?string $json = null, ?HostedAgentsCover $hostedCover = null, bool $deferConnectionsIndex = false,
+    ): static {
         try {
             $topic = PeerTopicName::from(self::requireString($data, self::FIELD_TOPIC));
             if ($json !== null) {
                 $data = FreezePayload::restoreEnvelope($data, $json, self::FIELD_PICTURE);
                 PlacementTopicPayload::requireEnvelopeShape($topic, $json, self::FIELD_PICTURE);
+                if ($topic === PeerTopicName::BrowserConnections) {
+                    ConnectionsPicture::requireEnvelopeShape($json, self::FIELD_PICTURE);
+                }
             }
             $version = self::requireInt($data, self::FIELD_VERSION);
             $pictureClass = $topic->pictureClass();
             $picture = self::requireArray($data, self::FIELD_PICTURE);
-            return new static($topic, $version, $hostedCover !== null && $topic === PeerTopicName::HostedAgents
-                ? HostedAgentsPicture::fromArray($picture, $hostedCover)
-                : $pictureClass::fromArray($picture));
+            return new static($topic, $version, match ($topic) {
+                PeerTopicName::HostedAgents => HostedAgentsPicture::fromArray($picture, $hostedCover),
+                PeerTopicName::BrowserConnections => ConnectionsPicture::fromArray($picture, $deferConnectionsIndex),
+                default => $pictureClass::fromArray($picture),
+            });
         } catch (InvalidFormatException | ValueError $e) {
             throw new PeerTransportException($e->getMessage(), previous: $e);
         }

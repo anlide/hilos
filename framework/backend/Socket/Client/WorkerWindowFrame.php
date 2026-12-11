@@ -19,16 +19,20 @@ final class WorkerWindowFrame
     private array $pieces = [];
     public private(set) int $bytes = 0;
 
-    /** @param WorkerCircleWork $work Owner of the last reader's retirement */
-    private function __construct(WorkerCircleWork $work)
+    private function __construct()
     {
-        FreezePayloadRetirement::bind($this, $work->deferRelease);
     }
 
     /** Releases the line's useful bytes after its last worker leaves. */
     public function __destruct()
     {
         FreezePayloadRetirement::release($this, $this->pieces);
+    }
+
+    /** @param WorkerCircleWork $work Owner of retirement once any use of this line shares its allowance */
+    public function accountForRetirement(WorkerCircleWork $work): void
+    {
+        FreezePayloadRetirement::bind($this, $work->deferRelease);
     }
 
     /**
@@ -40,11 +44,24 @@ final class WorkerWindowFrame
      */
     public static function prepare(WorkerDTO $dto, WorkerCircleWork $work): Generator
     {
-        $frame = new self($work);
+        yield 0;
+        $frame = new self();
+        $frame->accountForRetirement($work);
         $writer = new FreezeJsonWriter($dto->toArray(), FreezePayloadRetirement::BYTES_PER_STEP);
         yield from $writer->collect($frame->append(...));
         yield strlen("\n");
         $frame->append("\n");
+        return $frame;
+    }
+
+    /**
+     * @param string $message Original line prepared outside the verification window, without the delimiter
+     * @return self The same bytes retained with their delimiter for a possibly metered IPC turn
+     */
+    public static function fromSerialized(string $message): self
+    {
+        $frame = new self();
+        $frame->append($message . "\n");
         return $frame;
     }
 

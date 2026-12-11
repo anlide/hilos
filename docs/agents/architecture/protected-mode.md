@@ -537,12 +537,13 @@ prepared accepted-window index and local state confirms the initiator, code admi
 and current circle rules. Ordinary progress with the same basis does not restart
 preparation of that right.
 
-Before the first IPC byte or a peer-session position, recheck the right against RT. A
+Before the first IPC byte or a `browser_connections` order publication, recheck the right against RT. A
 change of round, tab closure or replacement, or loss of the right revokes an unreleased
 reassessment. Loss of the exact authority also revokes it unless a local 101 independently
 remains valid for that same tab, socket session and installed window. The personal
 browser frame is the one original frame and is never reissued. Emit one send for each
-still-needed peer or worker IPC leg, at most once.
+still-needed peer or worker IPC leg, at most once. Once the peer order is published,
+the topic retains the ordinary reassessment debt until the recipient applies it.
 
 A closed target can carry a photograph with zero named verifiers and no session hashes.
 That photograph proves completion. `null` means the target has no photograph.

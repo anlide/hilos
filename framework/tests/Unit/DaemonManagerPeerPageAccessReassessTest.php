@@ -7,6 +7,15 @@ namespace Hilos\Tests\Unit;
 use Generator;
 use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\Connections\ClusterClientLocation;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Socket\Client\AbstractClient;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerPipe;
+use Closure;
+use Hilos\Core\Daemon\ConnectionOrderWrite;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PendingPageDelivery;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -22,24 +31,25 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
-use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
-use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
-use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalData;
-use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
+use Hilos\Runtime\State\Item\ProtectedModeRuntime;
+use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Socket\Client\WorkerClient;
-use Hilos\Socket\Client\WorkerWindowFrame;
 use Hilos\Socket\Server\WorkerServer;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
 use Hilos\Socket\Worker\WorkerDTO;
-use Hilos\Utils\Logger;
+use Hilos\Tests\Unit\ProtectedMode\ClusterProtectedModeTestRtContext;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -49,128 +59,209 @@ use ReflectionProperty;
  */
 final class DaemonManagerPeerPageAccessReassessTest extends TestCase
 {
-    private string $logFile = '';
-
-    protected function setUp(): void
-    {
-        $this->logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-peer-reassess-');
-        Logger::setLogFile($this->logFile);
-    }
-
     protected function tearDown(): void
     {
-        Logger::resetLogFile();
-        unlink($this->logFile);
         Hilos::$sr = null;
 
         parent::tearDown();
     }
 
-    public function testAByUserAnnouncementIsWrittenToEveryWorkerWithoutAnEcho(): void
+    /** @param ConnectionsOrderKind $kind Remote reassessment criterion to deliver to each worker */
+    #[TestWith([ConnectionsOrderKind::ReassessUser])]
+    #[TestWith([ConnectionsOrderKind::ReassessConnection])]
+    public function testAReassessmentOrderIsWrittenToEveryWorkerWithoutAnEcho(ConnectionsOrderKind $kind): void
     {
         $daemon = new PeerPageAccessReassessTestManager();
         $workers = $daemon->addWorkers();
+        $orders = $kind === ConnectionsOrderKind::ReassessUser
+            ? [new ConnectionsOrder(1, 'node-a', 'local-start', $kind, userId: 41)]
+            : [
+                new ConnectionsOrder(1, 'node-a', 'local-start', $kind, acceptKey: 'ak-1'),
+                new ConnectionsOrder(2, 'node-a', 'local-start', $kind, acceptKey: 'ak-2'),
+            ];
 
-        $daemon->deliverPageAccessReassess('node-b', $this->signal(
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_USER,
-            new PageAccessReassessUserSignalData(41),
-        ));
-
-        foreach ($workers->framesPerWorker() as $frames) {
-            $this->assertCount(1, $frames);
-            $frame = WorkerDTO::factoryWorkerDTO($frames[0]);
-            $this->assertInstanceOf(WorkerPageAccessReassessMessageDTO::class, $frame);
-            $this->assertSame(41, $frame->userId);
-        }
-        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
-    }
-
-    public function testAByConnectionAnnouncementIsWrittenToEveryWorkerWithoutAnEcho(): void
-    {
-        $daemon = new PeerPageAccessReassessTestManager();
-        $workers = $daemon->addWorkers();
-
-        $daemon->deliverPageAccessReassess('node-b', $this->signal(
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS,
-            new PageAccessReassessConnectionsSignalData(['ak-1', 'ak-2']),
-        ));
-
-        foreach ($workers->framesPerWorker() as $frames) {
-            $this->assertCount(1, $frames);
-            $frame = WorkerDTO::factoryWorkerDTO($frames[0]);
-            $this->assertInstanceOf(WorkerPageAccessReassessConnectionsMessageDTO::class, $frame);
-            $this->assertSame(['ak-1', 'ak-2'], $frame->acceptKeys);
-        }
-        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
-    }
-
-    public function testTheReceivedReassessmentRetainsTheOriginalSlotsAtZeroBudget(): void
-    {
-        $daemon = new PeerPageAccessReassessTestManager();
-        $workers = $daemon->addWorkers();
-        $loop = new EventLoop();
-        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $loop);
-        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
-        $work = $workers->circleWork();
-        $work->bind($loop);
-        try {
-            $budget = $work->transportBudget();
-            self::assertTrue($work->reserveTransport($budget->availableBytes()));
-            $workers->candidateVisits = 0;
-            $daemon->deliverPageAccessReassess('node-b', $this->signal(
-                SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS, new PageAccessReassessConnectionsSignalData(['original']),
-            ));
-            self::assertSame(0, $workers->candidateVisits);
-            self::assertSame([[], []], $workers->framesPerWorker());
-            $workers->addWorker();
-
-            $dispatchSignals = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
-            for ($dispatch = 0; $dispatch < 16; ++$dispatch) {
-                $loop->tick();
-                $dispatchSignals->invoke($daemon);
+        foreach ($orders as $order) {
+            $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
+            foreach ([ConnectionOrderResult::Deferred, ConnectionOrderResult::Applied] as $expected) {
+                $delivery = $daemon->applyConnectionOrder($order, $source, static fn (): bool => true);
+                foreach ($delivery as $_) {
+                }
+                self::assertSame($expected, $delivery->getReturn());
             }
-            $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['original']))->toJson();
-            self::assertSame([[$line], [$line], []], $workers->framesPerWorker());
-            self::assertSame(2, $workers->candidateVisits);
+        }
+
+        foreach ($workers->framesPerWorker() as $frames) {
+            self::assertCount(count($orders), $frames);
+            foreach ($frames as $index => $line) {
+                $frame = WorkerDTO::factoryWorkerDTO($line);
+                if ($kind === ConnectionsOrderKind::ReassessUser) {
+                    self::assertInstanceOf(WorkerPageAccessReassessMessageDTO::class, $frame);
+                    self::assertSame(41, $frame->userId);
+                } else {
+                    self::assertInstanceOf(WorkerPageAccessReassessConnectionsMessageDTO::class, $frame);
+                    self::assertSame([$orders[$index]->acceptKey], $frame->acceptKeys);
+                }
+            }
+        }
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testTheOrderWaitsForEveryOriginalIpcToAcceptTheDelimiter(): void
+    {
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode('node-a');
+            $network->within('node-a', function (): void {
+                $daemon = new PeerPageAccessReassessTestManager();
+                $workers = new PeerPageAccessReassessTestWorkerServer();
+                $daemon->registerServer($workers);
+                $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['tab-a']))->toJson() . "\n";
+                $first = new ScriptedPeerPipe('node-a', 'first-worker');
+                $second = new ScriptedPeerPipe('node-a', 'second-worker', strlen($line) - 1);
+                $one = $workers->attachScriptedWorker($first, 1, $daemon->getAgentManagerDaemon());
+                $two = $workers->attachScriptedWorker($second, 2, $daemon->getAgentManagerDaemon());
+                $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReassessConnection, 'tab-a');
+                $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
+
+                $attempt = static function () use ($daemon, $order, $source): ConnectionOrderResult {
+                    $delivery = $daemon->applyConnectionOrder($order, $source, static fn (): bool => true);
+                    foreach ($delivery as $_) {
+                    }
+                    return $delivery->getReturn();
+                };
+                $this->assertSame(ConnectionOrderResult::Deferred, $attempt());
+                $one->write();
+                $two->write();
+                $this->assertSame($line, $first->acceptorEnd()->read(strlen($line)));
+                $this->assertSame(substr($line, 0, -1), $second->acceptorEnd()->read(strlen($line)));
+
+                $late = new ScriptedPeerPipe('node-a', 'late-worker');
+                $three = $workers->attachScriptedWorker($late, 3, $daemon->getAgentManagerDaemon());
+                $this->assertSame(ConnectionOrderResult::Deferred, $attempt());
+                $this->assertFalse($one->hasPendingWrite());
+                $this->assertFalse($three->hasPendingWrite());
+                $this->assertSame([], $second->acceptorEnd()->deliveredFrames);
+
+                $two->write();
+                $this->assertSame("\n", $second->acceptorEnd()->read(strlen($line)));
+                $this->assertSame(ConnectionOrderResult::Applied, $attempt());
+                $this->assertSame([rtrim($line, "\n")], $first->acceptorEnd()->deliveredFrames);
+                $this->assertSame($first->acceptorEnd()->deliveredFrames, $second->acceptorEnd()->deliveredFrames);
+            });
         } finally {
-            $work->bind(null);
-            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
-            $loop->close();
+            $network->close();
         }
     }
 
-    public function testABySessionOrUnrelatedAnnouncementIsRefused(): void
+    #[TestWith([false], 'window opens while RT still owns the IPC turn')]
+    #[TestWith([true], 'window opens after the RT turn but before the first byte')]
+    public function testAnOrdinaryOrderWaitsForTheWindowBudgetWhenItsFirstByteIsStillQueued(bool $releaseEarly): void
     {
-        $daemon = new PeerPageAccessReassessTestManager();
-        $workers = $daemon->addWorkers();
+        $network = new ScriptedPeerNetwork();
+        $loop = new EventLoop();
+        $rt = new ClusterProtectedModeTestRtContext();
+        $rt->mountFeatureRuntime([]);
+        $rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::create());
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            $network->addNode('node-a', rt: $rt);
+            $network->within('node-a', static function () use ($loop, $releaseEarly): void {
+                $daemon = new PeerPageAccessReassessTestManager();
+                $workers = new PeerPageAccessReassessTestWorkerServer();
+                $daemon->registerServer($workers);
+                $work = $workers->circleWork();
+                $work->bind($loop);
+                $pipe = new ScriptedPeerPipe('node-a', 'worker');
+                $worker = $workers->attachScriptedWorker($pipe, 1, $daemon->getAgentManagerDaemon());
+                $worker->attachEventLoop($loop, $worker->write(...));
+                try {
+                    $released = false;
+                    $pump = static function (RtSyncStreamChannel $stream) use (&$released): void {
+                        if ($released) {
+                            while ($stream->pump(new RtWorkBudget())) {
+                            }
+                        }
+                    };
+                    $worker->setRtSyncStreamWake($pump);
+                    $stream = $worker->rtSyncStream();
+                    $stream->send(new RtSyncCreatedSignalData('orders', 'earlier', ['rank' => 1]));
 
-        $daemon->deliverPageAccessReassess('node-b', $this->signal(
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_SESSION,
-            new PageAccessReassessSessionSignalData('session-hash'),
-        ));
-        $daemon->deliverPageAccessReassess('node-b', $this->signal('unrelated', new SignalData([])));
-        $daemon->deliverPageAccessReassess('node-b', $this->signal(
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_USER,
-            new SignalData(['userId' => 41]),
-        ));
+                    $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReassessConnection, 'tab-a');
+                    $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
+                    $attempt = static function () use ($daemon, $order, $source): ConnectionOrderResult {
+                        $delivery = $daemon->applyConnectionOrder($order, $source, static fn (): bool => true);
+                        foreach ($delivery as $_) {
+                        }
+                        return $delivery->getReturn();
+                    };
+                    self::assertSame(ConnectionOrderResult::Deferred, $attempt());
+                    self::assertFalse($worker->hasPendingWrite());
+                    $released = true;
+                    if ($releaseEarly) {
+                        $pump($stream);
+                    }
 
-        $this->assertSame([[], []], $workers->framesPerWorker());
-        $this->assertSame(3, substr_count((string)file_get_contents($this->logFile),
-            'only a by-user or by-connection announcement is fanned out'));
-        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+                    Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow(new ProtectedModeQuiesceData(
+                        'manual_maintenance', 'index', null, 'node-a', 'operator-session', 'freeze-window',
+                    ), null);
+                    $budget = $work->transportBudget();
+                    self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                    if (!$releaseEarly) {
+                        $pump($stream);
+                    }
+                    $worker->write();
+                    $reader = $pipe->acceptorEnd();
+                    $earlier = $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES);
+                    self::assertInstanceOf(WorkerRtSyncStreamDTO::class, WorkerDTO::factoryWorkerDTO(rtrim($earlier, "\n")));
+                    $worker->write();
+                    self::assertSame('', $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES));
+
+                    $line = (new WorkerPageAccessReassessConnectionsMessageDTO(['tab-a']))->toJson() . "\n";
+                    $bytes = '';
+                    for ($turn = 0; $turn < 8 && strlen($bytes) < strlen($line); ++$turn) {
+                        $loop->tick();
+                        $bytes .= $reader->read(ScriptedPeerPipe::DEFAULT_CAPACITY_BYTES);
+                    }
+                    self::assertSame($line, $bytes);
+                    self::assertSame(ConnectionOrderResult::Applied, $attempt());
+                    self::assertFalse($work->hasWork());
+
+                    // Settling the order releases the delivery's last reference to the original line.
+                    $budget = $work->transportBudget();
+                    self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                    unset($attempt, $order);
+                    self::assertTrue($work->hasWork());
+                    for ($turn = 0; $turn < 8 && $work->hasWork(); ++$turn) {
+                        $loop->tick();
+                    }
+                    self::assertFalse($work->hasWork());
+                } finally {
+                    $worker->close();
+                    $work->bind(null);
+                }
+            });
+        } finally {
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+            $loop->close();
+            $network->close();
+        }
     }
 
-    public function testANodeWithoutWorkerServerDropsTheAnnouncement(): void
+    public function testAnEmptyWorkerRosterCompletesAfterCheckingTheLocalPort(): void
     {
         $daemon = new PeerPageAccessReassessTestManager();
+        $order = new ConnectionsOrder(1, 'node-a', 'local-start', ConnectionsOrderKind::ReassessUser, userId: 41);
+        $source = new ConnectionsApplied('node-b', 'remote-start', $order->id);
+        $attempt = static function () use ($daemon, $order, $source): ConnectionOrderResult {
+            $delivery = $daemon->applyConnectionOrder($order, $source, static fn (): bool => true);
+            foreach ($delivery as $_) {
+            }
+            return $delivery->getReturn();
+        };
 
-        $daemon->deliverPageAccessReassess('node-b', $this->signal(
-            SignalTypeConstants::PAGE_ACCESS_REASSESS_USER,
-            new PageAccessReassessUserSignalData(41),
-        ));
-
-        $this->assertSame('', (string)file_get_contents($this->logFile));
-        $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+        $this->assertSame(ConnectionOrderResult::Deferred, $attempt());
+        $daemon->registerServer(new PeerPageAccessReassessTestWorkerServer());
+        $this->assertSame(ConnectionOrderResult::Applied, $attempt());
     }
 
     #[TestWith([PageHandoffIdentity::GRANTED])]
@@ -238,23 +329,6 @@ final class DaemonManagerPeerPageAccessReassessTest extends TestCase
             self::assertNull(Hilos::$sr->getNextQueuedSignal());
         });
     }
-
-    /**
-     * @param string $type Carried signal type
-     * @param SignalDataInterface $data Carried payload
-     * @return SignalDTO Signal a peer frame carried
-     */
-    private function signal(string $type, SignalDataInterface $data): SignalDTO
-    {
-        return new SignalDTO(
-            new SignalSource(SignalSource::DAEMON),
-            new SignalType($type),
-            new SignalName($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_USER
-                ? SignalConstants::PAGE_ACCESS_REASSESS_USER
-                : $type),
-            $data,
-        );
-    }
 }
 
 /**
@@ -321,21 +395,14 @@ final class PeerPageAccessReassessTestWorkerServer extends WorkerServer
         $this->addClient($client);
     }
 
-    public function clientCandidates(): Generator
+    public function attachScriptedWorker(ScriptedPeerPipe $pipe, int $index, AgentManagerDaemon $agents): WorkerClient
     {
-        return $this->recordCandidates(parent::clientCandidates());
-    }
-
-    /**
-     * @param Generator<int, ?WorkerClient> $candidates Original captured roster
-     * @return Generator<int, ?WorkerClient> Exact visits by the accepted effect
-     */
-    private function recordCandidates(Generator $candidates): Generator
-    {
-        foreach ($candidates as $slot => $client) {
-            ++$this->candidateVisits;
-            yield $slot => $client;
-        }
+        $end = $pipe->dialerEnd();
+        $client = new WorkerClient($end, $agents, $this);
+        new ReflectionProperty(AbstractClient::class, 'transport')->setValue($client, $end);
+        $client->setWorkerIndex($index);
+        $this->addClient($client);
+        return $client;
     }
 
     /**
@@ -370,18 +437,18 @@ final class PeerPageAccessReassessTestWorkerClient extends WorkerClient
 
     /**
      * @param string $message Frame sent to this worker
+     * @param ?Closure(): bool $inTurn Whether the order is still current
+     * @return ConnectionOrderWrite Result of the write to this recording connection
      */
-    public function send(string $message): void
+    public function sendConnectionOrder(string $message, ?Closure $inTurn = null): ConnectionOrderWrite
     {
-        $this->frames[] = $message;
-    }
-
-    public function sendReceivedReassessmentInTurn(WorkerWindowFrame $line): void
-    {
-        $message = '';
-        for ($index = 0; ($piece = $line->piece($index)) !== null; ++$index) {
-            $message .= $piece;
+        $receipt = new ConnectionOrderWrite();
+        if ($inTurn === null || $inTurn()) {
+            $this->frames[] = $message;
+            $receipt->complete();
+        } else {
+            $receipt->refuse();
         }
-        $this->frames[] = rtrim($message, "\n");
+        return $receipt;
     }
 }

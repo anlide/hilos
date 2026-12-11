@@ -15,8 +15,8 @@ use Hilos\Core\Exception\InvalidFormatException;
 /**
  * Wire form of one known cluster node inside a gossip frame.
  *
- * Carries what a node is made of — id, name, role, capabilities and advertised address —
- * and deliberately nothing about whether it is alive: a node takes liveness only
+ * Carries identity and the publisher's firsthand observation of the process start.
+ * It carries no liveness: a node takes liveness only
  * from its own link to the node it describes, so a neighbour has no liveness to
  * hand over (HIL-1059). The master-local `lastSeen` stays off the wire as well. It
  * bridges the wire and the domain: {@see fromNode()} serializes a
@@ -40,12 +40,16 @@ final class PeerNodeEntry extends BaseDTO
     /** @var string Payload key: advertised host:port address */
     public const string FIELD_ADDRESS = 'address';
 
+    /** @var string Payload key: witnessed process start */
+    public const string FIELD_START = 'start';
+
     /**
      * @param string $nodeId Node id
      * @param string $name Readable node name
      * @param NodeRole $role Node role
      * @param list<string> $capabilities Declared capability tags
      * @param ?PeerAddress $address Advertised address peers dial to reach the node
+     * @param ?string $start Start witnessed by the publisher, when known
      */
     public function __construct(
         public readonly string $nodeId,
@@ -53,6 +57,7 @@ final class PeerNodeEntry extends BaseDTO
         public readonly NodeRole $role,
         public readonly array $capabilities,
         public readonly ?PeerAddress $address,
+        public readonly ?string $start = null,
     ) {
     }
 
@@ -60,22 +65,33 @@ final class PeerNodeEntry extends BaseDTO
      * Serializes a registry node into its wire entry.
      *
      * @param ClusterNode $node Registry node
+     * @param ?string $start Start witnessed by the publisher
      * @return self Wire entry
      */
-    public static function fromNode(ClusterNode $node): self
+    public static function fromNode(ClusterNode $node, ?string $start = null): self
     {
-        return new self($node->nodeId, $node->name, $node->role, $node->capabilities, $node->address);
+        return new self($node->nodeId, $node->name, $node->role, $node->capabilities, $node->address, $start);
     }
 
     /**
      * Builds a wire entry from an identity.
      *
      * @param NodeIdentity $identity Node identity
+     * @param ?string $start Start witnessed by the publisher
      * @return self Wire entry
      */
-    public static function fromIdentity(NodeIdentity $identity): self
+    public static function fromIdentity(NodeIdentity $identity, ?string $start = null): self
     {
-        return new self($identity->nodeId, $identity->name, $identity->role, $identity->capabilities, $identity->address);
+        return new self($identity->nodeId, $identity->name, $identity->role, $identity->capabilities, $identity->address, $start);
+    }
+
+    /**
+     * @param string $start Start witnessed by the publisher
+     * @return self Same membership facts with the authenticated start
+     */
+    public function withStart(string $start): self
+    {
+        return $this->start === $start ? $this : new self($this->nodeId, $this->name, $this->role, $this->capabilities, $this->address, $start);
     }
 
     /**
@@ -101,6 +117,7 @@ final class PeerNodeEntry extends BaseDTO
             self::FIELD_NODE_ROLE => $this->role->value,
             self::FIELD_NODE_CAPABILITIES => $this->capabilities,
             self::FIELD_ADDRESS => $this->address?->toString(),
+            self::FIELD_START => $this->start,
         ];
     }
 
@@ -121,11 +138,16 @@ final class PeerNodeEntry extends BaseDTO
 
         try {
             $name = trim(self::requireString($data, self::FIELD_NODE_NAME));
+            $start = self::requireNullableString($data, self::FIELD_START);
         } catch (InvalidFormatException $exception) {
             throw new PeerTransportException('Peer node entry is malformed: ' . $exception->getMessage(), 0, $exception);
         }
         if ($name === '') {
             throw new PeerTransportException('Peer node entry is missing the node name');
+        }
+
+        if ($start === '') {
+            throw new PeerTransportException('Peer node entry has a blank process start');
         }
 
         $roleValue = $data[self::FIELD_NODE_ROLE] ?? null;
@@ -143,6 +165,7 @@ final class PeerNodeEntry extends BaseDTO
             role: $role,
             capabilities: PeerDTO::normalizeCapabilities($data[self::FIELD_NODE_CAPABILITIES] ?? []),
             address: is_string($address) ? PeerAddress::fromString($address) : null,
+            start: $start,
         );
     }
 }

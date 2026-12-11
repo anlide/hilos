@@ -148,6 +148,23 @@ final class ClusterRegistry
         return array_values($this->nodes);
     }
 
+    /** @return iterable<string> Known ids, including offline nodes, bounded at this call */
+    public function knownNodeIds(): iterable
+    {
+        return $this->walkKnownNodeIds(count($this->nodeOrder));
+    }
+
+    /**
+     * @param int $count Number of known ids at capture
+     * @return iterable<string> Original membership in insertion order
+     */
+    private function walkKnownNodeIds(int $count): iterable
+    {
+        for ($position = 0; $position < $count; ++$position) {
+            yield $this->nodeOrder[$position];
+        }
+    }
+
     /** @return iterable<ClusterNode> Membership in insertion order, ending when the captured revision changes */
     public function visitNodes(): iterable
     {

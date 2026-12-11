@@ -116,6 +116,7 @@ final class DaemonManagerSubscriptionUpdateTest extends TestCase
         Hilos::$sr->subscribeToGroup(
             self::GROUP,
             new WebSocketGroupSubscribeSignalDTO(self::LIVE_ACCEPT_KEY, self::GROUP, ['seat' => '1']),
+            membershipGeneration: 0,
         );
 
         $this->queueGroupUpdate(self::UNKNOWN_ACCEPT_KEY, self::GROUP, ['seat' => '7']);

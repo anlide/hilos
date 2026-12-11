@@ -15,6 +15,8 @@ use Demo\EcommerceShop\Runtime\View\Context\EcommerceShopRtContext;
 use Hilos\Auth\Session\DTO\SessionStateSignalData;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
 use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Router\AgentSignalData;
@@ -22,9 +24,15 @@ use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\HilosException;
+use Hilos\Runtime\Exception\RtWriteBackpressureException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Socket\WebSocket\DTO\WebSocketGroupUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\RandomHelper;
+use PHPUnit\Framework\Attributes\TestWith;
 
 /**
  * Proves what the handshake leaves behind in a demo whose visitors stay nameless.
@@ -206,8 +214,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         );
     }
 
-    /** An anonymous browser's replacement session owns a different cart on the same socket. */
-    public function testReplacingAnAnonymousSessionMovesTheSocketToTheNewCart(): void
+    /** @param bool $hasPreviousCart Whether the replacement also invalidates a current cart membership */
+    #[TestWith([false], 'guest session alone')]
+    #[TestWith([true], 'guest session and cart')]
+    public function testReplacingAnAnonymousSessionMovesTheSocketToTheNewCart(bool $hasPreviousCart): void
     {
         $acceptKey = 'ecommerce-shop-cart-replace-ak';
         $this->handshake(RandomHelper::hex(16), $acceptKey);
@@ -217,6 +227,12 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertNotNull($connection->sessionId);
         $oldGroup = CartGroup::forSession($connection->sessionId, 0);
         self::assertSame($oldGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $oldGroup));
+        self::assertSame(0, $connection->membershipGeneration);
+        if (!$hasPreviousCart) {
+            Hilos::$sr->unsubscribeFromGroup($oldGroup, new WebSocketGroupUnsubscribeSignalDTO($acceptKey, $oldGroup));
+        }
+        $otherGroup = 'guest-session-fixture';
+        GroupMembership::join($acceptKey, $otherGroup, (new EcommerceShopAgent())->getAgentSignalSource());
         $replacement = Hilos::$db->sessions->actions->createAnonymous(RandomHelper::hex(16));
         $this->drainSignals();
 
@@ -231,6 +247,8 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         self::assertNull($connection->userId);
         self::assertSame($replacement->id, $connection->sessionId);
         self::assertSame($replacement->token, $connection->sessionToken);
+        self::assertSame(1, $connection->membershipGeneration);
+        self::assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $otherGroup));
         self::assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $oldGroup));
         $newGroup = CartGroup::forSession($replacement->id, 0);
         self::assertSame($newGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $newGroup));
@@ -248,12 +266,58 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
             if (in_array($name, $expected, true)) {
                 $sent[] = $name;
             }
-            if ($name === EcommerceShopSignalConstants::GUEST_CART_SEND) {
+            if ($signal->data instanceof GroupLeaveAllSignalData) {
+                self::assertSame([$acceptKey], $signal->data->acceptKeys);
+                self::assertSame(0, $signal->data->throughMembershipGeneration);
+                Hilos::$sr->unsubscribeFromAllGroups($acceptKey, $signal->data->throughMembershipGeneration);
+                self::assertSame($newGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $newGroup));
+            } elseif ($signal->data instanceof GroupJoinSignalData) {
+                self::assertSame(1, $signal->data->membershipGeneration);
+                self::assertSame($newGroup, $signal->data->group);
+            } elseif ($name === EcommerceShopSignalConstants::GUEST_CART_SEND) {
                 self::assertInstanceOf(AgentSignalData::class, $signal->data);
                 self::assertEquals(new GuestCartSendSignalData($replacement->id, 0), $signal->data->data);
             }
         }
         self::assertSame($expected, $sent);
+    }
+
+    public function testARefusedGenerationWriteLeavesTheGuestSessionReadyToRetry(): void
+    {
+        $acceptKey = 'ecommerce-shop-cart-retry-ak';
+        $token = RandomHelper::hex(16);
+        $this->handshake($token, $acceptKey);
+        $connection = Hilos::$rt->connections[$acceptKey];
+        $sessionId = $connection->sessionId;
+        self::assertNotNull($sessionId);
+        $oldCart = CartGroup::forSession($sessionId, 0);
+        Hilos::$sr->unsubscribeFromGroup($oldCart, new WebSocketGroupUnsubscribeSignalDTO($acceptKey, $oldCart));
+
+        $otherGroup = 'guest-session-fixture';
+        GroupMembership::join($acceptKey, $otherGroup, (new EcommerceShopAgent())->getAgentSignalSource());
+        $replacement = Hilos::$db->sessions->actions->createAnonymous(RandomHelper::hex(16));
+        $frame = new SessionStateSignalData($replacement->token, $replacement->id, null, [$acceptKey], rotationTicket: 'replacement-ticket');
+        $this->drainSignals();
+
+        RtOrdinaryAdmission::bindSourceQueue(new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1));
+        try {
+            $this->sessionState($frame);
+            self::fail('the worker has room for only the first of the two runtime writes');
+        } catch (RtWriteBackpressureException) {
+            self::assertSame($sessionId, $connection->sessionId);
+            self::assertSame($token, $connection->sessionToken);
+            self::assertSame(0, $connection->membershipGeneration);
+            self::assertSame($otherGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $otherGroup));
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        } finally {
+            RtOrdinaryAdmission::reset();
+        }
+
+        $this->sessionState($frame);
+        self::assertSame($replacement->id, $connection->sessionId);
+        self::assertSame(1, $connection->membershipGeneration);
+        self::assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $otherGroup));
+        self::assertSame(CartGroup::forSession($replacement->id, 0), Hilos::$sr->groupSubscriptionName($acceptKey, CartGroup::NAME));
     }
 
     /** Repeated identity and an in-place token rotation preserve memberships. */
@@ -278,6 +342,7 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
             self::assertNull($connection->userId);
             self::assertSame($sessionId, $connection->sessionId);
             self::assertSame($sessionToken, $connection->sessionToken);
+            self::assertSame(0, $connection->membershipGeneration);
             self::assertSame($cartGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $cartGroup));
             self::assertSame($otherGroup, Hilos::$sr->groupSubscriptionName($acceptKey, $otherGroup));
             self::assertEquals(
@@ -302,7 +367,10 @@ final class EcommerceShopAgentHandshakeTest extends IntegrationTestCase
         Database::sqlRun('UPDATE hilos_session SET cart_epoch = 1 WHERE id = ?', [$sessionId]);
         $this->sessionState(new SessionStateSignalData($token, $sessionId, null, [$acceptKey]));
 
-        self::assertNull(Hilos::$rt->connections[$acceptKey]->userId);
+        $connection = Hilos::$rt->connections[$acceptKey];
+        self::assertNull($connection->userId);
+        self::assertSame($sessionId, $connection->sessionId);
+        self::assertSame(1, $connection->membershipGeneration);
         self::assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $oldGroup));
         self::assertSame(CartGroup::forSession($sessionId, 1), Hilos::$sr->groupSubscriptionName($acceptKey, CartGroup::NAME));
         self::assertEquals(

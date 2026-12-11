@@ -1170,9 +1170,6 @@ final class AgentRestartsTest extends TestCase
                 $originWriter = $peer->activeLinkSnapshot()['origin'];
                 $originReader = $network->server('origin')->activeLinkSnapshot()['self'];
                 $originSession = $originWriter->nodeSession();
-                $originPrefix = $originReader->nodeSession()->session->receivedThrough();
-                $originWireStart = count($origin->deliveredFrames('self'));
-                self::assertSame($originPrefix, $originSession->session->admittedThrough());
                 new ReflectionProperty(PeerServer::class, 'agentRestartDoor')->setValue($peer, $master);
                 new ReflectionProperty(PeerServer::class, 'placement')->setValue($peer, $placement);
                 $peer->setClientSocketAttacher(static function (): void {});
@@ -1283,6 +1280,9 @@ final class AgentRestartsTest extends TestCase
                     $placement->noteNodeOnline('target', $now);
                     $peer->setClientSocketAttacher(static function (): void {});
                 }
+                $originPrefix = $originReader->nodeSession()->session->receivedThrough();
+                $originWireStart = count($origin->deliveredFrames('self'));
+                self::assertSame($originPrefix, $originSession->session->admittedThrough());
                 $peer->attachEventLoop($loop);
                 $targetLink = array_find($peer->getClients(), static fn (PeerLink $link): bool => $link->remoteIdentity()?->nodeId === 'target');
                 self::assertNotNull($targetLink);

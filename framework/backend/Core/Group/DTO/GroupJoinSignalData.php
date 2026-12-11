@@ -24,6 +24,7 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
     public const string group = 'group';
     public const string acceptKey = 'acceptKey';
     public const string params = 'params';
+    public const string membershipGeneration = 'membershipGeneration';
 
     /**
      * Creates a group join announcement.
@@ -31,18 +32,20 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
      * @param string $group Full group name the connection was let into
      * @param string $acceptKey WebSocket accept key of the joined connection
      * @param array<string, string> $params Subscription params carried by the join frame
+     * @param ?int $membershipGeneration Generation captured at admission, or null before queue admission
      */
     public function __construct(
         public readonly string $group,
         public readonly string $acceptKey,
         public readonly array $params = [],
+        public readonly ?int $membershipGeneration = null,
     ) {
     }
 
     /**
      * Converts the announcement to its array payload.
      *
-     * @return array<string, mixed> DTO payload in the `{group, acceptKey, params}` form
+     * @return array<string, mixed> DTO payload with the generation fixed at queue admission
      */
     public function toArray(): array
     {
@@ -50,6 +53,7 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
             self::group => $this->group,
             self::acceptKey => $this->acceptKey,
             self::params => $this->params,
+            self::membershipGeneration => $this->membershipGeneration,
         ];
     }
 
@@ -62,10 +66,16 @@ final class GroupJoinSignalData extends BaseDTO implements SignalDataInterface
      */
     public static function fromArray(array $data): static
     {
+        $generation = self::requireInt($data, self::membershipGeneration);
+        if ($generation < 0) {
+            throw new InvalidFormatException('Group join generation must be non-negative');
+        }
+
         return new static(
             group: self::requireString($data, self::group),
             acceptKey: self::requireString($data, self::acceptKey),
             params: self::optionalArray($data, self::params) ?? [],
+            membershipGeneration: $generation,
         );
     }
 }

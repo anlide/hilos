@@ -6,6 +6,7 @@ namespace Hilos\Runtime\View\Actions\Item;
 
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Group\GroupMembership;
+use Hilos\Database\Database;
 use Hilos\HilosException;
 use Hilos\Runtime\Exception\Actions\RtActionsCollectionNameNullException;
 use Hilos\Runtime\Exception\Actions\RtActionsStateCollectionNullException;
@@ -61,23 +62,38 @@ abstract class HilosConnectionActions extends RtActions
      * again is not a change and leaves the groups alone.
      *
      * @param ?int $userId Authenticated user id, or null for anonymous
+     * @param bool $resetMemberships Whether the owner's session or group scope independently changed
      * @throws RtActionsCollectionNameNullException When the collection name is unavailable
      * @throws RtTruthSourceWriteNotAllowedException When the caller is not the truth source
      * @throws InvalidArgumentException When the group leave-all announcement cannot be named
      * @throws RtWriteBackpressureException When the source's ordinary RT FIFO has no room; nothing was written
      * @throws HilosException Whatever the row's read of the diff or the preparation of its RT operation raises
      */
-    public function bindUser(?int $userId): void
+    public function bindUser(?int $userId, bool $resetMemberships = false): void
+    {
+        $this->writeConnectionIdentity(
+            [StateHilosConnection::userId => $userId],
+            $resetMemberships || $this->state->userId !== $userId,
+        );
+    }
+
+    /**
+     * @param array<string, mixed> $identity Fields of the accepted connection identity
+     * @param bool $resetMemberships Whether this write ends the previous memberships
+     * @throws HilosException When the runtime write or a group announcement is refused
+     * @throws InvalidArgumentException When the group leave-all announcement cannot be named
+     */
+    protected function writeConnectionIdentity(array $identity, bool $resetMemberships): void
     {
         $this->ensureCanWrite();
-
-        $changed = $this->state->userId !== $userId;
-        $this->applyDiffWithSync([
-            StateHilosConnection::userId => $userId,
-        ]);
-
-        if ($changed) {
-            GroupMembership::leaveAll($this->state->acceptKey);
+        $previousGeneration = $this->state->membershipGeneration;
+        if ($resetMemberships) {
+            $identity[StateHilosConnection::membershipGeneration] = $previousGeneration + 1;
+        }
+        $this->applyDiffWithSync($identity);
+        if ($resetMemberships) {
+            $acceptKey = $this->state->acceptKey;
+            Database::afterCommit(static fn () => GroupMembership::leaveAll($acceptKey, $previousGeneration));
         }
     }
 

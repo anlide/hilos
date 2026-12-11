@@ -171,6 +171,9 @@ class SignalDispatcher
     /** Retired branches outlive individual effects and advance in guarded master dispatch. */
     private readonly PeerCleanup $placementRefusalCleanup;
 
+    /** @var ?WeakMap<SignalDispatch, int> Work sleeping until the native loop replenishes the freeze allowance */
+    private ?WeakMap $freezeBudgetWaits = null;
+
     private int $signalHoldGeneration = 0;
 
     /** @var array<int, ParkedSignal> Signals held until their identity arrives; stable keys support finite live probes */
@@ -323,7 +326,8 @@ class SignalDispatcher
             return;
         }
         if (key($state->causalEffects) === $effect->effectId) {
-            for ($step = 0; $step < self::AGENT_REPORT_STEPS_PER_PORTION && isset($state->effects[$effect->effectId]); $step++) {
+            for ($step = 0; $step < self::AGENT_REPORT_STEPS_PER_PORTION
+                && isset($state->effects[$effect->effectId]) && $this->canAdvanceDispatch($effect); $step++) {
                 $this->advanceSignalEffect($effect->effectId);
             }
         }
@@ -404,7 +408,7 @@ class SignalDispatcher
                     $this->settleCommandCancellation($this->readyCommandCancellationId());
                     break;
                 case self::SIGNAL_EFFECT_SERVICE:
-                    $this->advanceSignalEffect(key($state->effects));
+                    $this->advanceSignalEffect($this->readySignalEffectId($state));
                     break;
             }
         }
@@ -425,11 +429,10 @@ class SignalDispatcher
             $service = $state->nextService;
             $state->nextService = ($service + 1) % self::SIGNAL_SERVICE_COUNT;
             $ready = match ($service) {
-                self::SIGNAL_RELEASE_SERVICE => $withWorkers && ($state->released !== null || $state->suspendedReleases !== []
-                    || $this->agentSignalHolds()->hasReleased()),
+                self::SIGNAL_RELEASE_SERVICE => $withWorkers && $this->hasRunnableReleasedSignal($state),
                 self::SIGNAL_ORDINARY_SERVICE => $this->hasRunnableOrdinarySignal($state, $withWorkers),
                 self::SIGNAL_CANCELLATION_SERVICE => $this->readyCommandCancellationId() !== null,
-                self::SIGNAL_EFFECT_SERVICE => $state->effects !== [],
+                self::SIGNAL_EFFECT_SERVICE => $this->readySignalEffectId($state) !== null,
             };
             if ($ready) {
                 return $service;
@@ -715,16 +718,29 @@ class SignalDispatcher
     {
         $state = $this->signalDispatchState();
         $dispatch->effectCohortWatermark ??= $state->effectCohortSequence;
-        $first = $state->effectCohorts->successor(null);
-        if (($first !== null && $first <= $dispatch->effectCohortWatermark)
-            || ($dispatch->effectCohortId !== null && isset($state->effectCohortCounts[$dispatch->effectCohortId]))) {
-            $effectId = key($state->causalEffects);
-            if ($effectId !== null) {
-                $this->advanceSignalEffect($effectId);
-                return;
+        $effect = $this->precedingSignalEffect($state, $dispatch);
+        if ($effect !== null) {
+            if ($this->canAdvanceDispatch($effect)) {
+                $this->advanceSignalEffect($effect->effectId);
             }
+        } elseif ($this->canAdvanceDispatch($dispatch)) {
+            $this->advanceOwnedSignal($dispatch);
         }
-        $this->advanceOwnedSignal($dispatch);
+    }
+
+    /**
+     * @param SignalDispatchState $state Original effect FIFO and causal boundaries
+     * @param SignalDispatch $dispatch Delivery that may owe an earlier effect
+     * @return ?SignalDispatch Oldest prerequisite, including a budget wait
+     */
+    private function precedingSignalEffect(SignalDispatchState $state, SignalDispatch $dispatch): ?SignalDispatch
+    {
+        $first = $state->effectCohorts->successor(null);
+        if (($first !== null && $first <= ($dispatch->effectCohortWatermark ?? $state->effectCohortSequence))
+            || ($dispatch->effectCohortId !== null && isset($state->effectCohortCounts[$dispatch->effectCohortId]))) {
+            return $state->effects[key($state->causalEffects)] ?? null;
+        }
+        return null;
     }
 
     /**
@@ -758,6 +774,7 @@ class SignalDispatcher
         } finally {
             if (!$dispatch->hasWork()) {
                 $finished = $dispatch;
+                unset($this->freezeBudgetWaits[$finished]);
                 $dispatch = null;
                 try {
                     if ($finished->heldId !== null) {
@@ -845,11 +862,11 @@ class SignalDispatcher
         $generation = $workers?->pendingStopDispatch();
         // Installing the enqueue wake is one finite step, even for an empty or workerless FIFO.
         return $this->availableRouter(Hilos::$sr) !== null || $this->hasRunnableOrdinarySignal($state, $workers !== null)
-            || $state->effects !== [] || $this->placementRefusalCleanup->hasPending() || $state->prefixReleases !== []
+            || $this->readySignalEffectId($state) !== null || $this->placementRefusalCleanup->hasPending() || $state->prefixReleases !== []
             || $this->readyCommandCancellationId() !== null
             || ($workers !== null && ($state->identityProbe !== null || $state->identityDiscoveries !== []))
             || ($workers !== null && ($state->agentProbe !== null || $state->agentDiscoveries !== []))
-            || ($workers !== null && ($state->released !== null || $state->suspendedReleases !== [] || $this->agentSignalHolds()->hasReleased()))
+            || ($workers !== null && $this->hasRunnableReleasedSignal($state))
             || ($state->stop?->hasRunnableValidation() ?? false)
             || ($state->browsers?->hasRunnableValidation() ?? false)
             || ($generation !== null && ($state->stop?->workerServer !== $workers || $state->stop?->workerGeneration !== $generation));
@@ -863,10 +880,48 @@ class SignalDispatcher
     private function hasRunnableOrdinarySignal(SignalDispatchState $state, bool $withWorkers): bool
     {
         if ($state->active !== null) {
-            return !$state->active->waitingForFreezeBatch;
+            return !$state->active->waitingForFreezeBatch && ($state->active->preemptHoldId !== null
+                || $this->canAdvanceDispatch($this->precedingSignalEffect($state, $state->active) ?? $state->active));
         }
 
         return $state->peers !== [] || ($withWorkers && $state->identities !== []) || $state->runnableIntake($withWorkers) !== null;
+    }
+
+    /**
+     * @param SignalDispatchState $state Original dispatcher FIFO
+     * @return bool Whether a one-agent release can advance without retrying its sleeping predecessor
+     */
+    private function hasRunnableReleasedSignal(SignalDispatchState $state): bool
+    {
+        if ($state->released !== null) {
+            return $state->released->preemptHoldId !== null
+                || $this->canAdvanceDispatch($this->precedingSignalEffect($state, $state->released) ?? $state->released);
+        }
+        return $state->suspendedReleases !== [] || $this->agentSignalHolds()->hasReleased();
+    }
+
+    /**
+     * @param SignalDispatchState $state Original effects, including work held at its FIFO position
+     * @return ?int First effect ready for service, or an independent RT pump during a freeze wait
+     */
+    private function readySignalEffectId(SignalDispatchState $state): ?int
+    {
+        $id = key($state->effects);
+        if ($id === null || $this->canAdvanceDispatch($state->effects[$id])) {
+            return $id;
+        }
+        $rt = key($state->independentRtEffects);
+        return $rt !== null && $this->canAdvanceDispatch($state->effects[$rt]) ? $rt : null;
+    }
+
+    /**
+     * @param SignalDispatch $dispatch Lifetime whose budget wait may still belong to this pass
+     * @return bool Whether this pass may attempt its next step
+     */
+    private function canAdvanceDispatch(SignalDispatch $dispatch): bool
+    {
+        return !$dispatch->waitingForFreezeBudget || !isset($this->freezeBudgetWaits[$dispatch])
+            || $this->freezeBudgetWaits[$dispatch] !== $this->eventLoop?->dispatchNumber();
     }
 
     /** @return ?int Oldest finite caller cancellation ready to forget, excluding unconsumed input */
@@ -899,6 +954,7 @@ class SignalDispatcher
      * @param ?string $peerApplyContext Original peer apply warning context, inherited only by its cleanup effects
      * @param ?RtReplicaConfirmation $rtConfirmation Original RT receipt interval, absent for other lifecycle work
      * @param bool $workerLifecycle Whether a synchronous worker fact inherits the executing portion
+     * @param bool $independentRt Whether this ordinary RT pump can advance past a budget wait
      * @return SignalDispatch Newly queued effect, eligible for a separate bounded initial portion
      */
     public function queueSignalEffect(
@@ -907,6 +963,7 @@ class SignalDispatcher
         ?string $peerApplyContext = null,
         ?RtReplicaConfirmation $rtConfirmation = null,
         bool $workerLifecycle = false,
+        bool $independentRt = false,
     ): SignalDispatch {
         $state = $this->signalDispatchState();
         if ($workerLifecycle) {
@@ -928,6 +985,9 @@ class SignalDispatcher
         $state->effectCohortCounts[$cohortId] = ($state->effectCohortCounts[$cohortId] ?? 0) + 1;
         $this->registerSignalEffect($state, $effect);
         $state->causalEffects[$effect->effectId] = true;
+        if ($independentRt) {
+            $state->independentRtEffects[$effect->effectId] = true;
+        }
         return $effect;
     }
 
@@ -977,7 +1037,7 @@ class SignalDispatcher
             $this->advanceOwnedSignal($state->effects[$id]);
         } finally {
             if ($state->effects[$id] === null) {
-                unset($state->effects[$id], $state->causalEffects[$id]);
+                unset($state->effects[$id], $state->causalEffects[$id], $state->independentRtEffects[$id]);
                 if ($cohortId !== null && --$state->effectCohortCounts[$cohortId] === 0) {
                     unset($state->effectCohortCounts[$cohortId]);
                     $state->effectCohorts->remove($cohortId);
@@ -1112,6 +1172,7 @@ class SignalDispatcher
         self::$enqueueOrigin = $dispatch;
         $this->runningPortion = $dispatch;
         try {
+            unset($this->freezeBudgetWaits[$dispatch]);
             if ($canceledHold !== null) {
                 $this->settleEffectHold(null, $canceledHold);
             } elseif ($dispatch->groupOperation !== null && !$dispatch->groupOperation->isCurrent()) {
@@ -1120,6 +1181,10 @@ class SignalDispatcher
                 $dispatch->cancel();
             } else {
                 $dispatch->runPortion($steps);
+                if ($dispatch->waitingForFreezeBudget && $this->eventLoop !== null) {
+                    $this->freezeBudgetWaits ??= new WeakMap();
+                    $this->freezeBudgetWaits[$dispatch] = $this->eventLoop->dispatchNumber();
+                }
             }
         } catch (Throwable $failure) {
             if ($stopOwned || ($stop?->includesDispatch($dispatch) ?? false)) {
@@ -2147,6 +2212,7 @@ class SignalDispatcher
         $this->sourceInterestDeliveryBinding = null;
         $this->readerInterestDeliveryBinding = null;
         $this->eventLoop = null;
+        $this->freezeBudgetWaits = null;
         $this->identitySignalTimer?->close();
         $this->identitySignalTimer = null;
         $this->signalDispatchWake?->close();
@@ -3410,7 +3476,7 @@ class SignalDispatcher
 
     /**
      * @param AgentManagerDaemon|PeerServer $source Original source incarnation
-     * @return Closure(Closure(SignalDispatch): Generator<int, void>, bool=, bool=, ?SignalDispatch=): void Weak source observer
+     * @return Closure(Closure(SignalDispatch): Generator<int, int|true|null>, bool=, bool=, ?SignalDispatch=): void Weak source observer
      */
     private function sourceInterestDelivery(AgentManagerDaemon|PeerServer $source): Closure
     {
@@ -3475,7 +3541,8 @@ class SignalDispatcher
     public function wakeRemainder(?WorkerServer $workers): void
     {
         $this->signalDispatchWake?->cancel();
-        if ($this->signalDispatchWake !== null && $this->hasRunnableSignalDispatch($workers)) {
+        if ($this->signalDispatchWake !== null
+            && ($this->hasRunnableSignalDispatch($workers) || ($this->freezeBudgetWaits?->count() ?? 0) > 0)) {
             $this->signalDispatchWake->markReady();
         }
     }

@@ -9,7 +9,9 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\Request\PeerPendingRequest;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\Session\PeerFrameReply;
+use Hilos\Cluster\Peer\Session\PeerMarkedPayload;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerPreparedPayload;
 use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -21,7 +23,7 @@ use Throwable;
 final readonly class PeerPackedFrame
 {
     /**
-     * @param string $json Packed main frame
+     * @param string|PeerMarkedPayload $json Packed main frame
      * @param PeerWriteLane $lane Writer destination of the main frame
      * @param string|PeerFrameReply|null $slot Numbered type or compact refusal of the main frame, or null for a link-local line
      * @param ?PeerPendingRequest $request Sender request to stamp at admission
@@ -29,7 +31,7 @@ final readonly class PeerPackedFrame
      * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
      */
     private function __construct(
-        public string $json,
+        public string|PeerMarkedPayload $json,
         public PeerWriteLane $lane,
         public string|PeerFrameReply|null $slot,
         public ?PeerPendingRequest $request,
@@ -42,13 +44,13 @@ final readonly class PeerPackedFrame
      * @param PeerServer $server Owner of local refusal callbacks
      * @param ?PeerNodeSession $destination Exact outbound generation, when authenticated
      * @param PeerDTO $frame Original frame determining delivery
-     * @param string $json Serialized payload or prepared request line
+     * @param string|PeerPreparedPayload $json Serialized payload or shared fragments of a numbered publication
      * @param ?PeerPendingRequest $request Request waiting for its session position
      * @param bool $freezeTransport Whether writer and retirement work shares the freeze budget
      * @return ?self Frame with its original RT mark, or null after a packing refusal
      */
     public static function pack(
-        PeerServer $server, ?PeerNodeSession $destination, PeerDTO $frame, string $json, ?PeerPendingRequest $request,
+        PeerServer $server, ?PeerNodeSession $destination, PeerDTO $frame, string|PeerPreparedPayload $json, ?PeerPendingRequest $request,
         bool $freezeTransport = false,
     ): ?self {
         if ($json === PeerDTO::JSON_ENCODING_FAILURE) {
@@ -56,7 +58,10 @@ final readonly class PeerPackedFrame
             return null;
         }
         $delivery = $frame->frameDelivery();
-        if ($delivery->carriesAfter()) {
+        if ($json instanceof PeerPreparedPayload) {
+            $after = $delivery->carriesAfter() ? PeerSessionWire::afterPrefix($destination?->outgoingRtRevision() ?? 0) : '';
+            $json = new PeerMarkedPayload($json, $after);
+        } elseif ($delivery->carriesAfter()) {
             try {
                 $json = PeerSessionWire::packAfter($json, $delivery, $destination?->outgoingRtRevision() ?? 0);
             } catch (PeerTransportException $failure) {

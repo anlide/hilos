@@ -7,12 +7,14 @@ namespace Hilos\Tests\Unit;
 use Hilos\Tests\Fixtures\SignalDispatcherFixture;
 use Closure;
 use Generator;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\Daemon\AbstractAgentDaemon;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
+use Hilos\Core\Daemon\ConnectionOrderWrite;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
@@ -33,6 +35,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerSourceInterestDTO;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Unit\Cluster\Peer\ScriptedPeerNetwork;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -91,18 +94,41 @@ final class DaemonManagerPeerInboundOrderTest extends TestCase
      */
     public function testABusyQueueWritesDbSyncBeforeAPageAccessReDecision(): void
     {
-        $daemon = $this->busyManager();
+        $network = new ScriptedPeerNetwork();
+        try {
+            $network->addNode(self::REMOTE_NODE);
+            $network->addNode('node-a', router: new SignalRouter());
+            $daemon = $network->within('node-a', fn () => $this->manager($network));
+            foreach ([self::REMOTE_NODE, 'node-a'] as $node) {
+                $network->within($node, static fn () => Hilos::$cluster->registerClientConnections(new ClusterClientLocation($node)));
+            }
+            $network->within('node-a', static function () use ($daemon): void {
+                Hilos::$cluster->registerClientSignalSink($daemon);
+                Hilos::$cluster->registerDbSyncSink($daemon);
+            });
+            $network->link(self::REMOTE_NODE, 'node-a');
+            $network->run();
 
-        $daemon->applyRemoteDbSync(self::REMOTE_NODE, SignalTypeConstants::DB_SYNC_UPDATED, $daemon->dbSyncUpdated());
-        $daemon->deliverPageAccessReassess(self::REMOTE_NODE, $daemon->pageAccessReassess());
+            $network->within('node-a', function () use ($daemon): void {
+                $this->drain($daemon);
+                $this->occupyQueue($daemon);
+            });
+            $network->within(self::REMOTE_NODE, static function () use ($network, $daemon): void {
+                $peer = $network->server(self::REMOTE_NODE);
+                $peer->broadcastDbSync(SignalTypeConstants::DB_SYNC_UPDATED, $daemon->dbSyncUpdated());
+                $peer->broadcastPageAccessReassess($daemon->pageAccessReassess());
+            });
+            $network->run();
 
-        $this->assertSame([], $daemon->workerServer->writtenFrames(), 'A busy queue writes nothing before the dispatcher runs');
-        $this->drain($daemon);
-
-        $this->assertSame([
-            WorkerDbSyncUpdatedMessageDTO::class,
-            WorkerPageAccessReassessMessageDTO::class,
-        ], $this->inboundFrames($daemon));
+            $this->assertSame([], $daemon->workerServer->writtenFrames(), 'A busy queue writes nothing before the dispatcher runs');
+            $network->within('node-a', fn () => $this->drain($daemon));
+            $this->assertSame([
+                WorkerDbSyncUpdatedMessageDTO::class,
+                WorkerPageAccessReassessMessageDTO::class,
+            ], $this->inboundFrames($daemon));
+        } finally {
+            $network->close();
+        }
     }
 
     /**
@@ -150,6 +176,13 @@ final class DaemonManagerPeerInboundOrderTest extends TestCase
     private function busyManager(): PeerInboundOrderTestManager
     {
         $daemon = $this->manager();
+        $this->occupyQueue($daemon);
+        return $daemon;
+    }
+
+    /** @param PeerInboundOrderTestManager $daemon Master whose first dispatch portion must stay busy */
+    private function occupyQueue(PeerInboundOrderTestManager $daemon): void
+    {
         SignalDispatcherFixture::queue($daemon, static function (): Generator {
             yield;
             // 512 yields outlive one 64-step portion, so this head is still queued afterwards.
@@ -158,13 +191,16 @@ final class DaemonManagerPeerInboundOrderTest extends TestCase
             }
         });
         $daemon->workerServer->forgetFrames();
-
-        return $daemon;
     }
 
-    private function manager(): PeerInboundOrderTestManager
+    /**
+     * @param ?ScriptedPeerNetwork $network Network supplying the master's peer server
+     * @return PeerInboundOrderTestManager Master with its dispatch loop attached
+     */
+    private function manager(?ScriptedPeerNetwork $network = null): PeerInboundOrderTestManager
     {
         $daemon = new PeerInboundOrderTestManager();
+        $network?->registerMaster('node-a', $daemon);
         $this->daemon = $daemon;
         $this->loop = new EventLoop();
         new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $this->loop);
@@ -417,6 +453,23 @@ final class PeerInboundOrderTestWorkerClient extends WorkerClient
             $this->written = [];
         }
         $this->written[] = rtrim($bytes, "\n");
+    }
+
+    /**
+     * @param string $message Ordered frame written to this worker
+     * @param ?Closure(): bool $inTurn Whether the publisher's order is still current
+     * @return ConnectionOrderWrite Result of the write to this recording connection
+     */
+    public function sendConnectionOrder(string $message, ?Closure $inTurn = null): ConnectionOrderWrite
+    {
+        $receipt = new ConnectionOrderWrite();
+        if ($inTurn === null || $inTurn()) {
+            $this->written[] = $message;
+            $receipt->complete();
+        } else {
+            $receipt->refuse();
+        }
+        return $receipt;
     }
 
     /**

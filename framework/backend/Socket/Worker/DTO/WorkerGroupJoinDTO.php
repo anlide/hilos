@@ -75,7 +75,7 @@ class WorkerGroupJoinDTO extends WorkerDTO
      * @param array<string, mixed> $data Source data (payload)
      * @return static DTO instance
      * @throws InvalidArgumentException When the join payload is not an object
-     * @throws InvalidFormatException When the join payload is missing the group name or the accept key
+     * @throws InvalidFormatException When the join payload is missing the group name, accept key or a non-negative generation
      */
     public static function fromArray(array $data): static
     {

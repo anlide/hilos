@@ -69,26 +69,26 @@ final class GroupMembership
      * Ends every group membership of one connection, everywhere it was written.
      *
      * The mirror of this worker is cleared at once; the master and, through it, every other
-     * worker and every other node learn it from the `group_leave_all` frame. The frame is queued
-     * now rather than after the commit: it has to leave ahead of the handshake answer of the same
-     * session frame and of every join queued after it, and a rolled-back change of person costs
-     * no more than a second join.
+     * worker learn it from the `group_leave_all` frame. The master issues the peer orders.
+     * The owner calls this after its identity write stands, before the handshake answer and
+     * before any join for the new identity.
      *
      * @param string $acceptKey Connection whose person changed
+     * @param int $throughMembershipGeneration Largest generation to remove
      * @throws InvalidArgumentException When the leave-all announcement cannot be named
      */
-    public static function leaveAll(string $acceptKey): void
+    public static function leaveAll(string $acceptKey, int $throughMembershipGeneration): void
     {
         if ($acceptKey === '') {
             return;
         }
 
-        Hilos::$sr?->unsubscribeFromAllGroups($acceptKey);
+        Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $throughMembershipGeneration);
         Hilos::$sr?->queueSignal(
             signalSource: new SignalSource(SignalSource::RT),
             signalType: new SignalType(SignalTypeConstants::GROUP_LEAVE_ALL),
             signalName: new SignalName(SignalTypeConstants::GROUP_LEAVE_ALL),
-            signalData: new GroupLeaveAllSignalData([$acceptKey]),
+            signalData: new GroupLeaveAllSignalData([$acceptKey], throughMembershipGeneration: $throughMembershipGeneration),
         );
     }
 }

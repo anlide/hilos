@@ -4,6 +4,11 @@ declare(strict_types=1);
 
 namespace Hilos\Cluster;
 
+use Closure;
+use Generator;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Core\EventLoop\Exception\EventLoopException;
 use Hilos\Core\Exception\InvalidArgumentException;
@@ -83,31 +88,12 @@ interface ClientSignalSink
     public function deliverCommandReply(SignalDTO $signal): void;
 
     /**
-     * Closes the sibling connections this node holds after another node rotates a session.
-     *
-     * @param string $originNodeId Id of the node that spent the rotation ticket
-     * @param list<string> $acceptKeys Sibling connection keys to close when held here
+     * @param ConnectionsOrder $order Local effect, retained across sessions while the publisher still owes it
+     * @param ConnectionsApplied $identity Exact identity of the ongoing effect, across session replacements
+     * @param Closure(): bool $isCurrent Whether the order still owns the effect about to run
+     * @return Generator<int, ?true, mixed, ConnectionOrderResult> Portioned execution and its result, with true marking a budget wait
      */
-    public function dropConnectionsForNode(string $originNodeId, array $acceptKeys): void;
-
-    /**
-     * Writes a remote page access re-decision announcement to this node's workers.
-     *
-     * @param string $originNodeId Id of the announcing node
-     * @param SignalDTO $signal By-user or by-connection announcement
-     */
-    public function deliverPageAccessReassess(string $originNodeId, SignalDTO $signal): void;
-
-    /**
-     * Drops every group membership of connections whose person changed on another node (HIL-1284).
-     *
-     * Clears this node's registry and every one of its workers' mirrors; a key held nowhere here
-     * is matched by nobody, and the announcement is not forwarded.
-     *
-     * @param string $originNodeId Id of the announcing node
-     * @param list<string> $acceptKeys Connections leaving every group
-     */
-    public function deliverGroupLeaveAll(string $originNodeId, array $acceptKeys): void;
+    public function applyConnectionOrder(ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent): Generator;
 
     /**
      * Recovers browser page handoffs when the peer transport completes a handshake.

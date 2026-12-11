@@ -49,7 +49,25 @@ final class PeerSessionWire
             throw new PeerTransportException('Outgoing peer after position must be nonnegative');
         }
 
-        return sprintf('{"%s":%d,', self::FIELD_AFTER, $outgoingRevision) . substr($payload, 1);
+        return '{' . self::afterPrefix($outgoingRevision) . substr($payload, 1);
+    }
+
+    /**
+     * @param int $revision Validated nonnegative outgoing RT position
+     * @return string Exact session field before a shared body
+     */
+    public static function afterPrefix(int $revision): string
+    {
+        return sprintf('"%s":%d,', self::FIELD_AFTER, $revision);
+    }
+
+    /**
+     * @param int $revision Validated nonnegative outgoing RT position
+     * @return int Bytes needed to stamp the mark on a prepared publication
+     */
+    public static function afterBytes(int $revision): int
+    {
+        return strlen(self::FIELD_AFTER) + strlen((string)$revision) + strlen('"":,');
     }
 
     /**
@@ -63,7 +81,10 @@ final class PeerSessionWire
             return (new PeerSessionAckDTO($envelope->acknowledged))->toJson();
         }
 
-        return self::prefix($envelope->sequence, $envelope->acknowledged) . substr($envelope->payload, 1);
+        $prefix = self::prefix($envelope->sequence, $envelope->acknowledged);
+        return $envelope->payload instanceof PeerMarkedPayload
+            ? $envelope->payload->line($prefix)
+            : $prefix . substr($envelope->payload, 1);
     }
 
     /**

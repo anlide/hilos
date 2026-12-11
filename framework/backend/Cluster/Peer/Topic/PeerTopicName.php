@@ -63,15 +63,23 @@ enum PeerTopicName: string
         };
     }
 
-    /** @return PeerFrameDelivery Session delivery shared by a topic's snapshots and changes */
-    public function frameDelivery(): PeerFrameDelivery
+    /**
+     * @param PeerTopicPicture|PeerTopicChange|null $body Body selecting any content-dependent delivery
+     * @return PeerFrameDelivery Session delivery for the topic publication
+     */
+    public function frameDelivery(PeerTopicPicture|PeerTopicChange|null $body = null): PeerFrameDelivery
     {
         return new PeerFrameDelivery(
             DeliveryClass::State,
             PeerLane::Control,
             afterWrites: match ($this) {
                 self::RtClaims, self::RtClaimRefusals, self::HostedAgents => true,
-                self::Membership, self::Freeze, self::BrowserConnections, self::SourceInterest, self::PlacementView => false,
+                self::BrowserConnections => match (true) {
+                    $body instanceof ConnectionsPicture => $body->carriesReassessment(),
+                    $body instanceof ConnectionsChange => $body->carriesReassessment(),
+                    default => false,
+                },
+                self::Membership, self::Freeze, self::SourceInterest, self::PlacementView => false,
             },
             orderGroups: $this->orderGroups(),
         );

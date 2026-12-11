@@ -15,7 +15,10 @@ use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
@@ -179,6 +182,60 @@ final class PeerTopicCopyTest extends TestCase
         self::assertTrue($copy->fresh);
         self::assertSame(1, $copy->version);
         self::assertSame($picture, $copy->picture);
+    }
+
+    public function testConnectionsCopyAppliesRecordsByTheirExactKeys(): void
+    {
+        $topic = PeerTopicName::BrowserConnections;
+        $copy = new PeerTopicCopy($topic, $this->owner->nodeId);
+        $first = new ConnectionsOrder(1, 'recipient', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'tab-a');
+        $second = new ConnectionsOrder(
+            2, 'recipient', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'tab-b', throughMembershipGeneration: 3,
+        );
+        $remove = new ConnectionsApplied('origin', 'old-start', 1);
+        $keep = new ConnectionsApplied('origin', 'new-start', 1);
+        $add = new ConnectionsApplied('other-origin', 'old-start', 1);
+        $snapshot = new ConnectionsPicture(['open'], [$first], [$remove, $keep]);
+        $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO($topic, 1, $snapshot));
+
+        $change = new ConnectionsChange(
+            ['new'], ['open'], putOrders: [$second], removeOrders: [1], putApplied: [$add], removeApplied: [$remove],
+        );
+        self::assertSame($change, $copy->applyChange($this->owner, new PeerTopicChangeDTO($topic, 2, $change)));
+        self::assertSame($change, $copy->applyChange($this->owner, new PeerTopicChangeDTO($topic, 3, $change)));
+        self::assertEquals(new ConnectionsPicture(['new'], [$second], [$keep, $add]), $copy->picture);
+        self::assertSame([$first], $snapshot->orders);
+        self::assertSame([$remove, $keep], $snapshot->applied);
+    }
+
+    /**
+     * @param bool $snapshot Whether the producer reused the number in a picture
+     */
+    #[TestWith([true])]
+    #[TestWith([false])]
+    public function testAnOrderNumberReusedByMistakeLeavesTheAcceptedPictureIntact(bool $snapshot): void
+    {
+        $topic = PeerTopicName::BrowserConnections;
+        $copy = new PeerTopicCopy($topic, $this->owner->nodeId);
+        $first = new ConnectionsOrder(1, 'recipient', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'tab-a');
+        $second = new ConnectionsOrder(1, 'recipient', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'tab-b');
+        $accepted = new ConnectionsPicture(['open'], [$first]);
+        $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO($topic, 1, $accepted));
+
+        $this->expectException(PeerTransportException::class);
+        $this->expectExceptionMessage('Connections order 1 changed meaning');
+        try {
+            if ($snapshot) {
+                $copy->applySnapshot($this->owner, new PeerTopicSnapshotDTO($topic, 2, new ConnectionsPicture(['new'], [$second])));
+            } else {
+                $change = new ConnectionsChange(['new'], ['open'], putOrders: [$second]);
+                $copy->applyChange($this->owner, new PeerTopicChangeDTO($topic, 2, $change));
+            }
+        } finally {
+            self::assertSame($accepted, $copy->picture);
+            self::assertSame(1, $copy->version);
+            self::assertTrue($copy->fresh);
+        }
     }
 
     public function testEndedClaimsCopyWaitsForANewSessionBeforeUsingChanges(): void

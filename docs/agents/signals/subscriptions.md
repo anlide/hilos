@@ -32,7 +32,8 @@ Agent:        onSignalGroupSubscribe() called after, as a side channel
 
 On a cluster, the group owner's worker and its local master record the join.
 The master hosting the socket on another node receives no join record. Only
-membership removals fan out to peer nodes through `peer_group_leave_all`.
+membership removals travel to peer processes witnessed at issue time through
+`leaveGroups` orders in the `browser_connections` topic.
 If the owner's node is lost, the membership is lost with its master. A socket
 on another node stays outside the group until its client joins again. The
 next client-initiated join can follow a new socket, a handshake response, a
@@ -89,11 +90,14 @@ PAGE_UNSUBSCRIBE / GROUP_UNSUBSCRIBE
 Writing a new person on a connection — `HilosConnectionActions::bindUser()` with a
 user id other than the one it held: sign-out, sign-in, the start and end of an
 impersonation from the browser or the CLI, a block — ends EVERY group membership of
-that connection, on every master of the cluster and in every worker mirror
-(`GroupMembership::leaveAll()`: the worker frame `group_leave_all`, which the master
-applies at receipt and fans out to its other workers, and the peer frame
-`peer_group_leave_all` to every other node). Writing the same person again is not a
-change and leaves the groups alone. The connection is let back in by whoever lets it
+that connection through its previous membership generation. A join accepted in a
+later generation survives that cutoff. The master applies the worker's
+`group_leave_all` at receipt and forwards it to its other workers. It issues
+`leaveGroups` orders in `browser_connections` only for exact `(nodeId, start)` pairs
+known when the order is created, from a direct authenticated handshake or a
+published membership observation of a neighbour that handshook with that process.
+A node known only by `nodeId` gets no order, even after its start becomes known.
+Writing the same person again without another group reset leaves the groups alone. The connection is let back in by whoever lets it
 in today: the client (the notification bell joins the new person's group) and the
 page's answer (the joins a page makes in `onSubscribeAfterResponse()` when it is
 re-answered for the new person). The membership of the "Access closed" card's data

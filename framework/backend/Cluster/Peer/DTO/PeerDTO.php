@@ -37,12 +37,9 @@ use Hilos\Socket\Transport\BrowserSignalJsonShape;
  * attached to, and the client-forward frame ({@see PeerClientSignalDTO}) is what that
  * addressing then sends; the fan-out frame ({@see PeerClientFanoutDTO}) is what the same
  * index cannot help with, since which browsers a fan-out reaches is answered by each node's
- * own subscription registry rather than by an address; the sibling-drop frame
- * ({@see PeerConnectionDropDTO}) asks every master to close rotated-session sockets
- * it holds, the page access re-decision frame ({@see PeerPageAccessReassessDTO})
- * carries an announcement to every node's workers, and the group leave-all frame
- * ({@see PeerGroupLeaveAllDTO}) drops every group membership of connections whose person
- * changed on every node; the reply frames
+ * own subscription registry. The browser connections topic also carries orders to close
+ * rotated-session sockets, remove group memberships, and reassess page access, along with
+ * applied records from their recipients. The reply frames
  * ({@see PeerHttpReplyDTO}, {@see PeerCommandReplyDTO}) return agent answers directly to the
  * node holding a parked connection; the RT claims topic publishes each node's right to make
  * RT writes. Only the leader judges overlapping claims and publishes the addressed refusals topic
@@ -105,10 +102,11 @@ abstract class PeerDTO extends BaseDTO
     /**
      * @param array<string, mixed> $data Associatively decoded peer frame
      * @param string $json Original JSON of the same frame, used to recover object/list shapes
+     * @param bool $deferConnectionsIndex Whether the native session will check the reassessment index
      * @return self Parsed frame
      * @throws PeerTransportException When the type is unknown or its payload is malformed
      */
-    public static function fromWireData(array $data, string $json): self
+    public static function fromWireData(array $data, string $json, bool $deferConnectionsIndex = false): self
     {
         $typeValue = $data[self::TYPE] ?? null;
         $type = is_string($typeValue) ? $typeValue : null;
@@ -121,7 +119,7 @@ abstract class PeerDTO extends BaseDTO
             PeerHelloDTO::MESSAGE_TYPE => PeerHelloDTO::fromArray($data),
             PeerWelcomeDTO::MESSAGE_TYPE => PeerWelcomeDTO::fromArray($data),
             PeerSessionAckDTO::MESSAGE_TYPE => PeerSessionAckDTO::fromArray($data),
-            PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json),
+            PeerTopicSnapshotDTO::MESSAGE_TYPE => PeerTopicSnapshotDTO::fromArray($data, $json, deferConnectionsIndex: $deferConnectionsIndex),
             PeerTopicChangeDTO::MESSAGE_TYPE => PeerTopicChangeDTO::fromArray($data, $json),
             PeerFreezePartDTO::MESSAGE_TYPE => PeerFreezePartDTO::fromArray($data),
             PeerTopicResyncDTO::MESSAGE_TYPE => PeerTopicResyncDTO::fromArray($data),
@@ -147,9 +145,6 @@ abstract class PeerDTO extends BaseDTO
             PeerRtReplicaOfferDTO::MESSAGE_TYPE => PeerRtReplicaOfferDTO::fromArray($data),
             PeerClientSignalDTO::MESSAGE_TYPE => PeerClientSignalDTO::fromArray($data),
             PeerClientFanoutDTO::MESSAGE_TYPE => PeerClientFanoutDTO::fromArray($data),
-            PeerConnectionDropDTO::MESSAGE_TYPE => PeerConnectionDropDTO::fromArray($data),
-            PeerPageAccessReassessDTO::MESSAGE_TYPE => PeerPageAccessReassessDTO::fromArray($data),
-            PeerGroupLeaveAllDTO::MESSAGE_TYPE => PeerGroupLeaveAllDTO::fromArray($data),
             PeerHttpReplyDTO::MESSAGE_TYPE => PeerHttpReplyDTO::fromArray($data),
             PeerCommandReplyDTO::MESSAGE_TYPE => PeerCommandReplyDTO::fromArray($data),
             PeerProtectedModeEnableDTO::MESSAGE_TYPE => PeerProtectedModeEnableDTO::fromArray($data),

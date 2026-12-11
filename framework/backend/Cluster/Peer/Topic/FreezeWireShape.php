@@ -41,8 +41,6 @@ enum FreezeWireShape
     case ProgressPositions;
     case Admissions;
     case Hashes;
-    case ReassessmentObject;
-    case ReassessmentArray;
 
     /**
      * @param ?string $key Current record field, or null in a list
@@ -53,7 +51,6 @@ enum FreezeWireShape
     public function shapeOf(?string $key, bool $object): self
     {
         $shape = match ($this) {
-            self::ReassessmentObject, self::ReassessmentArray => $object ? self::ReassessmentObject : self::ReassessmentArray,
             self::Picture => match ($key) {
                 FreezePicture::FIELD_INTENT => self::Intent,
                 FreezePicture::FIELD_APPLIED => self::Applied,
@@ -108,9 +105,6 @@ enum FreezeWireShape
     public function accept(array &$fields, ?string $key, mixed $value, ?bool $hasText): void
     {
         switch ($this) {
-            case self::ReassessmentArray:
-                $fields[] = $value;
-                return;
             case self::Issuers:
                 if ($key === null || !is_int($value) || $value < 1) {
                     throw new PeerTransportException('Freeze releasedThrough requires issuers and positive ordinals');
@@ -214,7 +208,6 @@ enum FreezeWireShape
                 ),
                 self::WorkerCircle => self::workerCircle($fields, $retire),
                 self::NodeReport => self::nodeReport($fields, $retire),
-                self::ReassessmentObject, self::ReassessmentArray => $fields,
                 default => new FreezeWireStorage($this, $fields, $seen, $retire),
             };
         } catch (InvalidFormatException $failure) {
@@ -287,8 +280,7 @@ enum FreezeWireShape
     private function isList(): bool
     {
         return match ($this) {
-            self::ReleaseIds, self::Roster, self::ProgressPositions, self::Admissions, self::Hashes, self::ReportNodes,
-                self::ReassessmentArray => true,
+            self::ReleaseIds, self::Roster, self::ProgressPositions, self::Admissions, self::Hashes, self::ReportNodes => true,
             default => false,
         };
     }

@@ -14,6 +14,7 @@ use Hilos\Cluster\Peer\Topic\MembershipLeadershipClaim;
 use Hilos\Cluster\Peer\Topic\MembershipPicture;
 use Hilos\Cluster\Peer\Topic\MembershipTopic;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
+use Hilos\Tests\Unit\Cluster\Peer\PeerTestMembership;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestTls;
 use PHPUnit\Framework\TestCase;
@@ -39,12 +40,12 @@ final class MembershipTopicTest extends TestCase
     /** Reload supplies the local record even on a node without a coordinator. */
     public function testSlavePublishesLocalConfigurationChangesWithNoLeadershipClaim(): void
     {
-        $local = new PeerNodeEntry('a', 'A', NodeRole::Slave, [], null);
+        $local = new PeerNodeEntry('a', 'A', NodeRole::Slave, [], null, 'local-start');
         $topic = new MembershipTopic($local, static fn (): bool => false, static fn (): bool => false);
         $topic->recordLocal($local);
         self::assertSame(1, $topic->publisher->snapshot()->version);
 
-        $renamed = new PeerNodeEntry('a', 'Renamed', NodeRole::Slave, [], null);
+        $renamed = new PeerNodeEntry('a', 'Renamed', NodeRole::Slave, [], null, 'local-start');
         $topic->recordLocal($renamed);
         $snapshot = $topic->publisher->snapshot();
         self::assertSame(2, $snapshot->version);
@@ -63,33 +64,42 @@ final class MembershipTopicTest extends TestCase
             return $source === $current;
         }, static fn (): bool => false);
         $owner = new PeerNodeEntry('b', 'B', NodeRole::Slave, [], new PeerAddress('localhost', 9000));
-        $neighbor = new PeerNodeEntry('c', 'C', NodeRole::Master, [], null);
-        $picture = new MembershipPicture([$owner, $neighbor], null, null);
+        $neighbor = new PeerNodeEntry('c', 'C', NodeRole::Master, [], null, 'neighbor-start');
+        $withoutStart = new PeerNodeEntry('d', 'D', NodeRole::Slave, [], null);
+        $picture = new MembershipPicture([$owner, $neighbor, $withoutStart], null, null);
         $copy = $topic->copyFor($first);
         $copy->applySnapshot($first, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 8, $picture));
         foreach ($picture->nodes as $entry) {
             $topic->recordFirstHand($first, $entry);
         }
-        self::assertSame([$owner, $neighbor], $copy->picture->nodes);
-        self::assertSame([$local, $owner], $topic->publisher->snapshot()->picture->nodes);
+        self::assertSame([$owner, $neighbor, $withoutStart], $copy->picture->nodes);
+        self::assertEquals([$local, $owner->withStart('start')], $topic->publisher->snapshot()->picture->nodes);
         self::assertSame(2, $topic->publisher->snapshot()->version);
+        self::assertSame('start', $topic->directStart('b'));
+        self::assertSame('neighbor-start', $topic->observedStart('c', ['b' => $first]));
+        self::assertNull($topic->directStart('c'));
+        self::assertNull($topic->observedStart('d', ['b' => $first]));
 
-        $topic->markStale($first);
+        $copy->applyChange($first, PeerTestMembership::change(10, $neighbor));
         self::assertFalse($copy->fresh);
+        self::assertNull($topic->observedStart('c', ['b' => $first]));
+        self::assertSame('start', $topic->directStart('b'));
+        $topic->markStale($first);
         $current = new PeerNodeSession($server, 'b', 'next', 'restart', static function (): void {});
         self::assertNull($topic->copyFor($first));
         self::assertSame($copy, $topic->copyFor($current));
         $copy->applySnapshot($current, new PeerTopicSnapshotDTO(PeerTopicName::Membership, 1, $picture));
         $topic->markStale($first);
         self::assertTrue($copy->fresh);
-        $topic->recordFirstHand($current, new PeerNodeEntry('b', 'B', NodeRole::Slave, [], new PeerAddress('localhost', 9000)));
-        self::assertSame(2, $topic->publisher->snapshot()->version);
+        $topic->recordFirstHand($current, $owner);
+        self::assertSame(3, $topic->publisher->snapshot()->version);
+        self::assertSame('restart', $topic->directStart('b'));
 
         $updated = new PeerNodeEntry('b', 'B', NodeRole::Slave, ['jobs'], $owner->address);
         $topic->recordFirstHand($current, $updated);
         $topic->recordFirstHand($first, $owner);
         $snapshot = $topic->publisher->snapshot();
-        self::assertSame(3, $snapshot->version);
-        self::assertSame([$local, $updated], $snapshot->picture->nodes);
+        self::assertSame(4, $snapshot->version);
+        self::assertEquals([$local, $updated->withStart('restart')], $snapshot->picture->nodes);
     }
 }

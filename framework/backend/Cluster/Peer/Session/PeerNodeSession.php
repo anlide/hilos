@@ -847,19 +847,18 @@ final class PeerNodeSession
      * @param ?EventLoop $loop Master dispatch owning the native budget, null on the unbound path
      * @param Closure(): bool $reserve Reserve the complete reassessment before releasing its native RT turn
      * @param int $bytes Wire bytes kept in this turn until dispatch or retirement
+     * @param Closure(): void $unwritten Reconsiders the original recipient if this session ends before publication
      */
-    public function writeWindowInTurn(Closure $write, ?EventLoop $loop, Closure $reserve, int $bytes): void
+    public function writeWindowInTurn(Closure $write, ?EventLoop $loop, Closure $reserve, int $bytes, Closure $unwritten): void
     {
         ++$this->waitingWindowTurns;
         $release = function () use ($write): void {
             --$this->waitingWindowTurns;
             $write();
         };
-        if ($loop !== null) {
-            $this->rtSyncStream()->writeWindowInTurn($release, $loop, $reserve, $bytes);
-        } elseif ($this->rtSyncStream !== null || $this->unboundFreezeTurn !== null) {
-            $this->rtSyncStream()->writeInTurn($release);
-        } else {
+        if ($loop !== null || $this->rtSyncStream !== null || $this->unboundFreezeTurn !== null) {
+            $this->rtSyncStream()->writeWindowInTurn($release, $loop, $reserve, $bytes, $unwritten);
+        } elseif ($reserve()) {
             $release();
         }
     }

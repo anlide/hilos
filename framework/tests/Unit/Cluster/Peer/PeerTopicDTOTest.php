@@ -424,11 +424,13 @@ final class PeerTopicDTOTest extends TestCase
             ['rtCollections' => ['rows', '0'], 'dbCollections' => ['rows']], false, [],
         ];
         yield 'connections snapshot' => [
-            PeerTopicName::BrowserConnections, new ConnectionsPicture(['tab-a']), 'browser_connections', ['acceptKeys' => ['tab-a']], false, [],
+            PeerTopicName::BrowserConnections, new ConnectionsPicture(['tab-a']), 'browser_connections',
+            ['acceptKeys' => ['tab-a'], 'orders' => [], 'applied' => []], false, [],
         ];
         yield 'connections change' => [
             PeerTopicName::BrowserConnections, new ConnectionsChange(['tab-b'], ['tab-a']), 'browser_connections',
-            ['opened' => ['tab-b'], 'closed' => ['tab-a']], false, [],
+            ['opened' => ['tab-b'], 'closed' => ['tab-a'], 'putOrders' => [], 'removeOrders' => [], 'putApplied' => [], 'removeApplied' => []],
+            false, [],
         ];
 
         $claim = new PeerRtClaimEntry('owner:a', 'owner', 'a', ['singletons', 'rows'], ['singletons'], ['rows' => ['row-a']]);
@@ -774,7 +776,9 @@ final class PeerTopicDTOTest extends TestCase
 
     public function testNodeEntryRoundTrips(): void
     {
-        $entry = new PeerNodeEntry('node-b', 'Node node-b', NodeRole::Slave, ['cpu'], PeerAddress::fromString('10.0.0.2:9000'));
+        $entry = new PeerNodeEntry(
+            'node-b', 'Node node-b', NodeRole::Slave, ['cpu'], PeerAddress::fromString('10.0.0.2:9000'), 'peer-start',
+        );
 
         $restored = PeerNodeEntry::fromArray($entry->toArray());
 
@@ -783,6 +787,7 @@ final class PeerTopicDTOTest extends TestCase
         $this->assertSame(NodeRole::Slave, $restored->role);
         $this->assertSame(['cpu'], $restored->capabilities);
         $this->assertSame('10.0.0.2:9000', $restored->address?->toString());
+        $this->assertSame('peer-start', $restored->start);
     }
 
     /**
@@ -801,6 +806,7 @@ final class PeerTopicDTOTest extends TestCase
                 PeerNodeEntry::FIELD_NODE_ROLE,
                 PeerNodeEntry::FIELD_NODE_CAPABILITIES,
                 PeerNodeEntry::FIELD_ADDRESS,
+                PeerNodeEntry::FIELD_START,
             ],
             array_keys($entry->toArray()),
         );

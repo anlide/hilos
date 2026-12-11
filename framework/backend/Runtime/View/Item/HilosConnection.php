@@ -30,6 +30,7 @@ use Hilos\HilosException;
  * @property-read ?int $userId Authenticated user id, or null while anonymous
  * @property-read int $connectedAt UTC epoch milliseconds when the socket row was created
  * @property-read bool $probablyOffline Whether the socket went silent past its liveness window and is doubted
+ * @property-read int $membershipGeneration Generation of memberships admitted for this connection
  * @property-read HilosConnectionActions $actions Write operations for this connection
  */
 abstract class HilosConnection extends RtItem
@@ -50,6 +51,7 @@ abstract class HilosConnection extends RtItem
             StateHilosConnection::userId => $this->_state->userId,
             StateHilosConnection::connectedAt => $this->_state->connectedAt,
             StateHilosConnection::probablyOffline => $this->_state->probablyOffline,
+            StateHilosConnection::membershipGeneration => $this->_state->membershipGeneration,
             RtItem::actions => $this->getItemActions(),
             default => parent::__get($name),
         };

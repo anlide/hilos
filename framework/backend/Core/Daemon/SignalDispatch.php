@@ -129,12 +129,15 @@ final class SignalDispatch
     /** @var ?Closure(): bool Verification authority retained while the original socket awaited identity */
     public ?Closure $windowSubscribeCurrent = null;
 
+    /** This portion stopped on the shared freeze allowance. */
+    public private(set) bool $waitingForFreezeBudget = false;
+
     private ?SignalDTO $signal;
 
-    /** @var ?Generator<int, void> Work yields once before its first effect and once after every bounded step */
+    /** @var ?Generator<int, mixed> Work yields before its first effect and after each bounded step, true on a freeze budget wait */
     private ?Generator $work;
 
-    /** @var ?SplQueue<Generator<int, void>> Finite work retained at an executing step's FIFO position */
+    /** @var ?SplQueue<Generator<int, mixed>> Finite work retained at an executing step's FIFO position */
     private ?SplQueue $continuations = null;
 
     /** @var array<int, Generator<int, void>> Effect-free retirement cursors retained independently of the work */
@@ -142,7 +145,7 @@ final class SignalDispatch
 
     /**
      * @param ?SignalDTO $signal Original envelope, absent for a local lifecycle fact
-     * @param Closure(self): Generator<int, void> $workFactory Binds the continuation to this exact lifetime
+     * @param Closure(self): Generator<int, mixed> $workFactory Binds the continuation to this exact lifetime
      * @param ?ParkedAgentSignal $release Exact one-agent hold being released, or null for ordinary input
      * @param ?DeliveryCleanup $cleanup Existing guarded metadata retirement, absent for standalone consuming lifetimes
      * @param ?Closure(self, AgentDeliveryOutcome=): void $onAdmissionFailure Reports an unwritten send using the current agent address
@@ -237,7 +240,7 @@ final class SignalDispatch
     /**
      * Keeps a synchronous source decision at this effect's position before its next step.
      *
-     * @param Generator<int, void> $work Continuation with an effect-free initial yield
+     * @param Generator<int, mixed> $work Continuation with an effect-free initial yield
      */
     public function continueAfterStep(Generator $work): void
     {
@@ -269,6 +272,7 @@ final class SignalDispatch
      */
     public function runPortion(int $steps): void
     {
+        $this->waitingForFreezeBudget = false;
         if ($steps <= 0 || $this->work === null) {
             return;
         }
@@ -281,9 +285,11 @@ final class SignalDispatch
             for ($step = 0; $step < $steps && $this->work !== null; $step++) {
                 if ($this->continuations === null) {
                     $this->work->next();
+                    $this->waitingForFreezeBudget = $this->work?->current() === true;
                 } else {
                     $continuation = $this->continuations->bottom();
                     $continuation->next();
+                    $this->waitingForFreezeBudget = $continuation->current() === true;
                     if ($this->continuations !== null && !$continuation->valid()) {
                         $this->continuations->dequeue();
                         if ($this->continuations->isEmpty()) {
@@ -294,6 +300,9 @@ final class SignalDispatch
                 }
                 if ($this->work !== null && $this->continuations === null && !$this->work->valid()) {
                     $this->settle(SignalDispatchPhase::Complete);
+                }
+                if ($this->waitingForFreezeBudget) {
+                    break;
                 }
             }
         } catch (Throwable $failure) {
@@ -350,6 +359,7 @@ final class SignalDispatch
     {
         $this->origins?->observeTransition();
         $this->phase = $phase;
+        $this->waitingForFreezeBudget = false;
         if ($phase === SignalDispatchPhase::Failed && $this->onAdmissionFailure !== null) {
             try {
                 ($this->onAdmissionFailure)($this);

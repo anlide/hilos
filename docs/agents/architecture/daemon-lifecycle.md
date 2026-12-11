@@ -549,6 +549,19 @@ until its own handshake. `onNodeJoined` also fires on a membership change of a n
 that is online here: the node announced its own new capability, and a leader retries
 what it could not place.
 
+An observation published by one of this node's neighbors can carry the exact
+`(nodeId, start)` of a process it authenticated directly. That pair can
+address a `leaveGroups` order. It does not make the process online here, is not
+re-published as this node's first-hand observation, and does not change an order
+already issued.
+Knowing only the `nodeId` is not enough to issue `leaveGroups`; learning the start in
+a later handshake does not create that order retroactively. A start belongs to one
+daemon process and is exchanged in the authenticated hello/welcome described in
+[The start number](transport.md#the-node-session); process startup is covered by
+[Startup sequence](#startup-sequence). Online status is liveness, not proof that the
+node's RT copy is ready; that readiness is covered by
+[RT Snapshot Confirmation](transport.md#rt-snapshot-confirmation).
+
 If a node announced its leave while its old link was still open, the handshake on the
 replacement link brings it back online. A resumed session keeps its membership copy.
 

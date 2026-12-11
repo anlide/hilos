@@ -8,6 +8,7 @@ use Hilos\Cluster\Placement\PlacementId;
 use Hilos\Cluster\Peer\Session\PeerAfterHold;
 use Hilos\Core\Daemon\MaintenanceSubscribeHold;
 use Hilos\Core\Daemon\RtReplicaFreezeVisit;
+use Hilos\Core\Daemon\ConnectionOrderWrite;
 use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\MasterHeartbeat;
 use Hilos\Socket\Worker\DTO\WorkerPingDTO;
@@ -350,6 +351,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /** Bytes written or logically discarded since the buffer last emptied. */
     private int $writePosition = 0;
 
+    /** @var ?SplQueue<ConnectionOrderWrite> Connection order lines awaiting their last acknowledged byte */
+    private ?SplQueue $connectionOrderWrites = null;
+
     /** @var ?Closure(RtSyncStreamChannel): void Original worker slot's outstanding replica loss preparations */
     private ?Closure $rtReplicaFreezePreparation = null;
 
@@ -547,6 +551,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
         $this->writePermissions = null;
         $this->writePosition = 0;
+        $this->connectionOrderWrites = null;
         $this->retireIpcReplies();
     }
 
@@ -1733,6 +1738,12 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
     }
 
+    /** @return array<string, int> RT interests currently reported by this exact link */
+    public function rtReadInterests(): array
+    {
+        return $this->rtInterestSince;
+    }
+
     /**
      * @param string $collectionKey Collection of the original request
      * @param int $announcement Report the snapshot would answer
@@ -1799,15 +1810,17 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * this is the master doing as it is told, and the frame arrives only for a join that has
      * already passed the group's own admission.
      *
-     * @param WorkerGroupJoinDTO $dto DTO with the full group name, the connection and the join params
+     * @param WorkerGroupJoinDTO $dto DTO carrying the admitted membership and its generation
      */
     private function handleGroupJoinMessage(WorkerGroupJoinDTO $dto): void
     {
-        Hilos::$sr?->subscribeToGroup($dto->data->group, new WebSocketGroupSubscribeSignalDTO(
-            acceptKey: $dto->data->acceptKey,
-            group: $dto->data->group,
-            params: $dto->data->params,
-        ));
+        if ($dto->data->membershipGeneration !== null) {
+            Hilos::$sr?->subscribeToGroup($dto->data->group, new WebSocketGroupSubscribeSignalDTO(
+                acceptKey: $dto->data->acceptKey,
+                group: $dto->data->group,
+                params: $dto->data->params,
+            ), $dto->data->membershipGeneration);
+        }
     }
 
     /**
@@ -1825,7 +1838,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     private function handleGroupLeaveAllMessage(WorkerGroupLeaveAllDTO $dto): void
     {
         foreach ($dto->data->acceptKeys as $acceptKey) {
-            Hilos::$sr?->unsubscribeFromAllGroups($acceptKey);
+            Hilos::$sr?->unsubscribeFromAllGroups($acceptKey, $dto->data->throughMembershipGeneration);
         }
 
         $this->agentManager->handleWorkerGroupLeaveAll($dto, $this->getWorkerIndex());
@@ -2564,6 +2577,71 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     }
 
     /**
+     * @param string $message Serialized connection order effect without its delimiter
+     * @param ?Closure(): bool $inTurn Current reassessment authority at the RT turn and at first write
+     * @return ?ConnectionOrderWrite Receipt on this exact link, absent if it cannot take the effect
+     */
+    public function sendConnectionOrder(string $message, ?Closure $inTurn = null): ?ConnectionOrderWrite
+    {
+        if ($this->shouldClose || $this->linkClosed || $this->getSocket() === null) {
+            return null;
+        }
+        $receipt = new ConnectionOrderWrite();
+        if ($inTurn === null) {
+            $this->queueConnectionOrderWrite($receipt, $message);
+        } else {
+            $this->writeInAgentTurn(null, static function (self $client) use ($receipt, $message, $inTurn): void {
+                $client->queueConnectionOrderWrite($receipt, $message, $inTurn);
+            });
+        }
+        return $receipt;
+    }
+
+    /**
+     * @param ConnectionOrderWrite $receipt Completion of this specific line
+     * @param string|WorkerWindowFrame $message Serialized ordinary line or fully prepared freeze line
+     * @param ?Closure(): bool $permitted Authority before the first byte
+     * @param ?Closure(): bool $meter Whether a received reassessment needs freeze accounting now
+     */
+    private function queueConnectionOrderWrite(
+        ConnectionOrderWrite $receipt, string|WorkerWindowFrame $message, ?Closure $permitted = null, ?Closure $meter = null,
+    ): void {
+        if ($this->shouldClose || $this->linkClosed || ($permitted !== null && !$permitted())) {
+            $receipt->refuse();
+            $this->workerServer->noteWorkerCapacityChanged();
+            return;
+        }
+
+        $offset = $this->writePosition + $this->pendingTransportBytes();
+        $length = $message instanceof WorkerWindowFrame ? $message->bytes : strlen($message) + strlen("\n");
+        $receipt->admit($offset + $length);
+        ($this->connectionOrderWrites ??= new SplQueue())->enqueue($receipt);
+        if ($permitted === null && is_string($message)) {
+            $this->send($message);
+            return;
+        }
+        $admit = function () use ($permitted, $receipt): bool {
+            if ($permitted !== null && !$permitted()) {
+                if (!$receipt->refused) {
+                    $receipt->refuse();
+                    $this->workerServer->noteWorkerCapacityChanged();
+                }
+                return false;
+            }
+            return true;
+        };
+        if ($message instanceof WorkerWindowFrame) {
+            ($this->writePermissions ??= new SplQueue())->enqueue(new WorkerWritePermission(
+                $offset, $length, $admit, false, true, null, null, null,
+            ));
+            $this->openWindowOutput()->appendFrame($message, $meter);
+            $this->markReady();
+        } else {
+            $this->queueInTurnWrite($message, $admit);
+        }
+    }
+
+    /**
      * @param string $message Serialized IPC line without its delimiter
      * @param ?Closure(): bool $permitted Admission at the stream turn and before its first transport byte
      * @param bool $batchable Whether adjacent direct signal permissions can share one write
@@ -2727,7 +2805,8 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     {
         $line = $this->writePermissions?->isEmpty() === false ? $this->writePermissions->bottom() : null;
         $maximum = $output->headBytes();
-        $budget = $output->isWindow() ? $this->workerServer->circleWork()->transportBudget() : null;
+        $work = $this->workerServer->circleWork();
+        $budget = $output->isWindow() ? $work->transportBudget() : null;
         if ($budget !== null) {
             // Reserve the first-byte decision separately. A short write keeps its original head.
             if ($line?->checkAtOffset === true && $line->offset === $this->writePosition && $budget->takeExact() === null) {
@@ -2735,9 +2814,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 return '';
             }
             if ($line?->checkAtOffset === true && $line->offset === $this->writePosition && !($line->permitted)()) {
-                $this->writePosition += $maximum;
+                $output->accountForHeadRetirement($work);
+                $this->writePosition += $line->length;
                 $this->forgetWritePermission();
-                $this->workerServer->circleWork()->enqueue($output->detachHead());
+                $work->enqueue($output->detachHead($line->length));
                 if ($output->bytes() === 0) {
                     $this->windowOutput = null;
                     $this->writePosition = 0;
@@ -2752,6 +2832,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->markReady();
                 return '';
             }
+            $output->accountForHeadRetirement($work);
             return $output->prefix($granted);
         }
 
@@ -2768,7 +2849,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             }
             $this->writePosition += $line->length;
             $this->forgetWritePermission();
-            $this->consumeWrittenBytes($line->length);
+            $output->discardUnwrittenLine($line->length);
+            if ($output->bytes() === 0) {
+                $this->windowOutput = null;
+            }
             if ($line->replacement !== null) {
                 if ($this->windowOutput === null) {
                     $this->queueWrite($line->replacement);
@@ -2834,8 +2918,21 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     protected function onTransportWrite(int $written, int $retained): void
     {
         $end = $this->writePosition + $written;
+        $connectionOrderCompleted = false;
         try {
             if ($written > 0) {
+                while ($this->connectionOrderWrites !== null && !$this->connectionOrderWrites->isEmpty()) {
+                    $receipt = $this->connectionOrderWrites->bottom();
+                    if ($receipt->refused) {
+                        $this->connectionOrderWrites->dequeue();
+                        continue;
+                    }
+                    if ($receipt->end > $end) {
+                        break;
+                    }
+                    $this->connectionOrderWrites->dequeue()->complete();
+                    $connectionOrderCompleted = true;
+                }
                 $this->agentDeliveries?->startBefore($end);
             }
         } finally {
@@ -2853,6 +2950,9 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
                 $this->forgetWritePermission();
                 $started?->__invoke();
                 $line->onStarted?->__invoke();
+            }
+            if ($connectionOrderCompleted) {
+                $this->workerServer->noteWorkerCapacityChanged();
             }
         }
     }
@@ -3079,28 +3179,38 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
         }
     }
 
-    /** @param WorkerWindowFrame $line Accepted peer announcement to deliver after this worker's preceding writes */
-    public function sendReceivedReassessmentInTurn(WorkerWindowFrame $line): void
+    /**
+     * @param WorkerWindowFrame $line Prepared reassessment in the original worker wire format
+     * @param Closure(): bool $inTurn Authority of the receiving copy at the RT turn and first byte
+     * @param Closure(): bool $meter Current local phase at the RT turn and at physical writes
+     * @return ?ConnectionOrderWrite Receipt on this exact link, absent if it cannot take the effect
+     */
+    public function sendReceivedReassessmentInTurn(WorkerWindowFrame $line, Closure $inTurn, Closure $meter): ?ConnectionOrderWrite
     {
         $work = $this->workerServer->circleWork();
         $loop = $work->transportLoop();
-        if ($loop === null || $this->shouldClose || $this->linkClosed) {
-            return;
+        if ($loop === null || $this->shouldClose || $this->linkClosed || $this->getSocket() === null) {
+            return null;
         }
+        $receipt = new ConnectionOrderWrite();
         $this->nativeWindowIpc = true;
         $link = WeakReference::create($this);
         $this->rtSyncStream()->writeWindowInTurn(
-            static function () use ($link, $line): void {
-                $client = $link->get();
-                if ($client !== null && !$client->shouldClose && !$client->linkClosed) {
-                    $client->openWindowOutput()->appendFrame($line);
-                    $client->markReady();
-                }
-            },
+            static fn () => $link->get()?->queueConnectionOrderWrite($receipt, $line, $inTurn, $meter),
             $loop,
-            static fn (): bool => $work->reserveTransport(0),
+            static function () use ($meter, $work, $line): bool {
+                if (!$meter()) {
+                    return true;
+                }
+                if (!$work->reserveTransport(0)) {
+                    return false;
+                }
+                $line->accountForRetirement($work);
+                return true;
+            },
             0,
         );
+        return $receipt;
     }
 
     /**

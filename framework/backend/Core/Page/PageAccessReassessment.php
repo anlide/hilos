@@ -38,9 +38,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
  * The pages of one person are spread across workers of every node, while who is behind a
  * connection can only be answered where a browser context is mounted, in a worker. So the
  * writing worker only ANNOUNCES ({@see self::forUser()}), the master fans that announcement
- * out to its workers and through `peer_page_access_reassess` to every other node (HIL-1306),
- * and each worker sweeps its own mirror
- * ({@see self::sweepThisWorker()}).
+ * out to its workers. The browser connections topic carries by-user and by-connection orders
+ * to other nodes, whose masters deliver them to their workers. Each worker sweeps its own
+ * mirror ({@see self::sweepThisWorker()}).
  *
  * There are three criteria and therefore three announcements, because there are three ways the
  * ground moves. A rights CHANGE names the person whose rights were written; a DOWNGRADE -

@@ -70,11 +70,13 @@ namespace Hilos\Cluster\Peer;
  * 48 — marked control carries the terminal RT prefix it requires on receipt (HIL-2383).
  * 50 — combines multipart freeze publications carrying window facts (HIL-2380)
  *      with numbered protected-mode enable and disable requests and nested ready (HIL-2381).
+ * 51 — browser_connections carries typed orders and applied records. Connection closes, group removals
+ *      and page reassessments use the topic instead of separate peer frames (HIL-2385).
  */
 final class PeerProtocol
 {
     /** @var int Current peer wire-protocol version */
-    public const int VERSION = 50;
+    public const int VERSION = 51;
 
     /**
      * Reports whether a remote-declared protocol version can share this channel.

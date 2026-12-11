@@ -190,7 +190,7 @@ final class GroupOperationAuthorityTest extends TestCase
      */
     private function join(string $acceptKey, string $group): void
     {
-        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO($acceptKey, $group));
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO($acceptKey, $group), membershipGeneration: 0);
     }
 
     /** Every name slot dies with its last observation, including absent names and shared exact aliases. */

@@ -72,12 +72,6 @@ final class FreezeJsonReaderContainer
         return $this->acceptingKey && $this->shape === FreezeWireShape::Issuers;
     }
 
-    /** @return bool Whether the common reassessment uses the peer envelope's ordinary depth limit */
-    public function readsReassessment(): bool
-    {
-        return $this->shape === FreezeWireShape::ReassessmentObject;
-    }
-
     /**
      * @param string $value Decoded value held by the string reader
      * @param bool $hasText Whether the reader found a nonblank character
@@ -100,8 +94,7 @@ final class FreezeJsonReaderContainer
             }
             return;
         }
-        if ($this->acceptingKey && $this->shape !== FreezeWireShape::ReassessmentObject
-            && strlen($value) > FreezePayloadRetirement::BYTES_PER_STEP) {
+        if ($this->acceptingKey && strlen($value) > FreezePayloadRetirement::BYTES_PER_STEP) {
             $this->longKeys ??= new FreezeStringIndex($this->retire);
             if (yield from $this->longKeys->include($value)) {
                 throw new PeerTransportException('Freeze JSON requires distinct string keys');
@@ -150,7 +143,7 @@ final class FreezeJsonReaderContainer
     public function readValue(mixed $value, ?bool $hasText = null): Generator
     {
         if ($this->acceptingKey) {
-            if (!is_string($value) || ($this->shape !== FreezeWireShape::ReassessmentObject && $this->issuerHistory === null
+            if (!is_string($value) || ($this->issuerHistory === null
                 && strlen($value) <= FreezePayloadRetirement::BYTES_PER_STEP && array_key_exists($value, $this->fields))) {
                 throw new PeerTransportException('Freeze JSON requires distinct string keys');
             }
@@ -174,8 +167,7 @@ final class FreezeJsonReaderContainer
             if (!is_int($value) || $value < 1 || (yield from $this->issuerHistory->include($this->key, $value)) !== null) {
                 throw new PeerTransportException('Freeze releasedThrough requires distinct issuers and positive ordinals');
             }
-        } elseif ($this->shape !== FreezeWireShape::ReassessmentObject
-            && $this->key !== null && strlen($this->key) > FreezePayloadRetirement::BYTES_PER_STEP) {
+        } elseif ($this->key !== null && strlen($this->key) > FreezePayloadRetirement::BYTES_PER_STEP) {
             $this->ignoredFields[] = [$this->key, $value];
         } else {
             $this->shape->accept($this->fields, $this->key, $value, $hasText);
@@ -229,7 +221,7 @@ final class FreezeJsonReaderContainer
             ? $this->shape->assemble($this->fields, $this->strings?->takePrepared() ?? [], $this->retire, $this->descriptorText)
             : new FreezeWireStorage($this->shape, $this->issuerHistory, [], $this->retire);
         if ($this->object && count($this->fields) > self::MAX_KNOWN_RECORD_FIELDS
-            && !$value instanceof FreezeWireStorage && $this->shape !== FreezeWireShape::ReassessmentObject) {
+            && !$value instanceof FreezeWireStorage) {
             FreezePayloadRetirement::release($this, $this->fields);
         }
         FreezePayloadRetirement::release($this, $this->ignoredFields);

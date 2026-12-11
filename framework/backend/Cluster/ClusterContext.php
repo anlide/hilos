@@ -17,6 +17,7 @@ use Hilos\Cluster\Exception\ClusterDisabledException;
 use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\ConnectionPolicy;
 use Hilos\Cluster\Peer\FullMeshConnectionPolicy;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Placement\BestFitPlacementPolicy;
 use Hilos\Cluster\Placement\ClusterPlacement;
 use Hilos\Cluster\Placement\NullPlacementObserver;
@@ -1041,6 +1042,9 @@ final class ClusterContext
     public function registerClientSignalSink(ClientSignalSink $sink): void
     {
         $this->clientSignalSink = $sink;
+        if ($this->peerSessionInspector instanceof PeerServer) {
+            $this->peerSessionInspector->resumeConnectionsOrders();
+        }
     }
 
     /**

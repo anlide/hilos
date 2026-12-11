@@ -777,7 +777,11 @@ abstract class AgentManagerDaemon implements ReHydrateBarrierSink
             signalSource: new SignalSource(SignalSource::WORKER),
             signalType: new SignalType(SignalTypeConstants::GROUP_LEAVE_ALL),
             signalName: new SignalName(SignalTypeConstants::GROUP_LEAVE_ALL),
-            signalData: new GroupLeaveAllSignalData($dto->data->acceptKeys, exceptWorkerIndex: $senderWorkerIndex),
+            signalData: new GroupLeaveAllSignalData(
+                $dto->data->acceptKeys,
+                exceptWorkerIndex: $senderWorkerIndex,
+                throughMembershipGeneration: $dto->data->throughMembershipGeneration,
+            ),
         );
     }
 

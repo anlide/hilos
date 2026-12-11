@@ -6,6 +6,7 @@ namespace Hilos\Cluster\Peer;
 
 use Closure;
 use Generator;
+use Hilos\Cluster\Peer\Session\PeerMarkedPayload;
 use Hilos\Cluster\Peer\Session\PeerPayloadSpan;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\ReadyWork;
@@ -88,7 +89,7 @@ final class PeerCleanup
 
     /**
      * @param PeerPayloadSpan $span Acknowledged or abandoned leaf containing freeze positions
-     * @return Generator<int, int> Each freeze position surrendered after its payload cost is reserved
+     * @return Generator<int, int> Each freeze position surrendered after its own storage cost is reserved
      */
     private function releaseFreezeSpan(PeerPayloadSpan $span): Generator
     {
@@ -96,7 +97,7 @@ final class PeerCleanup
             yield 0;
             [$first, $span] = $span->split(1);
             if ($first->frameIndex->hasFreezeWork) {
-                yield $first->bytes;
+                yield PeerMarkedPayload::retainedLength($first->retainedPayload(0));
             } else {
                 $this->retire($first);
             }
@@ -106,7 +107,7 @@ final class PeerCleanup
                 return;
             }
         }
-        yield $span->bytes;
+        yield PeerMarkedPayload::retainedLength($span->retainedPayload(0));
     }
 
     /** @param Closure(): bool $step Start a close with the unspent portion of this owner */

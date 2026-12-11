@@ -11,8 +11,6 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
-use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerStopAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementVerdictDTO;
@@ -26,6 +24,11 @@ use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerOrderGroup;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsChange;
 use Hilos\Cluster\Peer\Topic\RtClaimRefusalsPicture;
@@ -56,7 +59,6 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             PeerAgentStatusDTO::class,
             PeerCommandReplyDTO::class,
             PeerDbSyncDTO::class,
-            PeerPageAccessReassessDTO::class,
             PeerPlaceAgentDTO::class,
             PeerStopAgentDTO::class,
             PeerRtReplicaOfferDTO::class,
@@ -80,16 +82,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             ++$count;
         }
 
-        self::assertSame(45, $count, 'Concrete peer frame count changed');
-    }
-
-    /** A freeze part has its own numbered state declaration. */
-    public function testFreezePartDeclaresProtectedModeOrder(): void
-    {
-        self::assertEquals(
-            new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::ProtectedMode]),
-            PeerFreezePartDTO::delivery(),
-        );
+        self::assertSame(42, $count, 'Concrete peer frame count changed');
     }
 
     /**
@@ -137,7 +130,14 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
         $claims = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: []);
         $refusals = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent]);
         $membership = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: [PeerOrderGroup::Placement]);
-        $source = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
+        $unmarked = new PeerFrameDelivery(DeliveryClass::State, PeerLane::Control, afterWrites: false, orderGroups: []);
+        $topic = PeerTopicName::BrowserConnections;
+        $close = new ConnectionsOrder(1, 'node-b', 'start-b', ConnectionsOrderKind::Close, acceptKey: 'tab-a');
+        $leave = new ConnectionsOrder(2, 'node-b', 'start-b', ConnectionsOrderKind::LeaveGroups, acceptKey: 'tab-b', throughMembershipGeneration: 3);
+        $connection = new ConnectionsOrder(3, 'node-b', 'start-b', ConnectionsOrderKind::ReassessConnection, acceptKey: 'tab-c');
+        $user = new ConnectionsOrder(4, 'node-b', 'start-b', ConnectionsOrderKind::ReassessUser, userId: 7);
+        $applied = new ConnectionsApplied('node-a', 'start-a', 1);
+        $removed = new ConnectionsApplied('node-a', 'start-a', 2);
         $status = PeerAgentStatusDTO::started('reader', '1', 1);
         $verdict = PeerPlacementVerdictDTO::placed('reader', '1', 'node-b')->withAuthorityTerm(2);
         $upload = new PeerSignalDTO('a', 'b', 'reader', null,
@@ -150,7 +150,31 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
             'refusals snapshot' => [new PeerTopicSnapshotDTO(PeerTopicName::RtClaimRefusals, 1, new RtClaimRefusalsPicture([])), $refusals],
             'refusals change' => [new PeerTopicChangeDTO(PeerTopicName::RtClaimRefusals, 2, new RtClaimRefusalsChange([])), $refusals],
             'membership snapshot' => [PeerTestMembership::snapshot(), $membership],
-            'source interest change' => [PeerSourceInterestFrames::change([], [], 2), $source],
+            'source interest change' => [PeerSourceInterestFrames::change([], [], 2), $unmarked],
+            'connections index snapshot' => [
+                new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture(['tab'])), $unmarked,
+            ],
+            'connections index change' => [
+                new PeerTopicChangeDTO($topic, 2, new ConnectionsChange(['opened'], ['closed'])), $unmarked,
+            ],
+            'connections snapshot with close, leave and applied' => [
+                new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture(['tab'], [$close, $leave], [$applied])), $unmarked,
+            ],
+            'connections change with close, leave, removals and applied' => [
+                new PeerTopicChangeDTO($topic, 2, new ConnectionsChange([], [], [$close, $leave], [3, 4], [$applied], [$removed])), $unmarked,
+            ],
+            'connections snapshot with connection reassessment' => [
+                new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture([], [$connection])), $claims,
+            ],
+            'connections snapshot with user reassessment' => [
+                new PeerTopicSnapshotDTO($topic, 1, new ConnectionsPicture([], [$user])), $claims,
+            ],
+            'connections change with connection reassessment' => [
+                new PeerTopicChangeDTO($topic, 2, new ConnectionsChange([], [], [$connection])), $claims,
+            ],
+            'connections change with user reassessment' => [
+                new PeerTopicChangeDTO($topic, 2, new ConnectionsChange([], [], [$user])), $claims,
+            ],
             'status reply' => [
                 new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: $status),
                 new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: true, orderGroups: [PeerOrderGroup::Agent]),

@@ -4,6 +4,12 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Cluster\Peer;
 
+use Closure;
+use Generator;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
@@ -12,9 +18,9 @@ use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
 use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
+use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
@@ -26,9 +32,7 @@ use Hilos\Cluster\Peer\Session\PeerFrameReply;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
-use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerServer;
@@ -36,9 +40,13 @@ use Hilos\Cluster\Peer\Request\PeerRequestWire;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
+use Hilos\Core\Page\DTO\PageAccessReassessSessionSignalData;
+use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageResubscribeSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalDelivery;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
@@ -48,7 +56,7 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Socket\Transport\PlainSocketTransport;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
-use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -455,103 +463,159 @@ final class PeerServerClientDeliveryTest extends TestCase
         $this->assertSame([], $sink->delivered);
     }
 
-    public function testAConnectionDropIsDeliveredToTheLocalSink(): void
+    /**
+     * @param ConnectionsOrderKind $kind Effect issued through the browser connections topic
+     * @param bool $registerLate Whether the local port appears after the order arrives
+     */
+    #[TestWith([ConnectionsOrderKind::Close, false])]
+    #[TestWith([ConnectionsOrderKind::Close, true])]
+    #[TestWith([ConnectionsOrderKind::LeaveGroups, false])]
+    #[TestWith([ConnectionsOrderKind::LeaveGroups, true])]
+    #[TestWith([ConnectionsOrderKind::ReassessConnection, false])]
+    #[TestWith([ConnectionsOrderKind::ReassessConnection, true])]
+    #[TestWith([ConnectionsOrderKind::ReassessUser, false])]
+    #[TestWith([ConnectionsOrderKind::ReassessUser, true])]
+    public function testAConnectionOrderCompletesThroughTheLocalSink(ConnectionsOrderKind $kind, bool $registerLate): void
     {
-        $sink = $this->registerSink();
-        $server = $this->makeServer();
-
-        $server->onConnectionDropReceived(
-            $this->makeLink($server),
-            new PeerConnectionDropDTO('node-b', ['ak-1', 'ak-2']),
-        );
-
-        $this->assertSame([['node-b', ['ak-1', 'ak-2']]], $sink->drops);
-    }
-
-    public function testAConnectionDropWithoutALocalSinkIsContained(): void
-    {
-        $server = $this->makeServer();
-        $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-peer-drop-');
-        Logger::setLogFile($logFile);
-
+        $network = new ScriptedPeerNetwork();
         try {
-            $server->onConnectionDropReceived(
-                $this->makeLink($server),
-                new PeerConnectionDropDTO('node-b', ['ak-1']),
+            $pipe = $this->linkConnectionOrderNodes($network);
+            $keys = match ($kind) {
+                ConnectionsOrderKind::Close, ConnectionsOrderKind::LeaveGroups => ['ak-1', 'ak-2'],
+                ConnectionsOrderKind::ReassessConnection => ['ak-1'],
+                ConnectionsOrderKind::ReassessUser => [],
+            };
+            $received = [];
+            $sink = $this->createMock(ClientSignalSink::class);
+            $sink->expects($this->exactly(max(1, count($keys))))->method('applyConnectionOrder')->willReturnCallback(
+                function (ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent) use ($kind, &$received): Generator {
+                    yield;
+                    self::assertTrue($isCurrent());
+                    self::assertSame($kind, $order->kind);
+                    self::assertSame('issuer', $identity->originNodeId);
+                    self::assertSame($order->id, $identity->id);
+                    $received[] = $order;
+                    return $kind === ConnectionsOrderKind::Close ? ConnectionOrderResult::Closed : ConnectionOrderResult::Applied;
+                },
             );
+            $register = static fn () => Hilos::$cluster->registerClientSignalSink($sink);
+            if (!$registerLate) {
+                $network->within('recipient', $register);
+            }
 
-            $this->assertStringContainsString(
-                "Dropping peer connection drop from node 'node-b': no local client signal sink registered",
-                (string)file_get_contents($logFile),
-            );
+            $issuer = $network->server('issuer');
+            $network->within('issuer', static fn () => match ($kind) {
+                ConnectionsOrderKind::Close => $issuer->broadcastConnectionDrop($keys),
+                ConnectionsOrderKind::LeaveGroups => $issuer->broadcastGroupLeaveAll($keys, 3),
+                ConnectionsOrderKind::ReassessConnection => $issuer->broadcastPageAccessReassess(new SignalDTO(
+                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS),
+                    new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_CONNECTIONS), new PageAccessReassessConnectionsSignalData($keys),
+                )),
+                ConnectionsOrderKind::ReassessUser => $issuer->broadcastPageAccessReassess(new SignalDTO(
+                    new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
+                    new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_USER), new PageAccessReassessUserSignalData(41),
+                )),
+            });
+            $network->run();
+            if ($registerLate) {
+                self::assertSame([], $received);
+                self::assertSame([], $this->connectionChanges($pipe, 'recipient'));
+                $network->within('recipient', $register);
+                $network->run();
+            }
+
+            $published = [];
+            $removed = [];
+            foreach ($this->connectionChanges($pipe, 'issuer') as $change) {
+                array_push($published, ...$change->putOrders);
+                array_push($removed, ...$change->removeOrders);
+            }
+            $applied = [];
+            foreach ($this->connectionChanges($pipe, 'recipient') as $change) {
+                self::assertSame([], $change->putOrders);
+                array_push($applied, ...$change->putApplied);
+            }
+            self::assertEquals($published, $received);
+            self::assertSame(array_column($received, 'id'), $removed);
+            self::assertEquals(array_map(
+                static fn (ConnectionsOrder $order): ConnectionsApplied => new ConnectionsApplied('issuer', $issuer->localStart(), $order->id),
+                $received,
+            ), $applied);
+
+            $targets = $kind === ConnectionsOrderKind::ReassessUser ? [41] : $keys;
+            self::assertSame($targets, array_column($received, $kind === ConnectionsOrderKind::ReassessUser ? 'userId' : 'acceptKey'));
+            foreach ($received as $order) {
+                self::assertSame('recipient', $order->to);
+                self::assertSame($network->server('recipient')->localStart(), $order->toStart);
+                self::assertSame($kind === ConnectionsOrderKind::LeaveGroups ? 3 : null, $order->throughMembershipGeneration);
+            }
         } finally {
-            Logger::resetLogFile();
-            unlink($logFile);
+            $network->close();
         }
     }
 
-    public function testAPageAccessReassessIsDeliveredToTheLocalSink(): void
+    /**
+     * @param string $type Announcement type supplied to the producer
+     * @param SignalDataInterface $data Payload supplied alongside the type
+     */
+    #[DataProvider('nonPeerReassessments')]
+    public function testOnlyByUserAndByConnectionAnnouncementsBecomeOrders(string $type, SignalDataInterface $data): void
     {
-        $sink = $this->registerSink();
-        $server = $this->makeServer();
-
-        $server->onPageAccessReassessReceived(
-            $this->makeLink($server),
-            new PeerPageAccessReassessDTO('node-b', $this->innerSignal()),
-        );
-
-        $this->assertSame([['node-b', 'room_renamed']], $sink->pageReassessments);
-    }
-
-    public function testAPageAccessReassessWithoutALocalSinkIsContained(): void
-    {
-        $server = $this->makeServer();
-        $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-peer-reassess-');
-        Logger::setLogFile($logFile);
-
+        $network = new ScriptedPeerNetwork();
         try {
-            $server->onPageAccessReassessReceived(
-                $this->makeLink($server),
-                new PeerPageAccessReassessDTO('node-b', $this->innerSignal()),
-            );
+            $pipe = $this->linkConnectionOrderNodes($network);
+            $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType($type), new SignalName($type), $data);
+            $network->within('issuer', static fn () => $network->server('issuer')->broadcastPageAccessReassess($signal));
+            $network->run();
 
-            $this->assertStringContainsString(
-                "Dropping peer page access re-decision from node 'node-b': no local client signal sink registered",
-                (string)file_get_contents($logFile),
-            );
+            self::assertSame([], $this->connectionChanges($pipe, 'issuer'));
         } finally {
-            Logger::resetLogFile();
-            unlink($logFile);
+            $network->close();
         }
     }
 
-    public function testAGroupLeaveAllIsDeliveredToTheLocalSink(): void
+    /** @return iterable<string, array{string, SignalDataInterface}> Announcements with no remote criterion */
+    public static function nonPeerReassessments(): iterable
     {
-        $sink = $this->registerSink();
-        $server = $this->makeServer();
-
-        $server->onGroupLeaveAllReceived($this->makeLink($server), new PeerGroupLeaveAllDTO('node-b', ['ak-1', 'ak-2']));
-
-        $this->assertSame([['node-b', ['ak-1', 'ak-2']]], $sink->groupLeaves);
+        yield 'by session' => [SignalTypeConstants::PAGE_ACCESS_REASSESS_SESSION, new PageAccessReassessSessionSignalData('session-hash')];
+        yield 'unrelated' => ['unrelated', new SignalData([])];
+        yield 'type and data disagree' => [SignalTypeConstants::PAGE_ACCESS_REASSESS_USER, new SignalData(['userId' => 41])];
     }
 
-    public function testAGroupLeaveAllWithoutALocalSinkIsContained(): void
+    /**
+     * @param ScriptedPeerNetwork $network Network owned by the scenario
+     * @return ScriptedPeerPipe Exact link carrying the orders and receipts
+     */
+    private function linkConnectionOrderNodes(ScriptedPeerNetwork $network): ScriptedPeerPipe
     {
-        $server = $this->makeServer();
-        $logFile = (string)tempnam(sys_get_temp_dir(), 'hilos-peer-group-leave-');
-        Logger::setLogFile($logFile);
-
-        try {
-            $server->onGroupLeaveAllReceived($this->makeLink($server), new PeerGroupLeaveAllDTO('node-b', ['ak-1']));
-
-            $this->assertStringContainsString(
-                "Dropping peer group leave-all from node 'node-b': no local client signal sink registered",
-                (string)file_get_contents($logFile),
-            );
-        } finally {
-            Logger::resetLogFile();
-            unlink($logFile);
+        foreach (['issuer', 'recipient'] as $node) {
+            $network->addNode($node);
+            $network->within($node, static function () use ($network, $node): void {
+                Hilos::$cluster->registerClientConnections(new ClusterClientLocation($node));
+                Hilos::$cluster->registerPeerSessionInspector($network->server($node));
+            });
         }
+        $pipe = $network->link('issuer', 'recipient');
+        $network->run();
+        return $pipe;
+    }
+
+    /**
+     * @param ScriptedPeerPipe $pipe Connected scripted peers
+     * @param string $publisher Node whose publications to read
+     * @return list<ConnectionsChange> Browser connections deltas delivered by the publisher
+     */
+    private function connectionChanges(ScriptedPeerPipe $pipe, string $publisher): array
+    {
+        $changes = [];
+        foreach ($pipe->deliveredFrames($publisher) as $line) {
+            $frame = PeerDTO::fromWire($line);
+            if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                $changes[] = $frame->change;
+            }
+        }
+
+        return $changes;
     }
 
     /**
@@ -592,15 +656,6 @@ final class PeerServerClientDeliveryTest extends TestCase
             /** @var list<string> Signal name of each command reply written here, in order */
             public array $commandReplies = [];
 
-            /** @var list<array{0: string, 1: list<string>}> Received sibling drops */
-            public array $drops = [];
-
-            /** @var list<array{0: string, 1: string}> Received page re-decision announcements */
-            public array $pageReassessments = [];
-
-            /** @var list<array{0: string, 1: list<string>}> Received group leave-alls */
-            public array $groupLeaves = [];
-
             /**
              * @param string $acceptKey Accept key of the connection to deliver to
              * @param SignalDTO $signal Signal to write to that connection
@@ -640,30 +695,16 @@ final class PeerServerClientDeliveryTest extends TestCase
             }
 
             /**
-             * @param string $originNodeId Node that spent the rotation ticket
-             * @param list<string> $acceptKeys Sibling keys to close
+             * @param ConnectionsOrder $order Order addressed to the local daemon
+             * @param ConnectionsApplied $identity Identity assigned by the publisher
+             * @param Closure(): bool $isCurrent Whether the order is still pending
+             * @return Generator<int, void, mixed, ConnectionOrderResult> Result from this sink without an order handler
              */
-            public function dropConnectionsForNode(string $originNodeId, array $acceptKeys): void
-            {
-                $this->drops[] = [$originNodeId, $acceptKeys];
-            }
-
-            /**
-             * @param string $originNodeId Announcing node
-             * @param SignalDTO $signal Announcement
-             */
-            public function deliverPageAccessReassess(string $originNodeId, SignalDTO $signal): void
-            {
-                $this->pageReassessments[] = [$originNodeId, $signal->signalName->getName()];
-            }
-
-            /**
-             * @param string $originNodeId Announcing node
-             * @param list<string> $acceptKeys Connections leaving every group
-             */
-            public function deliverGroupLeaveAll(string $originNodeId, array $acceptKeys): void
-            {
-                $this->groupLeaves[] = [$originNodeId, $acceptKeys];
+            public function applyConnectionOrder(
+                ConnectionsOrder $order, ConnectionsApplied $identity, Closure $isCurrent,
+            ): Generator {
+                yield from [];
+                return ConnectionOrderResult::Deferred;
             }
 
             /**

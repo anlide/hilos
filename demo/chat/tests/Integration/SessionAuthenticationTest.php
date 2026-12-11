@@ -8,13 +8,18 @@ use Demo\Chat\Agents\ChatAgent;
 use Demo\Chat\Constants\PageConstants;
 use Demo\Chat\Core\Router\ChatSignalRouter;
 use Demo\Chat\Hilos;
+use Demo\Chat\Runtime\State\Item\Connection;
 use Demo\Chat\Runtime\View\Context\ChatRtContext;
 use Hilos\Auth\Session\DTO\SessionRebindSignalData;
 use Hilos\Auth\Session\DTO\SessionRotateSignalData;
 use Hilos\Auth\Session\SessionCookieName;
 use Hilos\Auth\Session\SessionRotationTicket;
+use Hilos\Core\Group\DTO\GroupJoinSignalData;
+use Hilos\Core\Group\DTO\GroupLeaveAllSignalData;
+use Hilos\Core\Group\GroupMembership;
 use Hilos\Core\Http\RequestQueryParams;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Database\View\Item\Session;
 use Hilos\HilosException;
@@ -76,14 +81,58 @@ final class SessionAuthenticationTest extends IntegrationTestCase
         $token = RandomHelper::hex(16);
         $userId = (int) Hilos::$db->users->actions->createWithName('User')->id;
 
-        $this->deliverHandshake($agent, $this->handshake('upgrade-ak', $token));
-        $this->assertNull(Hilos::$rt->connections['upgrade-ak']->userId);
+        $acceptKey = 'upgrade-ak';
+        $group = 'session-fixture';
+        $this->deliverHandshake($agent, $this->handshake($acceptKey, $token));
+        $connection = Hilos::$rt->connections[$acceptKey];
+        $this->assertNull($connection->userId);
+        $this->assertSame(0, $connection->membershipGeneration);
+        GroupMembership::join($acceptKey, $group, $agent->getAgentSignalSource());
+        $this->assertSame($group, Hilos::$sr->groupSubscriptionName($acceptKey, $group));
+        $this->drainSignals();
 
         try {
-            $this->authenticateSession($agent, $token, $userId, 'upgrade-ak');
+            $this->authenticateSession($agent, $token, $userId, $acceptKey);
 
-            $this->assertSame($userId, $this->rotatedSession($token)?->userId);
-            $this->assertSame($userId, Hilos::$rt->connections['upgrade-ak']->userId);
+            $session = $this->rotatedSession($token);
+            $this->assertNotNull($session);
+            $this->assertSame($userId, $session->userId);
+            $this->assertSame($userId, $connection->userId);
+            $this->assertSame(1, $connection->membershipGeneration);
+            $this->assertNull(Hilos::$sr->groupSubscriptionName($acceptKey, $group));
+
+            $events = [];
+            while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+                $data = $signal->data;
+                if ($data instanceof RtSyncUpdatedSignalData && $data->collectionKey === ChatRtContext::connections
+                    && $data->stateId === $acceptKey) {
+                    $identityFields = array_intersect_key($data->rowValues()->toNative(), array_flip([
+                        Connection::sessionId, Connection::sessionToken, Connection::userId, Connection::membershipGeneration,
+                    ]));
+                    if ($identityFields !== []) {
+                        $events[] = $identityFields;
+                    }
+                } elseif ($data instanceof GroupLeaveAllSignalData && $data->acceptKeys === [$acceptKey]) {
+                    $events[] = $data;
+                }
+            }
+            $this->assertCount(2, $events);
+            $this->assertEquals([
+                Connection::sessionToken => $session->token,
+                Connection::userId => $userId,
+                Connection::membershipGeneration => 1,
+            ], $events[0]);
+            $leave = $events[1];
+            $this->assertInstanceOf(GroupLeaveAllSignalData::class, $leave);
+            $this->assertSame(0, $leave->throughMembershipGeneration);
+            $this->assertSame($session->id, $connection->sessionId);
+
+            GroupMembership::join($acceptKey, $group, $agent->getAgentSignalSource());
+            Hilos::$sr->unsubscribeFromAllGroups($acceptKey, $leave->throughMembershipGeneration);
+            $this->assertSame($group, Hilos::$sr->groupSubscriptionName($acceptKey, $group));
+            $joined = Hilos::$sr->getNextQueuedSignal()?->data;
+            $this->assertInstanceOf(GroupJoinSignalData::class, $joined);
+            $this->assertSame(1, $joined->membershipGeneration);
         } finally {
             $this->reset();
         }

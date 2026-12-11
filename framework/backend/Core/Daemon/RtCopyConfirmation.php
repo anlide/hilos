@@ -191,6 +191,22 @@ final class RtCopyConfirmation
         return $this->awaitsPeers && $this->awaitsReplicaFreeze($collectionKey);
     }
 
+    /**
+     * @param PeerNodeSession $session Exact publisher whose copy the reassessment follows
+     * @param string $collectionKey Collection read by the original worker
+     * @param WorkerClient $worker Original reader IPC
+     * @param bool $addressed Whether the source has taken this node's initial reader picture
+     * @return bool Whether that source or reader still owes the copy needed by the reassessment
+     */
+    public function awaitsReassessmentCopy(PeerNodeSession $session, string $collectionKey, WorkerClient $worker, bool $addressed): bool
+    {
+        $request = $this->waitingWorkers[$collectionKey][$worker->getWorkerIndex()] ?? null;
+        return ($request !== null && $request->belongsTo($worker))
+            || ($this->ownsLocal === null || !($this->ownsLocal)($collectionKey))
+                && (($this->awaitsPeers && !$addressed) || isset($this->initialAddresses[$session])
+                    || isset($this->incomplete[$collectionKey][$session]));
+    }
+
     /** @param PeerNodeSession $session Exact session whose initial addressing now holds first snapshots */
     public function beginInitialAddress(PeerNodeSession $session): void
     {

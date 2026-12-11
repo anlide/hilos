@@ -76,10 +76,24 @@ final class PeerAfterHold
             $frame->reply->expireBeforeHandler();
             return;
         }
-        if (!$this->mustHold($frame) && $frame->awaitCapacity?->__invoke($this->scheduleRelease(...)) !== true) {
-            $accepted?->__invoke();
-            ($frame->dispatch)($frame->reply);
-            return;
+        $id = null;
+        $woken = false;
+        $waiting = false;
+        if (!$this->mustHold($frame)) {
+            $waiting = $frame->awaitCapacity?->__invoke(function () use (&$id, &$woken): void {
+                $woken = true;
+                if ($id !== null) {
+                    $this->wakeHead($id);
+                }
+            }) === true;
+            if ($this->closed) {
+                return;
+            }
+            if (!$waiting) {
+                $accepted?->__invoke();
+                ($frame->dispatch)($frame->reply);
+                return;
+            }
         }
 
         $references = count($frame->groups);
@@ -112,7 +126,7 @@ final class PeerAfterHold
             $group->add($id);
         }
         $this->blockedGroups[$id] = $blocked;
-        if ($blocked === 0) {
+        if ($blocked === 0 && (!$waiting || $woken)) {
             $this->heads->add($id, $frame->after ?? 0);
         }
         if ($deadline !== null) {
@@ -196,6 +210,15 @@ final class PeerAfterHold
         }
     }
 
+    /** @param int $id Exact admission whose local capacity became ready */
+    private function wakeHead(int $id): void
+    {
+        if (!$this->closed && isset($this->held[$id]) && $this->blockedGroups[$id] === 0) {
+            $this->heads->add($id, $this->held[$id]->after ?? 0);
+            $this->scheduleRelease();
+        }
+    }
+
     /** @return ?int First ready group head, absent if the queue must wait */
     private function readyId(): ?int
     {
@@ -239,14 +262,12 @@ final class PeerAfterHold
         }
         try {
             $pending = $this->held[$id];
-            if ($pending->awaitCapacity !== null && ($pending->awaitCapacity)(function () use ($id): void {
-                if (!$this->closed && isset($this->held[$id]) && $this->blockedGroups[$id] === 0) {
-                    $this->heads->add($id, $this->held[$id]->after ?? 0);
-                    $this->scheduleRelease();
-                }
-            })) {
+            if ($pending->awaitCapacity !== null) {
+                // Remove readiness before requesting the wake, including a wake delivered on this stack.
                 $this->heads->remove($id);
-            } elseif (!$pending->reply?->withdrawSignalIfDue()) {
+            }
+            $waiting = $pending->awaitCapacity?->__invoke(fn () => $this->wakeHead($id)) === true;
+            if (!$waiting && !$this->closed && !$pending->reply?->withdrawSignalIfDue()) {
                 $frame = $this->take($id);
                 $frame->reply?->finishSignalWait();
                 if (!$this->closed) {
@@ -255,6 +276,7 @@ final class PeerAfterHold
             }
         } catch (Throwable $failure) {
             $this->scheduled = false;
+            $this->wakeHead($id);
             $this->scheduleRelease();
             throw $failure;
         }

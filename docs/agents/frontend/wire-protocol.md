@@ -788,8 +788,8 @@ the 101 — so it is traded for, not pushed:
    token in the session `Set-Cookie`, erases the auxiliary cookie with a second
    one, burns the ticket, and drops the other connections of the old session,
    which come back into it carrying the new cookie. On a cluster it closes the
-   sockets it holds and sends the remaining keys through `peer_connection_drop`
-   to every other master (HIL-1306).
+   sockets it holds and records close orders for the remaining keys in
+   `browser_connections`.
 
 On sign-out, the requesting tab receives the ticket, or the first live tab when
 the session was ended remotely. Its siblings learn they are anonymous before

@@ -41,12 +41,15 @@ final class PeerTopicCopy
     /**
      * @param PeerNodeSession $session Owner's session carrying this snapshot
      * @param PeerTopicSnapshotDTO $snapshot Complete picture, including the first one after an owner restart
-     * @throws PeerTransportException When the snapshot belongs to another owner or topic
+     * @throws PeerTransportException When the snapshot belongs to another copy or changes a known order
      */
     public function applySnapshot(PeerNodeSession $session, PeerTopicSnapshotDTO $snapshot): void
     {
         if ($session->nodeId !== $this->nodeId || $snapshot->topic !== $this->topic) {
             throw new PeerTransportException('Peer topic snapshot belongs to another copy');
+        }
+        if ($this->session === $session && $this->picture instanceof ConnectionsPicture && $snapshot->picture instanceof ConnectionsPicture) {
+            $snapshot->picture->requireUnchangedOrders($this->picture);
         }
         if ($this->recoverySession !== null) {
             if (!$this->acceptsRecoverySnapshot($session, $snapshot->version)) {
@@ -83,11 +86,13 @@ final class PeerTopicCopy
     /**
      * @param PeerNodeSession $session Source session
      * @param PeerTopicChangeDTO $frame Numbered change received from the owner
+     * @param ?ConnectionsOrderIndex $orders Validated next index when the browser topic checked its orders in portions
      * @return ?PeerTopicChange Accepted fact for the reader to act on, or null when the copy cannot use it
-     * @throws PeerTransportException If a change belongs to a different topic than the stored picture
+     * @throws PeerTransportException When a change belongs to another topic or changes a known order
      */
-    public function applyChange(PeerNodeSession $session, PeerTopicChangeDTO $frame): ?PeerTopicChange
-    {
+    public function applyChange(
+        PeerNodeSession $session, PeerTopicChangeDTO $frame, ?ConnectionsOrderIndex $orders = null,
+    ): ?PeerTopicChange {
         if ($this->recoverySession !== null) {
             if ($session !== $this->recoverySession || $session->session->endReason() !== null
                 || $frame->topic !== $this->topic || $frame->version <= $this->seenVersion) {
@@ -116,7 +121,9 @@ final class PeerTopicCopy
             && ($frame->change->value instanceof FreezeIntent || $frame->change->value instanceof FreezeWindowInput)) {
             ($this->retainFreeze)?->__invoke($frame->change->value);
         }
-        $this->picture = $this->picture->withChange($frame->change);
+        $this->picture = $this->picture instanceof ConnectionsPicture
+            ? $this->picture->withChange($frame->change, $orders)
+            : $this->picture->withChange($frame->change);
         $this->version = $frame->version;
         return $frame->change;
     }

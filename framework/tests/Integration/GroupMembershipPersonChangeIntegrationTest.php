@@ -32,6 +32,10 @@ use Hilos\Database\Settings\SettingsAccessor;
 use Hilos\Hilos;
 use Hilos\Legal\LegalAgreementsGroup;
 use Hilos\Notification\NotificationGroup;
+use Hilos\Runtime\Exception\RtWriteBackpressureException;
+use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
+use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
+use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
@@ -133,13 +137,50 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
         $this->joinEveryGroup(self::OTHER_TAB, self::FIRST);
         $this->replay();
 
-        $this->connections()[self::TAB]->actions->bindUser($next);
+        $connection = $this->connections()[self::TAB];
+        $this->assertSame(0, $connection->membershipGeneration);
+        $connection->actions->bindUser($next);
+        $this->assertSame(1, $connection->membershipGeneration);
         $this->replay();
+
+        GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
+        $connection->actions->bindUser($next);
+        $this->assertSame(1, $connection->membershipGeneration);
+        $this->replay();
+        $this->assertSame([self::TAB], $this->master->acceptKeysForGroup(self::SERVER_GROUP_OF_TAB));
+        $this->assertSame([self::TAB], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
 
         foreach ($this->groupsOf(self::FIRST) as $group) {
             $this->assertNotContains(self::TAB, $this->master->acceptKeysForGroup($group), "master still sends {$group} to the tab");
             $this->assertNotContains(self::TAB, $this->mirrorRecipients($group), "the mirror still sends {$group} to the tab");
             $this->assertSame([self::OTHER_TAB], $this->master->acceptKeysForGroup($group), "{$group} lost the other device");
+        }
+    }
+
+    public function testAnUnacceptedPersonChangeKeepsTheGenerationAndMemberships(): void
+    {
+        $this->openTab(self::TAB, self::FIRST);
+        $this->joinEveryGroup(self::TAB, self::FIRST);
+        $this->replay();
+        $connection = $this->connections()[self::TAB];
+
+        $queue = new RtOrdinaryQueue(RtRowArena::process(), maxOperations: 1);
+        RtOrdinaryAdmission::bindSourceQueue($queue);
+        $held = $queue->reserve(1);
+        try {
+            $connection->actions->bindUser(self::SECOND);
+            self::fail('the ordinary RT queue has no room for the identity change');
+        } catch (RtWriteBackpressureException) {
+            self::assertSame(self::FIRST, $connection->userId);
+            self::assertSame(0, $connection->membershipGeneration);
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            foreach ($this->groupsOf(self::FIRST) as $group) {
+                self::assertSame([self::TAB], $this->master->acceptKeysForGroup($group));
+                self::assertSame([self::TAB], $this->mirrorRecipients($group));
+            }
+        } finally {
+            $queue->cancel($held);
+            RtOrdinaryAdmission::reset();
         }
     }
 
@@ -213,6 +254,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
     public function testAServerJoinPutsTheConnectionInTheMirrorAndTellsTheMasterOnce(): void
     {
+        $this->openTab(self::TAB, self::FIRST);
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
 
         $this->assertSame(self::SERVER_GROUP_OF_TAB, Hilos::$sr->groupSubscriptionName(self::TAB, self::SERVER_GROUP));
@@ -224,6 +266,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
     public function testARepeatedServerJoinKeepsOneMembership(): void
     {
+        $this->openTab(self::TAB, self::FIRST);
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
         $this->replay();
@@ -234,8 +277,9 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
     public function testLeavingEveryGroupEndsAServerJoin(): void
     {
+        $this->openTab(self::TAB, self::FIRST);
         GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
-        GroupMembership::leaveAll(self::TAB);
+        $this->connections()[self::TAB]->actions->bindUser(self::SECOND);
         $this->replay();
 
         $this->assertNull(Hilos::$sr->groupSubscriptionName(self::TAB, self::SERVER_GROUP));
@@ -245,7 +289,7 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
 
     public function testAServerJoinWithoutAConnectionWritesNothing(): void
     {
-        GroupMembership::join('', self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
+        GroupMembership::join(self::TAB, self::SERVER_GROUP_OF_TAB, $this->agent->getAgentSignalSource());
 
         $this->assertSame([], $this->mirrorRecipients(self::SERVER_GROUP_OF_TAB));
         $this->assertSame([], $this->drainJoins());
@@ -323,12 +367,13 @@ final class GroupMembershipPersonChangeIntegrationTest extends HilosSessionInteg
             switch ($signal->signalType->getType()) {
                 case SignalTypeConstants::GROUP_JOIN:
                     $this->assertInstanceOf(GroupJoinSignalData::class, $data);
-                    $this->master->subscribeToGroup($data->acceptKey, $data->group, $data->params);
+                    $this->assertNotNull($data->membershipGeneration);
+                    $this->master->subscribeToGroup($data->acceptKey, $data->group, $data->params, $data->membershipGeneration);
                     break;
                 case SignalTypeConstants::GROUP_LEAVE_ALL:
                     $this->assertInstanceOf(GroupLeaveAllSignalData::class, $data);
                     foreach ($data->acceptKeys as $acceptKey) {
-                        $this->master->unsubscribeFromAllGroups($acceptKey);
+                        $this->master->unsubscribeFromAllGroups($acceptKey, $data->throughMembershipGeneration);
                     }
                     break;
                 case SignalTypeConstants::GROUP_UNSUBSCRIBE:

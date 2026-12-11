@@ -1823,7 +1823,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         $this->advanceDispatch($dispatch, 1);
         self::assertSame([], $target->prepared);
         Hilos::$sr->unsubscribeFromGroup('g', new WebSocketGroupUnsubscribeSignalDTO($target->acceptKey, 'g'));
-        Hilos::$sr->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO($target->acceptKey, 'g'));
+        Hilos::$sr->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO($target->acceptKey, 'g'), membershipGeneration: 0);
         self::assertFalse(Hilos::$sr->isCurrentClientDestination($dispatch->destinations->current()));
         while ($dispatch->hasWork()) {
             $this->advanceDispatch($dispatch, 64);
@@ -2284,7 +2284,7 @@ final class DaemonManagerDeliveryTest extends TestCase
             $viewport = new TableViewportSubscription('table-' . $index);
             $viewports[] = WeakReference::create($viewport);
             Hilos::$sr->setTableViewport($key, $viewport);
-            Hilos::$sr->subscribeToGroup('group-' . $index, new WebSocketGroupSubscribeSignalDTO($key, 'group-' . $index));
+            Hilos::$sr->subscribeToGroup('group-' . $index, new WebSocketGroupSubscribeSignalDTO($key, 'group-' . $index), membershipGeneration: 0);
         }
         unset($viewport);
         $registry = new ReflectionProperty(SignalRouter::class, 'subscriptions')->getValue(Hilos::$sr);
@@ -2309,7 +2309,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         }
         if ($ending !== 'page') {
             self::assertNotNull($groups['group-0']->get(), 'Leaving every group must release payloads in guarded portions');
-            Hilos::$sr->subscribeToGroup('group-0', new WebSocketGroupSubscribeSignalDTO($key, 'group-0'));
+            Hilos::$sr->subscribeToGroup('group-0', new WebSocketGroupSubscribeSignalDTO($key, 'group-0'), membershipGeneration: 0);
         }
         $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
         for ($portion = 0; $portion < 64; $portion++) {
@@ -2574,7 +2574,7 @@ final class DaemonManagerDeliveryTest extends TestCase
         $this->connections[] = [$client, $pair[1]];
         $this->server->attach($client);
         Hilos::$sr->subscribeToPage('p', new WebSocketPageSubscribeSignalDTO($client->acceptKey, 'p'));
-        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO($client->acceptKey, $group));
+        Hilos::$sr->subscribeToGroup($group, new WebSocketGroupSubscribeSignalDTO($client->acceptKey, $group), membershipGeneration: 0);
 
         return $client;
     }

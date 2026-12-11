@@ -8,6 +8,7 @@ use Closure;
 use Error;
 use Generator;
 use Hilos\Cluster\ClusterContext;
+use Hilos\Cluster\Connections\ClusterClientLocation;
 use Hilos\Cluster\MembershipObserver;
 use Hilos\Cluster\NodeIdentity;
 use Hilos\Cluster\NodeRole;
@@ -15,7 +16,6 @@ use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\DTO\PeerHelloDTO;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Hilos\Cluster\Peer\DTO\PeerPongDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeNodeReportDTO;
@@ -23,6 +23,7 @@ use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSessionAckDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerPageAdmission;
 use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
@@ -33,8 +34,13 @@ use Hilos\Cluster\Peer\Session\PeerSession;
 use Hilos\Cluster\Peer\Session\PeerSessionEndReason;
 use Hilos\Cluster\Peer\Session\PeerSessionEnvelope;
 use Hilos\Cluster\Peer\Session\PeerSessionWire;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
+use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderObservation;
+use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezeChange;
-use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
 use Hilos\Cluster\Peer\Topic\FreezeTopic;
 use Hilos\Cluster\Peer\Topic\FreezeWindowAdmission;
@@ -46,18 +52,19 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Daemon\DaemonManager;
+use Hilos\Core\Daemon\SignalDispatch;
 use Hilos\Core\Daemon\PageReturnAdmission;
 use Hilos\Core\EventLoop\EventLoop;
 use Hilos\Core\EventLoop\EventLoopTimer;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
 use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
-use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\ProtectedMode\DTO\ProtectedModeQuiesceData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\ProtectedMode\FreezeDispatchBudget;
@@ -68,6 +75,7 @@ use Hilos\Runtime\State\Item\HilosProbeFleetStatus;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Exception\SocketTlsHandshakeException;
@@ -81,8 +89,8 @@ use Hilos\Socket\Worker\DTO\DaemonAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSyncStreamDTO;
-use Hilos\Socket\Worker\WorkerCircleWork;
 use Hilos\Socket\Worker\WorkerDTO;
+use Hilos\Tests\Unit\ProtectedMode\ClusterProtectedModeTestRtContext;
 use Hilos\Tests\Unit\ReassessTestBrowser;
 use Hilos\Tests\Unit\ReassessTestManager;
 use Hilos\Tests\Unit\ReassessTestPrivatePage;
@@ -93,7 +101,6 @@ use Hilos\Tests\Unit\Socket\WebSocket\DeliveryTestWorkerServer;
 use Hilos\Tests\Unit\Socket\WebSocket\LivenessTestClient;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
-use ReflectionGenerator;
 use ReflectionMethod;
 use ReflectionProperty;
 use Socket;
@@ -132,12 +139,161 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->assertTlsHalfOpenExpires(false);
     }
 
-    /** @param bool $ack Whether the original replay position is released by a receipt or by session end */
+    /** @param bool $endBeforeBinding Whether the first binding session ends before it can take a position */
+    #[TestWith([false], 'the first exact session waits')]
+    #[TestWith([true], 'the first exact session ends while waiting')]
+    public function testReleasedOfflineDebtWaitsForBindingAndLiveFanOut(bool $endBeforeBinding): void
+    {
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
+        $this->server->attachEventLoop($this->loop);
+        $this->server->setRtSyncStreamWake(static function (RtSyncStreamChannel $stream): void {
+            while ($stream->pump(new RtWorkBudget())) {
+            }
+        });
+        $observer = 'observer';
+        $observerWire = $this->connectFreezePeer($observer);
+        $observerSession = $this->server->freezeSession($observer);
+        $recipient = 'offline-reader';
+        Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of($recipient, 'Offline reader', NodeRole::Slave, []), microtime(true));
+        $checks = 0;
+        $permission = new FreezeWindowReassessment(static function () use (&$checks): FreezeReassessmentDecision {
+            ++$checks;
+            return FreezeReassessmentDecision::Release;
+        }, static fn () => self::fail('An original release should never wait for authority again'));
+        iterator_to_array($this->server->pageAccessReassessDelivery(self::reassessmentSignal('verifier-tab'), $permission));
+        self::assertSame(2, $checks);
+        $observerSession->rtSyncStream()->send(new RtSyncCreatedSignalData('orders', 'earlier', ['rank' => 1]), $this->local()->nodeId);
+
+        $jobs = new SplQueue();
+        $acceptWork = static function (Closure $work) use ($jobs): void {
+            $jobs->enqueue($work);
+        };
+        $this->server->setSourceInterestDelivery($acceptWork);
+        $publisher = $this->get($this->server, 'connectionsTopic');
+        $orders = $this->get($this->server, 'connectionsOrders');
+        $version = $publisher->currentVersion();
+        $nextId = $orders->nextId();
+        $dispatch = new SignalDispatch(null, static function (): Generator {
+            yield from [];
+        });
+        $runBinding = static function () use ($jobs, $dispatch): void {
+            while (!$jobs->isEmpty()) {
+                foreach ($jobs->dequeue()($dispatch) as $_) {
+                }
+            }
+        };
+        $waitForBootstrap = function (PeerLink $link) use ($jobs): void {
+            $bootstrap = $this->get($this->server, 'freezeBootstrap');
+            for ($turn = 0; $turn < 32; ++$turn) {
+                $held = $link->nodeSession();
+                if ($held?->writer() === $link && !isset($bootstrap[$held]) && !$jobs->isEmpty()) {
+                    return;
+                }
+                $this->loop->tick();
+            }
+            self::fail('The new writer did not reach browser topic bootstrap');
+        };
+        try {
+            [$link, $wire] = $this->openFreezePeer($recipient, null);
+            $waitForBootstrap($link);
+            $held = $link->nodeSession();
+            self::assertNotNull($held);
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            $runBinding();
+            self::assertSame($version, $publisher->currentVersion());
+            self::assertSame($nextId, $orders->nextId());
+            self::assertTrue($orders->hasUnboundRequests($recipient));
+            self::assertFalse($publisher->serves($held));
+            self::assertTrue($held->hasUnsentTurns());
+
+            if ($endBeforeBinding) {
+                $held->session->end(PeerSessionEndReason::PeerEnded);
+                [$link, $wire] = $this->openFreezePeer($recipient, null, PeerTestStart::RESTARTED);
+                $waitForBootstrap($link);
+                $replacement = $link->nodeSession();
+                self::assertNotNull($replacement);
+                self::assertNotSame($held->remoteStart, $replacement->remoteStart);
+                $held = $replacement;
+                $budget = $this->server->freezeTransportBudget();
+                self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                $runBinding();
+            }
+            for ($turn = 0; $turn < 32 && !$publisher->serves($held); ++$turn) {
+                $this->loop->tick();
+            }
+            self::assertTrue($publisher->serves($held));
+            self::assertFalse($orders->hasUnboundRequests($recipient));
+            self::assertSame($version + 1, $publisher->currentVersion());
+            self::assertSame($nextId + 1, $orders->nextId());
+            self::assertSame(2, $checks);
+
+            $position = $observerSession->session->admittedThrough();
+            $budget = $this->server->freezeTransportBudget();
+            if ($budget->availableBytes() > 0) {
+                self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            }
+            self::assertCount(1, $jobs);
+            $fanOut = $jobs->dequeue()($dispatch);
+            for ($turn = 0; $turn < 8 && $fanOut->valid() && $fanOut->current() !== true; ++$turn) {
+                $fanOut->next();
+            }
+            self::assertTrue($fanOut->current());
+            self::assertSame($position, $observerSession->session->admittedThrough());
+
+            $link->write();
+            $fresh = $this->readAvailable($wire);
+            $this->readAvailable($observerWire);
+            $this->loop->tick();
+            for ($turn = 0; $turn < 16 && $fanOut->valid(); ++$turn) {
+                $fanOut->next();
+            }
+            self::assertFalse($fanOut->valid());
+            self::assertSame($position + 1, $observerSession->session->admittedThrough());
+            $link->write();
+            $observerSession->writer()->write();
+            $fresh .= $this->readAvailable($wire);
+            $live = $this->readAvailable($observerWire);
+            $snapshot = $publisher->snapshot();
+            $order = $snapshot->picture->order($nextId);
+            self::assertSame($held->remoteStart, $order->toStart);
+            self::assertStringContainsString('"version":' . $snapshot->version . ',"picture"', $fresh);
+            self::assertStringContainsString($order->toJson(), $fresh);
+            $delta = new PeerTopicChangeDTO(
+                PeerTopicName::BrowserConnections,
+                $snapshot->version,
+                new ConnectionsChange([], [], putOrders: [$order]),
+            );
+            $after = $observerSession->outgoingRtRevision();
+            self::assertGreaterThan(0, $after);
+            $marked = PeerSessionWire::packAfter($delta->toJson(), $delta->frameDelivery(), $after);
+            $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($position + 1, 0, $marked)) . "\n";
+            self::assertStringContainsString($line, $live);
+
+            $this->server->dropClient($observerSession->writer());
+            [$resumed, $replayWire] = $this->openFreezePeer($observer, new PeerHandshakeSession($observerSession->id, $position));
+            $replayed = '';
+            for ($turn = 0; $turn < 32 && !str_contains($replayed, $line); ++$turn) {
+                $this->loop->tick();
+                $replayed .= $this->readAvailable($replayWire);
+            }
+            self::assertSame($resumed, $observerSession->writer());
+            self::assertStringContainsString($line, $replayed);
+            self::assertSame(2, $checks);
+        } finally {
+            $this->server->removeSourceInterestDelivery($acceptWork);
+            $this->server->setRtSyncStreamWake(null);
+            $this->server->detachEventLoop();
+        }
+    }
+
+    /** @param bool $ack Whether a receipt releases the original replay position */
     #[TestWith([true], 'partial native write, resume and receipt')]
     #[TestWith([false], 'partial native write, resume and session end')]
     public function testNumberedFreezeReassessmentPaysForPartialWriteReplayAndRelease(bool $ack): void
     {
         $this->server->attachEventLoop($this->loop);
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
         $id = 'reassess-reader';
         $far = $this->connectFreezePeer($id);
         $held = $this->server->freezeSession($id);
@@ -178,7 +334,9 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         self::assertSame($base + 3, $session->admittedThrough());
         self::assertSame($base, $session->writtenThrough());
 
-        $freeze = new PeerPageAccessReassessDTO($this->local()->nodeId, $signal);
+        $freeze = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [], putOrders: [
+            new ConnectionsOrder(1, $id, $held->remoteStart, ConnectionsOrderKind::ReassessConnection, 'original-tab'),
+        ]));
         $payload = PeerSessionWire::packAfter($freeze->toJson(), $freeze->frameDelivery(), 0);
         $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 1, 0, $payload)) . "\n";
         $transport = $this->get($writer, 'transport');
@@ -224,7 +382,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $replay = $this->readAvailable($nextFar);
         self::assertSame($next, $held->writer());
         self::assertSame($base + 1, $session->writtenThrough());
-        self::assertStringNotContainsString(PeerPageAccessReassessDTO::MESSAGE_TYPE, $replay);
+        self::assertStringNotContainsString('original-tab', $replay);
         for ($dispatch = 0; $dispatch < 32; ++$dispatch) {
             $this->loop->tick();
             $replay .= $this->readAvailable($nextFar);
@@ -237,9 +395,11 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         self::assertSame(1, $checks);
         self::assertSame(1, $offered);
         $frames = array_values(array_filter(explode("\n", $replay), static fn (string $line): bool => in_array(
-            ScriptedPeerTransport::frameType($line), [PeerPageAccessReassessDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE], true,
+            ScriptedPeerTransport::frameType($line), [PeerTopicChangeDTO::MESSAGE_TYPE, PeerSignalDTO::MESSAGE_TYPE], true,
         )));
-        $ordinaryReassess = new PeerPageAccessReassessDTO($this->local()->nodeId, self::reassessmentSignal('ordinary-tab'));
+        $ordinaryReassess = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 3, new ConnectionsChange([], [], putOrders: [
+            new ConnectionsOrder(2, $id, $held->remoteStart, ConnectionsOrderKind::ReassessConnection, 'ordinary-tab'),
+        ]));
         self::assertSame([
             rtrim($wire, "\n"),
             PeerSessionWire::line(PeerSessionEnvelope::numbered(
@@ -262,6 +422,116 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         self::assertNull($leaves[0][0]->get());
         self::assertSame(1, $checks);
         self::assertSame(1, $offered);
+    }
+
+    public function testSharedReassessmentBodyIsReleasedAfterBothOriginalSubscribers(): void
+    {
+        $this->server->attachEventLoop($this->loop);
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
+        $firstWire = $this->connectFreezePeer('first-reader');
+        $secondWire = $this->connectFreezePeer('second-reader');
+        $first = $this->server->freezeSession('first-reader');
+        $second = $this->server->freezeSession('second-reader');
+        foreach ([[$first, $firstWire], [$second, $secondWire]] as [$held, $far]) {
+            $receipt = (new PeerSessionAckDTO($held->session->writtenThrough()))->toJson() . "\n";
+            self::assertSame(strlen($receipt), socket_write($far, $receipt));
+            $held->writer()->read();
+        }
+        for ($dispatch = 0; $dispatch < 32 && $this->loop->hasReadyWork(); ++$dispatch) {
+            $this->loop->tick();
+        }
+        $checks = 0;
+        iterator_to_array($this->server->pageAccessReassessDelivery(
+            self::reassessmentSignal('shared-tab'), static function () use (&$checks): bool {
+                return ++$checks === 1;
+            },
+        ));
+        for ($dispatch = 0; $dispatch < 32 && $this->loop->hasReadyWork(); ++$dispatch) {
+            $this->loop->tick();
+            $this->readAvailable($firstWire);
+            $this->readAvailable($secondWire);
+        }
+
+        $leaves = [];
+        $this->trackFreezeLeaves($this->get($first->session, 'outstanding'), $leaves);
+        $this->trackFreezeLeaves($this->get($second->session, 'outstanding'), $leaves);
+        self::assertCount(2, $leaves);
+        $firstPayload = $leaves[0][0]->get()->retainedPayload(0);
+        $secondPayload = $leaves[1][0]->get()->retainedPayload(0);
+        self::assertSame($firstPayload->body, $secondPayload->body);
+        $body = WeakReference::create($firstPayload->body);
+        $bodyBytes = array_sum(array_map(strlen(...), $firstPayload->body->parts));
+        $firstBytes = strlen($firstPayload->after);
+        $secondBytes = strlen($secondPayload->after);
+        self::assertSame([$bodyBytes + 1 + $firstBytes, $bodyBytes + 1 + $secondBytes], array_column($leaves, 1));
+        unset($firstPayload, $secondPayload);
+
+        $receipt = (new PeerSessionAckDTO($first->session->writtenThrough()))->toJson() . "\n";
+        self::assertSame(strlen($receipt), socket_write($firstWire, $receipt));
+        $first->writer()->read();
+        $used = 0;
+        for ($dispatch = 0; $dispatch < 32 && $this->loop->hasReadyWork(); ++$dispatch) {
+            $this->loop->tick();
+            $used += $this->server->freezeTransportBudget()->usedBytes();
+        }
+        self::assertNull($leaves[0][0]->get());
+        self::assertNotNull($body->get());
+        self::assertSame($firstBytes, $used);
+
+        $receipt = (new PeerSessionAckDTO($second->session->writtenThrough()))->toJson() . "\n";
+        self::assertSame(strlen($receipt), socket_write($secondWire, $receipt));
+        $second->writer()->read();
+        $used = 0;
+        for ($dispatch = 0; $dispatch < 32 && $this->loop->hasReadyWork(); ++$dispatch) {
+            $this->loop->tick();
+            $used += $this->server->freezeTransportBudget()->usedBytes();
+        }
+        self::assertNull($leaves[1][0]->get());
+        self::assertNull($body->get());
+        self::assertSame($secondBytes + $bodyBytes, $used);
+    }
+
+    public function testOrdinaryRtPumpsWhileNativeReassessmentFanOutWaits(): void
+    {
+        $previousRouter = Hilos::$sr;
+        $this->server->attachEventLoop($this->loop);
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
+        $id = 'reassess-reader';
+        $this->connectFreezePeer($id);
+        $session = $this->server->freezeSession($id)->session;
+        $base = $session->admittedThrough();
+        $daemon = new DeliveryTestManager();
+        $daemon->registerServer($this->server);
+        new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($daemon, $this->loop);
+        new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($daemon);
+        try {
+            $dispatchSignals = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            iterator_to_array($this->server->pageAccessReassessDelivery(
+                self::reassessmentSignal('waiting-tab'), static fn (): bool => true,
+            ));
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            $sent = [];
+            $ordinary = new RtSyncStreamChannel(
+                static function (RtSyncStreamFrame $frame) use (&$sent): void {
+                    $sent[] = $frame->sequence;
+                },
+                static fn () => self::fail('The independent stream only sends RT'),
+                $daemon->wakeRtSyncStream(...),
+            );
+            $ordinary->send(new RtSyncCreatedSignalData('independent', 'row', ['rank' => 1]));
+            $dispatchSignals->invoke($daemon);
+            self::assertSame([1], $sent);
+            self::assertSame($base, $session->admittedThrough());
+
+            $this->loop->tick();
+            $dispatchSignals->invoke($daemon);
+            self::assertSame($base + 1, $session->admittedThrough());
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
+            $this->server->detachEventLoop();
+            Hilos::$sr = $previousRouter;
+        }
     }
 
     public function testEndedSessionRetiresQueuedWindowTurnsAlongsideIndependentFreezeWork(): void
@@ -292,13 +562,11 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             $publicationCallbacks[] = WeakReference::create($this->get($stream, 'windowTurns')->top()->write);
             $publicationBodies[] = WeakReference::create($publication);
             $permission = new FreezeWindowReassessment(
-                static fn () => self::fail('An ended session may never number its old reassessments'),
+                static fn (): FreezeReassessmentDecision => FreezeReassessmentDecision::Revoke,
                 static fn () => self::fail('An ended session may never park a reassessment on its old window'),
             );
             $signal = self::reassessmentSignal("tab-{$index}");
-            $frame = new PeerPageAccessReassessDTO($this->local()->nodeId, $signal);
-            $marked = PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), $stream->outgoingRevision());
-            $windows[] = [WeakReference::create($permission), strlen($marked) + 1];
+            $windows[] = [WeakReference::create($permission), strlen("tab-{$index}")];
             iterator_to_array($this->server->pageAccessReassessDelivery($signal, $permission));
         }
         unset($permission, $publication);
@@ -337,7 +605,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         self::assertSame(0, $remaining);
         self::assertNull($ordinaryRef->get());
         self::assertGreaterThan(0, $written);
-        self::assertStringNotContainsString(PeerPageAccessReassessDTO::MESSAGE_TYPE, $this->readAvailable($far));
+        self::assertStringNotContainsString(PeerTopicName::BrowserConnections->value, $this->readAvailable($far));
     }
 
     /** A promoted outgoing TLS connection has the same constructor-age deadline as an acceptor. */
@@ -621,6 +889,89 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         self::assertNotNull($this->server->freezePicture($held));
     }
 
+    /** @param bool $endSession Whether the publisher leaves while its first picture is still being prepared */
+    #[TestWith([false], 'the snapshot releases the next version')]
+    #[TestWith([true], 'the next session accepts its own snapshot')]
+    public function testFreshReassessmentSnapshotWithCompletedRtWaitsForLocalIndex(bool $endSession): void
+    {
+        $previousRt = Hilos::$rt;
+        $this->server->attachEventLoop($this->loop);
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
+        try {
+            Hilos::$rt = new ClusterProtectedModeTestRtContext();
+            Hilos::$rt->mountFeatureRuntime([]);
+            Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::create());
+            Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow(new ProtectedModeQuiesceData(
+                'manual_maintenance', 'index', null, $this->local()->nodeId, 'operator-session', 'freeze-window',
+            ), null);
+            $origin = 'reassess-source';
+            $far = $this->connectFreezePeer($origin);
+            $held = $this->server->freezeSession($origin);
+            $base = $held->session->receivedThrough();
+            $orders = array_map(static fn (int $id): ConnectionsOrder => new ConnectionsOrder(
+                $id, 'offline-node', PeerTestStart::SAME, ConnectionsOrderKind::ReassessConnection, "tab-{$id}",
+            ), range(1, 64));
+            $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture(['first-tab'], $orders));
+            $next = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['later-tab'], []));
+
+            $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 1, 0,
+                PeerSessionWire::packAfter($snapshot->toJson(), $snapshot->frameDelivery(), 0)));
+            self::assertSame(strlen($line), socket_write($far, $line));
+            $held->writer()->read();
+            self::assertSame($base, $held->session->receivedThrough());
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            $wire = "\n" . PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 2, 0, $next->toJson())) . "\n";
+            self::assertSame(strlen($wire), socket_write($far, $wire));
+            $held->writer()->read();
+            self::assertSame($base + 1, $held->session->receivedThrough());
+            self::assertNull($this->get($this->server, 'connectionsCopies')[$held] ?? null);
+            if ($endSession) {
+                $pending = $this->get($this->server, 'connectionsInput');
+                self::assertCount(1, $pending);
+                foreach ($pending as $frame => $_) {
+                    self::assertNull($this->get($frame->picture, 'byId'), 'Wire decoding left the paid order index to the acceptance cursor');
+                }
+            }
+            $this->loop->tick();
+            self::assertNull($this->get($this->server, 'connectionsCopies')[$held] ?? null);
+
+            if ($endSession) {
+                $held->session->end(PeerSessionEndReason::PeerEnded);
+                $far = $this->connectFreezePeer($origin);
+                $replacement = $this->server->freezeSession($origin);
+                self::assertNotSame($held, $replacement);
+                $fresh = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 3, new ConnectionsPicture(['replacement-tab']));
+                $wire = PeerSessionWire::line(PeerSessionEnvelope::numbered($replacement->session->receivedThrough() + 1, 0,
+                    $fresh->toJson())) . "\n";
+                self::assertSame(strlen($wire), socket_write($far, $wire));
+                $replacement->writer()->read();
+                self::assertNull($this->get($this->server, 'connectionsCopies')[$held] ?? null);
+                $copy = $this->get($this->server, 'connectionsCopies')[$replacement];
+                self::assertSame(3, $copy->version);
+                self::assertSame(['replacement-tab'], $copy->picture->acceptKeys);
+                return;
+            }
+            $indexedBytes = $this->server->freezeTransportBudget()->usedBytes();
+            for ($dispatch = 0; $dispatch < 32 && $this->loop->hasReadyWork(); ++$dispatch) {
+                $this->loop->tick();
+                $indexedBytes += $this->server->freezeTransportBudget()->usedBytes();
+            }
+            $copy = $this->get($this->server, 'connectionsCopies')[$held] ?? null;
+            self::assertSame($base + 2, $held->session->receivedThrough());
+            self::assertSame(2, $copy?->version);
+            self::assertSame(['first-tab', 'later-tab'], $copy->picture->acceptKeys);
+            self::assertCount(64, $copy->picture->orders);
+            self::assertGreaterThanOrEqual(array_sum(array_map(static fn (ConnectionsOrder $order): int => $order->usefulBytes(), $orders)),
+                $indexedBytes);
+        } finally {
+            $this->server->detachEventLoop();
+            Hilos::$rt = $previousRt;
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
+        }
+    }
+
     #[TestWith([NodeRole::Master])]
     #[TestWith([NodeRole::Slave])]
     public function testNativeReassessmentReachesTheLocalWorkerAfterRt(NodeRole $role): void
@@ -629,6 +980,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         putenv('CLUSTER_NODE_ROLE=' . $role->value);
         Hilos::$env = new EnvAccessor();
         $this->server = new PeerServer('127.0.0.1', 0, $this->local(), [], PeerTestTls::unread(), PeerTestMarkers::shared());
+        Hilos::$cluster->registerClientConnections(new ClusterClientLocation($this->local()->nodeId));
+        $previousRt = Hilos::$rt;
         $previousRouter = Hilos::$sr;
         $previousBrowser = Hilos::$browser;
         $daemon = new DeliveryTestManager();
@@ -648,7 +1001,31 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             socket_set_nonblock($socket);
             $this->sockets[] = $socket;
         }
-        $worker = new WorkerClient($ipc, $this->createStub(AgentManagerDaemon::class), $workers);
+        $worker = $this->getMockBuilder(WorkerClient::class)
+            ->setConstructorArgs([$ipc, $this->createStub(AgentManagerDaemon::class), $workers])
+            ->onlyMethods(['rtReadInterests', 'awaitsRtSnapshotFor'])
+            ->getMock();
+        $worker->method('rtReadInterests')->willReturn(['orders' => 1, 'rooms' => 1]);
+        $readinessVisits = [];
+        $ordinaryWrites = [];
+        $ordinary = new RtSyncStreamChannel(
+            function (RtSyncStreamFrame $frame) use (&$ordinaryWrites): void {
+                $ordinaryWrites[$frame->sequence] = $this->loop->dispatchNumber();
+            },
+            static fn () => self::fail('The independent stream only sends RT'),
+            $daemon->wakeRtSyncStream(...),
+        );
+        $worker->method('awaitsRtSnapshotFor')->willReturnCallback(
+            function (string $collection) use ($work, $ordinary, &$readinessVisits): bool {
+                $readinessVisits[$collection][] = $this->loop->dispatchNumber();
+                if ($collection === 'orders') {
+                    $budget = $work->transportBudget();
+                    self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                    $ordinary->send(new RtSyncCreatedSignalData('independent', 'row', ['rank' => 1]));
+                }
+                return false;
+            },
+        );
         $worker->setWorkerIndex(1);
         $rtReleased = false;
         $worker->setRtSyncStreamWake(static function (RtSyncStreamChannel $stream) use ($daemon, &$rtReleased): void {
@@ -658,7 +1035,14 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         });
         new ReflectionMethod(AbstractServer::class, 'addClient')->invoke($workers, $worker);
         $worker->attachEventLoop($this->loop, static function (): void {});
+        RtTruthSourceRegistry::registerDaemon(ProtectedModeRuntime::RT_ITEM);
         try {
+            Hilos::$rt = new ClusterProtectedModeTestRtContext();
+            Hilos::$rt->mountFeatureRuntime([]);
+            Hilos::$rt->mountFeatureItem(ProtectedModeRuntime::RT_ITEM, ProtectedModeRuntime::create());
+            Hilos::$rt->hilosProtectedModeRuntime->actions->enterVerificationWindow(new ProtectedModeQuiesceData(
+                'manual_maintenance', 'index', null, $this->local()->nodeId, 'operator-session', 'freeze-window',
+            ), null);
             $origin = 'reassess-source';
             $far = $this->connectFreezePeer($origin);
             $held = $this->server->freezeSession($origin);
@@ -668,141 +1052,288 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             $workerStream = $worker->rtSyncStream();
             $workerStream->send($earlier);
             $incomingRt = new PeerRtSyncStreamDTO(RtSyncStreamFrame::skip(str_repeat('b', 32), 1));
-            $byUser = new SignalDTO(
-                new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
-                new SignalName(SignalConstants::PAGE_ACCESS_REASSESS_USER), new PageAccessReassessUserSignalData(41),
+            $localStart = $this->server->localStart();
+            $olderOrders = array_map(
+                static fn (int $id): ConnectionsOrder =>
+                    new ConnectionsOrder($id, 'ordinary-target', $localStart, ConnectionsOrderKind::Close, "tab-{$id}"),
+                range(1, 63),
             );
-            $single = self::reassessmentSignal('reopened-tab');
-            $keys = array_map(static fn (int $index): string => 'tab-' . str_pad((string)$index, 40, '0', STR_PAD_LEFT), range(1, 960));
-            $keys[0] = 'Вернувшаяся вкладка';
-            $many = new SignalDTO(
-                $single->signalSource, $single->signalType, $single->signalName, new PageAccessReassessConnectionsSignalData($keys),
+            $olderOrders[] = new ConnectionsOrder(
+                64, 'ordinary-target', $localStart, ConnectionsOrderKind::LeaveGroups, 'group-tab', throughMembershipGeneration: 1,
             );
-            $lines = [(new PeerPingDTO())->toJson()];
-            foreach ([$byUser, $single, $many] as $index => $signal) {
-                $frame = new PeerPageAccessReassessDTO($origin, $signal);
-                $mark = $signal === $many ? $incomingRt->frame->sequence : 0;
-                $marked = PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), $mark);
-                $lines[] = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + $index + 1, 0, $marked));
-            }
-            self::assertGreaterThan(FreezeDispatchBudget::BYTES, strlen($lines[3]));
-            $wire = implode("\n", [...$lines, '']);
-            $largeOffset = strlen($wire) - strlen($lines[3]) - strlen("\n");
-            $markerSplit = strpos($lines[3], PeerPageAccessReassessDTO::MESSAGE_TYPE) + intdiv(strlen(PeerPageAccessReassessDTO::MESSAGE_TYPE), 2);
-            $stringSplit = strpos($lines[3], $keys[0]) + 1;
+            $snapshot = new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([], $olderOrders));
+            $person = new ConnectionsOrder(65, $this->local()->nodeId, $localStart, ConnectionsOrderKind::ReassessUser, userId: 41);
+            $connection = new ConnectionsOrder(66, $this->local()->nodeId, $localStart, ConnectionsOrderKind::ReassessConnection, 'reopened-tab');
+            $offlineReassessment = new ConnectionsOrder(67, 'offline-node', PeerTestStart::SAME, ConnectionsOrderKind::ReassessUser, userId: 41);
+            $change = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange([], [], putOrders: [
+                $person, $connection, $offlineReassessment,
+            ]));
+            $snapshotLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 1, 0, $snapshot->toJson())) . "\n";
+            $changeLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 2, 0, PeerSessionWire::packAfter(
+                $change->toJson(), $change->frameDelivery(), $incomingRt->frame->sequence,
+            ))) . "\n";
+            $later = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 3, new ConnectionsChange(['later-tab'], []));
+            $laterLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($base + 3, 0, $later->toJson())) . "\n";
             $link = $held->writer();
-            $transport = $this->get($link, 'transport');
-            $transport->readLimits = [$largeOffset + $markerSplit, $stringSplit - $markerSplit, strlen($wire) - $largeOffset - $stringSplit];
-            $budget = $this->server->freezeTransportBudget();
-            while ($budget->takeExact() !== null) {
-            }
-            self::assertSame(strlen($wire), socket_write($far, $wire));
+            $prefix = substr($changeLine, 0, intdiv(strlen($changeLine), 2));
+            self::assertSame(strlen($snapshotLine . $prefix), socket_write($far, $snapshotLine . $prefix));
             $link->read();
-            self::assertSame([], $transport->readLimits);
-            self::assertSame($base, $session->receivedThrough());
+            self::assertSame($base + 1, $session->receivedThrough());
+            $copy = $this->get($this->server, 'connectionsCopies')[$held];
+            $original = $copy->picture->order(64);
+
+            $this->server->dropClient($link);
+            [$next, $far] = $this->openFreezePeer($origin, new PeerHandshakeSession($held->id, $session->writtenThrough()));
+            for ($dispatch = 0; $dispatch < 32 && $held->writer() !== $next; ++$dispatch) {
+                $this->loop->tick();
+            }
+            self::assertSame($next, $held->writer());
+            $wire = $changeLine . $changeLine . $laterLine;
+            self::assertSame(strlen($wire), socket_write($far, $wire));
+            $next->read();
+            self::assertSame($base + 3, $session->receivedThrough());
+            self::assertSame(1, $session->counters()->duplicatesDropped);
+            self::assertSame(0, $held->rtSyncStream()->incomingCompletedThrough());
+            self::assertNull(Hilos::$cluster->clientConnections()->nodeFor('later-tab'));
             self::assertSame('', $this->readAvailable($reader));
 
-            $competingSteps = 0;
-            $work->enqueue((static function () use (&$competingSteps): Generator {
-                for ($step = 0; $step < 2 * FreezeDispatchBudget::STEPS; ++$step) {
-                    yield 1024;
-                    ++$competingSteps;
-                }
-            })());
-            $ipcBytes = '';
-            $outgoingPeer = '';
-            $shared = new ReflectionProperty(DaemonManager::class, 'freezeDispatchBudget')->getValue($daemon);
-            $dispatchSignals = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
-            $reassessments = new ReflectionProperty(RtSyncStreamChannel::class, 'windowTurns');
-            $interrupted = false;
-            $rangesObserved = false;
-            $encodingOverlapped = false;
             $ping = new PeerPingDTO('held-reassessment');
-            $pong = new PeerPongDTO($ping->nonce);
-            $pingSent = false;
-            $terminalSent = false;
-            for ($dispatch = 0; $dispatch < 4096; ++$dispatch) {
+            $control = $ping->toJson() . "\n";
+            self::assertSame(strlen($control), socket_write($far, $control));
+            $wire = '';
+            $dispatchSignals = new ReflectionMethod(DaemonManager::class, 'dispatchSignals');
+            for ($dispatch = 0; $dispatch < 32 && !str_contains($wire, (new PeerPongDTO($ping->nonce))->toJson()); ++$dispatch) {
+                $this->loop->tick();
+                $dispatchSignals->invoke($daemon);
+                $wire .= $this->readAvailable($far);
+            }
+            self::assertStringContainsString((new PeerPongDTO($ping->nonce))->toJson(), $wire);
+            self::assertNull(Hilos::$cluster->clientConnections()->nodeFor('later-tab'));
+
+            $terminal = $incomingRt->toJson() . "\n";
+            $this->loop->createReadyWork(function (): void {
+                $budget = $this->server->freezeTransportBudget();
+                self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            })->markReady();
+            self::assertSame(strlen($terminal), socket_write($far, $terminal));
+            $next->read();
+            $this->loop->tick();
+            self::assertSame(1, $copy->version);
+            self::assertSame([], $readinessVisits);
+            $ipcBytes = '';
+            $applied = [];
+            $encoded = false;
+            for ($dispatch = 0; $dispatch < 128 && count($applied) < 2; ++$dispatch) {
                 $this->loop->tick();
                 $dispatchSignals->invoke($daemon);
                 $worker->write();
                 $ipcBytes .= $this->readAvailable($reader);
-                $outgoingPeer .= $this->readAvailable($far);
-                $peerBudget = $shared->peer($this->loop);
-                $workerBudget = $shared->worker($this->loop);
-                self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $peerBudget->usedSteps() + $workerBudget->usedSteps());
-                self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $peerBudget->usedBytes() + $workerBudget->usedBytes());
-                if (!$interrupted && $session->receivedThrough() === $base + 2 && ($read = $this->get($link, 'reassessmentRead')) !== null) {
-                    if (!$rangesObserved) {
-                        $ranges = iterator_to_array($this->get($link, 'inputPrefixes'));
-                        self::assertSame([
-                            [substr($wire, 0, $largeOffset + $markerSplit), $largeOffset, $markerSplit],
-                            [substr($lines[3], $markerSplit, $stringSplit - $markerSplit), 0, $stringSplit - $markerSplit],
-                        ], $ranges);
-                        self::assertSame(substr($lines[3] . "\n", $stringSplit), $this->get($link, 'readBuffer'));
-                        unset($ranges);
-                        $rangesObserved = true;
-                    }
-                    $reading = new ReflectionGenerator($read)->getExecutingGenerator();
-                    $accepted = $reading->key();
-                    $filtering = new ReflectionGenerator($reading)->getFunction()->getName() === 'fromStreamedFields';
-                    unset($read, $reading);
-                    if ($filtering && $accepted >= 2 * FreezeDispatchBudget::STEPS && $accepted < count($keys)) {
-                        self::assertSame(2, $reassessments->getValue($workerStream)?->count());
-                        self::assertSame('', $ipcBytes);
-                        $far = $this->resumeAfterReassessmentCut($link, $origin, $base + 2, array_slice($keys, 0, $accepted), $work);
-                        self::assertSame(2, $reassessments->getValue($workerStream)?->count());
-                        self::assertSame('', $this->readAvailable($reader));
-                        $replayed = $lines[3] . "\n" . $lines[3] . "\n";
-                        self::assertSame(strlen($replayed), socket_write($far, $replayed));
-                        $interrupted = true;
-                    }
+                if (!$rtReleased && $work->transportBudget()->usedBytes() > 0) {
+                    $encoded = true;
                 }
-                if ($interrupted && $session->receivedThrough() === $base + 3 && $peerBudget->usedBytes() > 0 && $workerBudget->usedBytes() > 0) {
-                    $encodingOverlapped = true;
-                }
-                if (!$terminalSent && $interrupted && $session->receivedThrough() === $base + 3) {
-                    self::assertSame(0, $held->rtSyncStream()->incomingCompletedThrough());
-                    self::assertSame(2, $reassessments->getValue($workerStream)?->count());
-                    if (!$pingSent) {
-                        $control = $ping->toJson() . "\n";
-                        self::assertSame(strlen($control), socket_write($far, $control));
-                        $pingSent = true;
-                    } elseif (str_contains($outgoingPeer, $pong->toJson() . "\n")) {
-                        $terminal = $incomingRt->toJson() . "\n";
-                        self::assertSame(strlen($terminal), socket_write($far, $terminal));
-                        $terminalSent = true;
-                    }
-                }
-                if ($interrupted && !$rtReleased && $reassessments->getValue($workerStream)?->count() === 3) {
+                if (!$rtReleased && $this->get($workerStream, 'windowTurns')?->count() === 1) {
                     self::assertSame('', $ipcBytes);
                     $rtReleased = true;
                     $daemon->wakeRtSyncStream($workerStream);
                 }
-                if ($session->receivedThrough() === $base + 3 && $session->counters()->duplicatesDropped > 0
-                    && substr_count($ipcBytes, "\n") === 4 && !$worker->hasPendingWrite()) {
-                    break;
+                $wire .= $this->readAvailable($far);
+                $lines = explode("\n", $wire);
+                $wire = array_pop($lines);
+                foreach ($lines as $line) {
+                    $frame = PeerDTO::fromWire($line);
+                    if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange) {
+                        self::assertSame([], $frame->change->putOrders);
+                        array_push($applied, ...array_column($frame->change->putApplied, 'id'));
+                    }
                 }
             }
-            self::assertTrue($rangesObserved);
-            self::assertTrue($interrupted, 'The connection was cut inside the accepted list');
-            self::assertTrue($encodingOverlapped, 'The overlapping native cursors both spent bytes');
-            self::assertSame($base + 3, $session->receivedThrough());
-            self::assertTrue($terminalSent, 'Independent control passed while the reassessment was held');
+            self::assertTrue($encoded);
+            self::assertTrue($rtReleased, 'The reassessments waited in the original worker RT turn');
             self::assertSame(1, $held->rtSyncStream()->incomingCompletedThrough());
-            self::assertSame(1, $session->counters()->duplicatesDropped);
-            self::assertTrue($rtReleased, 'The reassessment waited in the original worker RT turn');
-            self::assertSame(2 * FreezeDispatchBudget::STEPS, $competingSteps);
-            self::assertStringNotContainsString(PeerPageAccessReassessDTO::MESSAGE_TYPE, $outgoingPeer);
-            self::assertSame(4, substr_count($ipcBytes, "\n"));
+            self::assertSame($origin, Hilos::$cluster->clientConnections()->nodeFor('later-tab'));
+            self::assertSame(3, $copy->version);
+            self::assertSame($original, $copy->picture->order(64));
+            self::assertSame([65, 66], $applied);
+            self::assertCount(2, $readinessVisits['rooms']);
+            foreach ($readinessVisits['rooms'] as $attempt => $dispatch) {
+                self::assertGreaterThan($readinessVisits['orders'][$attempt], $dispatch);
+                self::assertSame($readinessVisits['orders'][$attempt], $ordinaryWrites[$attempt + 1] ?? null);
+            }
             $frames = array_map(WorkerDTO::factoryWorkerDTO(...), explode("\n", rtrim($ipcBytes, "\n")));
-            self::assertCount(4, $frames);
+            self::assertCount(3, $frames);
             self::assertInstanceOf(WorkerRtSyncStreamDTO::class, $frames[0]);
             self::assertSame(1, $frames[0]->frame->sequence);
-            self::assertStringEndsWith(new WorkerPageAccessReassessConnectionsMessageDTO($keys)->toJson() . "\n", $ipcBytes);
             self::assertEquals(new WorkerPageAccessReassessMessageDTO(41), $frames[1]);
             self::assertEquals(new WorkerPageAccessReassessConnectionsMessageDTO(['reopened-tab']), $frames[2]);
-            self::assertEquals(new WorkerPageAccessReassessConnectionsMessageDTO($keys), $frames[3]);
 
+            $debt = $copy->picture->order(67);
+            self::assertEquals($offlineReassessment, $debt);
+            self::assertNotNull($copy->picture->order(61));
+            $ordinaryChanges = [
+                4 => new ConnectionsChange([], [], removeOrders: [61]),
+                5 => new ConnectionsChange([], [], removeOrders: [64]),
+                6 => new ConnectionsChange(['after-removal-tab'], []),
+            ];
+            foreach ($ordinaryChanges as $version => $ordinaryChange) {
+                $this->loop->tick();
+                $ordinaryFrame = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, $version, $ordinaryChange);
+                self::assertFalse($ordinaryFrame->frameDelivery()->carriesAfter());
+                $position = $session->receivedThrough() + 1;
+                $line = PeerSessionWire::line(PeerSessionEnvelope::numbered($position, 0, $ordinaryFrame->toJson()));
+                self::assertSame(strlen($line), socket_write($far, $line));
+                $next->read();
+                // Let the reader classify the frame before exhausting the application allowance.
+                $budget = $this->server->freezeTransportBudget();
+                self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                $usedSteps = $budget->usedSteps();
+                self::assertSame(1, socket_write($far, "\n"));
+                $next->read();
+                self::assertSame($position, $session->receivedThrough());
+                self::assertSame($version, $copy->version);
+                self::assertSame($debt, $copy->picture->order(67));
+                self::assertSame(0, $budget->availableBytes());
+                self::assertSame($usedSteps, $budget->usedSteps());
+            }
+            self::assertNull($copy->picture->order(61));
+            self::assertNull($copy->picture->order(64));
+            self::assertSame($origin, Hilos::$cluster->clientConnections()->nodeFor('after-removal-tab'));
+
+            $this->loop->tick();
+            $ordinaryIds = range(1, 40);
+            $batch = new PeerTopicChangeDTO(
+                PeerTopicName::BrowserConnections, 7, new ConnectionsChange([], [], removeOrders: $ordinaryIds),
+            );
+            self::assertFalse($batch->frameDelivery()->carriesAfter());
+            $batchPosition = $session->receivedThrough() + 1;
+            $batchLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($batchPosition, 0, $batch->toJson()));
+            self::assertSame(strlen($batchLine), socket_write($far, $batchLine));
+            $next->read();
+            $ordinaryWork = $this->get($this->server, 'peerCleanup');
+            $leaveOrdinarySteps = function (int $steps) use ($ordinaryWork): void {
+                $ordinarySteps = $this->get($ordinaryWork, 'remaining') - $steps;
+                self::assertGreaterThan(0, $ordinarySteps);
+                $ordinaryWork->start(static function () use (&$ordinarySteps): bool {
+                    return --$ordinarySteps > 0;
+                });
+            };
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            $freezeSteps = $budget->usedSteps();
+            $emptyFreeze = $this->loop->createReadyWork(function () use (&$emptyFreeze): void {
+                $budget = $this->server->freezeTransportBudget();
+                self::assertNotNull($budget->takeExact($budget->availableBytes()));
+                $emptyFreeze->markReady();
+            });
+            $emptyFreeze->markReady();
+            $leaveOrdinarySteps(2);
+            self::assertSame(1, socket_write($far, "\n"));
+            $next->read();
+            self::assertSame($batchPosition, $session->receivedThrough());
+            self::assertSame(6, $copy->version);
+            self::assertSame(0, $this->get($ordinaryWork, 'remaining'));
+            self::assertSame($freezeSteps, $budget->usedSteps());
+            $beforeBatch = $copy->picture;
+            try {
+                for ($dispatch = 0; $dispatch < 32 && $copy->version === 6; ++$dispatch) {
+                    $this->loop->tick();
+                    if ($copy->version === 6) {
+                        self::assertSame($beforeBatch, $copy->picture);
+                    }
+                    self::assertSame(0, $this->server->freezeTransportBudget()->availableBytes());
+                }
+            } finally {
+                $emptyFreeze->close();
+            }
+            self::assertSame(7, $copy->version);
+            foreach ($ordinaryIds as $id) {
+                self::assertNull($copy->picture->order($id));
+            }
+            self::assertSame($debt, $copy->picture->order(67));
+
+            $this->loop->tick();
+            $ordinaryPrefix = range(41, 60);
+            $removedIds = [...$ordinaryPrefix, 62, ...$applied];
+            $remove = new PeerTopicChangeDTO(
+                PeerTopicName::BrowserConnections, 8, new ConnectionsChange([], [], removeOrders: $removedIds),
+            );
+            self::assertFalse($remove->frameDelivery()->carriesAfter());
+            $removePosition = $session->receivedThrough() + 1;
+            $removal = PeerSessionWire::line(PeerSessionEnvelope::numbered($removePosition, 0, $remove->toJson()));
+            self::assertSame(strlen($removal), socket_write($far, $removal));
+            $next->read();
+            $firstRemovalBytes = strlen((string)$removedIds[0]);
+            $setupSteps = null;
+            $this->loop->createReadyWork(function () use ($next, $firstRemovalBytes, &$setupSteps): void {
+                $next->read();
+                $budget = $this->server->freezeTransportBudget();
+                self::assertNotNull($budget->takeExact($budget->availableBytes() - $firstRemovalBytes));
+                $setupSteps = $budget->usedSteps();
+            })->markReady();
+            $leaveOrdinarySteps(2);
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($budget->takeExact($budget->availableBytes()));
+            $freezeSteps = $budget->usedSteps();
+            self::assertSame(1, socket_write($far, "\n"));
+            $next->read();
+            self::assertSame($removePosition, $session->receivedThrough());
+            self::assertSame(7, $copy->version);
+            self::assertSame(0, $this->get($ordinaryWork, 'remaining'));
+            self::assertSame($freezeSteps, $budget->usedSteps());
+            self::assertNotNull($copy->picture->order(62));
+            self::assertNotNull($copy->picture->order(65));
+            self::assertNotNull($copy->picture->order(66));
+            self::assertSame(0, $budget->availableBytes());
+
+            $following = new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 9, new ConnectionsChange(['after-batch-tab'], []));
+            $followingLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($removePosition + 1, 0, $following->toJson())) . "\n";
+            self::assertSame(strlen($followingLine), socket_write($far, $followingLine));
+            $beforeRemoval = $copy->picture;
+            $this->loop->tick();
+            $budget = $this->server->freezeTransportBudget();
+            self::assertNotNull($setupSteps);
+            self::assertSame($setupSteps + 2, $budget->usedSteps());
+            self::assertSame(0, $budget->availableBytes());
+            self::assertSame($removePosition + 1, $session->receivedThrough());
+            self::assertSame(7, $copy->version);
+            self::assertSame($beforeRemoval, $copy->picture);
+            self::assertNull(Hilos::$cluster->clientConnections()->nodeFor('after-batch-tab'));
+
+            $removalBytes = $firstRemovalBytes;
+            $pending = $this->get($this->server, 'connectionsInput');
+            $prepared = false;
+            for ($dispatch = 0; $dispatch < 32 && $prepared === false; ++$dispatch) {
+                $this->loop->tick();
+                $dispatchSignals->invoke($daemon);
+                $removalBytes += $this->server->freezeTransportBudget()->usedBytes();
+                self::assertSame(7, $copy->version);
+                self::assertSame($beforeRemoval, $copy->picture);
+                self::assertCount(1, $pending);
+                $prepared = $pending->getIterator()->current();
+            }
+            self::assertInstanceOf(ConnectionsOrderObservation::class, $prepared);
+            self::assertNull($prepared->all->get($removedIds[0]));
+            self::assertNull($prepared->all->get(66));
+            self::assertNull(Hilos::$cluster->clientConnections()->nodeFor('after-batch-tab'));
+            for ($dispatch = 0; $dispatch < 32 && $copy->version !== 9; ++$dispatch) {
+                $this->loop->tick();
+                $dispatchSignals->invoke($daemon);
+                $removalBytes += $this->server->freezeTransportBudget()->usedBytes();
+            }
+            self::assertSame(9, $copy->version);
+            self::assertCount(0, $pending);
+            $observations = $this->get($this->get($this->server, 'connectionsOrders'), 'observed');
+            self::assertSame($prepared, $observations[$origin]);
+            self::assertSame($origin, Hilos::$cluster->clientConnections()->nodeFor('after-batch-tab'));
+            foreach ($ordinaryPrefix as $id) {
+                self::assertNull($copy->picture->order($id));
+            }
+            self::assertNull($copy->picture->order(62));
+            self::assertNull($copy->picture->order(65));
+            self::assertNull($copy->picture->order(66));
+            self::assertSame($debt, $copy->picture->order(67));
+            self::assertSame(array_sum(array_map(static fn (int $id): int => strlen((string)$id), $removedIds)), $removalBytes);
+
+            Hilos::$rt->hilosProtectedModeRuntime->actions->enterInactive();
             ExecutionContext::run(new ExecutionFrame(), function () use ($frames): void {
                 Hilos::$browser = new ReassessTestBrowser();
                 $owner = new ReassessTestManager();
@@ -827,6 +1358,8 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($daemon);
             Hilos::$sr = $previousRouter;
             Hilos::$browser = $previousBrowser;
+            Hilos::$rt = $previousRt;
+            RtTruthSourceRegistry::unregisterDaemon(ProtectedModeRuntime::RT_ITEM);
         }
     }
 
@@ -1341,80 +1874,6 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
     }
 
     /**
-     * @param PeerLink $link Reader cut while filtering the original position
-     * @param string $origin Remote identity for the same-session resume
-     * @param int $position Last accepted position before the cut
-     * @param list<string> $accepted Prefix already visited by the departed reader
-     * @param WorkerCircleWork $work Independent freeze work sharing the retirement allowance
-     * @return Socket Far end of the resumed session
-     */
-    private function resumeAfterReassessmentCut(PeerLink $link, string $origin, int $position, array $accepted, WorkerCircleWork $work): Socket
-    {
-        $held = $this->server->freezeSession($origin);
-        $topic = $this->get($this->server, 'freezeTopic');
-        $retirements = $this->get($topic, 'retirements');
-        $this->server->dropClient($link);
-        self::assertNull($this->get($link, 'reassessmentRead'));
-        self::assertNull($this->get($link, 'inputPrefixes'));
-        self::assertSame('', $this->get($link, 'readBuffer'));
-        self::assertSame($position, $held->session->receivedThrough());
-
-        $release = null;
-        foreach ($retirements as $candidate) {
-            $trace = new ReflectionGenerator($candidate)->getTrace();
-            if (($trace[0]['class'] ?? null) === FreezePayloadRetirement::class && ($trace[0]['args'][0] ?? null) === [$accepted]) {
-                $release = $candidate;
-                break;
-            }
-        }
-        unset($trace, $candidate);
-        self::assertNotNull($release, 'The partially built list still owns all of its visited keys');
-        self::assertSame(0, $release->key());
-
-        $competingSteps = 0;
-        $work->enqueue((static function () use (&$competingSteps): Generator {
-            for ($index = 0; $index < 2 * FreezeDispatchBudget::STEPS; ++$index) {
-                yield 1024;
-                ++$competingSteps;
-            }
-        })());
-        $releaseCharges = 0;
-        $overlap = false;
-        for ($dispatch = 0; $dispatch < count($accepted) && $release->valid(); ++$dispatch) {
-            $before = $release->key();
-            $competingBefore = $competingSteps;
-            $this->loop->tick();
-            $peer = $this->server->freezeTransportBudget();
-            $worker = $work->transportBudget();
-            $after = $release->key() ?? count($accepted) + 1;
-            self::assertLessThanOrEqual($peer->usedSteps(), $after - $before);
-            self::assertLessThanOrEqual(FreezeDispatchBudget::STEPS, $peer->usedSteps() + $worker->usedSteps());
-            self::assertLessThanOrEqual(FreezeDispatchBudget::BYTES, $peer->usedBytes() + $worker->usedBytes());
-            $bytes = 0;
-            for ($step = max(1, $before); $step < $after; ++$step) {
-                $bytes += strlen($accepted[count($accepted) - $step]);
-            }
-            self::assertLessThanOrEqual($peer->usedBytes(), $bytes);
-            $releaseCharges += $bytes;
-            $overlap = $overlap || ($bytes > 0 && $competingSteps > $competingBefore);
-            self::assertSame($position, $held->session->receivedThrough());
-            self::assertLessThanOrEqual(count($accepted) + 1, $after);
-        }
-        self::assertFalse($release->valid());
-        self::assertTrue($overlap);
-        self::assertSame(array_sum(array_map(strlen(...), $accepted)), $releaseCharges);
-        [$next, $far] = $this->openFreezePeer($origin, new PeerHandshakeSession($held->id, $held->session->writtenThrough()));
-        for ($dispatch = 0; $dispatch < FreezeDispatchBudget::STEPS && $held->writer() !== $next; ++$dispatch) {
-            $this->loop->tick();
-        }
-        self::assertSame($held, $this->server->freezeSession($origin));
-        self::assertSame($next, $held->writer());
-        self::assertSame($position, $held->session->receivedThrough());
-
-        return $far;
-    }
-
-    /**
      * @param string $id Node authenticated by the named native test transport
      * @return Socket Reader end of the working native connection
      */
@@ -1434,9 +1893,10 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
     /**
      * @param string $id Node authenticated by the named native test transport
      * @param ?PeerHandshakeSession $claim Previously established logical session
+     * @param string $start Authenticated start of the caller
      * @return array{PeerLink, Socket} New connection with a hello waiting on its native read watch
      */
-    private function openFreezePeer(string $id, ?PeerHandshakeSession $claim): array
+    private function openFreezePeer(string $id, ?PeerHandshakeSession $claim, string $start = PeerTestStart::SAME): array
     {
         self::assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         foreach ($pair as $socket) {
@@ -1447,7 +1907,7 @@ final class PeerLinkLivenessEventLoopTest extends TestCase
         $this->links[] = $link;
         $this->bind($link);
         $role = $this->localRole === NodeRole::Master ? NodeRole::Slave : NodeRole::Master;
-        $hello = new PeerHelloDTO(PeerProtocol::VERSION, $id, $id, $role, [], PeerTestMarkers::onWire(), PeerTestStart::SAME,
+        $hello = new PeerHelloDTO(PeerProtocol::VERSION, $id, $id, $role, [], PeerTestMarkers::onWire(), $start,
             session: $claim);
         $line = $hello->toJson() . "\n";
         self::assertSame(strlen($line), socket_write($pair[1], $line));

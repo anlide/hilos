@@ -57,13 +57,14 @@ use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockProbeDTO;
 use Hilos\Cluster\Peer\DTO\PeerClockReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
-use Hilos\Cluster\Peer\DTO\PeerConnectionDropDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydratedDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerHandshakeSession;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerPreparedPayload;
+use Hilos\Cluster\Peer\Session\PeerSessionWire;
 use Hilos\Cluster\Peer\Session\PeerUploadActionReply;
 use Hilos\Cluster\Peer\Session\PeerUploadFileOrder;
 use Hilos\Cluster\Peer\Session\PeerUploadStream;
@@ -80,8 +81,14 @@ use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicResyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderObservation;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrders;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
+use Hilos\Cluster\Peer\Topic\ConnectionsReassessmentPublication;
 use Hilos\Cluster\Peer\Topic\FreezeApplied;
 use Hilos\Cluster\Peer\Topic\FreezeBarrierRoster;
 use Hilos\Cluster\Peer\Topic\FreezeRouteCohort;
@@ -117,11 +124,9 @@ use Hilos\Cluster\Peer\Topic\SourceInterestChange;
 use Hilos\Cluster\Peer\Topic\SourceInterestPicture;
 use Hilos\Cluster\Peer\Topic\RtClaimsPicture;
 use Hilos\Cluster\RtClaimSink;
-use Hilos\Cluster\Peer\DTO\PeerGroupLeaveAllDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
 use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerNodeEntry;
-use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlacementRequestDTO;
 use Hilos\Cluster\Peer\DTO\PeerProtectedModeDisableDTO;
@@ -166,12 +171,15 @@ use Hilos\Core\Daemon\RtCopyConfirmation;
 use Hilos\Core\Daemon\RtHolderQuery;
 use Hilos\Core\Daemon\SignalHoldIndex;
 use Hilos\Core\Exception\InvalidArgumentException;
+use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
+use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Daemon\ActionRequestSource;
 use Hilos\Core\Daemon\PageHandoffIdentity;
 use Hilos\Core\Daemon\PeerActionRequestSource;
 use Hilos\Cluster\Connections\ClusterAcceptKey;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Core\Router\DTO\SignalDTO;
@@ -328,10 +336,20 @@ final class PeerServer extends AbstractTlsServer implements
     private ?PeerNodeSession $membershipRecipient = null;
 
     private readonly PeerTopicPublisher $connectionsTopic;
+    private readonly ConnectionsOrders $connectionsOrders;
     /** @var WeakMap<PeerNodeSession, true> Fresh sessions that still need their first ready route */
     private readonly WeakMap $connectionsTopicStarts;
     /** @var WeakMap<PeerNodeSession, PeerTopicCopy> Browser routes learned on each exact session */
     private readonly WeakMap $connectionsCopies;
+    /** @var WeakMap<PeerTopicSnapshotDTO|PeerTopicChangeDTO, ConnectionsOrderObservation|false> Ordered input and its checked indexes */
+    private readonly WeakMap $connectionsInput;
+    /**
+     * A retry flag follows its canonical order and retires when that order is no longer retained.
+     *
+     * @var WeakMap<PeerNodeSession, WeakMap<ConnectionsOrder, true>> Observed local orders waiting for a new readiness cue
+     */
+    private readonly WeakMap $deferredConnectionsOrders;
+    private bool $connectionsLocalFactQueued = false;
 
     /** Null until the master has assembled its first local picture. */
     private ?PeerTopicPublisher $rtClaimsTopic = null;
@@ -616,9 +634,10 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sessionResendWindowBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
         $this->sessionAfterHoldLimitBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
         $this->localIdentity = $localIdentity;
+        $this->localStart = RandomHelper::hex(self::START_BYTES);
         $server = WeakReference::create($this);
         $this->membershipTopic = new MembershipTopic(
-            PeerNodeEntry::fromIdentity($localIdentity),
+            PeerNodeEntry::fromIdentity($localIdentity, $this->localStart),
             static fn (PeerNodeSession $held): bool => $server->get()?->isCurrentPeerSession($held) ?? false,
             static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
                 $server->get()?->sendMembershipFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
@@ -642,11 +661,17 @@ final class PeerServer extends AbstractTlsServer implements
                 PeerNodeSession $held, PeerFreezePartDTO $part, string $json, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame,
             ): PeerSendAdmission => $server->get()?->numberFreezePart($held, $part, $json, $frame) ?? PeerSendAdmission::Refused,
         );
+        $this->connectionsOrders = new ConnectionsOrders($localIdentity->nodeId);
+        $orders = $this->connectionsOrders;
         $this->connectionsTopic = new PeerTopicPublisher(
             PeerTopicName::BrowserConnections,
-            static fn (): ConnectionsPicture => new ConnectionsPicture(Hilos::$cluster?->clientConnections()?->announcedLocalKeys() ?? []),
-            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json): bool =>
+            static fn (): ConnectionsPicture => $orders->picture(Hilos::$cluster?->clientConnections()?->announcedLocalKeys() ?? []),
+            static fn (PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string|PeerPreparedPayload $json): bool =>
                 $server->get()?->sendConnectionsTopicFrame($held, $frame, $json) === PeerSendAdmission::Accepted,
+            static fn (): iterable => $server->get()?->peerTopicSessionCandidates() ?? [],
+            static fn (Generator $delivery) => $server->get()?->continueConnectionsTopicDelivery($delivery),
+            reservePreparedVisit: static fn (): bool => $server->get()?->reserveConnectionsTopicVisit() ?? true,
+            reservePreparedSend: static fn (PeerNodeSession $recipient): bool => $server->get()?->reserveConnectionsTopicVisit($recipient) ?? true,
         );
         $this->sourceInterestTopic = new PeerTopicPublisher(
             PeerTopicName::SourceInterest,
@@ -662,13 +687,14 @@ final class PeerServer extends AbstractTlsServer implements
         $this->sourceInterestQueries = new WeakMap();
         $this->connectionsTopicStarts = new WeakMap();
         $this->connectionsCopies = new WeakMap();
+        $this->connectionsInput = new WeakMap();
+        $this->deferredConnectionsOrders = new WeakMap();
         $this->rtClaimsTopicStarts = new WeakMap();
         $this->rtClaimsCopies = new WeakMap();
         $this->rtClaimsAdmissions = new WeakMap();
         $this->rtClaimRefusalsCopies = new WeakMap();
         $this->rtClaimRefusalVersions = new WeakMap();
         $this->pendingRtClaimRefusals = new WeakMap();
-        $this->localStart = RandomHelper::hex(self::START_BYTES);
         $this->seeds = $seeds;
         $this->tls = $tls;
         $this->localMarkers = $localMarkers;
@@ -1038,7 +1064,7 @@ final class PeerServer extends AbstractTlsServer implements
             return $entry;
         }
 
-        return new PeerNodeEntry($entry->nodeId, $name, $role, $entry->capabilities, $entry->address);
+        return new PeerNodeEntry($entry->nodeId, $name, $role, $entry->capabilities, $entry->address, $entry->start);
     }
 
     /** @return string Start announced by every handshake from this master process */
@@ -2478,6 +2504,11 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
         if (!$plan->resume) {
+            $removed = $this->connectionsOrders->beginPublisher($held);
+            $this->publishConnectionsChange(new ConnectionsChange([], [], removeApplied: $removed));
+            if (!$this->isCurrentPeerSession($held, $link)) {
+                return;
+            }
             $previous = $this->rtClaimRefusalsTopics[$held->nodeId] ?? null;
             if ($previous !== null && $previous[self::REFUSAL_START] !== $held->remoteStart) {
                 unset($this->rtClaimRefusalsTopics[$held->nodeId]);
@@ -2567,6 +2598,8 @@ final class PeerServer extends AbstractTlsServer implements
                 if (!$this->isCurrentPeerSession($held, $link)) {
                     return;
                 }
+            } elseif (($copy = $this->connectionsCopies[$held] ?? null) !== null) {
+                $this->queueConnectionsOrders($held, $copy, retry: true);
             }
             $this->wakeNodeDials($remote->nodeId);
             $this->protectedMode?->onFreezeSessionReady($held);
@@ -3356,16 +3389,16 @@ final class PeerServer extends AbstractTlsServer implements
             throw new PeerTransportException("Peer topic {$topic->value} already has a placement binding");
         }
         return $this->placementTopics[$topic->value] = new PeerPlacementTopic(
-            $topic, $picture, $observe, $snapshotKeys, $this->peerTopicSessionCandidates(...), $this->continuePlacementTopicDelivery(...),
+            $topic, $picture, $observe, $snapshotKeys, $this->peerTopicSessionCandidates(...), $this->continueTopicDelivery(...),
             $beforeFirstSnapshot, $snapshotBarrier, $needsStopCover, $hasHostedWork,
         );
     }
 
     /**
-     * @param Generator<int, void> $delivery Walk with the author's address barriers already installed
+     * @param Generator<int, int|true|null> $delivery Walk with the author's address barriers already installed
      * @throws Throwable When a direct broadcast's delivery fails
      */
-    private function continuePlacementTopicDelivery(Generator $delivery): void
+    private function continueTopicDelivery(Generator $delivery): void
     {
         if ($this->capturedBroadcasts !== null || $this->sourceInterestDelivery === null) {
             $this->continueBroadcastDelivery($delivery);
@@ -3620,26 +3653,6 @@ final class PeerServer extends AbstractTlsServer implements
     public function freezeTransportBudget(): ?RtWorkBudget
     {
         return $this->dialLoop === null ? null : $this->freezeTopic->transportBudget();
-    }
-
-    /**
-     * @internal
-     * @param Closure(): void $wake Reconsiders this held frame on the next dispatch
-     * @return bool Whether the shared freeze budget requires a later release
-     * @throws InvalidArgumentException Never: the release reservation has no byte cost
-     */
-    public function awaitReassessmentCapacity(Closure $wake): bool
-    {
-        $budget = $this->freezeTransportBudget();
-        if ($budget === null || $budget->takeExact() !== null) {
-            return false;
-        }
-        $work = $this->dialLoop->createReadyWork(static function () use ($wake, &$work): void {
-            $work->close();
-            $wake();
-        });
-        $work->markReady();
-        return true;
     }
 
     /**
@@ -5136,7 +5149,7 @@ final class PeerServer extends AbstractTlsServer implements
         $this->reconcilePeerDials();
         foreach ($registry->snapshot() as $node) {
             if ($node->nodeId === $this->localIdentity->nodeId) {
-                $this->membershipTopic->recordLocal(PeerNodeEntry::fromNode($node));
+                $this->membershipTopic->recordLocal(PeerNodeEntry::fromNode($node, $this->localStart));
                 return;
             }
         }
@@ -5434,7 +5447,6 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerSourceInterestAnsweredDTO => $this->onSourceInterestAnsweredReceived($held, $frame),
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReplyReceived($held, $frame),
-            $frame instanceof PeerPageAccessReassessDTO => $this->onPageAccessReassessReceived($held, $frame),
             $frame instanceof PeerDbSyncDTO => $this->onDbSyncReceived($held, $frame),
             $frame instanceof PeerProtectedModeEnableDTO => $this->onProtectedModeEnableReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Protected-mode enable has no request'),
@@ -8749,125 +8761,403 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * Asks all other masters to close sibling sockets of a rotated session.
+     * Records close orders for the masters responsible for the sibling sockets.
      *
      * @param list<string> $acceptKeys Sibling keys not held by this master
      */
     public function broadcastConnectionDrop(array $acceptKeys): void
     {
-        $this->broadcastToMasters(new PeerConnectionDropDTO($this->localIdentity->nodeId, $acceptKeys));
-    }
-
-    /**
-     * Delivers a sibling-drop request to this master's connection sink without forwarding it.
-     *
-     * @param PeerLink $link Link the request arrived on
-     * @param PeerConnectionDropDTO $frame Received connection-drop frame
-     */
-    public function onConnectionDropReceived(PeerLink $link, PeerConnectionDropDTO $frame): void
-    {
-        $sink = Hilos::$cluster?->clientSignalSink();
-        if ($sink === null) {
-            Logger::warning(
-                "Dropping peer connection drop from node '{$frame->originNodeId}':"
-                . ' no local client signal sink registered',
-            );
+        if ($this->peerOwnersRetired || $acceptKeys === []) {
             return;
         }
 
-        try {
-            $sink->dropConnectionsForNode($frame->originNodeId, $frame->acceptKeys);
-        } catch (Throwable $e) {
-            Logger::warning(
-                "Failed to drop peer connections from node '{$frame->originNodeId}': {$e->getMessage()}",
-            );
+        $masters = [];
+        foreach ($this->registry()?->snapshot() ?? [] as $node) {
+            if ($node->role === NodeRole::Master) {
+                $masters[$node->nodeId] = $this->membershipTopic->directStart($node->nodeId);
+            }
+        }
+        foreach ($this->candidateLinks as $link) {
+            $candidate = $link->candidateIdentity();
+            if ($candidate !== null && !$link->shouldClose()) {
+                if ($candidate->role === NodeRole::Master) {
+                    $masters[$candidate->nodeId] = $link->remoteStart();
+                } else {
+                    unset($masters[$candidate->nodeId]);
+                }
+            }
+        }
+        foreach ($this->sessions as $held) {
+            if (!$this->isCurrentPeerSession($held)) {
+                continue;
+            }
+            if ($held->identity?->role === NodeRole::Master) {
+                $masters[$held->nodeId] = $held->remoteStart;
+            } elseif ($held->identity !== null) {
+                unset($masters[$held->nodeId]);
+            }
+        }
+        unset($masters[$this->localIdentity->nodeId]);
+
+        $this->queueSourceInterestWork(fn (): Generator => $this->issueConnectionCloses($acceptKeys, $masters), defer: true);
+    }
+
+    /**
+     * @param list<string> $acceptKeys Keys supplied by the session rotation
+     * @param array<string, ?string> $masters Remote masters known at issue time
+     * @return Generator<int, void> One recipient's close order per portion
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When a close target is invalid
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function issueConnectionCloses(array $acceptKeys, array $masters): Generator
+    {
+        foreach ($acceptKeys as $acceptKey) {
+            $nodeId = ClusterAcceptKey::nodeOf($acceptKey);
+            $recipients = $nodeId === null ? $masters : [
+                $nodeId => $masters[$nodeId] ?? $this->membershipTopic->directStart($nodeId),
+            ];
+            foreach ($recipients as $recipient => $start) {
+                if ($this->peerOwnersRetired) {
+                    return;
+                }
+                if ((string) $recipient !== $this->localIdentity->nodeId) {
+                    $order = $this->connectionsOrders->request(
+                        (string) $recipient, $start ?? $this->membershipTopic->directStart((string) $recipient),
+                        ConnectionsOrderKind::Close, $acceptKey,
+                    );
+                    if ($order !== null) {
+                        $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                    }
+                }
+                yield;
+            }
+        }
+    }
+
+    /** Revisit outstanding local work when the client port becomes available. */
+    public function resumeConnectionsOrders(): void
+    {
+        foreach ($this->connectionsCopies as $held => $copy) {
+            $this->queueConnectionsOrders($held, $copy, retry: true);
         }
     }
 
     /**
-     * Broadcasts a page access re-decision announcement to every other node, on each link behind
-     * the RT writes this node streamed there before it ({@see PeerLink::sendPackedFrame()}).
+     * Coalesces RT readiness and worker progress into a retry of deferred work. A write can
+     * complete before the current pass records that it needs a retry.
+     *
+     * @param bool $deliveryInProgress Whether a local order may still be visiting its original IPCs
+     */
+    public function resumeConnectionsOrdersOnLocalFact(bool $deliveryInProgress): void
+    {
+        if ($this->connectionsLocalFactQueued || (!$deliveryInProgress && count($this->deferredConnectionsOrders) === 0)) {
+            return;
+        }
+        $this->connectionsLocalFactQueued = true;
+        $this->queueSourceInterestWork(function (): Generator {
+            $this->connectionsLocalFactQueued = false;
+            foreach ($this->deferredConnectionsOrders as $held => $_) {
+                if (isset($this->connectionsCopies[$held])) {
+                    $this->queueConnectionsOrders($held, $this->connectionsCopies[$held], retry: true);
+                }
+                yield;
+            }
+        }, defer: true);
+    }
+
+    /**
+     * Records page reassessments for every known remote node, including offline nodes and slaves.
      *
      * @param SignalDTO $signal By-user or by-connection announcement
+     * @throws Throwable When a direct broadcast cannot publish its orders
      */
     public function broadcastPageAccessReassess(SignalDTO $signal): void
     {
-        $this->broadcastToNodes(new PeerPageAccessReassessDTO($this->localIdentity->nodeId, $signal));
+        $this->continueTopicDelivery($this->pageAccessReassessDelivery($signal));
     }
 
     /**
-     * @internal Captures the ordinary peer recipients of a window reassessment.
-     * @param SignalDTO $signal By-connection announcement
-     * @param Closure|FreezeWindowReassessment $mayAdmit Authority checked after RT writes and before numbering
-     * @return Generator<int, void> Effect-free initial yield, then one session visit per step
-     */
-    public function pageAccessReassessDelivery(SignalDTO $signal, Closure|FreezeWindowReassessment $mayAdmit): Generator
-    {
-        return $this->fanoutDelivery(new PeerPageAccessReassessDTO($this->localIdentity->nodeId, $signal), mayAdmit: $mayAdmit);
-    }
-
-    /**
-     * Gives a received page access re-decision to the local daemon without forwarding it.
+     * Captures the known recipients before the first visit, including those without a route.
      *
-     * @param PeerLink|PeerNodeSession $source Authenticated frame source
-     * @param PeerPageAccessReassessDTO $frame Received re-decision frame
+     * @param SignalDTO $signal By-user or by-connection announcement
+     * @param Closure|FreezeWindowReassessment|null $permission Original tab authority for a window publication
+     * @return Generator<int, ?int> Effect-free initial yield followed by the costs of captured visits
+     * @throws Throwable When one of the resulting publications fails
      */
-    public function onPageAccessReassessReceived(PeerLink|PeerNodeSession $source, PeerPageAccessReassessDTO $frame): void
+    public function pageAccessReassessDelivery(SignalDTO $signal, Closure|FreezeWindowReassessment|null $permission = null): Generator
     {
-        $sink = Hilos::$cluster?->clientSignalSink();
-        if ($sink === null) {
-            Logger::warning(
-                "Dropping peer page access re-decision from node '{$frame->originNodeId}':"
-                . ' no local client signal sink registered',
+        $data = $signal->data;
+        $type = $signal->signalType->getType();
+        if ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_USER && $data instanceof PageAccessReassessUserSignalData) {
+            $kind = ConnectionsOrderKind::ReassessUser;
+            $targets = [$data->userId];
+        } elseif ($type === SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS && $data instanceof PageAccessReassessConnectionsSignalData) {
+            $kind = ConnectionsOrderKind::ReassessConnection;
+            $targets = $data->acceptKeys;
+        } else {
+            return (static function (): Generator {
+                yield;
+            })();
+        }
+        return $this->issuePageReassessments(
+            $kind, $targets, $this->registry()?->knownNodeIds() ?? [], $this->candidateLinks, $this->sessions, $permission,
+        );
+    }
+
+    /**
+     * @param ConnectionsOrderKind $kind User or connection scope of the reassessment
+     * @param list<string|int> $targets Accept keys or one user id
+     * @param iterable<string> $nodes Original known membership
+     * @param array<string, PeerLink> $candidates Original authenticated candidate links
+     * @param array<string, PeerNodeSession> $sessions Original authenticated peers
+     * @param Closure|FreezeWindowReassessment|null $permission Original tab authority for a window publication
+     * @return Generator<int, ?int> One recipient discovery or order per portion
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When an order target is invalid
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function issuePageReassessments(
+        ConnectionsOrderKind $kind, array $targets, iterable $nodes, array $candidates, array $sessions,
+        Closure|FreezeWindowReassessment|null $permission,
+    ): Generator {
+        $recipients = [];
+        yield;
+        foreach ($nodes as $nodeId) {
+            yield strlen($nodeId);
+            $recipients[$nodeId] = true;
+        }
+        foreach ($candidates as $nodeId => $_) {
+            yield strlen((string)$nodeId);
+            $recipients[$nodeId] = true;
+        }
+        foreach ($sessions as $nodeId => $_) {
+            yield strlen((string)$nodeId);
+            $recipients[$nodeId] = true;
+        }
+        unset($recipients[$this->localIdentity->nodeId]);
+
+        $seen = [];
+        foreach ($targets as $target) {
+            if (isset($seen[$target])) {
+                yield;
+                continue;
+            }
+            $seen[$target] = true;
+            foreach ($recipients as $recipient => $_) {
+                if ($this->peerOwnersRetired) {
+                    return;
+                }
+                $start = $this->membershipTopic->directStart((string)$recipient);
+                if ($permission !== null) {
+                    $this->queueWindowReassessment((string)$recipient, $start, $kind, $target, $permission);
+                    yield;
+                    continue;
+                }
+                $order = $this->connectionsOrders->request((string)$recipient, $start, $kind, $target);
+                if ($order !== null) {
+                    $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                }
+                yield;
+            }
+        }
+    }
+
+    /**
+     * @param string $recipient Original recipient, even when its logical session ends before publication
+     * @param ?string $start Last authenticated start, or null until the first direct handshake
+     * @param ConnectionsOrderKind $kind Scope of the reassessment
+     * @param string|int $target Original tab key or person
+     * @param Closure|FreezeWindowReassessment $permission Authority retained until publication
+     * @param ?ConnectionsReassessmentPublication $prepared Original fragments retained across a budget wake
+     * @throws InvalidArgumentException Never: publication charges are nonnegative
+     * @throws PeerTransportException When the original address or target is invalid
+     * @throws ClusterException When publication fails
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function queueWindowReassessment(
+        string $recipient, ?string $start, ConnectionsOrderKind $kind, string|int $target, Closure|FreezeWindowReassessment $permission,
+        ?ConnectionsReassessmentPublication $prepared = null,
+    ): void {
+        if ($this->peerOwnersRetired || $this->peerCleanup->terminal) {
+            return;
+        }
+        $held = $this->sessionForAdmission($recipient);
+        if ($held !== null && !$this->isCurrentPeerSession($held)) {
+            $held = null;
+        }
+        $start = $held?->remoteStart ?? $this->membershipTopic->directStart($recipient) ?? $start;
+        $retainedBytes = strlen($recipient) + strlen((string)$start) + strlen((string)$target);
+        $addressed = false;
+        $reserve = function () use ($recipient, $start, $kind, $target, $retainedBytes, &$prepared, &$addressed): bool {
+            $addressed = $start !== null && !$this->connectionsOrders->hasUnboundRequests($recipient);
+            if (!$addressed) {
+                $budget = $this->freezeTransportBudget();
+                return $budget === null || $budget->takeExact($retainedBytes) !== null;
+            }
+            return $this->reserveWindowReassessment($recipient, $start, $kind, $target, $prepared);
+        };
+        $resume = function () use ($recipient, $start, $kind, $target, $permission, &$prepared): void {
+            $this->queueWindowReassessment($recipient, $start, $kind, $target, $permission, $prepared);
+        };
+        $publish = function () use ($permission, $resume, $retainedBytes, $recipient, $start, $kind, $target, &$prepared, &$addressed): void {
+            if ($this->peerOwnersRetired || $this->peerCleanup->terminal) {
+                return;
+            }
+            $allowed = $permission instanceof FreezeWindowReassessment
+                ? $permission->allows($resume, $retainedBytes)
+                : $permission();
+            if (!$allowed) {
+                return;
+            }
+            if (!$addressed) {
+                $this->connectionsOrders->request($recipient, null, $kind, $target, window: true);
+                return;
+            }
+            $order = $this->connectionsOrders->prepare($recipient, $start, $kind, $target);
+            $this->connectionsOrders->issue($order);
+            $this->publishWindowReassessment($order, $prepared);
+        };
+        if ($held !== null) {
+            $held->writeWindowInTurn($publish, $this->dialLoop, $reserve, $retainedBytes, $resume);
+        } elseif ($reserve()) {
+            $publish();
+        } else {
+            $work = $this->dialLoop->createReadyWork(static function () use ($resume, &$work): void {
+                $work->close();
+                $resume();
+            });
+            $work->markReady();
+        }
+    }
+
+    /**
+     * @param string $recipient Original recipient
+     * @param string $start Authenticated recipient start
+     * @param ConnectionsOrderKind $kind Scope of the reassessment
+     * @param string|int $target Original tab key or person
+     * @param ?ConnectionsReassessmentPublication $prepared Fragments kept even when publication does not fit
+     * @return bool Whether the next version is prepared and paid
+     * @throws InvalidArgumentException Never: the byte charges are nonnegative
+     * @throws PeerTransportException When the original address or target is invalid or cannot be serialized
+     */
+    private function reserveWindowReassessment(
+        string $recipient, string $start, ConnectionsOrderKind $kind, string|int $target, ?ConnectionsReassessmentPublication &$prepared,
+    ): bool {
+        $budget = $this->freezeTransportBudget();
+        $version = $this->connectionsTopic->currentVersion() + 1;
+        if ($prepared === null) {
+            $bytes = strlen($recipient) + strlen($start) + strlen((string)$target);
+            if ($budget !== null && $budget->takeExact($bytes) === null) {
+                return false;
+            }
+            $order = $this->connectionsOrders->prepare($recipient, $start, $kind, $target);
+            $prepared = new ConnectionsReassessmentPublication(
+                $this->windowReassessmentChange($order, $version), $this->freezeTopic->retirementOwner(),
             );
+        } elseif ($prepared->start !== $start) {
+            if ($budget !== null && $budget->takeExact(strlen($start)) === null) {
+                return false;
+            }
+            $prepared->replaceStart($start);
+        }
+
+        return $budget === null || $budget->takeExact($prepared->bytes($version, $this->connectionsOrders->nextId())) !== null;
+    }
+
+    /**
+     * @param ConnectionsOrder $order Reassessment whose number has been proposed or issued
+     * @param int $version Resulting topic version
+     * @return PeerTopicChangeDTO Change with a process-local freeze mark
+     * @throws PeerTransportException When the topic version is invalid
+     */
+    private function windowReassessmentChange(ConnectionsOrder $order, int $version): PeerTopicChangeDTO
+    {
+        return new PeerTopicChangeDTO(
+            PeerTopicName::BrowserConnections, $version, new ConnectionsChange([], [], putOrders: [$order], freezeTransport: true),
+        );
+    }
+
+    /**
+     * @param ConnectionsOrder $order Just-issued debt
+     * @param ConnectionsReassessmentPublication $prepared Original data paid for before release
+     * @throws PeerTransportException When the topic version is invalid
+     * @throws ClusterException When publication fails
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishWindowReassessment(ConnectionsOrder $order, ConnectionsReassessmentPublication $prepared): void
+    {
+        $frame = $this->windowReassessmentChange($order, $this->connectionsTopic->currentVersion() + 1);
+        try {
+            $this->connectionsTopic->publishPreparedChange(
+                $frame, $prepared->payload($frame->version, $order->id, $this->freezeTopic->retirementOwner()),
+            );
+        } catch (RandomException $fatal) {
+            throw $fatal;
+        } catch (Throwable $failure) {
+            throw new ClusterException("Could not publish a browser connections change: {$failure->getMessage()}", previous: $failure);
+        }
+    }
+
+    /**
+     * Issues group removal to every remote node with a witnessed process start, including slaves.
+     *
+     * @param list<string> $acceptKeys Connections whose memberships changed
+     * @param int $throughMembershipGeneration Largest membership generation to remove
+     */
+    public function broadcastGroupLeaveAll(array $acceptKeys, int $throughMembershipGeneration): void
+    {
+        if ($this->peerOwnersRetired || $acceptKeys === []) {
             return;
         }
 
-        try {
-            $sink->deliverPageAccessReassess($frame->originNodeId, $frame->signal);
-        } catch (Throwable $e) {
-            Logger::warning(
-                "Failed to deliver peer page access re-decision from node '{$frame->originNodeId}': {$e->getMessage()}",
-            );
+        $recipients = [];
+        foreach ($this->registry()?->snapshot() ?? [] as $node) {
+            $start = $this->membershipTopic->observedStart($node->nodeId, $this->sessions);
+            if ($start !== null) {
+                $recipients[$node->nodeId] = $start;
+            }
         }
+        foreach ($this->candidateLinks as $link) {
+            $identity = $link->candidateIdentity();
+            $start = $link->remoteStart();
+            if ($identity !== null && $start !== null && !$link->shouldClose()) {
+                $recipients[$identity->nodeId] = $start;
+            }
+        }
+        foreach ($this->sessions as $held) {
+            if ($this->isCurrentPeerSession($held)) {
+                $recipients[$held->nodeId] = $held->remoteStart;
+            }
+        }
+        unset($recipients[$this->localIdentity->nodeId]);
+
+        $this->queueSourceInterestWork(
+            fn (): Generator => $this->issueGroupLeaves($acceptKeys, $recipients, $throughMembershipGeneration),
+            defer: true,
+        );
     }
 
     /**
-     * Asks every other node to drop every group membership of connections whose person changed.
-     *
-     * Implements {@see ClientMesh}. Sent to slaves too: the membership is written on the master
-     * of the node whose agent admitted the join, and that may be any node (HIL-1284).
-     *
-     * @param list<string> $acceptKeys Connections leaving every group
+     * @param list<string> $acceptKeys Connections whose memberships changed
+     * @param array<string, string> $recipients Starts witnessed at issue time
+     * @param int $throughMembershipGeneration Largest generation removed by each order
+     * @return Generator<int, void> One recipient's group removal per portion
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When an order target is invalid
+     * @throws RandomException When session cleanup encounters an entropy refusal
      */
-    public function broadcastGroupLeaveAll(array $acceptKeys): void
+    private function issueGroupLeaves(array $acceptKeys, array $recipients, int $throughMembershipGeneration): Generator
     {
-        $this->broadcastToNodes(new PeerGroupLeaveAllDTO($this->localIdentity->nodeId, $acceptKeys));
-    }
-
-    /**
-     * Gives a received group leave-all to the local daemon without forwarding it.
-     *
-     * @param PeerLink $link Link the announcement arrived on
-     * @param PeerGroupLeaveAllDTO $frame Received leave-all frame
-     */
-    public function onGroupLeaveAllReceived(PeerLink $link, PeerGroupLeaveAllDTO $frame): void
-    {
-        $sink = Hilos::$cluster?->clientSignalSink();
-        if ($sink === null) {
-            Logger::warning(
-                "Dropping peer group leave-all from node '{$frame->originNodeId}':"
-                . ' no local client signal sink registered',
-            );
-            return;
-        }
-
-        try {
-            $sink->deliverGroupLeaveAll($frame->originNodeId, $frame->acceptKeys);
-        } catch (Throwable $e) {
-            Logger::warning(
-                "Failed to deliver peer group leave-all from node '{$frame->originNodeId}': {$e->getMessage()}",
-            );
+        foreach ($acceptKeys as $acceptKey) {
+            foreach ($recipients as $recipient => $start) {
+                if ($this->peerOwnersRetired) {
+                    return;
+                }
+                $order = $this->connectionsOrders->leaveGroups((string)$recipient, $start, $acceptKey, $throughMembershipGeneration);
+                $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+                yield;
+            }
         }
     }
 
@@ -8919,6 +9209,132 @@ final class PeerServer extends AbstractTlsServer implements
         if (Hilos::$cluster?->clientConnections() === null) {
             return;
         }
+        if ($this->connectionsOrders->hasUnboundRequests($held->nodeId)) {
+            $exact = $this->sourceInterestSessionGuard($held);
+            $this->queueSourceInterestWork(fn (): Generator => $this->bindConnectionsRequests($held, $exact), defer: true);
+            return;
+        }
+        $this->subscribeConnectionsTopic($held);
+    }
+
+    /**
+     * @param PeerNodeSession $held Recipient whose start can bind new orders
+     * @param Closure(): bool $exact Whether the session still owns this publication
+     * @return Generator<int, void> One previously unbound order per portion
+     * @throws ClusterException When the topic publication fails
+     * @throws PeerTransportException When an order's address or target is invalid
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function bindConnectionsRequests(PeerNodeSession $held, Closure $exact): Generator
+    {
+        while ($exact() && ($head = $this->connectionsOrders->unboundHead($held->nodeId)) !== null) {
+            [$kind, $target, $window] = $head;
+            if ($window) {
+                $prepared = null;
+                $completed = false;
+                $returned = false;
+                $reserve = function () use ($held, $exact, $kind, $target, &$prepared): bool {
+                    return !$exact() || $this->reserveWindowReassessment($held->nodeId, $held->remoteStart, $kind, $target, $prepared);
+                };
+                $bind = function () use ($held, $exact, $kind, $target, &$prepared, &$completed, &$returned): void {
+                    if (!$exact()) {
+                        return;
+                    }
+                    $order = $this->connectionsOrders->prepare($held->nodeId, $held->remoteStart, $kind, $target);
+                    $this->connectionsOrders->bindRequest($held, $order);
+                    $this->publishWindowReassessment($order, $prepared);
+                    $completed = true;
+                    if ($returned) {
+                        if ($this->connectionsOrders->hasUnboundRequests($held->nodeId)) {
+                            $this->queueSourceInterestWork(fn (): Generator => $this->bindConnectionsRequests($held, $exact), defer: true);
+                        } elseif ($exact()) {
+                            $this->subscribeConnectionsTopic($held);
+                        }
+                    }
+                };
+                $held->writeWindowInTurn($bind, $this->dialLoop, $reserve, strlen((string)$target), static function (): void {
+                    // The released head stays with the publisher until the next exact session binds it.
+                });
+                $returned = true;
+                if (!$completed) {
+                    return;
+                }
+            } else {
+                $order = $this->connectionsOrders->prepare($held->nodeId, $held->remoteStart, $kind, $target);
+                $this->connectionsOrders->bindRequest($held, $order);
+                $this->publishConnectionsChange(new ConnectionsChange([], [], putOrders: [$order]));
+            }
+            yield;
+        }
+        if ($exact()) {
+            $this->subscribeConnectionsTopic($held);
+        }
+    }
+
+    /**
+     * @param ?PeerNodeSession $held Active recipient when preparing its session field, null before visiting the next slot
+     * @return bool Whether this operation fits the current budget
+     * @throws InvalidArgumentException Never: the mark has a nonnegative byte count
+     */
+    private function reserveConnectionsTopicVisit(?PeerNodeSession $held = null): bool
+    {
+        $budget = $this->freezeTransportBudget();
+        $bytes = $held === null ? 0 : PeerSessionWire::afterBytes($held->outgoingRtRevision());
+        return $budget === null || $budget->takeExact($bytes) !== null;
+    }
+
+    /**
+     * @param Generator<int, ?true> $delivery Browser topic FIFO, with true marking a budget wait
+     * @throws Throwable When the topic fan-out fails
+     */
+    private function continueConnectionsTopicDelivery(Generator $delivery): void
+    {
+        if ($this->capturedBroadcasts !== null || $this->sourceInterestDelivery !== null || $this->dialLoop === null) {
+            $this->continueTopicDelivery($delivery);
+            return;
+        }
+
+        $this->runConnectionsDelivery($delivery);
+    }
+
+    /**
+     * @param Generator<int, ?bool> $delivery Null continues inline, false needs an ordinary step and true waits for another dispatch
+     * @throws Throwable When the held work fails
+     */
+    private function runConnectionsDelivery(Generator $delivery): void
+    {
+        while ($delivery->valid()) {
+            if ($delivery->current() === false && $this->dialLoop !== null) {
+                $this->peerCleanup->start(function () use ($delivery): bool {
+                    $delivery->next();
+                    if ($delivery->valid() && $delivery->current() === false) {
+                        return true;
+                    }
+                    $this->runConnectionsDelivery($delivery);
+                    return false;
+                });
+                return;
+            }
+            if ($delivery->current() === true && $this->dialLoop !== null) {
+                $work = $this->dialLoop->createReadyWork(function () use ($delivery, &$work): void {
+                    $work->close();
+                    $delivery->next();
+                    $this->runConnectionsDelivery($delivery);
+                });
+                $work->markReady();
+                return;
+            }
+            $delivery->next();
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact recipient of the first picture
+     * @throws ClusterException When the picture cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function subscribeConnectionsTopic(PeerNodeSession $held): void
+    {
         try {
             $this->connectionsTopic->subscribe($held);
         } catch (RandomException $fatal) {
@@ -8932,7 +9348,7 @@ final class PeerServer extends AbstractTlsServer implements
     private function retireConnectionsTopic(PeerNodeSession $held): void
     {
         $this->connectionsTopic->unsubscribe($held);
-        unset($this->connectionsTopicStarts[$held]);
+        unset($this->connectionsTopicStarts[$held], $this->deferredConnectionsOrders[$held]);
         $copy = $this->connectionsCopies[$held] ?? null;
         if ($copy === null) {
             return;
@@ -8949,16 +9365,21 @@ final class PeerServer extends AbstractTlsServer implements
      *
      * @param PeerNodeSession $held Exact recipient, including between writers
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Snapshot or consecutive change
-     * @param string $json Encoded topic frame shared by the recipients
+     * @param string|PeerPreparedPayload $json Encoded topic frame shared by the recipients
      * @return PeerSendAdmission Disposition on the exact session
      */
     private function sendConnectionsTopicFrame(
-        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string $json,
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string|PeerPreparedPayload $json,
     ): PeerSendAdmission {
         if (!$this->isCurrentPeerSession($held)) {
             return PeerSendAdmission::Refused;
         }
-        $admission = $this->sendPackedToSession($held, $frame, $json);
+        if ($frame instanceof PeerTopicChangeDTO && $frame->change instanceof ConnectionsChange && $frame->change->freezeTransport) {
+            $turn = PeerPackedFrame::pack($this, $held, $frame, $json, null, freezeTransport: true);
+            $admission = $turn === null ? PeerSendAdmission::Refused : PeerLink::queueForSession($this, $held, $frame, $turn, null);
+        } else {
+            $admission = $this->sendPackedToSession($held, $frame, $json);
+        }
         if (!$this->isCurrentPeerSession($held)) {
             return PeerSendAdmission::Refused;
         }
@@ -8981,13 +9402,168 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function broadcastConnectionsDelta(array $opened, array $closed): void
     {
+        $this->publishConnectionsChange(new ConnectionsChange($opened, $closed));
+    }
+
+    /**
+     * @param ConnectionsChange $change Facts to add to the browser connections topic
+     * @throws ClusterException When the change cannot be published
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function publishConnectionsChange(ConnectionsChange $change): void
+    {
+        if ($change->isEmpty()) {
+            return;
+        }
         try {
-            $this->connectionsTopic->change(new ConnectionsChange($opened, $closed));
+            $this->connectionsTopic->change($change);
         } catch (RandomException $fatal) {
             throw $fatal;
         } catch (Throwable $failure) {
             throw new ClusterException("Could not publish a browser connections change: {$failure->getMessage()}", previous: $failure);
         }
+    }
+
+    /**
+     * Keeps the received version as the head of the existing after-hold group until it has a checked local index.
+     *
+     * @param PeerNodeSession $held Exact publisher of the frame
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Ordered frame ready for its local acceptance work
+     * @param Closure(): void $wake Makes this head eligible for ordinary dispatch again
+     * @return bool Whether the numbered topic frame must remain held
+     * @throws Throwable When the checked input cannot be accepted
+     */
+    public function awaitConnectionsAcceptance(PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, Closure $wake): bool
+    {
+        if (isset($this->connectionsInput[$frame])) {
+            return $this->connectionsInput[$frame] === false;
+        }
+        if ($this->dialLoop === null || !$this->metersReceivedReassessment() || !$this->isCurrentPeerSession($held)) {
+            return false;
+        }
+        $copy = $this->connectionsCopies[$held] ?? null;
+        $input = $frame instanceof PeerTopicSnapshotDTO ? $frame->picture : $frame->change;
+        if ($input instanceof ConnectionsPicture && $copy === null && $input->carriesReassessment()) {
+            $freeze = true;
+        } elseif ($input instanceof ConnectionsChange && $copy?->isFreshFor($held) && $frame->version === $copy->version + 1) {
+            $freeze = $input->carriesReassessment();
+            if (!$freeze && $input->removeOrders === []) {
+                return false;
+            }
+        } else {
+            return false;
+        }
+
+        $this->connectionsInput[$frame] = false;
+        $this->runConnectionsDelivery($this->prepareConnectionsInput($held, $frame, $input, $copy, $freeze, $wake));
+        return ($this->connectionsInput[$frame] ?? null) === false;
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact publisher kept by the after-hold
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame The same frame returned to normal dispatch upon completion
+     * @param ConnectionsPicture|ConnectionsChange $input Snapshot or successive order changes
+     * @param ?PeerTopicCopy $copy Preceding version on this session, absent before a snapshot
+     * @param bool $freeze Whether the frame's new orders already require freeze accounting
+     * @param Closure(): void $wake Restores the head to the after-hold's release index
+     * @return Generator<int, bool> Ordinary steps and freeze waits before accepting the version
+     * @throws Throwable When the exact session cannot terminate after refusing an invalid order
+     */
+    private function prepareConnectionsInput(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, ConnectionsPicture|ConnectionsChange $input,
+        ?PeerTopicCopy $copy, bool $freeze, Closure $wake,
+    ): Generator {
+        $current = fn (): bool => $this->isCurrentPeerSession($held) && ($this->connectionsCopies[$held] ?? null) === $copy
+            && ($copy === null || ($copy->isFreshFor($held) && $copy->version + 1 === $frame->version));
+        $check = $this->connectionsOrders->prepareObservation($held, $input, $freeze);
+        try {
+            foreach ($check as $bytes) {
+                if ($bytes === null || ($input instanceof ConnectionsChange && !$this->metersReceivedReassessment())) {
+                    yield false;
+                } else {
+                    foreach (FreezePayloadRetirement::portions($bytes) as $portion) {
+                        while ($current() && !$this->reserveReceivedReassessment($portion)) {
+                            yield true;
+                        }
+                        if (!$current()) {
+                            break 2;
+                        }
+                    }
+                }
+                if (!$current()) {
+                    break;
+                }
+            }
+        } catch (PeerTransportException $failure) {
+            unset($this->connectionsInput[$frame]);
+            $this->refuseConnectionsInput($held, $failure);
+            return;
+        }
+        if ($current()) {
+            $this->connectionsInput[$frame] = $check->getReturn();
+        } else {
+            unset($this->connectionsInput[$frame]);
+        }
+        $wake();
+    }
+
+    /** @return bool Whether local reassessment work shares this dispatch's freeze allowance */
+    private function metersReceivedReassessment(): bool
+    {
+        return Hilos::$rt?->hilosProtectedModeRuntime?->phase === StateProtectedModeRuntime::PHASE_VERIFYING;
+    }
+
+    /**
+     * @param int $bytes Useful bytes processed by this portion of local application
+     * @return bool Whether the local phase and current dispatch permit this step
+     * @throws InvalidArgumentException Never: the byte count is nonnegative
+     */
+    private function reserveReceivedReassessment(int $bytes): bool
+    {
+        $budget = $this->metersReceivedReassessment() ? $this->freezeTransportBudget() : null;
+        return $budget === null || $budget->takeExact($bytes) !== null;
+    }
+
+    /** @param PeerNodeSession $held Exact source whose current picture was refused */
+    private function markConnectionsCopyStale(PeerNodeSession $held): void
+    {
+        ($this->connectionsCopies[$held] ?? null)?->markStale($held);
+        unset($this->deferredConnectionsOrders[$held]);
+        Hilos::$cluster?->clientConnections()?->forgetNode($held->nodeId);
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact publisher of the rejected version
+     * @param PeerTransportException $failure Rejected observation
+     */
+    private function refuseConnectionsInput(PeerNodeSession $held, PeerTransportException $failure): void
+    {
+        if ($this->isCurrentPeerSession($held)) {
+            Logger::warning("Peer browser connections from {$held->nodeId}: {$failure->getMessage()}");
+            $this->markConnectionsCopyStale($held);
+            $this->refuseTopicAdmission($held);
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact publisher of the received frame
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Ordered input now ready for ordinary dispatch
+     * @param ConnectionsPicture|ConnectionsChange $input Original body
+     * @return ConnectionsOrderObservation Complete checked order indexes
+     * @throws PeerTransportException When the input changes the identity of an existing order
+     */
+    private function checkedConnectionsOrders(
+        PeerNodeSession $held, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, ConnectionsPicture|ConnectionsChange $input,
+    ): ConnectionsOrderObservation {
+        $ready = $this->connectionsInput[$frame] ?? null;
+        unset($this->connectionsInput[$frame]);
+        if ($ready instanceof ConnectionsOrderObservation) {
+            return $ready;
+        }
+        $check = $this->connectionsOrders->prepareObservation($held, $input);
+        foreach ($check as $_) {
+        }
+        return $check->getReturn();
     }
 
     /**
@@ -9003,14 +9579,23 @@ final class PeerServer extends AbstractTlsServer implements
         }
 
         $copy = new PeerTopicCopy(PeerTopicName::BrowserConnections, $held->nodeId);
-        $copy->applySnapshot($held, $frame);
-        $this->connectionsCopies[$held] = $copy;
         /** @var ConnectionsPicture $picture */
         $picture = $frame->picture;
+        try {
+            $orders = $this->checkedConnectionsOrders($held, $frame, $picture);
+        } catch (PeerTransportException $failure) {
+            $this->refuseConnectionsInput($held, $failure);
+            return;
+        }
+        $picture = $picture->withOrderIndex($orders->all);
+        $copy->applySnapshot($held, new PeerTopicSnapshotDTO($frame->topic, $frame->version, $picture));
+        $this->connectionsOrders->observe($held, $orders);
+        $this->connectionsCopies[$held] = $copy;
         if (!$held->announcedLeave) {
             $connections->applySnapshot($held->nodeId, $picture->acceptKeys);
             Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId);
         }
+        $this->queueConnectionsOrders($held, $copy, reconcile: true);
     }
 
     /**
@@ -9026,15 +9611,189 @@ final class PeerServer extends AbstractTlsServer implements
             return;
         }
 
-        $change = $copy->applyChange($held, $frame);
+        $orders = null;
+        $change = $frame->change;
+        if ($change instanceof ConnectionsChange && $frame->version === $copy->version + 1
+            && ($change->putOrders !== [] || $change->removeOrders !== [])) {
+            try {
+                $orders = $this->checkedConnectionsOrders($held, $frame, $change);
+            } catch (PeerTransportException $failure) {
+                $this->refuseConnectionsInput($held, $failure);
+                return;
+            }
+        }
+        $change = $copy->applyChange($held, $frame, $orders?->all);
         if ($change instanceof ConnectionsChange) {
-            if (!$held->announcedLeave) {
+            if ($orders !== null) {
+                $this->connectionsOrders->observe($held, $orders);
+            }
+            if (!$held->announcedLeave && ($change->opened !== [] || $change->closed !== [])) {
                 $connections->applyDelta($held->nodeId, $change->opened, $change->closed);
                 Hilos::$cluster?->clientSignalSink()?->recoverPeerPageReturns($held->nodeId, $change->closed);
             }
+            if ($change->putOrders !== [] || $change->removeOrders !== [] || $change->putApplied !== []) {
+                $this->queueConnectionsOrders(
+                    $held, $copy, reconcile: $change->removeOrders !== [] || $change->putApplied !== [], apply: $change->putOrders !== [],
+                );
+            }
         } elseif (!$copy->fresh) {
-            $connections->forgetNode($held->nodeId);
+            $this->markConnectionsCopyStale($held);
         }
+    }
+
+    /**
+     * @param PeerNodeSession $held Exact publisher session
+     * @param PeerTopicCopy $copy Accepted connection state for that session
+     * @param bool $reconcile Whether the peer's orders or applied records may retire local state
+     * @param bool $apply Whether this cue can start local work
+     * @param bool $retry Whether this cue restores a previously unavailable route or port
+     */
+    private function queueConnectionsOrders(
+        PeerNodeSession $held, PeerTopicCopy $copy, bool $reconcile = false, bool $apply = true, bool $retry = false,
+    ): void {
+        $exact = $this->sourceInterestSessionGuard($held);
+        $current = static fn (): bool => $exact() && $copy->isFreshFor($held);
+        if ($current()) {
+            $delivery = fn (): Generator => $this->walkConnectionsOrders($held, $copy, $current, $reconcile, $apply, $retry);
+            if ($this->sourceInterestDelivery === null && $this->dialLoop !== null) {
+                $this->runConnectionsDelivery($delivery());
+            } else {
+                $this->queueSourceInterestWork($delivery, defer: true);
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Publisher of the accepted state
+     * @param PeerTopicCopy $copy Connection state for that exact publisher session
+     * @param Closure(): bool $current Whether the accepted state is still fresh
+     * @param bool $reconcile Whether to reconcile existing local records
+     * @param bool $apply Whether to start local work
+     * @param bool $retry Whether the previously deferred orders have a new readiness cue
+     * @return Generator<int, ?true> Record or local effect portions, with true marking a budget wait
+     * @throws InvalidArgumentException Never: the byte charges are nonnegative
+     * @throws ClusterException When publishing browser connections fails
+     * @throws PeerTransportException When an applied record cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function walkConnectionsOrders(
+        PeerNodeSession $held, PeerTopicCopy $copy, Closure $current, bool $reconcile, bool $apply, bool $retry,
+    ): Generator {
+        $picture = $copy->picture;
+        if (!$current() || !$picture instanceof ConnectionsPicture) {
+            return;
+        }
+        if ($reconcile) {
+            foreach ($picture->applied as $record) {
+                if (!$current()) {
+                    return;
+                }
+                $order = $this->connectionsOrders->orders[$record->id] ?? null;
+                if ($record->originNodeId === $this->localIdentity->nodeId && $record->originStart === $this->localStart
+                    && $order?->to === $held->nodeId
+                    && $copy->picture->appliedRecord($record) !== null) {
+                    $this->connectionsOrders->settle($order->id);
+                    $this->publishConnectionsChange(new ConnectionsChange([], [], removeOrders: [$order->id]));
+                }
+                yield;
+            }
+            foreach ($this->connectionsOrders->applied[$held->nodeId] ?? [] as $record) {
+                if (!$current()) {
+                    return;
+                }
+                if ($record->originStart === $held->remoteStart && $copy->picture->order($record->id) === null) {
+                    $this->connectionsOrders->forgetApplied($record);
+                    $this->publishConnectionsChange(new ConnectionsChange([], [], removeApplied: [$record]));
+                }
+                yield;
+            }
+        }
+
+        if (!$apply) {
+            return;
+        }
+        if ($retry) {
+            unset($this->deferredConnectionsOrders[$held]);
+        }
+        $blocked = [];
+        $userBlocked = false;
+        foreach ($this->connectionsOrders->addressedOrders($held) as $order) {
+            yield;
+            if ($order->kind->requiresAfterWrites()) {
+                foreach (FreezePayloadRetirement::portions($order->usefulBytes()) as $portion) {
+                    while ($current() && !$this->reserveReceivedReassessment($portion)) {
+                        yield true;
+                    }
+                }
+            }
+            if (!$current()) {
+                return;
+            }
+            $acceptKey = $order->acceptKey;
+            if (isset($this->connectionsOrders->applied[$held->nodeId][$order->id])) {
+                continue;
+            }
+
+            $id = $order->id;
+            $orderCurrent = static fn (): bool => $current() && $copy->picture->order($id) !== null;
+            if (!$orderCurrent()) {
+                continue;
+            }
+            // The master cannot know which keys the workers' by-user search will find.
+            $deferred = $userBlocked || ($acceptKey === null ? $blocked !== [] : isset($blocked[$acceptKey]))
+                || isset($this->deferredConnectionsOrders[$held][$order]);
+            if (!$deferred) {
+                $deferred = (yield from $this->applyConnectionsOrder($held, $order, $orderCurrent)) === ConnectionOrderResult::Deferred;
+                if ($deferred && $orderCurrent()) {
+                    $this->deferredConnectionsOrders[$held] ??= new WeakMap();
+                    $this->deferredConnectionsOrders[$held][$order] = true;
+                }
+            }
+            if ($deferred) {
+                if ($acceptKey === null) {
+                    $userBlocked = true;
+                } else {
+                    $blocked[$acceptKey] = true;
+                }
+            }
+        }
+    }
+
+    /**
+     * @param PeerNodeSession $held Issuer of the order
+     * @param ConnectionsOrder $order Current order addressed here
+     * @param Closure(): bool $current Guard for the exact copy and order, including across yields
+     * @return Generator<int, ?true, mixed, ConnectionOrderResult> Result of carrying out this order, with true marking a budget wait
+     * @throws ClusterException When publishing the outcome fails
+     * @throws PeerTransportException When an applied record cannot be formed
+     * @throws RandomException When session cleanup encounters an entropy refusal
+     */
+    private function applyConnectionsOrder(PeerNodeSession $held, ConnectionsOrder $order, Closure $current): Generator
+    {
+        $order = $this->connectionsOrders->observedOrder($held, $order->id);
+        if ($order === null || !$current()) {
+            return ConnectionOrderResult::Deferred;
+        }
+        $record = new ConnectionsApplied($held->nodeId, $held->remoteStart, $order->id);
+        $result = ConnectionOrderResult::Absent;
+        // A reassessment can still address a live subscription served by the new process.
+        if ($order->toStart === $this->localStart || $order->kind->requiresAfterWrites()) {
+            $sink = Hilos::$cluster?->clientSignalSink();
+            if ($sink === null) {
+                return ConnectionOrderResult::Deferred;
+            }
+            $result = yield from $sink->applyConnectionOrder(
+                $order, $record, static fn (): bool => $current() && Hilos::$cluster?->clientSignalSink() === $sink,
+            );
+        }
+        if (!$current()) {
+            return ConnectionOrderResult::Deferred;
+        }
+        if ($result !== ConnectionOrderResult::Deferred) {
+            $this->connectionsOrders->markApplied($record);
+            $this->publishConnectionsChange(new ConnectionsChange([], [], putApplied: [$record]));
+        }
+        return $result;
     }
 
     /**
@@ -9099,16 +9858,13 @@ final class PeerServer extends AbstractTlsServer implements
     /**
      * @param PeerDTO $frame Shared broadcast frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter, absent for all peers
-     * @param Closure|FreezeWindowReassessment|null $mayAdmit Local permission for a numbered broadcast's admission turn
      * @return Generator<int, void> Finite walk bounded at this call, before the first yield
      */
-    private function fanoutDelivery(
-        PeerDTO $frame, ?callable $reaches = null, Closure|FreezeWindowReassessment|null $mayAdmit = null,
-    ): Generator
+    private function fanoutDelivery(PeerDTO $frame, ?callable $reaches = null): Generator
     {
         if ($frame->frameDelivery()->isNumbered()) {
             return $this->walkSessionFanout(
-                ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches, mayAdmit: $mayAdmit,
+                ($this->sessionIndex ??= new SignalHoldIndex())->candidates(), $frame, $reaches,
             );
         }
         return $this->walkFanoutFrame(
@@ -9148,7 +9904,7 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param Closure(SignalDispatch): Generator<int, void> $delivery Work accepted by the source FIFO
+     * @param Closure(SignalDispatch): Generator<int, int|true|null> $delivery Work accepted by the source FIFO
      * @param bool $defer Whether admission leaves the first portion for the dispatch pass
      */
     private function queueSourceInterestWork(Closure $delivery, bool $defer = false): void
@@ -9325,12 +10081,10 @@ final class PeerServer extends AbstractTlsServer implements
      * @param PeerDTO $frame Shared numbered frame
      * @param ?callable(NodeIdentity): bool $reaches Recipient filter evaluated at the visit
      * @param ?RtCopyConfirmation $firstCopy Shared admission for a first-confirmation query
-     * @param Closure|FreezeWindowReassessment|null $mayAdmit Local permission for the numbered frame after its RT turn
      * @return Generator<int, void> One session visit per step after the initial yield
      */
     private function walkSessionFanout(
         Generator $slots, PeerDTO $frame, ?callable $reaches, ?RtCopyConfirmation $firstCopy = null,
-        Closure|FreezeWindowReassessment|null $mayAdmit = null,
     ): Generator {
         $encoded = null;
         yield;
@@ -9343,46 +10097,12 @@ final class PeerServer extends AbstractTlsServer implements
                     $this->sendRtSnapshotQueryToNode($held, $frame->collectionKeys, $firstCopy);
                 } else {
                     $encoded ??= $frame->toJson();
-                    if ($mayAdmit instanceof FreezeWindowReassessment) {
-                        $turn = PeerPackedFrame::pack($this, $held, $frame, $encoded, null, freezeTransport: true);
-                        if ($turn !== null) {
-                            $this->sendWindowReassessment($held, $turn, $mayAdmit);
-                        }
-                    } else {
-                        $this->sendPackedToSession($held, $frame, $encoded, $mayAdmit);
-                    }
+                    $this->sendPackedToSession($held, $frame, $encoded);
                 }
             }
             unset($held);
             yield;
         }
-    }
-
-    /**
-     * @param PeerNodeSession $held Original peer session eligible to receive the frame
-     * @param PeerPackedFrame $turn Reassessment with its original RT mark, including on retry
-     * @param FreezeWindowReassessment $reassessment Exact tab and window authority
-     */
-    private function sendWindowReassessment(PeerNodeSession $held, PeerPackedFrame $turn, FreezeWindowReassessment $reassessment): void
-    {
-        if (!$this->isCurrentPeerSession($held)) {
-            return;
-        }
-        $session = WeakReference::create($held);
-        $resume = function () use ($session, $turn, $reassessment): void {
-            $original = $session->get();
-            if ($original !== null) {
-                $this->sendWindowReassessment($original, $turn, $reassessment);
-            }
-        };
-        $bytes = strlen($turn->json) + strlen("\n");
-        $admit = static fn (): bool => $reassessment->allows($resume, $bytes);
-        $held->writeWindowInTurn(function () use ($session, $turn, $admit): void {
-            $current = $session->get();
-            if ($current !== null && $this->isCurrentPeerSession($current)) {
-                $this->admitToSession($current, $turn, null, $admit);
-            }
-        }, $this->dialLoop, fn (): bool => $this->freezeTransportBudget()?->takeExact($bytes) !== null, $bytes);
     }
 
     /**

@@ -47,15 +47,15 @@ final class SignalRouterDestinationCandidatesTest extends TestCase
     {
         $router = new SignalRouter();
         for ($index = 0; $index < 130; $index++) {
-            $router->subscribeToGroup('other', new WebSocketGroupSubscribeSignalDTO('other-' . $index, 'other'));
+            $router->subscribeToGroup('other', new WebSocketGroupSubscribeSignalDTO('other-' . $index, 'other'), membershipGeneration: 0);
         }
-        $router->subscribeToGroup('other', new WebSocketGroupSubscribeSignalDTO('old', 'other'));
-        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('old', 'g'));
-        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('kept', 'g'));
+        $router->subscribeToGroup('other', new WebSocketGroupSubscribeSignalDTO('old', 'other'), membershipGeneration: 0);
+        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('old', 'g'), membershipGeneration: 0);
+        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('kept', 'g'), membershipGeneration: 0);
         $walk = $router->destinationCandidates($this->signal(SignalTypeConstants::WS_GROUP));
         $router->unsubscribeFromGroup('g', new WebSocketGroupUnsubscribeSignalDTO('old', 'g'));
-        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('old', 'g'));
-        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('new', 'g'));
+        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('old', 'g'), membershipGeneration: 0);
+        $router->subscribeToGroup('g', new WebSocketGroupSubscribeSignalDTO('new', 'g'), membershipGeneration: 0);
 
         $visits = [];
         foreach ($walk as $destination) {

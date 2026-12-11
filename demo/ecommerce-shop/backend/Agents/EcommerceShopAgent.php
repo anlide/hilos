@@ -29,8 +29,10 @@ use Hilos\Core\Router\DTO\RelayedActionReplyDTO;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Database;
 use Hilos\HilosException;
 use Hilos\Socket\WebSocket\DTO\WebSocketCloseSignalDTO;
+use Throwable;
 
 /**
  * Monopolistic ecommerce-shop worker that owns the main page subscription and the
@@ -113,11 +115,7 @@ final class EcommerceShopAgent extends AbstractAgent
         $identity = $this->handshakeIdentity($frame);
 
         foreach ($acceptKeys as $acceptKey) {
-            $this->settleConnection($acceptKey, $frame);
-            $previousCart = Hilos::$sr?->groupSubscriptionName($acceptKey, CartGroup::NAME);
-            if ($previousCart !== null && $previousCart !== $cartGroup) {
-                GroupMembership::leaveAll($acceptKey);
-            }
+            $this->settleConnection($acceptKey, $frame, $cartGroup);
             $this->sendHandshakeResponse(EcommerceShopSignalConstants::HANDSHAKE_RESPONSE, $acceptKey, $identity, $frame);
             if ($cartGroup !== null) {
                 GroupMembership::join($acceptKey, $cartGroup, $this->getAgentSignalSource());
@@ -151,10 +149,11 @@ final class EcommerceShopAgent extends AbstractAgent
      *
      * @param string $acceptKey Accept key of the connection being brought up to date
      * @param SessionStateSignalData $frame What the session is now
+     * @param ?string $cartGroup Membership the new session should hold
      * @throws HilosException On runtime failure
      * @throws InvalidArgumentException When the runtime sync or group leave cannot be named
      */
-    private function settleConnection(string $acceptKey, SessionStateSignalData $frame): void
+    private function settleConnection(string $acceptKey, SessionStateSignalData $frame, ?string $cartGroup): void
     {
         $connection = Hilos::$rt->connections[$acceptKey] ?? null;
         if ($connection === null) {
@@ -164,20 +163,38 @@ final class EcommerceShopAgent extends AbstractAgent
                 $frame->sessionToken,
                 $frame->sessionId,
             );
-        } else {
-            $sessionChanged = $connection->sessionId !== $frame->sessionId;
-            if ($connection->sessionToken !== $frame->sessionToken || $sessionChanged) {
-                Hilos::$rt->connections->actions->repointSessionToken(
-                    $acceptKey,
-                    $frame->sessionToken,
-                    $frame->sessionId,
-                );
+            return;
+        }
+
+        $sessionChanged = $connection->sessionId !== $frame->sessionId;
+        $repoint = $sessionChanged || $connection->sessionToken !== $frame->sessionToken;
+        $previousCart = Hilos::$sr?->groupSubscriptionName($acceptKey, CartGroup::NAME);
+        $resetMemberships = ($frame->userId === null && $sessionChanged)
+            || ($previousCart !== null && $previousCart !== $cartGroup);
+        $bind = $connection->userId !== $frame->userId || $resetMemberships;
+
+        $apply = static function () use ($acceptKey, $frame, $connection, $repoint, $bind, $resetMemberships): void {
+            if ($repoint) {
+                Hilos::$rt->connections->actions->repointSessionToken($acceptKey, $frame->sessionToken, $frame->sessionId);
             }
-            if ($connection->userId !== $frame->userId) {
-                $connection->actions->bindUser($frame->userId);
-            } elseif ($frame->userId === null && $sessionChanged) {
-                GroupMembership::leaveAll($acceptKey);
+            if ($bind) {
+                $connection->actions->bindUser($frame->userId, $resetMemberships);
             }
+        };
+        $transaction = Database::runtimeTransactionLevel();
+        if (!$repoint || !$bind || ($transaction !== null && $transaction->testScope === null)) {
+            $apply();
+            return;
+        }
+
+        // If the generation write is refused, the old session must still be there on retry.
+        Database::transactionStart();
+        try {
+            $apply();
+            Database::transactionCommit();
+        } catch (Throwable $failure) {
+            Database::transactionRollbackSilent();
+            throw $failure;
         }
     }
 

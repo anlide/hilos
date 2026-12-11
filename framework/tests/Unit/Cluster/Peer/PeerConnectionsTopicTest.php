@@ -6,7 +6,13 @@ namespace Hilos\Tests\Unit\Cluster\Peer;
 
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
+use Hilos\Cluster\Connections\ClusterAcceptKey;
 use Hilos\Cluster\Connections\ClusterClientLocation;
+use Hilos\Cluster\Connections\ConnectionOrderResult;
+use Hilos\Cluster\NodeIdentity;
+use Hilos\Cluster\NodeRole;
+use Closure;
+use Generator;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
@@ -14,20 +20,31 @@ use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\PeerLane;
 use Hilos\Cluster\Peer\PeerSendAdmission;
+use Hilos\Cluster\Peer\Topic\ConnectionsApplied;
 use Hilos\Cluster\Peer\Topic\ConnectionsChange;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrder;
+use Hilos\Cluster\Peer\Topic\ConnectionsOrderKind;
 use Hilos\Cluster\Peer\Topic\ConnectionsPicture;
 use Hilos\Cluster\Peer\Topic\FreezePicture;
+use Hilos\Cluster\Peer\Topic\FreezeWindowAdmission;
+use Hilos\Cluster\Peer\Topic\FreezeWindowInput;
 use Hilos\Cluster\Peer\Topic\PeerTopicName;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\EventLoop\EventLoop;
+use Hilos\Core\Page\DTO\PageAccessReassessConnectionsSignalData;
+use Hilos\Core\Page\DTO\PageAccessReassessUserSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
+use Hilos\Core\Router\SubscriptionRegistry;
 use Hilos\Hilos;
+use Hilos\ProtectedMode\FreezeReassessmentDecision;
+use Hilos\ProtectedMode\FreezeWindowReassessment;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\DeliveryClass;
 use PHPUnit\Framework\Attributes\TestWith;
@@ -80,12 +97,8 @@ final class PeerConnectionsTopicTest extends TestCase
                 PeerTopicName::BrowserConnections, PeerTopicName::SourceInterest],
             array_column($frames, 'topic'),
         );
-        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[0]);
-        self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::Freeze, 1, new FreezePicture(null, null)), $frames[1]);
-        self::assertInstanceOf(PeerTopicChangeDTO::class, $frames[2]);
-        self::assertSame($frames[0]->version + 1, $frames[2]->version);
+        self::assertSame($this->network->server('a')->localStart(), $frames[0]->picture->nodes[0]->start);
         self::assertEquals(new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, $version, new ConnectionsPicture($keys)), $frames[3]);
-        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $frames[4]);
         $delivery = $frames[3]->frameDelivery();
         self::assertSame(DeliveryClass::State, $delivery->deliveryClass);
         self::assertSame(PeerLane::Control, $delivery->lane);
@@ -182,6 +195,22 @@ final class PeerConnectionsTopicTest extends TestCase
         self::assertSame(['between-writers'], $this->remote->remoteAcceptKeys());
     }
 
+    public function testAnEmptyDeltaDoesNotPublishOrConsumeAVersion(): void
+    {
+        $this->announce([]);
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $this->announce([]);
+        $this->announce(['current']);
+        $this->network->run();
+
+        self::assertEquals([
+            new PeerTopicSnapshotDTO(PeerTopicName::BrowserConnections, 1, new ConnectionsPicture([])),
+            new PeerTopicChangeDTO(PeerTopicName::BrowserConnections, 2, new ConnectionsChange(['current'], [])),
+        ], $this->publications($pipe));
+        self::assertSame(['current'], $this->remote->remoteAcceptKeys());
+    }
+
     public function testAGapImmediatelyWithdrawsRoutesUntilTheNextFreshSession(): void
     {
         $this->announce(['original']);
@@ -239,6 +268,634 @@ final class PeerConnectionsTopicTest extends TestCase
         self::assertSame(['a'], $this->network->membership('b')->left);
     }
 
+    public function testTheFirstDirectSessionBindsAnOfflineAddressWithoutAddingOtherRecipients(): void
+    {
+        $this->network->addNode('c');
+        $this->registerIndex('c');
+        $key = ClusterAcceptKey::compose('b', str_repeat('x', ClusterAcceptKey::RANDOM_LENGTH));
+        $this->network->within('a', static function (): void {
+            Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('b', 'Node b', NodeRole::Master, []), microtime(true));
+        });
+        $this->issueClose($key);
+        $this->expectClose('b', $key);
+        $this->expectNoClose('c');
+        $other = $this->network->link('a', 'c');
+        $this->network->link('a', 'b');
+        $this->network->run();
+
+        $publications = $this->publications($other);
+        self::assertCount(3, $publications);
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $publications[0]);
+        self::assertEquals(new ConnectionsPicture([]), $publications[0]->picture);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $publications[1]);
+        self::assertInstanceOf(PeerTopicChangeDTO::class, $publications[2]);
+        $orders = $publications[1]->change->putOrders;
+        self::assertSame(['b'], array_column($orders, 'to'));
+        self::assertSame([$this->network->server('b')->localStart()], array_column($orders, 'toStart'));
+        self::assertSame([$orders[0]->id], $publications[2]->change->removeOrders);
+    }
+
+    public function testEachLegacyRecipientSettlesOnlyItsOwnDebt(): void
+    {
+        $this->network->addNode('c');
+        $this->registerIndex('c');
+        $onB = $this->network->link('a', 'b');
+        $onC = $this->network->link('a', 'c');
+        $this->network->run();
+        $key = 'old-tab';
+        $this->expectClose('b', $key, deferFirst: true);
+        $this->expectClose('c', $key);
+        $this->issueClose($key);
+        $this->network->run();
+
+        $toB = $this->publications($onB);
+        $toC = $this->publications($onC);
+        self::assertSame(['b'], array_column($toB[1]->change->putOrders, 'to'));
+        self::assertSame(['c'], array_column($toB[2]->change->putOrders, 'to'));
+        $bId = $toB[1]->change->putOrders[0]->id;
+        $cId = $toC[2]->change->putOrders[0]->id;
+        self::assertSame([$cId], $toC[3]->change->removeOrders);
+
+        $onB->cut();
+        $this->network->run();
+        $resumed = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame([$bId], $this->publications($resumed)[0]->change->removeOrders);
+        $outcomes = $this->publications($resumed, 'b');
+        self::assertSame([$bId], array_column($outcomes[0]->change->putApplied, 'id'));
+        self::assertEquals($outcomes[0]->change->putApplied, $outcomes[1]->change->removeApplied);
+        $cOutcomes = $this->publications($onC, 'c');
+        self::assertSame([$cId], array_column($cOutcomes[1]->change->putApplied, 'id'));
+        self::assertEquals($cOutcomes[1]->change->putApplied, $cOutcomes[2]->change->removeApplied);
+    }
+
+    public function testAnUnreceivedOutcomeSurvivesANewLogicalSessionWithoutRepeatingTheEffect(): void
+    {
+        $key = 'old-tab';
+        $this->expectClose('b', $key);
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $prior = $this->network->server('a')->sessionClaimFor('b');
+        $first->hold('b');
+        $this->issueClose($key);
+        $this->network->run();
+
+        $issued = $this->publications($first)[1]->change->putOrders;
+        self::assertSame([$key], array_column($issued, 'acceptKey'));
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+
+        self::assertNotSame($prior->id, $this->network->server('a')->sessionClaimFor('b')->id);
+        $fromA = $this->publications($next);
+        $fromB = $this->publications($next, 'b');
+        self::assertEquals($issued, $fromA[0]->picture->orders);
+        self::assertSame([$issued[0]->id], array_column($fromB[0]->picture->applied, 'id'));
+        self::assertSame([$issued[0]->id], $fromA[1]->change->removeOrders);
+        self::assertEquals($fromB[0]->picture->applied, $fromB[1]->change->removeApplied);
+    }
+
+    public function testANewPublisherStartRetiresTheOutcomeOfItsPreviousStart(): void
+    {
+        $key = 'old-tab';
+        $this->expectClose('b', $key);
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $first->hold('b');
+        $this->issueClose($key);
+        $this->network->run();
+
+        $this->network->restart('a');
+        $this->registerIndex('a');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $fromB = $this->publications($next, 'b');
+        self::assertInstanceOf(PeerTopicSnapshotDTO::class, $fromB[0]);
+        self::assertSame([], $fromB[0]->picture->applied);
+    }
+
+    public function testANewPublisherCanReuseItsFirstNumberDuringTheLocalFreezeBootstrap(): void
+    {
+        $effects = [];
+        $server = $this->network->server('b');
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::exactly(2))->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use (&$effects, $server): Generator {
+                yield;
+                $effects[] = [$order->id, $order->acceptKey, $identity->originStart, $server->hasActiveLinkToNode('a')];
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $first->hold('b');
+        $oldStart = $this->network->server('a')->localStart();
+        $this->issueReassessment('old-tab');
+        $this->network->run();
+        self::assertSame([[1, 'old-tab', $oldStart, true]], $effects);
+
+        $this->network->restart('a');
+        $this->registerIndex('a');
+        $newStart = $this->network->server('a')->localStart();
+        $this->network->within('a', static function (): void {
+            Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('b', 'Node b', NodeRole::Master, []), microtime(true));
+        });
+        $this->issueReassessment('new-tab');
+
+        $loop = new EventLoop();
+        $this->network->within('b', static function () use ($server, $loop): void {
+            $server->retainLocalFreezeWindowInput(new FreezeWindowInput('window', null, array_map(
+                static fn (int $number): FreezeWindowAdmission => new FreezeWindowAdmission(
+                    hash('sha256', "code-{$number}"), hash('sha256', "session-{$number}"),
+                ),
+                range(1, 64),
+            )));
+            $server->attachEventLoop($loop);
+        });
+        try {
+            $next = $this->network->link('a', 'b');
+            for ($turn = 0; $turn < 64 && count($effects) < 2; ++$turn) {
+                $this->network->run();
+                $this->network->within('b', $loop->tick(...));
+            }
+            self::assertSame([[1, 'old-tab', $oldStart, true], [1, 'new-tab', $newStart, false]], $effects);
+            self::assertTrue($this->publications($next)[0]->frameDelivery()->carriesAfter());
+            for ($turn = 0; $turn < 128 && count($this->publications($next)) < 2; ++$turn) {
+                $this->network->within('b', $loop->tick(...));
+                $this->network->run();
+            }
+            $acknowledgment = $this->publications($next, 'b')[0]->picture->applied;
+            self::assertEquals([new ConnectionsApplied('a', $newStart, 1)], $acknowledgment);
+            self::assertSame([1], $this->publications($next)[1]->change->removeOrders);
+        } finally {
+            $this->network->within('b', $server->detachEventLoop(...));
+            $loop->close();
+        }
+    }
+
+    public function testANewRecipientProcessConfirmsAbsenceWithoutClosingItsSockets(): void
+    {
+        $key = 'old-tab';
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $start = $this->network->server('b')->localStart();
+        $first->cut();
+        $this->network->run();
+        $this->issueClose($key);
+        $this->network->restart('b');
+        $this->registerIndex('b');
+        $this->expectNoClose('b');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $fromA = $this->publications($next);
+        $orders = $fromA[0]->picture->orders;
+        self::assertSame([$start], array_column($orders, 'toStart'));
+        self::assertSame([$orders[0]->id], $fromA[1]->change->removeOrders);
+        $fromB = $this->publications($next, 'b');
+        self::assertSame([$orders[0]->id], array_column($fromB[1]->change->putApplied, 'id'));
+        self::assertEquals($fromB[1]->change->putApplied, $fromB[2]->change->removeApplied);
+    }
+
+    /**
+     * @param bool $witnessed Whether a neighbour already authenticated the recipient
+     * @param bool $restart Whether the recipient serving the new group is a new process
+     */
+    #[TestWith([true, false], 'same start')]
+    #[TestWith([true, true], 'replacement start')]
+    #[TestWith([false, false], 'node id only')]
+    public function testTheFirstDirectSessionUsesOnlyTheWitnessedGroupRemovalAddress(bool $witnessed, bool $restart): void
+    {
+        $key = 'group-tab';
+        $group = 'fixture-group';
+        $original = $this->network->server('b')->localStart();
+        if ($witnessed) {
+            $this->network->addNode('c');
+            $this->registerIndex('c');
+            $this->network->link('a', 'c');
+            $this->network->link('b', 'c');
+            $this->network->run();
+        } else {
+            $this->network->within('a', static function (): void {
+                Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of('b', 'Node b', NodeRole::Master, []), microtime(true));
+            });
+        }
+        self::assertNull($this->network->server('a')->sessionClaimFor('b'));
+
+        $this->issueGroupLeave($key, 2);
+        if ($restart) {
+            $this->network->restart('b');
+            $this->registerIndex('b');
+        }
+        $registry = new SubscriptionRegistry();
+        $registry->subscribeToGroup($key, $group, [], $restart ? 3 : 2);
+        $applies = $witnessed && !$restart;
+        $this->registerGroupSink('b', $registry, $applies ? 1 : 0);
+
+        $direct = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $fromA = $this->publications($direct);
+        $orders = array_values(array_filter($fromA[0]->picture->orders, static fn (ConnectionsOrder $order): bool => $order->to === 'b'));
+        self::assertSame($applies ? [] : [$key], $registry->acceptKeysForGroup($group));
+        $fromB = $this->publications($direct, 'b');
+        if (!$witnessed) {
+            self::assertSame([], $orders);
+            self::assertCount(1, $fromA);
+            self::assertCount(1, $fromB);
+            return;
+        }
+        self::assertCount(1, $orders);
+        self::assertSame($original, $orders[0]->toStart);
+        self::assertSame($key, $orders[0]->acceptKey);
+        self::assertSame(2, $orders[0]->throughMembershipGeneration);
+        self::assertSame([$orders[0]->id], array_column($fromB[1]->change->putApplied, 'id'));
+        self::assertSame([$orders[0]->id], $fromA[1]->change->removeOrders);
+    }
+
+    public function testAnOfflineSlaveReceivesTheGroupRemovalOnItsFreshSession(): void
+    {
+        $key = 'group-tab';
+        $group = 'fixture-group';
+        $slave = 's';
+        $this->network->addNode($slave, NodeRole::Slave);
+        $this->registerIndex($slave);
+        $registry = new SubscriptionRegistry();
+        $registry->subscribeToGroup($key, $group, [], 2);
+        $this->registerGroupSink($slave, $registry, 1);
+        $initial = $this->network->link('a', $slave);
+        $this->network->run();
+        $initial->cut();
+        $this->network->run();
+        $this->network->outlast('a', $slave);
+
+        $this->issueGroupLeave($key, 2);
+        $next = $this->network->link('a', $slave);
+        $this->network->run();
+
+        $orders = $this->publications($next)[0]->picture->orders;
+        self::assertSame([$slave], array_column($orders, 'to'));
+        self::assertSame([], $registry->acceptKeysForGroup($group));
+        $registry->subscribeToGroup($key, $group, [], 3);
+        $registry->unsubscribeFromAllGroups($key, 2);
+        self::assertSame([$key], $registry->acceptKeysForGroup($group));
+        self::assertSame([$orders[0]->id], $this->publications($next)[1]->change->removeOrders);
+    }
+
+    public function testAGroupOutcomeLostOnTheWireRemainsInTheSlavesNextSnapshot(): void
+    {
+        $key = 'group-tab';
+        $group = 'fixture-group';
+        $slave = 's';
+        $this->network->addNode($slave, NodeRole::Slave);
+        $this->registerIndex($slave);
+        $registry = new SubscriptionRegistry();
+        $registry->subscribeToGroup($key, $group, [], 2);
+        $this->registerGroupSink($slave, $registry, 1);
+        $first = $this->network->link('a', $slave);
+        $this->network->run();
+
+        $first->hold($slave);
+        $this->issueGroupLeave($key, 2);
+        $this->network->run();
+        $orders = $this->publications($first)[1]->change->putOrders;
+        self::assertCount(1, $orders);
+        self::assertSame([], $registry->acceptKeysForGroup($group));
+
+        $registry->subscribeToGroup($key, $group, [], 3);
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('a', $slave);
+        $next = $this->network->link('a', $slave);
+        $this->network->run();
+
+        self::assertSame([$key], $registry->acceptKeysForGroup($group));
+        $fromA = $this->publications($next);
+        $fromSlave = $this->publications($next, $slave);
+        self::assertEquals($orders, $fromA[0]->picture->orders);
+        self::assertSame([$orders[0]->id], array_column($fromSlave[0]->picture->applied, 'id'));
+        self::assertSame([$orders[0]->id], $fromA[1]->change->removeOrders);
+        self::assertEquals($fromSlave[0]->picture->applied, $fromSlave[1]->change->removeApplied);
+    }
+
+    #[TestWith([false, true, false], 'by exact keys with a witnessed start')]
+    #[TestWith([true, true, false], 'by user with a witnessed start')]
+    #[TestWith([true, false, false], 'by user before the first direct handshake')]
+    #[TestWith([false, true, true], 'by exact keys when the recipient starts anew')]
+    public function testAnOfflineSlaveReceivesReassessmentAndSettlesItsOrders(bool $byUser, bool $witnessed, bool $restart): void
+    {
+        $slave = 's';
+        $this->network->addNode($slave, NodeRole::Slave);
+        $this->registerIndex($slave);
+        $sink = $this->createMock(ClientSignalSink::class);
+        $delivered = [];
+        $sink->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use (&$delivered): Generator {
+                yield;
+                $delivered[] = $order;
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within($slave, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        if ($witnessed) {
+            $initial = $this->network->link('a', $slave);
+            $this->network->run();
+            $initial->cut();
+            $this->network->run();
+            $this->network->outlast('a', $slave);
+        } else {
+            $this->network->within('a', static function () use ($slave): void {
+                Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of($slave, 'Offline slave', NodeRole::Slave, []), microtime(true));
+            });
+        }
+
+        $type = $byUser ? SignalTypeConstants::PAGE_ACCESS_REASSESS_USER : SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS;
+        $data = $byUser ? new PageAccessReassessUserSignalData(41) : new PageAccessReassessConnectionsSignalData(['tab-a', 'tab-b']);
+        $this->network->within('a', fn () => $this->network->server('a')->broadcastPageAccessReassess(
+            new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType($type), new SignalName($type), $data),
+        ));
+        self::assertSame([], $delivered);
+        $issuedTo = $this->network->server($slave)->localStart();
+        if ($restart) {
+            $this->network->restart($slave);
+            $this->registerIndex($slave);
+            $this->network->within($slave, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+            self::assertNotSame($issuedTo, $this->network->server($slave)->localStart());
+        }
+
+        $first = $this->network->link('a', $slave);
+        $this->network->run();
+        $issued = $this->publications($first)[0]->picture->orders;
+        self::assertSame($byUser ? [41] : ['tab-a', 'tab-b'], array_column($issued, $byUser ? 'userId' : 'acceptKey'));
+        self::assertSame([$slave], array_values(array_unique(array_column($issued, 'to'))));
+        self::assertSame([$issuedTo], array_values(array_unique(array_column($issued, 'toStart'))));
+        self::assertEquals($issued, $delivered);
+        self::assertSame(array_column($issued, 'id'), array_merge(...array_map(
+            static fn (PeerTopicChangeDTO $change): array => $change->change->removeOrders,
+            array_slice($this->publications($first), 1),
+        )));
+    }
+
+    #[TestWith([true, FreezeReassessmentDecision::Release], 'offline recipient with a witnessed start')]
+    #[TestWith([false, FreezeReassessmentDecision::Release], 'offline recipient before its first authenticated start')]
+    #[TestWith([false, FreezeReassessmentDecision::Wait], 'window revoked while publication is waiting')]
+    public function testClosingTheWindowPreservesOnlyPublishedDebt(bool $witnessed, FreezeReassessmentDecision $decision): void
+    {
+        $slave = 'window-reader';
+        $this->network->addNode($slave, NodeRole::Slave);
+        $this->registerIndex($slave);
+        $sink = $this->createMock(ClientSignalSink::class);
+        $effects = [];
+        $released = $decision === FreezeReassessmentDecision::Release;
+        $sink->expects(self::exactly((int)$released))->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order) use (&$effects): Generator {
+                yield;
+                $effects[] = $order;
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within($slave, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        if ($witnessed) {
+            $link = $this->network->link('a', $slave);
+            $this->network->run();
+            $link->cut();
+            $this->network->run();
+            $this->network->outlast('a', $slave);
+        } else {
+            $this->network->within('a', static function () use ($slave): void {
+                Hilos::$cluster->registry()->mergeMembership(NodeIdentity::of($slave, 'Window reader', NodeRole::Slave, []), microtime(true));
+            });
+        }
+
+        $checks = 0;
+        $wake = null;
+        $permission = new FreezeWindowReassessment(
+            static function () use (&$decision, &$checks): FreezeReassessmentDecision {
+                ++$checks;
+                return $decision;
+            },
+            static function (Closure $resume) use (&$wake): void {
+                self::assertNull($wake);
+                $wake = $resume;
+            },
+        );
+        $key = 'verifier-tab';
+        $this->issueReassessment($key, $permission);
+        self::assertSame(1, $checks);
+        self::assertSame([], $effects);
+        $decision = FreezeReassessmentDecision::Revoke;
+        if (!$released) {
+            self::assertNotNull($wake);
+            $this->network->within('a', $wake);
+        }
+
+        $replacement = $this->network->link('a', $slave);
+        $this->network->run();
+        $publications = $this->publications($replacement);
+        self::assertSame($released ? 1 : 2, $checks);
+        self::assertCount($released ? 2 : 1, $publications);
+        self::assertEquals($effects, $publications[0]->picture->orders);
+        if ($released) {
+            self::assertTrue($publications[0]->frameDelivery()->carriesAfter());
+            self::assertSame([$key], array_column($effects, 'acceptKey'));
+            self::assertSame($this->network->server($slave)->localStart(), $effects[0]->toStart);
+            self::assertSame([$effects[0]->id], $publications[1]->change->removeOrders);
+        }
+    }
+
+    #[TestWith([false], 'only the version advances')]
+    #[TestWith([true], 'an ordinary order also takes the next id')]
+    public function testAVisitingWindowOrderUsesCurrentCountersWithItsOriginalBody(bool $issueAnotherOrder): void
+    {
+        $pipe = $this->network->link('a', 'b');
+        $this->network->run();
+        if ($issueAnotherOrder) {
+            for ($id = 1; $id <= 8; ++$id) {
+                $this->issueReassessment("ordinary-{$id}");
+            }
+            $this->network->run();
+        }
+        $release = false;
+        $resume = null;
+        $permission = new FreezeWindowReassessment(
+            static function () use (&$release): FreezeReassessmentDecision {
+                return $release ? FreezeReassessmentDecision::Release : FreezeReassessmentDecision::Wait;
+            },
+            static function (Closure $wake) use (&$resume): void {
+                $resume = $wake;
+            },
+        );
+        $key = 'tab-"/ż';
+        $this->issueReassessment($key, $permission);
+        self::assertNotNull($resume);
+        self::assertCount($issueAnotherOrder ? 9 : 1, $this->publications($pipe));
+        if ($issueAnotherOrder) {
+            $this->issueReassessment('ordinary');
+        }
+        for ($count = 1; $count <= 8; ++$count) {
+            $this->announce(["tab-{$count}"]);
+        }
+        $this->network->run();
+        $previous = $this->publications($pipe);
+        $version = $previous[array_key_last($previous)]->version;
+        $release = true;
+        $this->network->within('a', $resume);
+        $this->network->run();
+        $after = $this->publications($pipe);
+        self::assertCount(count($previous) + 1, $after);
+        $issued = $after[array_key_last($after)];
+        self::assertSame($version + 1, $issued->version);
+        self::assertCount(1, $issued->change->putOrders);
+        $order = $issued->change->putOrders[0];
+        self::assertSame($issueAnotherOrder ? 10 : 1, $order->id);
+        self::assertSame($key, $order->acceptKey);
+    }
+
+    public function testTheWindowVisitKeepsTheCapturedMembershipWhileTheRegistryChanges(): void
+    {
+        $type = SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS;
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType($type), new SignalName($type),
+            new PageAccessReassessConnectionsSignalData(['verifier-tab']),
+        );
+        $this->network->within('a', function () use ($signal): void {
+            $registry = Hilos::$cluster->registry();
+            $known = 'known-slave';
+            $late = 'late-master';
+            $registry->recordPeer(NodeIdentity::of($known, 'Known slave', NodeRole::Slave, []), microtime(true));
+            $checks = 0;
+            $visits = $this->network->server('a')->pageAccessReassessDelivery($signal, static function () use (&$checks): bool {
+                ++$checks;
+                return true;
+            });
+            $visits->next();
+            self::assertGreaterThan(0, $visits->current());
+            self::assertSame(0, $checks);
+            $registry->markOffline($known, microtime(true));
+            $registry->recordPeer(NodeIdentity::of($late, 'Late master', NodeRole::Master, []), microtime(true));
+            while ($visits->valid()) {
+                $visits->next();
+            }
+            self::assertSame(1, $checks);
+        });
+        $this->network->addNode('known-slave', NodeRole::Slave);
+        $this->registerIndex('known-slave');
+        $pipe = $this->network->link('a', 'known-slave');
+        $this->network->run();
+        $orders = $this->publications($pipe)[0]->picture->orders;
+        self::assertSame(['known-slave'], array_column($orders, 'to'));
+    }
+
+    public function testAReassessmentOutcomeLostOnTheWireRemainsInTheNextSnapshot(): void
+    {
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects($this->once())->method('applyConnectionOrder')->willReturnCallback(
+            static function (): Generator {
+                yield;
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within('b', static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+        $first = $this->network->link('a', 'b');
+        $this->network->run();
+        $first->hold('b');
+        $this->network->within('a', fn () => $this->network->server('a')->broadcastPageAccessReassess(new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
+            new SignalName(SignalTypeConstants::PAGE_ACCESS_REASSESS_USER),
+            new PageAccessReassessUserSignalData(41),
+        )));
+        $this->network->run();
+        $orders = $this->publications($first)[1]->change->putOrders;
+        $first->cut();
+        $this->network->run();
+        $this->network->outlast('a', 'b');
+        $next = $this->network->link('a', 'b');
+        $this->network->run();
+
+        $fromA = $this->publications($next);
+        $fromB = $this->publications($next, 'b');
+        self::assertEquals($orders, $fromA[0]->picture->orders);
+        self::assertSame(array_column($orders, 'id'), array_column($fromB[0]->picture->applied, 'id'));
+        self::assertSame(array_column($orders, 'id'), $fromA[1]->change->removeOrders);
+        self::assertEquals($fromB[0]->picture->applied, $fromB[1]->change->removeApplied);
+    }
+
+    private function issueGroupLeave(string $key, int $through): void
+    {
+        $this->network->within('a', fn () => $this->network->server('a')->broadcastGroupLeaveAll([$key], $through));
+    }
+
+    private function registerGroupSink(string $node, SubscriptionRegistry $registry, int $expectedApplies): void
+    {
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::exactly($expectedApplies))->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use ($registry, $node): Generator {
+                yield;
+                self::assertSame($node, $order->to);
+                self::assertSame('a', $identity->originNodeId);
+                self::assertSame(ConnectionsOrderKind::LeaveGroups, $order->kind);
+                self::assertNotNull($order->acceptKey);
+                self::assertNotNull($order->throughMembershipGeneration);
+                $registry->unsubscribeFromAllGroups($order->acceptKey, $order->throughMembershipGeneration);
+                return ConnectionOrderResult::Applied;
+            },
+        );
+        $this->network->within($node, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+    }
+
+    /**
+     * @param string $key Original tab named by the reassessment
+     * @param ?FreezeWindowReassessment $permission Authority when this is a window visit
+     */
+    private function issueReassessment(string $key, ?FreezeWindowReassessment $permission = null): void
+    {
+        $type = SignalTypeConstants::PAGE_ACCESS_REASSESS_CONNECTIONS;
+        $signal = new SignalDTO(
+            new SignalSource(SignalSource::DAEMON), new SignalType($type), new SignalName($type),
+            new PageAccessReassessConnectionsSignalData([$key]),
+        );
+        $this->network->within('a', function () use ($signal, $permission): void {
+            foreach ($this->network->server('a')->pageAccessReassessDelivery($signal, $permission) as $_) {
+            }
+        });
+    }
+
+    private function issueClose(string $key): void
+    {
+        $this->network->within('a', fn () => $this->network->server('a')->broadcastConnectionDrop([$key]));
+    }
+
+    private function expectClose(string $node, string $key, bool $deferFirst = false): void
+    {
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::exactly($deferFirst ? 2 : 1))->method('applyConnectionOrder')->willReturnCallback(
+            static function (ConnectionsOrder $order, ConnectionsApplied $identity) use ($node, $key, &$deferFirst): Generator {
+                yield;
+                self::assertSame($node, $order->to);
+                self::assertSame($key, $order->acceptKey);
+                self::assertSame('a', $identity->originNodeId);
+                if ($deferFirst) {
+                    $deferFirst = false;
+                    return ConnectionOrderResult::Deferred;
+                }
+                return ConnectionOrderResult::Closed;
+            },
+        );
+        $this->network->within($node, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+    }
+
+    private function expectNoClose(string $node): void
+    {
+        $sink = $this->createMock(ClientSignalSink::class);
+        $sink->expects(self::never())->method('applyConnectionOrder');
+        $this->network->within($node, static fn () => Hilos::$cluster->registerClientSignalSink($sink));
+    }
+
     /** @param list<string> $keys Current observed sockets on a */
     private function announce(array $keys): void
     {
@@ -260,12 +917,13 @@ final class PeerConnectionsTopicTest extends TestCase
     }
 
     /**
-     * @param ScriptedPeerPipe $pipe Connection that carried the publications from a
+     * @param ScriptedPeerPipe $pipe Connection that carried the publications
+     * @param string $from Publisher of the frames
      * @return list<PeerTopicSnapshotDTO|PeerTopicChangeDTO> Browser connection publications in wire order
      */
-    private function publications(ScriptedPeerPipe $pipe): array
+    private function publications(ScriptedPeerPipe $pipe, string $from = 'a'): array
     {
-        return array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames('a')),
+        return array_values(array_filter(array_map(PeerDTO::fromWire(...), $pipe->deliveredFrames($from)),
             static fn (PeerDTO $frame): bool => ($frame instanceof PeerTopicSnapshotDTO || $frame instanceof PeerTopicChangeDTO)
                 && $frame->topic === PeerTopicName::BrowserConnections));
     }

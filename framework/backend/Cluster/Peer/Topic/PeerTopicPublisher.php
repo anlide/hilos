@@ -10,6 +10,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 use Hilos\Cluster\Peer\DTO\PeerTopicChangeDTO;
 use Hilos\Cluster\Peer\DTO\PeerTopicSnapshotDTO;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
+use Hilos\Cluster\Peer\Session\PeerPreparedPayload;
 use SplQueue;
 use Throwable;
 use WeakMap;
@@ -26,7 +27,7 @@ final class PeerTopicPublisher
     private readonly WeakMap $recipients;
     /** @var WeakMap<PeerNodeSession, true> Snapshot admissions currently on the stack */
     private readonly WeakMap $subscribing;
-    /** @var SplQueue<Generator<int, void, mixed, ?Throwable>> Recipient walks in version order */
+    /** @var SplQueue<Generator<int, ?true, mixed, ?Throwable>> Recipient walks in version order */
     private SplQueue $pending;
     /** A snapshot admission or change fan-out on the stack keeps newer changes waiting. */
     private int $sending = 0;
@@ -35,12 +36,14 @@ final class PeerTopicPublisher
      * @param PeerTopicName $topic Topic published by this node
      * @param PeerTopicPicture|Closure(): PeerTopicPicture $picture Initial picture, or the owner's current picture
      *        when the same source already maintains it before publishing each change
-     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, ?string): (bool|Generator<int, void, mixed, bool>) $send
+     * @param Closure(PeerNodeSession, PeerTopicSnapshotDTO|PeerTopicChangeDTO, string|PeerPreparedPayload|null): (bool|Generator) $send
      *        Admits to the exact session and reports whether to keep it as a recipient. An initial snapshot must be admitted
      *        to start the subscription.
      * @param ?Closure(): iterable<?PeerNodeSession> $candidates Captures a finite roster when the version is assigned
-     * @param ?Closure(Generator<int, void>): void $continueDelivery Runs or retains the walk in the master's broadcast FIFO
+     * @param ?Closure(Generator<int, ?true>): void $continueDelivery Runs or retains the walk in the master's broadcast FIFO
      * @param bool $packWhole Whether the sender uses these DTOs as whole-frame envelopes
+     * @param ?Closure(): bool $reservePreparedVisit Shared allowance to advance a prepared change's roster
+     * @param ?Closure(PeerNodeSession): bool $reservePreparedSend Shared allowance to stamp an eligible recipient's session field
      */
     public function __construct(
         public readonly PeerTopicName $topic,
@@ -49,6 +52,8 @@ final class PeerTopicPublisher
         private readonly ?Closure $candidates = null,
         private readonly ?Closure $continueDelivery = null,
         private readonly bool $packWhole = true,
+        private readonly ?Closure $reservePreparedVisit = null,
+        private readonly ?Closure $reservePreparedSend = null,
     ) {
         $this->recipients = new WeakMap();
         $this->subscribing = new WeakMap();
@@ -143,12 +148,13 @@ final class PeerTopicPublisher
     /**
      * @param PeerNodeSession $session Exact recipient of the publication
      * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Publication being admitted
-     * @param ?string $encoded Whole wire publication if the sender uses one
+     * @param string|PeerPreparedPayload|null $encoded Wire publication if the sender uses one
      * @return Generator<int, void, mixed, bool> Admission work and whether the recipient remains subscribed
      * @throws Throwable When the sender fails
      */
-    private function sendDelivery(PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, ?string $encoded): Generator
-    {
+    private function sendDelivery(
+        PeerNodeSession $session, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame, string|PeerPreparedPayload|null $encoded,
+    ): Generator {
         $result = ($this->send)($session, $frame, $encoded);
         return $result instanceof Generator ? yield from $result : $result;
     }
@@ -185,20 +191,23 @@ final class PeerTopicPublisher
     public function change(PeerTopicChange $change, ?Closure $begin = null, ?Closure $complete = null): PeerTopicChangeDTO
     {
         $frame = new PeerTopicChangeDTO($this->topic, $this->version + 1, $change);
-        if ($this->picture instanceof PeerTopicPicture) {
-            $this->picture = $this->picture->withChange($change);
-        }
-        $this->version = $frame->version;
-        $candidates = $this->candidates === null ? null : ($this->candidates)();
-        $this->pending->enqueue($this->deliverChange($frame, $candidates, $complete));
-        ++$this->sending;
-        try {
-            $begin?->__invoke($frame->version);
-        } finally {
-            --$this->sending;
-        }
-        $this->drain();
+        $this->enqueueChange($frame, null, $begin, $complete);
         return $frame;
+    }
+
+    /**
+     * @internal
+     * @param PeerTopicChangeDTO $frame Prepared next version of this topic
+     * @param PeerPreparedPayload $encoded Original fragments paid for before publication
+     * @throws PeerTransportException When the prepared frame no longer names the next version
+     * @throws Throwable When the sender fails
+     */
+    public function publishPreparedChange(PeerTopicChangeDTO $frame, PeerPreparedPayload $encoded): void
+    {
+        if ($frame->topic !== $this->topic || $frame->version !== $this->version + 1) {
+            throw new PeerTransportException('The prepared change is not the next version of this topic');
+        }
+        $this->enqueueChange($frame, $encoded, null, null);
     }
 
     /**
@@ -237,6 +246,31 @@ final class PeerTopicPublisher
     }
 
     /**
+     * @param PeerTopicChangeDTO $frame Next version of this topic
+     * @param ?PeerPreparedPayload $encoded Original encoding, when already prepared
+     * @param ?Closure(int): void $begin Registers the version before any recipient can answer
+     * @param ?Closure(int): (void|Generator<int, void>) $complete Settles addressing after the original roster has been visited
+     * @throws PeerTransportException When the change does not apply to the stored picture
+     * @throws Throwable When the sender fails
+     */
+    private function enqueueChange(PeerTopicChangeDTO $frame, ?PeerPreparedPayload $encoded, ?Closure $begin, ?Closure $complete): void
+    {
+        if ($this->picture instanceof PeerTopicPicture) {
+            $this->picture = $this->picture->withChange($frame->change);
+        }
+        $this->version = $frame->version;
+        $candidates = $this->candidates === null ? null : ($this->candidates)();
+        $this->pending->enqueue($this->deliverChange($frame, $encoded, $candidates, $complete));
+        ++$this->sending;
+        try {
+            $begin?->__invoke($frame->version);
+        } finally {
+            --$this->sending;
+        }
+        $this->drain();
+    }
+
+    /**
      * Finish each version for its recipients before sending the next, even when a session's
      * synchronous end publishes a change or a new session subscribes on the sender's stack.
      *
@@ -259,7 +293,7 @@ final class PeerTopicPublisher
     }
 
     /**
-     * @return Generator<int, void> One recipient visit or completed delivery per step
+     * @return Generator<int, ?true> Recipient visits, yielding true when a budget wake is needed
      * @throws Throwable First send failure after fan-out, with an entropy refusal taking precedence
      */
     private function drainDelivery(): Generator
@@ -285,17 +319,38 @@ final class PeerTopicPublisher
 
     /**
      * @param PeerTopicChangeDTO $frame Version shared by the original recipients
+     * @param ?PeerPreparedPayload $encoded Original encoding, when already prepared
      * @param ?iterable<?PeerNodeSession> $candidates Original session slots, or null for a synchronous publisher
      * @param ?Closure(int): (void|Generator<int, void>) $complete Settles addressing, including slots already ended
-     * @return Generator<int, void, mixed, ?Throwable> One visit per step, returning the first or fatal send failure
+     * @return Generator<int, ?true, mixed, ?Throwable> Visits or budget waits, returning the first or fatal send failure
      */
-    private function deliverChange(PeerTopicChangeDTO $frame, ?iterable $candidates, ?Closure $complete): Generator
-    {
-        $encoded = null;
+    private function deliverChange(
+        PeerTopicChangeDTO $frame, ?PeerPreparedPayload $encoded, ?iterable $candidates, ?Closure $complete,
+    ): Generator {
         $failure = null;
-        foreach ($candidates ?? $this->subscribedSessions() as $session) {
+        $prepared = $encoded !== null;
+        $roster = (function () use ($candidates): Generator {
+            yield;
+            yield from $candidates ?? $this->subscribedSessions();
+        })();
+        while ($roster->valid()) {
+            while ($prepared && $this->reservePreparedVisit?->__invoke() === false) {
+                yield true;
+            }
+            $roster->next();
+            if (!$roster->valid()) {
+                break;
+            }
+            $session = $roster->current();
             $floor = $session === null ? null : ($this->recipients[$session] ?? null);
             if ($floor !== null && $floor < $frame->version) {
+                while ($prepared && ($this->recipients[$session] ?? null) === $floor && $this->reservePreparedSend?->__invoke($session) === false) {
+                    yield true;
+                }
+                if (($this->recipients[$session] ?? null) !== $floor) {
+                    yield;
+                    continue;
+                }
                 try {
                     if ($this->packWhole) {
                         $encoded ??= $frame->toJson();
@@ -327,7 +382,7 @@ final class PeerTopicPublisher
      * @param ?iterable<?PeerNodeSession> $candidates Exact slots present at enqueue
      * @param Closure(PeerNodeSession): void $send Sends the frame to one exact session
      * @param ?Closure(): void $complete Notifies the owner after the original cohort has been visited
-     * @return Generator<int, void, mixed, ?Throwable> One visit per step, returning the first or fatal send failure
+     * @return Generator<int, ?true, mixed, ?Throwable> Visits or budget waits, returning the first or fatal send failure
      */
     private function deliverAfterCurrent(int $version, ?iterable $candidates, Closure $send, ?Closure $complete): Generator
     {

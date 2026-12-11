@@ -50,10 +50,29 @@ final class HilosConnectionStateTest extends TestCase
                 HilosConnection::userId => 42,
                 HilosConnection::connectedAt => $connection->connectedAt,
                 HilosConnection::probablyOffline => false,
+                HilosConnection::membershipGeneration => 0,
                 PresenceConnectionFixture::label => 'seeded',
             ],
             $connection->toArray(),
         );
+    }
+
+    public function testMembershipGenerationSurvivesSnapshotsAndPartialPatches(): void
+    {
+        $presence = PresenceConnectionFixture::create('presence', null);
+        $session = SessionConnectionFixture::create('session', null);
+        foreach ([$presence, $session] as $connection) {
+            self::assertSame(0, $connection->membershipGeneration);
+            $row = $connection->toArray();
+            unset($row[HilosConnection::membershipGeneration]);
+            self::assertSame(0, $connection::fromRow($row)->membershipGeneration);
+
+            $connection->applyDiff([HilosConnection::membershipGeneration => 4]);
+            $restored = $connection::fromRow($connection->toArray());
+            $restored->applyDiff([HilosConnection::probablyOffline => true]);
+            self::assertTrue($restored->probablyOffline);
+            self::assertSame(4, $restored->membershipGeneration);
+        }
     }
 
     public function testFromRowRunsBaseThenOwnAndMarksTheBaseline(): void
@@ -464,6 +483,7 @@ final class HilosConnectionStateTest extends TestCase
                 HilosConnection::userId => 5,
                 HilosConnection::connectedAt => $connection->connectedAt,
                 HilosConnection::probablyOffline => false,
+                HilosConnection::membershipGeneration => 0,
                 HilosSessionConnection::sessionToken => 'tok-a',
                 HilosSessionConnection::sessionId => 17,
                 HilosSessionConnection::languageId => null,
