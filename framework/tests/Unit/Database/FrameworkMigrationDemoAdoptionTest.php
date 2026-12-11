@@ -49,6 +49,8 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
 
     private const string JOURNAL_TRIGGER_NAME_PAIR = 'framework_change_a2baf792c1e66937009afeab2da52bf874276050258edd5fdaa6d8107677c37c';
 
+    private const string CONTACTS_CHANGE = '20261211052049064568_HIL-2488_add_contacts';
+
     private const string ACCOUNT_DELETION_START_CHANGE = '20261112235132210121_HIL-1939_account_deletion_start';
 
     /** Operation stub snapshot the HIL-1987 parts were published with; later operation parts declare the current one. */
@@ -1052,6 +1054,10 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
+            if ($index === 0) {
+                $origins[] = $this->contactsInstallPair($project->root, 184, 'contact_block', $catalog, $schema);
+                $origins[] = $this->contactsInstallPair($project->root, 185, 'contact', $catalog, $schema);
+            }
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
         $this->assertLaterSecondFactorMomentTracks($projects, $catalog, $schema);
@@ -1112,6 +1118,64 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
             $this->copyInstallPair($projects[$index]->root, $number, $catalog, $schema);
             $this->fenceInstallPair($projects[$index]->root, $number + 1, $catalog, $schema);
         }
+    }
+
+    public function testChatCarriesTheContactsInstallPairsWithoutTouchingOtherDemos(): void
+    {
+        $schema = new FrameworkSchemaCatalog();
+        $catalog = new FrameworkMigrationCatalog($schema);
+        $catalog->verifyCurrentStubs(['contact_block', 'contact']);
+        $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        foreach ($projects as $index => $project) {
+            $selected = array_column($schema->selectedUnits($project->facade), 'key');
+            if ($index === 0) {
+                self::assertContains('contact_block', $selected);
+                self::assertContains('contact', $selected);
+                $this->contactsInstallPair($project->root, 184, 'contact_block', $catalog, $schema);
+                $this->contactsInstallPair($project->root, 185, 'contact', $catalog, $schema);
+                continue;
+            }
+            self::assertNotContains('contact_block', $selected);
+            self::assertNotContains('contact', $selected);
+            self::assertSame([], glob($project->root . '/*_framework_install_contact*.sql'));
+        }
+    }
+
+    /**
+     * @param string $root Project migration track
+     * @param int $number Installer-assigned pair number
+     * @param string $unitKey Contacts schema unit key
+     * @param FrameworkMigrationCatalog $catalog Immutable framework sources
+     * @param FrameworkSchemaCatalog $schema Current framework stubs
+     * @return FrameworkMigrationOrigin Verified exact contacts install pair
+     */
+    private function contactsInstallPair(
+        string $root,
+        int $number,
+        string $unitKey,
+        FrameworkMigrationCatalog $catalog,
+        FrameworkSchemaCatalog $schema,
+    ): FrameworkMigrationOrigin
+    {
+        $base = $root . '/' . sprintf('%03d', $number) . '_framework_install_' . $unitKey;
+        $up = FsPath::read($base . '.sql');
+        $down = FsPath::read($base . '_down.sql');
+        $origin = $catalog->verifyPair($up, $down);
+        self::assertSame(FrameworkMigrationOrigin::INSTALL, $origin->kind);
+        self::assertSame([$unitKey], $origin->units);
+        self::assertCount(1, $origin->parts);
+        $source = $catalog->part(self::CONTACTS_CHANGE, $unitKey);
+        self::assertSame(self::CONTACTS_CHANGE . '/' . $unitKey, $origin->parts[0]->key());
+        self::assertSame([$source->toArray()], $this->partRecords($origin->parts));
+        self::assertTrue($source->introducesUnit);
+        self::assertSame(
+            $unitKey === 'contact' ? [self::CONTACTS_CHANGE . '/contact_block'] : [],
+            $source->requires,
+        );
+        $unit = $schema->unit($unitKey);
+        self::assertSame(FsPath::read($unit->upPath), substr($up, strpos($up, "\n") + 1));
+        self::assertSame(FsPath::read($unit->downPath), substr($down, strpos($down, "\n") + 1));
+        return $origin;
     }
 
     /**

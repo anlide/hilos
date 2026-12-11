@@ -1,0 +1,2 @@
+-- hilos-framework: {"format":1,"kind":"install","units":["contact"],"parts":[{"changeId":"20261211052049064568_HIL-2488_add_contacts","unit":"contact","upSha256":"363a5d9cd9e58ca050589bd088a2577d8d5cb771a73f094df09c73b94d36c65c","downSha256":"a54f08462b8e3328347186277de321f94b8e512c98c6173ebc7c6c2bb8f0a48f"}],"upSha256":"363a5d9cd9e58ca050589bd088a2577d8d5cb771a73f094df09c73b94d36c65c","downSha256":"a54f08462b8e3328347186277de321f94b8e512c98c6173ebc7c6c2bb8f0a48f"}
+DROP TABLE IF EXISTS `hilos_contact`;

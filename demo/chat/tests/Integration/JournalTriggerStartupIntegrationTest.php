@@ -258,7 +258,7 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             copy($file, $this->path . '/' . basename($file));
         }
         JournalTriggerInstaller::apply();
-        $this->assertCount(18, $this->plan);
+        $this->assertCount(24, $this->plan);
         $before = self::ddlCounts();
         JournalTriggerInstaller::apply();
         $this->assertSame($before, self::ddlCounts(), 'A repeated start must execute no trigger DDL');
@@ -2027,9 +2027,15 @@ final class JournalTriggerStartupIntegrationTest extends IntegrationTestCase
             $blocker->close(...),
             static fn () => Database::sql('SET SESSION lock_wait_timeout = ' . $timeout),
         );
-        $this->assertCount(12, self::catalog(), 'The four earlier tables must already have all three triggers');
-        $this->assertSame(['bot' => 3, 'hilos_identity' => 3, 'hilos_moderation_rule' => 3, 'hilos_second_factor' => 3],
-            array_count_values(array_column(self::catalog(), 'EVENT_OBJECT_TABLE')));
+        $this->assertCount(18, self::catalog(), 'The six earlier tables must already have all three triggers');
+        $this->assertSame([
+            'bot' => 3,
+            'hilos_contact' => 3,
+            'hilos_contact_block' => 3,
+            'hilos_identity' => 3,
+            'hilos_moderation_rule' => 3,
+            'hilos_second_factor' => 3,
+        ], array_count_values(array_column(self::catalog(), 'EVENT_OBJECT_TABLE')));
         $this->assertVerificationRefused('Journal trigger hilos_cl_hilos_setting_after_delete: installed state differs from its file');
         CustomTriggerWriteColumnSource::prepareOfflineForWrite($binding);
         try {

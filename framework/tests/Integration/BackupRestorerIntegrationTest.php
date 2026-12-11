@@ -30,6 +30,8 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\ChangeLog\JournalTriggerFiles;
+use Hilos\Database\ChangeLog\JournalTriggerGenerator;
+use Hilos\Database\ChangeLog\JournalTriggerInstaller;
 use Hilos\Database\Context\DbContext;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -38,12 +40,16 @@ use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseMarker;
 use Hilos\Database\DatabaseMarkerRow;
+use Hilos\Database\Entity\Item\ContactBlock as EntityContactBlock;
 use Hilos\Database\Entity\Item\NotificationDelivery as EntityNotificationDelivery;
 use Hilos\Database\Migration;
 use Hilos\Database\MigrationClaim;
 use Hilos\Database\MigrationSqlReader;
+use Hilos\Database\Object\Collection\ContactBlocks as ObjectContactBlocks;
+use Hilos\Database\Object\Objects;
 use Hilos\Database\Schema\TablesWithoutEntityProvider;
 use Hilos\Database\Schema\Schema;
+use Hilos\Database\View\Collection\ContactBlocks as DbCollectionContactBlocks;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Fs\FsPath;
@@ -570,6 +576,62 @@ final class BackupRestorerIntegrationTest extends FrameworkIntegrationTestCase
                 $originalTriggers = TriggerCatalog::read();
                 $this->prepareLateTables();
                 $this->assertJournalRestoreThroughPrimaryTrack();
+            },
+            static function (): void {
+                $owed = Database::handlerEnd();
+                if ($owed !== []) {
+                    throw $owed[0];
+                }
+            },
+            static function () use (&$originalTriggers): void {
+                if ($originalTriggers !== null) {
+                    TriggerCatalog::replace($originalTriggers);
+                }
+            },
+            static function () use ($control, &$acquired): void {
+                $drops = [];
+                foreach (array_reverse($acquired) as $database) {
+                    $drops[] = static fn () => $control->query('DROP DATABASE ' . ChangeLogDatabase::identifier($database));
+                }
+                FixtureCleanup::run(...$drops);
+            },
+            $control->close(...),
+            static fn () => Hilos::$db = $previousDb,
+            $scope->restore(...),
+        );
+    }
+
+    /**
+     * FULL restore admits a late journaled table whose triggers pass read-only catalog verification,
+     * refuses manual or edited triggers and post-prepare source changes before touching the target,
+     * and reinstalls working triggers after a valid restore.
+     */
+    public function testFullRestoresLateJournaledTableTriggersAndRefusesDrift(): void
+    {
+        $this->disposablePair = true;
+        $primary = DatabaseConnectionDefaults::PRIMARY_INDEX;
+        $journal = ChangeLogDatabase::CONNECTION_INDEX;
+        $config = Database::getConnectionConfig($primary);
+        $password = Hilos::$env[EnvConstants::DB_ROOT_PASSWORD]->string();
+        $name = 'hilos-fixture-restore-' . bin2hex(random_bytes(6));
+        $control = new mysqli($config->host, 'root', $password, '', $config->port, $config->socket);
+        $acquired = [];
+        $originalTriggers = null;
+        $previousDb = Hilos::$db;
+        $scope = new DatabaseFixtureScope($primary, $journal);
+        FixtureCleanup::run(
+            function () use ($primary, $journal, $config, $password, $name, $control, &$acquired, &$originalTriggers): void {
+                foreach ([$primary => $name, $journal => ChangeLogDatabase::name($name)] as $index => $database) {
+                    $control->query('CREATE DATABASE ' . ChangeLogDatabase::identifier($database)
+                        . ' ' . DatabaseConnectionDefaults::createDatabaseCharsetClause());
+                    $acquired[] = $database;
+                    Database::configure($index, $config->host, 'root', $password, $database,
+                        $config->port, $config->charset, $config->socket);
+                    Database::connect($index);
+                }
+                Database::useConnection($primary);
+                $originalTriggers = TriggerCatalog::read();
+                $this->assertJournaledLateTableRestoreWithTriggers();
             },
             static function (): void {
                 $owed = Database::handlerEnd();
@@ -2532,6 +2594,222 @@ SQL);
         }
     }
 
+    /** Exercises verified trigger recreation, unfiled/edited trigger refusal, and source drift recheck on MariaDB. */
+    private function assertJournaledLateTableRestoreWithTriggers(): void
+    {
+        $triggerDir = $this->storeRoot . '/triggers';
+        FsPath::ensureDirectory($triggerDir, 0700);
+        JournalTriggerFiles::setPath($triggerDir);
+
+        $dbContext = new JournalTriggerRestoreTestDbContext();
+        $dbContext->configure();
+        Hilos::$db = $dbContext;
+
+        $journal = ChangeLogDatabase::identifier(ChangeLogDatabase::configuredName());
+        $changeLogStub = FsPath::read(dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_change_log.sql');
+        foreach (MigrationSqlReader::statements($changeLogStub) as $statement) {
+            Database::sql($statement);
+        }
+
+        $contactBlockStub = trim(FsPath::read(
+            dirname(__DIR__, 2) . '/backend/Database/Migration/Stub/create_hilos_contact_block.sql',
+        ));
+        $this->listFixtureMigration(rtrim($contactBlockStub, "; \t\r\n"));
+        $this->raiseUntouchedProbe();
+        Database::sql('UPDATE `' . self::PROBE_TABLE . "` SET label = 'archive'");
+        Migration::initialize();
+        Database::sql('DELETE FROM migration');
+        Database::sql('INSERT INTO migration (`index`, failed) VALUES (?, 0)', [self::ARCHIVE_MIGRATION_INDEX]);
+        DatabaseMarker::put(new DatabaseMarkerRow(self::ARCHIVED_MARKER, 'archive-node', 1786190399456));
+
+        $backupId = 'journal-triggers-full';
+        $metadata = new BackupCreator()->create($backupId, BackupScope::FULL);
+        $this->assertNotNull($metadata->sha256);
+        $this->assertSame([0, 1], array_column($metadata->connections, 'index'));
+
+        Migration::migrateUp();
+        JournalTriggerFiles::write(JournalTriggerGenerator::plan());
+        JournalTriggerInstaller::apply();
+
+        $expectedTriggers = [
+            JournalTriggerFiles::serviceTriggerName(EntityContactBlock::_table, 'INSERT'),
+            JournalTriggerFiles::serviceTriggerName(EntityContactBlock::_table, 'UPDATE'),
+            JournalTriggerFiles::serviceTriggerName(EntityContactBlock::_table, 'DELETE'),
+        ];
+        sort($expectedTriggers);
+        $this->assertSame($expectedTriggers, $this->installedTriggersForTable(EntityContactBlock::_table));
+
+        Database::sql('UPDATE `' . self::PROBE_TABLE . "` SET label = 'target'");
+        Database::sql(
+            'INSERT INTO `' . EntityContactBlock::_table
+            . "` (`title`, `description`, `position`) VALUES ('Live block', 'Before restore', 1)",
+        );
+        $marker = new DatabaseMarkerRow(self::TARGET_MARKER, 'target-node', 1788256800123);
+        DatabaseMarker::put($marker);
+
+        Database::sql(
+            'CREATE TRIGGER `manual_note` AFTER INSERT ON `' . EntityContactBlock::_table . '` FOR EACH ROW SET @seen = 1',
+        );
+        try {
+            $this->assertJournalTriggerRestoreRefuses(
+                $backupId,
+                $marker,
+                ['would be removed without a recreation proof', 'Triggers without files: manual_note'],
+            );
+            $this->assertSame(
+                ['Live block'],
+                array_column(Database::sql('SELECT `title` FROM `' . EntityContactBlock::_table . '`')->rows(), 'title'),
+            );
+            $withManual = [...$expectedTriggers, 'manual_note'];
+            sort($withManual);
+            $this->assertSame($withManual, $this->installedTriggersForTable(EntityContactBlock::_table));
+        } finally {
+            Database::sql('DROP TRIGGER IF EXISTS `manual_note`');
+        }
+
+        $insertTrigger = JournalTriggerFiles::serviceTriggerName(EntityContactBlock::_table, 'INSERT');
+        Database::sql('DROP TRIGGER `' . $insertTrigger . '`');
+        Database::sql(
+            'CREATE TRIGGER `' . $insertTrigger . '` AFTER INSERT ON `' . EntityContactBlock::_table
+            . '` FOR EACH ROW SET @seen = 1',
+        );
+        try {
+            $this->assertJournalTriggerRestoreRefuses(
+                $backupId,
+                $marker,
+                [
+                    'would be removed without a recreation proof',
+                    'Journal trigger ' . $insertTrigger . ': installed state differs from its file',
+                ],
+            );
+            $this->assertSame(
+                ['Live block'],
+                array_column(Database::sql('SELECT `title` FROM `' . EntityContactBlock::_table . '`')->rows(), 'title'),
+            );
+            $this->assertSame($expectedTriggers, $this->installedTriggersForTable(EntityContactBlock::_table));
+        } finally {
+            JournalTriggerInstaller::apply();
+        }
+
+        $deleteFile = $triggerDir . '/'
+            . JournalTriggerFiles::serviceTriggerName(EntityContactBlock::_table, 'DELETE') . '.sql';
+        $savedTriggerSql = FsPath::read($deleteFile);
+        try {
+            $this->assertJournalTriggerRestoreRefuses(
+                $backupId,
+                $marker,
+                ['The journal trigger sources changed after full restore preparation'],
+                static function (RestorePhase $phase) use ($deleteFile, $savedTriggerSql): void {
+                    if ($phase === RestorePhase::IMPORTING) {
+                        FsPath::write($deleteFile, $savedTriggerSql . "-- changed after prepare\n");
+                    }
+                },
+            );
+            $this->assertSame(
+                ['Live block'],
+                array_column(Database::sql('SELECT `title` FROM `' . EntityContactBlock::_table . '`')->rows(), 'title'),
+            );
+            $this->assertSame($expectedTriggers, $this->installedTriggersForTable(EntityContactBlock::_table));
+        } finally {
+            FsPath::write($deleteFile, $savedTriggerSql);
+        }
+
+        try {
+            $this->assertJournalTriggerRestoreRefuses(
+                $backupId,
+                $marker,
+                ['The journal trigger sources changed after full restore preparation'],
+                static function (RestorePhase $phase) use ($deleteFile): void {
+                    if ($phase === RestorePhase::IMPORTING) {
+                        FsPath::delete($deleteFile);
+                    }
+                },
+            );
+            $this->assertSame(
+                ['Live block'],
+                array_column(Database::sql('SELECT `title` FROM `' . EntityContactBlock::_table . '`')->rows(), 'title'),
+            );
+            $this->assertSame($expectedTriggers, $this->installedTriggersForTable(EntityContactBlock::_table));
+        } finally {
+            FsPath::write($deleteFile, $savedTriggerSql);
+        }
+
+        $phases = [];
+        new BackupRestorer()->restore(
+            $backupId,
+            BackupScope::FULL,
+            RestoreEnvDecision::ALLOW,
+            null,
+            static function (RestorePhase $phase) use (&$phases): void {
+                $phases[] = $phase;
+            },
+        );
+
+        $this->assertSame(RestorePhase::INSTALLING_TRIGGERS, $phases[array_key_last($phases)]);
+        $this->assertSame([['7', 'archive']], $this->probeRows());
+        $this->assertSame([], Database::sql('SELECT * FROM `' . EntityContactBlock::_table . '`')->rows());
+        $this->assertEquals($marker, DatabaseMarker::current());
+        $this->assertSame($expectedTriggers, $this->installedTriggersForTable(EntityContactBlock::_table));
+
+        $this->assertSame(
+            '0',
+            (string)Database::sql('SELECT COUNT(*) AS cnt FROM ' . $journal . '.`hilos_change_log`')->field('cnt'),
+        );
+        Database::sql(
+            'INSERT INTO `' . EntityContactBlock::_table
+            . "` (`title`, `description`, `position`) VALUES ('Restored block', NULL, 1)",
+        );
+        $this->assertSame(
+            '1',
+            (string)Database::sql('SELECT COUNT(*) AS cnt FROM ' . $journal . '.`hilos_change_log`')->field('cnt'),
+        );
+        $this->assertSame(
+            EntityContactBlock::_table,
+            Database::sql('SELECT `name` FROM ' . $journal . '.`hilos_change_log_table`')->field('name'),
+        );
+    }
+
+    /**
+     * @param string $backupId Stored FULL backup id
+     * @param DatabaseMarkerRow $marker Expected target marker preserved on refusal
+     * @param list<string> $expectedFragments Required substrings in the refusal message
+     * @param ?Closure(RestorePhase): void $onPhase Optional restore phase observer
+     */
+    private function assertJournalTriggerRestoreRefuses(
+        string $backupId,
+        DatabaseMarkerRow $marker,
+        array $expectedFragments,
+        ?Closure $onPhase = null,
+    ): void {
+        try {
+            new BackupRestorer()->restore($backupId, BackupScope::FULL, RestoreEnvDecision::ALLOW, null, $onPhase);
+            $this->fail('Unproven or drifted journal trigger restore must refuse before writing');
+        } catch (RestoreFailedException $failure) {
+            $this->assertFalse($failure->databaseTouched());
+            foreach ($expectedFragments as $fragment) {
+                $this->assertStringContainsString($fragment, $failure->getMessage());
+            }
+            $this->assertSame([['7', 'target']], $this->probeRows());
+            $this->assertEquals($marker, DatabaseMarker::current());
+        }
+    }
+
+    /**
+     * @param string $table Primary schema table name
+     * @return list<string> Installed trigger names on that table in sorted order
+     */
+    private function installedTriggersForTable(string $table): array
+    {
+        return array_column(
+            Database::sql(
+                'SELECT TRIGGER_NAME FROM information_schema.TRIGGERS'
+                . ' WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE = ? ORDER BY TRIGGER_NAME',
+                [$table],
+            )->rows(),
+            'TRIGGER_NAME',
+        );
+    }
+
     /**
      * Raises the late fixture with one empty late table whose successful UP CREATE carries a named CHECK.
      *
@@ -3333,4 +3611,17 @@ final class RestoreAnnouncementTestAudience extends AdminAudience
  */
 final class RestoreAnnouncementTestDbContext extends HilosDbContext
 {
+}
+
+/**
+ * Minimal database context mounting only the journaled contact block collection for restore trigger tests.
+ */
+final class JournalTriggerRestoreTestDbContext extends HilosDbContext
+{
+    /** Mounts only the journaled contact block collection for this fixture. */
+    public function configure(): void
+    {
+        $this->_objectCollections[HilosDbContext::contactBlocks] = ObjectContactBlocks::initDB(Objects::LAZY_STRATEGY_NONE);
+        $this->setRepresent(HilosDbContext::contactBlocks, DbCollectionContactBlocks::class);
+    }
 }

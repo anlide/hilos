@@ -21,6 +21,7 @@ use Hilos\Backup\FullRestore\StructureDefaults;
 use Hilos\Backup\FullRestore\TableDrop;
 use Hilos\Backup\FullRestore\TableName;
 use Hilos\Backup\FullRestore\TableStructure;
+use Hilos\Backup\FullRestore\TriggerRecreationProof;
 use Hilos\Database\DatabaseException;
 use Hilos\Database\DatabaseMarker;
 use Hilos\Database\MigrationClaim;
@@ -39,35 +40,39 @@ final readonly class FullRestorePlanner
      * @param FullRestoreMigrationEvidence $migrations Actual histories and shared UP source snapshot
      * @param FullRestoreSchemaSnapshot $schema Physical structures, privileges and dependencies
      * @param list<TableDrop> $cleanup Explicit child-before-parent removals; this class never executes them
+     * @param TriggerRecreationProof $triggers Proven trigger recreation evidence and source snapshot
      */
     private function __construct(
         public FullRestorePlan $inputs,
         public FullRestoreMigrationEvidence $migrations,
         public FullRestoreSchemaSnapshot $schema,
         public array $cleanup,
+        private TriggerRecreationProof $triggers,
     ) {
     }
 
     /**
      * @param FullRestorePlan $inputs Every FULL input and destination already admitted
+     * @param bool $recreatesJournalTriggers Whether the restore reinstalls journal triggers after migrations
      * @return self Proven cleanup, bound to this invocation's exact inputs
      * @throws RestoreFailedException When provenance, structure, replay or dependency proof refuses
      * @throws DatabaseException When the caller's connection cannot be restored
      */
-    public static function prepare(FullRestorePlan $inputs): self
+    public static function prepare(FullRestorePlan $inputs, bool $recreatesJournalTriggers = false): self
     {
         $inputs->assertUnchanged();
         $migrations = FullRestoreMigrationEvidence::prepare($inputs->targets);
         $schema = FullRestoreSchemaSnapshot::read($inputs->targets);
-        $cleanup = self::prove($migrations->targets, $migrations->track, $schema);
-        return new self($inputs, $migrations, $schema, $cleanup);
+        $triggers = TriggerRecreationProof::prepare($inputs->targets, $schema, $recreatesJournalTriggers);
+        $cleanup = self::prove($migrations->targets, $migrations->track, $schema, $triggers);
+        return new self($inputs, $migrations, $schema, $cleanup, $triggers);
     }
 
     /**
      * Must be called immediately before the first DROP or importing mysql process, within
      * the existing hot exclusion or cold stopped-process window. No plan survives a retry.
      *
-     * @throws RestoreFailedException When any input, binding, rollout, history, track or catalog changed
+     * @throws RestoreFailedException When any input, binding, rollout, history, track, trigger source or catalog changed
      * @throws DatabaseException When the caller's connection cannot be restored
      */
     public function assertUnchanged(): void
@@ -75,6 +80,7 @@ final readonly class FullRestorePlanner
         $this->inputs->assertUnchanged();
         $this->schema->assertUnchanged($this->inputs->targets);
         $this->migrations->assertUnchanged();
+        $this->triggers->assertUnchanged();
         // Catalog reads can be long on a server with many objects; close with a fresh rollout/configuration check.
         $this->inputs->assertUnchanged();
     }
@@ -86,11 +92,16 @@ final readonly class FullRestorePlanner
      * @param array<int, MigrationTargetEvidence> $evidence Facts by configured destination
      * @param MigrationUpTrack $track Same complete UP files as the real migrator
      * @param FullRestoreSchemaSnapshot $schema Physical catalog evidence
+     * @param ?TriggerRecreationProof $triggers Optional proof of triggers recreated on primary tables after restore
      * @return list<TableDrop> Only proven base tables, ordered across every FULL destination
      * @throws RestoreFailedException When any required proof is incomplete
      */
-    public static function prove(array $evidence, MigrationUpTrack $track, FullRestoreSchemaSnapshot $schema): array
-    {
+    public static function prove(
+        array $evidence,
+        MigrationUpTrack $track,
+        FullRestoreSchemaSnapshot $schema,
+        ?TriggerRecreationProof $triggers = null,
+    ): array {
         // readUpTrack and codeMigrationIndex share Migration's UP enumerator. Use this exact rechecked snapshot.
         $compatibility = RestoreMigrationGuard::decide(
             array_map(static fn (MigrationTargetEvidence $facts): BackupConnectionMeta => new BackupConnectionMeta(
@@ -127,7 +138,7 @@ final readonly class FullRestorePlanner
                     . $failure->getMessage(), $failure);
             }
         }
-        return self::dependencies($candidates, $evidence, $schema);
+        return self::dependencies($candidates, $evidence, $schema, $triggers ?? TriggerRecreationProof::none());
     }
 
     /**
@@ -631,11 +642,16 @@ final readonly class FullRestorePlanner
      * @param list<TableDrop> $candidates Proven lineages before sorting
      * @param array<int, MigrationTargetEvidence> $evidence Physical bindings
      * @param FullRestoreSchemaSnapshot $schema Server-wide dependencies, including external schemas
+     * @param TriggerRecreationProof $triggerProof Proof of triggers recreated on primary tables after restore
      * @return list<TableDrop> Children before parents, without disabling FK checks
      * @throws RestoreFailedException When visibility, external incoming links or cycles forbid cleanup
      */
-    private static function dependencies(array $candidates, array $evidence, FullRestoreSchemaSnapshot $schema): array
-    {
+    private static function dependencies(
+        array $candidates,
+        array $evidence,
+        FullRestoreSchemaSnapshot $schema,
+        TriggerRecreationProof $triggerProof,
+    ): array {
         $nodes = [];
         $names = [];
         foreach ($candidates as $drop) {
@@ -668,11 +684,29 @@ final readonly class FullRestorePlanner
                     $context . 'event ' . $event['EVENT_SCHEMA'] . '.' . $event['EVENT_NAME']);
             }
             foreach ($metadata->triggers as $trigger) {
+                $recreated = false;
                 foreach ($tables as $table) {
                     if ($trigger['EVENT_OBJECT_SCHEMA'] === $table->database && $trigger['EVENT_OBJECT_TABLE'] === $table->table) {
-                        throw RestoreFailedException::beforeDestructive($context . 'trigger ' . $trigger['TRIGGER_NAME']
-                            . ' would be removed without a recreation proof');
+                        $triggerSchema = $trigger['TRIGGER_SCHEMA'] ?? null;
+                        if (is_string($triggerSchema) && $triggerProof->proves(
+                            $server,
+                            $triggerSchema,
+                            (string)$trigger['EVENT_OBJECT_SCHEMA'],
+                            $table->table,
+                            (string)$trigger['TRIGGER_NAME'],
+                        )) {
+                            $recreated = true;
+                            break;
+                        }
+                        $message = $context . 'trigger ' . $trigger['TRIGGER_NAME'] . ' would be removed without a recreation proof';
+                        if ($triggerProof->refusalReason !== null) {
+                            $message .= ' (' . $triggerProof->refusalReason . ')';
+                        }
+                        throw RestoreFailedException::beforeDestructive($message);
                     }
+                }
+                if ($recreated) {
+                    continue;
                 }
                 $proof->assertIndependent($trigger[ServerMetadata::CREATE_SQL], (string)$trigger['SQL_MODE'],
                     $context . 'trigger ' . $trigger['TRIGGER_NAME']);

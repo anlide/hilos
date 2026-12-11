@@ -78,22 +78,25 @@ columns the ORM does not map, when the journal connection is configured. A table
 with no Entity cannot opt in through this declaration.
 
 The framework tables under the journal are `hilos_user`, `hilos_identity`,
-`hilos_second_factor`, `hilos_setting` and `hilos_moderation_rule`. A declared
-table the project's database does not have is skipped: the coverage gate and
-the generator judge only live tables, so `hilos_moderation_rule` is journaled
-only where a project has taken it. A secret is declared separately from
-its anonymization strategy: `NULLIFY` can describe data that is not a secret,
-and `hilos_second_factor` is purged whole. Its key still identifies a row, while
-every non-key, non-secret, non-noisy column is journaled only as a fact.
+`hilos_second_factor`, `hilos_setting`, `hilos_moderation_rule`,
+`hilos_contact_block` and `hilos_contact`. A declared table the project's
+database does not have is skipped: the coverage gate and the generator judge
+only live tables, so `hilos_moderation_rule` is journaled only where a project
+has taken `MODERATION`, and `hilos_contact_block` and `hilos_contact` are
+journaled only where a project has taken `CONTACTS`. A secret is declared
+separately from its anonymization strategy: `NULLIFY` can describe data that is
+not a secret, and `hilos_second_factor` is purged whole. Its key still
+identifies a row, while every non-key, non-secret, non-noisy column is journaled
+only as a fact.
 
 In a demo, journal what a person changes by a decision, not the stream.
 A demo that declares `HilosFeature::CHANGE_LOG` journals every framework table
 above that its database holds — `hilos_moderation_rule` arrives only with
-`MODERATION` — and each of its own tables whose Entity sets
-`_journaled = true`, such as chat's `bot`. The demo's README describes which
-tables it journals. `JOURNALED_TABLES` in its
-`ChangeLogActivationIntegrationTest`, where the demo has one, holds the same
-list. This document keeps no per-demo inventory.
+`MODERATION`, and `hilos_contact_block` and `hilos_contact` arrive only with
+`CONTACTS` — and each of its own tables whose Entity sets `_journaled = true`,
+such as chat's `bot`. The demo's README describes which tables it journals.
+`JOURNALED_TABLES` in its `ChangeLogActivationIntegrationTest`, where the demo has
+one, holds the same list. This document keeps no per-demo inventory.
 Messages, events, attachments, guests and rename histories stay outside the
 journal. Quotes and votes are streams, not decisions.
 

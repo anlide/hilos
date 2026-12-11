@@ -219,6 +219,23 @@ final class FrameworkMigrationCatalogTest extends TestCase
         $this->assertNotContains('moderation_rule', array_column($catalog->selectedUnits(SchemaNoModerationHilos::class), 'key'));
     }
 
+    public function testContactsSelectsContactBlockThenContactOnlyWhileDeclared(): void
+    {
+        $catalog = new FrameworkSchemaCatalog();
+
+        $this->assertSame(
+            ['migration', 'migration_claim', 'admin_view_mode_latch', 'database_marker', 'user', 'session', 'setting', 'contact_block', 'contact'],
+            array_column($catalog->selectedUnits(SchemaContactsHilos::class), 'key'),
+        );
+        $this->assertSame(['contact_block'], $catalog->unit('contact')->dependencies);
+
+        foreach ([SchemaCoreHilos::class, SchemaNoContactsHilos::class] as $withoutContacts) {
+            $keys = array_column($catalog->selectedUnits($withoutContacts), 'key');
+            $this->assertNotContains('contact_block', $keys);
+            $this->assertNotContains('contact', $keys);
+        }
+    }
+
     public function testI18nOrdersTheCountryBeforeTheLocaleStubThatAltersIt(): void
     {
         $units = new FrameworkSchemaCatalog()->selectedUnits(SchemaI18nHilos::class);
@@ -597,6 +614,38 @@ final class SchemaNoModerationHilos extends SchemaCoreHilos
         HilosFeature::PROFILE_PHOTO,
         HilosFeature::ANALYTICS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::CONTACTS,
+    ];
+}
+
+final class SchemaContactsHilos extends SchemaCoreHilos
+{
+    protected const array FEATURES = [HilosFeature::CONTACTS];
+}
+
+/** The all-features declaration without contacts, so no other feature drags contact units in. */
+final class SchemaNoContactsHilos extends SchemaCoreHilos
+{
+    protected const array FEATURES = [
+        HilosFeature::SETTINGS,
+        HilosFeature::HILOS_USERS,
+        HilosFeature::BACKUP,
+        HilosFeature::LOGS,
+        HilosFeature::DAEMON,
+        HilosFeature::I18N,
+        HilosFeature::NOTIFICATIONS,
+        HilosFeature::NOTIFICATION_DELIVERY,
+        HilosFeature::AUTH_THROTTLE,
+        HilosFeature::CODE_CHANNELS,
+        HilosFeature::AUTH,
+        HilosFeature::FILES,
+        HilosFeature::UPLOADS,
+        HilosFeature::IMAGES,
+        HilosFeature::PROFILE_PHOTO,
+        HilosFeature::MODERATION,
+        HilosFeature::ANALYTICS,
+        HilosFeature::CHANGE_LOG,
+        HilosFeature::STATUS,
     ];
 }
 
@@ -621,6 +670,7 @@ final class SchemaAllFeaturesHilos extends SchemaDbProbeHilos
         HilosFeature::MODERATION,
         HilosFeature::ANALYTICS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::CONTACTS,
     ];
 
     /** @return RtContext Unconfigured runtime, selecting the unconditional verifier circle */

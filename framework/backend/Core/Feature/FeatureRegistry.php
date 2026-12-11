@@ -9,6 +9,7 @@ use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\Definition\AuthThrottleFeature;
 use Hilos\Core\Feature\Definition\ChangeLogFeature;
 use Hilos\Core\Feature\Definition\CodeChannelsFeature;
+use Hilos\Core\Feature\Definition\ContactsFeature;
 use Hilos\Core\Feature\Definition\BackupFeature;
 use Hilos\Core\Feature\Definition\DaemonFeature;
 use Hilos\Core\Feature\Definition\FilesFeature;
@@ -114,6 +115,7 @@ class FeatureRegistry
             new AnalyticsFeature(),
             new ChangeLogFeature(),
             new StatusFeature(),
+            new ContactsFeature(),
         ];
     }
 }

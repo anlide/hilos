@@ -599,6 +599,12 @@ use Hilos\Database\Context\HilosDbContext;
 use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Status\StatusAgent;
 use Hilos\Status\StatusSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Feature\Definition\ContactsFeature;
+use Hilos\Database\Entity\Item\Contact;
+use Hilos\Database\Entity\Item\ContactBlock;
 
 /**
  * Guards the project-level chat topology registry.
@@ -749,6 +755,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosFeature::MODERATION,
             HilosFeature::ANALYTICS,
             HilosFeature::CHANGE_LOG,
+            HilosFeature::CONTACTS,
         ], Hilos::featuresOf(Hilos::class));
         $entry = Hilos::AGENTS[HilosAgentType::HILOS_STATUS];
         self::assertSame([
@@ -897,6 +904,59 @@ final class ChatTopologyRegistryTest extends TestCase
             'status_silence_period' => [['hilos_status_silence_period'], [], 0],
             'status_observed_component' => [['hilos_status_observed_component'], [], 0],
         ], $statusUnits);
+    }
+
+    /** Contacts activates its framework library pair, settings fragment, and schema units. */
+    public function testContactsFeatureUsesFrameworkLibraryPairAndSettingsCatalog(): void
+    {
+        self::assertContains(HilosFeature::CONTACTS, Hilos::featuresOf(Hilos::class));
+        self::assertTrue(Hilos::hasFeature(HilosFeature::CONTACTS));
+
+        $definition = (new FeatureRegistry())->definition(HilosFeature::CONTACTS);
+        self::assertInstanceOf(ContactsFeature::class, $definition);
+        self::assertFalse($definition->mountsRuntime());
+        $requirements = $definition->requirements();
+        self::assertSame([HilosFeature::SETTINGS], $requirements->requires);
+        self::assertSame([HilosAgentType::HILOS_CONTACTS_LIBRARY], $requirements->requiredAgents);
+        self::assertSame([HilosAgentType::HILOS_SETTINGS_LIBRARY], $requirements->requiredSharedAgents);
+        self::assertSame([ContactsSettingsCatalog::class], $requirements->requiredCatalogFragments);
+        self::assertSame([ContactBlock::_table, Contact::_table], $requirements->requiredDbTables);
+
+        $entry = Hilos::AGENTS[HilosAgentType::HILOS_CONTACTS_LIBRARY];
+        self::assertSame([
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ], $entry);
+        self::assertSame(ContactsLibraryAgent::class, AgentRegistry::workerClass($entry));
+        self::assertSame(ContactsLibraryAgentDaemon::class, AgentRegistry::daemonClass($entry));
+        self::assertSame(AgentScope::CLUSTER, AgentRegistry::scope($entry));
+        self::assertSame(AgentPlacement::POLICY, AgentRegistry::placement($entry));
+        self::assertFalse(AgentRegistry::requiresIndex($entry));
+        self::assertNull(AgentRegistry::idleTimeout($entry));
+        self::assertSame(
+            ContactsLibraryAgent::class,
+            TopologyAgentFactory::createWorker(Hilos::class, HilosAgentType::HILOS_CONTACTS_LIBRARY, null)::class,
+        );
+        $daemon = TopologyAgentFactory::createDaemon(Hilos::class, HilosAgentType::HILOS_CONTACTS_LIBRARY, null);
+        self::assertSame(ContactsLibraryAgentDaemon::class, $daemon::class);
+        self::assertTrue($daemon->requiresMonopolisticProcess());
+
+        $catalog = SettingsCatalog::getCatalog();
+        foreach (ContactsSettingsCatalog::getCatalog() as $key => $settingEntry) {
+            self::assertSame($settingEntry, $catalog[$key]);
+        }
+
+        $contactsUnits = [];
+        foreach ((new FrameworkSchemaCatalog())->selectedUnits(Hilos::class) as $unit) {
+            if ($unit->key === 'contact_block' || $unit->key === 'contact') {
+                $contactsUnits[$unit->key] = [$unit->tables, $unit->dependencies, $unit->connection];
+            }
+        }
+        self::assertSame([
+            'contact_block' => [[ContactBlock::_table], [], 0],
+            'contact' => [[Contact::_table], ['contact_block'], 0],
+        ], $contactsUnits);
     }
 
     /** Pins the Daemon section's pages, owners and placement in the chat topology. */
@@ -1695,6 +1755,7 @@ final class ChatTopologyRegistryTest extends TestCase
             HilosAgentType::HILOS_SETTINGS_LIBRARY,
             HilosAgentType::HILOS_I18N_LIBRARY,
             HilosAgentType::HILOS_MODERATION_RULES_LIBRARY,
+            HilosAgentType::HILOS_CONTACTS_LIBRARY,
             HilosAgentType::HILOS_MODERATOR,
             HilosAgentType::HILOS_BACKUP,
             AgentType::HILOS_MAIL,

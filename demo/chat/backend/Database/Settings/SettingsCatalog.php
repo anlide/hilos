@@ -16,6 +16,7 @@ use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Auth\Throttle\AuthThrottleSettingsCatalog;
 use Hilos\Auth\Verification\VerificationSweepSettingsCatalog;
 use Hilos\Auth\Impersonation\ImpersonationSettingsCatalog;
+use Hilos\Contacts\ContactsSettingsCatalog;
 use Hilos\Copyright\CopyrightSettingsCatalog;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Analytics\AnalyticsSettingsCatalog;
@@ -143,6 +144,7 @@ final class SettingsCatalog implements CatalogProviderInterface
             VerificationSweepSettingsCatalog::getCatalog(),
             AuthThrottleSettingsCatalog::getCatalog(),
             ChangeLogSettingsCatalog::getCatalog(),
+            ContactsSettingsCatalog::getCatalog(),
             // Chat opts in to accounts without an address (owner, 26.09.2026).
             [PasskeyAddressPolicy::SETTING_KEY => [
                 SettingsCatalogConstants::CATALOG_ENTRY_TYPE => SettingsCatalogConstants::TYPE_BOOLEAN,

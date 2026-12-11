@@ -1,0 +1,29 @@
+{
+    "format": 1,
+    "id": "20261211052049064568_HIL-2488_add_contacts",
+    "parts": [
+        {
+            "unit": "contact_block",
+            "introducesUnit": true,
+            "up": "create_hilos_contact_block.sql",
+            "down": "create_hilos_contact_block_down.sql",
+            "requires": [],
+            "afterStubUpSha256": "f2688858a64ef6bdb3d07c0d09ca289816571c491fa957c52853168f8cf952aa",
+            "afterStubDownSha256": "44e260905f871f23d00ef592342922b36d7d87fb357e6be4e2d752ebaf9af4b3"
+        },
+        {
+            "unit": "contact",
+            "introducesUnit": true,
+            "up": "create_hilos_contact.sql",
+            "down": "create_hilos_contact_down.sql",
+            "requires": [
+                {
+                    "changeId": "20261211052049064568_HIL-2488_add_contacts",
+                    "unit": "contact_block"
+                }
+            ],
+            "afterStubUpSha256": "363a5d9cd9e58ca050589bd088a2577d8d5cb771a73f094df09c73b94d36c65c",
+            "afterStubDownSha256": "a54f08462b8e3328347186277de321f94b8e512c98c6173ebc7c6c2bb8f0a48f"
+        }
+    ]
+}

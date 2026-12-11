@@ -102,9 +102,9 @@ final class AccountErasureParticipantCatalogTest extends TestCase
         }
         $declared = [...$covered, ...array_keys(AccountErasureParticipantCatalog::EXEMPT)];
 
-        self::assertCount(59, $mounted);
+        self::assertCount(61, $mounted);
         self::assertCount(22, $covered);
-        self::assertCount(37, AccountErasureParticipantCatalog::EXEMPT);
+        self::assertCount(39, AccountErasureParticipantCatalog::EXEMPT);
         foreach ($mounted as $key) {
             self::assertSame(1, count(array_keys($declared, $key, true)), "Collection [{$key}] is covered or exempt exactly once");
         }
@@ -219,7 +219,7 @@ final class AccountErasureCatalogDbContext extends HilosDbContext
 /** Every feature that mounts framework collections of its own. */
 abstract class AccountErasureCatalogEveryFeatureHilos extends Hilos
 {
-    protected const array FEATURES = [HilosFeature::CHANGE_LOG, HilosFeature::STATUS];
+    protected const array FEATURES = [HilosFeature::CHANGE_LOG, HilosFeature::STATUS, HilosFeature::CONTACTS];
 }
 
 /** A project with two owners and two exempt collections of its own. */

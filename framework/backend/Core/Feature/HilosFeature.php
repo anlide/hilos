@@ -88,4 +88,7 @@ enum HilosFeature: string
 
     /** Permanent agent components, current Status counts and durable incident history. */
     case STATUS = 'status';
+
+    /** Public contacts directory: contact blocks, contacts, intro line and single library owner. */
+    case CONTACTS = 'contacts';
 }

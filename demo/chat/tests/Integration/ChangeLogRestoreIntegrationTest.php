@@ -312,8 +312,8 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
     /** Rewinds, archives and restores only the disposable pair mounted by the case. */
     private function restoreHistoricalArchive(): void
     {
-        $this->assertSame(183, Migration::getCurrentIndex());
-        $this->assertSame(74, Migration::migrateDown(109));
+        $this->assertSame(185, Migration::getCurrentIndex());
+        $this->assertSame(76, Migration::migrateDown(109));
         Schema::reset();
         // The current bot INSERT trigger writes epoch milliseconds to the pre-152 DATETIME journal.
         TriggerCatalog::replace([], ['hilos_cl_bot_after_insert']);
@@ -363,7 +363,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
                 file_get_contents($unpacked . '/db-1.sql'));
         }
 
-        $this->assertSame(74, Migration::migrateUp());
+        $this->assertSame(76, Migration::migrateUp());
         Database::sql('UPDATE `hilos_user` SET `name` = ? WHERE `id` = ?', ['Written after historical archive', $userId]);
         $archiveDirectory = Hilos::$fs->getDirectory(FsContext::CHANGE_LOG_ARCHIVE);
         $activeFile = ChangeLogBatchFile::fileName(ChangeLogMonth::fromString(self::BATCH_MONTH), 1);
@@ -383,7 +383,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $this->assertCount(1, $runs);
         $this->assertSame($activeContents, FsPath::read($superseded . '/' . $runs[0] . '/' . $activeFile));
 
-        $this->assertSame(183, Migration::getCurrentIndex());
+        $this->assertSame(185, Migration::getCurrentIndex());
         $botCounts = Database::sql('SELECT `message_count` FROM `bot` WHERE `id` IN (?, ?, ?) ORDER BY `id`', $botIds)->rows();
         $this->assertSame([2, 1, 0], array_map('intval', array_column($botCounts, 'message_count')));
         $schema = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
@@ -1091,7 +1091,7 @@ final class ChangeLogRestoreIntegrationTest extends IntegrationTestCase
         $files = JournalTriggerFiles::readAll(JournalTriggerGenerator::plan(), $migrationIndex);
         $live = self::triggerCatalog();
         $names = array_map(static fn (JournalTriggerFile $file): string => $file->name, $files);
-        $this->assertCount(18, $names);
+        $this->assertCount(24, $names);
         $customNames = ['chat_bot_message_count', 'chat_bot_message_count_reset'];
         if ($customTriggerName !== null) {
             $customNames[] = $customTriggerName;

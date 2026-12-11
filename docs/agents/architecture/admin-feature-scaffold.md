@@ -935,18 +935,19 @@ For the section's rules, read [service-keys.md](service-keys.md).
 
 ### contacts — the Contacts section
 
-Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature
-(not in the code yet — HIL-2488). Its full rules live in
-[contacts.md](contacts.md). Activate it in five steps:
+Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
+full rules live in [contacts.md](contacts.md). Steps 1 and 2 are in the code;
+steps 3 to 5 stay with their marked leaves. Activate it in five steps:
 
-1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge the Contacts
-   intro-line settings catalog fragment into `SETTINGS_CATALOG`, and run
-   `db:framework:pull` for the two framework Contacts tables
-   (not in the code yet — HIL-2488).
-2. Register the framework Contacts library agent pair with
-   `AgentPlacement::POLICY` (with no project subclass) and the shared
-   `SettingsLibraryAgent` pair in `Hilos::AGENTS`
-   (not in the code yet — HIL-2488).
+1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
+   `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
+   `db:framework:pull` for the two framework Contacts schema units
+   `contact_block` (`hilos_contact_block`) and `contact` (`hilos_contact`).
+2. Register the framework pair `ContactsLibraryAgent` /
+   `ContactsLibraryAgentDaemon` under `ContactsLibraryAgent::AGENT_TYPE`
+   (`HilosAgentType::HILOS_CONTACTS_LIBRARY`) with `AgentPlacement::POLICY`
+   (and no project subclass) alongside the shared `SettingsLibraryAgent` pair
+   in `Hilos::AGENTS`.
 3. Register the thin public `/contacts` page (`PageAccessLevel::PUBLIC`) on the
    project's index agent in `Hilos::PAGES` and bind its live lists in
    `Hilos::BROWSER_LISTS` and `Hilos::PAGE_LISTS`
@@ -967,8 +968,8 @@ Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature
    (not in the code yet — HIL-2502), and Angular
    (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
-Do not generate against unbuilt class names: each marked leaf supplies its
-concrete contract, and the detailed behavior stays in
+Do not generate against unbuilt class names for steps 3 to 5: each marked leaf
+supplies its concrete contract, and the detailed behavior stays in
 [contacts.md](contacts.md).
 
 ### a future framework feature (roles, …)

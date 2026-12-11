@@ -42,6 +42,8 @@ use Hilos\Database\Entity\Item\ChangeLogField;
 use Hilos\Database\Entity\Item\ChangeLogReceipt;
 use Hilos\Database\Entity\Item\ChangeLogTable;
 use Hilos\Database\Entity\Item\ChangeLogValue;
+use Hilos\Database\Entity\Item\Contact;
+use Hilos\Database\Entity\Item\ContactBlock;
 use Hilos\Database\Migration;
 use Hilos\Database\Settings\Library\SettingsLibraryAgent;
 use Hilos\Database\View\Item\ChangeLogBatch;
@@ -174,6 +176,20 @@ final class ChangeLogArchiveUpgradeIntegrationTest extends IntegrationTestCase
             new BackupRestorer()->restore(self::BACKUP_ID, BackupScope::FULL, RestoreEnvDecision::ALLOW);
 
             self::assertSame(max(Migration::getAvailableMigrations()), Migration::getCurrentIndex());
+            self::assertSame([
+                'hilos_cl_hilos_contact_after_delete',
+                'hilos_cl_hilos_contact_after_insert',
+                'hilos_cl_hilos_contact_after_update',
+                'hilos_cl_hilos_contact_block_after_delete',
+                'hilos_cl_hilos_contact_block_after_insert',
+                'hilos_cl_hilos_contact_block_after_update',
+            ], array_column(Database::sql(
+                'SELECT TRIGGER_NAME FROM INFORMATION_SCHEMA.TRIGGERS'
+                . ' WHERE TRIGGER_SCHEMA = DATABASE() AND EVENT_OBJECT_TABLE IN (?, ?)'
+                . ' ORDER BY TRIGGER_NAME',
+                [ContactBlock::_table, Contact::_table],
+                index: DatabaseConnectionDefaults::PRIMARY_INDEX,
+            )->rows(), 'TRIGGER_NAME'));
             self::assertJournalRows($history);
             self::assertDefaultRetention();
             self::assertSame([], self::batchMonths());

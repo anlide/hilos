@@ -65,7 +65,7 @@ final class JournalTriggerGeneratorIntegrationTest extends IntegrationTestCase
             self::$journalBaseline = self::snapshotJournalIds();
             $originalTriggers = TriggerCatalog::read();
             $files = JournalTriggerGenerator::plan();
-            $this->assertCount(18, $files);
+            $this->assertCount(24, $files);
             $this->assertSame([], JournalTriggerFiles::write($files));
             $storedFiles = JournalTriggerFiles::readAll($files, Migration::getCurrentIndex());
             foreach ($files as $index => $file) {

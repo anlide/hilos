@@ -199,7 +199,7 @@ final class BackupRestorer
                 // FULL admits every input and pins every target before any import can run. Its primary
                 // stream omits the marker block, so even a killed mysql cannot install the archive's marker.
                 $plan = $scope === BackupScope::FULL
-                    ? FullRestorePlanner::prepare(FullRestorePlan::prepare($connections, $workDir))
+                    ? FullRestorePlanner::prepare(FullRestorePlan::prepare($connections, $workDir), $targetCarriesJournal)
                     : null;
                 if ($plan !== null) {
                     $connections = array_map(static fn (PreparedTarget $target): BackupConnectionMeta => $target->connection,

@@ -48,6 +48,8 @@ use Hilos\Database\Actions\Item\AccountOperationActions;
 use Hilos\Database\View\Collection\LegalAcceptances as DbCollectionLegalAcceptances;
 use Hilos\Database\View\Collection\LegalAcceptanceExports as DbCollectionLegalAcceptanceExports;
 use Hilos\Database\View\Collection\AuthBlocks as DbCollectionAuthBlocks;
+use Hilos\Database\View\Collection\ContactBlocks as DbCollectionContactBlocks;
+use Hilos\Database\View\Collection\Contacts as DbCollectionContacts;
 use Hilos\Database\View\Collection\Countries as DbCollectionCountries;
 use Hilos\Database\View\Collection\CountryNames as DbCollectionCountryNames;
 use Hilos\Database\View\Collection\Files as DbCollectionFiles;
@@ -105,6 +107,8 @@ use Hilos\Database\Actions\Collection\AccessLogEntriesActions;
 use Hilos\Database\Actions\Collection\AccountDeletionsActions;
 use Hilos\Database\Actions\Collection\ChangeLogBatchesActions;
 use Hilos\Database\Actions\Collection\ChangeLogReceiptsActions;
+use Hilos\Database\Actions\Collection\ContactBlocksActions;
+use Hilos\Database\Actions\Collection\ContactsActions;
 use Hilos\Database\Actions\Collection\CountriesActions;
 use Hilos\Database\Actions\Collection\CountryNamesActions;
 use Hilos\Database\Actions\Collection\DataExportsActions;
@@ -143,6 +147,8 @@ use Hilos\Database\Actions\Collection\VerifierCircleMembersActions;
 use Hilos\Database\Actions\Item\AccountDeletionActions;
 use Hilos\Database\Actions\Item\ChangeLogBatchActions;
 use Hilos\Database\Actions\Item\ChangeLogReceiptActions;
+use Hilos\Database\Actions\Item\ContactActions;
+use Hilos\Database\Actions\Item\ContactBlockActions;
 use Hilos\Database\Actions\Item\CountryActions;
 use Hilos\Database\Actions\Item\CountryNameActions;
 use Hilos\Database\Actions\Item\I18nReflowActions;
@@ -242,6 +248,8 @@ use Hilos\Database\Exception\InvalidMountedCollectionException;
  * @property-read DbCollectionStatusMaintenancePeriods $statusMaintenancePeriods Durable Status storage, mounted only for STATUS
  * @property-read DbCollectionStatusSilencePeriods $statusSilencePeriods Closed publication gaps, mounted only for STATUS
  * @property-read DbCollectionStatusObservedComponents $statusObservedComponents Observation starts, mounted only for STATUS
+ * @property-read DbCollectionContactBlocks $contactBlocks Contact blocks, mounted only for CONTACTS
+ * @property-read DbCollectionContacts $contacts Contacts belonging to contact blocks, mounted only for CONTACTS
  */
 abstract class HilosDbContext extends DbContext
 {
@@ -340,6 +348,8 @@ abstract class HilosDbContext extends DbContext
     public const string i18nReflow = 'i18nReflow';
     public const string probeValues = 'probeValues';
     public const string moderationRules = 'moderationRules';
+    public const string contactBlocks = 'contactBlocks';
+    public const string contacts = 'contacts';
 
     /**
      * The layer names a refusal of a framework extension calls the three declared classes by;
@@ -802,6 +812,23 @@ abstract class HilosDbContext extends DbContext
                 DbCollectionStatusObservedComponents::class,
                 StatusObservedComponentsActions::class,
                 StatusObservedComponentActions::class,
+            );
+        }
+
+        if (Hilos::hasFeature(HilosFeature::CONTACTS)) {
+            $this->mountFramework(
+                self::contactBlocks,
+                Objects::LAZY_STRATEGY_NONE,
+                DbCollectionContactBlocks::class,
+                ContactBlocksActions::class,
+                ContactBlockActions::class,
+            );
+            $this->mountFramework(
+                self::contacts,
+                Objects::LAZY_STRATEGY_NONE,
+                DbCollectionContacts::class,
+                ContactsActions::class,
+                ContactActions::class,
             );
         }
 

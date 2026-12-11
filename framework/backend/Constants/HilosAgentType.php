@@ -97,6 +97,9 @@ final class HilosAgentType
     /** Cluster library owning administrators' own moderation rules of every kind. */
     public const string HILOS_MODERATION_RULES_LIBRARY = 'hilos_moderation_rules_library';
 
+    /** Cluster library owning the public contact blocks and contacts. */
+    public const string HILOS_CONTACTS_LIBRARY = 'hilos_contacts_library';
+
     /** The cluster's one moderator: asks a model about each check and sends the verdict to the kind's recipient. */
     public const string HILOS_MODERATOR = 'hilos_moderator';
 

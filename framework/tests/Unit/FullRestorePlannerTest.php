@@ -21,11 +21,13 @@ use Hilos\Backup\FullRestore\PreparedTarget;
 use Hilos\Backup\FullRestore\SchemaMetadata;
 use Hilos\Backup\FullRestore\ServerMetadata;
 use Hilos\Backup\FullRestore\StructureDefaults;
-use Hilos\Backup\FullRestore\TableStructure;
 use Hilos\Backup\FullRestore\TableName;
+use Hilos\Backup\FullRestore\TableStructure;
+use Hilos\Backup\FullRestore\TriggerRecreationProof;
 use Hilos\Backup\FullRestorePlanner;
 use Hilos\Backup\FullRestoreSchemaSnapshot;
 use Hilos\Database\ChangeLog\ChangeLogDatabase;
+use Hilos\Database\ChangeLog\JournalTriggerFiles;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\MigrationHistory as DatabaseMigrationHistory;
@@ -33,6 +35,7 @@ use Hilos\Database\MigrationRecord;
 use Hilos\Database\MigrationUpFile;
 use Hilos\Database\MigrationUpTrack;
 use Hilos\Fs\FsPath;
+use Hilos\Tests\Fixtures\TriggerSourceState;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -1608,6 +1611,257 @@ SQL;
         $this->plan([2 => 'CREATE TABLE later(id INT)'], ['later' => 'CREATE TABLE later(id INT)'], applied: [1, 2, 2]);
     }
 
+    /** A verified trigger on a removed primary table is admitted even when its body names that table. */
+    public function testProvenRecreatedTriggerOnPrimaryCleanupTableIsAdmitted(): void
+    {
+        $trigger = [
+            'TRIGGER_SCHEMA' => 'target',
+            'TRIGGER_NAME' => 'hilos_cl_later_after_insert',
+            'EVENT_OBJECT_SCHEMA' => 'target',
+            'EVENT_OBJECT_TABLE' => 'later',
+            'SQL_MODE' => '',
+            ServerMetadata::CREATE_SQL => 'CREATE TRIGGER `hilos_cl_later_after_insert` AFTER INSERT ON `later`'
+                . ' FOR EACH ROW BEGIN INSERT INTO `target-change-log`.`hilos_change_log` (record_key) VALUES (NEW.id); END',
+        ];
+        $proof = TriggerRecreationProof::forPrimary('server', 'target', [
+            'later' => ['hilos_cl_later_after_insert'],
+        ]);
+
+        $cleanup = $this->plan(
+            [2 => 'CREATE TABLE later (id INT PRIMARY KEY)'],
+            ['later' => 'CREATE TABLE later (id INT(11) NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB'],
+            triggers: [$trigger],
+            triggerProof: $proof,
+        );
+
+        $this->assertSame(['later'], array_column($cleanup, 'table'));
+        $this->assertSame([DatabaseConnectionDefaults::PRIMARY_INDEX], array_column($cleanup, 'index'));
+    }
+
+    /**
+     * Triggers on removed tables refuse unless every coordinate matches a proven primary recreation.
+     *
+     * @param array<string, mixed> $trigger Physical trigger metadata row
+     * @param ?TriggerRecreationProof $proof Recreation proof passed to the planner
+     * @param string $expectedMessage Fragment required in the refusal message
+     */
+    #[DataProvider('unprovenTriggerProofs')]
+    public function testUnprovenTriggerOnCleanupTableRefuses(
+        array $trigger,
+        ?TriggerRecreationProof $proof,
+        string $expectedMessage,
+    ): void {
+        try {
+            $this->plan(
+                [2 => 'CREATE TABLE later (id INT PRIMARY KEY)'],
+                ['later' => 'CREATE TABLE later (id INT(11) NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB'],
+                triggers: [$trigger],
+                triggerProof: $proof,
+            );
+            $this->fail('Unproven trigger on a cleanup table must refuse');
+        } catch (RestoreFailedException $failure) {
+            $this->assertFalse($failure->databaseTouched());
+            $this->assertStringContainsString($expectedMessage, $failure->getMessage());
+        }
+    }
+
+    /** @return iterable<string, array{array<string, mixed>, ?TriggerRecreationProof, string}> Unproven trigger coordinate cases */
+    public static function unprovenTriggerProofs(): iterable
+    {
+        $base = [
+            'TRIGGER_SCHEMA' => 'target',
+            'TRIGGER_NAME' => 'hilos_cl_later_after_insert',
+            'EVENT_OBJECT_SCHEMA' => 'target',
+            'EVENT_OBJECT_TABLE' => 'later',
+            'SQL_MODE' => '',
+            ServerMetadata::CREATE_SQL => 'CREATE TRIGGER `hilos_cl_later_after_insert` AFTER INSERT ON `later` FOR EACH ROW SET @seen = 1',
+        ];
+
+        yield 'different trigger name' => [
+            $base,
+            TriggerRecreationProof::forPrimary('server', 'target', ['later' => ['hilos_cl_later_after_update']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'different table' => [
+            $base,
+            TriggerRecreationProof::forPrimary('server', 'target', ['other_table' => ['hilos_cl_later_after_insert']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'different trigger schema' => [
+            array_merge($base, ['TRIGGER_SCHEMA' => 'outside']),
+            TriggerRecreationProof::forPrimary('server', 'target', ['later' => ['hilos_cl_later_after_insert']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'missing trigger schema' => [
+            array_diff_key($base, ['TRIGGER_SCHEMA' => true]),
+            TriggerRecreationProof::forPrimary('server', 'target', ['later' => ['hilos_cl_later_after_insert']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'different database in proof' => [
+            $base,
+            TriggerRecreationProof::forPrimary('server', 'target-change-log', ['later' => ['hilos_cl_later_after_insert']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'different physical server' => [
+            $base,
+            TriggerRecreationProof::forPrimary('other-server', 'target', ['later' => ['hilos_cl_later_after_insert']]),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'no proof' => [
+            $base,
+            null,
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof',
+        ];
+        yield 'refused proof preserves reason' => [
+            $base,
+            TriggerRecreationProof::refused('Triggers without files: manual_note'),
+            'trigger hilos_cl_later_after_insert would be removed without a recreation proof (Triggers without files: manual_note)',
+        ];
+    }
+
+    /** Direct coordinate check requires matching server, trigger schema, table schema, table and trigger name. */
+    public function testTriggerRecreationProofChecksEveryCoordinate(): void
+    {
+        $proof = TriggerRecreationProof::forPrimary('server', 'target', [
+            'later' => ['hilos_cl_later_after_insert' => true],
+        ]);
+
+        $this->assertTrue($proof->proves('server', 'target', 'target', 'later', 'hilos_cl_later_after_insert'));
+        $this->assertFalse($proof->proves('other-server', 'target', 'target', 'later', 'hilos_cl_later_after_insert'));
+        $this->assertFalse($proof->proves('server', 'target-change-log', 'target', 'later', 'hilos_cl_later_after_insert'));
+        $this->assertFalse($proof->proves('server', 'target', 'target-change-log', 'later', 'hilos_cl_later_after_insert'));
+        $this->assertFalse($proof->proves('server', 'target', 'target', 'other', 'hilos_cl_later_after_insert'));
+        $this->assertFalse($proof->proves('server', 'target', 'target', 'later', 'manual_note'));
+        $this->assertFalse(TriggerRecreationProof::none()->proves('server', 'target', 'target', 'later', 'hilos_cl_later_after_insert'));
+    }
+
+    /** A trigger on another preserved table referencing a cleanup table still refuses even when proved for recreation. */
+    public function testTriggerOnPreservedTableReferencingCleanupTableRefuses(): void
+    {
+        $trigger = [
+            'TRIGGER_SCHEMA' => 'target',
+            'TRIGGER_NAME' => 'hilos_cl_preserved_after_insert',
+            'EVENT_OBJECT_SCHEMA' => 'target',
+            'EVENT_OBJECT_TABLE' => 'preserved',
+            'SQL_MODE' => '',
+            ServerMetadata::CREATE_SQL => 'CREATE TRIGGER `hilos_cl_preserved_after_insert` AFTER INSERT ON `preserved`'
+                . ' FOR EACH ROW BEGIN UPDATE `later` SET id = id; END',
+        ];
+        $proof = TriggerRecreationProof::forPrimary('server', 'target', [
+            'preserved' => ['hilos_cl_preserved_after_insert'],
+            'later' => ['hilos_cl_later_after_insert'],
+        ]);
+
+        $this->expectException(RestoreFailedException::class);
+        $this->expectExceptionMessage('hilos_cl_preserved_after_insert');
+        $this->plan(
+            [2 => 'CREATE TABLE later (id INT PRIMARY KEY)'],
+            [
+                'preserved' => 'CREATE TABLE preserved (id INT PRIMARY KEY)',
+                'later' => 'CREATE TABLE later (id INT(11) NOT NULL, PRIMARY KEY(id)) ENGINE=InnoDB',
+            ],
+            archive: ['preserved' => 'CREATE TABLE preserved (id INT PRIMARY KEY)'],
+            triggers: [$trigger],
+            triggerProof: $proof,
+        );
+    }
+
+    /** Trigger source recheck detects file edits, additions, removals, path changes and journal deconfiguration. */
+    public function testTriggerRecreationProofAssertUnchangedDetectsDrift(): void
+    {
+        TriggerRecreationProof::none()->assertUnchanged();
+        TriggerRecreationProof::refused('missing path')->assertUnchanged();
+
+        $triggerSource = new TriggerSourceState();
+        $triggerDir = $this->root . '/triggers';
+        $otherDir = $this->root . '/other-triggers';
+        FsPath::ensureDirectory($triggerDir, 0700);
+        FsPath::ensureDirectory($otherDir, 0700);
+        $serviceFile = $triggerDir . '/hilos_cl_later_after_insert.sql';
+        $originalContent = "-- valid from migration #2\n"
+            . "CREATE TRIGGER `hilos_cl_later_after_insert` AFTER INSERT ON `later` FOR EACH ROW SET @seen = 1;\n";
+
+        try {
+            Database::configure(DatabaseConnectionDefaults::PRIMARY_INDEX, 'unused', 'unused', '', 'target');
+            Database::configure(ChangeLogDatabase::CONNECTION_INDEX, 'unused', 'unused', '', 'target-change-log');
+            JournalTriggerFiles::setPath($triggerDir);
+            FsPath::write($serviceFile, $originalContent);
+
+            $proof = TriggerRecreationProof::forPrimary(
+                'server',
+                'target',
+                ['later' => ['hilos_cl_later_after_insert']],
+                $triggerDir,
+            );
+            $proof->assertUnchanged();
+
+            FsPath::write($serviceFile, $originalContent . "-- edited\n");
+            $this->assertTriggerProofChanged($proof);
+            FsPath::write($serviceFile, $originalContent);
+            $proof->assertUnchanged();
+
+            $addedFile = $triggerDir . '/custom_extra.sql';
+            FsPath::write($addedFile, "-- valid from migration #2\n");
+            $this->assertTriggerProofChanged($proof);
+            FsPath::delete($addedFile);
+            $proof->assertUnchanged();
+
+            $upperFile = $triggerDir . '/EXTRA.SQL';
+            FsPath::write($upperFile, "-- valid from migration #2\n");
+            $this->assertTriggerProofChanged($proof);
+            FsPath::delete($upperFile);
+            $proof->assertUnchanged();
+
+            FsPath::delete($serviceFile);
+            $this->assertTriggerProofChanged($proof);
+            FsPath::write($serviceFile, $originalContent);
+            $proof->assertUnchanged();
+
+            JournalTriggerFiles::setPath($otherDir);
+            $this->assertTriggerProofChanged($proof);
+            JournalTriggerFiles::setPath('');
+            $this->assertTriggerProofChanged($proof);
+            JournalTriggerFiles::setPath($triggerDir);
+            $proof->assertUnchanged();
+
+            $configs = new ReflectionProperty(Database::class, 'configurations');
+            $savedConfigs = $configs->getValue();
+            $withoutJournal = $savedConfigs;
+            unset($withoutJournal[ChangeLogDatabase::CONNECTION_INDEX]);
+            $configs->setValue(null, $withoutJournal);
+            $this->assertTriggerProofChanged($proof);
+            $configs->setValue(null, $savedConfigs);
+            $proof->assertUnchanged();
+
+            Database::configure(DatabaseConnectionDefaults::PRIMARY_INDEX, 'unused', 'unused', '', 'renamed');
+            $this->assertTriggerProofChanged($proof);
+        } finally {
+            foreach ([$triggerDir, $otherDir] as $dir) {
+                if (is_dir($dir)) {
+                    foreach (FsPath::entries($dir) as $entry) {
+                        FsPath::delete($dir . '/' . $entry);
+                    }
+                    FsPath::removeDirectory($dir);
+                }
+            }
+            $triggerSource->restore();
+        }
+    }
+
+    /**
+     * @param TriggerRecreationProof $proof Snapshot expected to refuse after a source or configuration change
+     */
+    private function assertTriggerProofChanged(TriggerRecreationProof $proof): void
+    {
+        try {
+            $proof->assertUnchanged();
+            $this->fail('Changed trigger source or journal binding must refuse');
+        } catch (RestoreFailedException $failure) {
+            $this->assertFalse($failure->databaseTouched());
+            $this->assertSame('The journal trigger sources changed after full restore preparation', $failure->getMessage());
+        }
+    }
+
     /**
      * @param array<int, string> $sql Migration source text split by the shared execution-unit reader
      * @param array<string, string> $live Realistic SHOW CREATE definitions
@@ -1629,6 +1883,7 @@ SQL;
      * @param bool $mariaDbJsonAlias Explicit destination evidence for alias-specific cases only
      * @param list<array<string, mixed>> $columns Schema-local physical column snapshot
      * @param ?string $checkConstraintChecks Source session's reported check_constraint_checks; null is a server without the variable
+     * @param ?TriggerRecreationProof $triggerProof Optional proof of triggers recreated on primary tables after restore
      * @return array Proven cleanup
      */
     private function plan(
@@ -1652,6 +1907,7 @@ SQL;
         bool $mariaDbJsonAlias = false,
         array $columns = [],
         ?string $checkConstraintChecks = null,
+        ?TriggerRecreationProof $triggerProof = null,
     ): array {
         $index = DatabaseConnectionDefaults::PRIMARY_INDEX;
         Database::configure($index, 'unused', 'unused', '', 'target');
@@ -1700,7 +1956,7 @@ SQL;
             $caseMode === null ? [] : [['lower_case_table_names' => $caseMode]], $columns, [], $defaults,
             completeTriggerVisibility: $triggerVisible ?? $visible, triggers: $triggers, checkConstraintChecks: $checkConstraintChecks)],
             ['server' => new ServerMetadata($visible, [], $foreignKeys, $views, $triggers, $routines, [], $functions)]);
-        return FullRestorePlanner::prove($evidence, $track, $snapshot);
+        return FullRestorePlanner::prove($evidence, $track, $snapshot, $triggerProof);
     }
 
     /**

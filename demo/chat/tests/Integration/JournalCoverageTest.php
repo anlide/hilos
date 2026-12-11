@@ -28,6 +28,8 @@ use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Database\Database;
 use Hilos\Database\DatabaseConnectionDefaults;
 use Hilos\Database\Context\HilosDbContext;
+use Hilos\Database\Entity\Item\Contact;
+use Hilos\Database\Entity\Item\ContactBlock;
 use Hilos\Database\Entity\Item\Entity;
 use Hilos\Database\Entity\Item\Identity;
 use Hilos\Database\Entity\Item\ModerationRule;
@@ -74,7 +76,7 @@ final class JournalCoverageTest extends IntegrationTestCase
         });
     }
 
-    public function testExactlySixConfigurationTablesPassOnTheLiveSchema(): void
+    public function testExactlyEightConfigurationTablesPassOnTheLiveSchema(): void
     {
         $schemas = LiveSchemaReader::read(DatabaseConnectionDefaults::PRIMARY_INDEX);
         $pii = PiiRegistry::collect();
@@ -83,18 +85,20 @@ final class JournalCoverageTest extends IntegrationTestCase
         $names = array_map(static fn(string $entity): string => $entity::_table, array_values($mounted));
         sort($names, SORT_STRING);
         $this->assertSame([
-            'bot', 'hilos_identity', 'hilos_moderation_rule', 'hilos_second_factor', 'hilos_setting', 'hilos_user',
+            'bot', 'hilos_contact', 'hilos_contact_block', 'hilos_identity', 'hilos_moderation_rule',
+            'hilos_second_factor', 'hilos_setting', 'hilos_user',
         ], $names);
         $this->assertNotContains('event', $names);
         $this->assertNotContains('event_message', $names);
         foreach ([
-            User::class, Identity::class, SecondFactor::class, Setting::class, ModerationRule::class, Bot::class,
+            User::class, Identity::class, SecondFactor::class, Setting::class,
+            ModerationRule::class, ContactBlock::class, Contact::class, Bot::class,
         ] as $entityClass) {
             $this->assertContains($entityClass, $mounted);
             $this->assertArrayHasKey($entityClass::_table, $schemas);
             $placements = JournalColumnPolicy::forTable($entityClass, $schemas[$entityClass::_table], $pii);
             $this->assertCount(count($schemas[$entityClass::_table]->columns), $placements);
-            if (in_array($entityClass, [ModerationRule::class, Bot::class], true)) {
+            if (in_array($entityClass, [ModerationRule::class, ContactBlock::class, Contact::class, Bot::class], true)) {
                 foreach ($placements as $column => $placement) {
                     $this->assertSame($column === $entityClass::_primary
                         ? JournalColumnMode::RECORD_KEY : JournalColumnMode::VALUE, $placement->mode);

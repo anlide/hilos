@@ -6,6 +6,8 @@ namespace Hilos\Core\Feature;
 
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Config\AgentPlacement;
@@ -136,6 +138,7 @@ final class FeatureActivationValidator
         $this->validateModerationPage($declared, $pages, $tables, $browserTables, $pageTables, $errors);
         $this->validateModeration($hilosClass, $declared, $agents, $errors);
         $this->validateStatus($hilosClass, $declared, $agents, $errors);
+        $this->validateContacts($declared, $agents, $errors);
 
         if ($errors !== []) {
             throw IncompleteFeatureActivationException::forErrors($hilosClass, $errors);
@@ -709,6 +712,31 @@ final class FeatureActivationValidator
             || AgentRegistry::idleTimeout($entry) !== null
             || (is_array($entry) && array_key_exists(AgentRegistryKey::IDLE_TIMEOUT, $entry))) {
             $errors[] = 'HilosFeature::STATUS requires CLUSTER / POLICY, a non-indexed permanent owner without IDLE_TIMEOUT';
+        }
+    }
+
+    /**
+     * @param list<HilosFeature> $declared Enabled features
+     * @param array $agents Project agent registry
+     * @param list<string> $errors Accumulated activation refusals
+     */
+    private function validateContacts(array $declared, array $agents, array &$errors): void
+    {
+        if (!in_array(HilosFeature::CONTACTS, $declared, true)) {
+            return;
+        }
+        $entry = $agents[HilosAgentType::HILOS_CONTACTS_LIBRARY] ?? null;
+        $worker = AgentRegistry::workerClass($entry);
+        $daemon = AgentRegistry::daemonClass($entry);
+        if ($worker !== ContactsLibraryAgent::class || $daemon !== ContactsLibraryAgentDaemon::class) {
+            $errors[] = 'HilosFeature::CONTACTS requires the ContactsLibraryAgent / ContactsLibraryAgentDaemon pair';
+        }
+        if (AgentRegistry::scope($entry) !== AgentScope::CLUSTER
+            || AgentRegistry::placement($entry) !== AgentPlacement::POLICY
+            || AgentRegistry::requiresIndex($entry)
+            || AgentRegistry::idleTimeout($entry) !== null
+            || (is_array($entry) && array_key_exists(AgentRegistryKey::IDLE_TIMEOUT, $entry))) {
+            $errors[] = 'HilosFeature::CONTACTS requires CLUSTER / POLICY, a non-indexed permanent owner without IDLE_TIMEOUT';
         }
     }
 

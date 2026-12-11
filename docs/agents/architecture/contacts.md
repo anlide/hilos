@@ -16,8 +16,12 @@ leaves and must not be invented ahead of their interviews.
 
 Contacts is a Mode-1 framework-owned feature ([admin-features.md](admin-features.md))
 enabled by declaring `HilosFeature::CONTACTS` in `Hilos::FEATURES`
-([../app-topology.md](../app-topology.md#feature-declaration))
-(not in the code yet — HIL-2488). It exposes two surfaces:
+([../app-topology.md](../app-topology.md#feature-declaration)). `ContactsFeature`
+and `FeatureActivationValidator::validateContacts()` enforce its requirements:
+`HilosFeature::SETTINGS`, `HilosAgentType::HILOS_CONTACTS_LIBRARY`
+(`ContactsLibraryAgent` / `ContactsLibraryAgentDaemon`), the shared
+`HilosAgentType::HILOS_SETTINGS_LIBRARY`, `ContactsSettingsCatalog`, and both
+tables (`hilos_contact_block` and `hilos_contact`). It exposes two surfaces:
 
 - **The public `/contacts` page** (`PageAccessLevel::PUBLIC`), served as an
   ordinary WebSocket-connected page backed by live framework lists rather than
@@ -41,24 +45,31 @@ neither a feedback form nor multilingual labels.
 
 ## Blocks, Contacts And The Intro Line
 
-- **Contact block:** Stores a required non-empty heading (an empty value after
-  trimming is refused with the server's refusal words), an optional text line,
-  and its display position on the page (not in the code yet — HIL-2488). Block
-  creation and block editing enforce the non-empty heading rule and display the
-  server's refusal words inside the open dialog
+- **Contact block:** Stored in `hilos_contact_block` (`ContactBlock`), keeping a
+  required non-empty single-line heading (`title`, up to 255 characters; an
+  empty value after trimming is refused with `ValidationException`), an optional
+  single-line text line (`description`, nullable, up to 500 characters), and its
+  display position on the page (`position`, `>= 1`). Block creation and block
+  editing enforce the non-empty heading rule and display the server's refusal
+  words inside the open dialog
   (not in the code yet — HIL-2492) (not in the code yet — HIL-2493).
-- **Contact:** Stores a contact type from the framework's closed list, an
-  optional label (the column permits an empty value), the contact value, its
-  owning block, its display position among siblings inside that block, and a
-  visibility flag ("shown" or "hidden") (not in the code yet — HIL-2488). When
-  a label is set, a guest on `/contacts` sees the type icon and the label as
+- **Contact:** Stored in `hilos_contact` (`Contact`), keeping a contact type
+  from `Hilos\Contacts\ContactType` (`type`), an optional single-line label
+  (`label`, nullable, up to 255 characters), the normalized contact value
+  (`value`), its owning block (`block_id`, `fk_contact_block` `ON DELETE RESTRICT`
+  to `hilos_contact_block`), its display position among siblings inside that
+  block (`position`, `>= 1`), and a visibility flag (`visible`: shown or hidden).
+  When a label is set, a guest on `/contacts` sees the type icon and the label as
   the link; when the label is empty, the contact value itself is rendered as
   the link alongside the icon (not in the code yet — HIL-2490). Contact
   creation and contact editing both allow an empty label under that rule
   (not in the code yet — HIL-2495) (not in the code yet — HIL-2496).
 - **Intro line:** A single section-level string with no table of its own,
-  stored under a setting key from the settings catalog fragment contributed by
-  `HilosFeature::CONTACTS` (not in the code yet — HIL-2488). Write it through
+  stored under `ContactsSettingsCatalog::INTRO_LINE_KEY` (`contacts.intro_line`,
+  default `''`, `CATALOG_ENTRY_ADMIN_VIEW_VISIBLE => true`) in the settings
+  catalog fragment `ContactsSettingsCatalog::getCatalog()` and validated by
+  `ContactsIntroLineRule` (single-line UTF-8 string up to 500 characters
+  without `\r`/`\n` or other control characters). Write it through
   `SettingsLibraryAgent` from the intro-line modal on `/hilos/contacts`
   (not in the code yet — HIL-2500). When the setting is empty, render no intro
   line on `/contacts` (not in the code yet — HIL-2490)
@@ -66,39 +77,55 @@ neither a feedback form nor multilingual labels.
 
 ## Contact Types
 
-The contact-type list is closed and owned by the framework; a project does not
-define contact types of its own (not in the code yet — HIL-2488). Six types
-ship from birth: `email`, `phone`, `website` (accepts any `https` URL under a
-generic website icon), `Telegram`, `LinkedIn` and `GitHub`
-(not in the code yet — HIL-2488).
+The contact-type list is closed in `Hilos\Contacts\ContactType` (resolved via
+`ContactType::fromKey()`, labeled via `label()`); a project does not define
+contact types of its own. Six types ship from birth: `email`, `phone`, `website`
+(accepts any `https` URL under a generic website icon), `telegram` (`Telegram`),
+`linkedin` (`LinkedIn`) and `github` (`GitHub`).
 
-Each contact type owns three responsibilities:
+Each `ContactType` case owns three responsibilities:
 
-1. **Decorative icon:** Supplies a `bootstrap-icons` icon that is purely
-   decorative and carries no accessible name of its own; the accessible name
-   belongs to the link (not in the code yet — HIL-2488)
+1. **Decorative icon:** `ContactType::icon()` supplies its `bootstrap-icons`
+   class (`bi-envelope`, `bi-telephone`, `bi-globe`, `bi-telegram`,
+   `bi-linkedin`, `bi-github`). Render the icon as purely decorative with no
+   accessible name of its own so the accessible name belongs to the link
    (not in the code yet — HIL-2490).
-2. **Server-side `href` assembly:** Assembles the target `href` (`mailto:`,
-   `tel:`, `https://...`) on the server from the contact type and value so an
-   arbitrary or foreign URI scheme never passes through the value
-   (not in the code yet — HIL-2488).
-3. **Server-side value validation:** Validates the value on the server against
-   the rules of its type (not in the code yet — HIL-2488) and returns server
-   refusal words shown inside the open add or edit modal
+2. **Server-side `href` assembly:** `ContactType::buildHref()` re-validates the
+   value and assembles the target `href` (`mailto:`, `tel:`, `https://...`) on
+   the server from the contact type and value so an arbitrary or foreign URI
+   scheme never passes through the value.
+3. **Server-side value validation:** `ContactType::normalizeValue()` validates
+   and normalizes the value on the server against the rules of its type,
+   throwing `ValidationException` with server refusal words; the admin surface
+   returns those refusal words to show inside the open add or edit modal
    (not in the code yet — HIL-2495) (not in the code yet — HIL-2496).
 
 ## Storage, Single Writer, Journal And Classification
 
-Two `hilos_`-prefixed framework tables — blocks and contacts
-([../code-style/table-names.md](../code-style/table-names.md)) — enter a
-project through `HilosFeature::CONTACTS` requirements and `db:framework:pull`
-(not in the code yet — HIL-2488).
+Two `hilos_`-prefixed framework tables
+([../code-style/table-names.md](../code-style/table-names.md)) enter a project
+through `HilosFeature::CONTACTS` requirements and `db:framework:pull`:
 
-One monopolistic framework Contacts library agent (`SCOPE = CLUSTER`,
-`PLACEMENT = POLICY`) is the sole writer of both tables, holding the full
-`OWNS_DB` claim (`create`, `update`, `delete`) under
-[entity-libraries.md](entity-libraries.md) and [truth-source.md](truth-source.md)
-(not in the code yet — HIL-2488).
+- `hilos_contact_block` (schema unit `contact_block`, migration stubs
+  `create_hilos_contact_block.sql` / `create_hilos_contact_block_down.sql`),
+  mounted conditionally under `HilosFeature::CONTACTS` as
+  `HilosDbContext::contactBlocks` (`ContactBlock` / `ContactBlocks`,
+  `Objects::LAZY_STRATEGY_NONE`, outside `processWideReadCollections()`);
+- `hilos_contact` (schema unit `contact`, depending on `contact_block`, with
+  `ON DELETE RESTRICT` on `fk_contact_block`, migration stubs
+  `create_hilos_contact.sql` / `create_hilos_contact_down.sql`), mounted
+  conditionally under `HilosFeature::CONTACTS` as `HilosDbContext::contacts`
+  (`Contact` / `Contacts`, `Objects::LAZY_STRATEGY_NONE`, outside
+  `processWideReadCollections()`).
+
+One monopolistic framework library pair — `ContactsLibraryAgent` /
+`ContactsLibraryAgentDaemon` (`HilosAgentType::HILOS_CONTACTS_LIBRARY`, value
+`'hilos_contacts_library'`, `AgentScope::CLUSTER`, `AgentPlacement::POLICY`,
+non-indexed, permanent without `IDLE_TIMEOUT`, with no project subclass and
+`MAX_IDLE_SLEEP_SECONDS = 600`) — is the sole writer of both tables, holding the
+full `OWNS_DB` claim (`TruthSourceOperation::ALL` on `HilosDbContext::contactBlocks`
+and `HilosDbContext::contacts`) under [entity-libraries.md](entity-libraries.md)
+and [truth-source.md](truth-source.md).
 
 The `/hilos/contacts` page (`AbstractHilosPage`, `PageAccessLevel::ADMIN`)
 keeps browser action names on the page, checks permissions, and forwards block
@@ -114,17 +141,20 @@ and delete (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
 intro-line editing (not in the code yet — HIL-2500). Neither the page nor
 ordinary demo migration seeds write either table directly.
 
-Both tables are journaled from birth (`Entity::_journaled = true`,
+Both entities (`ContactBlock` and `Contact`) are journaled from birth
+(`_journaled = true`, `_journalSecrets = []`, `_journalNoise = []`,
 [change-log.md](change-log.md#what-an-entity-declares)): projects with
 `HilosFeature::CHANGE_LOG` generate service triggers and expose edits in the
 shared Change Log section, and Contacts carries no change-history screen or
-"who changed it" attribution of its own (not in the code yet — HIL-2488).
+"who changed it" attribution of its own.
 
 Both tables hold public contacts of the installation itself rather than
-personal data of application users: declare `_pii = []` with every live column
-in `_piiNotPersonal` ([backup-anonymization.md](backup-anonymization.md)), and
-declare both collections as `AccountErasureExemption::NotPersonal` in
-`AccountErasureParticipantCatalog` (not in the code yet — HIL-2488).
+personal data of application users: both entities declare `_pii = []` and
+`_piiNotPersonal = self::_columns`
+([backup-anonymization.md](backup-anonymization.md)), and both collections
+(`HilosDbContext::contactBlocks` and `HilosDbContext::contacts`) sit in
+`AccountErasureParticipantCatalog::EXEMPT` as
+`AccountErasureExemption::NotPersonal`.
 
 ## Public Delivery (/contacts) And What A Guest Receives
 
@@ -174,9 +204,11 @@ The section provides nine actions:
    places the new block last (not in the code yet — HIL-2492).
 2. **Edit block:** Modal editing the block with three-way `rowEditSession`
    merge (not in the code yet — HIL-2493).
-3. **Delete block:** Confirmation modal naming the block and the count of its
-   contacts; deletes the block together with all of its contacts
-   (not in the code yet — HIL-2488) (not in the code yet — HIL-2494).
+3. **Delete block:** `ContactBlockActions::delete()` removes all contacts in
+   the block and then the block itself inside a transaction (`fk_contact_block`
+   uses `ON DELETE RESTRICT`). The `/hilos/contacts` action opens a confirmation
+   modal naming the block and the count of its contacts and forwards deletion to
+   the library (not in the code yet — HIL-2494).
 4. **Add contact:** Modal taking the type, optional label, value and owning
    block; places the contact last in that block in the shown state
    (not in the code yet — HIL-2495).
@@ -211,11 +243,12 @@ intro-line writes (not in the code yet — HIL-2500).
 
 Activate Contacts as a Mode-1 feature following the step-by-step recipe in
 [admin-feature-scaffold.md](admin-feature-scaffold.md#contacts--the-contacts-section):
-declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge the Contacts
-settings catalog fragment into `SETTINGS_CATALOG`, pull the two migrations via
-`db:framework:pull`, and register the Contacts library agent pair
-(`PLACEMENT = POLICY`) alongside the shared `SettingsLibraryAgent` pair in
-`Hilos::AGENTS` (not in the code yet — HIL-2488); register thin `/contacts`
+declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
+`ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, pull the
+`contact_block` and `contact` migrations via `db:framework:pull`, and register
+`ContactsLibraryAgent` / `ContactsLibraryAgentDaemon` under
+`ContactsLibraryAgent::AGENT_TYPE` (`AgentPlacement::POLICY`) alongside the
+shared `SettingsLibraryAgent` pair in `Hilos::AGENTS`; register thin `/contacts`
 (`PUBLIC`) and `/hilos/contacts` (`ADMIN`) pages on the project's index agent
 in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
 `Hilos::PAGE_LISTS`, and mount the SDK views for Vue
@@ -247,8 +280,11 @@ and a shared fixture that cleans up only the rows it created
 (not in the code yet — HIL-2489); distributing end-to-end scenarios across the
 carrier demos of the three view layers belongs to HIL-2506.
 
-All twelve ordinary demos activate `HilosFeature::CONTACTS` and start empty
-without contact seeds (not in the code yet — HIL-2488)
+`demo/chat` activates `HilosFeature::CONTACTS` and starts empty without contact
+seeds (migrations `184_framework_install_contact_block.sql` and
+`185_framework_install_contact.sql`, plus the six Change Log service triggers);
+all twelve ordinary demos activate `HilosFeature::CONTACTS` and start empty
+without contact seeds
 (not in the code yet — HIL-2490) (not in the code yet — HIL-2491)
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2503).
 `demo/hilos-website` activates `HilosFeature::CONTACTS`, mounts `/contacts` (in

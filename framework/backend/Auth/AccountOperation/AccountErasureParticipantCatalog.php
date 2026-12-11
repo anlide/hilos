@@ -76,6 +76,9 @@ final class AccountErasureParticipantCatalog
         HilosDbContext::statusSilencePeriods => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusObservedComponents => AccountErasureExemption::NotPersonal,
         HilosDbContext::statusSubscribers => AccountErasureExemption::OutsideAccount,
+        // Mounted only under CONTACTS; public installation contacts carry no personal user data.
+        HilosDbContext::contactBlocks => AccountErasureExemption::NotPersonal,
+        HilosDbContext::contacts => AccountErasureExemption::NotPersonal,
     ];
 
     /**

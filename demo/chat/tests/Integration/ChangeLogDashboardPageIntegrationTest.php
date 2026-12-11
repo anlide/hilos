@@ -124,7 +124,8 @@ final class ChangeLogDashboardPageIntegrationTest extends IntegrationTestCase
 
         $before = $this->overview('change-log-admin');
         self::assertSame([
-            'bot', 'hilos_identity', 'hilos_moderation_rule', 'hilos_second_factor', 'hilos_setting', 'hilos_user',
+            'bot', 'hilos_contact', 'hilos_contact_block', 'hilos_identity', 'hilos_moderation_rule',
+            'hilos_second_factor', 'hilos_setting', 'hilos_user',
         ], $before['journaledTables']);
         self::assertGreaterThanOrEqual(count($before['journaledTables']), $before['liveTables']);
         self::assertIsInt($before['journalEntries']);

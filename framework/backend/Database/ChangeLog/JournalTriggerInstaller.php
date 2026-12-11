@@ -111,6 +111,41 @@ final class JournalTriggerInstaller
     }
 
     /**
+     * Verifies the primary trigger catalog against the source files without applying DDL.
+     *
+     * @internal
+     * @return array<string, list<string>> Active verified triggers keyed by primary table name
+     * @throws DatabaseException When preflight, catalog reading, verification or connection restoration fails
+     */
+    public static function verifiedActivePrimaryTriggers(): array
+    {
+        $originalIndex = Database::getCurrentIndex();
+        try {
+            Database::useConnection(DatabaseConnectionDefaults::PRIMARY_INDEX);
+            [$files, $database, $session] = self::preflight(readOnly: true);
+            $live = self::verifyCatalog($files, $database, $session);
+
+            $triggers = [];
+            foreach ($files as $name => $file) {
+                if ($file->tombstone) {
+                    continue;
+                }
+                $table = (string)$live[$name]['EVENT_OBJECT_TABLE'];
+                $triggers[$table][] = $name;
+            }
+            ksort($triggers);
+            foreach ($triggers as &$names) {
+                sort($names);
+            }
+            unset($names);
+
+            return $triggers;
+        } finally {
+            Database::useConnection($originalIndex);
+        }
+    }
+
+    /**
      * @return bool Whether the primary catalog contains a trigger outside the service naming convention
      * @throws DatabaseException When the primary catalog cannot be read
      */

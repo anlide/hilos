@@ -237,6 +237,8 @@ use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
 use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupAgentDaemon;
 use Hilos\Constants\HilosPageRouteParams;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -413,6 +415,7 @@ final class Hilos extends HilosFacade
         HilosFeature::MODERATION,
         HilosFeature::ANALYTICS,
         HilosFeature::CHANGE_LOG,
+        HilosFeature::CONTACTS,
     ];
 
     /** A file attached to a message - the chat's one kind of upload (HIL-144). */
@@ -621,6 +624,11 @@ final class Hilos extends HilosFacade
         ModerationRulesLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => ModerationRulesLibraryAgent::class,
             AgentRegistryKey::DAEMON => ModerationRulesLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         ModerationAgent::AGENT_TYPE => [
