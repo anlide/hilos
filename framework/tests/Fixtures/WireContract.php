@@ -42,15 +42,21 @@ use stdClass;
  * a sample may leave open, because the sending side mints them anew every run. The value at the
  * pointer stays a real example: the receiving side is fed it. Sending side checks only that the key is
  * there and holds the same JSON type as the example. The pointer must resolve inside `frame` and land
- * on a string, number or boolean; an object, an array or null is refused.
+ * on a string, number or boolean; an object, an array or null is refused. `"any": null` is refused as
+ * not an object, not read as a case without `any`. Nor may a pointer mark a field the contract is told
+ * apart by — the fields Address names for the kind and the sending side: `type` of a frame file, `type`
+ * and `action` of a request, `type` and `data.action` of an answer, `type` and `data.page` of a page
+ * answer. There the sample holds the exact value, or the file name would prove nothing about the frame;
+ * the reader keeps these fields in one table, and matches the file name against the same table.
  *
  * Refusals, each naming the file and, where there is one, the case: the address is not
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not JSON
  * or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or empty; a case
  * name off the pattern; a case that is not an object; a case key other than `from`, `frame`, `any`;
  * `from` other than the two sides; `frame` not an object or without a non-empty string `type`; `any`
- * not an object, a pointer that does not resolve in `frame`, a pointed value that is not a scalar, a
- * kind other than the two; the file name not matching the wire as described under Address.
+ * not an object (null too), a pointer at a field the contract is told apart by, a pointer that does not
+ * resolve in `frame`, a pointed value that is not a scalar, a kind other than the two; the file name not
+ * matching the wire as described under Address.
  *
  * Proof. {@see prove()} takes one proof per case name and refuses a set of names that differs from the
  * file's, naming the cases without a proof and the proofs without a case. A proof of the sending side
@@ -100,6 +106,66 @@ final class WireContract
 
     /** A JSON Pointer token reading an array item. */
     private const string ITEM_INDEX = '/^(0|[1-9][0-9]*)$/';
+
+    /** Key of a {@see self::TOLD_APART_BY} row: the JSON Pointers inside the frame, with the values allowed at each. */
+    private const string POINTERS = 'pointers';
+
+    /** Key of a {@see self::TOLD_APART_BY} row: the refusal of a case that holds another value or none. */
+    private const string REFUSAL = 'refusal';
+
+    /** Stands in a {@see self::TOLD_APART_BY} value or refusal for the name from the address. */
+    private const string FILE_NAME = '<name>';
+
+    /** Stands in a {@see self::TOLD_APART_BY} refusal for the frame type of the case. */
+    private const string FRAME_TYPE = '<type>';
+
+    /**
+     * What a contract is told apart by, one row per kind and sending side: the JSON Pointers inside the
+     * frame with the values allowed at each, and the refusal of a case that holds another value or none.
+     * A side without pointers never sends that kind. The file name is matched against this table, and
+     * `any` may not mark a pointer of its row — a new kind adds its row here and nowhere else.
+     */
+    private const array TOLD_APART_BY = [
+        self::KIND_FRAME => [
+            WireContractSide::Browser->value => [
+                self::POINTERS => ['/' . SignalPayloadConstants::FIELD_TYPE => [self::FILE_NAME]],
+                self::REFUSAL => 'frame type "<type>" is not the file name "<name>"',
+            ],
+            WireContractSide::Server->value => [
+                self::POINTERS => ['/' . SignalPayloadConstants::FIELD_TYPE => [self::FILE_NAME]],
+                self::REFUSAL => 'frame type "<type>" is not the file name "<name>"',
+            ],
+        ],
+        self::KIND_ACTION => [
+            WireContractSide::Browser->value => [
+                self::POINTERS => [
+                    '/' . SignalPayloadConstants::FIELD_TYPE => [SignalTypeConstants::ACTION],
+                    '/' . SignalPayloadConstants::FIELD_ACTION => [self::FILE_NAME],
+                ],
+                self::REFUSAL => 'a browser case of this file is not {"type": "action", "action": "<name>"}',
+            ],
+            WireContractSide::Server->value => [
+                self::POINTERS => [
+                    '/' . SignalPayloadConstants::FIELD_TYPE => [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR],
+                    '/' . SignalPayloadConstants::FIELD_DATA . '/' . SignalPayloadConstants::FIELD_ACTION => [self::FILE_NAME],
+                ],
+                self::REFUSAL => 'a server case of this file is not action_success or action_error with data.action "<name>"',
+            ],
+        ],
+        self::KIND_PAGE => [
+            WireContractSide::Browser->value => [
+                self::POINTERS => [],
+                self::REFUSAL => 'the case is not a server page_response with data.page "<name>"',
+            ],
+            WireContractSide::Server->value => [
+                self::POINTERS => [
+                    '/' . SignalPayloadConstants::FIELD_TYPE => [SignalTypeConstants::PAGE_RESPONSE],
+                    '/' . SignalPayloadConstants::FIELD_DATA . '/' . SignalPayloadConstants::FIELD_PAGE => [self::FILE_NAME],
+                ],
+                self::REFUSAL => 'the case is not a server page_response with data.page "<name>"',
+            ],
+        ],
+    ];
 
     /**
      * @param string $file Sample file the cases were read from
@@ -214,8 +280,14 @@ final class WireContract
         if (!is_string($type) || $type === '') {
             self::refuse($place, 'frame has no non-empty string type');
         }
-        $any = self::readAny($place, $frame, $case->{self::ANY} ?? new stdClass());
-        self::matchAddress($place, $side, $frame, $type, $kind, $name);
+        $toldApartBy = self::TOLD_APART_BY[$kind][$side->value];
+        $any = self::readAny(
+            $place,
+            $frame,
+            property_exists($case, self::ANY) ? $case->{self::ANY} : new stdClass(),
+            $toldApartBy[self::POINTERS],
+        );
+        self::matchAddress($place, $frame, $type, $name, $toldApartBy);
 
         return new WireContractCase($file, $caseName, $side, $frame, $any);
     }
@@ -224,9 +296,10 @@ final class WireContract
      * @param string $place Sample file and case, for a refusal
      * @param stdClass $frame Frame of the case
      * @param mixed $any Decoded `any`, an empty object when the case has none
+     * @param array<string, list<string>> $toldApartBy Pointers the contract is told apart by, for the kind and side of the case
      * @return array<string, string> Kind by pointer
      */
-    private static function readAny(string $place, stdClass $frame, mixed $any): array
+    private static function readAny(string $place, stdClass $frame, mixed $any, array $toldApartBy): array
     {
         if (!$any instanceof stdClass) {
             self::refuse($place, 'any is not an object');
@@ -234,6 +307,9 @@ final class WireContract
         $kinds = [];
         foreach (get_object_vars($any) as $pointer => $kind) {
             $pointer = (string)$pointer;
+            if (array_key_exists($pointer, $toldApartBy)) {
+                self::refuse($place, "any at \"{$pointer}\" marks a field the contract is told apart by");
+            }
             if (!in_array($kind, [self::ANY_TIME, self::ANY_ID], true)) {
                 self::refuse($place, "any at \"{$pointer}\" is not \"time\" or \"id\"");
             }
@@ -261,8 +337,7 @@ final class WireContract
             self::refuse($place, "any at \"{$pointer}\" does not resolve in frame");
         }
         $value = $frame;
-        foreach (explode('/', substr($pointer, 1)) as $token) {
-            $token = str_replace(['~1', '~0'], ['/', '~'], $token);
+        foreach (self::tokens($pointer) as $token) {
             $members = $value instanceof stdClass ? get_object_vars($value) : null;
             if ($members !== null && array_key_exists($token, $members)) {
                 $value = $members[$token];
@@ -280,41 +355,45 @@ final class WireContract
      * Refuse a case whose frame is not the wire value its file is named after.
      *
      * @param string $place Sample file and case, for a refusal
-     * @param WireContractSide $side Sending side
      * @param stdClass $frame Frame of the case
      * @param string $type Frame type
-     * @param string $kind Kind from the address
      * @param string $name Wire value from the address
+     * @param array{pointers: array<string, list<string>>, refusal: string} $toldApartBy Row of {@see self::TOLD_APART_BY} for the
+     *     kind and side of the case
      */
-    private static function matchAddress(
-        string $place,
-        WireContractSide $side,
-        stdClass $frame,
-        string $type,
-        string $kind,
-        string $name,
-    ): void {
-        $data = $frame->{SignalPayloadConstants::FIELD_DATA} ?? null;
-        $inData = $data instanceof stdClass ? $data : new stdClass();
-        if ($kind === self::KIND_FRAME && $type !== $name) {
-            self::refuse($place, "frame type \"{$type}\" is not the file name \"{$name}\"");
+    private static function matchAddress(string $place, stdClass $frame, string $type, string $name, array $toldApartBy): void
+    {
+        $matches = $toldApartBy[self::POINTERS] !== [];
+        foreach ($toldApartBy[self::POINTERS] as $pointer => $values) {
+            $matches = $matches && in_array(self::field($frame, $pointer), str_replace(self::FILE_NAME, $name, $values), true);
         }
-        if ($kind === self::KIND_ACTION && $side === WireContractSide::Browser
-            && ($type !== SignalTypeConstants::ACTION || ($frame->{SignalPayloadConstants::FIELD_ACTION} ?? null) !== $name)
-        ) {
-            self::refuse($place, "a browser case of this file is not {\"type\": \"action\", \"action\": \"{$name}\"}");
+        if (!$matches) {
+            self::refuse($place, strtr($toldApartBy[self::REFUSAL], [self::FILE_NAME => $name, self::FRAME_TYPE => $type]));
         }
-        if ($kind === self::KIND_ACTION && $side === WireContractSide::Server
-            && (!in_array($type, [SignalConstants::ACTION_SUCCESS, SignalConstants::ACTION_ERROR], true)
-                || ($inData->{SignalPayloadConstants::FIELD_ACTION} ?? null) !== $name)
-        ) {
-            self::refuse($place, "a server case of this file is not action_success or action_error with data.action \"{$name}\"");
+    }
+
+    /**
+     * @param stdClass $frame Frame of the case
+     * @param string $pointer JSON Pointer of a field through objects only, as {@see self::TOLD_APART_BY} writes it
+     * @return mixed Value of the field, null when the frame has no such key
+     */
+    private static function field(stdClass $frame, string $pointer): mixed
+    {
+        $value = $frame;
+        foreach (self::tokens($pointer) as $token) {
+            $value = $value instanceof stdClass ? ($value->{$token} ?? null) : null;
         }
-        if ($kind === self::KIND_PAGE && ($side !== WireContractSide::Server || $type !== SignalTypeConstants::PAGE_RESPONSE
-            || ($inData->{SignalPayloadConstants::FIELD_PAGE} ?? null) !== $name)
-        ) {
-            self::refuse($place, "the case is not a server page_response with data.page \"{$name}\"");
-        }
+
+        return $value;
+    }
+
+    /**
+     * @param string $pointer JSON Pointer starting with `/`
+     * @return list<string> Its reference tokens, `~1` and `~0` read back as `/` and `~`
+     */
+    private static function tokens(string $pointer): array
+    {
+        return array_map(static fn(string $token): string => str_replace(['~1', '~0'], ['/', '~'], $token), explode('/', substr($pointer, 1)));
     }
 
     /**

@@ -42,6 +42,7 @@ use Hilos\Tests\CodeStyle\Rule\SpellingRule;
 use Hilos\Tests\CodeStyle\Rule\TestRollbackScopeRule;
 use Hilos\Tests\CodeStyle\Rule\TruthSourceClaimRule;
 use Hilos\Tests\CodeStyle\Rule\ViewWrapperBindingRule;
+use Hilos\Tests\CodeStyle\Rule\WireContractCoverageRule;
 use Hilos\Tests\CodeStyle\Rule\WireKeyCaseRule;
 use Hilos\Tests\CodeStyle\Rule\WiringRefusalSwallowedRule;
 use Hilos\Tests\CodeStyle\ScannedRoots;
@@ -325,6 +326,7 @@ final class CodeStyleGuardTest extends TestCase
             ThrowsOrphanRule::forWholeIndex(),
             PageReachRule::forPageHierarchy(),
             CliOptionsDeclaredRule::forCommandInterface(),
+            WireContractCoverageRule::forRepository($this->repositoryRoot()),
         ];
     }
 

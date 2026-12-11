@@ -1,0 +1,10 @@
+{
+  "cases": {
+    "seeded": {
+      "from": "browser",
+      "frame": {
+        "type": "pong"
+      }
+    }
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "php_only",
+        "data": {},
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -78,6 +78,7 @@ final class WireContractSampleTest extends TestCase
         $focus = '{"type": "table_row_focus", "rowKey": "site.title", "data": {"at": "2026-12-10", "list": [1]}}';
         $withAny = static fn(string $any): string => '{"cases": {"hold": {"from": "browser", "frame": ' . $focus
             . ', "any": ' . $any . '}}}';
+        $marked = static fn(string $sample, string $any): string => substr($sample, 0, -3) . ', "any": ' . $any . '}}}';
         $focusFile = 'frame/table_row_focus.json';
         $actionFile = 'action/settings_save.json';
         $pageFile = 'page/hilos_settings.json';
@@ -119,6 +120,15 @@ final class WireContractSampleTest extends TestCase
             'any on an array' => [$focusFile, $withAny('{"/data/list": "id"}'), 'hold',
                 'any at "/data/list" points at a value that is not a scalar'],
             'any of another kind' => [$focusFile, $withAny('{"/data/at": "date"}'), 'hold', 'any at "/data/at" is not "time" or "id"'],
+            'any is null' => [$focusFile, $withAny('null'), 'hold', 'any is not an object'],
+            'any on the frame type' => [$focusFile, $withAny('{"/type": "id"}'), 'hold',
+                'any at "/type" marks a field the contract is told apart by'],
+            'any on the action of a request' => [$actionFile, $marked($browser('{"type": "action", "action": "settings_save"}'),
+                '{"/action": "id"}'), 'hold', 'any at "/action" marks a field the contract is told apart by'],
+            'any on the action of an answer' => [$actionFile, $marked($server('{"type": "action_success", "data": {"action": "settings_save"}}'),
+                '{"/data/action": "id"}'), 'done', 'any at "/data/action" marks a field the contract is told apart by'],
+            'any on the page of a page answer' => [$pageFile, $marked($server('{"type": "page_response", "data": {"page": "hilos_settings"}}'),
+                '{"/data/page": "id"}'), 'done', 'any at "/data/page" marks a field the contract is told apart by'],
             'frame type is not the file name' => ['frame/table_row_blur.json', self::HOLD, 'hold',
                 'frame type "table_row_focus" is not the file name "table_row_blur"'],
             'browser request of another type' => [$actionFile, $browser('{"type": "page_subscribe", "action": "settings_save"}'), 'hold',
@@ -307,6 +317,16 @@ final class WireContractSampleTest extends TestCase
         self::assertStringContainsString('/data/token: expected "a1b2", got no key', $refusal);
     }
 
+    public function testAnyStillWantsTheKeyOfAMoment(): void
+    {
+        $this->sample('frame/row_made.json', self::MADE);
+        $case = $this->onlyCase('frame/row_made.json', 'made');
+
+        $refusal = $this->refusal(fn() => $case->assertSent('{"type":"row_made","data":{"token":"ffff","n":1}}'));
+
+        self::assertStringContainsString('/data/createdAt: expected "2026-12-10T10:00:00Z", got no key', $refusal);
+    }
+
     public function testAnyStillWantsTheTypeOfTheExample(): void
     {
         $this->sample('frame/row_made.json', self::MADE);
@@ -317,6 +337,20 @@ final class WireContractSampleTest extends TestCase
 
         self::assertStringContainsString('/data/createdAt: expected any time as a string, got 1765360800', $time);
         self::assertStringContainsString('/data/token: expected any id as a string, got 7', $id);
+    }
+
+    public function testAnyReadsAKeyWithASlashOrATildeOnlyEscaped(): void
+    {
+        $frame = '{"type": "row_made", "data": {"a/b": "x", "c~d": "y"}}';
+        $this->sample('frame/row_made.json', '{"cases": {"made": {"from": "server", "frame": ' . $frame
+            . ', "any": {"/data/a~1b": "id", "/data/c~0d": "id"}}}}');
+        $case = $this->onlyCase('frame/row_made.json', 'made');
+        $this->sample('frame/row_made.json', '{"cases": {"made": {"from": "server", "frame": ' . $frame . ', "any": {"/data/a/b": "id"}}}}');
+
+        $case->assertSent('{"type":"row_made","data":{"a/b":"z","c~d":"w"}}');
+        $refusal = $this->refusal(fn() => WireContract::read('frame/row_made.json', $this->home));
+
+        self::assertStringContainsString('any at "/data/a/b" does not resolve in frame', $refusal);
     }
 
     public function testTheServerFrameIsTheDaemonEncoderOutputAndLeavesTheSignalRouterInPlace(): void

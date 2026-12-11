@@ -30,6 +30,8 @@ const focus =
   '{"type": "table_row_focus", "rowKey": "site.title", "data": {"at": "2026-12-10", "list": [1]}}'
 const withAny = (any: string): string =>
   `{"cases": {"hold": {"from": "browser", "frame": ${focus}, "any": ${any}}}}`
+const marked = (text: string, any: string): string =>
+  `${text.slice(0, -3)}, "any": ${any}}}}`
 const focusFile = 'frame/table_row_focus.json'
 const actionFile = 'action/settings_save.json'
 const pageFile = 'page/hilos_settings.json'
@@ -248,6 +250,46 @@ describe('readWireContract', () => {
       withAny('{"/data/at": "date"}'),
       'hold',
       'any at "/data/at" is not "time" or "id"',
+    ],
+    ['any is null', focusFile, withAny('null'), 'hold', 'any is not an object'],
+    [
+      'any on the frame type',
+      focusFile,
+      withAny('{"/type": "id"}'),
+      'hold',
+      'any at "/type" marks a field the contract is told apart by',
+    ],
+    [
+      'any on the action of a request',
+      actionFile,
+      marked(
+        browser('{"type": "action", "action": "settings_save"}'),
+        '{"/action": "id"}',
+      ),
+      'hold',
+      'any at "/action" marks a field the contract is told apart by',
+    ],
+    [
+      'any on the action of an answer',
+      actionFile,
+      marked(
+        server(
+          '{"type": "action_success", "data": {"action": "settings_save"}}',
+        ),
+        '{"/data/action": "id"}',
+      ),
+      'done',
+      'any at "/data/action" marks a field the contract is told apart by',
+    ],
+    [
+      'any on the page of a page answer',
+      pageFile,
+      marked(
+        server('{"type": "page_response", "data": {"page": "hilos_settings"}}'),
+        '{"/data/page": "id"}',
+      ),
+      'done',
+      'any at "/data/page" marks a field the contract is told apart by',
     ],
     [
       'frame type is not the file name',
@@ -553,6 +595,19 @@ describe('WireContractCase', () => {
     ).toContain('/data/token: expected "a1b2", got no key')
   })
 
+  it('still wants the key of a moment where any is marked', async () => {
+    sample('frame/row_made.json', MADE)
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+
+    expect(
+      refusal(() =>
+        contractCase.expectSent(
+          '{"type":"row_made","data":{"token":"ffff","n":1}}',
+        ),
+      ),
+    ).toContain('/data/createdAt: expected "2026-12-10T10:00:00Z", got no key')
+  })
+
   it('still wants the type of the example where any is marked', async () => {
     sample('frame/row_made.json', MADE)
     const contractCase = await onlyCase('frame/row_made.json', 'made')
@@ -573,5 +628,25 @@ describe('WireContractCase', () => {
         ),
       ),
     ).toContain('/data/token: expected any id as a string, got 7')
+  })
+
+  it('reads a key with a slash or a tilde in any only escaped', async () => {
+    const frame = '{"type": "row_made", "data": {"a/b": "x", "c~d": "y"}}'
+    sample(
+      'frame/row_made.json',
+      `{"cases": {"made": {"from": "server", "frame": ${frame}, "any": {"/data/a~1b": "id", "/data/c~0d": "id"}}}}`,
+    )
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+    sample(
+      'frame/row_made.json',
+      `{"cases": {"made": {"from": "server", "frame": ${frame}, "any": {"/data/a/b": "id"}}}}`,
+    )
+
+    contractCase.expectSent('{"type":"row_made","data":{"a/b":"z","c~d":"w"}}')
+    const message = refusal(() =>
+      readWireContract('frame/row_made.json', homeUrl()),
+    )
+
+    expect(message).toContain('any at "/data/a/b" does not resolve in frame')
   })
 })

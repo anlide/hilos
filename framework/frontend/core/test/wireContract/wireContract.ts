@@ -31,16 +31,21 @@
  * the pointer stays a real example: the receiving side is fed it. The sending side's check looks
  * only at whether the key is there and holds the same JSON type as the example. The pointer must
  * resolve inside `frame` and land on a string, number or boolean; an object, an array or null is
- * refused.
+ * refused. `"any": null` is refused as not an object, not read as a case without `any`. Nor may a
+ * pointer mark a field the contract is told apart by — the fields Address names for the kind and
+ * the sending side: `type` of a frame file, `type` and `action` of a request, `type` and
+ * `data.action` of an answer, `type` and `data.page` of a page answer. There the sample holds the
+ * exact value, or the file name would prove nothing about the frame; the reader keeps these fields
+ * in one table, and matches the file name against the same table.
  *
  * Refusals, each naming the file and, where there is one, the case: the address is not
  * `<kind>/<name>.json` or its kind is not frame, action or page; the file cannot be read, is not
  * JSON or is not a JSON object; a file key other than `cases`; `cases` absent, not an object or
  * empty; a case name off the pattern; a case that is not an object; a case key other than `from`,
  * `frame`, `any`; `from` other than the two sides; `frame` not an object or without a non-empty
- * string `type`; `any` not an object, a pointer that does not resolve in `frame`, a pointed value
- * that is not a scalar, a kind other than the two; the file name not matching the wire as described
- * under Address.
+ * string `type`; `any` not an object (null too), a pointer at a field the contract is told apart
+ * by, a pointer that does not resolve in `frame`, a pointed value that is not a scalar, a kind other
+ * than the two; the file name not matching the wire as described under Address.
  *
  * Proof. `prove()` takes one proof per case name and refuses a set of names that differs from the
  * file's, naming the cases without a proof and the proofs without a case. A proof of the sending
@@ -100,6 +105,14 @@ export type WireContractProof = (
   contractCase: WireContractCase,
 ) => void | Promise<void>
 
+/** What a contract is told apart by for one kind and sending side: a row of `TOLD_APART_BY`. */
+interface ToldApartBy {
+  /** JSON Pointers inside the frame, through objects only, with the values allowed at each. */
+  readonly pointers: Readonly<Record<string, readonly string[]>>
+  /** Refusal of a case that holds another value or none. */
+  readonly refusal: string
+}
+
 /** A sample whose every case awaits a proof. */
 export interface WireContract {
   /**
@@ -133,6 +146,66 @@ const CASE_KEYS: readonly string[] = [FROM, FRAME, ANY]
 const CASE_NAME = /^[a-z][a-z0-9-]*$/
 const ADDRESS = /^([^/]+)\/([^/]+)\.json$/
 const ITEM_INDEX = /^(0|[1-9][0-9]*)$/
+/** Stands in a `TOLD_APART_BY` value or refusal for the name from the address. */
+const FILE_NAME = '<name>'
+/** Stands in a `TOLD_APART_BY` refusal for the frame type of the case. */
+const FRAME_TYPE = '<type>'
+
+/**
+ * What a contract is told apart by, one row per kind and sending side: the JSON Pointers inside the
+ * frame with the values allowed at each, and the refusal of a case that holds another value or
+ * none. A side without pointers never sends that kind. The file name is matched against this
+ * table, and `any` may not mark a pointer of its row — a new kind adds its row here and nowhere
+ * else.
+ */
+const TOLD_APART_BY: Readonly<
+  Record<string, Readonly<Record<WireContractSide, ToldApartBy>>>
+> = {
+  [KIND_FRAME]: {
+    browser: {
+      pointers: { [`/${FIELD_TYPE}`]: [FILE_NAME] },
+      refusal: 'frame type "<type>" is not the file name "<name>"',
+    },
+    server: {
+      pointers: { [`/${FIELD_TYPE}`]: [FILE_NAME] },
+      refusal: 'frame type "<type>" is not the file name "<name>"',
+    },
+  },
+  [KIND_ACTION]: {
+    browser: {
+      pointers: {
+        [`/${FIELD_TYPE}`]: [SIGNAL_TYPE_ACTION],
+        [`/${FIELD_ACTION}`]: [FILE_NAME],
+      },
+      refusal:
+        'a browser case of this file is not {"type": "action", "action": "<name>"}',
+    },
+    server: {
+      pointers: {
+        [`/${FIELD_TYPE}`]: [
+          SIGNAL_TYPE_ACTION_SUCCESS,
+          SIGNAL_TYPE_ACTION_ERROR,
+        ],
+        [`/${FIELD_DATA}/${FIELD_ACTION}`]: [FILE_NAME],
+      },
+      refusal:
+        'a server case of this file is not action_success or action_error with data.action "<name>"',
+    },
+  },
+  [KIND_PAGE]: {
+    browser: {
+      pointers: {},
+      refusal: 'the case is not a server page_response with data.page "<name>"',
+    },
+    server: {
+      pointers: {
+        [`/${FIELD_TYPE}`]: [SIGNAL_TYPE_PAGE_RESPONSE],
+        [`/${FIELD_DATA}/${FIELD_PAGE}`]: [FILE_NAME],
+      },
+      refusal: 'the case is not a server page_response with data.page "<name>"',
+    },
+  },
+}
 
 /**
  * Read a sample strictly, refusing the first departure from the format with the file and case named.
@@ -259,8 +332,14 @@ function readCase(
   if (typeof type !== 'string' || type === '') {
     refuse(place, 'frame has no non-empty string type')
   }
-  const any = readAny(place, frame, Object.hasOwn(value, ANY) ? value[ANY] : {})
-  matchAddress(place, from, frame, type, kind, name)
+  const toldApartBy = TOLD_APART_BY[kind][from]
+  const any = readAny(
+    place,
+    frame,
+    Object.hasOwn(value, ANY) ? value[ANY] : {},
+    toldApartBy.pointers,
+  )
+  matchAddress(place, frame, type, name, toldApartBy)
   const text = JSON.stringify(frame)
 
   return {
@@ -292,18 +371,26 @@ function readCase(
  * @param place Sample file and case, for a refusal
  * @param frame Frame of the case
  * @param any Decoded `any`, an empty object when the case has none
+ * @param toldApartBy Pointers the contract is told apart by, for the kind and side of the case
  * @returns Kind by pointer
  */
 function readAny(
   place: string,
   frame: WireJsonObject,
   any: WireJson,
+  toldApartBy: ToldApartBy['pointers'],
 ): ReadonlyMap<string, string> {
   if (!isObject(any)) {
     refuse(place, 'any is not an object')
   }
   const kinds = new Map<string, string>()
   for (const [pointer, kind] of Object.entries(any)) {
+    if (Object.hasOwn(toldApartBy, pointer)) {
+      refuse(
+        place,
+        `any at "${pointer}" marks a field the contract is told apart by`,
+      )
+    }
     if (typeof kind !== 'string' || !ANY_KINDS.includes(kind)) {
       refuse(place, `any at "${pointer}" is not "time" or "id"`)
     }
@@ -338,8 +425,7 @@ function resolve(
     refuse(place, `any at "${pointer}" does not resolve in frame`)
   }
   let value: WireJson = frame
-  for (const raw of pointer.slice(1).split('/')) {
-    const token = raw.replaceAll('~1', '/').replaceAll('~0', '~')
+  for (const token of tokens(pointer)) {
     if (isObject(value) && Object.hasOwn(value, token)) {
       value = value[token]
     } else if (
@@ -360,58 +446,73 @@ function resolve(
  * Refuse a case whose frame is not the wire value its file is named after.
  *
  * @param place Sample file and case, for a refusal
- * @param side Sending side
  * @param frame Frame of the case
  * @param type Frame type
- * @param kind Kind from the address
  * @param name Wire value from the address
+ * @param toldApartBy Row of `TOLD_APART_BY` for the kind and side of the case
  */
 function matchAddress(
   place: string,
-  side: WireContractSide,
   frame: WireJsonObject,
   type: string,
-  kind: string,
   name: string,
+  toldApartBy: ToldApartBy,
 ): void {
-  const data = frame[FIELD_DATA]
-  const inData = isObject(data) ? data : {}
-  if (kind === KIND_FRAME && type !== name) {
-    refuse(place, `frame type "${type}" is not the file name "${name}"`)
-  }
-  if (
-    kind === KIND_ACTION &&
-    side === 'browser' &&
-    (type !== SIGNAL_TYPE_ACTION || frame[FIELD_ACTION] !== name)
-  ) {
-    refuse(
-      place,
-      `a browser case of this file is not {"type": "action", "action": "${name}"}`,
+  const pointers = Object.entries(toldApartBy.pointers)
+  const matches =
+    pointers.length > 0 &&
+    pointers.every(([pointer, values]) =>
+      values.some(
+        (value) =>
+          value.replaceAll(FILE_NAME, () => name) === field(frame, pointer),
+      ),
     )
+  if (!matches) {
+    refuse(place, fill(toldApartBy.refusal, name, type))
   }
-  if (
-    kind === KIND_ACTION &&
-    side === 'server' &&
-    ((type !== SIGNAL_TYPE_ACTION_SUCCESS &&
-      type !== SIGNAL_TYPE_ACTION_ERROR) ||
-      inData[FIELD_ACTION] !== name)
-  ) {
-    refuse(
-      place,
-      `a server case of this file is not action_success or action_error with data.action "${name}"`,
-    )
+}
+
+/**
+ * Put the name and the frame type in place of their markers the way the PHP reader does: as they
+ * stand, so a `$` in either is not read as a replacement pattern, and in one pass, so neither is
+ * searched for the other's marker.
+ *
+ * @param refusal Refusal text of a `TOLD_APART_BY` row
+ * @param name Wire value from the address
+ * @param type Frame type
+ * @returns The refusal with both markers filled
+ */
+function fill(refusal: string, name: string, type: string): string {
+  return refusal
+    .split(FILE_NAME)
+    .map((part) => part.replaceAll(FRAME_TYPE, () => type))
+    .join(name)
+}
+
+/**
+ * @param frame Frame of the case
+ * @param pointer JSON Pointer of a field through objects only, as `TOLD_APART_BY` writes it
+ * @returns Value of the field, undefined when the frame has no such key
+ */
+function field(frame: WireJsonObject, pointer: string): WireJson | undefined {
+  let value: WireJson | undefined = frame
+  for (const token of tokens(pointer)) {
+    value =
+      isObject(value) && Object.hasOwn(value, token) ? value[token] : undefined
   }
-  if (
-    kind === KIND_PAGE &&
-    (side !== 'server' ||
-      type !== SIGNAL_TYPE_PAGE_RESPONSE ||
-      inData[FIELD_PAGE] !== name)
-  ) {
-    refuse(
-      place,
-      `the case is not a server page_response with data.page "${name}"`,
-    )
-  }
+
+  return value
+}
+
+/**
+ * @param pointer JSON Pointer starting with `/`
+ * @returns Its reference tokens, `~1` and `~0` read back as `/` and `~`
+ */
+function tokens(pointer: string): string[] {
+  return pointer
+    .slice(1)
+    .split('/')
+    .map((token) => token.replaceAll('~1', '/').replaceAll('~0', '~'))
 }
 
 /**

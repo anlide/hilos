@@ -1,0 +1,13 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "orphan",
+        "data": {},
+        "requestId": "1"
+      }
+    }
+  }
+}

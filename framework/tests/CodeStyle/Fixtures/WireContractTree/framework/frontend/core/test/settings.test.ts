@@ -1,0 +1,5 @@
+// Stands in for a framework browser test; only the addresses it names matter.
+export const samples: readonly string[] = [
+  'action/unsampled.json',
+  'frame/pong.json',
+]
