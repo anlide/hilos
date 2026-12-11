@@ -15,8 +15,8 @@ use Hilos\LLM\Routing\LlmProfileCatalogStub;
  *
  * Declares one named profile per chat LLM role (bot / analyzer), each drawing
  * from that role's CHAT_* env variables, on top of the framework `default`
- * profile. The per-role local URL falls back to LLM_LOCAL_URL when unset; the
- * external provider uses the same per-role model and the global external URL /
+ * profile. The per-role local URL falls back to LLM_LOCAL_URL when unset; a
+ * remote provider uses the same per-role model and brings its own address and
  * API key. Admin-settings overrides land in HIL-262 via the router's override
  * source.
  */
@@ -46,9 +46,9 @@ final class ChatLlmProfileCatalog implements CatalogProviderInterface
     /**
      * Builds one role profile entry from its CHAT_* env keys.
      *
-     * @param EnvConstants $providerEnv Provider env key ('local' | 'external')
+     * @param EnvConstants $providerEnv Provider env key ('local' | 'external' | 'openai' | 'claude')
      * @param EnvConstants $localUrlEnv Per-role local URL env key (falls back to LLM_LOCAL_URL)
-     * @param EnvConstants $modelEnv Per-role model env key (used for both providers)
+     * @param EnvConstants $modelEnv Per-role model env key (used for every provider)
      * @param EnvConstants $timeoutEnv Per-role timeout env key
      * @return array<string, mixed> Profile catalog entry
      */
@@ -63,9 +63,7 @@ final class ChatLlmProfileCatalog implements CatalogProviderInterface
             LlmProfileCatalogConstants::LOCAL_URL_ENV => $localUrlEnv->name,
             LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV => EnvConstants::LLM_LOCAL_URL->name,
             LlmProfileCatalogConstants::LOCAL_MODEL_ENV => $modelEnv->name,
-            LlmProfileCatalogConstants::EXTERNAL_URL_ENV => EnvConstants::LLM_EXTERNAL_URL->name,
             LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV => $modelEnv->name,
-            LlmProfileCatalogConstants::API_KEY_ENV => EnvConstants::LLM_EXTERNAL_API_KEY->name,
             LlmProfileCatalogConstants::TIMEOUT_ENV => $timeoutEnv->name,
             LlmProfileCatalogConstants::PLACEMENT => null,
         ];

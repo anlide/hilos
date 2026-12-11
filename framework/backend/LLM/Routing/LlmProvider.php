@@ -4,31 +4,151 @@ declare(strict_types=1);
 
 namespace Hilos\LLM\Routing;
 
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\LLMConstants;
+use Hilos\Core\Exception\LogicException;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Hilos;
 use Hilos\LLM\Exception\LLMConfigurationException;
 
 /**
- * The provider a resolved LLM profile runs on.
+ * The provider a resolved LLM profile runs on, from a closed list in code.
  *
  * An explicit dimension of a profile, decoupled from credentials: a profile
  * states its provider directly rather than having it inferred from whether an
- * API key is present.
+ * API key is present. The address and the API key of a remote provider are
+ * properties of the provider, not of the profile: each remote provider speaks one
+ * protocol and has its own address and its own API key variable, so two roles on two
+ * providers never share a key. The local provider takes its address from the
+ * profile's role and needs no key; callers branch it off before asking for either.
  */
 enum LlmProvider: string
 {
+    /** A local Ollama at the address of the profile's role. */
     case LOCAL = LLMConstants::PROVIDER_LOCAL;
+
+    /** An OpenAI-compatible service at the address LLM_EXTERNAL_URL names. */
     case EXTERNAL = LLMConstants::PROVIDER_EXTERNAL;
 
+    /** OpenAI's own API. */
+    case OPENAI = LLMConstants::PROVIDER_OPENAI;
+
+    /** Anthropic's own API. */
+    case CLAUDE = LLMConstants::PROVIDER_CLAUDE;
+
+    /** @var string OpenAI's own API base URL */
+    private const string OPENAI_URL = 'https://api.openai.com';
+
+    /** @var string Anthropic's own API base URL */
+    private const string CLAUDE_URL = 'https://api.anthropic.com';
+
+    /** @var string Separator between the stand base URL and the provider's segment under it */
+    private const string PATH_SEPARATOR = '/';
+
     /**
-     * Parses a provider string (as read from env) into an enum case.
+     * Parses a provider string (as read from env or a setting) into an enum case.
      *
-     * @param string $value Provider value, e.g. 'local' or 'external'
+     * @param string $value Provider value, e.g. 'local' or 'openai'
      * @return self Matching provider
-     * @throws LLMConfigurationException When the value is not a known provider
+     * @throws LLMConfigurationException When the value is not a known provider; the message lists the known ones
      */
     public static function fromValue(string $value): self
     {
-        return self::tryFrom($value)
-            ?? throw new LLMConfigurationException("Unknown LLM provider '{$value}'");
+        return self::tryFrom($value) ?? throw new LLMConfigurationException(
+            "Unknown LLM provider '{$value}'; expected one of: "
+            . implode(', ', array_map(static fn (self $provider): string => $provider->value, self::cases())),
+        );
+    }
+
+    /**
+     * The wire protocol this provider speaks, which decides the chat client built for it.
+     *
+     * @return LlmProtocol Protocol of this provider
+     */
+    public function protocol(): LlmProtocol
+    {
+        return match ($this) {
+            self::LOCAL => LlmProtocol::OLLAMA,
+            self::EXTERNAL, self::OPENAI => LlmProtocol::OPENAI_CHAT,
+            self::CLAUDE => LlmProtocol::CLAUDE_MESSAGES,
+        };
+    }
+
+    /**
+     * The env variable holding this provider's API key.
+     *
+     * @return ?EnvConstants API key variable of a remote provider, or null for the keyless local one
+     */
+    public function apiKeyEnv(): ?EnvConstants
+    {
+        return match ($this) {
+            self::LOCAL => null,
+            self::EXTERNAL => EnvConstants::LLM_EXTERNAL_API_KEY,
+            self::OPENAI => EnvConstants::LLM_OPENAI_API_KEY,
+            self::CLAUDE => EnvConstants::LLM_CLAUDE_API_KEY,
+        };
+    }
+
+    /**
+     * The base URL a remote provider is reached at.
+     *
+     * The external provider is wherever LLM_EXTERNAL_URL points. OpenAI and Claude are on their own
+     * addresses, unless LLM_PROVIDER_ENDPOINT_URL is set: then each is `<base>/<provider>`, with a
+     * trailing slash on the base forgiven. That base never moves the external provider.
+     *
+     * @return string Endpoint base URL of this provider
+     * @throws EnvException When the provider's address variable is missing from the catalog or of the wrong type
+     * @throws LogicException When called on the local provider, whose address belongs to the profile's role
+     */
+    public function remoteUrl(): string
+    {
+        return match ($this) {
+            self::LOCAL => throw new LogicException('The local LLM provider has no remote address; its role names it'),
+            self::EXTERNAL => Hilos::$env[EnvConstants::LLM_EXTERNAL_URL]->string(),
+            self::OPENAI => $this->ownOrEndpointUrl(self::OPENAI_URL),
+            self::CLAUDE => $this->ownOrEndpointUrl(self::CLAUDE_URL),
+        };
+    }
+
+    /**
+     * Reads this remote provider's API key, refusing an empty one.
+     *
+     * The only place a provider's key is read: the key comes from this provider's own variable and
+     * never from another provider's, so an empty one is a refusal, not a fallback.
+     *
+     * @param string $profileKey Key of the profile that selected this provider, named in the refusal
+     * @return string Non-empty API key
+     * @throws EnvException When the key variable is missing from the catalog or of the wrong type
+     * @throws LLMConfigurationException When this provider's key variable is empty
+     * @throws LogicException When called on the local provider, which takes no key
+     */
+    public function requireApiKey(string $profileKey): string
+    {
+        $keyEnv = $this->apiKeyEnv() ?? throw new LogicException('The local LLM provider takes no API key');
+        $apiKey = Hilos::$env[$keyEnv]->string();
+        if ($apiKey === '') {
+            throw new LLMConfigurationException(
+                "LLM profile '{$profileKey}' selects provider '{$this->value}', but {$keyEnv->name} is empty",
+            );
+        }
+
+        return $apiKey;
+    }
+
+    /**
+     * A provider's own address, or its segment under LLM_PROVIDER_ENDPOINT_URL when that is set.
+     *
+     * @param string $ownUrl The provider's own base URL
+     * @return string Base URL the client calls
+     * @throws EnvException When LLM_PROVIDER_ENDPOINT_URL is missing from the catalog or of the wrong type
+     */
+    private function ownOrEndpointUrl(string $ownUrl): string
+    {
+        $endpointUrl = Hilos::$env[EnvConstants::LLM_PROVIDER_ENDPOINT_URL]->string();
+        if ($endpointUrl === '') {
+            return $ownUrl;
+        }
+
+        return rtrim($endpointUrl, self::PATH_SEPARATOR) . self::PATH_SEPARATOR . $this->value;
     }
 }

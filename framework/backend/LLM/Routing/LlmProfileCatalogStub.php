@@ -30,9 +30,7 @@ final class LlmProfileCatalogStub implements CatalogProviderInterface
                 LlmProfileCatalogConstants::LOCAL_URL_ENV => EnvConstants::LLM_LOCAL_URL->name,
                 LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV => null,
                 LlmProfileCatalogConstants::LOCAL_MODEL_ENV => EnvConstants::LLM_LOCAL_CHAT_MODEL->name,
-                LlmProfileCatalogConstants::EXTERNAL_URL_ENV => EnvConstants::LLM_EXTERNAL_URL->name,
                 LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV => EnvConstants::LLM_EXTERNAL_CHAT_MODEL->name,
-                LlmProfileCatalogConstants::API_KEY_ENV => EnvConstants::LLM_EXTERNAL_API_KEY->name,
                 LlmProfileCatalogConstants::TIMEOUT_ENV => null,
                 LlmProfileCatalogConstants::PLACEMENT => null,
             ],
@@ -54,12 +52,12 @@ final class LlmProfileCatalogStub implements CatalogProviderInterface
     /**
      * Builds one moderator role entry from its HILOS_MODERATION_* env keys.
      *
-     * One model env serves both providers; the external endpoint and its API key are the global
-     * ones, and an empty role URL falls back to LLM_LOCAL_URL.
+     * One model env serves every provider; a remote provider brings its own address and API key,
+     * and an empty role URL falls back to LLM_LOCAL_URL.
      *
-     * @param EnvConstants $providerEnv Provider env key ('local' | 'external')
+     * @param EnvConstants $providerEnv Provider env key ('local' | 'external' | 'openai' | 'claude')
      * @param EnvConstants $localUrlEnv Role local URL env key (falls back to LLM_LOCAL_URL)
-     * @param EnvConstants $modelEnv Role model env key (used for both providers)
+     * @param EnvConstants $modelEnv Role model env key (used for every provider)
      * @param EnvConstants $timeoutEnv Role timeout env key
      * @return array<string, mixed> Profile catalog entry
      */
@@ -74,9 +72,7 @@ final class LlmProfileCatalogStub implements CatalogProviderInterface
             LlmProfileCatalogConstants::LOCAL_URL_ENV => $localUrlEnv->name,
             LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV => EnvConstants::LLM_LOCAL_URL->name,
             LlmProfileCatalogConstants::LOCAL_MODEL_ENV => $modelEnv->name,
-            LlmProfileCatalogConstants::EXTERNAL_URL_ENV => EnvConstants::LLM_EXTERNAL_URL->name,
             LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV => $modelEnv->name,
-            LlmProfileCatalogConstants::API_KEY_ENV => EnvConstants::LLM_EXTERNAL_API_KEY->name,
             LlmProfileCatalogConstants::TIMEOUT_ENV => $timeoutEnv->name,
             LlmProfileCatalogConstants::PLACEMENT => null,
         ];

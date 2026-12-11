@@ -79,7 +79,7 @@ class LlmRouter
      * @param string $profileKey Profile key, e.g. 'default'
      * @return LlmProfile Effective profile (base plus the runtime overrides)
      * @throws LLMConfigurationException When the key is not declared, the provider
-     *   is invalid, or the external provider is selected without an API key
+     *   is invalid, or a remote provider is selected without its own API key
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting
@@ -102,7 +102,7 @@ class LlmRouter
      * @param string $profileKey Profile key, e.g. 'default'
      * @return LlmProfile Env-backed profile, before any runtime override
      * @throws LLMConfigurationException When the key is not declared, the provider
-     *   is invalid, or the external provider is selected without an API key
+     *   is invalid, or a remote provider is selected without its own API key
      *
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
@@ -117,22 +117,17 @@ class LlmRouter
 
         $provider = LlmProvider::fromValue(Hilos::$env[$entry[LlmProfileCatalogConstants::PROVIDER_ENV]]->string());
 
-        if ($provider === LlmProvider::EXTERNAL) {
-            $url = Hilos::$env[$entry[LlmProfileCatalogConstants::EXTERNAL_URL_ENV]]->string();
-            $model = Hilos::$env[$entry[LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV]]->string();
-            $apiKey = Hilos::$env[$entry[LlmProfileCatalogConstants::API_KEY_ENV]]->string();
-            if ($apiKey === '') {
-                throw new LLMConfigurationException(
-                    "LLM profile '{$profileKey}' selects the external provider but has no API key",
-                );
-            }
-        } else {
+        if ($provider === LlmProvider::LOCAL) {
             $url = Hilos::$env->normalizedLlmUrl(
                 $entry[LlmProfileCatalogConstants::LOCAL_URL_ENV],
                 $entry[LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV] ?? null,
             );
             $model = Hilos::$env[$entry[LlmProfileCatalogConstants::LOCAL_MODEL_ENV]]->string();
             $apiKey = null;
+        } else {
+            $url = $provider->remoteUrl();
+            $apiKey = $provider->requireApiKey($profileKey);
+            $model = Hilos::$env[$entry[LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV]]->string();
         }
 
         $timeoutEnv = $entry[LlmProfileCatalogConstants::TIMEOUT_ENV] ?? null;
@@ -156,7 +151,8 @@ class LlmRouter
      *
      * @param string $profileKey Profile key, e.g. 'default'
      * @return AsyncChatLLMInterface Async chat client configured for the profile
-     * @throws LLMConfigurationException When the profile cannot be resolved
+     * @throws LLMConfigurationException When the profile cannot be resolved, or its protocol has no
+     *   client yet (claude-messages)
      * @throws EnvException When an env variable the profile names is missing, outside
      *   the catalog, or of the wrong type
      * @throws SettingException When a profile override cannot read its setting

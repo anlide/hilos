@@ -59,21 +59,24 @@ A profile is a named, fully-resolved recipe for one LLM conversation role:
 ```
 LlmProfile {
   key:        string        // e.g. 'chat.bot', 'chat.analyzer'
-  provider:   LlmProvider   // enum: LOCAL | EXTERNAL — explicit, not derived
+  provider:   LlmProvider   // enum: local | external | openai | claude — explicit, not derived
   url:        string        // endpoint base
   model:      string
-  apiKey:     ?string       // null for keyless local; required by EXTERNAL
+  apiKey:     ?string       // null for keyless local; required by every remote provider
   timeoutSec: float
   // reserved extension point — see §4:
-  placement:  ?LlmPlacement // node/worker capability hint; null today
+  placement:  ?string       // node/worker capability hint; null today
 }
 ```
 
 `key` is a stable string owned by the caller's domain (the chat demo owns
 `chat.*`). The framework does not enumerate application profile keys; it
 enumerates the **fields** a profile resolves to. Provider is an explicit enum on
-the profile — resolving `{provider: EXTERNAL, apiKey: null}` is a configuration
-error surfaced as `LLMConfigurationException`, never a silent fallback to local.
+the profile, from a closed list in code. The wire protocol belongs to the
+provider rather than to the profile: `LlmProvider::protocol()` names it.
+Resolving a remote provider without its own API key is a configuration error
+surfaced as `LLMConfigurationException`, never a silent fallback to local or to
+another provider's key.
 
 The framework owns `hilos.moderation.text` for `TEXT` / `TEXT_WITH_FILES` and
 `hilos.moderation.image` for `IMAGE`, declared beside `default` in
@@ -89,9 +92,13 @@ attached pictures, profile photos and own-name checks use the framework's
 `hilos.moderation.text` and `hilos.moderation.image` profiles. The demo keeps
 its own profiles for bot replies and context analysis.
 
-Each moderation role can select a named provider from the catalog. That
-selection determines the protocol, endpoint and credential source
-(not in the code yet — HIL-332).
+Each moderation role can select any provider of that list. The selection
+determines the protocol, the address and the API key variable, as
+[§2](#2-resolution-env-defaults-settings-override) lays out. A role takes any of
+the four from its `HILOS_MODERATION_*_PROVIDER` env variable. A saved role
+setting wins over env, and Settings saves only `local` and `external` today;
+choosing `openai` or `claude` there comes later
+(not in the code yet — HIL-2538).
 
 ### 2. Resolution: env defaults, settings override
 
@@ -102,25 +109,50 @@ the two moderation roles. That source reads the
 [role settings](moderation.md#models-and-settings) afresh through
 `Hilos::$setting`. Profile resolution makes no request to a model.
 
-An unknown provider or an `external` profile with an empty key raises
-`LLMConfigurationException` in the env base or an override. If env selects
-`external` and the key is empty, resolution stops at the env base before the
-router reads any saved `local` setting.
+Each provider has its own protocol, address and API key variable:
+
+| Provider | Protocol | Address | API key variable |
+|---|---|---|---|
+| `local` | `ollama` | the role's local URL, below | none |
+| `external` | `openai-chat` | `LLM_EXTERNAL_URL` | `LLM_EXTERNAL_API_KEY` |
+| `openai` | `openai-chat` | `https://api.openai.com` | `LLM_OPENAI_API_KEY` |
+| `claude` | `claude-messages` | `https://api.anthropic.com` | `LLM_CLAUDE_API_KEY` |
+
+`LLM_PROVIDER_ENDPOINT_URL` moves `openai` and `claude` to another host. When it
+is set, their addresses are `<base>/openai` and `<base>/claude`, and a trailing
+slash on the base is forgiven. It is empty by default and never moves `external`
+or `local`. The router and the framework and chat override sources take a remote
+provider's address from `LlmProvider::remoteUrl()` and its key from
+`LlmProvider::requireApiKey()`.
+
+Two provider refusals raise `LLMConfigurationException`, in the env base or in
+an override:
+
+- `Unknown LLM provider '<value>'; expected one of: local, external, openai, claude`
+  for a name outside the list;
+- `LLM profile '<key>' selects provider '<provider>', but <variable> is empty`
+  for a remote provider whose own key variable is empty.
+
+If env selects a remote provider and its key is empty, resolution stops at the
+env base before the router reads any saved setting.
 
 For `local`, the address comes from the role's `url` setting. An empty setting
-uses the role's `HILOS_MODERATION_*_URL`, then `LLM_LOCAL_URL`. For `external`,
-the address and key come from `LLM_EXTERNAL_URL` and `LLM_EXTERNAL_API_KEY`.
-The moderation role's model comes from its own setting or env default on
-either route.
-`LLM_EXTERNAL_CHAT_MODEL` supplies the external model for the built-in
-`default` profile only. See [Service keys](service-keys.md#model-provider-keys)
-for the credential sources an administrator sees.
+uses the role's `HILOS_MODERATION_*_URL`, then `LLM_LOCAL_URL`. The moderation
+role's model comes from its own setting or env default on every provider. In the
+built-in `default` profile, `LLM_LOCAL_CHAT_MODEL` names the `local` model and
+`LLM_EXTERNAL_CHAT_MODEL` names the model on every remote provider, `openai` and
+`claude` included. See [Service keys](service-keys.md#model-provider-keys) for
+the credential sources an administrator sees.
 
 Use `llm:ping` to list profile keys, or `llm:ping hilos.moderation.text` to
-inspect a role's resolved provider, URL and model. The command reports from the
-CLI process's environment and shows key presence and a fingerprint without
-printing the key. Add `--probe` to send a minimal chat request to the resolved
-endpoint. Plain resolution is sufficient for comparing configurations.
+inspect a role's resolved provider, protocol, URL, model, timeout, placement and
+API key. The command reports from the CLI process's environment. Its `api key`
+line reads `present (fp <fingerprint>, env <variable>)`, naming the provider's
+key variable without printing the key, or `absent` for `local`. When resolution
+refuses, the command prints the refusal and a `Responsible env vars` line that
+includes the address and key variables of the remote provider env selects. Add
+`--probe` to send a minimal chat request to the resolved endpoint. Plain
+resolution is sufficient for comparing configurations.
 
 #### Upgrading an existing external role
 
@@ -130,10 +162,10 @@ source. Retain the saved role settings or role env defaults and the existing
 `LLM_EXTERNAL_*` values in their current roles. Keep the key value out of the
 record.
 
-After the named-provider upgrade, an existing `external` choice in settings
-or the role's env still reaches the same configured URL with the same role
-model and env credential, without asking the administrator to enter the key
-again (not in the code yet — HIL-332).
+In the provider list, `external` keeps its name and its sources. An existing
+`external` choice in settings or the role's env still reaches the same
+configured URL with the same role model and env credential, without asking the
+administrator to enter the key again.
 
 To verify the upgrade end to end, compare the effective address, model and
 key source and confirm that a moderation check reaches the same destination
@@ -147,13 +179,12 @@ Choose a model with image support whenever the caller sends pictures. Each
 protocol carries images in its own format.
 
 - Ollama receives base64 image data in `images` on `/api/generate`.
-- The current `external` route sends OpenAI-compatible Chat Completions with
-  text and `image_url` content parts. The client appends `/chat/completions`
-  to the configured base path and uses `/v1` when the URL has no path.
+- The `openai-chat` client sends OpenAI-compatible Chat Completions with
+  text and `image_url` content parts. It appends `/chat/completions` to the
+  profile's base path and uses `/v1` when the URL has no path.
 - Named OpenAI uses the OpenAI address and its own key. A separately named
   OpenAI-compatible service uses its configured base URL and its own key.
-  Both use Chat Completions for text and images
-  (not in the code yet — HIL-2532).
+  Both speak `openai-chat` and share that client for text and images.
 - Named Claude uses the Claude address with the Messages protocol for text and
   images (not in the code yet — HIL-2533).
 
@@ -170,6 +201,14 @@ Use these methods on the framework's `LlmRouter` class.
 - `public function chatClientFor(string $profileKey): AsyncChatLLMInterface`
   resolves the key and passes the resulting profile to
   `ClientFactory::createChatClientForProfile()` to build the configured client.
+
+The factory picks the client by the protocol of the profile's provider:
+`ollama` (`local`) builds `AsyncOllamaChatProvider`, and `openai-chat`
+(`external`, `openai`) builds `AsyncOpenAIChatProvider`. A `claude` profile
+resolves, but building its client raises `LLMConfigurationException`:
+`LLM profile '<key>' uses the claude-messages protocol, which has no client yet`.
+The Claude Messages client takes the place of this refusal
+(not in the code yet — HIL-2533).
 
 In the built-in catalog, `LLM_CHAT_PROVIDER` selects the env provider for
 `default`. `HILOS_MODERATION_TEXT_PROVIDER` selects it for
@@ -221,8 +260,8 @@ through `HILOS_MODERATION_TEXT_URL` and `HILOS_MODERATION_IMAGE_URL` (see
 env addresses apply when the role's URL setting is empty.
 
 The project bot uses `ChatLlmProfileOverrideSource`. If the bot's env base
-resolves as `external` and Settings switches it to `local` with an empty URL,
-the bot uses `LLM_LOCAL_URL`.
+resolves to a remote provider and Settings switches it to `local` with an empty
+URL, the bot uses `LLM_LOCAL_URL`.
 
 ## Non-goals of this ADR
 

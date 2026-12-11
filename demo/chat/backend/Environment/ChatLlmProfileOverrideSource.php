@@ -22,8 +22,9 @@ use Hilos\LLM\Routing\LlmProvider;
  * profile becomes authoritative from the CHAT_*_PROVIDER/MODEL/URL/TIMEOUT
  * settings (admin-editable via the settings page), while the analyzer
  * (env-only, no settings) and framework profiles pass through.
- * Provider is taken from the setting, so an admin can switch a role local <->
- * external; the external URL/API key still come from env (never a settings row).
+ * Provider is taken from the setting, so an admin can switch a role between
+ * local and a remote provider; a remote provider's address and API key still come
+ * from env, from the variables of that provider (never a settings row).
  * An empty URL setting leaves the address the profile got from env, so an address
  * the environment gives one role (the test stand) reaches that role's agent.
  */
@@ -60,7 +61,7 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
      * @param string $timeoutKey Timeout setting key
      * @return LlmProfile Effective profile with settings applied
      * @throws EnvException When an env variable the fallbacks name is missing from the catalog or of the wrong type
-     * @throws LLMConfigurationException When the setting selects external without an API key
+     * @throws LLMConfigurationException When the setting names an unknown provider, or a remote one without its own API key
      * @throws SettingException When a profile setting cannot be read
      */
     private function fromSettings(
@@ -75,17 +76,12 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
         $timeout = Hilos::$setting[$timeoutKey]->float();
         $timeout = $timeout > 0.0 ? $timeout : $profile->timeoutSec;
 
-        if ($provider === LlmProvider::EXTERNAL) {
-            $url = Hilos::$env[EnvConstants::LLM_EXTERNAL_URL]->string();
-            $apiKey = Hilos::$env[EnvConstants::LLM_EXTERNAL_API_KEY]->string();
-            if ($apiKey === '') {
-                throw new LLMConfigurationException(
-                    "LLM profile '{$profile->key}' selects the external provider via settings but has no API key",
-                );
-            }
-        } else {
+        if ($provider === LlmProvider::LOCAL) {
             $url = Hilos::$setting[$urlKey]->string() ?: $this->localUrlFromEnv($profile);
             $apiKey = null;
+        } else {
+            $url = $provider->remoteUrl();
+            $apiKey = $provider->requireApiKey($profile->key);
         }
 
         return new LlmProfile($profile->key, $provider, $url, $model, $apiKey, $timeout, $profile->placement);
@@ -95,8 +91,8 @@ final class ChatLlmProfileOverrideSource implements LlmProfileOverrideSource
      * The local address env gives a role whose URL setting is empty.
      *
      * A profile env resolved as local already carries the role's own address with
-     * the global one behind it. One env resolved as external carries the external
-     * endpoint, which a local client cannot talk to, so the global local address
+     * the global one behind it. One env resolved to a remote provider carries that
+     * provider's endpoint, which a local client cannot talk to, so the global local address
      * stands in — the settings may still switch such a role to local.
      *
      * @param LlmProfile $profile Env-resolved profile

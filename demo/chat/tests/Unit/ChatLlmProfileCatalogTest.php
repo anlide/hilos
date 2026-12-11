@@ -46,7 +46,7 @@ final class ChatLlmProfileCatalogTest extends TestCase
         Hilos::$db = $this->previousDb;
         foreach ([
             'CHAT_BOT_PROVIDER', 'CHAT_BOT_URL', 'CHAT_CONTEXT_ANALYZER_PROVIDER',
-            'LLM_EXTERNAL_API_KEY',
+            'LLM_EXTERNAL_API_KEY', 'LLM_OPENAI_API_KEY',
         ] as $key) {
             putenv($key);
         }
@@ -91,6 +91,20 @@ final class ChatLlmProfileCatalogTest extends TestCase
         self::assertSame(LlmProvider::EXTERNAL, $bot->provider);
         self::assertSame('sk-test', $bot->apiKey);
         self::assertSame(LLMConstants::DEFAULT_EXTERNAL_URL, $bot->url);
+        self::assertSame(ChatLLMConstants::MODEL_BOT, $bot->model);
+    }
+
+    public function testAnOpenAiBotTakesOpenAisAddressAndKeyRatherThanTheExternalOnes(): void
+    {
+        putenv('CHAT_BOT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('LLM_OPENAI_API_KEY=sk-openai');
+        putenv('LLM_EXTERNAL_API_KEY=sk-external');
+
+        $bot = $this->router()->resolve(ChatLLMConstants::PROFILE_BOT);
+
+        self::assertSame(LlmProvider::OPENAI, $bot->provider);
+        self::assertSame('https://api.openai.com', $bot->url);
+        self::assertSame('sk-openai', $bot->apiKey);
         self::assertSame(ChatLLMConstants::MODEL_BOT, $bot->model);
     }
 

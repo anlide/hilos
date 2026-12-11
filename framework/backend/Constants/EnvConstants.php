@@ -237,7 +237,7 @@ enum EnvConstants
 
     // ── LLM ────────────────────────────────────────────────────────────────
 
-    /** @var string LLM chat provider: local | external */
+    /** @var string LLM chat provider: local | external | openai | claude */
     case LLM_CHAT_PROVIDER;
 
     /** @var string Local LLM base URL (e.g. Ollama) */
@@ -246,21 +246,35 @@ enum EnvConstants
     /** @var string Local LLM chat model name */
     case LLM_LOCAL_CHAT_MODEL;
 
-    /** @var string External LLM base URL (e.g. OpenAI) */
+    /** @var string Base URL of the external provider, an OpenAI-compatible service */
     case LLM_EXTERNAL_URL;
 
-    /** @var string External LLM API key */
+    /** @var string API key of the external provider; no other provider reads it */
     case LLM_EXTERNAL_API_KEY;
 
-    /** @var string External LLM chat model name */
+    /** @var string Chat model of the default profile on any remote provider */
     case LLM_EXTERNAL_CHAT_MODEL;
+
+    /** @var string API key of the openai provider; empty refuses a profile that selects it */
+    case LLM_OPENAI_API_KEY;
+
+    /** @var string API key of the claude provider; empty refuses a profile that selects it */
+    case LLM_CLAUDE_API_KEY;
+
+    /**
+     * @var string Base URL the openai and claude providers build their address from, as <base>/openai and
+     * <base>/claude. Empty (the default) leaves each on the provider's own address. The test stand points it
+     * at its own emulator, which is the only reason it is configurable at all; the external and local
+     * providers are not affected.
+     */
+    case LLM_PROVIDER_ENDPOINT_URL;
 
     // ── Framework moderation ────────────────────────────────────────────────
 
-    /** @var string Text moderation provider: local | external */
+    /** @var string Text moderation provider: local | external | openai | claude */
     case HILOS_MODERATION_TEXT_PROVIDER;
 
-    /** @var string Text moderation model name, for either provider */
+    /** @var string Text moderation model name, for any provider */
     case HILOS_MODERATION_TEXT_MODEL;
 
     /** @var string Text moderation local API base URL; empty falls back to LLM_LOCAL_URL */
@@ -269,10 +283,10 @@ enum EnvConstants
     /** @var float Text moderation request timeout in seconds */
     case HILOS_MODERATION_TEXT_TIMEOUT_SEC;
 
-    /** @var string Image moderation provider: local | external */
+    /** @var string Image moderation provider: local | external | openai | claude */
     case HILOS_MODERATION_IMAGE_PROVIDER;
 
-    /** @var string Image moderation model name, for either provider */
+    /** @var string Image moderation model name, for any provider */
     case HILOS_MODERATION_IMAGE_MODEL;
 
     /** @var string Image moderation local API base URL; empty falls back to LLM_LOCAL_URL */
@@ -292,7 +306,7 @@ enum EnvConstants
     /** @var string Context analyzer request timeout in seconds */
     case CHAT_CONTEXT_ANALYZER_TIMEOUT_SEC;
 
-    /** @var string Context analyzer provider: local | external */
+    /** @var string Context analyzer provider: local | external | openai | claude */
     case CHAT_CONTEXT_ANALYZER_PROVIDER;
 
     // ── Chat bot (demo) ────────────────────────────────────────────────────────
@@ -306,7 +320,7 @@ enum EnvConstants
     /** @var string Bot request timeout in seconds */
     case CHAT_BOT_TIMEOUT_SEC;
 
-    /** @var string Bot provider: local | external */
+    /** @var string Bot provider: local | external | openai | claude */
     case CHAT_BOT_PROVIDER;
 
     /** @var string Chat language: ru, en (ISO 639-1). Bots respond in this language. */

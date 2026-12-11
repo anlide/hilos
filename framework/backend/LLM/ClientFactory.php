@@ -9,7 +9,7 @@ use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
-use Hilos\LLM\Routing\LlmProvider;
+use Hilos\LLM\Routing\LlmProtocol;
 use Hilos\LLM\Routing\LlmRouter;
 
 /**
@@ -17,7 +17,8 @@ use Hilos\LLM\Routing\LlmRouter;
  *
  * The low-level provider constructor beneath the routing policy: the
  * {@see LlmRouter} resolves a profile and calls this to get a
- * ready client. Provider comes from the profile's explicit provider field.
+ * ready client. The client is chosen by the protocol of the profile's explicit
+ * provider, so every provider that speaks one protocol shares its client.
  */
 class ClientFactory
 {
@@ -25,21 +26,36 @@ class ClientFactory
      * Create an async chat client from a resolved LLM profile.
      *
      * @param LlmProfile $profile Resolved LLM profile
-     * @return AsyncChatLLMInterface AsyncOpenAIChatProvider (external) or AsyncOllamaChatProvider (local)
-     * @throws LLMConfigurationException When an external profile carries no API key
+     * @return AsyncChatLLMInterface AsyncOllamaChatProvider (ollama) or AsyncOpenAIChatProvider (openai-chat)
+     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
+     *   protocol has no client yet (claude-messages)
      */
     public static function createChatClientForProfile(LlmProfile $profile): AsyncChatLLMInterface
     {
-        if ($profile->provider !== LlmProvider::EXTERNAL) {
-            return new AsyncOllamaChatProvider($profile->url, $profile->model);
-        }
+        return match ($profile->provider->protocol()) {
+            LlmProtocol::OLLAMA => new AsyncOllamaChatProvider($profile->url, $profile->model),
+            LlmProtocol::OPENAI_CHAT => self::openAiChatClient($profile),
+            LlmProtocol::CLAUDE_MESSAGES => throw new LLMConfigurationException(
+                "LLM profile '{$profile->key}' uses the claude-messages protocol, which has no client yet",
+            ),
+        };
+    }
 
+    /**
+     * Builds the OpenAI chat client, refusing a profile without an API key.
+     *
+     * @param LlmProfile $profile Resolved profile whose provider speaks openai-chat
+     * @return AsyncOpenAIChatProvider Client signed with the profile's API key
+     * @throws LLMConfigurationException When the profile carries no API key
+     */
+    private static function openAiChatClient(LlmProfile $profile): AsyncOpenAIChatProvider
+    {
         $apiKey = $profile->apiKey;
         if ($apiKey === null || $apiKey === '') {
             // The same invariant LlmRouter::resolveBase() holds; a profile assembled anywhere else
             // must not slip past it and reach the provider as an `Authorization: Bearer ` header.
             throw new LLMConfigurationException(
-                "LLM profile '{$profile->key}' selects the external provider but has no API key",
+                "LLM profile '{$profile->key}' selects provider '{$profile->provider->value}' but has no API key",
             );
         }
 

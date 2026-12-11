@@ -304,10 +304,17 @@ and set the role's model setting to the Claude model id. A `404` means the key o
 account has no access to the compatibility endpoint — use OpenAI or an
 OpenAI-compatible gateway instead.
 
-> Only one external endpoint and key exist at a time (`LLM_EXTERNAL_*`), so the
-> roles cannot point at two different vendors simultaneously, and switching
-> vendors means editing `.env` and recreating the container. HIL-332 covers the
-> named endpoint/credential catalog that would lift this.
+> The roles can point at different providers at the same time, because each
+> remote provider reads its own variables: `openai` takes `LLM_OPENAI_API_KEY`,
+> `external` takes `LLM_EXTERNAL_URL` and `LLM_EXTERNAL_API_KEY`, and `claude`
+> takes `LLM_CLAUDE_API_KEY`. The compatibility endpoint above is reached as
+> `external`; the `claude` provider speaks the Anthropic Messages protocol, and a
+> role on it fails until that client lands (not in the code yet — HIL-2533).
+> Settings saves only `local` and `external` for a role, with more names to come
+> (not in the code yet — HIL-2538). Select `openai` or `claude` with
+> `HILOS_MODERATION_TEXT_PROVIDER` / `HILOS_MODERATION_IMAGE_PROVIDER` in `.env`,
+> recreate the container, and set the role's model to one that provider serves. A
+> saved `moderation.*.provider` row wins over env.
 
 ## 5. Profile photo and own name — the framework moderator
 

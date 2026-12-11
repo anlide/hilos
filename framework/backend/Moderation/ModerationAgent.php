@@ -104,9 +104,9 @@ class ModerationAgent extends AbstractHilosAgent
     private const int VERDICT_MAX_TOKENS = 32;
 
     /**
-     * Ceiling of a verdict from an external model. Such a model may think before it answers, and what
-     * it thinks counts against this limit, so the local ceiling would cut it off with no answer at
-     * all. A ceiling and not a price: the model is billed for what it uses.
+     * Ceiling of a verdict from a remote model, on any provider but local. Such a model may think
+     * before it answers, and what it thinks counts against this limit, so the local ceiling would cut
+     * it off with no answer at all. A ceiling and not a price: the model is billed for what it uses.
      */
     private const int VERDICT_MAX_TOKENS_EXTERNAL = 1024;
 
@@ -277,7 +277,8 @@ class ModerationAgent extends AbstractHilosAgent
      *
      * @param LlmProfile $profile Effective profile of the next check
      * @return AsyncChatLLMInterface Async client of the profile
-     * @throws LLMConfigurationException When an external profile carries no API key
+     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
+     *   protocol has no client yet (claude-messages)
      */
     protected function createChatClient(LlmProfile $profile): AsyncChatLLMInterface
     {
@@ -475,7 +476,7 @@ class ModerationAgent extends AbstractHilosAgent
             $client->startGenerate($messages, new ChatGenerateOptions(
                 model: $profile->model,
                 timeoutSec: min($profile->timeoutSec, ($this->deadlineAt - $now) / TimeConstants::MS_PER_SECOND),
-                maxTokens: $profile->provider === LlmProvider::EXTERNAL ? self::VERDICT_MAX_TOKENS_EXTERNAL : self::VERDICT_MAX_TOKENS,
+                maxTokens: $profile->provider === LlmProvider::LOCAL ? self::VERDICT_MAX_TOKENS : self::VERDICT_MAX_TOKENS_EXTERNAL,
             ));
             $this->kind = $kind;
         } catch (ImageRenderException $e) {
@@ -744,7 +745,8 @@ class ModerationAgent extends AbstractHilosAgent
      *
      * @param LlmProfile $profile Effective profile of the next check
      * @return AsyncChatLLMInterface Client for the next check
-     * @throws LLMConfigurationException When an external profile carries no API key
+     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
+     *   protocol has no client yet (claude-messages)
      */
     private function clientOf(LlmProfile $profile): AsyncChatLLMInterface
     {

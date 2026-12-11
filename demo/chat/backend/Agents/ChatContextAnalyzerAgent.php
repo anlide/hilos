@@ -22,7 +22,7 @@ use Hilos\LLM\Agent\AbstractLlmChatAgent;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMException;
-use Hilos\LLM\Routing\LlmProvider;
+use Hilos\LLM\Routing\LlmProtocol;
 use Hilos\Utils\Helpers\JsonHelper;
 
 /**
@@ -177,7 +177,7 @@ PROMPT;
             model: $this->profile->model,
             timeoutSec: $this->profile->timeoutSec,
             maxTokens: ChatContextAnalyzerConstants::MAX_RESPONSE_TOKENS,
-            responseFormat: $this->profile->provider === LlmProvider::EXTERNAL
+            responseFormat: $this->profile->provider->protocol() === LlmProtocol::OPENAI_CHAT
                 ? [ChatContextAnalyzerConstants::RESPONSE_FORMAT_TYPE => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON_OBJECT]
                 : [ChatContextAnalyzerConstants::RESPONSE_FORMAT_FORMAT => ChatContextAnalyzerConstants::RESPONSE_FORMAT_JSON],
         );

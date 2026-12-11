@@ -6,8 +6,10 @@ namespace Hilos\Core\CLI\Commands;
 
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Constants\TimeConstants;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 use Hilos\LLM\ClientFactory;
 use Hilos\LLM\DTO\ChatGenerateOptions;
@@ -17,6 +19,7 @@ use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
+use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
 
 /**
@@ -94,11 +97,12 @@ Command: llm:ping [profile] [--probe]
 Description:
   Answer two questions about a running install: what an LLM profile resolves to,
   and whether that endpoint actually answers. With no argument, lists the catalog
-  profile keys. With a profile, prints its resolution (provider, url, model,
-  timeout, placement, api key fingerprint); --probe also sends one minimal chat
-  request and reports latency and the start of the reply. The api key itself is
-  never printed. Runs inside the CLI process, so it works when the daemon is down,
-  but it reports the CLI process's environment, not the daemon container's.
+  profile keys. With a profile, prints its resolution (provider, protocol, url,
+  model, timeout, placement, api key fingerprint and the provider's key variable);
+  --probe also sends one minimal chat request and reports latency and the start of
+  the reply. The api key itself is never printed. Runs inside the CLI process, so
+  it works when the daemon is down, but it reports the CLI process's environment,
+  not the daemon container's.
 
 Arguments:
   profile    Catalog profile key to resolve (e.g. default)
@@ -119,6 +123,7 @@ HELP;
      * @param array<string, mixed> $options Parsed options (--probe flag)
      * @param list<string> $args Positional args; the first is the profile key
      * @return int Exit code (0 on success)
+     * @throws EnvException When the provider variable of a profile that failed to resolve cannot be read for the hint
      */
     public function execute(array $options, array $args): int
     {
@@ -145,7 +150,7 @@ HELP;
         try {
             $base = $router->resolveBase($profileKey);
             $profile = $router->resolve($profileKey);
-            $this->printResolution($base, $profile, $catalog[$profileKey]);
+            $this->printResolution($base, $profile);
 
             if (($options[self::OPTION_PROBE] ?? false) === true) {
                 return $this->probe($profile);
@@ -178,17 +183,17 @@ HELP;
      *
      * @param LlmProfile $base Env-backed profile, before any runtime override
      * @param LlmProfile $profile Effective profile, after any override
-     * @param array<string, mixed> $entry Catalog entry (env-variable names)
      */
-    private function printResolution(LlmProfile $base, LlmProfile $profile, array $entry): void
+    private function printResolution(LlmProfile $base, LlmProfile $profile): void
     {
         $this->line('profile', $profile->key);
         $this->line('provider', $this->marked($profile->provider->value, $base->provider->value));
+        $this->line('protocol', $this->marked($profile->provider->protocol()->value, $base->provider->protocol()->value));
         $this->line('url', $this->marked($profile->url, $base->url));
         $this->line('model', $this->marked($profile->model, $base->model));
         $this->line('timeout', $this->marked("{$profile->timeoutSec}s", "{$base->timeoutSec}s"));
         $this->line('placement', $this->marked($profile->placement ?? '-', $base->placement ?? '-'));
-        $this->line('api key', $this->apiKeyValue($profile, $entry));
+        $this->line('api key', $this->apiKeyValue($profile));
 
         echo "\nNote: this is what the profile resolves to right now. An in-flight request\n";
         echo "keeps the profile it started with. Whether a running agent re-resolves\n";
@@ -210,11 +215,10 @@ HELP;
     /**
      * Renders the api key line without exposing the secret.
      *
-     * @param LlmProfile $profile Effective profile carrying the api key
-     * @param array<string, mixed> $entry Catalog entry (for the api key env name)
+     * @param LlmProfile $profile Effective profile carrying the api key and the provider it came from
      * @return string `present (fp <8 hex>, env <NAME>)` or `absent`
      */
-    private function apiKeyValue(LlmProfile $profile, array $entry): string
+    private function apiKeyValue(LlmProfile $profile): string
     {
         $key = $profile->apiKey;
         if ($key === null || $key === '') {
@@ -222,7 +226,7 @@ HELP;
         }
 
         $fingerprint = substr(hash('sha256', $key), 0, 8);
-        $envName = (string) ($entry[LlmProfileCatalogConstants::API_KEY_ENV] ?? '?');
+        $envName = $profile->provider->apiKeyEnv()?->name ?? '?';
 
         return "present (fp {$fingerprint}, env {$envName})";
     }
@@ -239,10 +243,15 @@ HELP;
     }
 
     /**
-     * Collects the entry's non-null env-variable names for a config-error hint.
+     * Collects the env-variable names responsible for a profile, for a config-error hint.
+     *
+     * The entry's own non-null fields, then the address and API key variables of the provider the
+     * entry's provider variable names in env. A provider name outside the list adds nothing: the
+     * entry's fields are all the hint can name.
      *
      * @param array<string, mixed> $entry Catalog entry
      * @return string Comma-separated env-variable names
+     * @throws EnvException When the entry's provider variable is missing from the catalog or of the wrong type
      */
     private function envVarNames(array $entry): string
     {
@@ -251,9 +260,7 @@ HELP;
             LlmProfileCatalogConstants::LOCAL_URL_ENV,
             LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV,
             LlmProfileCatalogConstants::LOCAL_MODEL_ENV,
-            LlmProfileCatalogConstants::EXTERNAL_URL_ENV,
             LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV,
-            LlmProfileCatalogConstants::API_KEY_ENV,
             LlmProfileCatalogConstants::TIMEOUT_ENV,
         ];
 
@@ -265,7 +272,39 @@ HELP;
             }
         }
 
+        $providerEnv = $entry[LlmProfileCatalogConstants::PROVIDER_ENV] ?? null;
+        $provider = is_string($providerEnv) && $providerEnv !== ''
+            ? LlmProvider::tryFrom(Hilos::$env[$providerEnv]->string())
+            : null;
+        if ($provider !== null) {
+            array_push($names, ...$this->providerEnvNames($provider));
+        }
+
         return $names === [] ? '(none)' : implode(', ', $names);
+    }
+
+    /**
+     * Names the env variables a provider brings beside the catalog entry: its address and its API key.
+     *
+     * @param LlmProvider $provider Provider the entry resolves to
+     * @return list<string> Address and API key variable names; none for local, whose fields are the entry's own
+     */
+    private function providerEnvNames(LlmProvider $provider): array
+    {
+        $urlEnv = match ($provider) {
+            LlmProvider::LOCAL => null,
+            LlmProvider::EXTERNAL => EnvConstants::LLM_EXTERNAL_URL,
+            LlmProvider::OPENAI, LlmProvider::CLAUDE => EnvConstants::LLM_PROVIDER_ENDPOINT_URL,
+        };
+
+        $names = [];
+        foreach ([$urlEnv, $provider->apiKeyEnv()] as $env) {
+            if ($env !== null) {
+                $names[] = $env->name;
+            }
+        }
+
+        return $names;
     }
 
     /**
@@ -277,7 +316,8 @@ HELP;
      *
      * @param LlmProfile $profile Effective profile to probe
      * @return int Exit code (SUCCESS, TIMEOUT, or ERROR)
-     * @throws LLMConfigurationException When an external profile carries no API key
+     * @throws LLMConfigurationException When an openai-chat profile carries no API key, or the profile's
+     *   protocol has no client yet (claude-messages)
      */
     private function probe(LlmProfile $profile): int
     {

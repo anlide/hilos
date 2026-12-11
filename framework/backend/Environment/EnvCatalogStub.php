@@ -195,6 +195,9 @@ final class EnvCatalogStub implements CatalogProviderInterface
                 LLMConstants::DEFAULT_EXTERNAL_CHAT_MODEL,
                 emptyIsMissing: true,
             ),
+            EnvConstants::LLM_OPENAI_API_KEY->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', sensitive: true),
+            EnvConstants::LLM_CLAUDE_API_KEY->name => self::entry(EnvCatalogConstants::TYPE_STRING, '', sensitive: true),
+            EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => self::entry(EnvCatalogConstants::TYPE_STRING, ''),
             EnvConstants::HILOS_MODERATION_TEXT_PROVIDER->name => self::entry(
                 EnvCatalogConstants::TYPE_STRING,
                 LLMConstants::PROVIDER_LOCAL,

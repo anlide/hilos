@@ -37,6 +37,12 @@ final class LLMConstants
     /** @var string Provider type: local */
     public const string PROVIDER_LOCAL = 'local';
 
-    /** @var string Provider type: external */
+    /** @var string Provider type: external (an OpenAI-compatible service at LLM_EXTERNAL_URL) */
     public const string PROVIDER_EXTERNAL = 'external';
+
+    /** @var string Provider type: OpenAI's own API */
+    public const string PROVIDER_OPENAI = 'openai';
+
+    /** @var string Provider type: Anthropic's own API */
+    public const string PROVIDER_CLAUDE = 'claude';
 }

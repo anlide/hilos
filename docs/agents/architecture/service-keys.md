@@ -70,8 +70,8 @@ or an env catalog constant, and `null` leaves the row without an env source.
 catalog lists the credential once under its provider.
 
 Today the framework catalog declares `LLM_EXTERNAL_API_KEY` as the env-only
-**Outside model API key** row. Supply that env variable for the current
-`external` route and select the role's provider and model in Settings. See
+**Outside model API key** row. Supply that env variable for the `external`
+provider and select the role's provider and model in Settings. See
 [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override).
 
 Integrations shows one Service keys row each for OpenAI, the OpenAI-compatible
@@ -256,7 +256,11 @@ another after synchronization (not in the code yet — HIL-2542).
 
 For an existing `external` role, keep its configured env key during the
 [upgrade](llm-routing.md#upgrading-an-existing-external-role). The existing env
-credential remains in use without re-entry (not in the code yet — HIL-332).
+credential remains in use without re-entry.
+
+The `openai` and `claude` providers read `LLM_OPENAI_API_KEY` and
+`LLM_CLAUDE_API_KEY`, which the environment catalog declares as `sensitive`.
+Their Service keys rows are separate work (not in the code yet — HIL-2535).
 
 ## A Section That Uses A Key
 

@@ -9,12 +9,14 @@ namespace Hilos\LLM\Routing;
  *
  * A catalog entry maps a profile to the env variables that supply each field,
  * so profiles stay env-overridable per field (env defaults, later a settings
- * override). The local/external pair lets one profile resolve to either
- * provider depending on its provider env, choosing the matching url/model.
+ * override). The local/remote pair lets one profile resolve to any provider
+ * depending on its provider env, choosing the matching model, and the local
+ * address when the provider is local. A remote provider's address and API key
+ * are not fields of the entry: they belong to the provider ({@see LlmProvider}).
  */
 final class LlmProfileCatalogConstants
 {
-    /** Env key holding the provider ('local' | 'external'). */
+    /** Env key holding the provider ('local' | 'external' | 'openai' | 'claude'). */
     public const string PROVIDER_ENV = 'providerEnv';
 
     /** Env key for the base URL used when the provider resolves to local. */
@@ -26,14 +28,8 @@ final class LlmProfileCatalogConstants
     /** Env key for the model used when the provider resolves to local. */
     public const string LOCAL_MODEL_ENV = 'localModelEnv';
 
-    /** Env key for the base URL used when the provider resolves to external. */
-    public const string EXTERNAL_URL_ENV = 'externalUrlEnv';
-
-    /** Env key for the model used when the provider resolves to external. */
+    /** Env key for the model used when the provider resolves to any remote provider. */
     public const string EXTERNAL_MODEL_ENV = 'externalModelEnv';
-
-    /** Env key for the API key (external only). */
-    public const string API_KEY_ENV = 'apiKeyEnv';
 
     /** Optional env key for the request timeout; null falls back to the default. */
     public const string TIMEOUT_ENV = 'timeoutEnv';

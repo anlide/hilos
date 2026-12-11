@@ -37,7 +37,10 @@ final class LlmPingCommandTest extends TestCase
     {
         Hilos::$env = $this->previousEnv;
         Hilos::$llm = $this->previousLlm;
-        foreach (['LLM_CHAT_PROVIDER', 'LLM_EXTERNAL_API_KEY'] as $key) {
+        foreach ([
+            'LLM_CHAT_PROVIDER', 'LLM_EXTERNAL_API_KEY',
+            'LLM_OPENAI_API_KEY', 'LLM_CLAUDE_API_KEY', 'LLM_PROVIDER_ENDPOINT_URL',
+        ] as $key) {
             putenv($key);
         }
     }
@@ -70,6 +73,32 @@ final class LlmPingCommandTest extends TestCase
         self::assertStringContainsString(LLMConstants::PROVIDER_EXTERNAL, $output['text']);
         self::assertStringContainsString('present (fp ', $output['text']);
         self::assertStringNotContainsString('sk-super-secret-value', $output['text']);
+    }
+
+    public function testAnOpenAiResolutionNamesItsProtocolAddressAndKeyVariableWithoutTheKey(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('LLM_OPENAI_API_KEY=sk-openai-secret-value');
+
+        $output = $this->invoke([], ['default']);
+
+        self::assertSame(ExitCode::SUCCESS, $output['exit']);
+        self::assertStringContainsString('provider:  openai', $output['text']);
+        self::assertStringContainsString('protocol:  openai-chat', $output['text']);
+        self::assertStringContainsString('url:       https://api.openai.com', $output['text']);
+        self::assertStringContainsString('env LLM_OPENAI_API_KEY', $output['text']);
+        self::assertStringNotContainsString('sk-openai-secret-value', $output['text']);
+    }
+
+    public function testOpenAiWithoutItsKeyIsConfigErrorNamingItsKeyVariable(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('LLM_OPENAI_API_KEY=');
+
+        $output = $this->invoke([], ['default']);
+
+        self::assertSame(ExitCode::CONFIG_ERROR, $output['exit']);
+        self::assertMatchesRegularExpression('/^Responsible env vars: .*LLM_OPENAI_API_KEY/m', $output['text']);
     }
 
     public function testExternalWithoutKeyIsConfigError(): void

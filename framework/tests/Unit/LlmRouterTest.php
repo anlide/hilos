@@ -17,6 +17,7 @@ use Hilos\LLM\Exception\LLMConfigurationException;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProfileCatalogConstants;
 use Hilos\LLM\Routing\LlmProfileOverrideSource;
+use Hilos\LLM\Routing\LlmProtocol;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
 use Hilos\Moderation\ModerationLlmConstants;
@@ -24,7 +25,8 @@ use Hilos\Moderation\ModerationSettingsCatalog;
 use PHPUnit\Framework\TestCase;
 
 /**
- * Unit tests for the LLM profile router (HIL-257) and its built-in moderator profiles (HIL-1625).
+ * Unit tests for the LLM profile router (HIL-257), its built-in moderator profiles (HIL-1625) and the closed provider
+ * list with each provider's own address and API key (HIL-332).
  */
 final class LlmRouterTest extends TestCase
 {
@@ -35,6 +37,12 @@ final class LlmRouterTest extends TestCase
     private const string EXTERNAL_URL = 'https://external.test/v1';
 
     private const string API_KEY = 'sk-test';
+
+    private const string OPENAI_API_KEY = 'sk-openai';
+
+    private const string CLAUDE_API_KEY = 'sk-claude';
+
+    private const string STAND_BASE = 'https://emulator.test:18000/llm';
 
     private ?EnvAccessor $previousEnv = null;
     private ?SettingsAccessor $previousSetting = null;
@@ -57,7 +65,8 @@ final class LlmRouterTest extends TestCase
         Hilos::$db = $this->previousDb;
         foreach ([
             'LLM_CHAT_PROVIDER', 'LLM_EXTERNAL_API_KEY', 'LLM_EXTERNAL_URL', 'LLM_LOCAL_URL',
-            'HILOS_MODERATION_TEXT_PROVIDER', 'HILOS_MODERATION_TEXT_URL',
+            'LLM_OPENAI_API_KEY', 'LLM_CLAUDE_API_KEY', 'LLM_PROVIDER_ENDPOINT_URL',
+            'HILOS_MODERATION_TEXT_PROVIDER', 'HILOS_MODERATION_TEXT_URL', 'HILOS_MODERATION_TEXT_MODEL',
             'HILOS_MODERATION_IMAGE_PROVIDER', 'HILOS_MODERATION_IMAGE_URL',
         ] as $key) {
             putenv($key);
@@ -114,6 +123,7 @@ final class LlmRouterTest extends TestCase
         putenv('LLM_CHAT_PROVIDER=frontier');
 
         $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage("Unknown LLM provider 'frontier'; expected one of: local, external, openai, claude");
 
         new LlmRouter()->resolve('default');
     }
@@ -131,6 +141,100 @@ final class LlmRouterTest extends TestCase
         putenv('LLM_EXTERNAL_API_KEY=sk-test');
 
         self::assertInstanceOf(AsyncOpenAIChatProvider::class, new LlmRouter()->chatClientFor('default'));
+    }
+
+    public function testChatClientForOpenAiBuildsOpenAiProvider(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('LLM_OPENAI_API_KEY=' . self::OPENAI_API_KEY);
+
+        self::assertInstanceOf(AsyncOpenAIChatProvider::class, new LlmRouter()->chatClientFor('default'));
+    }
+
+    public function testChatClientForClaudeIsAConfigurationErrorUntilItHasAClient(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_CLAUDE);
+        putenv('LLM_CLAUDE_API_KEY=' . self::CLAUDE_API_KEY);
+
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage("LLM profile 'default' uses the claude-messages protocol, which has no client yet");
+
+        new LlmRouter()->chatClientFor('default');
+    }
+
+    public function testOpenAiWithoutItsOwnKeyIsRefusedByItsVariableAndDoesNotTakeTheExternalKey(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('LLM_EXTERNAL_API_KEY=' . self::API_KEY);
+        putenv('LLM_OPENAI_API_KEY=');
+
+        $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage("LLM profile 'default' selects provider 'openai', but LLM_OPENAI_API_KEY is empty");
+
+        new LlmRouter()->resolve('default');
+    }
+
+    public function testTwoRolesOnTwoProvidersFromEnvEachGetTheirOwnAddressProtocolAndKey(): void
+    {
+        putenv('HILOS_MODERATION_TEXT_PROVIDER=' . LLMConstants::PROVIDER_OPENAI);
+        putenv('HILOS_MODERATION_IMAGE_PROVIDER=' . LLMConstants::PROVIDER_CLAUDE);
+        putenv('LLM_OPENAI_API_KEY=' . self::OPENAI_API_KEY);
+        putenv('LLM_CLAUDE_API_KEY=' . self::CLAUDE_API_KEY);
+        putenv('LLM_EXTERNAL_API_KEY=' . self::API_KEY);
+        $this->savedSettings([]);
+        $router = new LlmRouter();
+
+        $this->assertOpenAiTextAndClaudeImage(
+            $router->resolveBase(ModerationLlmConstants::PROFILE_TEXT),
+            $router->resolveBase(ModerationLlmConstants::PROFILE_IMAGE),
+        );
+        $this->assertOpenAiTextAndClaudeImage(
+            $router->resolve(ModerationLlmConstants::PROFILE_TEXT),
+            $router->resolve(ModerationLlmConstants::PROFILE_IMAGE),
+        );
+    }
+
+    public function testTwoRolesOnTwoProvidersFromSavedSettingsEachGetTheirOwnAddressProtocolAndKey(): void
+    {
+        putenv('LLM_OPENAI_API_KEY=' . self::OPENAI_API_KEY);
+        putenv('LLM_CLAUDE_API_KEY=' . self::CLAUDE_API_KEY);
+        putenv('LLM_EXTERNAL_API_KEY=' . self::API_KEY);
+        $this->savedSettings([
+            ModerationSettingsCatalog::TEXT_PROVIDER => LLMConstants::PROVIDER_OPENAI,
+            ModerationSettingsCatalog::IMAGE_PROVIDER => LLMConstants::PROVIDER_CLAUDE,
+        ]);
+        $router = new LlmRouter();
+
+        self::assertSame(LlmProvider::LOCAL, $router->resolveBase(ModerationLlmConstants::PROFILE_TEXT)->provider);
+        $this->assertOpenAiTextAndClaudeImage(
+            $router->resolve(ModerationLlmConstants::PROFILE_TEXT),
+            $router->resolve(ModerationLlmConstants::PROFILE_IMAGE),
+        );
+    }
+
+    public function testAnExternalRoleKeepsItsAddressKeyAndModelBesideAnOpenAiKeyAndAStandBase(): void
+    {
+        putenv('LLM_CHAT_PROVIDER=' . LLMConstants::PROVIDER_EXTERNAL);
+        putenv('HILOS_MODERATION_TEXT_PROVIDER=' . LLMConstants::PROVIDER_EXTERNAL);
+        putenv('HILOS_MODERATION_TEXT_MODEL=text-external');
+        putenv('LLM_EXTERNAL_URL=' . self::EXTERNAL_URL);
+        putenv('LLM_EXTERNAL_API_KEY=' . self::API_KEY);
+        putenv('LLM_OPENAI_API_KEY=' . self::OPENAI_API_KEY);
+        putenv('LLM_PROVIDER_ENDPOINT_URL=' . self::STAND_BASE);
+        $this->savedSettings([]);
+        $router = new LlmRouter();
+
+        $default = $router->resolve('default');
+        $text = $router->resolve(ModerationLlmConstants::PROFILE_TEXT);
+
+        self::assertSame(LlmProvider::EXTERNAL, $default->provider);
+        self::assertSame(self::EXTERNAL_URL, $default->url);
+        self::assertSame(self::API_KEY, $default->apiKey);
+        self::assertSame(LLMConstants::DEFAULT_EXTERNAL_CHAT_MODEL, $default->model);
+        self::assertSame(LlmProvider::EXTERNAL, $text->provider);
+        self::assertSame(self::EXTERNAL_URL, $text->url);
+        self::assertSame(self::API_KEY, $text->apiKey);
+        self::assertSame('text-external', $text->model);
     }
 
     public function testOverrideSourceReplacesResolvedProfile(): void
@@ -330,6 +434,7 @@ final class LlmRouterTest extends TestCase
         $this->savedSettings([ModerationSettingsCatalog::IMAGE_PROVIDER => 'frontier']);
 
         $this->expectException(LLMConfigurationException::class);
+        $this->expectExceptionMessage("Unknown LLM provider 'frontier'; expected one of: local, external, openai, claude");
 
         new LlmRouter()->resolve(ModerationLlmConstants::PROFILE_IMAGE);
     }
@@ -416,6 +521,24 @@ final class LlmRouterTest extends TestCase
     }
 
     /**
+     * Asserts the text role on OpenAI and the image role on Claude, each with its own address, protocol and key.
+     *
+     * @param LlmProfile $text Resolved text moderation profile
+     * @param LlmProfile $image Resolved image moderation profile
+     */
+    private function assertOpenAiTextAndClaudeImage(LlmProfile $text, LlmProfile $image): void
+    {
+        self::assertSame(LlmProvider::OPENAI, $text->provider);
+        self::assertSame(LlmProtocol::OPENAI_CHAT, $text->provider->protocol());
+        self::assertSame('https://api.openai.com', $text->url);
+        self::assertSame(self::OPENAI_API_KEY, $text->apiKey);
+        self::assertSame(LlmProvider::CLAUDE, $image->provider);
+        self::assertSame(LlmProtocol::CLAUDE_MESSAGES, $image->provider->protocol());
+        self::assertSame('https://api.anthropic.com', $image->url);
+        self::assertSame(self::CLAUDE_API_KEY, $image->apiKey);
+    }
+
+    /**
      * Installs a settings accessor answering the given saved values, the catalog default otherwise.
      *
      * Built after the case's env is set: the moderation defaults are read from env when the catalog is.
@@ -468,9 +591,7 @@ final class LlmRouterProjectTestCatalog implements CatalogProviderInterface
             LlmProfileCatalogConstants::LOCAL_URL_ENV => EnvConstants::LLM_LOCAL_URL->name,
             LlmProfileCatalogConstants::LOCAL_URL_FALLBACK_ENV => null,
             LlmProfileCatalogConstants::LOCAL_MODEL_ENV => EnvConstants::HILOS_MODERATION_TEXT_MODEL->name,
-            LlmProfileCatalogConstants::EXTERNAL_URL_ENV => EnvConstants::LLM_EXTERNAL_URL->name,
             LlmProfileCatalogConstants::EXTERNAL_MODEL_ENV => EnvConstants::HILOS_MODERATION_TEXT_MODEL->name,
-            LlmProfileCatalogConstants::API_KEY_ENV => EnvConstants::LLM_EXTERNAL_API_KEY->name,
             LlmProfileCatalogConstants::TIMEOUT_ENV => null,
             LlmProfileCatalogConstants::PLACEMENT => null,
         ];
