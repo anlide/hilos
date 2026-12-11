@@ -1161,6 +1161,16 @@ failing with refusal if any required address is already occupied.
 `i18n.countryState()` and `i18n.connectionCountry()` change stand state for one
 test. Cleanup restores the state each call found.
 
+`framework/frontend/scripts/contactsFixtures.mjs` over
+`framework/frontend/scripts/contacts.mjs` follows the same contract for
+Contacts: `createContactsFixtureScope` and `contactsFixtures` provide `block()`
+and `contact()` (capturing each committed primary `id` for LIFO cleanup),
+`ownBlockTitle()` (reserving a test-owned UI block title via `--title` clear
+before and after the UI step), and `introLine()` (capturing a
+`contacts.intro_line` snapshot via `framework/frontend/scripts/settings.mjs`,
+arming `restoreSetting` before writing via `settings:set`, and restoring it on
+teardown).
+
 From `demo/*/tests/e2e/tests/`, the real fixture binding is:
 
 ```ts

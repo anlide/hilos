@@ -20,6 +20,10 @@ use Hilos\Auth\AccountOperation\DTO\AccountOperationAnswerSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountOperationAskSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergeHandoverSignalData;
 use Hilos\Auth\AccountOperation\DTO\AccountMergePersonalHandoverSignalData;
+use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
 use Hilos\Database\ChangeLog\ChangeLogAgeCommandData;
 use Hilos\Database\ChangeLog\ChangeLogForgetCommandData;
 use Hilos\Database\ChangeLog\CustomTriggerFiredSignalData;
@@ -2573,6 +2577,10 @@ final class ChatTopologyRegistryTest extends TestCase
             CliCommands::I18N_TEST_LANGUAGE_NAMES_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
             CliCommands::I18N_TEST_COUNTRY_NAMES_SEED => HilosAgentType::HILOS_I18N_LIBRARY,
             CliCommands::I18N_TEST_COUNTRY_NAMES_CLEAR => HilosAgentType::HILOS_I18N_LIBRARY,
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
             ModerationCommandConstants::TEST_OBSERVE => HilosAgentType::HILOS_MODERATOR,
             ChatCommandConstants::BOT_TEST_ANSWER_NOW => AgentType::LIBRARY,
             ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => AgentType::LIBRARY,
@@ -2617,6 +2625,10 @@ final class ChatTopologyRegistryTest extends TestCase
         $this->assertSame([
             ChatCommandConstants::SUBMISSION_TEST_OBSERVE => SubmissionObserveCommandData::class,
             ChatCommandConstants::SEND_PAUSE_TEST_END => SendPauseEndCommandData::class,
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => ContactsTestBlockCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => ContactsTestBlockClearCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => ContactsTestContactCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => ContactsTestContactClearCommandData::class,
             ModerationCommandConstants::TEST_OBSERVE => ModerationObserveCommandData::class,
             ChatCommandConstants::BOT_TEST_ANSWER_NOW => BotAnswerNowCommandData::class,
             ChatCommandConstants::BOT_TEST_EXTRAS_CREATE => BotExtrasCreateCommandData::class,

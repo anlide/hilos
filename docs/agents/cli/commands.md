@@ -352,6 +352,58 @@ rotating the session token or sending a registration acknowledgement. Success pr
 with `sessionId` and `userId`; it does not print the session token. It refuses an already
 authenticated session rather than taking it over.
 
+### Contacts fixture commands
+
+| Command | Site | Description |
+|---|---|---|
+| `test:contacts:block:create` | `daemon` | Create a contact block fixture through the contacts library |
+| `test:contacts:block:clear` | `daemon` | Clear a contact block fixture and its contacts by id or exact title |
+| `test:contacts:contact:create` | `daemon` | Create a contact fixture inside an existing block through the contacts library |
+| `test:contacts:contact:clear` | `daemon` | Clear one contact fixture by id through the contacts library |
+
+```text
+test:contacts:block:create <title> [--description=<text>] [--position=<N>]
+test:contacts:block:clear <id> | --title=<title>
+test:contacts:contact:create <blockId> <type> <value> [--label=<text>] [--visible=0|1] [--position=<N>]
+test:contacts:contact:clear <id>
+```
+
+All four commands extend `AbstractCommandChannelTestCommand`, implement
+`DatabaseFreeCommand`, and are answered by `ContactsLibraryAgent`
+(`HILOS_CONTACTS_LIBRARY`), the single writer of `hilos_contact_block` and
+`hilos_contact` ([contacts.md](../architecture/contacts.md)). They refuse on a
+production-like environment.
+
+- `test:contacts:block:create` creates a contact block with a required non-empty `<title>`,
+  optional `--description=<text>` (defaults to `null`), and optional positive integer
+  `--position=<N>` (appends after the current last block when omitted). Success prints one
+  JSON line: `{"id":1,"title":"Support","description":null,"position":1}`.
+- `test:contacts:block:clear` takes either a positive integer `<id>` or a non-empty
+  `--title=<title>` (strictly mutually exclusive; giving neither or both prints usage and
+  exits 2). Clearing by `<id>` deletes that block and its contacts; clearing by `--title`
+  normalizes the title and deletes every block whose title matches exactly, together with
+  its contacts. Both forms are idempotent when no matching block exists. Success prints one
+  JSON line: `{"deletedIds":[1]}` (or `{"deletedIds":[]}` when already absent).
+- `test:contacts:contact:create` creates a contact inside an existing positive integer
+  `<blockId>` with a closed `<type>` from `ContactType` and a `<value>` normalized on the
+  server, plus optional `--label=<text>` (defaults to `null`), `--visible=0|1` (defaults to
+  `1`), and optional positive integer `--position=<N>` (appends inside the block when
+  omitted). Success prints one JSON line:
+  `{"id":10,"blockId":1,"type":"email","label":null,"value":"support@example.com","position":1,"visible":true}`.
+- `test:contacts:contact:clear` deletes a single contact by positive integer `<id>`
+  (idempotent when absent). Success prints one JSON line: `{"id":10,"deleted":true}` (or
+  `false` when already absent).
+
+**Ownership and cleanup.** A test removes rows created through `create` by their committed
+primary `id`, never with a blanket clear. When adding a block through the UI is itself the
+subject under test, reserve its unique test-owned title with `--title` before and after the
+UI step so teardown removes only blocks matching that title without touching unrelated
+blocks. The intro-line setting (`contacts.intro_line`) is written through `settings:set`
+and restored from a captured snapshot via `framework/frontend/scripts/settings.mjs`. The
+shared Node wrappers live in `framework/frontend/scripts/contacts.mjs`, and the Playwright
+test-scoped fixture lives in `framework/frontend/scripts/contactsFixtures.mjs`
+([Preconditions — test commands with owned cleanup](../frontend/testing-strategy.md#preconditions--test-commands-with-owned-cleanup)).
+
 ### Status moment and settings write commands
 
 Three Status commands bring a production-clock moment to now, so a spec waits for no
@@ -830,6 +882,9 @@ arm, peer detach, or shutdown. Available on non-production cluster nodes with bo
 signal probes registered),
 `test:notification:emit`, `test:user:create` and `test:session:bind`
 (the CLI sends each to its owning library and prints the reply; database work stays in the daemon),
+`test:contacts:block:create`, `test:contacts:block:clear`, `test:contacts:contact:create` and
+`test:contacts:contact:clear` (the CLI sends each to the Contacts library and prints the JSON reply;
+database work stays in the daemon),
 `test:status:heartbeat:stale`, `test:status:heartbeat:now`, `test:status:work:start`,
 `test:status:silence:remove` and `test:settings:write` (the same shape: the Status owner or the
 settings library answers and writes, and the CLI process has nothing to read or write —

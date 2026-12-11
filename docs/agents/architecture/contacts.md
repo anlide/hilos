@@ -275,10 +275,15 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
   `concert-tickets`, `preferans`), removing Angular from `HILOS_UNBUILT_PAGES`
   (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
-Prepare end-to-end test preconditions through `test:contacts:*` CLI commands
-and a shared fixture that cleans up only the rows it created
-(not in the code yet — HIL-2489); distributing end-to-end scenarios across the
-carrier demos of the three view layers belongs to HIL-2506.
+Prepare end-to-end test preconditions through the four test-only CLI commands
+(`test:contacts:block:create`, `test:contacts:block:clear`,
+`test:contacts:contact:create`, `test:contacts:contact:clear`; see
+[Contacts fixture commands](../cli/commands.md#contacts-fixture-commands)) and
+the shared Playwright fixture in `framework/frontend/scripts/contactsFixtures.mjs`
+over `framework/frontend/scripts/contacts.mjs`, which cleans up only the rows it
+created or explicitly reserved and restores `contacts.intro_line` to its
+captured snapshot; distributing end-to-end scenarios across the carrier demos of
+the three view layers belongs to HIL-2506.
 
 `demo/chat` activates `HilosFeature::CONTACTS` and starts empty without contact
 seeds (migrations `184_framework_install_contact_block.sql` and

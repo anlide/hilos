@@ -468,6 +468,18 @@ final class CliCommands
     /** Clear the fixed country names fixture through its owning library (test-only). */
     public const string I18N_TEST_COUNTRY_NAMES_CLEAR = 'test:i18n:country-names:clear';
 
+    /** Create a contact block fixture through the live contacts library (test-only). */
+    public const string CONTACTS_TEST_BLOCK_CREATE = 'test:contacts:block:create';
+
+    /** Clear a contact block fixture and its contacts through the live contacts library (test-only). */
+    public const string CONTACTS_TEST_BLOCK_CLEAR = 'test:contacts:block:clear';
+
+    /** Create a contact fixture through the live contacts library (test-only). */
+    public const string CONTACTS_TEST_CONTACT_CREATE = 'test:contacts:contact:create';
+
+    /** Clear a contact fixture through the live contacts library (test-only). */
+    public const string CONTACTS_TEST_CONTACT_CLEAR = 'test:contacts:contact:clear';
+
     /**
      * Append lines to this node's own log through the live daemon (test-only).
      *

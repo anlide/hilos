@@ -4,9 +4,18 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Contacts;
 
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Contacts\ContactsTestCommandConstants;
+use Hilos\Contacts\DTO\ContactsTestBlockClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestBlockCreateCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactClearCommandData;
+use Hilos\Contacts\DTO\ContactsTestContactCreateCommandData;
 use Hilos\Contacts\Library\ContactsLibraryAgent;
 use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
+use Hilos\Core\Agent\Config\AgentCommandConfigKey;
+use Hilos\Core\Agent\Config\AgentRegistryKey;
+use Hilos\Core\Topology\AgentCommandRouteRegistry;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Database\Context\HilosDbContext;
@@ -50,6 +59,51 @@ final class ContactsLibraryAgentTest extends TestCase
         self::assertSame([], ContactsLibraryAgent::AGENT_SIGNALS);
         self::assertSame([], ContactsLibraryAgent::AGENT_ACTIONS);
         self::assertSame([], ContactsLibraryAgent::AUTH_ACTIONS);
+    }
+
+    public function testAgentDeclaresContactsTestCommandsWithDtoAndIdentifierAddressContracts(): void
+    {
+        self::assertSame([
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => ContactsTestBlockCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => [
+                AgentCommandConfigKey::DTO => ContactsTestBlockClearCommandData::class,
+                AgentCommandConfigKey::ADDRESS => [ContactsTestCommandConstants::FIELD_ID],
+            ],
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => [
+                AgentCommandConfigKey::DTO => ContactsTestContactCreateCommandData::class,
+                AgentCommandConfigKey::ADDRESS => [ContactsTestCommandConstants::FIELD_BLOCK_ID],
+            ],
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => [
+                AgentCommandConfigKey::DTO => ContactsTestContactClearCommandData::class,
+                AgentCommandConfigKey::ADDRESS => [ContactsTestCommandConstants::FIELD_ID],
+            ],
+        ], ContactsLibraryAgent::AGENT_COMMANDS);
+
+        $registry = [
+            ContactsLibraryAgent::AGENT_TYPE => [
+                AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            ],
+        ];
+
+        self::assertSame([
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => HilosAgentType::HILOS_CONTACTS_LIBRARY,
+        ], AgentCommandRouteRegistry::routes($registry));
+
+        self::assertSame([
+            CliCommands::CONTACTS_TEST_BLOCK_CREATE => ContactsTestBlockCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => ContactsTestBlockClearCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => ContactsTestContactCreateCommandData::class,
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => ContactsTestContactClearCommandData::class,
+        ], AgentCommandRouteRegistry::dtoRoutes($registry));
+
+        self::assertSame([
+            CliCommands::CONTACTS_TEST_BLOCK_CLEAR => [ContactsTestCommandConstants::FIELD_ID],
+            CliCommands::CONTACTS_TEST_CONTACT_CREATE => [ContactsTestCommandConstants::FIELD_BLOCK_ID],
+            CliCommands::CONTACTS_TEST_CONTACT_CLEAR => [ContactsTestCommandConstants::FIELD_ID],
+        ], AgentCommandRouteRegistry::addressRoutes($registry));
     }
 
     public function testAgentAndDaemonShareTheContactsLibraryTypeAndIdleAllowance(): void
