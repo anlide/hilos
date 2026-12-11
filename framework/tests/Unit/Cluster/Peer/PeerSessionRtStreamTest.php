@@ -12,6 +12,7 @@ use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
 use Hilos\Cluster\ClientSignalSink;
+use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
@@ -44,8 +45,10 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\RtSyncDeletedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
+use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Item\HilosSessionRotation;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
@@ -390,6 +393,105 @@ final class PeerSessionRtStreamTest extends TestCase
         self::assertSame(MasterFailureUnit::CONNECTION, $reports[0]->unit);
         $this->network->run();
         self::assertCount(2, $told, 'A wait ended is never told again');
+    }
+
+    /** A missing part is visible between the answer's read and the next cleanup pass on the scripted peer pair. */
+    public function testAGapEndsTheSessionAndTheFreshHandshakeHandsOverItsCurrentRows(): void
+    {
+        $this->network->link('b', 'a');
+        $this->network->run();
+        $server = $this->network->server('a');
+        $old = $this->session('a', 'b');
+        $reader = $this->session('b', 'a');
+        $stream = $old->rtSyncStream();
+        $this->write($stream, self::COLLECTION, 'removed', ['total' => 1]);
+        $this->network->run();
+        self::assertSame(['rt removed'], $this->applied);
+
+        $replacement = $this->network->link('a', 'b');
+        $this->network->run();
+        self::assertSame($old, $this->session('a', 'b'));
+        self::assertSame($stream, $old->rtSyncStream());
+        self::assertSame($replacement->endFor('a'), $old->link()?->getSocket());
+
+        $replacement->hold('a');
+        $this->network->within('a', static fn () => $stream->send(new RtSyncDeletedSignalData(self::COLLECTION, 'removed'), 'a'));
+        $this->network->run();
+        $replacement->receiverFor('a')->discardHeld();
+        $replacement->hold('b');
+        $this->network->within('a', static fn () => $stream->send(new RtSyncDeletedSignalData(self::COLLECTION, 'also-removed'), 'a'));
+        $told = [];
+        $this->network->within('a', function () use ($server, &$told): void {
+            $server->afterRtWritesAnswered(function () use (&$told): void {
+                $told[] = $this->network->membership('a')->left;
+            });
+        });
+        $this->network->run();
+        self::assertSame([[3, 0, true]], $this->parts($replacement));
+        self::assertSame(1, $reader->rtSyncStream()->incomingCompletedThrough());
+        self::assertSame([], $told);
+
+        $replacement->release('b');
+        $this->network->within('a', $old->link()->read(...));
+        $answer = $this->streamFrames($replacement, 'b')[0];
+        self::assertSame(
+            [$stream->streamId, 3, 0, RtSyncStreamStatus::Gap],
+            [$answer->streamId, $answer->sequence, $answer->part, $answer->status],
+        );
+        self::assertSame(PeerSessionEndReason::RtStreamGap, $old->session->endReason());
+        self::assertNull($server->sessionClaimFor('b'));
+        self::assertSame([], $server->linkedNodeIds());
+        self::assertSame([], $told, 'The read ends the session and leaves the Stop barrier to cleanup');
+        $ended = $server->inspectPeerSessions()[ClusterCommandConstants::FIELD_ENDED_PEER_SESSIONS];
+        self::assertSame($old->id, $ended[0][ClusterCommandConstants::FIELD_SESSION_ID]);
+        self::assertSame('rt_stream_gap', $ended[0][ClusterCommandConstants::FIELD_SESSION_END_REASON]);
+
+        $this->network->run();
+        self::assertTrue($replacement->isCut());
+        self::assertSame([['b']], $told, 'Cleanup releases the wait after the departure');
+        self::assertSame(['rt removed'], $this->applied);
+
+        $owner = $this->createStub(RtSyncSink::class);
+        $owner->method('answerSourceInterest')->willReturnCallback(static function (PeerNodeSession $session, array $added) use ($server): void {
+            self::assertSame([self::COLLECTION], $added);
+            self::assertSame(PeerSendAdmission::Accepted, $server->streamRtSnapshotToSession(
+                $session, self::COLLECTION, RtSnapshotScope::whole(), false,
+            ));
+        });
+        $this->network->within('a', static fn () => Hilos::$cluster->registerRtSyncSink($owner));
+        $this->network->within('b', function (): void {
+            Hilos::$cluster->rtSyncSink()->method('stageRemoteRtSnapshot')->willReturnCallback(function (
+                string $nodeId, RtSyncStreamSnapshot $snapshot, Closure $settled, Closure $recover,
+            ): Generator {
+                self::assertSame('a', $nodeId);
+                self::assertSame(self::COLLECTION, $snapshot->collectionKey);
+                do {
+                    self::assertNull($snapshot->takeRows());
+                    yield new RtWork();
+                } while (!$snapshot->isWhole());
+                $this->rows = [];
+                $this->applied[] = 'snapshot';
+                $recover();
+                $settled(true);
+            });
+        });
+
+        $freshPipe = $this->network->link('a', 'b');
+        $this->network->run();
+        $fresh = $this->session('a', 'b');
+        self::assertSame($old->remoteStart, $fresh->remoteStart);
+        self::assertNotSame($old->id, $fresh->id);
+        self::assertNotSame($stream->streamId, $fresh->rtSyncStream()->streamId);
+        self::assertSame($fresh->id, $this->session('b', 'a')->id);
+        self::assertSame(PeerSessionEndReason::PeerEnded, $reader->session->endReason());
+        self::assertSame([], $this->rows, 'The full snapshot removes the row whose deletion was missed');
+
+        $this->write($fresh->rtSyncStream(), self::COLLECTION, 'fresh', ['total' => 2]);
+        $this->network->run();
+        self::assertSame(['rt removed', 'snapshot', 'rt fresh'], $this->applied);
+        self::assertSame(['fresh' => ['total' => 2]], $this->rows);
+        $this->assertAnsweredWithoutLoss([$freshPipe], 2);
+        self::assertSame([['b']], $told, 'The fresh stream never releases the old wait a second time');
     }
 
     /**

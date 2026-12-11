@@ -290,6 +290,8 @@ final class RtSyncStreamChannel
      * @param ?Closure(): bool $hasWriteSlot Whether the writer can take one whole frame now
      * @param ?Closure(self): void $wakeAfterIncomingAdvance Schedules a host pass when the incoming terminal prefix
      *        advances. The host processes work waiting on that prefix in its own pass.
+     * @param ?Closure(): void $onGap Ends the owning session on a gap for an awaited part or skip. The channel
+     *        leaves the outgoing position and its waits to the owner. Null settles the answer locally.
      */
     public function __construct(
         private readonly Closure $write,
@@ -302,6 +304,7 @@ final class RtSyncStreamChannel
         private readonly ?Closure $mark = null,
         private readonly ?Closure $hasWriteSlot = null,
         private readonly ?Closure $wakeAfterIncomingAdvance = null,
+        private readonly ?Closure $onGap = null,
     ) {
         $this->streamId = RandomHelper::hex(RtSyncStreamFrame::STREAM_ID_BYTES);
         $this->outbox = new SplQueue();
@@ -1028,9 +1031,10 @@ final class RtSyncStreamChannel
     }
 
     /**
-     * Tells the host once every operation this channel took before the call is answered - `applied`,
-     * `refused` or `gap` - or dropped before its first part, at once when none is left. Operations
-     * are bounded by the revision captured when this wait is enqueued; later operations hold nothing.
+     * Tells the host once every operation this channel took before the call is answered or dropped before
+     * its first part, at once when none is left. With a gap handler, a matching `gap` leaves the wait for
+     * the owner's cleanup. Operations are bounded by the revision captured when this wait is enqueued.
+     * Later operations hold nothing.
      * A change of writer leaves a wait where it is. Waits end in the order the host asked for them. $then may
      * raise: what it raises reaches whoever ended the wait - this call when nothing is left, the
      * answer read, or the end of every wait ({@see self::endAnswerWaits()}) - once the other waits ready
@@ -1286,6 +1290,10 @@ final class RtSyncStreamChannel
         if ($answer->streamId === $this->streamId && $this->encoder !== null && $this->awaitingNext
             && $answer->sequence === $this->sendingRevision && $answer->part === $this->sentPart
             && $status !== RtSyncStreamStatus::Applied) {
+            if ($status === RtSyncStreamStatus::Gap && $this->onGap !== null) {
+                ($this->onGap)();
+                return;
+            }
             $this->observeReplicaFreezePreparation();
             $this->awaitingNext = false;
             unset($this->kept[$answer->sequence]);
@@ -1302,6 +1310,10 @@ final class RtSyncStreamChannel
         }
         if ($answer->streamId === $this->streamId && ($this->awaiting[$answer->sequence] ?? null) === $answer->part
             && $status !== RtSyncStreamStatus::Next) {
+            if ($status === RtSyncStreamStatus::Gap && $this->onGap !== null) {
+                ($this->onGap)();
+                return;
+            }
             $this->observeReplicaFreezePreparation();
             unset($this->awaiting[$answer->sequence], $this->awaitingOperations[$answer->sequence], $this->kept[$answer->sequence]);
             if ($status !== RtSyncStreamStatus::Applied && $status !== RtSyncStreamStatus::Skipped) {

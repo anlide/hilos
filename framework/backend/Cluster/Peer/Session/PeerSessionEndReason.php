@@ -10,6 +10,7 @@ enum PeerSessionEndReason: string
     case ResendBufferFull = 'resend_buffer_full';
     case AfterHoldFull = 'after_hold_full';
     case TopicAdmissionRefused = 'topic_admission_refused';
+    case RtStreamGap = 'rt_stream_gap';
     case Silence = 'silence';
     case NewStart = 'new_start';
     case PeerEnded = 'peer_ended';

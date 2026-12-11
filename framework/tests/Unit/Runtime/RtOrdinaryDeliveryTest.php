@@ -41,6 +41,7 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Runtime\Stream\RtSyncStreamKeptFrame;
 use Hilos\Runtime\Stream\RtSyncStreamOperation;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\View\Actions\Collection\HilosCodeSendAttemptsActions;
@@ -52,6 +53,7 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use LogicException;
+use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 
 /** Real isolated Runtime mutations and the stream automaton between two channel ends the case moves frames between by hand. */
@@ -955,14 +957,13 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->assertTrue($receiver->isIdle());
     }
 
-    /**
-     * A part lost on a live channel leaves its position standing: every later operation is answered
-     * gap and none is applied, and nothing in the channel replaces it - only a new channel instance,
-     * a new link, carries operations again.
-     */
-    public function testALostPartLeavesTheChannelAnsweringGapUntilANewInstanceReplacesIt(): void
+    /** A lost part leaves the receiver's position open and tells the sender's owner to retire the stream. */
+    public function testALostPartReportsTheGapAndAFreshStreamAppliesTheNextWrite(): void
     {
-        [$sender, $receiver] = $this->streamPair();
+        $gaps = 0;
+        [$sender, $receiver] = $this->streamPair(static function () use (&$gaps): void {
+            ++$gaps;
+        });
         foreach (['w1' => 1, 'w2' => 2, 'w3' => 3] as $id => $jobsDone) {
             $sender->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, $id, ['jobsDone' => $jobsDone]));
         }
@@ -972,36 +973,74 @@ final class RtOrdinaryDeliveryTest extends TestCase
         $this->drain($receiver);
         $receiver->receive($this->toReceiver[2]);
         $this->toReceiver = [];
-        $sender->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w4', ['jobsDone' => 4]));
-        $this->drain($sender);
-        $receiver->receive(array_shift($this->toReceiver));
         $this->drain($receiver);
 
         $this->assertSame(['w1'], array_map(static fn (RtSyncStreamOperation $operation) => $operation->stateId, $this->delivered),
             'Nothing after the lost operation is applied');
-        $this->assertSame([[1, 0, RtSyncStreamStatus::Applied], [3, 0, RtSyncStreamStatus::Gap], [4, 0, RtSyncStreamStatus::Gap]],
-            $this->answers($this->toSender));
+        $this->assertSame([[1, 0, RtSyncStreamStatus::Applied], [3, 0, RtSyncStreamStatus::Gap]], $this->answers($this->toSender));
         foreach ($this->toSender as $answer) {
             $sender->receive($answer);
         }
         $this->toSender = [];
-        $this->assertFalse($sender->isIdle(), 'The lost operation is never answered on this channel');
+        $this->assertSame(1, $gaps);
+        $this->assertSame(1, $receiver->incomingCompletedThrough());
 
         [$replacement, $replacementReceiver] = $this->streamPair();
         $replacement->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w5', ['jobsDone' => 5]));
-        $this->drain($replacement);
-        $replacementReceiver->receive(array_shift($this->toReceiver));
-        $this->drain($replacementReceiver);
+        $this->carry($replacement, $replacementReceiver);
         $this->assertSame(['w1', 'w5'], array_map(static fn (RtSyncStreamOperation $operation) => $operation->stateId, $this->delivered));
         $this->assertSame([[1, 0, RtSyncStreamStatus::Applied]], $this->answers($this->toSender));
     }
 
     /**
+     * @param bool $multipart Whether the sender is waiting to cut the next part
+     * @param bool $endsOnGap Whether the owner retires the stream on a matching gap
+     */
+    #[TestWith([false, false])]
+    #[TestWith([true, false])]
+    #[TestWith([false, true])]
+    #[TestWith([true, true])]
+    public function testAGapOnlyReachesTheHandlerForAnAwaitedPart(bool $multipart, bool $endsOnGap): void
+    {
+        $events = [];
+        $onGap = $endsOnGap ? static function () use (&$events): void {
+            $events[] = 'gap';
+        } : null;
+        [$sender] = $this->streamPair($onGap);
+        [$otherStream] = $this->streamPair();
+        $row = $multipart ? ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)] : ['jobsDone' => 1];
+        $sender->send(new RtSyncCreatedSignalData(HilosProbeFleetStatus::RT_COLLECTION, 'w1', $row));
+        $this->drain($sender);
+        $this->assertCount(1, $this->toReceiver);
+        $part = array_shift($this->toReceiver);
+        $this->assertSame(!$multipart, $part->final);
+        $sender->afterAnswered(static function () use (&$events): void {
+            $events[] = 'wait';
+        });
+
+        $sender->receive(RtSyncStreamFrame::ack($otherStream->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Gap));
+        $sender->receive(RtSyncStreamFrame::ack($sender->streamId, $part->sequence + 1, $part->part, RtSyncStreamStatus::Gap));
+        $sender->receive(RtSyncStreamFrame::ack($sender->streamId, $part->sequence, $part->part + 1, RtSyncStreamStatus::Gap));
+        $this->assertSame([], $events);
+
+        $gap = RtSyncStreamFrame::ack($sender->streamId, $part->sequence, $part->part, RtSyncStreamStatus::Gap);
+        $sender->receive($gap);
+        $this->assertSame($endsOnGap ? ['gap'] : ['wait'], $events);
+        $this->assertSame(!$endsOnGap, $sender->isIdle());
+        $sender->resumeOnWriter(function (array $kept) use ($endsOnGap, $part): void {
+            $this->assertSame($endsOnGap ? [$part] : [], array_map(static fn (RtSyncStreamKeptFrame $entry) => $entry->frame, $kept));
+        });
+        $sender->endAnswerWaits();
+        $this->assertSame($endsOnGap ? ['gap', 'wait'] : ['wait'], $events);
+    }
+
+    /**
      * Two channel ends whose frames the case moves by hand: nothing is pumped but by the case.
      *
+     * @param ?Closure(): void $onGap Optional reaction on the sending end
      * @return list<RtSyncStreamChannel> Sender and receiver
      */
-    private function streamPair(): array
+    private function streamPair(?Closure $onGap = null): array
     {
         $sender = new RtSyncStreamChannel(
             function (RtSyncStreamFrame $frame): void {
@@ -1011,6 +1050,7 @@ final class RtOrdinaryDeliveryTest extends TestCase
             },
             static function (): void {
             },
+            onGap: $onGap,
         );
         $receiver = new RtSyncStreamChannel(
             function (RtSyncStreamFrame $frame): void {

@@ -648,6 +648,7 @@ A fresh session offered by the other peer records an end that happened there.
 | a control payload exceeds the resend limit, or the waiting queue exceeds its own limit | `PeerSession` ends with `ResendBufferFull` |
 | a browser connections publication is refused while the recipient session still lives | `TopicAdmissionRefused`: the next handshake starts a fresh session with the current picture |
 | the receiving control hold exceeded a bound | `AfterHoldFull` (`after_hold_full` in the session row) ends only that exact session |
+| the RT sender reads `gap` for an awaited part or skip of its stream | `RtStreamGap` (`rt_stream_gap` in the session row) ends the exact node session. The next handshake starts a fresh session and hands over full snapshots. |
 | the node left by itself | `Left`: the close of its writer ends the session at once, and a silence that runs out first ends it too |
 
 - When the session's current writer closes on its own silence timeout
@@ -947,9 +948,12 @@ and the deadline in [The Outcome A Sender Is Owed](#the-outcome-a-sender-is-owed
 only after every live node session has answered the RT writes handed to it
 before that stop (HIL-2108). `ClusterPlacement` wraps the fact, and
 `afterRtWritesAnswered()` releases it. A cut or writer replacement preserves
-the wait. The end of a session settles its part of the wait, and the master's
-next pass releases the fact with any callback failure reported on the peer
-server's connection card. This is a sender-side barrier on the stop fact.
+the wait. A `gap` leaves the receiving terminal RT prefix unchanged. When
+the sender matches it to an awaited position and part in that stream, it
+ends the exact session and leaves the wait for departure cleanup. Answers
+without a matching wait leave the session live. The master's next cleanup
+pass settles the departed session's part of the barrier and reports any
+callback failure on the peer server's connection card.
 The master–worker channel keeps its own ordering rules below.
 
 ## The Outcome A Sender Is Owed

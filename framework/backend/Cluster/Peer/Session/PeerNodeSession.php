@@ -1457,6 +1457,9 @@ final class PeerNodeSession
             wakeAfterIncomingAdvance: static function (RtSyncStreamChannel $stream) use ($session): void {
                 $session->get()?->incomingHold?->advanceThrough($stream->incomingCompletedThrough());
             },
+            onGap: static function () use ($session): void {
+                $session->get()?->session->end(PeerSessionEndReason::RtStreamGap);
+            },
         );
     }
 
