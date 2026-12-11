@@ -22,7 +22,9 @@ The shared catalog lists these keys when the project has their consumers.
 | `SMS_API_PASSWORD` | SMS gateway | Communications · SMS |
 | `VAPID_PRIVATE` | Web Push service | Communications · Push |
 | `TELEGRAM_GATEWAY_TOKEN` | Telegram Gateway | Verification codes |
-| `LLM_EXTERNAL_API_KEY` | Outside model provider | The outside model's profiles |
+| `LLM_EXTERNAL_API_KEY` | OpenAI-compatible service | Settings |
+| `LLM_OPENAI_API_KEY` | OpenAI | Settings |
+| `LLM_CLAUDE_API_KEY` | Claude | Settings |
 | `BACKUP_SHIP_SSH_KEY` (path to the private key file) | Off-site backup destination | Backups |
 | `WATCHDOG_ALERT_SMTP_USERNAME` | Watchdog alert SMTP server | The node watchdog's alert mail |
 | `WATCHDOG_ALERT_SMTP_PASSWORD` | Watchdog alert SMTP server | The node watchdog's alert mail |
@@ -69,16 +71,13 @@ or an env catalog constant, and `null` leaves the row without an env source.
 `OAUTH_<P>_CLIENT_SECRET` is an example of a demo's naming convention. The
 catalog lists the credential once under its provider.
 
-Today the framework catalog declares `LLM_EXTERNAL_API_KEY` as the env-only
-**Outside model API key** row. Supply that env variable for the `external`
-provider and select the role's provider and model in Settings. See
+Integrations shows three environment-backed rows for model providers:
+**API key · OpenAI-compatible service**, **API key · OpenAI**, and
+**API key · Claude**. Each row reads its own environment variable and reports
+its source and availability using the node coverage rules. The compatible
+service keeps the `LLM_EXTERNAL_API_KEY` row code for the `external` provider.
+Each row links to Settings when the project serves it. See
 [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override).
-
-Integrations shows one Service keys row each for OpenAI, the OpenAI-compatible
-service and Claude. Each row represents at most one effective key and reports
-its source and availability using the existing node coverage rules. The
-compatible service's row also represents the legacy env key
-(not in the code yet — HIL-2535).
 
 The connector registry owns connector keys under HIL-203. Billing declares
 its payment keys when that section is built.
@@ -260,7 +259,6 @@ credential remains in use without re-entry.
 
 The `openai` and `claude` providers read `LLM_OPENAI_API_KEY` and
 `LLM_CLAUDE_API_KEY`, which the environment catalog declares as `sensitive`.
-Their Service keys rows are separate work (not in the code yet — HIL-2535).
 
 ## A Section That Uses A Key
 

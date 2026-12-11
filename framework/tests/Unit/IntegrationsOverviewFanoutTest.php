@@ -196,7 +196,7 @@ final class IntegrationsOverviewFanoutTest extends TestCase
         $agent->onSignalAgent(new AgentSignalData(new IntegrationsEnvPortionSignalData(false, [new IntegrationsEnvNodePresence('c', [])])),
             'collector', HilosSignalConstants::INTEGRATIONS_ENV_PORTION);
         $this->flush();
-        $this->assertCoverage(2, 1, 'complete');
+        $this->assertCoverage(4, 1, 'complete');
 
         $this->worker->handleDaemonMessage(new DaemonAgentMessageDTO($agent->getId(), new SignalDTO(
             new SignalSource(SignalSource::WEBSOCKET),
@@ -493,7 +493,7 @@ final class IntegrationsOverviewFanoutTest extends TestCase
         $data = $frames[0]->data->data->payload->data;
         self::assertSame($whole, isset($data[PageCatalogConstants::WIRE_PAGE_LABEL]));
         self::assertSame([
-            'count' => 3,
+            'count' => 5,
             'notSet' => $notSet,
             'notOnAllNodes' => $mixed,
             'envCoverage' => $coverage,
@@ -577,8 +577,8 @@ final class IntegrationsOverviewFanoutTest extends TestCase
         self::assertSame(AbstractHilosIntegrationsPage::PAGE, $response->pageKey);
         self::assertSame([
             HilosIntegrationsOverviewData::SERVICE_KEYS => [
-                HilosIntegrationsOverviewData::COUNT => 3,
-                HilosIntegrationsOverviewData::NOT_SET => 3,
+                HilosIntegrationsOverviewData::COUNT => 5,
+                HilosIntegrationsOverviewData::NOT_SET => 5,
             ],
         ], $response->payload->data[HilosIntegrationsOverviewData::DATA]);
         self::assertSame($entry[PageCatalogConstants::CATALOG_ENTRY_LABEL], $response->payload->data[PageCatalogConstants::WIRE_PAGE_LABEL]);

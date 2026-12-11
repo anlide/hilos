@@ -98,52 +98,56 @@ final class HilosIntegrationsOverviewPageTest extends TestCase
     public function testEnvKeySetAndEmptyChangeTheNotSetCount(): void
     {
         $username = EnvConstants::MAIL_SMTP_USERNAME->name;
-        $this->assertServiceKeys(5, 5);
-        $this->assertPageAnswer(5, 5);
+        $this->assertServiceKeys(7, 7);
+        $this->assertPageAnswer(7, 7);
 
         Hilos::$env = new IntegrationsOverviewTestEnv([$username => '0']);
-        $this->assertServiceKeys(5, 4);
-        $this->assertPageAnswer(5, 4);
+        $this->assertServiceKeys(7, 6);
+        $this->assertPageAnswer(7, 6);
 
         Hilos::$env = new IntegrationsOverviewTestEnv([$username => '']);
-        $this->assertServiceKeys(5, 5);
+        $this->assertServiceKeys(7, 7);
 
         Hilos::$env = new IntegrationsOverviewTestEnv([
             $username => '0',
             EnvConstants::MAIL_SMTP_PASSWORD->name => '0',
             EnvConstants::LLM_EXTERNAL_API_KEY->name => '0',
+            EnvConstants::LLM_OPENAI_API_KEY->name => '0',
+            EnvConstants::LLM_CLAUDE_API_KEY->name => '0',
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name => '0',
             EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name => '0',
         ]);
-        $this->assertServiceKeys(5, 0);
+        $this->assertServiceKeys(7, 0);
     }
 
     public function testOAuthProviderSecretInTheRowChangesTheNotSetCount(): void
     {
         $this->mountOAuth(googleSecret: false, githubSecret: false);
-        $this->assertServiceKeys(6, 6);
+        $this->assertServiceKeys(8, 8);
 
         $this->mountOAuth(googleSecret: true, githubSecret: false);
-        $this->assertServiceKeys(6, 5);
-        $this->assertPageAnswer(6, 5);
+        $this->assertServiceKeys(8, 7);
+        $this->assertPageAnswer(8, 7);
 
         Hilos::$env = new IntegrationsOverviewTestEnv([
             EnvConstants::MAIL_SMTP_USERNAME->name => '0',
             EnvConstants::LLM_EXTERNAL_API_KEY->name => '0',
+            EnvConstants::LLM_OPENAI_API_KEY->name => '0',
+            EnvConstants::LLM_CLAUDE_API_KEY->name => '0',
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name => '0',
             EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name => '0',
         ]);
         $this->mountOAuth(googleSecret: true, githubSecret: true);
-        $this->assertServiceKeys(6, 0);
+        $this->assertServiceKeys(8, 0);
     }
 
     public function testViewerReceivesTheSameCounts(): void
     {
         Hilos::$env = new IntegrationsOverviewTestEnv([EnvConstants::MAIL_SMTP_USERNAME->name => '0']);
-        $this->assertPageAnswer(5, 4);
+        $this->assertPageAnswer(7, 6);
 
         IntegrationsOverviewTestHilos::mount(new IntegrationsOverviewTestBrowser(viewer: true));
-        $this->assertPageAnswer(5, 4);
+        $this->assertPageAnswer(7, 6);
     }
 
     private function assertServiceKeys(int $count, int $notSet): void

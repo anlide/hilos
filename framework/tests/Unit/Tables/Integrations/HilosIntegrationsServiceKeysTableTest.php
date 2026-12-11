@@ -55,6 +55,7 @@ use Hilos\Integrations\ServiceKey\ClusterServiceKeyPresence;
 use Hilos\Integrations\ServiceKey\ServiceKeyCatalog;
 use Hilos\Integrations\ServiceKey\ServiceKeyRow;
 use Hilos\Integrations\ServiceKey\ServiceKeySource;
+use Hilos\Pages\AbstractHilosSettingsPage;
 use Hilos\Pages\Daemon\AbstractHilosDaemonEnvMismatchPage;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsSecretsPage;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
@@ -70,6 +71,8 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
 {
     private const int GOOGLE_ROW_ID = 1;
     private const string ENV_VALUE = 'configured-mail-user';
+    private const string EXTERNAL_KEY = 'configured-compatible-model-key';
+    private const string OPENAI_KEY = 'configured-openai-model-key';
     private const string PROVIDER_SECRET = 'configured-google-secret';
 
     private ?HilosDbContext $previousDb;
@@ -104,6 +107,8 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
             static fn(string $key): string|bool => match ($key) {
                 EnvConstants::CLUSTER_ENABLED->name => true,
                 EnvConstants::MAIL_SMTP_USERNAME->name => self::ENV_VALUE,
+                EnvConstants::LLM_EXTERNAL_API_KEY->name => self::EXTERNAL_KEY,
+                EnvConstants::LLM_OPENAI_API_KEY->name => self::OPENAI_KEY,
                 // external-boundary: the env accessor returns an empty string for an unset optional key
                 default => '',
             },
@@ -158,6 +163,7 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
                     'section' => match ($key->section?->page) {
                         HilosPageConstants::HILOS_COMMUNICATIONS_CHANNEL_CONFIGURATION => HilosPageConstants::HILOS_COMMUNICATIONS,
                         HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER => HilosPageConstants::HILOS_SECURITY,
+                        HilosPageConstants::HILOS_SETTINGS => HilosPageConstants::HILOS_SETTINGS,
                         default => 'none',
                     },
                     'source' => $key->source->value,
@@ -190,6 +196,41 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
                 self::assertFalse($fields->settable);
             }
         }
+    }
+
+    public function testModelProviderRowsExposeSourceAndSettingsWithoutKeyValues(): void
+    {
+        $table = new HilosIntegrationsServiceKeysTable();
+        $query = new TableQueryDTO(search: 'llm_', sort: $table->defaultSort());
+        $rows = $table->getPage($query)->rows;
+
+        self::assertSame([
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_EXTERNAL_API_KEY->name,
+        ], array_map(static fn($row): string => $row->getRowKey(), $rows));
+
+        $sources = [];
+        foreach ($rows as $row) {
+            $json = json_encode($table->browserRow($row), JSON_THROW_ON_ERROR);
+            self::assertStringNotContainsString(self::EXTERNAL_KEY, $json);
+            self::assertStringNotContainsString(self::OPENAI_KEY, $json);
+
+            $fields = json_decode($json, flags: JSON_THROW_ON_ERROR)->sources->key;
+            self::assertSame(HilosPageConstants::HILOS_SETTINGS, $fields->sectionPage);
+            self::assertSame(HilosPageConstants::HILOS_SETTINGS, $fields->section);
+            self::assertSame('Settings', $fields->sectionLabel);
+            self::assertInstanceOf(stdClass::class, $fields->sectionParams);
+            self::assertSame([], (array) $fields->sectionParams);
+            self::assertFalse($fields->settable);
+            $sources[$fields->code] = $fields->source;
+        }
+
+        self::assertSame([
+            EnvConstants::LLM_CLAUDE_API_KEY->name => ServiceKeySource::NONE->value,
+            EnvConstants::LLM_OPENAI_API_KEY->name => ServiceKeySource::ENV->value,
+            EnvConstants::LLM_EXTERNAL_API_KEY->name => ServiceKeySource::ENV->value,
+        ], $sources);
     }
 
     public function testFilterValuesAreExactAndEmptyFiltersLeaveTheRows(): void
@@ -348,6 +389,39 @@ final class HilosIntegrationsServiceKeysTableTest extends TestCase
         self::assertFalse($table->containsRow($key, $fromEnv));
     }
 
+    public function testModelProviderRowsHaveIndependentClusterCoverage(): void
+    {
+        Hilos::$cluster = new ClusterContext();
+        $table = new HilosIntegrationsServiceKeysTable();
+        $query = new TableQueryDTO(search: 'llm_');
+        $external = EnvConstants::LLM_EXTERNAL_API_KEY->name;
+        $openai = EnvConstants::LLM_OPENAI_API_KEY->name;
+        $claude = EnvConstants::LLM_CLAUDE_API_KEY->name;
+
+        ClusterServiceKeyPresence::applyPortion(new IntegrationsEnvPortionSignalData(true, [
+            new IntegrationsEnvNodePresence('a', [$external, $openai]),
+            new IntegrationsEnvNodePresence('b', [$external]),
+            new IntegrationsEnvNodePresence('c', []),
+        ]));
+        foreach ($table->getPage($query)->rows as $row) {
+            self::assertArrayNotHasKey('daemonMismatchPage', $row->toArray());
+        }
+
+        ServiceKeysTableLiveHilos::initBrowser();
+        $rows = [];
+        foreach ($table->getPage($query)->rows as $row) {
+            $rows[$row->getRowKey()] = $table->browserRow($row)['sources']['key'];
+        }
+
+        self::assertCount(3, $rows);
+        self::assertSame(['state' => 'ready', 'setNodes' => 2, 'totalNodes' => 3, 'unansweredNodes' => 0], $rows[$external]['envPresence']);
+        self::assertSame(['state' => 'ready', 'setNodes' => 1, 'totalNodes' => 3, 'unansweredNodes' => 0], $rows[$openai]['envPresence']);
+        self::assertSame(['state' => 'ready', 'setNodes' => 0, 'totalNodes' => 3, 'unansweredNodes' => 0], $rows[$claude]['envPresence']);
+        self::assertSame(HilosPageConstants::HILOS_DAEMON_ENV_MISMATCH, $rows[$external]['daemonMismatchPage']);
+        self::assertSame(HilosPageConstants::HILOS_DAEMON_ENV_MISMATCH, $rows[$openai]['daemonMismatchPage']);
+        self::assertArrayNotHasKey('daemonMismatchPage', $rows[$claude]);
+    }
+
     public function testValueChangesInPlaceAndForeignFilterDepartureWaitsForApply(): void
     {
         Hilos::$cluster = new ClusterContext();
@@ -493,6 +567,7 @@ abstract class ServiceKeysTableTestHilos extends Hilos
     public const array PAGES = [
         HilosPageConstants::HILOS_COMMUNICATIONS_CHANNEL_CONFIGURATION => AbstractHilosIntegrationsSecretsPage::class,
         HilosPageConstants::HILOS_SECURITY_OAUTH_PROVIDER => AbstractHilosIntegrationsSecretsPage::class,
+        HilosPageConstants::HILOS_SETTINGS => AbstractHilosSettingsPage::class,
     ];
 
     protected const string NOTIFICATION_CHANNEL_REGISTRY = ServiceKeyTestMailRegistry::class;

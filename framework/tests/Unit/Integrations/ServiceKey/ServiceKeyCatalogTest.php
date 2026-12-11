@@ -125,7 +125,9 @@ final class ServiceKeyCatalogTest extends TestCase
             [EnvConstants::SMS_API_PASSWORD->name, 'Gateway API password', 'SMS gateway', $sms],
             [EnvConstants::VAPID_PRIVATE->name, 'VAPID private key', 'Browser push', $push],
             [EnvConstants::TELEGRAM_GATEWAY_TOKEN->name, 'Telegram Gateway token', 'Codes through Telegram', null],
-            [EnvConstants::LLM_EXTERNAL_API_KEY->name, 'Outside model API key', 'Outside LLM', $settings],
+            [EnvConstants::LLM_EXTERNAL_API_KEY->name, 'API key · OpenAI-compatible service', 'OpenAI-compatible service', $settings],
+            [EnvConstants::LLM_OPENAI_API_KEY->name, 'API key · OpenAI', 'OpenAI', $settings],
+            [EnvConstants::LLM_CLAUDE_API_KEY->name, 'API key · Claude', 'Claude', $settings],
             [EnvConstants::BACKUP_SHIP_SSH_KEY->name, 'Off-site copy SSH key', 'Backup server', $backups],
             [EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name, 'Watchdog SMTP username', 'Watchdog alert mail', null],
             [EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name, 'Watchdog SMTP password', 'Watchdog alert mail', null],
@@ -145,6 +147,8 @@ final class ServiceKeyCatalogTest extends TestCase
             EnvConstants::MAIL_SMTP_USERNAME->name,
             EnvConstants::MAIL_SMTP_PASSWORD->name,
             EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name,
         ], array_column($catalog->rows(), 'code'));
@@ -153,6 +157,8 @@ final class ServiceKeyCatalogTest extends TestCase
         ServiceKeyTestHilos::unmount();
         self::assertSame([
             EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name,
         ], array_column($catalog->rows(), 'code'));
@@ -193,7 +199,12 @@ final class ServiceKeyCatalogTest extends TestCase
         ProjectServiceKeyTestHilos::mount();
         $catalog = new ServiceKeyCatalog();
 
-        foreach ([OAuthProviderPreset::GITHUB->value, EnvConstants::LLM_EXTERNAL_API_KEY->name] as $code) {
+        foreach ([
+            OAuthProviderPreset::GITHUB->value,
+            EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
+        ] as $code) {
             $row = $catalog->row($code);
             self::assertNotNull($row);
             self::assertSame(ServiceKeySource::NONE, $row->source);
@@ -209,6 +220,8 @@ final class ServiceKeyCatalogTest extends TestCase
         self::assertSame([
             EnvConstants::MAIL_SMTP_USERNAME->name,
             EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_USERNAME->name,
             EnvConstants::WATCHDOG_ALERT_SMTP_PASSWORD->name,
             ServiceKeyTestProjectCatalog::WITH_SECTION,
@@ -270,6 +283,27 @@ final class ServiceKeyCatalogTest extends TestCase
         self::assertSame(ServiceKeySource::NONE, $row->source);
     }
 
+    public function testModelProviderSourcesFollowTheirOwnEnvironmentVariables(): void
+    {
+        FullServiceKeyTestHilos::mount();
+        $catalog = new ServiceKeyCatalog();
+        $codes = [
+            EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
+        ];
+
+        foreach ($codes as $configuredCode) {
+            Hilos::$env = new ServiceKeyTestEnv($configuredCode, 'configured-model-key');
+
+            foreach ($codes as $code) {
+                $row = $catalog->row($code);
+                self::assertNotNull($row);
+                self::assertSame($code === $configuredCode ? ServiceKeySource::ENV : ServiceKeySource::NONE, $row->source, $code);
+            }
+        }
+    }
+
     public function testUnservedPagesAreOmittedFromEveryRowFamily(): void
     {
         ProjectWithoutPagesServiceKeyTestHilos::mount();
@@ -279,6 +313,8 @@ final class ServiceKeyCatalogTest extends TestCase
         foreach ([
             EnvConstants::MAIL_SMTP_PASSWORD->name,
             EnvConstants::LLM_EXTERNAL_API_KEY->name,
+            EnvConstants::LLM_OPENAI_API_KEY->name,
+            EnvConstants::LLM_CLAUDE_API_KEY->name,
             ServiceKeyTestProjectCatalog::WITH_SECTION,
             OAuthProviderPreset::GITHUB->value,
         ] as $code) {

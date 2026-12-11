@@ -53,8 +53,18 @@ final class ServiceKeyCatalogStub implements CatalogProviderInterface
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::TELEGRAM_CODES,
             ],
             EnvConstants::LLM_EXTERNAL_API_KEY->name => [
-                ServiceKeyCatalogConstants::ENTRY_LABEL => 'Outside model API key',
-                ServiceKeyCatalogConstants::ENTRY_SERVICE => 'Outside LLM',
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'API key · OpenAI-compatible service',
+                ServiceKeyCatalogConstants::ENTRY_SERVICE => 'OpenAI-compatible service',
+                ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::OUTSIDE_MODEL,
+            ],
+            EnvConstants::LLM_OPENAI_API_KEY->name => [
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'API key · OpenAI',
+                ServiceKeyCatalogConstants::ENTRY_SERVICE => 'OpenAI',
+                ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::OUTSIDE_MODEL,
+            ],
+            EnvConstants::LLM_CLAUDE_API_KEY->name => [
+                ServiceKeyCatalogConstants::ENTRY_LABEL => 'API key · Claude',
+                ServiceKeyCatalogConstants::ENTRY_SERVICE => 'Claude',
                 ServiceKeyCatalogConstants::ENTRY_USE => ServiceKeyUse::OUTSIDE_MODEL,
             ],
             EnvConstants::BACKUP_SHIP_SSH_KEY->name => [
