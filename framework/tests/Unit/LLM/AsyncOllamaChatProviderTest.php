@@ -4,18 +4,26 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\LLM;
 
+use Hilos\API\AsyncHttpClient;
+use Hilos\API\DTO\AsyncHttpResponse;
 use Hilos\API\Exception\AsyncHttpTlsHandshakeException;
 use Hilos\Constants\HttpConstants;
+use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
 use Hilos\LLM\Exception\LLMRequestException;
+use Hilos\LLM\Exception\LLMResponseException;
+use Hilos\LLM\Exception\LLMResultUnavailableException;
 use Hilos\LLM\Local\Chat\AsyncOllamaChatProvider;
 use Hilos\Tests\Unit\AsyncHttpClientTest;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use ReflectionProperty;
 
 /**
- * Tests that the scheme of the local model's address decides whether the connection is encrypted.
+ * Tests request transport and completed responses for the local model.
  *
  * Both cases talk to one plain HTTP peer on purpose. The subject is the choice the provider makes
  * from its address, not the work of TLS itself. That work is held elsewhere: the answer of a real
@@ -29,6 +37,39 @@ final class AsyncOllamaChatProviderTest extends TestCase
 {
     /** Model name the calls carry; the peer does not read it. */
     private const string MODEL = 'stand';
+
+    /** @return array<string, array{array<string, mixed>, ?int, ?int}> Usage fields and expected counts */
+    public static function usageCases(): array
+    {
+        return [
+            'both counts' => [['prompt_eval_count' => 12, 'eval_count' => 4], 12, 4],
+            'zero input only' => [['prompt_eval_count' => 0], 0, null],
+            'zero output only' => [['eval_count' => 0], null, 0],
+            'missing counts' => [[], null, null],
+            'null output' => [['prompt_eval_count' => 12, 'eval_count' => null], 12, null],
+            'string output' => [['prompt_eval_count' => 12, 'eval_count' => '4'], 12, null],
+            'fractional input' => [['prompt_eval_count' => 12.5, 'eval_count' => 4], null, 4],
+            'float input' => [['prompt_eval_count' => 12.0, 'eval_count' => 4], null, 4],
+            'boolean output' => [['prompt_eval_count' => 12, 'eval_count' => false], 12, null],
+            'negative input' => [['prompt_eval_count' => -1, 'eval_count' => 4], null, 4],
+        ];
+    }
+
+    /** @return array<string, array{?string, class-string, string}> Response body and expected refusal */
+    public static function refusedResultCases(): array
+    {
+        return [
+            'no response' => [null, LLMResultUnavailableException::class, 'No Ollama generation result is available'],
+            'empty body' => ['', LLMResponseException::class, 'Ollama response body is empty'],
+            'incomplete JSON' => ['{', LLMResponseException::class, LLMApiConstants::LOG_OLLAMA_RESPONSE_INVALID],
+            'missing text' => [
+                '{"prompt_eval_count":12,"eval_count":4}',
+                LLMResponseException::class,
+                LLMApiConstants::LOG_OLLAMA_RESPONSE_INVALID,
+            ],
+            'nonstring text' => ['{"response":42}', LLMResponseException::class, LLMApiConstants::LOG_OLLAMA_RESPONSE_INVALID],
+        ];
+    }
 
     /**
      * An http address is reached without encryption, and the answer still arrives.
@@ -156,6 +197,96 @@ final class AsyncOllamaChatProviderTest extends TestCase
         } finally {
             fclose($server);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $usageFields Usage portion of the HTTP response
+     * @param ?int $expectedInputTokens Expected input count
+     * @param ?int $expectedOutputTokens Expected output count
+     */
+    #[DataProvider('usageCases')]
+    public function testConsumesTextAndIndependentTokenCounts(
+        array $usageFields,
+        ?int $expectedInputTokens,
+        ?int $expectedOutputTokens,
+    ): void {
+        $provider = new AsyncOllamaChatProvider('http://127.0.0.1', self::MODEL);
+        $this->completeResponse($provider, json_encode(
+            [LLMApiConstants::KEY_RESPONSE => "  reply\n"] + $usageFields,
+            JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION,
+        ));
+
+        $result = $provider->consumeResultWithUsage();
+
+        $this->assertSame('reply', $result->text);
+        $this->assertSame($expectedInputTokens, $result->inputTokens);
+        $this->assertSame($expectedOutputTokens, $result->outputTokens);
+    }
+
+    /** Both readers consume the same buffer, and each response supplies its own counts. */
+    public function testTextAndUsageReadersShareOneResponse(): void
+    {
+        $provider = new AsyncOllamaChatProvider('http://127.0.0.1', self::MODEL);
+        $this->assertInstanceOf(AsyncChatLLMWithUsageInterface::class, $provider);
+        $withUsage = '{"response":"  reply  ","prompt_eval_count":12,"eval_count":4}';
+
+        $this->completeResponse($provider, $withUsage);
+        $this->assertTrue($provider->hasResult());
+        $result = $provider->consumeResultWithUsage();
+        $this->assertSame(12, $result->inputTokens);
+        $this->assertSame(4, $result->outputTokens);
+        $this->assertFalse($provider->hasResult());
+
+        try {
+            $provider->consumeResult();
+            $this->fail('The text reader accepted an already consumed response');
+        } catch (LLMResultUnavailableException) {
+            $this->assertFalse($provider->hasResult());
+        }
+
+        $this->completeResponse($provider, '{"response":"next reply"}');
+        $result = $provider->consumeResultWithUsage();
+        $this->assertSame('next reply', $result->text);
+        $this->assertNull($result->inputTokens);
+        $this->assertNull($result->outputTokens);
+
+        $this->completeResponse($provider, $withUsage);
+        $this->assertSame('reply', $provider->consumeResult());
+        $this->assertFalse($provider->hasResult());
+        $this->expectException(LLMResultUnavailableException::class);
+        $provider->consumeResultWithUsage();
+    }
+
+    /**
+     * @param ?string $body Completed response body, or null when no response is ready
+     * @param class-string $exceptionClass Expected exception class
+     * @param string $message Expected exception message prefix
+     */
+    #[DataProvider('refusedResultCases')]
+    public function testRetainsResultRefusals(?string $body, string $exceptionClass, string $message): void
+    {
+        $provider = new AsyncOllamaChatProvider('http://127.0.0.1', self::MODEL);
+        if ($body !== null) {
+            $this->completeResponse($provider, $body);
+        }
+
+        $this->expectException($exceptionClass);
+        $this->expectExceptionMessage($message);
+        $provider->consumeResultWithUsage();
+    }
+
+    /**
+     * @param AsyncOllamaChatProvider $provider Provider receiving the response
+     * @param string $body Completed HTTP response body
+     */
+    private function completeResponse(AsyncOllamaChatProvider $provider, string $body): void
+    {
+        $client = new ReflectionProperty(AsyncOllamaChatProvider::class, 'httpClient')->getValue($provider);
+        new ReflectionProperty(AsyncHttpClient::class, 'lastResponse')->setValue(
+            $client,
+            new AsyncHttpResponse(HttpConstants::HTTP_OK, '', $body),
+        );
+        new ReflectionProperty(AsyncHttpClient::class, 'hasNewResult')->setValue($client, true);
     }
 
     /**

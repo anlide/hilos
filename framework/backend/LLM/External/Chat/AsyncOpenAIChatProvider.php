@@ -10,8 +10,9 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\LLM\Constants\LLMApiConstants;
-use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
 use Hilos\LLM\DTO\ChatGenerateOptions;
+use Hilos\LLM\DTO\ChatGenerateResult;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMClientBusyException;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -27,10 +28,8 @@ use Hilos\Socket\SocketException;
  *
  * Uses /v1/chat/completions over AsyncHttpClient with HTTPS.
  * Compatible with OpenAI, OpenRouter, Azure OpenAI, etc.
- *
- * @implements AsyncChatLLMInterface
  */
-class AsyncOpenAIChatProvider implements AsyncChatLLMInterface
+class AsyncOpenAIChatProvider implements AsyncChatLLMWithUsageInterface
 {
     /** @var AsyncHttpClient Async HTTP client for API requests */
     private AsyncHttpClient $httpClient;
@@ -187,12 +186,25 @@ class AsyncOpenAIChatProvider implements AsyncChatLLMInterface
     }
 
     /**
-     * Consumes generated content.
+     * Consume the ready response and return its text.
      *
      * @return string Assistant message
-     * @throws LLMException When no result is available or response is invalid
+     * @throws LLMResultUnavailableException When no response is ready
+     * @throws LLMResponseException When the response body is empty or has no valid message text
      */
     public function consumeResult(): string
+    {
+        return $this->consumeResultWithUsage()->text;
+    }
+
+    /**
+     * Consume the ready response from the buffer shared with consumeResult().
+     *
+     * @return ChatGenerateResult Assistant message and available token counts
+     * @throws LLMResultUnavailableException When no response is ready
+     * @throws LLMResponseException When the response body is empty or has no valid message text
+     */
+    public function consumeResultWithUsage(): ChatGenerateResult
     {
         try {
             $body = $this->httpClient->consumeResult()->body;
@@ -212,7 +224,18 @@ class AsyncOpenAIChatProvider implements AsyncChatLLMInterface
             );
         }
 
-        return trim($content);
+        $usage = $decoded[LLMApiConstants::KEY_USAGE] ?? null;
+        if (!is_array($usage)) {
+            $usage = [];
+        }
+        $inputTokens = $usage[LLMApiConstants::KEY_PROMPT_TOKENS] ?? null;
+        $outputTokens = $usage[LLMApiConstants::KEY_COMPLETION_TOKENS] ?? null;
+
+        return new ChatGenerateResult(
+            trim($content),
+            inputTokens: is_int($inputTokens) && $inputTokens >= 0 ? $inputTokens : null,
+            outputTokens: is_int($outputTokens) && $outputTokens >= 0 ? $outputTokens : null,
+        );
     }
 
     /**

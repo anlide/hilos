@@ -63,6 +63,12 @@ class LLMApiConstants
     /** Ollama response text key */
     public const string KEY_RESPONSE = 'response';
 
+    /** Ollama input token count key */
+    public const string KEY_PROMPT_EVAL_COUNT = 'prompt_eval_count';
+
+    /** Ollama output token count key */
+    public const string KEY_EVAL_COUNT = 'eval_count';
+
     // ── OpenAI chat response keys ─────────────────────────────────────────────
 
     /** Choices array key */
@@ -70,6 +76,15 @@ class LLMApiConstants
 
     /** Message object key */
     public const string KEY_MESSAGE = 'message';
+
+    /** OpenAI token usage object key */
+    public const string KEY_USAGE = 'usage';
+
+    /** OpenAI input token count key */
+    public const string KEY_PROMPT_TOKENS = 'prompt_tokens';
+
+    /** OpenAI output token count key */
+    public const string KEY_COMPLETION_TOKENS = 'completion_tokens';
 
     /** Timeout seconds key (DTO) */
     public const string KEY_TIMEOUT_SEC = 'timeoutSec';

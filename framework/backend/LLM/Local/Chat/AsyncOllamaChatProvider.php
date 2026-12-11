@@ -10,8 +10,9 @@ use Hilos\Constants\HttpConstants;
 use Hilos\Constants\LLMConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\LLM\Constants\LLMApiConstants;
-use Hilos\LLM\Contract\AsyncChatLLMInterface;
+use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
 use Hilos\LLM\DTO\ChatGenerateOptions;
+use Hilos\LLM\DTO\ChatGenerateResult;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\Exception\LLMClientBusyException;
 use Hilos\LLM\Exception\LLMConfigurationException;
@@ -31,10 +32,8 @@ use Hilos\Socket\SocketException;
  *
  * A base URL with the https scheme is reached over TLS: a local model may stand behind a TLS
  * proxy, and the test stand's model is exactly that case (HIL-925).
- *
- * @implements AsyncChatLLMInterface
  */
-class AsyncOllamaChatProvider implements AsyncChatLLMInterface
+class AsyncOllamaChatProvider implements AsyncChatLLMWithUsageInterface
 {
     private const string ENDPOINT = '/api/generate';
 
@@ -191,12 +190,25 @@ class AsyncOllamaChatProvider implements AsyncChatLLMInterface
     }
 
     /**
-     * Consumes generated text.
+     * Consume the ready response and return its text.
      *
      * @return string Response text
-     * @throws LLMException When no result is available or response is invalid
+     * @throws LLMResultUnavailableException When no response is ready
+     * @throws LLMResponseException When the response body is empty or has no valid response text
      */
     public function consumeResult(): string
+    {
+        return $this->consumeResultWithUsage()->text;
+    }
+
+    /**
+     * Consume the ready response from the buffer shared with consumeResult().
+     *
+     * @return ChatGenerateResult Response text and available token counts
+     * @throws LLMResultUnavailableException When no response is ready
+     * @throws LLMResponseException When the response body is empty or has no valid response text
+     */
+    public function consumeResultWithUsage(): ChatGenerateResult
     {
         try {
             $body = $this->httpClient->consumeResult()->body;
@@ -215,7 +227,14 @@ class AsyncOllamaChatProvider implements AsyncChatLLMInterface
             );
         }
 
-        return trim($decoded[LLMApiConstants::KEY_RESPONSE]);
+        $inputTokens = $decoded[LLMApiConstants::KEY_PROMPT_EVAL_COUNT] ?? null;
+        $outputTokens = $decoded[LLMApiConstants::KEY_EVAL_COUNT] ?? null;
+
+        return new ChatGenerateResult(
+            trim($decoded[LLMApiConstants::KEY_RESPONSE]),
+            inputTokens: is_int($inputTokens) && $inputTokens >= 0 ? $inputTokens : null,
+            outputTokens: is_int($outputTokens) && $outputTokens >= 0 ? $outputTokens : null,
+        );
     }
 
     /**

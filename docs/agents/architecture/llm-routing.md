@@ -188,11 +188,16 @@ protocol carries images in its own format.
 - Named Claude uses the Claude address with the Messages protocol for text and
   images (not in the code yet — HIL-2533).
 
-The common result for Ollama and OpenAI-compatible calls carries reply text
-and separate input and output token counts. A reported zero is a count.
-If the provider omits either count, that count is unavailable
-(not in the code yet — HIL-2531). Claude Messages supplies the same result
-using the counts available in its response (not in the code yet — HIL-2533).
+The Ollama and OpenAI-compatible clients implement
+`Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface`. Its
+`consumeResultWithUsage()` returns a `Hilos\LLM\DTO\ChatGenerateResult` with
+trimmed `text` and independent `inputTokens` and `outputTokens` counts. A
+reported `0` is a known count. Each missing or invalid count is `null`, even
+when the other count is available. Both consumption methods take the same
+ready response from the buffer, so choose one per generation.
+
+Claude Messages will supply the same result using the counts available in its
+response (not in the code yet — HIL-2533).
 
 Use these methods on the framework's `LlmRouter` class.
 
@@ -201,6 +206,24 @@ Use these methods on the framework's `LlmRouter` class.
 - `public function chatClientFor(string $profileKey): AsyncChatLLMInterface`
   resolves the key and passes the resulting profile to
   `ClientFactory::createChatClientForProfile()` to build the configured client.
+
+With the client returned by `chatClientFor()`, start generation and advance
+it as usual. When the result is ready, check for usage support before reading.
+
+```php
+use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
+
+if ($client->hasResult()) {
+    if ($client instanceof AsyncChatLLMWithUsageInterface) {
+        $result = $client->consumeResultWithUsage();
+        $text = $result->text;
+        $inputTokens = $result->inputTokens;
+        $outputTokens = $result->outputTokens;
+    } else {
+        $text = $client->consumeResult();
+    }
+}
+```
 
 The factory picks the client by the protocol of the profile's provider:
 `ollama` (`local`) builds `AsyncOllamaChatProvider`, and `openai-chat`

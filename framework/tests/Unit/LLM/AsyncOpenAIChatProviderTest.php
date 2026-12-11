@@ -5,16 +5,67 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\LLM;
 
 use Hilos\API\AsyncHttpClient;
+use Hilos\API\DTO\AsyncHttpResponse;
 use Hilos\Constants\HttpConstants;
+use Hilos\LLM\Constants\LLMApiConstants;
+use Hilos\LLM\Contract\AsyncChatLLMWithUsageInterface;
 use Hilos\LLM\DTO\ChatGenerateOptions;
 use Hilos\LLM\DTO\Message;
 use Hilos\LLM\DTO\MessageImage;
+use Hilos\LLM\Exception\LLMResponseException;
+use Hilos\LLM\Exception\LLMResultUnavailableException;
 use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
 final class AsyncOpenAIChatProviderTest extends TestCase
 {
+    /** @return array<string, array{array<string, mixed>, ?int, ?int}> Usage fields and expected counts */
+    public static function usageCases(): array
+    {
+        return [
+            'both counts' => [['usage' => ['prompt_tokens' => 12, 'completion_tokens' => 4]], 12, 4],
+            'zero input only' => [['usage' => ['prompt_tokens' => 0]], 0, null],
+            'zero output only' => [['usage' => ['completion_tokens' => 0]], null, 0],
+            'missing usage' => [[], null, null],
+            'null usage' => [['usage' => null], null, null],
+            'string usage' => [['usage' => 'unknown'], null, null],
+            'list usage' => [['usage' => [12, 4]], null, null],
+            'null input' => [['usage' => ['prompt_tokens' => null, 'completion_tokens' => 4]], null, 4],
+            'string input' => [['usage' => ['prompt_tokens' => '12', 'completion_tokens' => 4]], null, 4],
+            'fractional output' => [['usage' => ['prompt_tokens' => 12, 'completion_tokens' => 4.5]], 12, null],
+            'float output' => [['usage' => ['prompt_tokens' => 12, 'completion_tokens' => 4.0]], 12, null],
+            'boolean input' => [['usage' => ['prompt_tokens' => true, 'completion_tokens' => 4]], null, 4],
+            'negative output' => [['usage' => ['prompt_tokens' => 12, 'completion_tokens' => -1]], 12, null],
+            'total only' => [['usage' => ['total_tokens' => 16]], null, null],
+        ];
+    }
+
+    /** @return array<string, array{?string, class-string, string}> Response body and expected refusal */
+    public static function refusedResultCases(): array
+    {
+        return [
+            'no response' => [
+                null,
+                LLMResultUnavailableException::class,
+                'No OpenAI-compatible generation result is available',
+            ],
+            'empty body' => ['', LLMResponseException::class, 'OpenAI-compatible response body is empty'],
+            'incomplete JSON' => ['{', LLMResponseException::class, LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID],
+            'message without text' => [
+                '{"choices":[{"message":{}}],"usage":{"prompt_tokens":12}}',
+                LLMResponseException::class,
+                LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID,
+            ],
+            'nonstring text' => [
+                '{"choices":[{"message":{"content":42}}]}',
+                LLMResponseException::class,
+                LLMApiConstants::LOG_OPENAI_RESPONSE_INVALID,
+            ],
+        ];
+    }
+
     /** A picture becomes an image_url part while text-only turns stay strings. */
     public function testRequestCarriesImageParts(): void
     {
@@ -92,6 +143,97 @@ final class AsyncOpenAIChatProviderTest extends TestCase
                 fclose($client->peer);
             }
         }
+    }
+
+    /**
+     * @param array<string, mixed> $usageFields Usage portion of the HTTP response
+     * @param ?int $expectedInputTokens Expected input count
+     * @param ?int $expectedOutputTokens Expected output count
+     */
+    #[DataProvider('usageCases')]
+    public function testConsumesTextAndIndependentTokenCounts(
+        array $usageFields,
+        ?int $expectedInputTokens,
+        ?int $expectedOutputTokens,
+    ): void {
+        $provider = new AsyncOpenAIChatProvider('https://127.0.0.1', 'test-key', 'gpt-4o-mini');
+        $this->completeResponse($provider, json_encode([
+            LLMApiConstants::KEY_CHOICES => [[
+                LLMApiConstants::KEY_MESSAGE => [LLMApiConstants::KEY_CONTENT => "  reply\n"],
+            ]],
+        ] + $usageFields, JSON_THROW_ON_ERROR | JSON_PRESERVE_ZERO_FRACTION));
+
+        $result = $provider->consumeResultWithUsage();
+
+        $this->assertSame('reply', $result->text);
+        $this->assertSame($expectedInputTokens, $result->inputTokens);
+        $this->assertSame($expectedOutputTokens, $result->outputTokens);
+    }
+
+    /** Both readers consume the same buffer, and each response supplies its own counts. */
+    public function testTextAndUsageReadersShareOneResponse(): void
+    {
+        $provider = new AsyncOpenAIChatProvider('https://127.0.0.1', 'test-key', 'gpt-4o-mini');
+        $this->assertInstanceOf(AsyncChatLLMWithUsageInterface::class, $provider);
+        $withUsage = '{"choices":[{"message":{"content":"  reply  "}}],"usage":{"prompt_tokens":12,"completion_tokens":4}}';
+
+        $this->completeResponse($provider, $withUsage);
+        $this->assertTrue($provider->hasResult());
+        $result = $provider->consumeResultWithUsage();
+        $this->assertSame(12, $result->inputTokens);
+        $this->assertSame(4, $result->outputTokens);
+        $this->assertFalse($provider->hasResult());
+
+        try {
+            $provider->consumeResult();
+            $this->fail('The text reader accepted an already consumed response');
+        } catch (LLMResultUnavailableException) {
+            $this->assertFalse($provider->hasResult());
+        }
+
+        $this->completeResponse($provider, '{"choices":[{"message":{"content":"next reply"}}]}');
+        $result = $provider->consumeResultWithUsage();
+        $this->assertSame('next reply', $result->text);
+        $this->assertNull($result->inputTokens);
+        $this->assertNull($result->outputTokens);
+
+        $this->completeResponse($provider, $withUsage);
+        $this->assertSame('reply', $provider->consumeResult());
+        $this->assertFalse($provider->hasResult());
+        $this->expectException(LLMResultUnavailableException::class);
+        $provider->consumeResultWithUsage();
+    }
+
+    /**
+     * @param ?string $body Completed response body, or null when no response is ready
+     * @param class-string $exceptionClass Expected exception class
+     * @param string $message Expected exception message prefix
+     */
+    #[DataProvider('refusedResultCases')]
+    public function testRetainsResultRefusals(?string $body, string $exceptionClass, string $message): void
+    {
+        $provider = new AsyncOpenAIChatProvider('https://127.0.0.1', 'test-key', 'gpt-4o-mini');
+        if ($body !== null) {
+            $this->completeResponse($provider, $body);
+        }
+
+        $this->expectException($exceptionClass);
+        $this->expectExceptionMessage($message);
+        $provider->consumeResultWithUsage();
+    }
+
+    /**
+     * @param AsyncOpenAIChatProvider $provider Provider receiving the response
+     * @param string $body Completed HTTP response body
+     */
+    private function completeResponse(AsyncOpenAIChatProvider $provider, string $body): void
+    {
+        $client = new ReflectionProperty(AsyncOpenAIChatProvider::class, 'httpClient')->getValue($provider);
+        new ReflectionProperty(AsyncHttpClient::class, 'lastResponse')->setValue(
+            $client,
+            new AsyncHttpResponse(HttpConstants::HTTP_OK, '', $body),
+        );
+        new ReflectionProperty(AsyncHttpClient::class, 'hasNewResult')->setValue($client, true);
     }
 
     /**
