@@ -135,7 +135,7 @@ describe('renderSite', () => {
     expect(document.querySelector('#app h1')?.textContent?.trim()).toBe(
       'History',
     )
-    expect(document.querySelectorAll('#app h2')).toHaveLength(6)
+    expect(document.querySelectorAll('#app h2')).toHaveLength(7)
     expect(document.querySelector('#app blockquote')).not.toBeNull()
     await window.happyDOM.close()
   })
