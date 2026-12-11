@@ -175,6 +175,46 @@ final class FsPathTest extends TestCase
         }
     }
 
+    public function testOpenForReadingHandsTheCallerAnOpenHandleOnTheFile(): void
+    {
+        $path = $this->root . DIRECTORY_SEPARATOR . 'held.txt';
+        file_put_contents($path, 'payload');
+        $openStreams = count(get_resources('stream'));
+
+        $handle = FsPath::openForReading($path);
+
+        $this->assertSame($openStreams + 1, count(get_resources('stream')));
+        $this->assertSame('payload', stream_get_contents($handle));
+        fclose($handle);
+        $this->assertSame($openStreams, count(get_resources('stream')));
+    }
+
+    public function testOpenForReadingKeepsReadingTheOldFileAfterARenameAndAnUnlinkOfItsPath(): void
+    {
+        $path = $this->root . DIRECTORY_SEPARATOR . 'rotated.log';
+        $movedPath = $this->root . DIRECTORY_SEPARATOR . 'rotated.log.moved';
+        file_put_contents($path, "before rotation\n");
+        $handle = FsPath::openForReading($path);
+
+        try {
+            rename($path, $movedPath);
+            file_put_contents($path, "after rotation\n");
+            $this->assertSame("before rotation\n", stream_get_contents($handle, -1, 0));
+
+            unlink($movedPath);
+            $this->assertSame("before rotation\n", stream_get_contents($handle, -1, 0));
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    public function testOpenForReadingThrowsFileNotFoundForAMissingFile(): void
+    {
+        $this->expectException(FileNotFoundException::class);
+
+        FsPath::openForReading($this->root . DIRECTORY_SEPARATOR . 'absent.txt');
+    }
+
     public function testWriteOverwritesExistingContents(): void
     {
         $path = $this->root . DIRECTORY_SEPARATOR . 'write.txt';

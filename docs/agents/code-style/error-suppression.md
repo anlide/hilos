@@ -95,7 +95,10 @@ the caller that needs one line at a time takes `FsPath::readLines()` rather than
 handle of its own, and the caller that jumps inside a file — a head, a tail, a
 search for an offset — takes `FsPath::readWith()`, which opens the file, hands the
 open handle to the caller's function for the length of the read and closes it
-itself. A suppressed primitive addressed by a PATH — `fopen`,
+itself, and the caller that has to keep a file open past one call — the log owner
+holding a rotated file until a viewer has read it to its end — takes
+`FsPath::openForReading()` and closes the handle itself. A suppressed primitive
+addressed by a PATH — `fopen`,
 `file_get_contents`, `file_put_contents`, `rename`, `copy`, `unlink`, `rmdir`,
 `mkdir`, `chmod`, `touch`, `filesize`, `tempnam` and their kin — is a hit when its
 result is checked and the checking branch throws: the failure becomes an exception

@@ -502,6 +502,11 @@ final class LogStoreAgent extends AbstractAgent
      * policy does rather than a copy of it. Whether the attempt is due, and the cron receipt the
      * schedule axis writes around it, are the caller's.
      *
+     * Before the rename the owner takes in hand the file of every viewer following one, and lets go
+     * of the ones the rotation did not move (HIL-2565): the open handle is how a viewer reads the
+     * lines written before the rotation to their end, whatever the batch carrier does with the
+     * batch meanwhile, and only then is told the file was rotated ({@see self::drainHeldFile()}).
+     *
      * @param float $now Wall clock of the attempt, the new age-axis baseline
      * @param LogRotator $rotator Rotator bound to this node's log directory
      * @return LogRotationReport What the rotation moved
@@ -512,9 +517,13 @@ final class LogStoreAgent extends AbstractAgent
     private function attemptRotation(float $now, LogRotator $rotator): LogRotationReport
     {
         $this->lastRotationAt = $now;
+        $holders = $this->holdFollowedFiles();
+        $report = null;
         try {
             $report = $this->rotateOnce($rotator);
         } finally {
+            // A null report is a rotation that threw: nothing was moved, so every file taken goes back.
+            $this->releaseUnmovedFiles($holders, $report);
             // Hung on the ATTEMPT and not on its outcome: a node quiet enough to have nothing to move
             // makes no batch, and a cleanup waiting for one would never run there at all.
             $this->pruneTakenBatches((int)$now);
@@ -529,6 +538,52 @@ final class LogStoreAgent extends AbstractAgent
         $this->walkAndPushIndex($now);
 
         return $report;
+    }
+
+    /**
+     * Takes in hand the file each viewer follows, just before a rotation may rename it away (HIL-2565).
+     *
+     * A viewer still reading a file held at an earlier rotation is passed over: the file it holds is
+     * the one it reads to its end, and the file the rotation is about to move came after that one, so
+     * the viewer never sees it - it is in the batch. A file that cannot be opened is passed over too:
+     * that viewer goes on by name, as it did before any file was held.
+     *
+     * @return list<LogFollowWatcher> Viewers that took a file in hand this time
+     */
+    private function holdFollowedFiles(): array
+    {
+        $reader = LogLineReader::fromEnv($this->longOperation(...));
+        $holders = [];
+        foreach ($this->followers as $watcher) {
+            if ($watcher->heldFile() !== null) {
+                continue;
+            }
+
+            $held = $reader->hold($watcher->stream);
+            if ($held === null) {
+                continue;
+            }
+
+            $watcher->hold($held);
+            $holders[] = $watcher;
+        }
+
+        return $holders;
+    }
+
+    /**
+     * Lets go of the files a rotation did not move, so their viewers go on reading them by name.
+     *
+     * @param list<LogFollowWatcher> $holders Viewers that took a file in hand for this rotation
+     * @param ?LogRotationReport $report What the rotation moved, or null when it threw and moved nothing
+     */
+    private function releaseUnmovedFiles(array $holders, ?LogRotationReport $report): void
+    {
+        foreach ($holders as $watcher) {
+            if ($report === null || !$report->moved($watcher->stream)) {
+                $watcher->releaseHeldFile();
+            }
+        }
     }
 
     /**
@@ -1494,18 +1549,21 @@ final class LogStoreAgent extends AbstractAgent
     /**
      * Reads one viewer's file forward and sends the one thing that happened to it, if anything did.
      *
-     * The four outcomes are exclusive and each is a whole frame. A file smaller than the position
-     * read from was carried off by rotation or truncated, so the follow restarts at the beginning
-     * of the file now under that name and says so - a missing file counts as size zero, which is
-     * why a follow of a file that never appears sends nothing rather than a rotation a second. A
-     * file that has not grown says nothing at all: silence under a level filter is the right
-     * answer. A backlog past {@see self::FOLLOW_CATCHUP_MAX_BYTES} is jumped over rather than
-     * shipped, because a tail showing the day before yesterday is lying about the word "now", and
-     * a queue of unshown lines grows faster than a reader drains it. The jump lands on the start
-     * of the last line within that last stretch of the file, so the follow goes on from a whole
-     * line and the frame says exactly how many bytes it passed over (HIL-2564); a line longer
-     * than the stretch that has no newline yet is still being written, and the follow stays
-     * silent until its newline arrives.
+     * Five outcomes, exclusive, each a whole frame. A viewer holding the file the owner rotated
+     * reads that file to its end first, and is told of the rotation only after it
+     * ({@see self::drainHeldFile()}, HIL-2565); the other four are about the file under the
+     * stream's name. A file smaller than the position read from was truncated, or rotated by
+     * somebody other than the owner - the safety net for both - so the follow restarts at the
+     * beginning of the file now under that name at once and says so; a missing file counts as
+     * size zero, which is why a follow of a file that never appears sends nothing rather than a
+     * rotation a second. A file that has not grown says nothing at all: silence under a level
+     * filter is the right answer. A backlog past {@see self::FOLLOW_CATCHUP_MAX_BYTES} is jumped
+     * over rather than shipped, because a tail showing the day before yesterday is lying about the
+     * word "now", and a queue of unshown lines grows faster than a reader drains it. The jump lands
+     * on the start of the last line within that last stretch of the file, so the follow goes on
+     * from a whole line and the frame says exactly how many bytes it passed over (HIL-2564); a line
+     * longer than the stretch that has no newline yet is still being written, and the follow stays
+     * silent until its newline arrives. The remaining outcome reads the lines the file gained.
      *
      * @param LogLineReader $reader Reader bound to this node's log root
      * @param LogFollowWatcher $watcher Viewer to serve, whose position this advances
@@ -1513,6 +1571,13 @@ final class LogStoreAgent extends AbstractAgent
      */
     private function pushToViewer(LogLineReader $reader, LogFollowWatcher $watcher): void
     {
+        $held = $watcher->heldFile();
+        if ($held !== null) {
+            $this->drainHeldFile($reader, $watcher, $held);
+
+            return;
+        }
+
         $size = $reader->size($watcher->stream) ?? 0;
         if ($size < $watcher->offset()) {
             $watcher->jumpTo(0);
@@ -1552,6 +1617,83 @@ final class LogStoreAgent extends AbstractAgent
         }
 
         $this->sendFrame($watcher, LogsLinesAppendedSignalData::appended($watcher->requestId, $page, $watcher->hideText));
+    }
+
+    /**
+     * Reads one portion of the file the owner rotated away from under a viewer, and says what it found (HIL-2565).
+     *
+     * The same portions as a live read, through the handle taken before the rename: lines in
+     * pages of {@see self::FOLLOW_PUSH_MAX_LINES}, and a backlog past
+     * {@see self::FOLLOW_CATCHUP_MAX_BYTES} jumped over to the start of its last line. Once the
+     * position reaches the end of the file the viewer lets it go and is told of the rotation
+     * ({@see self::finishHeldFile()}), and the next round reads the new file from its start.
+     *
+     * Every visit ends with the file marked final: nobody opens it by its name any more, so a
+     * line a writer had not finished when the rename caught it is left out by the first visit,
+     * which gives a write still in flight the time to end it, and handed out whole by the next
+     * one, as the file's last line, before the rotation frame. One visit, one frame.
+     *
+     * @param LogLineReader $reader Reader bound to this node's log root
+     * @param LogFollowWatcher $watcher Viewer to serve, whose position this advances
+     * @param LogHeldFile $held Rotated file the viewer holds
+     * @throws InvalidArgumentException When the frame to the viewer cannot be named
+     */
+    private function drainHeldFile(LogLineReader $reader, LogFollowWatcher $watcher, LogHeldFile $held): void
+    {
+        $size = $reader->heldSize($held);
+        if ($size === null) {
+            $this->finishHeldFile($watcher);
+
+            return;
+        }
+
+        if ($size - $watcher->offset() > self::FOLLOW_CATCHUP_MAX_BYTES) {
+            $lineStart = $reader->lastLineStartHeld($held, $size - self::FOLLOW_CATCHUP_MAX_BYTES, $size);
+            if ($lineStart === null && $held->isFinal()) {
+                // A final file has no line still being written: an endless last line is skipped whole.
+                $lineStart = $size;
+            }
+            if ($lineStart !== null) {
+                $skipped = $lineStart - $watcher->offset();
+                $watcher->jumpTo($lineStart);
+                $this->sendFrame($watcher, LogsLinesAppendedSignalData::skipped($watcher->requestId, $skipped));
+            }
+            $held->markFinal();
+
+            return;
+        }
+
+        $page = $reader->readHeld($held, new LogReadQuery(
+            LogReadQuery::ANCHOR_HEAD,
+            cursor: $watcher->offset(),
+            limit: self::FOLLOW_PUSH_MAX_LINES,
+            levelFilter: $watcher->level,
+            substring: $watcher->substring,
+            inheritedLevel: $watcher->inheritedLevel(),
+            headEnd: $size,
+        ));
+        $watcher->advanceTo($page->endCursor, $page->endLevel);
+        if ($page->lines !== []) {
+            $this->sendFrame($watcher, LogsLinesAppendedSignalData::appended($watcher->requestId, $page, $watcher->hideText));
+        } elseif ($watcher->offset() >= $size) {
+            $this->finishHeldFile($watcher);
+
+            return;
+        }
+        $held->markFinal();
+    }
+
+    /**
+     * Lets go of the rotated file a viewer has read to its end and starts it on the new one from zero.
+     *
+     * @param LogFollowWatcher $watcher Viewer whose held file is done
+     * @throws InvalidArgumentException When the frame to the viewer cannot be named
+     */
+    private function finishHeldFile(LogFollowWatcher $watcher): void
+    {
+        $watcher->releaseHeldFile();
+        $watcher->jumpTo(0);
+        $this->sendFrame($watcher, LogsLinesAppendedSignalData::rotated($watcher->requestId));
     }
 
     /**

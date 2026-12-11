@@ -120,6 +120,30 @@ final class FsPath
      */
     public static function readWith(string $path, callable $reader): mixed
     {
+        $handle = self::openForReading($path);
+        try {
+            return $reader($handle);
+        } finally {
+            fclose($handle);
+        }
+    }
+
+    /**
+     * Open the file for reading and hand the open handle to the caller, who owns it and closes it with `fclose()`.
+     *
+     * The primitive for a file that has to stay open past one call — a rotated log a viewer has not read to its end
+     * yet (HIL-2565). The handle pins the inode, not the name: a rename of the path and an unlink of it leave what
+     * the handle reads unchanged, and the file's bytes stay on disk until the handle is closed. A read that ends
+     * inside one call takes {@see readWith()} instead, which closes the handle itself.
+     *
+     * @param string $path Absolute file path
+     * @return resource Read handle (`rb`) on the file, owned by the caller
+     *
+     * @throws FileNotFoundException If the file does not exist
+     * @throws FileReadException If the file exists but cannot be opened
+     */
+    public static function openForReading(string $path)
+    {
         if (!is_file($path)) {
             throw new FileNotFoundException("File not found: {$path}");
         }
@@ -129,11 +153,7 @@ final class FsPath
             throw new FileReadException("Cannot read file: {$path}");
         }
 
-        try {
-            return $reader($handle);
-        } finally {
-            fclose($handle);
-        }
+        return $handle;
     }
 
     /**

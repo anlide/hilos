@@ -39,13 +39,15 @@ use Hilos\Utils\Logger;
  * or a read opening on a continuation finds its entry head at most one {@see CHUNK_SIZE} step behind
  * the cut (HIL-1025).
  *
- * A forward read serves the live tail too (HIL-389) and is therefore append-aware: a trailing line with no
- * newline yet is half-written, so it is neither returned nor counted into {@see LogLinePage::$endCursor} —
- * the next read picks it up whole once the writer has finished it. A backward read is append-aware only when
- * the query says the file is still being written ({@see LogReadQuery::$stillWritten}): read from the end of the
- * file, it then leaves the half-written trailing line out and names the end of the last whole line as its
- * {@see LogLinePage::$endCursor}, the position a follower starts from; for a final file the trailing fragment is
- * its last line (HIL-2564).
+ * A forward read serves the live tail too (HIL-389), and a forward read by path is therefore always append-aware:
+ * a trailing line with no newline yet is half-written, so it is neither returned nor counted into
+ * {@see LogLinePage::$endCursor} — the next read picks it up whole once the writer has finished it. A rotated file
+ * the log owner holds open ({@see LogHeldFile}) is read forward through its handle ({@see readHeld()}), and once
+ * the owner has marked it final its trailing fragment is its last line (HIL-2565). A backward read is
+ * append-aware only when the query says the file is still being written ({@see LogReadQuery::$stillWritten}):
+ * read from the end of the file, it then leaves the half-written trailing line out and names the end of the last
+ * whole line as its {@see LogLinePage::$endCursor}, the position a follower starts from; for a final file the
+ * trailing fragment is its last line (HIL-2564).
  *
  * A missing/unreadable file, or a path escaping the log root via {@see realpath()} validation, yields
  * {@see LogLinePage::unavailable()} rather than a fatal. Every answer the reader gives about a file is
@@ -348,22 +350,112 @@ final class LogLineReader
         }
 
         try {
-            return FsPath::readWith($path, function ($handle) use ($floor, $end): ?int {
-                $fileSize = self::openFileSize($handle);
-                if ($fileSize === null) {
-                    return null;
-                }
-
-                $searchEnd = max(0, min($end, $fileSize));
-                $searchFloor = max(0, min($floor, $searchEnd));
-                return $this->scanWindow(
-                    $searchEnd - $searchFloor,
-                    static fn (): ?int => self::wholeLinesEnd($handle, $searchFloor, $searchEnd),
-                );
-            });
+            return FsPath::readWith($path, fn ($handle): ?int => $this->lastLineStartOpen($handle, $floor, $end));
         } catch (FsException) {
             return null;
         }
+    }
+
+    /**
+     * Take a log file in hand before a rotation renames it (HIL-2565).
+     *
+     * The open handle keeps reading the file the viewer was following after the rename moves it out of the log
+     * root, so the lines written before the rotation can still be read to their end ({@see readHeld()}).
+     *
+     * @param string $relativePath Path of the target file relative to the log root
+     *
+     * @return ?LogHeldFile Held file, or null when the path is unresolved, escapes the log root, or cannot be opened
+     */
+    public function hold(string $relativePath): ?LogHeldFile
+    {
+        $path = $this->resolveReadablePath($relativePath);
+        if ($path === null) {
+            return null;
+        }
+
+        try {
+            return new LogHeldFile($relativePath, FsPath::openForReading($path));
+        } catch (FsException) {
+            return null;
+        }
+    }
+
+    /**
+     * Read one page forward from the cursor through the handle a held file keeps open, whatever the query's anchor.
+     *
+     * The handle stays open: it belongs to the held file. A trailing fragment without a newline is a line only once
+     * the file is final ({@see LogHeldFile::isFinal()}); until then it is left out, as a read by path leaves it.
+     *
+     * @param LogHeldFile $file Held file to read
+     * @param LogReadQuery $query Cursor, limit, end and filters for this page
+     *
+     * @return LogLinePage Matched lines in file order plus the next forward cursor and the read's end position, or
+     *     {@see LogLinePage::unavailable()} once the held file is closed
+     */
+    public function readHeld(LogHeldFile $file, LogReadQuery $query): LogLinePage
+    {
+        $handle = $file->handle();
+        if ($handle === null) {
+            return LogLinePage::unavailable();
+        }
+
+        $errorStream = $this->store !== null && $this->store->isErrorStream(basename($file->stream));
+
+        return $this->readForward($handle, $query, max(1, $query->limit), $errorStream, $file->isFinal());
+    }
+
+    /**
+     * Find where the line that is being written now begins in a held file, as {@see lastLineStart()} does by path.
+     *
+     * @param LogHeldFile $file Held file to search
+     * @param int $floor Earliest offset the search may inspect
+     * @param int $end Exclusive end of the search
+     *
+     * @return ?int Byte offset where the line being written now begins, or null when the range holds no line end
+     *     or the held file is closed
+     */
+    public function lastLineStartHeld(LogHeldFile $file, int $floor, int $end): ?int
+    {
+        $handle = $file->handle();
+
+        return $handle === null ? null : $this->lastLineStartOpen($handle, $floor, $end);
+    }
+
+    /**
+     * Size in bytes of a held file, asked of its handle: the name it was held under may lead elsewhere by now.
+     *
+     * @param LogHeldFile $file Held file to measure
+     *
+     * @return ?int Size in bytes, or null when the held file is closed or its descriptor does not answer
+     */
+    public function heldSize(LogHeldFile $file): ?int
+    {
+        $handle = $file->handle();
+
+        return $handle === null ? null : self::openFileSize($handle);
+    }
+
+    /**
+     * @param resource $handle Open read handle, left open
+     * @param int $floor Earliest offset the search may inspect
+     * @param int $end Exclusive end of the search, held to the size of the open file
+     *
+     * @return ?int Byte offset just past the last newline in the range, or null when the range holds none or the
+     *     descriptor does not answer
+     */
+    private function lastLineStartOpen($handle, int $floor, int $end): ?int
+    {
+        $fileSize = self::openFileSize($handle);
+        if ($fileSize === null) {
+            return null;
+        }
+
+        $searchEnd = max(0, min($end, $fileSize));
+        $searchFloor = max(0, min($floor, $searchEnd));
+        return $this->scanWindow(
+            $searchEnd - $searchFloor,
+            static fn (): ?int => self::wholeLinesEnd($handle, $searchFloor, $searchEnd),
+        );
     }
 
     /**
@@ -493,8 +585,9 @@ final class LogLineReader
     /**
      * Scan forward from the cursor, collecting up to `$limit` matched lines.
      *
-     * Stops before a trailing line that carries no newline: the writer is still appending it, and handing
-     * out half of it now would deliver the other half as a separate line on the next read.
+     * A read by path is always append-aware: it stops before a trailing line that carries no newline, because the
+     * writer is still appending it, and handing out half of it now would deliver the other half as a separate line on
+     * the next read. Only a held file marked final hands such a fragment out as its last line ({@see readHeld()}).
      *
      * @param string $path Canonical file path
      * @param LogReadQuery $query Query providing the cursor, the inherited level and the filters
@@ -506,70 +599,87 @@ final class LogLineReader
     private function readHead(string $path, LogReadQuery $query, int $limit, bool $errorStream): LogLinePage
     {
         try {
-            return FsPath::readWith($path, function ($handle) use ($query, $limit, $errorStream): LogLinePage {
-                $fileSize = self::openFileSize($handle);
-                if ($fileSize !== null && $query->headEnd !== null) {
-                    $fileSize = min($fileSize, $query->headEnd);
-                }
-                $start = max(0, $query->cursor ?? 0);
-                $currentLevel = $errorStream ? Logger::LEVEL_ERROR : ($query->inheritedLevel ?? Logger::LEVEL_INFO);
-                if ($fileSize === null || $start >= $fileSize) {
-                    return new LogLinePage(true, [], null, false, $start, $query->inheritedLevel);
-                }
-                $read = static function () use ($handle, $start, $query, $errorStream, $fileSize, $limit, $currentLevel): LogLinePage {
-                    fseek($handle, $start);
-
-                    $lines = [];
-                    $nextCursor = null;
-                    $hasMore = false;
-                    $endCursor = $start;
-                    $endLevel = $query->inheritedLevel;
-                    $first = true;
-                    while ($endCursor < $fileSize) {
-                        $raw = self::readCompleteLine($handle, $fileSize - $endCursor);
-                        if ($raw === null) {
-                            break;
-                        }
-                        $text = rtrim($raw, "\r\n");
-                        if ($first) {
-                            $first = false;
-                            if ($start > 0
-                                && $query->inheritedLevel === null
-                                && !$errorStream
-                                && self::isContinuation($text)
-                            ) {
-                                $currentLevel = self::entryLevelBefore($handle, $start) ?? Logger::LEVEL_INFO;
-                            }
-                        }
-                        [$currentLevel, $isContinuation] = self::classify($text, $currentLevel, $errorStream);
-                        $endCursor += strlen($raw);
-                        $endLevel = $currentLevel;
-                        if (self::passesFilter($text, $currentLevel, $query)) {
-                            $lines[] = new LogLine($text, $currentLevel, $isContinuation);
-                            if (count($lines) === $limit) {
-                                $hasMore = $endCursor < $fileSize;
-                                $nextCursor = $hasMore ? $endCursor : null;
-                                break;
-                            }
-                        }
-                    }
-
-                    return new LogLinePage(true, $lines, $nextCursor, $hasMore, $endCursor, $endLevel);
-                };
-
-                return $this->scanWindow($fileSize - $start, $read);
-            });
+            return FsPath::readWith($path, fn ($handle): LogLinePage => $this->readForward($handle, $query, $limit, $errorStream, false));
         } catch (FsException) {
             return LogLinePage::unavailable();
         }
     }
 
     /**
+     * Scan forward from the cursor through an open handle, collecting up to `$limit` matched lines.
+     *
+     * @param resource $handle Open read handle, left open
+     * @param LogReadQuery $query Query providing the cursor, the measured end, the inherited level and the filters
+     * @param int $limit Positive page size
+     * @param bool $errorStream Whether every line of the file carries the ERROR level
+     * @param bool $finalTail Whether a trailing fragment without a newline is the file's last line rather than a line
+     *     the writer is still appending
+     *
+     * @return LogLinePage Matched lines in file order plus the next forward cursor and the read's end position
+     */
+    private function readForward($handle, LogReadQuery $query, int $limit, bool $errorStream, bool $finalTail): LogLinePage
+    {
+        $fileSize = self::openFileSize($handle);
+        if ($fileSize !== null && $query->headEnd !== null) {
+            $fileSize = min($fileSize, $query->headEnd);
+        }
+        $start = max(0, $query->cursor ?? 0);
+        $currentLevel = $errorStream ? Logger::LEVEL_ERROR : ($query->inheritedLevel ?? Logger::LEVEL_INFO);
+        if ($fileSize === null || $start >= $fileSize) {
+            return new LogLinePage(true, [], null, false, $start, $query->inheritedLevel);
+        }
+        $read = static function () use ($handle, $start, $query, $errorStream, $fileSize, $limit, $currentLevel, $finalTail): LogLinePage {
+            fseek($handle, $start);
+
+            $lines = [];
+            $nextCursor = null;
+            $hasMore = false;
+            $endCursor = $start;
+            $endLevel = $query->inheritedLevel;
+            $first = true;
+            while ($endCursor < $fileSize) {
+                $raw = self::readCompleteLine($handle, $fileSize - $endCursor, $finalTail);
+                if ($raw === null) {
+                    break;
+                }
+                $text = rtrim($raw, "\r\n");
+                if ($first) {
+                    $first = false;
+                    if ($start > 0
+                        && $query->inheritedLevel === null
+                        && !$errorStream
+                        && self::isContinuation($text)
+                    ) {
+                        $currentLevel = self::entryLevelBefore($handle, $start) ?? Logger::LEVEL_INFO;
+                    }
+                }
+                [$currentLevel, $isContinuation] = self::classify($text, $currentLevel, $errorStream);
+                $endCursor += strlen($raw);
+                $endLevel = $currentLevel;
+                if (self::passesFilter($text, $currentLevel, $query)) {
+                    $lines[] = new LogLine($text, $currentLevel, $isContinuation);
+                    if (count($lines) === $limit) {
+                        $hasMore = $endCursor < $fileSize;
+                        $nextCursor = $hasMore ? $endCursor : null;
+                        break;
+                    }
+                }
+            }
+
+            return new LogLinePage(true, $lines, $nextCursor, $hasMore, $endCursor, $endLevel);
+        };
+
+        return $this->scanWindow($fileSize - $start, $read);
+    }
+
+    /**
      * @param resource $handle Open log stream at the next line
      * @param int $remaining Bytes left before the measured end
-     * @return ?string Complete line including its newline, or null at a partial line or EOF
+     * @param bool $finalTail Whether a trailing fragment without a newline is the file's last line
+     * @return ?string Complete line including its newline, the trailing fragment of a final file, or null at a partial
+     *     line or EOF
      */
-    private static function readCompleteLine($handle, int $remaining): ?string
+    private static function readCompleteLine($handle, int $remaining, bool $finalTail): ?string
     {
         $line = '';
         while ($remaining > 0) {
@@ -582,6 +692,9 @@ final class LogLineReader
                 return $line;
             }
             $remaining -= strlen($chunk);
+        }
+        if ($finalTail && $line !== '') {
+            return $line;
         }
         return null;
     }

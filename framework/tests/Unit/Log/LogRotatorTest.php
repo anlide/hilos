@@ -73,7 +73,10 @@ final class LogRotatorTest extends TestCase
             gmdate('Y-m-d-H-i-s\Z', $before),
             gmdate('Y-m-d-H-i-s\Z', time()),
         ]);
+        $this->assertSame(['daemon.log', 'worker.log'], $report->movedFiles);
         $this->assertSame(2, $report->movedCount);
+        $this->assertTrue($report->moved('daemon.log'));
+        $this->assertTrue($report->moved('worker.log'));
         $this->assertSame([], $report->failedFiles);
         // The live files are gone.
         $this->assertSame([], glob($this->dir . '/*.log'));
@@ -100,7 +103,9 @@ final class LogRotatorTest extends TestCase
 
         $report = new LogRotator($this->dir, ['daemon-raw.log'])->rotate();
 
+        $this->assertSame(['daemon.log', 'worker.log'], $report->movedFiles);
         $this->assertSame(2, $report->movedCount);
+        $this->assertFalse($report->moved('daemon-raw.log'));
         $this->assertSame([$this->dir . '/daemon-raw.log'], glob($this->dir . '/*.log'));
         $this->assertSame('raw', file_get_contents($this->dir . '/daemon-raw.log'));
 
@@ -125,6 +130,7 @@ final class LogRotatorTest extends TestCase
     {
         $report = new LogRotator($this->dir)->rotate();
 
+        $this->assertSame([], $report->movedFiles);
         $this->assertSame(0, $report->movedCount);
         $this->assertNull($report->batchDirName);
         $this->assertFalse(is_dir($this->dir . '/' . LogRotationConstants::LOG_STAGING_SUBDIR_NAME));
@@ -171,7 +177,10 @@ final class LogRotatorTest extends TestCase
 
         $report = new LogRotator($this->dir)->rotate();
 
+        $this->assertSame(['daemon.log'], $report->movedFiles);
         $this->assertSame(1, $report->movedCount);
+        $this->assertTrue($report->moved('daemon.log'));
+        $this->assertFalse($report->moved('daemon-error.log'));
         $this->assertSame([$this->dir . '/daemon-error.log'], $report->failedFiles);
         // The file whose name the batch held stays live, and the batch keeps what it already had.
         $this->assertSame('new', file_get_contents($this->dir . '/daemon-error.log'));

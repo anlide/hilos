@@ -332,6 +332,110 @@ final class LogLineReaderAppendedTest extends TestCase
         $this->assertSame([], $declared);
     }
 
+    public function testHoldOfAFileItCannotReadIsNull(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n");
+        $reader = new LogLineReader($this->root);
+
+        $this->assertNull($reader->hold('does-not-exist.log'));
+        $this->assertNull((new LogLineReader(null))->hold('worker-1.log'));
+    }
+
+    /**
+     * The rotation renames the followed file and the writer starts a new one under its name; the held file keeps
+     * reading the old one, including what a writer that still had it open appended after the rename (HIL-2565).
+     */
+    public function testReadHeldReadsTheRenamedFileNotTheNewOneUnderItsName(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n");
+        $reader = new LogLineReader($this->root);
+        $held = $reader->hold('worker-1.log');
+        self::assertNotNull($held);
+
+        rename($this->root . DIRECTORY_SEPARATOR . 'worker-1.log', $this->root . DIRECTORY_SEPARATOR . 'worker-1.rotated');
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.004Z] fresh\n");
+        $this->append('worker-1.rotated', "[2026-07-28T12:00:00.003Z] third\n");
+        $page = $reader->readHeld($held, new LogReadQuery(LogReadQuery::ANCHOR_HEAD));
+        $held->close();
+
+        $this->assertSame(
+            [
+                '[2026-07-28T12:00:00.001Z] first',
+                '[2026-07-28T12:00:00.002Z] second',
+                '[2026-07-28T12:00:00.003Z] third',
+            ],
+            self::texts($page),
+        );
+        $this->assertSame(
+            strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n[2026-07-28T12:00:00.003Z] third\n"),
+            $page->endCursor,
+        );
+    }
+
+    public function testATrailingFragmentOfAHeldFileIsALineOnlyOnceTheFileIsFinal(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec");
+        $reader = new LogLineReader($this->root);
+        $held = $reader->hold('worker-1.log');
+        self::assertNotNull($held);
+
+        $stillWritten = $reader->readHeld($held, new LogReadQuery(LogReadQuery::ANCHOR_HEAD));
+        $held->markFinal();
+        $final = $reader->readHeld($held, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, cursor: $stillWritten->endCursor));
+        $held->close();
+
+        $this->assertSame(['[2026-07-28T12:00:00.001Z] first'], self::texts($stillWritten));
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n"), $stillWritten->endCursor);
+        $this->assertSame(['[2026-07-28T12:00:00.002Z] sec'], self::texts($final));
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec"), $final->endCursor);
+        $this->assertFalse($final->hasMore);
+    }
+
+    public function testLinesFilteredOutOfAHeldFileStillAdvanceTheEndCursor(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n");
+        $reader = new LogLineReader($this->root);
+        $held = $reader->hold('worker-1.log');
+        self::assertNotNull($held);
+
+        $page = $reader->readHeld($held, new LogReadQuery(LogReadQuery::ANCHOR_HEAD, levelFilter: Logger::LEVEL_ERROR));
+        $held->close();
+
+        $this->assertSame([], $page->lines);
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] second\n"), $page->endCursor);
+    }
+
+    public function testSizeAndLastLineStartOfAHeldFileAreThoseOfTheRenamedFile(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec");
+        $reader = new LogLineReader($this->root);
+        $held = $reader->hold('worker-1.log');
+        self::assertNotNull($held);
+
+        rename($this->root . DIRECTORY_SEPARATOR . 'worker-1.log', $this->root . DIRECTORY_SEPARATOR . 'worker-1.rotated');
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.003Z] fresh\n");
+        $size = $reader->heldSize($held);
+        $start = $reader->lastLineStartHeld($held, 0, strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec"));
+        $held->close();
+
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n[2026-07-28T12:00:00.002Z] sec"), $size);
+        $this->assertSame(strlen("[2026-07-28T12:00:00.001Z] first\n"), $start);
+    }
+
+    public function testAClosedHeldFileIsUnavailable(): void
+    {
+        $this->write('worker-1.log', "[2026-07-28T12:00:00.001Z] first\n");
+        $reader = new LogLineReader($this->root);
+        $held = $reader->hold('worker-1.log');
+        self::assertNotNull($held);
+
+        $held->close();
+
+        $this->assertEquals(LogLinePage::unavailable(), $reader->readHeld($held, new LogReadQuery(LogReadQuery::ANCHOR_HEAD)));
+        $this->assertNull($reader->heldSize($held));
+        $this->assertNull($reader->lastLineStartHeld($held, 0, strlen("[2026-07-28T12:00:00.001Z] first\n")));
+    }
+
     /**
      * Nothing may sit between the foreign append and the second {@see LogLineReader::size()} — a PHPUnit
      * assertion in that gap drops the stat cache by itself and the case goes green on the broken code.

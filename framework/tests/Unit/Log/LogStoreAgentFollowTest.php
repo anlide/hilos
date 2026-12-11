@@ -6,8 +6,10 @@ namespace Hilos\Tests\Unit\Log;
 
 use Generator;
 use Hilos\AdminViewMode\HiddenValue;
+use Hilos\Constants\CliCommands;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\LogRotationConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
 use Hilos\Core\Router\AgentSignalData;
@@ -19,6 +21,7 @@ use Hilos\Log\DTO\LogsFollowStartSignalData;
 use Hilos\Log\DTO\LogsFollowStopSignalData;
 use Hilos\Log\DTO\LogsLinesAppendedSignalData;
 use Hilos\Log\DaemonRawStream;
+use Hilos\Log\LogCommandConstants;
 use Hilos\Log\LogFollowWatcher;
 use Hilos\Log\LogStoreAgent;
 use Hilos\Pages\Logs\DTO\LogsReadLinesReplyDTO;
@@ -28,7 +31,10 @@ use Hilos\Runtime\Snapshot\RtWork;
 use Hilos\Runtime\State\Collection\HilosConnections as StateHilosConnections;
 use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\Command\DTO\CommandReplyDTO;
+use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Utils\Logger;
+use PHPUnit\Framework\Attributes\WithoutErrorHandler;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 
@@ -44,6 +50,12 @@ use ReflectionProperty;
  *
  * The round is driven directly rather than through {@see LogStoreAgent::onTick()}, the way the
  * walks are: the tick is a clock, and a test of what a round reads should not have to wait one.
+ *
+ * The owner's own rotation (HIL-2565) is the real rotator over the fixture directory, reached
+ * through the test-only rotate command of an agent started the way a node starts it, with one
+ * axis on and never due by itself: the very attempt an axis makes, without a sleep and without
+ * a rename by hand standing in for it. A rename by hand is the other kind of rotation - somebody
+ * else's - and the cases above keep it.
  */
 final class LogStoreAgentFollowTest extends TestCase
 {
@@ -64,6 +76,9 @@ final class LogStoreAgentFollowTest extends TestCase
 
     /** @var string Worker error stream used to prove filename-based classification */
     private const string ERROR_STREAM = 'worker-regular-1.error.log';
+
+    /** @var string Age axis the rotation cases arm: on, so the command may rotate, and an hour away from firing */
+    private const string MAX_AGE_SECONDS = '3600';
 
     private string $dir = '';
 
@@ -92,7 +107,15 @@ final class LogStoreAgentFollowTest extends TestCase
 
     protected function tearDown(): void
     {
-        putenv(EnvConstants::DAEMON_LOG_FILE->name);
+        foreach ([
+            EnvConstants::DAEMON_LOG_FILE,
+            EnvConstants::DAEMON_ERROR_LOG_FILE,
+            EnvConstants::LOG_ROTATION_MAX_AGE_SECONDS,
+            EnvConstants::LOG_ROTATION_MAX_LIVE_SIZE_BYTES,
+            EnvConstants::LOG_ROTATION_CRON,
+        ] as $key) {
+            putenv($key->name);
+        }
         if ($this->previousEnv !== null) {
             Hilos::$env = $this->previousEnv;
         }
@@ -299,6 +322,233 @@ final class LogStoreAgentFollowTest extends TestCase
         $agent->pushAppendedLines();
 
         $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated);
+    }
+
+    /**
+     * Lines written after the viewer's last round and before the owner's rotation are in the file
+     * the rotation moved. The viewer reads them there first, is told of the rotation only then, and
+     * starts the new file from its first line.
+     */
+    public function testLinesWrittenBeforeTheOwnersRotationArriveBeforeTheRotationAndTheNewFileAfterIt(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] before the follow\n");
+        $agent = $this->startedFollowing();
+
+        $this->append("[2026-08-01T00:00:01.000Z] written before the rotation\n");
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:02.000Z] new\n");
+
+        $agent->pushAppendedLines();
+        $this->assertSame(['written before the rotation'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $rotated = $this->frame(self::ACCEPT_KEY);
+        $this->assertTrue($rotated->rotated, 'The rotation is told once the old file is read to its end');
+        $this->assertSame([], $rotated->lines);
+        $agent->pushAppendedLines();
+        $this->assertSame(['new'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    /**
+     * The new file outgrows the old position before the next round. By size alone that would read
+     * as more lines of the same file, from the middle of the new one; the held file says otherwise.
+     */
+    public function testANewFileLongerThanTheOldPositionIsReadFromItsStartWithItsFirstLineOnce(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] old\n");
+        $agent = $this->startedFollowing();
+
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write(
+            "[2026-08-01T00:00:01.000Z] the first line of the new file\n"
+            . "[2026-08-01T00:00:02.000Z] the second line of the new file\n",
+        );
+
+        $agent->pushAppendedLines();
+        $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated, 'Nothing was left in the old file');
+        $agent->pushAppendedLines();
+        $this->assertSame(
+            ['the first line of the new file', 'the second line of the new file'],
+            $this->texts($this->frame(self::ACCEPT_KEY)),
+        );
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    /**
+     * The batch carrier may move the batch to another volume right after the rotation, which
+     * removes the file under the batch's name. The open handle still reads it to its end.
+     */
+    public function testAFileRemovedFromTheBatchRightAfterTheRotationIsStillReadToItsEnd(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+
+        $this->append("[2026-08-01T00:00:01.000Z] carried off with the batch\n");
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        unlink($this->stagedPath());
+        $this->write("[2026-08-01T00:00:02.000Z] new\n");
+
+        $agent->pushAppendedLines();
+        $this->assertSame(['carried off with the batch'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated);
+        $agent->pushAppendedLines();
+        $this->assertSame(['new'], $this->texts($this->frame(self::ACCEPT_KEY)));
+    }
+
+    /**
+     * The runtime rotation leaves the daemon's raw output live, so a viewer of it was never moved:
+     * no rotation to tell and no position to reset, and the lines go on arriving as before.
+     */
+    public function testAViewerOfTheRawStreamTheRotationLeavesLiveGoesOnWithoutARotation(): void
+    {
+        $raw = DaemonRawStream::pathFor('daemon.log');
+        $this->write("PHP Warning:  before the rotation\n", $raw);
+        $this->write("[2026-08-01T00:00:00.000Z] a file the rotation moves\n");
+        $agent = $this->startedFollowing($raw);
+
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->append("PHP Warning:  after the rotation\n", $raw);
+
+        $agent->pushAppendedLines();
+        $this->assertSame(['PHP Warning:  after the rotation'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'The raw stream was not moved, so there is no rotation');
+    }
+
+    /**
+     * A write that caught the rename may still be finishing its line in the old file, so the first
+     * round leaves an unfinished tail out. Nobody opens that file by its name again, so the next
+     * round hands the tail out as its last line, and the rotation comes after it.
+     */
+    public function testAnOldFileEndingInAnUnfinishedLineGivesItOnTheNextRoundThenTheRotation(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+
+        $this->append("[2026-08-01T00:00:01.000Z] whole\n[2026-08-01T00:00:02.000Z] half writ");
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:03.000Z] new\n");
+
+        $agent->pushAppendedLines();
+        $this->assertSame(['whole'], $this->texts($this->frame(self::ACCEPT_KEY)), 'The first round leaves the tail');
+        $agent->pushAppendedLines();
+        $this->assertSame(['half writ'], $this->texts($this->frame(self::ACCEPT_KEY)), 'The next one hands it out');
+        $agent->pushAppendedLines();
+        $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated);
+        $agent->pushAppendedLines();
+        $this->assertSame(['new'], $this->texts($this->frame(self::ACCEPT_KEY)));
+    }
+
+    /**
+     * A viewer that fell too far behind in the rotated file is jumped over the backlog by the rule
+     * of a live file - to the start of the last line, with the exact count - and then gets the rest
+     * and the rotation.
+     */
+    public function testABacklogPastTheCatchUpLimitInTheOldFileIsSkippedExactlyThenTheRestThenTheRotation(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+
+        $flood = str_repeat("[2026-08-01T00:00:01.000Z] flooding the log\n", 30000);
+        $this->append($flood . '[2026-08-01T00:00:02.000Z] the rest');
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:03.000Z] new\n");
+
+        $agent->pushAppendedLines();
+        $skipped = $this->frame(self::ACCEPT_KEY);
+        $this->assertSame(strlen($flood), $skipped->skippedBytes);
+        $this->assertSame([], $skipped->lines);
+        $agent->pushAppendedLines();
+        $this->assertSame(['the rest'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated);
+        $agent->pushAppendedLines();
+        $this->assertSame(['new'], $this->texts($this->frame(self::ACCEPT_KEY)));
+    }
+
+    /**
+     * A second rotation while the viewer is still reading the first rotated file gives it no
+     * second one: it reads the first to its end, is told of the rotation, and starts the file that
+     * is live now. The file in between went into the second batch unseen.
+     */
+    public function testASecondRotationInTheMiddleOfReadingTheFirstSkipsTheFileInBetween(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+
+        $this->append($this->numberedLines('old', 250));
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:02.000Z] in between\n");
+        $agent->pushAppendedLines();
+        $first = $this->texts($this->frame(self::ACCEPT_KEY));
+        $this->assertCount(200, $first, 'One round sends one page, so the old file is not read to its end yet');
+        $this->assertSame('old 1', $first[0]);
+
+        // The carrier has taken the first batch on, as it does within seconds: a batch of the same
+        // second is reused, and one still holding the name would leave the file in between live.
+        unlink($this->stagedPath());
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:03.000Z] current\n");
+
+        $agent->pushAppendedLines();
+        $rest = $this->texts($this->frame(self::ACCEPT_KEY));
+        $this->assertCount(50, $rest);
+        $this->assertSame('old 201', $rest[0]);
+        $this->assertSame('old 250', $rest[49]);
+        $agent->pushAppendedLines();
+        $this->assertTrue($this->frame(self::ACCEPT_KEY)->rotated);
+        $agent->pushAppendedLines();
+        $this->assertSame(['current'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+    }
+
+    /**
+     * The staging path is taken by a file, so the batch cannot be made and nothing is moved. The
+     * file taken in hand for the rotation is let go, and the viewer goes on reading the live file
+     * by name with no rotation to be told.
+     *
+     * The failing `mkdir()` warns before it returns false, and the assertion is about what the
+     * agent does after the exception - hence the error handler is stood down for this test alone.
+     */
+    #[WithoutErrorHandler]
+    public function testARotationThatCannotMakeItsBatchLeavesTheViewerOnTheLiveFile(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+        file_put_contents(
+            $this->dir . DIRECTORY_SEPARATOR . LogRotationConstants::LOG_STAGING_SUBDIR_NAME,
+            'a file where the staging directory would go',
+        );
+
+        $this->assertFalse($this->rotate($agent)->isOk());
+        $this->append("[2026-08-01T00:00:01.000Z] after the failed rotation\n");
+
+        $agent->pushAppendedLines();
+        $this->assertSame(['after the failed rotation'], $this->texts($this->frame(self::ACCEPT_KEY)));
+        $agent->pushAppendedLines();
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal(), 'Nothing was rotated, so there is no rotation to tell');
+    }
+
+    public function testAViewerGoneInTheMiddleOfReadingTheRotatedFileIsSentNothingMore(): void
+    {
+        $this->write("[2026-08-01T00:00:00.000Z] start\n");
+        $agent = $this->startedFollowing();
+
+        $this->append($this->numberedLines('old', 250));
+        $this->assertSame([LogCommandConstants::FIELD_MOVED => 1], $this->rotate($agent)->payload);
+        $this->write("[2026-08-01T00:00:02.000Z] new\n");
+        $agent->pushAppendedLines();
+        $this->assertCount(200, $this->frame(self::ACCEPT_KEY)->lines);
+
+        $this->disconnect(self::ACCEPT_KEY);
+        $agent->pushAppendedLines();
+        $agent->pushAppendedLines();
+
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
     /**
@@ -660,6 +910,98 @@ final class LogStoreAgentFollowTest extends TestCase
         $this->assertInstanceOf(LogsLinesAppendedSignalData::class, $signal->data->data);
 
         return $signal->data->data;
+    }
+
+    /**
+     * Starts the agent the way a node starts it, with rotation on and never due by itself, then a
+     * follow of one live stream, its ack taken.
+     *
+     * @param string $stream File name of the live stream to follow
+     * @return LogStoreAgent Started agent already following, the queue empty
+     */
+    private function startedFollowing(string $stream = self::STREAM): LogStoreAgent
+    {
+        putenv(EnvConstants::DAEMON_ERROR_LOG_FILE->name . '=' . $this->dir . '/daemon-error.log');
+        putenv(EnvConstants::LOG_ROTATION_MAX_AGE_SECONDS->name . '=' . self::MAX_AGE_SECONDS);
+        putenv(EnvConstants::LOG_ROTATION_MAX_LIVE_SIZE_BYTES->name . '=0');
+        putenv(EnvConstants::LOG_ROTATION_CRON->name . '=');
+        $agent = new LogStoreAgent();
+        $agent->onStart();
+        do {
+            $started = Hilos::$sr?->getNextQueuedSignal();
+        } while ($started !== null);
+
+        $this->startFollow($agent, self::ACCEPT_KEY, self::REQUEST_ID, null, $stream);
+        $this->acked(self::REQUEST_ID);
+
+        return $agent;
+    }
+
+    /**
+     * Makes the owner's rotation attempt through the test-only command, the way the daemon routes
+     * it, and takes everything it queued.
+     *
+     * @param LogStoreAgent $agent Started agent
+     * @return CommandReplyDTO The command's answer
+     */
+    private function rotate(LogStoreAgent $agent): CommandReplyDTO
+    {
+        $agent->onSignalCommand(
+            new CommandRequestDTO(correlationId: 'corr-rotate', command: CliCommands::LOGS_TEST_ROTATE, payload: []),
+            '',
+            '',
+        );
+
+        $reply = null;
+        while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
+            $this->assertNotSame(
+                HilosSignalConstants::LOGS_LINES_APPENDED,
+                $signal->signalName->getName(),
+                'The rotation itself tells the viewer nothing; the next round does',
+            );
+            if ($signal->data instanceof CommandReplyDTO) {
+                $reply = $signal->data;
+            }
+        }
+        $this->assertNotNull($reply, 'The command answers');
+
+        return $reply;
+    }
+
+    /**
+     * @return string Path of the followed file in the one batch the rotation staged
+     */
+    private function stagedPath(): string
+    {
+        $staging = $this->dir . DIRECTORY_SEPARATOR . LogRotationConstants::LOG_STAGING_SUBDIR_NAME;
+        $paths = glob($staging . DIRECTORY_SEPARATOR . '*' . DIRECTORY_SEPARATOR . self::STREAM) ?: [];
+        $this->assertCount(1, $paths, 'The rotation staged the followed file in one batch');
+
+        return $paths[0];
+    }
+
+    /**
+     * @param string $prefix Text every line starts with
+     * @param int $count Number of lines
+     * @return string Stamped lines `<prefix> 1` to `<prefix> <count>`, each ending with a newline
+     */
+    private function numberedLines(string $prefix, int $count): string
+    {
+        $lines = '';
+        for ($i = 1; $i <= $count; ++$i) {
+            $lines .= "[2026-08-01T00:00:01.000Z] {$prefix} {$i}\n";
+        }
+
+        return $lines;
+    }
+
+    /**
+     * @param LogsLinesAppendedSignalData $frame Frame the owner sent
+     * @return list<string> Text of each line the frame carries, in file order
+     */
+    private function texts(LogsLinesAppendedSignalData $frame): array
+    {
+        return array_column($frame->lines, LogsReadLinesReplyDTO::text);
     }
 
     /**

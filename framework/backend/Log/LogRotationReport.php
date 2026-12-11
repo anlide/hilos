@@ -14,16 +14,20 @@ namespace Hilos\Log;
  */
 final class LogRotationReport
 {
+    /** Number of live log files renamed into the batch, the length of {@see $movedFiles} */
+    public readonly int $movedCount;
+
     /**
-     * @param int $movedCount Live log files renamed into the batch
+     * @param list<string> $movedFiles Basenames of the live log files renamed into the batch
      * @param ?string $batchDirName Name of the batch directory, or null when none was created
      * @param list<string> $failedFiles Paths that could not be moved and stayed live
      */
     public function __construct(
-        public readonly int $movedCount,
+        public readonly array $movedFiles,
         public readonly ?string $batchDirName,
         public readonly array $failedFiles,
     ) {
+        $this->movedCount = count($movedFiles);
     }
 
     /**
@@ -33,6 +37,20 @@ final class LogRotationReport
      */
     public static function nothingToRotate(): self
     {
-        return new self(0, null, []);
+        return new self([], null, []);
+    }
+
+    /**
+     * Whether the rotation renamed this stream into the batch (HIL-2565).
+     *
+     * The stream is named under the log root, as a viewer following it holds it; the rotator takes its files
+     * straight from the root, so that name is the basename it reports.
+     *
+     * @param string $stream Name of the stream under the log root
+     * @return bool True when the stream's live file was moved into the batch
+     */
+    public function moved(string $stream): bool
+    {
+        return in_array($stream, $this->movedFiles, true);
     }
 }

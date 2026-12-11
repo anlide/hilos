@@ -16,12 +16,13 @@ use Hilos\Pages\Logs\DTO\LogsReadLinesReplyDTO;
  * {@see LogStoreAgent} → the following viewer: what happened to the file since the last frame.
  *
  * One of four things, and never two at once, which is why the frame has four shapes and four
- * named constructors: lines were appended ({@see appended()}), the file was carried off or
- * truncated and the follow restarted at the beginning of the new one ({@see rotated()}), the
- * viewer had fallen so far behind that the owner jumped over the backlog to the start of the
- * line being written ({@see skipped()}), or the follow ended on the owner's side
- * ({@see stopped()}). A tick with nothing to say sends no frame at all - silence under a level
- * filter is the right answer, not a fault.
+ * named constructors: lines were appended ({@see appended()}); the follow starts the new file
+ * from zero ({@see rotated()}) - the file the owner rotated has been read to its end, and a file
+ * that became shorter than the position is started from zero at once; the viewer had fallen so
+ * far behind that the owner jumped over the backlog to the start of the line being written
+ * ({@see skipped()}); or the follow ended on the owner's side ({@see stopped()}). A tick with
+ * nothing to say sends no frame at all - silence under a level filter is the right answer, not
+ * a fault.
  *
  * {@see $followId} is the request id of the start, so a viewer that has since switched stream,
  * level or node recognizes and drops the frames of the follow it left behind - they may still be
@@ -79,7 +80,11 @@ final class LogsLinesAppendedSignalData extends BaseDTO implements SignalDataInt
     }
 
     /**
-     * Frame saying the file was carried off or truncated, and the follow restarted on the new one.
+     * Frame saying the follow starts the new file from zero.
+     *
+     * A file the owner rotated has been read to its end before this frame, and the follow starts
+     * the new one from zero; a file that became shorter than the position is started from zero at
+     * once.
      *
      * @param string $followId Request id of the start this frame belongs to
      * @return self Frame carrying the rotation and no lines

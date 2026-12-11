@@ -173,7 +173,7 @@ final class LogRotator
             throw new LogRotationException("Cannot create timestamp directory: $timestampDir", $failure);
         }
 
-        $movedCount = 0;
+        $movedFiles = [];
         $failedFiles = [];
         foreach ($logFiles as $logFile) {
             $targetPath = $timestampDir . DIRECTORY_SEPARATOR . basename($logFile);
@@ -195,9 +195,9 @@ final class LogRotator
                 continue;
             }
 
-            $movedCount++;
+            $movedFiles[] = basename($logFile);
         }
 
-        return new LogRotationReport($movedCount, $timestamp, $failedFiles);
+        return new LogRotationReport($movedFiles, $timestamp, $failedFiles);
     }
 }

@@ -47,7 +47,9 @@ final class LogReadQuery
      * @param bool $stillWritten True when the file is still being written: a trailing fragment without a newline is not a
      *     line, and a backward read names where the last whole line ends ({@see LogLinePage::$endCursor}); false when the
      *     file is final, so a trailing fragment without a newline is its last line. A forward read
-     *     ({@see ANCHOR_HEAD}) behaves as if this were true whatever it says
+     *     ({@see ANCHOR_HEAD}) behaves as if this were true whatever it says: whether the trailing fragment of a
+     *     forward read is final is decided by the held file, not by the query ({@see LogHeldFile::isFinal()},
+     *     {@see LogLineReader::readHeld()}, HIL-2565)
      */
     public function __construct(
         public readonly string $anchor,

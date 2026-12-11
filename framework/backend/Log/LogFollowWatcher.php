@@ -16,9 +16,17 @@ namespace Hilos\Log;
  * {@see $inheritedLevel} is the second half of the position. A known value carries an entry level
  * across a tick boundary; null asks the reader to recover it from the stream or the entry head at
  * most one read step behind the position (HIL-384, HIL-1025).
+ *
+ * {@see $heldFile} is the third (HIL-2565). The owner takes the followed file in hand before its own
+ * rotation renames it, and while the viewer holds it the offset is measured in that held file, not in
+ * the one now under the stream's name: the viewer reads the rotated file to its end first, and only then
+ * goes back to the start of the new one.
  */
 final class LogFollowWatcher
 {
+    /** Rotated file the viewer is still reading to its end, or null while it reads the file under the stream's name */
+    private ?LogHeldFile $heldFile = null;
+
     /**
      * @param string $acceptKey Accept key of the connection receiving the frames
      * @param string $requestId Request id of the start, stamped on every frame as the follow id
@@ -58,6 +66,36 @@ final class LogFollowWatcher
     }
 
     /**
+     * @return ?LogHeldFile Rotated file the viewer is still reading to its end, or null while it reads the live file
+     */
+    public function heldFile(): ?LogHeldFile
+    {
+        return $this->heldFile;
+    }
+
+    /**
+     * Hands the viewer the file the owner took in hand before a rotation; the offset now counts in it.
+     *
+     * Only for a viewer that holds nothing: the caller asks {@see heldFile()} first, because a second
+     * rotation in the middle of reading one held file to its end must not swap it for another.
+     *
+     * @param LogHeldFile $file File held open under the stream this viewer follows
+     */
+    public function hold(LogHeldFile $file): void
+    {
+        $this->heldFile = $file;
+    }
+
+    /**
+     * Closes the held file and forgets it; a viewer that holds nothing is left as it is.
+     */
+    public function releaseHeldFile(): void
+    {
+        $this->heldFile?->close();
+        $this->heldFile = null;
+    }
+
+    /**
      * Moves the position to where the read stopped, and remembers the level it stopped on.
      *
      * A page that reached no complete line reports no level, and the position stays where it was:
@@ -79,10 +117,11 @@ final class LogFollowWatcher
     /**
      * Moves the position without reading what is in between, and forgets the inherited level.
      *
-     * Both jumps use it: back to the start of a file that rotation replaced, and forward to the
-     * start of the last line of one the viewer fell too far behind. Neither carries a known entry
-     * level; the next read detects one from the stream or at most one read step behind its new
-     * position.
+     * Both jumps use it: back to the start of a file - once the file the owner rotated has been
+     * read to its end, or at once when the file under the name became shorter than the position -
+     * and forward to the start of the last line of one the viewer fell too far behind. Neither
+     * carries a known entry level; the next read detects one from the stream or at most one read
+     * step behind its new position.
      *
      * @param int $offset Byte offset to continue from
      */

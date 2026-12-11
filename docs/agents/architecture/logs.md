@@ -453,6 +453,22 @@ daemon left in its live raw stream shows only when the next daemon appends a
 line with a newline there, as one glued line; the crashed daemon's last words
 are quoted by the watchdog's own entry.
 
+Before it renames the live files, the owner takes each file a viewer follows in
+hand — an open descriptor — and lets go of the ones the rotation did not move
+(HIL-2565). The viewer reads its rotated file to its end through that
+descriptor, whatever the batch carrier does with the batch meanwhile: in the
+usual portions, with a backlog past 1 MiB jumped over by the same rule as a
+live one. Only then comes the `rotated` frame, and the new file is read from
+its start. The first read of the rotated file leaves out a tail without a
+newline, since a write that caught the rename may still be finishing it; the
+reads after it hand that tail out as the file's last line. A rotation that
+catches a viewer still reading a rotated file gives it no second one: the file
+in between is never shown to that viewer, it is in the batch.
+
+Whole lines, each once, are promised for the files the framework writes and the
+log owner rotates. A file changed from outside is noticed only once it is
+shorter than the viewer's position: reading then restarts at its start.
+
 - `logs_follow_start` is one action, not two, because "show me the end, now
   follow it" as two calls would lose whatever was written between them. The
   first page itself says where its last whole line ends, and the follow
@@ -461,10 +477,10 @@ are quoted by the watchdog's own entry.
   start.
 - Once a second the owner reads what each followed file gained and sends the one
   thing that happened as a `logs_lines_appended` frame — lines appended, the
-  file rotated away and reading restarted at the start of the new one, the
-  viewer so far behind that the owner jumped to the start of the last line
-  within the last 1 MiB and says exactly how much it skipped, or the follow
-  ended on the owner's side. A line longer than 1 MiB that is still being
+  file the owner rotated read to its end, then reading restarted at the start
+  of the new one, the viewer so far behind that the owner jumped to the start
+  of the last line within the last 1 MiB and says exactly how much it skipped,
+  or the follow ended on the owner's side. A line longer than 1 MiB that is still being
   written keeps the follow silent until its newline. A file that has not grown
   sends nothing: silence under a level filter is the right answer, not a fault.
   Every frame is stamped with the request id of the start, so a viewer that has
@@ -515,7 +531,9 @@ they deliberately do not share a factory:
   named in the watchdog's "could not move" line, and the next rotation takes it
   (P-375, HIL-1130).
 - **The runtime path.** The owner rotates while the node runs
-  (`LogRotator::forRuntime()`), and it leaves the daemon's raw output pair live
+  (`LogRotator::forRuntime()`), first taking in hand the files viewers are
+  following now (the rotation paragraph of "Reading And Following One File
+  Through Its Owner" above), and it leaves the daemon's raw output pair live
   — `daemon-raw.log` and `daemon-error-raw.log`, named by `DaemonRawStream`.
   `proc_open` gives the daemon files rather than pipes, and a descriptor follows
   the inode it was opened on: rename `daemon.log` away and every fatal, warning
