@@ -3,10 +3,11 @@
 // own fails this test.
 //
 // One test rather than one per rule, and the reason is the baseline itself: it is
-// a single file, and the update button rewrites it whole from the violations of
-// the run that pressed it, so a second guard would erase the other's records
-// every time either one was run. The PHP half is built the same way and says so
-// in framework/tests/Unit/CodeStyle/CodeStyleGuardTest.php.
+// a single file, and the update button edits it in place against the violations
+// of the run that pressed it, removing every record that run does not report, so
+// a second guard would erase the other's records every time either one was run.
+// The PHP half cuts its guard into pieces instead, each owning its own records of
+// the baseline (framework/tests/Unit/CodeStyle/CodeStyleGuardTest.php).
 //
 // Each rule's fixture test proves that the checker still reports violations
 // when they occur.
@@ -105,6 +106,10 @@ import {
   VUE_TEMPLATE_REF_RULE_ID,
 } from './vueTemplateRef.js'
 import {
+  checkRepository as checkWireContractCoverage,
+  WIRE_CONTRACT_RULE_ID,
+} from './wireContractCoverage.js'
+import {
   checkRepository as checkWireKeyCase,
   WIRE_KEY_CASE_RULE_ID,
 } from './wireKeyCase.js'
@@ -150,6 +155,7 @@ const RULES: { id: string; check: (root: string) => string[] }[] = [
   },
   { id: TYPE_CHECK_RULE_ID, check: checkTypeCheck },
   { id: VUE_TEMPLATE_REF_RULE_ID, check: checkVueTemplateRef },
+  { id: WIRE_CONTRACT_RULE_ID, check: checkWireContractCoverage },
   { id: WIRE_KEY_CASE_RULE_ID, check: checkWireKeyCase },
 ]
 

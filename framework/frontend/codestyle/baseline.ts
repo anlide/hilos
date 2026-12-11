@@ -10,8 +10,12 @@
 // This is a port of framework/tests/CodeStyle/Baseline.php and BaselineUpdate.php
 // — same record shape, same key, same four verdicts, same env flag. It is the
 // same button on the other half of the same guard, and the two files are meant to
-// be read side by side; the merge into one module is the only difference, PHP's
-// one-class-per-file rule having no counterpart here.
+// be read side by side. The button edits records in place, as Baseline::update
+// does for the records a scope owns: a record is rewritten or dropped on its own
+// line, and every other line stays as it was. No scan here is cut into pieces, so
+// every record belongs to the one run and there is no scope to pass. The other
+// difference is the merge into one module, PHP's one-class-per-file rule having
+// no counterpart here.
 
 /** Where the debt is recorded, addressed from the repository root. */
 export const BASELINE_PATH = 'framework/frontend/codestyle/baseline.txt'
@@ -21,14 +25,6 @@ export const BASELINE_UPDATE_FLAG = 'CODESTYLE_BASELINE_UPDATE'
 
 /** Violation lines of one scan, keyed by `<rule id> <path from repository root>`. */
 export type ReportedViolations = Record<string, string[]>
-
-/** What the file says about itself; regenerating the file rewrites this too. */
-const HEADER = [
-  '# Known code-style debt, one record per rule and file:',
-  '#     <RULE-ID> <path from repository root> <count> # <HIL-nnn>',
-  '# The ticket is mandatory: it names the leaf that removes the record.',
-  '# Regenerate with CODESTYLE_BASELINE_UPDATE=1 on the frontend unit run.',
-].join('\n')
 
 /** A record the reader ignores: a comment, or the blank line between records. */
 const IGNORED_RECORD = /^(#|$)/
@@ -138,11 +134,15 @@ export class Baseline {
    * @param allowances Allowed count keyed by `<rule id> <path>`
    * @param tickets Owing leaf keyed by `<rule id> <path>`
    * @param parseProblems Records rejected while reading the file
+   * @param sourceLines Original lines including their line endings
+   * @param keysByLine Parsed record key by the index of its source line
    */
   private constructor(
     private readonly allowances: Record<string, number>,
     private readonly tickets: Record<string, string>,
     private readonly parseProblems: string[],
+    private readonly sourceLines: string[],
+    private readonly keysByLine: Map<number, string>,
   ) {}
 
   /**
@@ -153,8 +153,10 @@ export class Baseline {
     const allowances: Record<string, number> = {}
     const tickets: Record<string, string> = {}
     const problems: string[] = []
+    const sourceLines = text.split(/(?<=\n)/)
+    const keysByLine = new Map<number, string>()
 
-    text.split('\n').forEach((raw, index) => {
+    sourceLines.forEach((raw, index) => {
       const line = raw.trim()
       if (IGNORED_RECORD.test(line)) {
         return
@@ -179,9 +181,10 @@ export class Baseline {
       const key = `${fields[0]} ${fields[1]}`
       allowances[key] = Number(fields[2])
       tickets[key] = fields[4]
+      keysByLine.set(index, key)
     })
 
-    return new Baseline(allowances, tickets, problems)
+    return new Baseline(allowances, tickets, problems, sourceLines, keysByLine)
   }
 
   /**
@@ -227,6 +230,9 @@ export class Baseline {
    * baseline never knew is not written at all. Growth stays for a person to write
    * by hand, where it reads as a decision instead of a side effect of the button.
    *
+   * Records are edited in place: each is rewritten or removed on its own line,
+   * while comments, blank lines and the order of the file stay as they were.
+   *
    * @param reported Violation lines of the scan, keyed by `<rule id> <path>`
    * @returns File to write and the message the run reports
    */
@@ -235,7 +241,7 @@ export class Baseline {
       return BaselineUpdate.refused(this.parseProblems)
     }
 
-    const lines = [HEADER]
+    const rewritten = new Map<string, string>()
     const withheld: string[][] = []
     for (const key of Object.keys(reported).sort()) {
       const found = reported[key].length
@@ -265,10 +271,27 @@ export class Baseline {
         continue
       }
 
-      lines.push(`${key} ${written} ${TICKET_SEPARATOR} ${this.tickets[key]}`)
+      rewritten.set(
+        key,
+        `${key} ${written} ${TICKET_SEPARATOR} ${this.tickets[key]}\n`,
+      )
     }
 
-    return BaselineUpdate.rewritten(`${lines.join('\n')}\n`, withheld)
+    // A record line with nothing to write goes, line ending and all. A key written
+    // twice keeps its first line only, as in the PHP half.
+    const lines = this.sourceLines.map((line, index) => {
+      const key = this.keysByLine.get(index)
+      if (key === undefined) {
+        return line
+      }
+
+      const record = rewritten.get(key) ?? ''
+      rewritten.delete(key)
+
+      return record
+    })
+
+    return BaselineUpdate.rewritten(lines.join(''), withheld)
   }
 }
 

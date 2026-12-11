@@ -1,13 +1,17 @@
 # Testing — Wire Contracts
 
 Read this when a `WIRE-CONTRACT` line fails the code-style guard, when you
-declare, rename or remove a name the server reads off the wire, or when you
-write the sample and the tests that cover one.
+declare, rename or remove a name the server reads off the wire, when the
+browser comes to accept a new frame type, or when you write the sample and the
+tests that cover one.
 
 This is a short instruction for the time the wire-contract epic is in progress:
 the rule document of HIL-2597 rewrites this file whole. Until then the rule is
+written in two halves under one id:
 `framework/tests/CodeStyle/Rule/WireContractCoverageRule.php`, run in the
-cross-file piece of `CodeStyleGuardTest`
+cross-file piece of `CodeStyleGuardTest`, reads what the server declares, and
+`framework/frontend/codestyle/wireContractCoverage.ts`, run in
+`framework/frontend/codestyle/guard.test.ts`, reads what the browser accepts
 ([automated-checks.md](../code-style/automated-checks.md)).
 
 Checked automatically: `WIRE-CONTRACT`, see
@@ -17,8 +21,12 @@ Checked automatically: `WIRE-CONTRACT`, see
 
 ### What the guard knows
 
-The guard reads every contract the server declares off the cross-file index, in
-three kinds:
+The sections up to [The browser half](#the-browser-half) are written for the
+server half; what the browser half shares with them, and where it differs,
+stands there.
+
+The server half reads every contract the server declares off the cross-file
+index, in three kinds:
 
 - **action** — a key of a page's own `ACTIONS` or an agent's own
   `AGENT_ACTIONS`;
@@ -123,6 +131,74 @@ passed in silence and never recorded in the baseline: fix the declaration.
 
 ### The browser half
 
-The frontend guard keeps the same record form, the same groups and the same
-rule for a new contract in its own baseline,
-`framework/frontend/codestyle/baseline.txt` (not in the code yet — HIL-2570).
+What the server sends the browser is declared whole only on the browser side, so
+the browser half reads every frame type the browser accepts and asks of it what
+the server half asks of its own contracts. All of them are the `frame` kind.
+
+A type is declared in four places:
+
+1. a `case` label of the switch in `parseSignalValue`, the core's parser;
+2. a key of a signal registry that `createHilosConnection` spreads into
+   `projectSchemas`;
+3. a key of a registry a demo hands `createHilosConnection` in
+   `projectSchemas`;
+4. a type an `unknownSignal` listener compares the signal's `type` with.
+
+The sources read are the `src` of the SDK packages and each demo's
+`frontend/src`, test files aside. A registry has one of two forms: an object
+literal keyed by `[CONSTANT]`, or `settingPresetsSignalSchemas(CONSTANT)`.
+Every name is an identifier of a `const` holding a non-empty string literal,
+followed through the file's own declarations, its relative imports and
+re-exports, and a `const` set to another; a name imported from `@hilos/core` is
+not followed. Sources are read as syntax: no module is executed and no type is
+inferred.
+
+`action_success`, `action_error` and `page_response` are skipped: they reply to
+an action and to a page subscription, so they are contracts of the action and
+page kinds, which the server half holds.
+
+#### Owner and cover
+
+The owner is where the type is declared: the framework for a source under
+`framework/frontend`, a demo for one under its own `frontend`.
+[Covered](#covered) means the same three things, with one addition: a type a
+view package — `vue`, `react` or `angular` — declares is proven in the browser
+only by a test of that package.
+
+An uncovered contract is one report line at its address, line 1, naming the
+first declaration that accepts it:
+
+```text
+WIRE-CONTRACT framework/tests/wire-contracts/frame/protected_mode.json:1 — frame 'protected_mode' accepted by parseSignalValue at framework/frontend/core/src/protocol/parseSignal.ts:417 is not covered: no sample file; no PHP test names 'frame/protected_mode.json'; no browser test names 'frame/protected_mode.json' (see docs/agents/testing/wire-contracts.md)
+```
+
+#### The record in the frontend baseline
+
+The records stand in their own section at the end of
+`framework/frontend/codestyle/baseline.txt`, under the same explanation line, in
+the same form and the same groups, and a new contract is recorded by the same
+rule ([A new contract](#a-new-contract)). A covered contract turns its record
+into the same `is paid off` line; the frontend run with
+`CODESTYLE_BASELINE_UPDATE=1` rewrites the records in place and adds none
+([The frontend has a baseline of its own](../code-style/automated-checks.md#the-frontend-has-a-baseline-of-its-own)).
+
+#### A declaration the browser half cannot read
+
+Each of these is a report line at its own place, fixed and never recorded:
+
+- a name that is not an identifier, or does not resolve to a `const` holding a
+  non-empty string literal;
+- the options a demo hands `createHilosConnection`, or a `projectSchemas`, that
+  are not an object literal;
+- an entry of `projectSchemas` that is not a spread registry — the slot the
+  factory spreads for the project's own registries aside;
+- a registry that does not resolve to a `const`, has an entry not keyed by
+  `[CONSTANT]`, or has neither of the two forms;
+- an `unknownSignal` listener that is not an inline function of one named
+  parameter, or never compares its `type` with a constant;
+- a type declared outside `framework/frontend` and `demo/<name>/frontend`.
+
+An anchor that is gone — `parseSignalValue`, its switch or the switch's labels,
+`createHilosConnection`, the `HilosConnection` it constructs, or the
+`projectSchemas` it hands that connection — is a line on
+`framework/frontend/codestyle/wireContractCoverage.ts`, line 1.

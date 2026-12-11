@@ -95,6 +95,54 @@ it('drops a record the tree has nothing left for', () => {
   expect(baseline.update({}).text()).not.toContain(KEY)
 })
 
+it('keeps comment lines, blank lines and the order of the records', () => {
+  const text =
+    '# why this debt is here\n\n' +
+    `${KEY} 2 # HIL-449\n` +
+    `${OTHER_KEY} 1 # HIL-450\n`
+  const baseline = Baseline.fromText(text)
+
+  const update = baseline.update({
+    [KEY]: found(KEY, 2),
+    [OTHER_KEY]: found(OTHER_KEY, 1),
+  })
+
+  expect(update.text()).toBe(text)
+})
+
+it('removes a paid off record between two headings and keeps both', () => {
+  const baseline = Baseline.fromText(
+    `# HIL-1 a\n${KEY} 1 # HIL-449\n# HIL-2 b\n${OTHER_KEY} 1 # HIL-450\n`,
+  )
+
+  const update = baseline.update({ [OTHER_KEY]: found(OTHER_KEY, 1) })
+
+  expect(update.text()).toBe(`# HIL-1 a\n# HIL-2 b\n${OTHER_KEY} 1 # HIL-450\n`)
+})
+
+it('lowers a count on the line the record already stands on', () => {
+  const baseline = Baseline.fromText(
+    `${KEY} 3 # HIL-449\n${OTHER_KEY} 1 # HIL-450\n`,
+  )
+
+  const update = baseline.update({
+    [KEY]: found(KEY, 2),
+    [OTHER_KEY]: found(OTHER_KEY, 1),
+  })
+
+  expect(update.text()).toBe(`${KEY} 2 # HIL-449\n${OTHER_KEY} 1 # HIL-450\n`)
+})
+
+it('keeps the first line of a record written twice and removes the second', () => {
+  const baseline = Baseline.fromText(
+    `${KEY} 2 # HIL-449\n# between\n${KEY} 2 # HIL-449\n`,
+  )
+
+  const update = baseline.update({ [KEY]: found(KEY, 2) })
+
+  expect(update.text()).toBe(`${KEY} 2 # HIL-449\n# between\n`)
+})
+
 it('never raises a count, and names the sites the record does not cover', () => {
   const baseline = Baseline.fromText(`${KEY} 1 # HIL-449\n`)
 

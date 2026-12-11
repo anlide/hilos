@@ -18,7 +18,7 @@ const READ_EXTENSIONS = ['.ts', '.mts', '.tsx', '.vue', '.html']
  * writes third-party license texts under src/generated. Skip those copies
  * along with dependencies and build output when walking the filesystem.
  */
-const SKIPPED_DIRECTORIES = [
+export const SKIPPED_DIRECTORIES = [
   'node_modules',
   'dist',
   'dist-pack',

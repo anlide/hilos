@@ -29,3 +29,88 @@ STYLE-INLINE framework/frontend/vue/src/admin/logs/HilosLogsViewPage.vue 1 # HIL
 STYLE-INLINE framework/frontend/vue/src/auth/HilosAuthSurface.vue 1 # HIL-449
 STYLE-INLINE framework/frontend/vue/src/auth/HilosMagicLinkPage.vue 1 # HIL-449
 STYLE-INLINE framework/frontend/vue/src/auth/HilosOAuthCallbackPage.vue 1 # HIL-449
+
+# WIRE-CONTRACT — one record per contract, grouped by the leaf that covers it; keep the group headers (docs/agents/testing/wire-contracts.md)
+# HIL-2571 connection frames
+WIRE-CONTRACT framework/tests/wire-contracts/frame/handshake.json 1 # HIL-2571
+WIRE-CONTRACT framework/tests/wire-contracts/frame/handshake_response.json 1 # HIL-2571
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_session_rotate.json 1 # HIL-2571
+WIRE-CONTRACT framework/tests/wire-contracts/frame/protected_mode.json 1 # HIL-2571
+WIRE-CONTRACT framework/tests/wire-contracts/frame/rt_staleness.json 1 # HIL-2571
+WIRE-CONTRACT framework/tests/wire-contracts/frame/signal_batch.json 1 # HIL-2571
+# HIL-2572 page and group subscription
+WIRE-CONTRACT framework/tests/wire-contracts/frame/group_response.json 1 # HIL-2572
+WIRE-CONTRACT framework/tests/wire-contracts/frame/page_moved.json 1 # HIL-2572
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_group_error.json 1 # HIL-2572
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_error.json 1 # HIL-2572
+# HIL-2575 table frames the server sends
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_bulk_report.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_facet_counts.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_progress.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_announce.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_append.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_count.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_delta.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_frozen.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_own_create.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_unannounce.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_window.json 1 # HIL-2575
+WIRE-CONTRACT framework/tests/wire-contracts/frame/table_window_refused.json 1 # HIL-2575
+# HIL-2576 file upload
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit.json 1 # HIL-2576
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_state.json 1 # HIL-2576
+# HIL-2577 sign-in and registration
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_auth_converge.json 1 # HIL-2577
+# HIL-2578 OAuth and passkey
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_authorize.json 1 # HIL-2578
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_oauth_result.json 1 # HIL-2578
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_passkey_options.json 1 # HIL-2578
+# HIL-2579 second factor and step-up
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_second_factor_state.json 1 # HIL-2579
+# HIL-2580 profile editing
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_moderation_check.json 1 # HIL-2580
+WIRE-CONTRACT framework/tests/wire-contracts/frame/profile_password_updated.json 1 # HIL-2580
+# HIL-2581 session
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_account_standing_state.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_auth_methods.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_code_delivery.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_code_send_progress.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_impersonation_policy.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_languages_state.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_profile_flows.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_profile_name_state.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_second_factor_policy.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_session_toasts.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_step_up_confirmed.json 1 # HIL-2581
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_theme_settings.json 1 # HIL-2581
+# HIL-2582 account deletion, data export, agreements
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_account_deletion_state.json 1 # HIL-2582
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_data_export_state.json 1 # HIL-2582
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_legal_agreements_state.json 1 # HIL-2582
+# HIL-2583 Users and Security
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_user_update_fail.json 1 # HIL-2583
+# HIL-2586 Legal administration
+WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_legal_acceptances_export_state.json 1 # HIL-2586
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_legal_acceptances.json 1 # HIL-2586
+# HIL-2587 Maintenance and Backup
+WIRE-CONTRACT framework/tests/wire-contracts/frame/backup_restore_progress.json 1 # HIL-2587
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_maintenance.json 1 # HIL-2587
+# HIL-2588 Logs and Daemon
+WIRE-CONTRACT framework/tests/wire-contracts/frame/logs_lines_appended.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_keys.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_rotations.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_settings.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_view.json 1 # HIL-2588
+WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs_workers.json 1 # HIL-2588
+# HIL-2590 Status
+WIRE-CONTRACT framework/tests/wire-contracts/frame/status_files_changed.json 1 # HIL-2590
+# HIL-2591 Communications, notification center, push
+WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_created.json 1 # HIL-2591
+WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_preferences_changed.json 1 # HIL-2591
+WIRE-CONTRACT framework/tests/wire-contracts/frame/notification_read.json 1 # HIL-2591
+# HIL-2595 ecommerce-shop
+WIRE-CONTRACT demo/ecommerce-shop/tests/wire-contracts/frame/cart_state.json 1 # HIL-2595
+# HIL-2596 strict guard
+WIRE-CONTRACT demo/polls/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596
+WIRE-CONTRACT demo/tasks/tests/wire-contracts/frame/guest_identity.json 1 # HIL-2596
