@@ -5,6 +5,10 @@ import {
   parseSignalValue,
 } from '../../src/protocol/parseSignal.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../wireContract/wireContract.js'
 
 describe('parseSignal', () => {
   it.each(['table_window', 'table_window_refused'])(
@@ -87,6 +91,24 @@ describe('parseSignal', () => {
         signal: { kind: 'pageResubscribe', data },
       })
     }
+  })
+
+  it('reads the page recovery frames of its wire contract sample', async () => {
+    const accept = (contractCase: WireContractCase): void => {
+      expect(parseSignal(contractCase.text)).toEqual({
+        ok: true,
+        signal: {
+          kind: 'pageResubscribe',
+          data: contractCase.frame.data,
+          envelope: contractCase.frame,
+        },
+      })
+    }
+
+    await readWireContract('frame/page_resubscribe.json').prove({
+      'with-params': accept,
+      'empty-params': accept,
+    })
   })
 
   it('rejects malformed page recovery at the typed boundary', () => {

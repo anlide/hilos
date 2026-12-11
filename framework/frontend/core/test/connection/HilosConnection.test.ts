@@ -17,6 +17,7 @@ import {
 import { bindTableViewport } from '../../src/subscription/bindTableViewport.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TablePresentationChange } from '../../src/table/tableViewportGeometry.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /**
  * Scripted stand-in for the browser WebSocket. Nothing fires on its own —
@@ -1381,6 +1382,32 @@ describe('table viewport send', () => {
       page: 'hilos_settings',
       tableKey: 'settings',
       rowKey: '',
+    })
+  })
+
+  it('sends the row focus frames of its wire contract sample', async () => {
+    const { connection } = createConnection()
+    connection.connect()
+    const socket = MockWebSocket.last
+    socket.open()
+
+    await readWireContract('frame/table_row_focus.json').prove({
+      hold: (contractCase) => {
+        expect(
+          connection.sendTableRowFocus(
+            'hilos_settings',
+            'settings',
+            'site.title',
+          ),
+        ).toBe(true)
+        contractCase.expectSent(socket.sent.at(-1) as string)
+      },
+      release: (contractCase) => {
+        expect(
+          connection.sendTableRowFocus('hilos_settings', 'settings', ''),
+        ).toBe(true)
+        contractCase.expectSent(socket.sent.at(-1) as string)
+      },
     })
   })
 

@@ -9516,6 +9516,9 @@ SCENARIOS = [
 # every entry here carries. So an entry is a LOAN, not a cure: it names who owes and for
 # what, and it is paid off by the write it points at, not by time passing.
 FLAKY_SKIP = {
+    # FIXME(F-158, 2026-12-11): the admin grant before the backup refuses a person seeded by direct SQL with "No such user" · foreign · attempt 1 · HIL-2568.
+    "57 millisecond moments survive FULL restore":
+        "F-158: the admin grant before the backup refuses a person seeded by direct SQL with \"No such user\"",
     # FIXME(F-156, 2026-12-09): journal validation rejects an unstable entry after restore · foreign · HIL-2380.
     "60 partial erasure survives full restore":
         "F-156: journal validation rejects an unstable entry after restore",

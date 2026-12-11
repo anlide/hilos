@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "with-params": {
+      "from": "server",
+      "frame": {
+        "type": "page_resubscribe",
+        "data": {
+          "page": "room",
+          "params": {
+            "roomId": "42"
+          }
+        }
+      }
+    },
+    "empty-params": {
+      "from": "server",
+      "frame": {
+        "type": "page_resubscribe",
+        "data": {
+          "page": "picture",
+          "params": {}
+        }
+      }
+    }
+  }
+}

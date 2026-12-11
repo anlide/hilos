@@ -13,6 +13,7 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Analytics\SecretPayloadMask;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
 use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Cluster\ClusterContext;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
@@ -20,6 +21,7 @@ use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -36,6 +38,9 @@ use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoActionDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeyResetInfoReplyDTO;
 use Hilos\Pages\Integrations\DTO\HilosIntegrationsServiceKeySetActionDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 
@@ -43,6 +48,7 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
 {
     private ?HilosDbContext $previousDb;
     private ?EnvAccessor $previousEnv;
+    private ?ClusterContext $previousCluster;
     private ?SignalRouter $previousRouter;
     private ?BrowserContext $previousBrowser;
     /** @var class-string<Hilos> Facade bound before the test */
@@ -53,11 +59,13 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
         parent::setUp();
         $this->previousDb = Hilos::$db;
         $this->previousEnv = Hilos::$env;
+        $this->previousCluster = Hilos::$cluster;
         $this->previousRouter = Hilos::$sr;
         $this->previousBrowser = Hilos::$browser;
         $this->previousFacade = Hilos::appClass();
         Hilos::$db = null;
         Hilos::$env = null;
+        Hilos::$cluster = null;
         Hilos::$sr = new ServiceKeysTestRouter();
         ServiceKeysPageTestHilos::initBrowser(new ServiceKeysTestBrowser(false));
     }
@@ -66,6 +74,7 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
     {
         Hilos::$db = $this->previousDb;
         Hilos::$env = $this->previousEnv;
+        Hilos::$cluster = $this->previousCluster;
         Hilos::$sr = $this->previousRouter;
         $this->previousFacade::initBrowser($this->previousBrowser);
         if ($this->previousBrowser === null) {
@@ -186,6 +195,16 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
         self::assertSame($admin, $this->subscribe()->payload->data['integrationsServiceKeys']);
     }
 
+    /** The page's real answer to an admin's subscription leaves for the socket as the frame of its wire contract sample. */
+    public function testSendsThePageAnswerOfItsWireContractSample(): void
+    {
+        WireContract::read('page/hilos_integrations_secrets.json')->prove([
+            'admin' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->pageAnswerFrame()));
+            },
+        ]);
+    }
+
     /** @return PageResponseSignalData First page response sent through the real subscription path */
     private function subscribe(): PageResponseSignalData
     {
@@ -202,6 +221,21 @@ final class HilosIntegrationsSecretsPageTest extends TestCase
         self::assertInstanceOf(PageResponseSignalData::class, $frame->data->data);
 
         return $frame->data->data;
+    }
+
+    /** @return SignalDTO The one frame the real subscription path queues for the page answer */
+    private function pageAnswerFrame(): SignalDTO
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('integrations-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_INDEX));
+        (new ServiceKeysTestPage($agent))->onSubscribe('service-keys-reader', new PageRouteParams([]));
+
+        $frame = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return $frame;
     }
 }
 

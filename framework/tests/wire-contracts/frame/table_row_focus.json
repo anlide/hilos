@@ -1,0 +1,22 @@
+{
+  "cases": {
+    "hold": {
+      "from": "browser",
+      "frame": {
+        "type": "table_row_focus",
+        "page": "hilos_settings",
+        "tableKey": "settings",
+        "rowKey": "site.title"
+      }
+    },
+    "release": {
+      "from": "browser",
+      "frame": {
+        "type": "table_row_focus",
+        "page": "hilos_settings",
+        "tableKey": "settings",
+        "rowKey": ""
+      }
+    }
+  }
+}

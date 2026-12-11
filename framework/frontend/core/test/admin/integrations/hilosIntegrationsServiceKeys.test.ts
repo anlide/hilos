@@ -2,11 +2,13 @@ import { describe, expect, it } from 'vitest'
 import {
   createHilosIntegrationsServiceKeyActions,
   createHilosIntegrationsServiceKeysTable,
+  INTEGRATIONS_SERVICE_KEYS_DATA,
   integrationsServiceKeysDataSchema,
   serviceKeyRowSchema,
 } from '../../../src/admin/integrations/index.js'
 import { HilosConnection } from '../../../src/connection/HilosConnection.js'
 import {
+  ActionError,
   ActionLifecycle,
   type ActionHandle,
 } from '../../../src/connection/actionLifecycle.js'
@@ -15,6 +17,7 @@ import {
   SIGNAL_TYPE_ACTION_SUCCESS,
   SIGNAL_TYPE_PAGE_RESPONSE,
 } from '../../../src/protocol/constants.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import {
@@ -22,6 +25,11 @@ import {
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
 import { Socket } from '../../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from '../../wireContract/wireContract.js'
 
 import {
   coverageKey,
@@ -212,6 +220,52 @@ describe('Integrations Service keys table', () => {
     }
   })
 
+  it('reads the page answer of its wire contract sample', async () => {
+    await readWireContract('page/hilos_integrations_secrets.json').prove({
+      admin: (contractCase) => {
+        const socket = new Socket()
+        const connection = new HilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+          projectSchemas: PAGE_SIGNAL_SCHEMAS,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const answer = contractCase.frame.data as WireJsonObject
+        const data = (answer.payload as WireJsonObject).data as WireJsonObject
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.INTEGRATIONS_SECRETS)
+          socket.emit('message', { data: contractCase.text })
+
+          expect(
+            integrationsServiceKeysDataSchema.parse(
+              scopes.pageDataSignal(INTEGRATIONS_SERVICE_KEYS_DATA).get(),
+            ),
+          ).toEqual(data[INTEGRATIONS_SERVICE_KEYS_DATA])
+          expect(pageIdentity(scopes).get()).toEqual({
+            label: data.pageLabel,
+            lead: data.pageLead,
+            breadcrumb: data.pageBreadcrumb,
+            children: data.pageChildren,
+            // The wire carries no icon: the reader leaves the owner without one.
+            pageHeadOwner: {
+              ...(data.pageHeadOwner as WireJsonObject),
+              icon: null,
+            },
+            pageTabs: data.pageTabs,
+          })
+        } finally {
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
   it('declares both Value dependencies and reads a coverage update with the same source', () => {
     const scopes = new ScopeManager()
     scopes.openPage(HilosPages.INTEGRATIONS_SECRETS)
@@ -279,6 +333,7 @@ function keyActionsHarness() {
 
   return {
     ...actions,
+    socket,
     close: () => connection.close(),
     frame: () => JSON.parse(String(socket.send.mock.lastCall?.[0])),
     acknowledge(handle: ActionHandle, data: object) {
@@ -364,6 +419,69 @@ describe('Integrations Service key actions', () => {
     } finally {
       close()
     }
+  })
+
+  it('sends the reset preview and settles its answers by their wire contract sample', async () => {
+    const answer = async (contractCase: WireContractCase) => {
+      const { sendResetInfo, socket, close } = keyActionsHarness()
+      try {
+        const handle = sendResetInfo('oauth:github')
+        socket.emit('message', { data: contractCase.text })
+
+        return await handle.done.then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        )
+      } finally {
+        close()
+      }
+    }
+    const reply = async (contractCase: WireContractCase) => {
+      const data = contractCase.frame.data as WireJsonObject
+      expect(await answer(contractCase)).toEqual({
+        result: { message: undefined, reply: data.reply },
+      })
+    }
+
+    await readWireContract(
+      'action/integrations_service_key_reset_info.json',
+    ).prove({
+      request: async (contractCase) => {
+        const { sendResetInfo, socket, close } = keyActionsHarness()
+        const { done } = sendResetInfo('oauth:github')
+        try {
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        } finally {
+          close()
+        }
+        // Closing the connection settles the request no answer followed.
+        await expect(done).rejects.toBeInstanceOf(ActionError)
+      },
+      'reply-override': reply,
+      'reply-default': reply,
+      refused: async (contractCase) => {
+        const data = contractCase.frame.data as WireJsonObject
+        const { error } = (await answer(contractCase)) as { error: unknown }
+        expect(error).toBeInstanceOf(ActionError)
+        const { action, outcome, message, errorType, errorDetail, errorCode } =
+          error as ActionError
+        expect({
+          action,
+          outcome,
+          message,
+          errorType,
+          errorDetail,
+          errorCode,
+        }).toEqual({
+          action: data.action,
+          outcome: contractCase.frame.outcome,
+          message: data.reason,
+          errorType: data.errorType,
+          errorDetail: data.errorDetail,
+          errorCode: data.errorCode,
+        })
+      },
+    })
   })
 
   it('sends the confirmed source and warning flag and resolves the reset acknowledgement', async () => {

@@ -1,0 +1,61 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "integrations_service_key_reset_info",
+        "data": {
+          "code": "oauth:github"
+        },
+        "requestId": "1"
+      }
+    },
+    "reply-override": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "integrations_service_key_reset_info",
+          "requestId": "1",
+          "reply": {
+            "source": "here",
+            "afterSource": "none",
+            "warning": null
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "reply-default": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "integrations_service_key_reset_info",
+          "requestId": "1",
+          "reply": {
+            "source": "none",
+            "reason": "This key has no configured value."
+          }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "integrations_service_key_reset_info",
+          "reason": "This service key is unknown.",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

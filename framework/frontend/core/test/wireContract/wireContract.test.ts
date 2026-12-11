@@ -1,0 +1,577 @@
+// The browser reader of wire contract samples, held to the same list of cases
+// as its PHP twin framework/tests/Unit/WireContractSampleTest.php: every
+// refusal of the format, the closed set of proofs, the "sends exactly this"
+// comparison with its `any` marks, and the frame text a receiving side is fed.
+// Bad samples are written to a temporary home: the samples of the framework
+// are hand-written, and the reader never writes one.
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { readWireContract, type WireContractCase } from './wireContract.js'
+
+/** A sample that passes the reader; the refusal cases depart from it in one place each. */
+const HOLD =
+  '{"cases": {"hold": {"from": "browser", "frame": ' +
+  '{"type": "table_row_focus", "page": "hilos_settings", "tableKey": "settings", "rowKey": "site.title"}}}}'
+
+/** A server case whose moment and token the sender mints anew on every run. */
+const MADE =
+  '{"cases": {"made": {"from": "server", "frame": ' +
+  '{"type": "row_made", "data": {"createdAt": "2026-12-10T10:00:00Z", "token": "a1b2", "n": 1}}, ' +
+  '"any": {"/data/createdAt": "time", "/data/token": "id"}}}}'
+
+const browser = (frame: string): string =>
+  `{"cases": {"hold": {"from": "browser", "frame": ${frame}}}}`
+const server = (frame: string): string =>
+  `{"cases": {"done": {"from": "server", "frame": ${frame}}}}`
+const focus =
+  '{"type": "table_row_focus", "rowKey": "site.title", "data": {"at": "2026-12-10", "list": [1]}}'
+const withAny = (any: string): string =>
+  `{"cases": {"hold": {"from": "browser", "frame": ${focus}, "any": ${any}}}}`
+const focusFile = 'frame/table_row_focus.json'
+const actionFile = 'action/settings_save.json'
+const pageFile = 'page/hilos_settings.json'
+const kebab = 'the case name is not kebab-case starting with a letter'
+const side = 'from is not "browser" or "server"'
+const type = 'frame has no non-empty string type'
+const request =
+  'a browser case of this file is not {"type": "action", "action": "settings_save"}'
+const answer =
+  'a server case of this file is not action_success or action_error with data.action "settings_save"'
+const page =
+  'the case is not a server page_response with data.page "hilos_settings"'
+
+let home: string
+
+beforeEach(() => {
+  home = mkdtempSync(join(tmpdir(), 'hilos-wire-contract-'))
+})
+
+afterEach(() => {
+  rmSync(home, { recursive: true, force: true })
+})
+
+/**
+ * @param path Sample address
+ * @param text Sample file text
+ */
+function sample(path: string, text: string): void {
+  const file = join(home, path)
+  mkdirSync(dirname(file), { recursive: true })
+  writeFileSync(file, text)
+}
+
+/** @returns The temporary home as the URL the reader takes */
+function homeUrl(): URL {
+  return pathToFileURL(`${home}/`)
+}
+
+/**
+ * @param path Address of a sample with one case
+ * @param name Name of that case
+ * @returns That case, handed over by its proof
+ */
+async function onlyCase(path: string, name: string): Promise<WireContractCase> {
+  const cases: WireContractCase[] = []
+  await readWireContract(path, homeUrl()).prove({
+    [name]: (contractCase) => {
+      cases.push(contractCase)
+    },
+  })
+
+  return cases[0]
+}
+
+/**
+ * @param act Read or comparison expected to fail
+ * @returns Message of the failure
+ */
+function refusal(act: () => unknown): string {
+  try {
+    act()
+  } catch (error) {
+    return error instanceof Error ? error.message : String(error)
+  }
+  throw new Error('Expected the wire contract reader to refuse')
+}
+
+describe('readWireContract', () => {
+  it.each([
+    ['file is not JSON', focusFile, '{"cases": ', null, 'the file is not JSON'],
+    [
+      'file is a JSON array',
+      focusFile,
+      '[]',
+      null,
+      'the file is not a JSON object',
+    ],
+    [
+      'file key other than cases',
+      focusFile,
+      `${HOLD.slice(0, -1)}, "version": 1}`,
+      null,
+      'unknown file key "version"',
+    ],
+    [
+      'cases absent',
+      focusFile,
+      '{}',
+      null,
+      'cases is not an object of named cases',
+    ],
+    [
+      'cases is an array',
+      focusFile,
+      '{"cases": []}',
+      null,
+      'cases is not an object of named cases',
+    ],
+    ['cases empty', focusFile, '{"cases": {}}', null, 'cases is empty'],
+    [
+      'case name in capitals',
+      focusFile,
+      HOLD.replace('"hold"', '"Hold"'),
+      'Hold',
+      kebab,
+    ],
+    [
+      'case name starts with a digit',
+      focusFile,
+      HOLD.replace('"hold"', '"1-hold"'),
+      '1-hold',
+      kebab,
+    ],
+    [
+      'case name with an underscore',
+      focusFile,
+      HOLD.replace('"hold"', '"hold_on"'),
+      'hold_on',
+      kebab,
+    ],
+    [
+      'case is not an object',
+      focusFile,
+      '{"cases": {"hold": []}}',
+      'hold',
+      'the case is not an object',
+    ],
+    [
+      'case key other than from, frame, any',
+      focusFile,
+      HOLD.replace('"from"', '"note": "why", "from"'),
+      'hold',
+      'unknown case key "note"',
+    ],
+    [
+      'from is another side',
+      focusFile,
+      HOLD.replace('"browser"', '"client"'),
+      'hold',
+      side,
+    ],
+    [
+      'from is absent',
+      focusFile,
+      HOLD.replace('"from": "browser", ', ''),
+      'hold',
+      side,
+    ],
+    [
+      'frame is an array',
+      focusFile,
+      browser('[]'),
+      'hold',
+      'frame is not an object',
+    ],
+    [
+      'frame without type',
+      focusFile,
+      browser('{"rowKey": "site.title"}'),
+      'hold',
+      type,
+    ],
+    ['frame type empty', focusFile, browser('{"type": ""}'), 'hold', type],
+    [
+      'frame type not a string',
+      focusFile,
+      browser('{"type": 1}'),
+      'hold',
+      type,
+    ],
+    [
+      'any is not an object',
+      focusFile,
+      withAny('[]'),
+      'hold',
+      'any is not an object',
+    ],
+    [
+      'any path off the frame',
+      focusFile,
+      withAny('{"/data/when": "time"}'),
+      'hold',
+      'any at "/data/when" does not resolve in frame',
+    ],
+    [
+      'any path past an item',
+      focusFile,
+      withAny('{"/data/list/1": "id"}'),
+      'hold',
+      'any at "/data/list/1" does not resolve in frame',
+    ],
+    [
+      'any path without a leading slash',
+      focusFile,
+      withAny('{"rowKey": "id"}'),
+      'hold',
+      'any at "rowKey" does not resolve in frame',
+    ],
+    [
+      'any on an object',
+      focusFile,
+      withAny('{"/data": "time"}'),
+      'hold',
+      'any at "/data" points at a value that is not a scalar',
+    ],
+    [
+      'any on an array',
+      focusFile,
+      withAny('{"/data/list": "id"}'),
+      'hold',
+      'any at "/data/list" points at a value that is not a scalar',
+    ],
+    [
+      'any of another kind',
+      focusFile,
+      withAny('{"/data/at": "date"}'),
+      'hold',
+      'any at "/data/at" is not "time" or "id"',
+    ],
+    [
+      'frame type is not the file name',
+      'frame/table_row_blur.json',
+      HOLD,
+      'hold',
+      'frame type "table_row_focus" is not the file name "table_row_blur"',
+    ],
+    [
+      'browser request of another type',
+      actionFile,
+      browser('{"type": "page_subscribe", "action": "settings_save"}'),
+      'hold',
+      request,
+    ],
+    [
+      'browser request of another action',
+      actionFile,
+      browser('{"type": "action", "action": "settings_reset"}'),
+      'hold',
+      request,
+    ],
+    [
+      'server answer of another type',
+      actionFile,
+      server('{"type": "page_response", "data": {"action": "settings_save"}}'),
+      'done',
+      answer,
+    ],
+    [
+      'server answer of another action',
+      actionFile,
+      server('{"type": "action_error", "data": {"action": "settings_reset"}}'),
+      'done',
+      answer,
+    ],
+    [
+      'page answer sent by the browser',
+      pageFile,
+      browser('{"type": "page_response", "data": {"page": "hilos_settings"}}'),
+      'hold',
+      page,
+    ],
+    [
+      'page answer of another type',
+      pageFile,
+      server('{"type": "page_error", "data": {"page": "hilos_settings"}}'),
+      'done',
+      page,
+    ],
+    [
+      'page answer of another page',
+      pageFile,
+      server('{"type": "page_response", "data": {"page": "hilos_users"}}'),
+      'done',
+      page,
+    ],
+    [
+      'kind other than frame, action, page',
+      'signal/table_row_focus.json',
+      HOLD,
+      null,
+      'the kind "signal" is not frame, action or page',
+    ],
+    [
+      'address without a kind',
+      'table_row_focus.json',
+      HOLD,
+      null,
+      'the address is not <kind>/<name>.json',
+    ],
+  ])(
+    'refuses a sample where the %s, naming file and case',
+    (_label, path, text, caseName, reason) => {
+      sample(path, text)
+
+      const message = refusal(() => readWireContract(path, homeUrl()))
+
+      expect(message).toContain(join(home, path))
+      expect(message).toContain(reason)
+      if (caseName !== null) {
+        expect(message).toContain(`case "${caseName}"`)
+      }
+    },
+  )
+
+  it('refuses a missing file', () => {
+    const message = refusal(() => readWireContract(focusFile, homeUrl()))
+
+    expect(message).toContain(
+      `${join(home, focusFile)}: the file cannot be read`,
+    )
+  })
+
+  it('reads every kind with the cases its name allows', async () => {
+    sample(
+      actionFile,
+      '{"cases": {' +
+        '"ask": {"from": "browser", "frame": {"type": "action", "action": "settings_save", "data": {}, "requestId": "r1"}}, ' +
+        '"saved": {"from": "server", "frame": {"type": "action_success", "data": {"action": "settings_save"}}}, ' +
+        '"refused": {"from": "server", "frame": {"type": "action_error", "data": {"action": "settings_save", "reason": "No."}}}}}',
+    )
+    sample(
+      pageFile,
+      '{"cases": {"answer": {"from": "server", "frame": {"type": "page_response", "data": {"page": "hilos_settings"}}}}}',
+    )
+    sample(focusFile, HOLD)
+    const seen: string[] = []
+    const note = (contractCase: WireContractCase): void => {
+      seen.push(`${contractCase.name}:${contractCase.from}`)
+    }
+
+    await readWireContract(actionFile, homeUrl()).prove({
+      ask: note,
+      saved: note,
+      refused: note,
+    })
+    await readWireContract(pageFile, homeUrl()).prove({ answer: note })
+    await readWireContract(focusFile, homeUrl()).prove({ hold: note })
+
+    expect(seen).toEqual([
+      'ask:browser',
+      'saved:server',
+      'refused:server',
+      'answer:server',
+      'hold:browser',
+    ])
+  })
+})
+
+describe('WireContract.prove', () => {
+  it('refuses a case without a proof', async () => {
+    sample(
+      focusFile,
+      HOLD.replace(
+        '}}}}',
+        '}}, "release": {"from": "browser", "frame": {"type": "table_row_focus", "page": "hilos_settings", ' +
+          '"tableKey": "settings", "rowKey": ""}}}}',
+      ),
+    )
+    const proved: string[] = []
+
+    await expect(
+      readWireContract(focusFile, homeUrl()).prove({
+        hold: () => {
+          proved.push('hold')
+        },
+      }),
+    ).rejects.toThrow('without a proof: [release], without a case: []')
+    expect(proved).toEqual([])
+  })
+
+  it('refuses a proof without a case', async () => {
+    sample(focusFile, HOLD)
+    const proved: string[] = []
+
+    await expect(
+      readWireContract(focusFile, homeUrl()).prove({
+        hold: () => {
+          proved.push('hold')
+        },
+        release: () => {
+          proved.push('release')
+        },
+      }),
+    ).rejects.toThrow('without a proof: [], without a case: [release]')
+    expect(proved).toEqual([])
+  })
+
+  it('awaits an async proof before the next one', async () => {
+    sample(
+      focusFile,
+      HOLD.replace(
+        '}}}}',
+        '}}, "release": {"from": "server", "frame": {"type": "table_row_focus"}}}}',
+      ),
+    )
+    const proved: string[] = []
+
+    await readWireContract(focusFile, homeUrl()).prove({
+      hold: async () => {
+        await Promise.resolve()
+        proved.push('hold')
+      },
+      release: () => {
+        proved.push('release')
+      },
+    })
+
+    expect(proved).toEqual(['hold', 'release'])
+  })
+})
+
+describe('WireContractCase', () => {
+  it('feeds the sample frame unchanged', async () => {
+    const frame =
+      '{"type":"table_row_focus","rowKey":"a/b","title":"Сайт","n":1.5,"empty":{},"list":[],"nested":{"x":[{}]}}'
+    sample(
+      focusFile,
+      `{"cases": {"hold": {"from": "browser", "frame": ${frame}}}}`,
+    )
+
+    const contractCase = await onlyCase(focusFile, 'hold')
+
+    expect(contractCase.text).toBe(frame)
+    expect(contractCase.from).toBe('browser')
+    expect(contractCase.frame.rowKey).toBe('a/b')
+    expect(contractCase.frame.nested).toEqual({ x: [{}] })
+  })
+
+  it.each([
+    [
+      'the same frame',
+      '{"type":"table_row_focus","page":"hilos_settings","tableKey":"settings","rowKey":"site.title"}',
+      null,
+    ],
+    [
+      'key order does not count',
+      '{"rowKey":"site.title","tableKey":"settings","page":"hilos_settings","type":"table_row_focus"}',
+      null,
+    ],
+    [
+      'an extra key',
+      '{"type":"table_row_focus","page":"hilos_settings","tableKey":"settings","rowKey":"site.title","x":1}',
+      '/x: expected no key, got 1',
+    ],
+    [
+      'a missing key',
+      '{"type":"table_row_focus","page":"hilos_settings","tableKey":"settings"}',
+      '/rowKey: expected "site.title", got no key',
+    ],
+    [
+      'another value',
+      '{"type":"table_row_focus","page":"hilos_settings","tableKey":"settings","rowKey":"site.name"}',
+      '/rowKey: expected "site.title", got "site.name"',
+    ],
+    [
+      'another type',
+      '{"type":"table_row_focus","page":"hilos_settings","tableKey":["settings"],"rowKey":"site.title"}',
+      '/tableKey: expected "settings", got ["settings"]',
+    ],
+    ['not JSON', '{"type":', 'the sent text is not JSON'],
+  ])(
+    'compares the sent frame whole after decoding: %s',
+    async (_label, sent, difference) => {
+      sample(focusFile, HOLD)
+      const contractCase = await onlyCase(focusFile, 'hold')
+
+      if (difference === null) {
+        contractCase.expectSent(sent)
+        expect(contractCase.frame).toEqual(JSON.parse(sent))
+      } else {
+        expect(refusal(() => contractCase.expectSent(sent))).toContain(
+          difference,
+        )
+      }
+    },
+  )
+
+  it('tells an empty object from an empty array and compares a number by value, not by text', async () => {
+    sample(
+      'frame/row_made.json',
+      '{"cases": {"made": {"from": "server", "frame": {"type": "row_made", "data": {}, "n": 1}}}}',
+    )
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+
+    contractCase.expectSent('{"type":"row_made","data":{},"n":1.0}')
+    const message = refusal(() =>
+      contractCase.expectSent('{"type":"row_made","data":[],"n":"1"}'),
+    )
+
+    expect(message).toContain('/data: expected {}, got []')
+    expect(message).toContain('/n: expected 1, got "1"')
+    expect(message).toContain('case "made"')
+  })
+
+  it('accepts another value of the same type where any is marked', async () => {
+    sample('frame/row_made.json', MADE)
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+
+    contractCase.expectSent(
+      '{"type":"row_made","data":{"createdAt":"2027-01-01T00:00:00Z","token":"ffff","n":1}}',
+    )
+
+    expect(contractCase.frame.data).toEqual({
+      createdAt: '2026-12-10T10:00:00Z',
+      token: 'a1b2',
+      n: 1,
+    })
+    expect(contractCase.text).toContain('"token":"a1b2"')
+  })
+
+  it('still wants the key where any is marked', async () => {
+    sample('frame/row_made.json', MADE)
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+
+    expect(
+      refusal(() =>
+        contractCase.expectSent(
+          '{"type":"row_made","data":{"createdAt":"2027-01-01T00:00:00Z","n":1}}',
+        ),
+      ),
+    ).toContain('/data/token: expected "a1b2", got no key')
+  })
+
+  it('still wants the type of the example where any is marked', async () => {
+    sample('frame/row_made.json', MADE)
+    const contractCase = await onlyCase('frame/row_made.json', 'made')
+
+    expect(
+      refusal(() =>
+        contractCase.expectSent(
+          '{"type":"row_made","data":{"createdAt":1765360800,"token":"ffff","n":1}}',
+        ),
+      ),
+    ).toContain(
+      '/data/createdAt: expected any time as a string, got 1765360800',
+    )
+    expect(
+      refusal(() =>
+        contractCase.expectSent(
+          '{"type":"row_made","data":{"createdAt":"2027-01-01T00:00:00Z","token":7,"n":1}}',
+        ),
+      ),
+    ).toContain('/data/token: expected any id as a string, got 7')
+  })
+})

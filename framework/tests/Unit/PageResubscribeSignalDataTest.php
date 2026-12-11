@@ -13,6 +13,9 @@ use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalType;
 use Hilos\Core\Router\WebSocketSignalData;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -44,6 +47,22 @@ final class PageResubscribeSignalDataTest extends TestCase
         $this->assertSame([], PageResubscribeSignalData::fromArray(json_decode(json_encode($data->toArray()), true))->params);
     }
 
+    /**
+     * The recovery signal, built in the shape the daemon gives it and encoded by the daemon's own encoder, leaves as
+     * the frames of the wire contract sample — empty params as an object.
+     */
+    public function testSendsThePageRecoveryFramesOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/page_resubscribe.json')->prove([
+            'with-params' => fn(WireContractCase $case) => $case->assertSent(
+                WireContractServer::frame(self::recoverySignal('room', ['roomId' => '42'])),
+            ),
+            'empty-params' => fn(WireContractCase $case) => $case->assertSent(
+                WireContractServer::frame(self::recoverySignal('picture', [])),
+            ),
+        ]);
+    }
+
     #[DataProvider('invalidPayloads')]
     public function testRejectsAnAbsentOrMalformedRequiredField(array $payload): void
     {
@@ -60,5 +79,20 @@ final class PageResubscribeSignalDataTest extends TestCase
         yield 'null params' => [['page' => 'picture', 'params' => null]];
         yield 'scalar params' => [['page' => 'picture', 'params' => '42']];
         yield 'list params' => [['page' => 'picture', 'params' => ['42']]];
+    }
+
+    /**
+     * @param string $page Page the tab is told to subscribe to again
+     * @param array<string, mixed> $params Params of the request the tab made
+     * @return SignalDTO Recovery signal addressed to one tab, built like the daemon's terminal page recovery
+     */
+    private static function recoverySignal(string $page, array $params): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::WS_USER),
+            new SignalName(SignalConstants::PAGE_RESUBSCRIBE),
+            new WebSocketSignalData(new PageResubscribeSignalData($page, $params), targetAcceptKey: 'tab'),
+        );
     }
 }
