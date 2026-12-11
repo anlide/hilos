@@ -16,6 +16,7 @@ import {
   PAGE_REFUSED,
   bindTestUser,
   cleanupFixtures,
+  clickSubmit,
   createTestUser,
   expectDocumentUnchanged,
   expectPageReady,
@@ -153,6 +154,16 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
   const removeCartLine = async (tab: Page, name: string) => {
     const line = cartLine(tab, name)
     await line.getByTestId('shop-cart-remove-line').click()
+    const confirmation = tab.getByRole('dialog', {
+      name: 'Remove from cart?',
+      exact: true,
+    })
+    await expect(confirmation).toBeVisible()
+    await clickSubmit(
+      expect,
+      confirmation.getByTestId('shop-cart-remove-line-confirm'),
+    )
+    await expect(confirmation).toBeHidden()
     await expect(line).toHaveCount(0)
     remainingProducts.delete(name)
   }
@@ -165,6 +176,16 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
   const removeOwnVoucher = async (tab: Page) => {
     await expect(ownCartVoucher(tab)).toBeVisible()
     await ownCartVoucher(tab).getByTestId('cart-voucher-remove').click()
+    const confirmation = tab.getByRole('dialog', {
+      name: 'Remove voucher?',
+      exact: true,
+    })
+    await expect(confirmation).toBeVisible()
+    await clickSubmit(
+      expect,
+      confirmation.getByTestId('cart-voucher-remove-confirm'),
+    )
+    await expect(confirmation).toBeHidden()
     await expect(cartVoucherRow(tab)).toHaveCount(0)
     await expect(tab.getByTestId('cart-voucher-apply-open')).toHaveText(
       'Apply voucher',
@@ -188,7 +209,8 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
       !button ||
       another ||
       !(await button.isVisible()) ||
-      !(await button.isEnabled())
+      !(await button.isEnabled()) ||
+      (await button.getAttribute('aria-disabled')) === 'true'
     ) {
       throw new Error('The observed control is no longer available')
     }
@@ -424,6 +446,175 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
         )
       }
 
+      const confirmCleanupRemoval = async (options: {
+        title: string
+        confirmId: string
+        cancelId: string
+        goneId: string
+        errorId: string
+        onConfirmStart?: () => void
+      }) => {
+        const confirmation = tab.getByRole('dialog', {
+          name: options.title,
+          exact: true,
+        })
+        const confirm = confirmation.getByTestId(options.confirmId)
+        const cancel = confirmation.getByTestId(options.cancelId)
+        const gone = confirmation.getByTestId(options.goneId)
+        const errorBox = confirmation.getByTestId(options.errorId)
+        const refusal = errorBox.getByTestId('hilos-action-error')
+        const closeDialog = async () => {
+          if (!(await confirmation.isVisible())) return
+          let closed = false
+          await expect
+            .poll(async () => {
+              if (!(await confirmation.isVisible())) {
+                closed = true
+                return true
+              }
+              const [cancelHandle] = await cancel.elementHandles()
+              if (!cancelHandle) return false
+              try {
+                return (
+                  (await cancelHandle.isVisible()) &&
+                  (await cancelHandle.isEnabled()) &&
+                  (await cancelHandle.getAttribute('aria-disabled')) !== 'true'
+                )
+              } catch {
+                return !(await confirmation.isVisible())
+              }
+            })
+            .toBe(true)
+          if (closed || !(await confirmation.isVisible())) return
+          try {
+            await cancel.click()
+          } catch (error) {
+            if (!(await confirmation.isVisible())) return
+            throw error
+          }
+          await expect(confirmation).toBeHidden()
+        }
+        const dismissDialogBestEffort = async () => {
+          if (!(await confirmation.isVisible())) return
+          const [cancelHandle] = await cancel.elementHandles()
+          if (
+            cancelHandle &&
+            (await cancelHandle.isVisible()) &&
+            (await cancelHandle.isEnabled()) &&
+            (await cancelHandle.getAttribute('aria-disabled')) !== 'true'
+          ) {
+            await cancelHandle.click()
+            await expect(confirmation).toBeHidden()
+          }
+        }
+        type ConfirmState =
+          'closed' | 'busy' | 'gone' | 'waiting' | 'error' | 'ready'
+        const readRefusalError = async () => {
+          const [refusalHandle] = await refusal.elementHandles()
+          const reason = refusalHandle
+            ? await refusalHandle
+                .evaluate((element) => {
+                  const message =
+                    element instanceof Element
+                      ? element.querySelector(':scope > span')
+                      : null
+                  const text = message?.textContent ?? element.textContent ?? ''
+                  return text.trim()
+                })
+                .catch(() => '')
+            : ''
+          await closeDialog()
+          return new Error(
+            reason || `Refused while confirming ${options.title}`,
+          )
+        }
+        const readConfirmState = async (): Promise<ConfirmState> => {
+          if (!(await confirmation.isVisible())) return 'closed'
+          const [confirmHandle] = await confirm.elementHandles()
+          if (!confirmHandle) {
+            return (await confirmation.isVisible()) ? 'gone' : 'closed'
+          }
+          let ariaBusy: string | null
+          let ariaDisabled: string | null
+          let enabled: boolean
+          try {
+            ariaBusy = await confirmHandle.getAttribute('aria-busy')
+            ariaDisabled = await confirmHandle.getAttribute('aria-disabled')
+            enabled = await confirmHandle.isEnabled()
+          } catch {
+            return (await confirmation.isVisible()) ? 'waiting' : 'closed'
+          }
+          if (ariaBusy === 'true') {
+            return 'busy'
+          }
+          if (await gone.isVisible()) {
+            return 'gone'
+          }
+          if (await refusal.isVisible()) {
+            return 'error'
+          }
+          if (ariaDisabled === 'true' || !enabled) {
+            return 'waiting'
+          }
+          return 'ready'
+        }
+        const pollConfirmState = async (
+          matches: (state: ConfirmState) => boolean,
+        ): Promise<ConfirmState> => {
+          let state: ConfirmState = 'waiting'
+          await expect
+            .poll(async () => {
+              state = await readConfirmState()
+              return matches(state)
+            })
+            .toBe(true)
+          return state
+        }
+
+        await expect(confirmation).toBeVisible()
+        try {
+          const initial = await pollConfirmState(
+            (state) => state !== 'waiting' && state !== 'busy',
+          )
+          if (initial === 'closed') return
+          if (initial === 'gone') {
+            await closeDialog()
+            return
+          }
+          if (initial === 'error') {
+            throw await readRefusalError()
+          }
+          try {
+            await clickObservedControl(confirm, options.onConfirmStart)
+          } catch (error) {
+            const afterFail = await readConfirmState()
+            if (afterFail === 'closed') return
+            if (afterFail === 'gone') {
+              await closeDialog()
+              return
+            }
+            if (afterFail === 'error') {
+              throw await readRefusalError()
+            }
+            throw error
+          }
+          const outcome = await pollConfirmState(
+            (state) =>
+              state === 'closed' || state === 'gone' || state === 'error',
+          )
+          if (outcome === 'gone') {
+            await closeDialog()
+            return
+          }
+          if (outcome === 'error') {
+            throw await readRefusalError()
+          }
+        } catch (error) {
+          await dismissDialogBestEffort().catch(() => {})
+          throw error
+        }
+      }
+
       const settleVoucher = async (cart: CartSnapshot) => {
         if (voucherCleared) return cart
         if (cart.empty && !recoveryAdd) {
@@ -439,6 +630,13 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
             await clickObservedControl(
               ownCartVoucher(tab).getByTestId('cart-voucher-remove'),
             )
+            await confirmCleanupRemoval({
+              title: 'Remove voucher?',
+              confirmId: 'cart-voucher-remove-confirm',
+              cancelId: 'cart-voucher-remove-cancel',
+              goneId: 'cart-voucher-remove-gone',
+              errorId: 'cart-voucher-remove-error',
+            })
             await waitForCart(
               'The account voucher slot did not become empty',
               (current) => current.voucher === 'empty',
@@ -475,10 +673,17 @@ test('checkout resumes after sign-in and follows the cart in another tab', async
           await attempt(`Remove account line: ${name}`, async () => {
             await clickObservedControl(
               cartLine(tab, name).getByTestId('shop-cart-remove-line'),
-              () => {
+            )
+            await confirmCleanupRemoval({
+              title: 'Remove from cart?',
+              confirmId: 'shop-cart-remove-line-confirm',
+              cancelId: 'shop-cart-remove-line-cancel',
+              goneId: 'shop-cart-remove-line-gone',
+              errorId: 'shop-cart-remove-line-error',
+              onConfirmStart: () => {
                 attemptedLines.add(name)
               },
-            )
+            })
             await waitForCart(
               `The account line is still present: ${name}`,
               (current) => !current.lines.includes(name),

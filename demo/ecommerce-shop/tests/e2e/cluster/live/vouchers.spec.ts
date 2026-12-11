@@ -21,6 +21,7 @@ import {
   PAGE_READY,
   ROWS,
   cleanupFixtures,
+  clickSubmit,
   clusterCommandChannel,
   clusterNodeHost,
   clusterPlacementNode,
@@ -245,6 +246,16 @@ test(
       const removeVoucher = accountPage.getByTestId('cart-voucher-remove')
       if (await removeVoucher.isVisible()) {
         await removeVoucher.click()
+        const confirmation = accountPage.getByRole('dialog', {
+          name: 'Remove voucher?',
+          exact: true,
+        })
+        await expect(confirmation).toBeVisible()
+        await clickSubmit(
+          expect,
+          confirmation.getByTestId('cart-voucher-remove-confirm'),
+        )
+        await expect(confirmation).toBeHidden()
         await expect(accountPage.getByTestId('shop-cart-voucher')).toHaveCount(
           0,
         )
@@ -256,6 +267,16 @@ test(
       const removeLine = accountPage.getByTestId('shop-cart-remove-line')
       if (await removeLine.isVisible()) {
         await removeLine.click()
+        const confirmation = accountPage.getByRole('dialog', {
+          name: 'Remove from cart?',
+          exact: true,
+        })
+        await expect(confirmation).toBeVisible()
+        await clickSubmit(
+          expect,
+          confirmation.getByTestId('shop-cart-remove-line-confirm'),
+        )
+        await expect(confirmation).toBeHidden()
         await expect(accountPage.getByTestId('shop-cart-empty')).toBeVisible()
         await expect
           .poll(() => latestCart(account.delivery)?.lines.length)

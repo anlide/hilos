@@ -1,45 +1,22 @@
-import { LoadingButton, useTrackedAction } from '@hilos/react/base'
-import { useRef } from 'react'
-
-import { sendCartRemoveLine, type CartOwnerKind } from './cartActions.js'
-
 interface CartRemoveButtonProps {
-  readonly lineId: number
-  readonly ownerKind: CartOwnerKind
   readonly name: string
+  readonly onRemove: () => void
 }
 
-/** Remove one saved line and let the live cart answer redraw the page. */
-export function CartRemoveButton({
-  lineId,
-  ownerKind,
-  name,
-}: CartRemoveButtonProps) {
-  const remove = useTrackedAction()
-  const submitting = useRef(false)
-
-  async function submit(): Promise<void> {
-    if (submitting.current) return
-
-    // Dispatch sends synchronously, before the tracked runner accepts a handle.
-    submitting.current = true
-    try {
-      await remove.run(sendCartRemoveLine(lineId, ownerKind))
-    } finally {
-      submitting.current = false
-    }
-  }
-
+/** Open the remove-line confirmation window for one saved cart line. */
+export function CartRemoveButton({ name, onRemove }: CartRemoveButtonProps) {
   return (
-    <LoadingButton
+    <button
       type="button"
-      className="btn-sm btn-outline-danger"
+      className="btn btn-sm btn-outline-danger"
       aria-label={`Remove ${name}`}
       data-id="shop-cart-remove-line"
-      loading={remove.busy}
-      onClick={() => void submit()}
+      onClick={(event) => {
+        event.currentTarget.focus()
+        onRemove()
+      }}
     >
       <i className="bi bi-trash" aria-hidden="true" />
-    </LoadingButton>
+    </button>
   )
 }

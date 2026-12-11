@@ -10,8 +10,8 @@ import {
   type HilosConnectionEventMap,
   type SignalEnvelope,
 } from '@hilos/core/base'
-import { Fragment, act, createElement, createRef, type ReactNode } from 'react'
-import { flushSync } from 'react-dom'
+import { HilosTakeoverViewOnlyContext } from '@hilos/react/base'
+import { act, createElement, type ReactNode } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, assert, expect, it, vi } from 'vitest'
 
@@ -118,21 +118,45 @@ function answer(cart: CartSnapshot, proof: string | null = firstProof): void {
 
 async function mountCart(
   cart: CartSnapshot,
-  view: ReactNode = createElement(Cart),
+  lookOnly = false,
+  proof: string | null = firstProof,
 ): Promise<void> {
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   const person = currentUserId as ReturnType<typeof createSignal<number | null>>
   person.set(cart.userId)
   scopes.openPage(PAGE_CART)
+  const view: ReactNode = createElement(
+    HilosTakeoverViewOnlyContext.Provider,
+    { value: lookOnly },
+    createElement(Cart),
+  )
   root = createRoot(document.body.appendChild(document.createElement('div')))
   await act(async () => {
-    answer(cart)
+    answer(cart, proof)
     root!.render(view)
   })
 }
 
 function removeButton(): HTMLButtonElement | null {
   return document.querySelector('button[aria-label="Remove voucher"]')
+}
+
+function dialog(): HTMLElement | null {
+  return document.querySelector<HTMLElement>(
+    '[role="dialog"][aria-label="Remove voucher?"]',
+  )
+}
+
+function confirmButton(): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(
+    '[data-id="cart-voucher-remove-confirm"]',
+  )
+}
+
+function cancelButton(): HTMLButtonElement | null {
+  return document.querySelector<HTMLButtonElement>(
+    '[data-id="cart-voucher-remove-cancel"]',
+  )
 }
 
 function reply(frame: SignalEnvelope): void {
@@ -151,35 +175,78 @@ function succeed(requestId: string | undefined): void {
   })
 }
 
-it('tracks one click and restores focus from either order of server replies', async () => {
+it('opens a confirmation dialog without sending and returns focus on Cancel or Escape', async () => {
+  await mountCart(guest)
+  const remove = removeButton()!
+  expect(remove.type).toBe('button')
+  expect(remove.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
+
+  await act(async () => remove.click())
+  expect(sendAction).not.toHaveBeenCalled()
+
+  const modal = dialog()
+  expect(modal).not.toBeNull()
+  expect(modal?.textContent).toContain('Remove voucher SAVE25 from your cart?')
+  expect(document.activeElement).toBe(modal)
+
+  await act(async () => cancelButton()!.click())
+  expect(dialog()).toBeNull()
+  expect(sendAction).not.toHaveBeenCalled()
+  expect(document.activeElement).toBe(remove)
+
+  await act(async () => remove.click())
+  expect(dialog()).not.toBeNull()
+  await act(async () => {
+    dialog()!.dispatchEvent(
+      new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }),
+    )
+  })
+  expect(dialog()).toBeNull()
+  expect(sendAction).not.toHaveBeenCalled()
+  expect(document.activeElement).toBe(remove)
+
+  // Clicking another opener while a cart dialog is open does not open a second dialog.
+  await act(async () => remove.click())
+  await act(async () =>
+    document
+      .querySelector<HTMLButtonElement>('[data-id="cart-voucher-apply-open"]')!
+      .click(),
+  )
+  expect(document.querySelectorAll('[role="dialog"]')).toHaveLength(1)
+  await act(async () => cancelButton()!.click())
+  expect(dialog()).toBeNull()
+})
+
+it('sends once with proof, closes only on action_success, and restores focus in either reply order', async () => {
   await mountCart(guest)
   const remove = removeButton()!
   const apply = document.querySelector('[data-id="cart-voucher-apply-open"]')
   const total = document.querySelector('[data-id="shop-cart-total"]')
-  expect(remove.type).toBe('button')
-  expect(remove.querySelector('i')?.getAttribute('aria-hidden')).toBe('true')
 
-  remove.focus()
+  // Order 1: action_success arrives before the updated cart snapshot.
+  await act(async () => remove.click())
+  const confirm = confirmButton()!
+  const cancel = cancelButton()!
   await act(async () => {
-    remove.click()
-    remove.click()
+    confirm.click()
+    confirm.click()
   })
   expect(sendAction).toHaveBeenCalledExactlyOnceWith(
-    'cart_remove_voucher',
+    CART_REMOVE_VOUCHER,
     { expectedVoucherId: 25, ownerKind: 'guest' },
     expect.any(String),
     firstProof,
   )
-  expect(document.querySelector('dialog, [role="dialog"]')).toBeNull()
-  expect(remove.getAttribute('aria-busy')).toBe('true')
-  expect(remove.getAttribute('aria-disabled')).toBe('true')
-  expect(remove.disabled).toBe(false)
-  expect(document.activeElement).toBe(remove)
+  expect(confirm.getAttribute('aria-busy')).toBe('true')
+  expect(confirm.getAttribute('aria-disabled')).toBe('true')
+  expect(cancel.disabled).toBe(true)
 
   await act(async () => succeed('unrelated-request'))
-  expect(remove.getAttribute('aria-busy')).toBe('true')
+  expect(dialog()).not.toBeNull()
+  expect(confirm.getAttribute('aria-busy')).toBe('true')
+
   await act(async () => succeed(sendAction.mock.calls[0][2]))
-  expect(remove.hasAttribute('aria-busy')).toBe(false)
+  expect(dialog()).toBeNull()
   expect(removeButton()).toBe(remove)
   expect(total?.textContent).toBe('₴7.50')
   expect(apply?.textContent).toBe('Apply another voucher')
@@ -191,67 +258,47 @@ it('tracks one click and restores focus from either order of server replies', as
   expect(apply?.textContent).toBe('Apply voucher')
   expect(document.activeElement).toBe(apply)
 
-  await act(async () => answer(guest))
-  const second = removeButton()!
-  second.focus()
-  await act(async () => second.click())
-  expect(second.getAttribute('aria-busy')).toBe('true')
+  // Order 2: updated cart snapshot removes voucher before action_success.
+  await act(async () => answer(guest, nextProof))
+  await act(async () => removeButton()!.click())
+  await act(async () => confirmButton()!.click())
+  expect(sendAction).toHaveBeenLastCalledWith(
+    CART_REMOVE_VOUCHER,
+    { expectedVoucherId: 25, ownerKind: 'guest' },
+    expect.any(String),
+    nextProof,
+  )
+  await act(async () =>
+    answer({ ...guest, voucher: null, total: '1000' }, nextProof),
+  )
+  expect(dialog()).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="cart-voucher-remove-gone"]'),
+  ).toBeNull()
+
+  await act(async () => succeed(sendAction.mock.calls[1][2]))
+  expect(dialog()).toBeNull()
+  expect(document.activeElement).toBe(
+    document.querySelector('[data-id="cart-voucher-apply-open"]'),
+  )
+
+  // Order 2 with an empty cart: returns focus to Go shopping.
+  await act(async () => answer(guest, firstProof))
+  await act(async () => removeButton()!.click())
+  await act(async () => confirmButton()!.click())
   await act(async () =>
     answer({ ...guest, lines: [], voucher: null, itemsTotal: '0', total: '0' }),
   )
+  expect(dialog()).not.toBeNull()
+  await act(async () => succeed(sendAction.mock.calls[2][2]))
+  expect(dialog()).toBeNull()
   const shopping = document.querySelector('[data-id="shop-cart-go-shopping"]')
   expect(shopping?.textContent).toBe('Go shopping')
-  expect(document.activeElement).toBe(shopping)
-  await act(async () => succeed(sendAction.mock.calls[1][2]))
   expect(document.activeElement).toBe(shopping)
   expect(hilosToasts.toasts.get()).toEqual([])
 })
 
-it('preserves focus moved during the commit that removes the voucher', async () => {
-  const outside = createRef<HTMLButtonElement>()
-  let focusBeforeHandoff: Element | null = null
-
-  function view(moveFocus: boolean) {
-    return createElement(
-      Fragment,
-      null,
-      createElement(
-        'button',
-        {
-          type: 'button',
-          ref: moveFocus
-            ? (button: HTMLButtonElement | null) => {
-                if (!button) return
-                focusBeforeHandoff = document.activeElement
-                button.focus()
-              }
-            : outside,
-        },
-        'Outside the cart',
-      ),
-      createElement(Cart),
-    )
-  }
-
-  await mountCart(guest, view(false))
-  const button = outside.current!
-  const remove = removeButton()!
-  remove.focus()
-  expect(document.activeElement).toBe(remove)
-
-  await act(async () => {
-    flushSync(() => {
-      answer({ ...guest, voucher: null, total: guest.itemsTotal })
-      root!.render(view(true))
-    })
-  })
-
-  expect(removeButton()).toBeNull()
-  expect(focusBeforeHandoff).toBe(document.body)
-  expect(document.activeElement).toBe(button)
-})
-
-it('keeps a refused voucher, allows retry, and ignores obsolete clicks', async () => {
+it('shows server refusal inside the dialog without a toast and allows retry', async () => {
   const account: CartSnapshot = {
     ...guest,
     userId: 17,
@@ -260,20 +307,17 @@ it('keeps a refused voucher, allows retry, and ignores obsolete clicks', async (
     total: '1000',
   }
   await mountCart(account)
-  const remove = removeButton()!
-  const row = document.querySelector('[data-id="shop-cart-voucher"]')
-  const total = document.querySelector('[data-id="shop-cart-total"]')
 
-  remove.focus()
-  await act(async () => remove.click())
+  await act(async () => removeButton()!.click())
+  await act(async () => confirmButton()!.click())
   expect(sendAction).toHaveBeenCalledExactlyOnceWith(
-    'cart_remove_voucher',
+    CART_REMOVE_VOUCHER,
     { expectedVoucherId: 26, ownerKind: 'account' },
     expect.any(String),
     firstProof,
   )
-  const [action, , requestId] = sendAction.mock.calls[0]
-  const reason = 'This voucher is no longer applied to your cart.'
+  const [, , requestId] = sendAction.mock.calls[0]
+  const reason = 'Could not remove the voucher right now.'
   await act(async () =>
     reply({
       type: SIGNAL_TYPE_ACTION_ERROR,
@@ -281,72 +325,183 @@ it('keeps a refused voucher, allows retry, and ignores obsolete clicks', async (
       data: { action: CART_REMOVE_VOUCHER, reason },
     }),
   )
-  expect(removeButton()).toBe(remove)
-  expect(row?.textContent).toContain('OLD26 · Inactive')
-  expect(total?.textContent).toBe('₴10')
-  expect(document.activeElement).toBe(remove)
-  expect(remove.hasAttribute('aria-disabled')).toBe(false)
-  expect(hilosToasts.toasts.get()).toMatchObject([
-    { severity: 'error', message: reason },
-  ])
 
-  await act(async () => remove.click())
+  expect(dialog()).not.toBeNull()
+  const errorRegion = document.querySelector(
+    '[data-id="cart-voucher-remove-error"]',
+  )
+  expect(errorRegion?.textContent).toContain(reason)
+  expect(hilosToasts.toasts.get()).toEqual([])
+  expect(confirmButton()?.hasAttribute('aria-disabled')).toBe(false)
+
+  await act(async () => confirmButton()!.click())
   expect(sendAction).toHaveBeenCalledTimes(2)
   expect(sendAction).toHaveBeenLastCalledWith(
-    action,
+    CART_REMOVE_VOUCHER,
     { expectedVoucherId: 26, ownerKind: 'account' },
     expect.any(String),
     firstProof,
   )
-  await act(async () => wire.changeState('reconnecting'))
-  expect(removeButton()).toBeNull()
-  await act(async () => {
-    wire.changeState('connected')
-    answer({ ...account })
-  })
-  const restored = removeButton()!
-  await act(async () => {
-    answer({ ...account, voucher: guest.voucher, total: '750' })
-    expect(restored.closest('dt')?.textContent).toContain('OLD26')
-    restored.click()
-  })
-  expect(sendAction).toHaveBeenCalledTimes(2)
-  expect(restored.closest('dt')?.textContent).toContain('SAVE25')
-
-  const product = document.querySelector<HTMLAnchorElement>(
-    '[data-id="shop-cart-product-link"]',
-  )!
-  product.focus()
-  await act(async () => answer({ ...account, voucher: null }))
-  expect(removeButton()).toBeNull()
-  expect(document.activeElement).toBe(product)
+  await act(async () => succeed(sendAction.mock.calls[1][2]))
+  expect(dialog()).toBeNull()
 })
 
-it.each([
-  { ownerKind: 'guest', cart: guest },
-  { ownerKind: 'account', cart: { ...guest, userId: 17, guestCartKey: null } },
-])(
-  'keeps an old $ownerKind button bound to its own snapshot until React commits',
-  async ({ cart, ownerKind }) => {
-    await mountCart(cart)
-    const previous = removeButton()!
-    await act(async () => {
-      answer(cart, nextProof)
-      previous.click()
-    })
-    expect(sendAction).not.toHaveBeenCalled()
+it('keeps the dialog open when the voucher is removed, replaced, or the cart empties elsewhere', async () => {
+  await mountCart(guest)
 
-    await act(async () => removeButton()!.click())
-    expect(sendAction).toHaveBeenCalledExactlyOnceWith(
-      CART_REMOVE_VOUCHER,
-      { expectedVoucherId: cart.voucher!.id, ownerKind },
-      expect.any(String),
+  // Removed in another tab.
+  await act(async () => removeButton()!.click())
+  let confirm = confirmButton()!
+  let cancel = cancelButton()!
+  confirm.focus()
+  expect(document.activeElement).toBe(confirm)
+
+  await act(async () => answer({ ...guest, voucher: null, total: '1000' }))
+  expect(dialog()).not.toBeNull()
+  let gone = document.querySelector('[data-id="cart-voucher-remove-gone"]')
+  expect(gone?.textContent).toBe(
+    'This voucher is no longer applied to your cart.',
+  )
+  expect(confirm.getAttribute('aria-disabled')).toBe('true')
+  expect(confirm.tabIndex).toBe(-1)
+  expect(confirm.getAttribute('aria-describedby')).toBe(gone?.id)
+  expect(document.activeElement).toBe(cancel)
+
+  await act(async () => confirm.click())
+  expect(sendAction).not.toHaveBeenCalled()
+  await act(async () => cancel.click())
+  expect(dialog()).toBeNull()
+  expect(document.activeElement).toBe(
+    document.querySelector('[data-id="cart-voucher-apply-open"]'),
+  )
+
+  // Replaced by a different voucher id in another tab.
+  await act(async () => answer(guest))
+  await act(async () => removeButton()!.click())
+  confirm = confirmButton()!
+  cancel = cancelButton()!
+  confirm.focus()
+  await act(async () =>
+    answer({
+      ...guest,
+      voucher: { id: 99, code: 'OTHER99', active: true, discount: '100' },
+      total: '900',
+    }),
+  )
+  expect(dialog()).not.toBeNull()
+  gone = document.querySelector('[data-id="cart-voucher-remove-gone"]')
+  expect(gone?.textContent).toBe(
+    'This voucher is no longer applied to your cart.',
+  )
+  expect(confirm.getAttribute('aria-disabled')).toBe('true')
+  expect(confirm.tabIndex).toBe(-1)
+  expect(document.activeElement).toBe(cancel)
+  await act(async () => confirm.click())
+  expect(sendAction).not.toHaveBeenCalled()
+  await act(async () => cancel.click())
+  expect(dialog()).toBeNull()
+
+  // Cart becomes empty while dialog is open.
+  await act(async () => answer(guest))
+  await act(async () => removeButton()!.click())
+  confirm = confirmButton()!
+  cancel = cancelButton()!
+  confirm.focus()
+  await act(async () =>
+    answer({ ...guest, lines: [], voucher: null, itemsTotal: '0', total: '0' }),
+  )
+  expect(dialog()).not.toBeNull()
+  gone = document.querySelector('[data-id="cart-voucher-remove-gone"]')
+  expect(gone?.textContent).toBe('Your cart is now empty.')
+  expect(confirm.getAttribute('aria-disabled')).toBe('true')
+  expect(confirm.tabIndex).toBe(-1)
+  expect(confirm.getAttribute('aria-describedby')).toBe(gone?.id)
+  expect(document.activeElement).toBe(cancel)
+  await act(async () => confirm.click())
+  expect(sendAction).not.toHaveBeenCalled()
+  await act(async () => cancel.click())
+  expect(dialog()).toBeNull()
+  expect(document.activeElement).toBe(
+    document.querySelector('[data-id="shop-cart-go-shopping"]'),
+  )
+})
+
+it('updates the code, requires a fresh proof, closes on owner or session change, and respects look-only', async () => {
+  await mountCart(guest, false, null)
+  await act(async () => removeButton()!.click())
+  expect(dialog()?.textContent).toContain(
+    'Remove voucher SAVE25 from your cart?',
+  )
+
+  // Missing pageSubscriptionProof blocks confirmation without a false gone message.
+  expect(
+    document.querySelector('[data-id="cart-voucher-remove-gone"]'),
+  ).toBeNull()
+  expect(confirmButton()?.getAttribute('aria-disabled')).toBe('true')
+  await act(async () => confirmButton()!.click())
+  expect(sendAction).not.toHaveBeenCalled()
+
+  // Reconnect drops cartPage to null without a false gone message, then delivers
+  // a renamed code for the same voucher with a fresh proof.
+  await act(async () => wire.changeState('reconnecting'))
+  expect(dialog()).not.toBeNull()
+  expect(
+    document.querySelector('[data-id="cart-voucher-remove-gone"]'),
+  ).toBeNull()
+  await act(async () => {
+    wire.changeState('connected')
+    answer(
+      {
+        ...guest,
+        voucher: { ...guest.voucher!, code: 'SPRING25' },
+      },
       nextProof,
     )
-    await act(async () => succeed(sendAction.mock.calls[0][2]))
+  })
+  expect(dialog()?.textContent).toContain(
+    'Remove voucher SPRING25 from your cart?',
+  )
+  expect(confirmButton()?.hasAttribute('aria-disabled')).toBe(false)
 
-    await act(async () => answer(cart, null))
-    await act(async () => removeButton()!.click())
-    expect(sendAction).toHaveBeenCalledTimes(1)
-  },
-)
+  await act(async () => confirmButton()!.click())
+  expect(sendAction).toHaveBeenCalledExactlyOnceWith(
+    CART_REMOVE_VOUCHER,
+    { expectedVoucherId: 25, ownerKind: 'guest' },
+    expect.any(String),
+    nextProof,
+  )
+  await act(async () => succeed(sendAction.mock.calls[0][2]))
+  expect(dialog()).toBeNull()
+
+  // Session rotation closes the dialog; reconnect resumes accepting snapshots.
+  await act(async () => removeButton()!.click())
+  expect(dialog()).not.toBeNull()
+  await act(async () =>
+    wire.emit('sessionRotate', { ticket: 'ticket', cookieName: 'cookie' }),
+  )
+  expect(dialog()).toBeNull()
+  await act(async () => {
+    wire.changeState('reconnecting')
+    wire.changeState('connected')
+    answer(guest, firstProof)
+  })
+
+  // Owner identity change closes the dialog.
+  await act(async () => removeButton()!.click())
+  expect(dialog()).not.toBeNull()
+  await act(async () =>
+    answer({ ...guest, guestCartKey: 'another-guest-cart' }, firstProof),
+  )
+  expect(dialog()).toBeNull()
+
+  // Look-only mode blocks confirmation.
+  await act(async () => root?.unmount())
+  root = undefined
+  document.body.replaceChildren()
+  await mountCart(guest, true, firstProof)
+  await act(async () => removeButton()!.click())
+  expect(dialog()).not.toBeNull()
+  expect(confirmButton()?.disabled).toBe(true)
+  await act(async () => confirmButton()!.click())
+  expect(sendAction).toHaveBeenCalledTimes(1)
+})

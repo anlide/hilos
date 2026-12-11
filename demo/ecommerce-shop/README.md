@@ -310,8 +310,9 @@ What a buyer sees:
   right now" — the checkout page's own words — stands in place of "Checkout",
   and "Checkout" comes back by itself once a line is in stock again.
   "−" and "+" change a quantity by one, without a window; the number
-  opens a "Quantity" window for an exact one; "Remove" takes a line out,
-  without a window; a unique piece shows "1 · one of a kind" instead of a
+  opens a "Quantity" window for an exact one; "Remove" opens a "Remove from
+  cart?" confirmation window naming the product; a unique piece shows
+  "1 · one of a kind" instead of a
   quantity. An empty cart says "Your cart is empty" and "Add something from
   the shop — it stays here", with "for this browser session" for a guest, and
   offers "Go shopping".
@@ -372,8 +373,9 @@ What people see:
 
 - **The cart page**: under "Items", a line "Voucher" with the code, a "✕" and
   the discount taken off, and "Total" lower by it; the line of a switched-off
-  voucher grays out and is not counted. "✕" removes the voucher, without a
-  window. "Apply voucher" — "Apply another voucher" once one is applied —
+  voucher grays out and is not counted. "✕" opens a "Remove voucher?"
+  confirmation window naming the code. "Apply voucher" — "Apply another
+  voucher" once one is applied —
   opens a window with "Voucher code", "Codes are not case-sensitive." and "One
   voucher per order. A new one replaces the one already applied."; the window
   closes on the server's answer, and a refused code stays in the field with

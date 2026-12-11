@@ -167,9 +167,28 @@ test('a guest sees live prices in the cart and follows its product and Checkout 
     await cartLink.click()
     await expect(guest).toHaveURL('/cart')
     await expectPageReady(expect, guest)
-    await line
-      .getByRole('button', { name: `Remove ${name}`, exact: true })
-      .click()
+    const removeButton = line.getByRole('button', {
+      name: `Remove ${name}`,
+      exact: true,
+    })
+    const confirmation = guest.getByRole('dialog', {
+      name: 'Remove from cart?',
+      exact: true,
+    })
+    await removeButton.click()
+    await expect(confirmation).toBeVisible()
+    await expect(confirmation.getByText(name, { exact: true })).toBeVisible()
+    await confirmation.getByTestId('shop-cart-remove-line-cancel').click()
+    await expect(confirmation).toBeHidden()
+    await expect(line).toBeVisible()
+
+    await removeButton.click()
+    await expect(confirmation).toBeVisible()
+    await clickSubmit(
+      expect,
+      confirmation.getByTestId('shop-cart-remove-line-confirm'),
+    )
+    await expect(confirmation).toBeHidden()
     await expect(guest.getByTestId('shop-cart-empty')).toBeVisible()
     await expect(cartLink.getByTestId('cart-badge')).toHaveText('0')
     await expectDocumentUnchanged(expect, guest)

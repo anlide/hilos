@@ -18,6 +18,7 @@ import { PAGE_ADMIN_PRODUCT_STOCK } from '../../../frontend/src/pages/keys.js'
 import {
   PAGE_READY,
   cleanupFixtures,
+  clickSubmit,
   expectDocumentUnchanged,
   expectPageReady,
   gotoPage,
@@ -182,7 +183,27 @@ test('a guest applies a mixed-case voucher, keeps it through refusals, replaces 
   })
 
   await test.step('remove the voucher and see the undiscounted total in the same cart', async () => {
-    await guest.getByTestId('cart-voucher-remove').click()
+    const removeVoucher = guest.getByTestId('cart-voucher-remove')
+    const confirmation = guest.getByRole('dialog', {
+      name: 'Remove voucher?',
+      exact: true,
+    })
+    await removeVoucher.click()
+    await expect(confirmation).toBeVisible()
+    await expect(
+      confirmation.getByText(replacementCode, { exact: true }),
+    ).toBeVisible()
+    await confirmation.getByTestId('cart-voucher-remove-cancel').click()
+    await expect(confirmation).toBeHidden()
+    await expectVoucher(replacementCode, replacementDeduction, replacementTotal)
+
+    await removeVoucher.click()
+    await expect(confirmation).toBeVisible()
+    await clickSubmit(
+      expect,
+      confirmation.getByTestId('cart-voucher-remove-confirm'),
+    )
+    await expect(confirmation).toBeHidden()
     await expect(voucherRow).toHaveCount(0)
     await expect(items).toHaveText(itemsAmount)
     await expect(total).toHaveText(itemsAmount)

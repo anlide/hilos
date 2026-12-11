@@ -3,12 +3,7 @@ import {
   registerFocusReturnFallback,
   subscribeSignal,
 } from '@hilos/core/base'
-import {
-  HilosLink,
-  LoadingButton,
-  useSignal,
-  useTrackedAction,
-} from '@hilos/react/base'
+import { HilosLink, useSignal } from '@hilos/react/base'
 import {
   Component,
   Fragment,
@@ -30,12 +25,14 @@ import {
   type CartSnapshot,
   type CartVoucher,
 } from '../../types/Cart.js'
+import { CartLineRemoveModal } from './CartLineRemoveModal.js'
 import { CartQuantityControls } from './CartQuantityControls.js'
 import { CartQuantityEditModal } from './CartQuantityEditModal.js'
 import { CartRemoveButton } from './CartRemoveButton.js'
 import CartSkeleton from './CartSkeleton.js'
 import { CartVoucherApplyModal } from './CartVoucherApplyModal.js'
-import { sendCartRemoveVoucher, type CartOwnerKind } from './cartActions.js'
+import { CartVoucherRemoveModal } from './CartVoucherRemoveModal.js'
+import { type CartOwnerKind } from './cartActions.js'
 import { createCartQuantityEdit } from './cartQuantityEdit.js'
 
 const cartPage = createCartPageSignal(
@@ -64,10 +61,12 @@ function CartItem({
   line,
   ownerKind,
   onEdit,
+  onRemove,
 }: {
   line: CartLine
   ownerKind: CartOwnerKind
   onEdit: () => void
+  onRemove: () => void
 }) {
   const unavailable = line.availableQuantity === 0
   const limited = line.availableQuantity < line.quantity
@@ -129,11 +128,7 @@ function CartItem({
       >
         {formatMoney(line.lineTotal)}
       </span>
-      <CartRemoveButton
-        lineId={line.lineId}
-        ownerKind={ownerKind}
-        name={line.name}
-      />
+      <CartRemoveButton name={line.name} onRemove={onRemove} />
     </li>
   )
 }
@@ -141,45 +136,11 @@ function CartItem({
 /** The selected voucher: what it takes off, or a muted line saying it is switched off. */
 function CartVoucherRow({
   voucher,
-  owner,
-  pageSubscriptionProof,
+  onRemove,
 }: {
   voucher: CartVoucher
-  owner: string
-  pageSubscriptionProof?: string
+  onRemove: () => void
 }) {
-  const remove = useTrackedAction()
-  const submitting = useRef(false)
-
-  async function submit(): Promise<void> {
-    if (submitting.current) return
-
-    const snapshot = readVoucherCart()
-    if (
-      snapshot === null ||
-      cartIdentity(snapshot) !== owner ||
-      snapshot.voucher?.id !== voucher.id ||
-      pageSubscriptionProof === undefined ||
-      snapshot.pageSubscriptionProof !== pageSubscriptionProof
-    ) {
-      return
-    }
-
-    // Dispatch sends synchronously, before the tracked runner accepts a handle.
-    submitting.current = true
-    try {
-      await remove.run(
-        sendCartRemoveVoucher(
-          snapshot.voucher.id,
-          snapshot.userId === null ? 'guest' : 'account',
-          pageSubscriptionProof,
-        ),
-      )
-    } finally {
-      submitting.current = false
-    }
-  }
-
   return (
     <div
       className={`d-flex justify-content-between gap-2 small mb-1${voucher.active ? '' : ' text-body-secondary'}`}
@@ -187,16 +148,18 @@ function CartVoucherRow({
     >
       <dt className="fw-normal">
         Voucher <span className="font-monospace">{voucher.code}</span>
-        <LoadingButton
+        <button
           type="button"
-          className="btn-link btn-sm p-1 ms-1 text-body-secondary"
+          className="btn btn-link btn-sm p-1 ms-1 text-body-secondary"
           aria-label="Remove voucher"
           data-id="cart-voucher-remove"
-          loading={remove.busy}
-          onClick={() => void submit()}
+          onClick={(event) => {
+            event.currentTarget.focus()
+            onRemove()
+          }}
         >
           <i className="bi bi-x-circle" aria-hidden="true" />
-        </LoadingButton>
+        </button>
         {!voucher.active && ' · Inactive'}
       </dt>
       {voucher.active ? (
@@ -225,6 +188,8 @@ interface CartContentsProps {
   readonly cart: CartSnapshot
   readonly onEdit: (lineId: number) => void
   readonly onApplyVoucher: () => void
+  readonly onRemoveLine: (lineId: number) => void
+  readonly onRemoveVoucher: () => void
 }
 
 /** Render the accepted snapshot and restore focus when an update removes its target. */
@@ -339,7 +304,8 @@ class CartContents extends Component<CartContentsProps> {
   }
 
   render() {
-    const { cart, onEdit, onApplyVoucher } = this.props
+    const { cart, onEdit, onApplyVoucher, onRemoveLine, onRemoveVoucher } =
+      this.props
     const ownerKind = cart.userId === null ? 'guest' : 'account'
     const owner = cartIdentity(cart)
     const nothingToBuy = cart.lines.every(
@@ -386,6 +352,7 @@ class CartContents extends Component<CartContentsProps> {
                     line={line}
                     ownerKind={ownerKind}
                     onEdit={() => onEdit(line.lineId)}
+                    onRemove={() => onRemoveLine(line.lineId)}
                   />
                 ))}
               </ul>
@@ -402,8 +369,7 @@ class CartContents extends Component<CartContentsProps> {
                       <CartVoucherRow
                         key={owner}
                         voucher={cart.voucher}
-                        owner={owner}
-                        pageSubscriptionProof={cart.pageSubscriptionProof}
+                        onRemove={onRemoveVoucher}
                       />
                     )}
                     <div className="d-flex justify-content-between gap-2 small mb-1">
@@ -465,6 +431,28 @@ interface CartVoucherOpening {
   readonly owner: string
 }
 
+interface CartLineRemoveOpening {
+  readonly id: number
+  readonly owner: string
+  readonly line: CartLine
+}
+
+interface CartVoucherRemoveOpening {
+  readonly id: number
+  readonly owner: string
+  readonly voucher: CartVoucher
+}
+
+/** Read the current owner's accepted cart snapshot. */
+function readAcceptedCart(): CartSnapshot | null {
+  const snapshot = cartPage.get()
+  if (snapshot === null || snapshot.userId !== currentUserId.get()) {
+    return null
+  }
+
+  return snapshot
+}
+
 /** The current owner's public storefront cart. */
 export default function Cart() {
   const cart = useSignal(cartPage)
@@ -479,66 +467,207 @@ export default function Cart() {
   )
   const voucher = useSignal(voucherOpening)
   const nextVoucherId = useRef(0)
+  const lineRemoveOpening = useMemo(
+    () => createSignal<CartLineRemoveOpening | null>(null),
+    [],
+  )
+  const lineRemove = useSignal(lineRemoveOpening)
+  const nextLineRemoveId = useRef(0)
+  const voucherRemoveOpening = useMemo(
+    () => createSignal<CartVoucherRemoveOpening | null>(null),
+    [],
+  )
+  const voucherRemove = useSignal(voucherRemoveOpening)
+  const nextVoucherRemoveId = useRef(0)
   const surface = useRef<HTMLElement>(null)
 
   useLayoutEffect(edit.start, [edit])
   useLayoutEffect(() => {
-    const close = () => voucherOpening.set(null)
+    const closeVoucher = () => voucherOpening.set(null)
+    const closeLineRemove = () => lineRemoveOpening.set(null)
+    const closeVoucherRemove = () => voucherRemoveOpening.set(null)
+    const closeAll = () => {
+      closeVoucher()
+      closeLineRemove()
+      closeVoucherRemove()
+    }
     const stopCart = subscribeSignal(cartPage, (snapshot) => {
+      if (snapshot === null) return
+      const currentOwner = cartIdentity(snapshot)
+
       const opening = voucherOpening.get()
       if (
         opening !== null &&
-        snapshot !== null &&
-        (snapshot.lines.length === 0 ||
-          cartIdentity(snapshot) !== opening.owner)
+        (snapshot.lines.length === 0 || currentOwner !== opening.owner)
       ) {
-        close()
+        closeVoucher()
+      }
+
+      const lineOpening = lineRemoveOpening.get()
+      if (lineOpening !== null && currentOwner !== lineOpening.owner) {
+        closeLineRemove()
+      }
+
+      const voucherRemoval = voucherRemoveOpening.get()
+      if (voucherRemoval !== null && currentOwner !== voucherRemoval.owner) {
+        closeVoucherRemove()
       }
     })
-    const stopOwner = subscribeSignal(currentUserId, close)
-    const stopRotation = connection.on('sessionRotate', close)
+    const stopOwner = subscribeSignal(currentUserId, closeAll)
+    const stopRotation = connection.on('sessionRotate', closeAll)
 
     return () => {
       stopCart()
       stopOwner()
       stopRotation()
     }
-  }, [voucherOpening])
+  }, [voucherOpening, lineRemoveOpening, voucherRemoveOpening])
   useLayoutEffect(() => {
     const root = surface.current
     if (!root) return
 
     const quantityButton = '[data-id="shop-cart-quantity"]'
+    const removeLineButton = '[data-id="shop-cart-remove-line"]'
+    const removeVoucherButton = '[data-id="cart-voucher-remove"]'
     return registerFocusReturnFallback(
       root,
       () => root,
       (opener) => {
-        if (!opener.matches(quantityButton)) return null
-        const snapshot = cartPage.get()
-        const lineId =
-          opener.closest<HTMLElement>('[data-line-id]')?.dataset.lineId
-        if (snapshot === null || lineId === undefined) return null
-        const owner = cartIdentity(snapshot)
+        if (opener.matches(quantityButton)) {
+          const snapshot = cartPage.get()
+          const lineId =
+            opener.closest<HTMLElement>('[data-line-id]')?.dataset.lineId
+          if (snapshot === null || lineId === undefined) return null
+          const owner = cartIdentity(snapshot)
 
-        return () => {
-          const current = cartPage.get()
-          if (current === null || cartIdentity(current) !== owner) return null
+          return () => {
+            const current = cartPage.get()
+            if (current === null || cartIdentity(current) !== owner) return null
 
-          return root.querySelector<HTMLButtonElement>(
-            `[data-line-id="${lineId}"] ${quantityButton}`,
-          )
+            return root.querySelector<HTMLButtonElement>(
+              `[data-line-id="${lineId}"] ${quantityButton}`,
+            )
+          }
         }
+
+        if (opener.matches(removeLineButton)) {
+          const snapshot = cartPage.get()
+          const row = opener.closest<HTMLElement>('[data-line-id]')
+          if (snapshot === null || row === null) return null
+          const owner = cartIdentity(snapshot)
+          const rows = Array.from(
+            root.querySelectorAll<HTMLElement>('[data-line-id]'),
+          )
+          const focusedIndex = rows.indexOf(row)
+          const neighborIds =
+            focusedIndex === -1
+              ? []
+              : [
+                  ...rows.slice(focusedIndex + 1),
+                  ...rows.slice(0, focusedIndex).reverse(),
+                ]
+                  .map((item) => item.dataset.lineId)
+                  .filter((id): id is string => id !== undefined)
+
+          return () => {
+            const current = cartPage.get()
+            if (current === null || cartIdentity(current) !== owner) return null
+
+            for (const neighborId of neighborIds) {
+              const target = root.querySelector<HTMLButtonElement>(
+                `[data-line-id="${neighborId}"] ${removeLineButton}`,
+              )
+              if (target !== null) return target
+            }
+
+            return (
+              root.querySelector<HTMLButtonElement>(removeLineButton) ??
+              root.querySelector<HTMLAnchorElement>(
+                '[data-id="shop-cart-go-shopping"]',
+              )
+            )
+          }
+        }
+
+        if (opener.matches(removeVoucherButton)) {
+          const snapshot = cartPage.get()
+          if (snapshot === null) return null
+          const owner = cartIdentity(snapshot)
+
+          return () => {
+            const current = cartPage.get()
+            if (current === null || cartIdentity(current) !== owner) return null
+
+            return (
+              root.querySelector<HTMLButtonElement>(
+                '[data-id="cart-voucher-apply-open"]',
+              ) ??
+              root.querySelector<HTMLAnchorElement>(
+                '[data-id="shop-cart-go-shopping"]',
+              )
+            )
+          }
+        }
+
+        return null
       },
     )
   }, [])
 
+  function hasOpenModal(): boolean {
+    return (
+      edit.opened.get() ||
+      voucherOpening.get() !== null ||
+      lineRemoveOpening.get() !== null ||
+      voucherRemoveOpening.get() !== null
+    )
+  }
+
+  function openEdit(lineId: number): void {
+    if (hasOpenModal()) return
+
+    edit.open(lineId)
+  }
+
   function openVoucher(): void {
     const snapshot = readVoucherCart()
-    if (voucherOpening.get() !== null || snapshot === null) return
+    if (hasOpenModal() || snapshot === null) return
 
     voucherOpening.set({
       id: ++nextVoucherId.current,
       owner: cartIdentity(snapshot),
+    })
+  }
+
+  function openRemoveLine(lineId: number): void {
+    const snapshot = readAcceptedCart()
+    if (hasOpenModal() || snapshot === null) return
+
+    const line = snapshot.lines.find((row) => row.lineId === lineId)
+    if (line === undefined) return
+
+    lineRemoveOpening.set({
+      id: ++nextLineRemoveId.current,
+      owner: cartIdentity(snapshot),
+      line,
+    })
+  }
+
+  function openRemoveVoucher(): void {
+    const snapshot = readAcceptedCart()
+    if (
+      hasOpenModal() ||
+      snapshot === null ||
+      snapshot.lines.length === 0 ||
+      snapshot.voucher === null
+    ) {
+      return
+    }
+
+    voucherRemoveOpening.set({
+      id: ++nextVoucherRemoveId.current,
+      owner: cartIdentity(snapshot),
+      voucher: snapshot.voucher,
     })
   }
 
@@ -568,8 +697,10 @@ export default function Cart() {
         ) : (
           <CartContents
             cart={cart}
-            onEdit={edit.open}
+            onEdit={openEdit}
             onApplyVoucher={openVoucher}
+            onRemoveLine={openRemoveLine}
+            onRemoveVoucher={openRemoveVoucher}
           />
         )}
       </section>
@@ -582,6 +713,34 @@ export default function Cart() {
             readOwnerKind={() => voucherOwnerKind(voucher)}
             onClose={() => {
               if (voucherOpening.get() === voucher) voucherOpening.set(null)
+            }}
+          />
+        )}
+        {lineRemove !== null && (
+          <CartLineRemoveModal
+            key={lineRemove.id}
+            cart={cart}
+            owner={lineRemove.owner}
+            initialLine={lineRemove.line}
+            readCart={readAcceptedCart}
+            onClose={() => {
+              if (lineRemoveOpening.get() === lineRemove) {
+                lineRemoveOpening.set(null)
+              }
+            }}
+          />
+        )}
+        {voucherRemove !== null && (
+          <CartVoucherRemoveModal
+            key={voucherRemove.id}
+            cart={cart}
+            owner={voucherRemove.owner}
+            initialVoucher={voucherRemove.voucher}
+            readCart={readAcceptedCart}
+            onClose={() => {
+              if (voucherRemoveOpening.get() === voucherRemove) {
+                voucherRemoveOpening.set(null)
+              }
             }}
           />
         )}
