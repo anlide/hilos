@@ -93,7 +93,7 @@ final class PeerDbSyncDTO extends PeerDTO
      */
     public static function delivery(): PeerFrameDelivery
     {
-        return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: false, orderGroups: []);
+        return new PeerFrameDelivery(DeliveryClass::Reliable, PeerLane::Control, afterWrites: true, orderGroups: []);
     }
 
     /**

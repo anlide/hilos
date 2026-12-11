@@ -20,6 +20,7 @@ use Hilos\Cluster\Peer\DTO\PeerPlacedAgentEntry;
 use Hilos\Cluster\Peer\DTO\PeerAgentRestartDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
+use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerHeartbeatDTO;
@@ -107,9 +108,12 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChange;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
+use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncUpdatedSignalData;
 use Hilos\DaemonSection\DTO\DaemonAgentRestartRequestSignalData;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Row\RtRowArena;
@@ -147,6 +151,8 @@ use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartFailedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStartedDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentStoppedDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceRegisteredDTO;
@@ -191,12 +197,15 @@ final class RtSyncStreamTransportTest extends TestCase
 {
     private const string COLLECTION = 'streamRows';
 
+    private const string DB_COLLECTION = 'streamDbRows';
+
     /** Agent on the worker whose link a case closes, the one owner of the collection on this node */
     private const string WRITER = 'stream_writer';
 
     private ?SignalRouter $previousRouter;
     private ?ClusterContext $previousCluster;
     private ?RtContext $previousRt;
+    private ?HilosDbContext $previousDb;
     /** @var list<Socket> */
     private array $sockets = [];
     private RtSyncStreamTransportTestManager $master;
@@ -208,6 +217,7 @@ final class RtSyncStreamTransportTest extends TestCase
         $this->previousRouter = Hilos::$sr;
         $this->previousCluster = Hilos::$cluster;
         $this->previousRt = Hilos::$rt;
+        $this->previousDb = Hilos::$db;
         Hilos::$cluster = null;
         Hilos::$rt = null;
         RtOrdinaryAdmission::reset();
@@ -233,6 +243,7 @@ final class RtSyncStreamTransportTest extends TestCase
         Hilos::$sr = $this->previousRouter;
         Hilos::$cluster = $this->previousCluster;
         Hilos::$rt = $this->previousRt;
+        Hilos::$db = $this->previousDb;
     }
 
     #[TestWith([false])]
@@ -1151,6 +1162,51 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
+     * A worker's RT write and the DB sync frames it sends right after reach a reading worker in that order,
+     * also when the master's effect queue is busy: the link holds the DB sync behind the streamed part until
+     * the master has read it, so the RT write joins the router FIFO ahead of the DB sync.
+     */
+    public function testAStreamedWriteStaysAheadOfTheWorkersNextDbSyncOnABusyMaster(): void
+    {
+        $loop = new EventLoop();
+        try {
+            $this->subscribeReaderToDbCollection();
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            [$source, $sourceLink] = $this->link(1);
+            $busy = 0;
+            SignalDispatcherFixture::queue($this->master, static function () use (&$busy): Generator {
+                for (; $busy < 256; $busy++) {
+                    yield;
+                }
+            });
+            $this->assertLessThan(256, $busy, 'An older effect is still queued');
+
+            $source->stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['owner' => null]));
+            $source->send(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(self::DB_COLLECTION, '1', ['id' => 1])));
+            $source->send(new WorkerDbSyncClearedMessageDTO(new DbSyncClearedSignalData(self::DB_COLLECTION)));
+            $sourceLink->read();
+            $this->assertFalse(Hilos::$sr->hasQueuedSignals(), 'The DB sync waits behind the part the master has not read');
+
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+            for ($pass = 0; $pass < 64 && count($this->reader->received) < 3; $pass++) {
+                $dispatch->invoke($this->master);
+                $sourceLink->read();
+                $this->deliverToReader();
+            }
+
+            $this->assertSame(
+                [WorkerRtSyncStreamDTO::class, WorkerDbSyncCreatedMessageDTO::class, WorkerDbSyncClearedMessageDTO::class],
+                $this->reader->received,
+                'The reading worker gets the write before the DB sync sent after it',
+            );
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    /**
      * A worker's word that an agent's work is done waits on the master for a part it has not read, as a
      * signal does: a command reply and the report of a stopped agent the worker wrote behind the part,
      * and behind the access re-decisions - by connection and by session - that wait for it, are handled
@@ -1349,6 +1405,57 @@ final class RtSyncStreamTransportTest extends TestCase
 
             $this->assertSame([WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, WorkerPageAccessReassessConnectionsMessageDTO::class],
                 $this->reader->received, 'The reading worker gets both parts of the write before the signal sent after it');
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    /**
+     * A write too long for one part, and the DB sync frames the worker wrote right behind its last part:
+     * the master streams the write on to a reading worker part by part, each after the reader's `next`,
+     * and writes the DB sync frames to that worker only behind the last part.
+     */
+    public function testATwoPartWriteReachesAReadingWorkerWholeBeforeTheDbSyncSentAfterIt(): void
+    {
+        $loop = new EventLoop();
+        try {
+            $this->subscribeReaderToDbCollection();
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            [$source, $sourceLink] = $this->link(1);
+            $dispatch = new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget');
+
+            $source->stream->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+                ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]));
+            for ($pass = 0; $pass < 64 && !end($source->written)->final; $pass++) {
+                $sourceLink->read();
+                $dispatch->invoke($this->master);
+                $sourceLink->write();
+                $source->read();
+            }
+            $this->assertCount(2, $source->written, 'The write takes two parts');
+            $source->send(new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(self::DB_COLLECTION, '1', ['id' => 1])));
+            $source->send(new WorkerDbSyncClearedMessageDTO(new DbSyncClearedSignalData(self::DB_COLLECTION)));
+
+            for ($pass = 0; $pass < 64 && count($this->reader->received) < 4; $pass++) {
+                $sourceLink->read();
+                $dispatch->invoke($this->master);
+                $sourceLink->write();
+                $source->read();
+                $this->deliverToReader();
+            }
+
+            $this->assertSame(
+                [
+                    WorkerRtSyncStreamDTO::class,
+                    WorkerRtSyncStreamDTO::class,
+                    WorkerDbSyncCreatedMessageDTO::class,
+                    WorkerDbSyncClearedMessageDTO::class,
+                ],
+                $this->reader->received,
+                'The reading worker gets both parts of the write before the DB sync sent after it',
+            );
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
             $loop->close();
@@ -2394,6 +2501,66 @@ final class RtSyncStreamTransportTest extends TestCase
     }
 
     /**
+     * A node's two-part RT write and the DB sync it broadcasts right after: the peer DB sync carries
+     * the outgoing RT revision in `after`, the receiving node holds it in PeerAfterHold until the marked
+     * RT prefix closes, and the reading worker receives both parts of the write before the DB sync.
+     */
+    public function testATwoPartWriteOfANodeReachesTheWorkersBeforeTheDbSyncSentAfterIt(): void
+    {
+        $loop = new EventLoop();
+        try {
+            $this->subscribeReaderToDbCollection();
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            [$local, $remote, [$here, $there]] = $this->replacementServers();
+            $this->master->registerServer($local);
+            Hilos::$cluster?->registerDbSyncSink($this->master);
+            $this->reader->received = [];
+
+            $there[0]->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+                ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 'node-b');
+            $remote->broadcastDbSync(SignalTypeConstants::DB_SYNC_CREATED, $this->dbSyncCreatedSignal());
+            $bytes = PeerTestSession::drainWriter(...$there);
+            $lines = $this->wireLines($bytes);
+            $this->assertSame(
+                [PeerRtSyncStreamDTO::class, PeerDbSyncDTO::class],
+                $this->frameTypes(array_map(PeerDTO::fromWire(...), $lines)),
+            );
+            $decodedDbSync = json_decode($lines[1], true, 512, JSON_THROW_ON_ERROR);
+            $this->assertSame(
+                1,
+                $decodedDbSync[PeerSessionWire::FIELD_AFTER] ?? null,
+                'Peer DB sync carries the current outgoing RT revision in after',
+            );
+            $this->assertSame(strlen($bytes), socket_write($here[1], $bytes));
+            PeerTestSession::readAvailable($here[0]);
+
+            $local->onTick();
+            new ReflectionMethod(DaemonManager::class, 'dispatchSignalsWithinBudget')->invoke($this->master);
+            $this->deliverToReader();
+            $this->assertSame([], $this->reader->received, 'Peer DB sync waits in after-hold until the RT prefix closes');
+
+            $this->relayReplacement($here, $there);
+            $this->drain($here[0]->rtSyncStream());
+            $this->relayReplacement($here, $there);
+            $final = $this->relayReplacement($there, $here, scheduledStream: $there[0]->rtSyncStream());
+            $this->assertSame([PeerRtSyncStreamDTO::class], $this->frameTypes($final));
+            $this->dispatchToReader(2);
+            $local->onTick();
+            $this->dispatchToReader(3);
+
+            $this->assertSame(
+                [WorkerRtSyncStreamDTO::class, WorkerRtSyncStreamDTO::class, WorkerDbSyncCreatedMessageDTO::class],
+                $this->reader->received,
+                'The reading worker gets both parts of the write before the DB sync sent after it',
+            );
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    /**
      * A node's write in one part and the signal sent after it, read here in one read while the
      * master is busy and has not read the part: the part's arrival queued the master's read of it,
      * the signal is queued for the agent behind that read, and the write the read publishes to the
@@ -2424,6 +2591,49 @@ final class RtSyncStreamTransportTest extends TestCase
 
             $this->assertSame([WorkerRtSyncStreamDTO::class, DaemonAgentMessageDTO::class], $this->reader->received,
                 'The agent\'s worker gets the write before the signal sent after it');
+        } finally {
+            new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
+            $loop->close();
+        }
+    }
+
+    /**
+     * A node's one-part RT write and the peer DB sync sent after it, read here in one read while the
+     * master is busy and has not read the part: PeerAfterHold keeps the DB sync until the RT write
+     * settles, so the reading worker receives the RT write ahead of the DB sync.
+     */
+    public function testAOnePartWriteOfANodeTheMasterHasNotReadStaysAheadOfTheDbSyncInTheSameRead(): void
+    {
+        $loop = new EventLoop();
+        try {
+            $this->subscribeReaderToDbCollection();
+            new ReflectionProperty(DaemonManager::class, 'eventLoop')->setValue($this->master, $loop);
+            new ReflectionMethod(DaemonManager::class, 'attachSignalDispatchEventLoop')->invoke($this->master);
+            [$here, $there, , , $peer] = $this->peerLinks();
+            Hilos::$cluster?->registerDbSyncSink($this->master);
+            $this->reader->received = [];
+            $busy = 0;
+            SignalDispatcherFixture::queue($this->master, static function () use (&$busy): Generator {
+                for (; $busy < 256; $busy++) {
+                    yield;
+                }
+            });
+            $this->assertLessThan(256, $busy, 'An older effect is still queued');
+
+            $there->rtSyncStream()->send(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1', ['owner' => null]), 'node-b');
+            $there->sendFrame($this->dbSyncCreatedFromNodeB());
+            $there->write();
+            $here->read();
+            $this->assertTrue($here->rtSyncStream()->isReading(), 'The master has not read the part yet');
+            $peer->onTick();
+            $this->assertSame([], $this->reader->received, 'Peer DB sync waits in after-hold until the unread RT write settles');
+            $this->movePeerFrames($peer, $here, $there, 1);
+
+            $this->assertSame(
+                [WorkerRtSyncStreamDTO::class, WorkerDbSyncCreatedMessageDTO::class],
+                $this->reader->received,
+                'The reading worker gets the write before the DB sync sent after it',
+            );
         } finally {
             new ReflectionMethod(DaemonManager::class, 'detachSignalDispatchEventLoop')->invoke($this->master);
             $loop->close();
@@ -4120,6 +4330,33 @@ final class RtSyncStreamTransportTest extends TestCase
         ));
     }
 
+    /** Mounts an empty DB context and announces DB collection interest on the reading worker. */
+    private function subscribeReaderToDbCollection(): void
+    {
+        Hilos::$db = new RtSyncStreamTransportTestDbContext();
+        $this->reader->send(new WorkerSourceInterestDTO([self::COLLECTION], [self::DB_COLLECTION], 2));
+        $this->readerLink->read();
+        $this->deliverToReader();
+        $this->reader->received = [];
+    }
+
+    /** @return SignalDTO A DB create sync signal for the test DB collection */
+    private function dbSyncCreatedSignal(): SignalDTO
+    {
+        return new SignalDTO(
+            new SignalSource(SignalSource::DB),
+            new SignalType(SignalTypeConstants::DB_SYNC_CREATED),
+            new SignalName(SignalConstants::DB_SYNC_CREATED),
+            new DbSyncCreatedSignalData(self::DB_COLLECTION, '1', ['id' => 1]),
+        );
+    }
+
+    /** @return PeerDbSyncDTO A DB create sync frame sent by node B */
+    private function dbSyncCreatedFromNodeB(): PeerDbSyncDTO
+    {
+        return new PeerDbSyncDTO('node-b', SignalTypeConstants::DB_SYNC_CREATED, $this->dbSyncCreatedSignal());
+    }
+
     /**
      * Moves frames both ways between the two nodes, through this node's master passes, until the
      * reading worker took the write and the signal.
@@ -4735,4 +4972,9 @@ abstract class RtSyncStreamTransportPlacementHilos extends Hilos
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
     ];
+}
+
+/** Empty DB context stub for transport tests that forward DB sync without mounting ORM collections. */
+final class RtSyncStreamTransportTestDbContext extends HilosDbContext
+{
 }

@@ -25,6 +25,7 @@ use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbeDTO;
 use Hilos\Socket\Worker\DTO\WorkerTestAccountOperationProbedDTO;
 use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
@@ -44,10 +45,15 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
+use Hilos\Core\Sync\DTO\DbSyncClearedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncCreatedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncDeletedSignalData;
+use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
 use Hilos\Core\TruthSource\TruthSourceOperation;
+use Hilos\Database\Context\HilosDbContext;
 use Hilos\Hilos;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
@@ -82,6 +88,10 @@ use Hilos\Socket\Worker\DTO\DaemonAgentSignalOutcomeDTO;
 use Hilos\Socket\Worker\DTO\SystemSignalDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerAgentSignalOutcomeDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSourceReleasedDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtSnapshotRequestDTO;
 use Hilos\Socket\Worker\DTO\WorkerRtStalenessMessageDTO;
@@ -110,6 +120,8 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 {
     public const string COLLECTION = 'streamRows';
 
+    public const string DB_COLLECTION = 'streamDbRows';
+
     private const string SIGNAL = 'after-the-write';
 
     /** Consumer reading the notes in the snapshot cases */
@@ -134,10 +146,13 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
     private ?RtContext $previousRt;
 
+    private ?HilosDbContext $previousDb;
+
     protected function setUp(): void
     {
         $this->previousRouter = Hilos::$sr;
         $this->previousRt = Hilos::$rt;
+        $this->previousDb = Hilos::$db;
         RtOrdinaryAdmission::reset();
         ExecutionContext::clear();
     }
@@ -155,6 +170,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         ExecutionContext::clear();
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
+        Hilos::$db = $this->previousDb;
 
         parent::tearDown();
     }
@@ -181,6 +197,45 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         }
 
         $this->assertSame([self::COLLECTION, self::SIGNAL], $agent->heard, 'The agent gets the write before the signal sent after it');
+        $this->assertGreaterThan(1, $manager->iterations, 'The write was not applied on the pass that took it');
+        $this->assertSame([RtSyncStreamStatus::Applied], $manager->client->answers());
+        $this->assertSame([], $manager->failures);
+    }
+
+    public function testDbSyncQueuedBehindAStreamedWriteReachesTheWorkerOnlyAfterTheWriteIsApplied(): void
+    {
+        $agent = new WorkerRtSyncStreamHoldTestAgent();
+        Hilos::$db = new WorkerRtSyncStreamHoldTestDbContext($agent);
+        $manager = new WorkerRtSyncStreamHoldTestManager($agent, [
+            new WorkerRtSyncStreamDTO($this->createPart()),
+            new WorkerDbSyncCreatedMessageDTO(new DbSyncCreatedSignalData(self::DB_COLLECTION, '1', ['id' => 1])),
+            new WorkerDbSyncUpdatedMessageDTO(new DbSyncUpdatedSignalData(self::DB_COLLECTION, '1', ['id' => 2])),
+            new WorkerDbSyncDeletedMessageDTO(new DbSyncDeletedSignalData(self::DB_COLLECTION, '1', ['id' => 2])),
+            new WorkerDbSyncClearedMessageDTO(new DbSyncClearedSignalData(self::DB_COLLECTION)),
+            new DaemonAgentMessageDTO($agent->getId(), new SignalDTO(
+                new SignalSource(SignalSource::DAEMON),
+                new SignalType(SignalTypeConstants::SYSTEM),
+                new SignalName(self::SIGNAL),
+                new SystemSignalDTO(self::SIGNAL),
+            )),
+        ]);
+        // The first pass has no ordinary share at all, so the write it takes cannot be applied within it.
+        new ReflectionProperty(WorkerManager::class, 'rtWork')->setValue($manager, new RtWorkScheduler(1, 0));
+
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        $this->assertSame([
+            self::COLLECTION,
+            SignalConstants::DB_SYNC_CREATED . ':' . self::DB_COLLECTION,
+            SignalConstants::DB_SYNC_UPDATED . ':' . self::DB_COLLECTION,
+            SignalConstants::DB_SYNC_DELETED . ':' . self::DB_COLLECTION,
+            SignalConstants::DB_SYNC_CLEARED . ':' . self::DB_COLLECTION,
+            self::SIGNAL,
+        ], $agent->heard, 'The DB sync frames reach the worker only after the preceding RT write is applied');
         $this->assertGreaterThan(1, $manager->iterations, 'The write was not applied on the pass that took it');
         $this->assertSame([RtSyncStreamStatus::Applied], $manager->client->answers());
         $this->assertSame([], $manager->failures);
@@ -383,6 +438,39 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
         $this->assertSame(['part 0', 'final part 1', WorkerAgentMessageDTO::class], $manager->client->written(),
             'The signal leaves behind the write\'s last part');
+        $this->assertSame([], $manager->failures);
+    }
+
+    /**
+     * The writing end: a write too long for one part, and DB sync frames queued right behind it.
+     * Every DB sync frame waits for the write's last part instead of leaving ahead of it on the worker socket.
+     */
+    public function testDbSyncQueuedBehindATwoPartWriteLeavesTheWorkerOnlyBehindTheWritesLastPart(): void
+    {
+        $manager = new WorkerRtSyncStreamHoldTestWriter(new RtSyncCreatedSignalData(self::COLLECTION, 'row-1',
+            ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)]), 6, [
+            1 => static function (): void {
+                WorkerRtSyncStreamHoldTestWriter::dbSyncCreated();
+                WorkerRtSyncStreamHoldTestWriter::dbSyncUpdated();
+                WorkerRtSyncStreamHoldTestWriter::dbSyncDeleted();
+                WorkerRtSyncStreamHoldTestWriter::dbSyncCleared();
+            },
+        ]);
+
+        try {
+            $manager->run();
+        } finally {
+            $manager->unbindRtPass();
+        }
+
+        $this->assertSame([
+            'part 0',
+            'final part 1',
+            WorkerDbSyncCreatedMessageDTO::class,
+            WorkerDbSyncUpdatedMessageDTO::class,
+            WorkerDbSyncDeletedMessageDTO::class,
+            WorkerDbSyncClearedMessageDTO::class,
+        ], $manager->client->written(), 'The DB sync frames leave behind the write\'s last part');
         $this->assertSame([], $manager->failures);
     }
 
@@ -1726,6 +1814,50 @@ final class WorkerRtSyncStreamHoldTestWriter extends WorkerRtSyncStreamHoldTestL
             new SignalType(SignalTypeConstants::COMMAND_REPLY), new SignalName('cid-1'), CommandReplyDTO::ok('cid-1'));
     }
 
+    /** A DB create sync fact queued behind an RT write. */
+    public static function dbSyncCreated(): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DB),
+            new SignalType(SignalTypeConstants::DB_SYNC_CREATED),
+            new SignalName(SignalConstants::DB_SYNC_CREATED),
+            new DbSyncCreatedSignalData(WorkerRtSyncStreamHoldTest::DB_COLLECTION, '1', ['id' => 1]),
+        );
+    }
+
+    /** A DB update sync fact queued behind an RT write. */
+    public static function dbSyncUpdated(): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DB),
+            new SignalType(SignalTypeConstants::DB_SYNC_UPDATED),
+            new SignalName(SignalConstants::DB_SYNC_UPDATED),
+            new DbSyncUpdatedSignalData(WorkerRtSyncStreamHoldTest::DB_COLLECTION, '1', ['id' => 2]),
+        );
+    }
+
+    /** A DB delete sync fact queued behind an RT write. */
+    public static function dbSyncDeleted(): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DB),
+            new SignalType(SignalTypeConstants::DB_SYNC_DELETED),
+            new SignalName(SignalConstants::DB_SYNC_DELETED),
+            new DbSyncDeletedSignalData(WorkerRtSyncStreamHoldTest::DB_COLLECTION, '1', ['id' => 2]),
+        );
+    }
+
+    /** A DB clear sync fact queued behind an RT write. */
+    public static function dbSyncCleared(): void
+    {
+        Hilos::$sr->queueSignal(
+            new SignalSource(SignalSource::DB),
+            new SignalType(SignalTypeConstants::DB_SYNC_CLEARED),
+            new SignalName(SignalConstants::DB_SYNC_CLEARED),
+            new DbSyncClearedSignalData(WorkerRtSyncStreamHoldTest::DB_COLLECTION),
+        );
+    }
+
     /**
      * An agent's answer to one browser, queued as {@see AbstractAgent::sendToUser()} queues it.
      *
@@ -1963,6 +2095,42 @@ final class WorkerRtSyncStreamHoldTestAgent extends AbstractAgent
         $this->frozenAtWrite[] = RtStaleness::staleSince($data->collectionKey, $data->stateId);
     }
 
+    /**
+     * Records a DB create sync signal in arrival order.
+     *
+     * @param DbSyncCreatedSignalData $data Incoming DB create payload
+     * @param string $source Signal source
+     * @param string $name Signal name
+     */
+    public function onSignalDbSyncCreated(DbSyncCreatedSignalData $data, string $source, string $name): void
+    {
+        $this->heard[] = $name . ':' . $data->collectionKey;
+    }
+
+    /**
+     * Records a DB update sync signal in arrival order.
+     *
+     * @param DbSyncUpdatedSignalData $data Incoming DB update payload
+     * @param string $source Signal source
+     * @param string $name Signal name
+     */
+    public function onSignalDbSyncUpdated(DbSyncUpdatedSignalData $data, string $source, string $name): void
+    {
+        $this->heard[] = $name . ':' . $data->collectionKey;
+    }
+
+    /**
+     * Records a DB delete sync signal in arrival order.
+     *
+     * @param DbSyncDeletedSignalData $data Incoming DB delete payload
+     * @param string $source Signal source
+     * @param string $name Signal name
+     */
+    public function onSignalDbSyncDeleted(DbSyncDeletedSignalData $data, string $source, string $name): void
+    {
+        $this->heard[] = $name . ':' . $data->collectionKey;
+    }
+
     public function onSignalSystem(SignalDataInterface $data, string $source, string $name): void
     {
         $this->heard[] = $name;
@@ -2178,5 +2346,27 @@ final class WorkerRtSyncStreamHoldTestNotes extends RtContext
         $this->notes = HilosProbeNotes::init();
         $this->_stateCollections[self::NOTES] = $this->notes;
         $this->setRepresent(self::NOTES, ViewHilosProbeNotes::class, HilosProbeNotesActions::class, HilosProbeNoteActions::class);
+    }
+}
+
+/** Minimal DB context stub that records collection clear re-hydrations in the agent's ordered log. */
+final class WorkerRtSyncStreamHoldTestDbContext extends HilosDbContext
+{
+    /**
+     * @param WorkerRtSyncStreamHoldTestAgent $agent Agent whose ordered log receives clear notices
+     */
+    public function __construct(private readonly WorkerRtSyncStreamHoldTestAgent $agent)
+    {
+        parent::__construct();
+    }
+
+    /**
+     * Records the cleared collection in arrival order without touching a database.
+     *
+     * @param string $name Cleared collection key
+     */
+    public function reHydrateCollection(string $name): void
+    {
+        $this->agent->heard[] = SignalConstants::DB_SYNC_CLEARED . ':' . $name;
     }
 }

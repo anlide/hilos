@@ -10,6 +10,7 @@ use Hilos\Cluster\Peer\DTO\PeerClientFanoutDTO;
 use Hilos\Cluster\Peer\DTO\PeerClientSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerCommandReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerFreezePartDTO;
 use Hilos\Cluster\Peer\DTO\PeerPageAccessReassessDTO;
 use Hilos\Cluster\Peer\DTO\PeerPlaceAgentDTO;
@@ -54,6 +55,7 @@ final class PeerFrameDeliveryDeclarationTest extends TestCase
         $markedTypes = [
             PeerAgentStatusDTO::class,
             PeerCommandReplyDTO::class,
+            PeerDbSyncDTO::class,
             PeerPageAccessReassessDTO::class,
             PeerPlaceAgentDTO::class,
             PeerStopAgentDTO::class,

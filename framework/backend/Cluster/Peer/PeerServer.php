@@ -5435,6 +5435,7 @@ final class PeerServer extends AbstractTlsServer implements
             $frame instanceof PeerRtReplicaOfferDTO => $this->onRtReplicaOfferReceived($held, $frame),
             $frame instanceof PeerCommandReplyDTO => $this->onCommandReplyReceived($held, $frame),
             $frame instanceof PeerPageAccessReassessDTO => $this->onPageAccessReassessReceived($held, $frame),
+            $frame instanceof PeerDbSyncDTO => $this->onDbSyncReceived($held, $frame),
             $frame instanceof PeerProtectedModeEnableDTO => $this->onProtectedModeEnableReceived(
                 $held, $frame, $reply ?? throw new PeerTransportException('Protected-mode enable has no request'),
             ),
@@ -6715,10 +6716,10 @@ final class PeerServer extends AbstractTlsServer implements
      * so passing it on would be an echo. An unregistered sink or a failing apply is dropped and
      * logged, so a bad frame cannot end the daemon loop.
      *
-     * @param PeerLink $link Link the replica arrived on
+     * @param PeerLink|PeerNodeSession $source Authenticated frame source
      * @param PeerDbSyncDTO $frame Received DB sync frame
      */
-    public function onDbSyncReceived(PeerLink $link, PeerDbSyncDTO $frame): void
+    public function onDbSyncReceived(PeerLink|PeerNodeSession $source, PeerDbSyncDTO $frame): void
     {
         $sink = Hilos::$cluster?->dbSyncSink();
         if ($sink === null) {

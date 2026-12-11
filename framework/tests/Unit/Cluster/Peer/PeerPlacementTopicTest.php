@@ -1342,10 +1342,10 @@ final class PeerPlacementTopicTest extends TestCase
         $this->network->within('a', $aWriter->read(...));
 
         $pipe->hold('b');
-        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($head->toJson()));
+        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($this->packForSession($head, $b)));
         $waiting = $this->fact('small-waiting', 'queued', 'b');
         $this->sendFrame('b', 'a', $waiting);
-        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($waiting->toJson()), write: false);
+        $this->fillSessionWindow($bWriter, PeerSession::RESEND_LIMIT_BYTES - strlen($this->packForSession($waiting, $b)), write: false);
         $last = $b->session->counters()->sent;
         self::assertFalse($bWriter->hasPendingWrite());
         self::assertFalse($b->session->canRetainPayload(strlen((new PeerTopicResyncDTO(self::VIEW))->toJson())));
@@ -1375,10 +1375,11 @@ final class PeerPlacementTopicTest extends TestCase
      */
     private function fillSessionWindow(PeerLink $writer, int $bytes, bool $write = true): void
     {
+        $held = $writer->nodeSession();
         for ($offset = 0; $bytes > 0; ++$offset) {
             $size = $bytes <= self::WINDOW_PART_BYTES * 2 ? $bytes : self::WINDOW_PART_BYTES;
             $id = 'window-' . $offset;
-            $jsonBytes = strlen($this->fact($id, '', 'b')->toJson());
+            $jsonBytes = strlen($this->packForSession($this->fact($id, '', 'b'), $held));
             $this->sendFrame('b', 'a', $this->fact($id, str_repeat('x', $size - $jsonBytes), 'b'));
             if ($write) {
                 $this->network->within('b', $writer->write(...));

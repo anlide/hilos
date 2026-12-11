@@ -48,13 +48,14 @@ trait PeerResendWindowScenario
         $source = $pipe->endFor($peer)->verifiedPeerName();
         $pipe->hold($holdReceipts ? $peer : $source);
         $server = $this->network->server($source);
-        $writer = $this->session($source, $peer)->link();
+        $held = $this->session($source, $peer);
+        $writer = $held->link();
         $ids = [];
         $remaining = PeerSession::RESEND_LIMIT_BYTES;
         while ($remaining > 0) {
             $id = (string)count($ids);
             $size = min($remaining, self::WINDOW_PART_BYTES);
-            $padding = $size - strlen($this->fact($id, '', $source)->toJson());
+            $padding = $size - strlen($this->packForSession($this->fact($id, '', $source), $held));
             $frame = $this->fact($id, str_repeat('x', $padding), $source);
             self::assertTrue($this->network->within($source, static fn () => $server->sendToNode($peer, $frame)));
             if ($holdReceipts) {
@@ -102,6 +103,16 @@ trait PeerResendWindowScenario
         self::assertSame(range($prefix + 1, $last), $positions);
         $peer = $pipe->endFor('a')->verifiedPeerName();
         self::assertSame($last, $this->session('a', $peer)->session->counters()->acknowledged);
+    }
+
+    /**
+     * @param PeerDTO $frame Frame whose wire payload enters the session
+     * @param PeerNodeSession $held Session supplying the outgoing RT mark
+     * @return string Payload packed with its after-write mark when declared
+     */
+    private function packForSession(PeerDTO $frame, PeerNodeSession $held): string
+    {
+        return PeerSessionWire::packAfter($frame->toJson(), $frame->frameDelivery(), $held->outgoingRtRevision());
     }
 
     /**

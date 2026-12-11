@@ -109,6 +109,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbInterestReadyMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncMessageInterface;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupJoinDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
@@ -975,10 +976,10 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
     /**
      * Whether a frame of this worker waits for the parts its RT stream took. What waits is what the worker writes in
      * its turn behind its writes ({@see WorkerManager::sendToDaemon()}) - a signal to an agent, an access re-decision
-     * of pages (by session as well), an agent's command reply and the outcome of a cron rule a console asked to fire,
-     * the release of what a stopped agent owned in RT, the report of its stop - while the stream reads, and once one
-     * waits, every such frame behind it and every part or skip of an operation written after it: that operation is not
-     * the one the held frame waits for. The stop report is the fence the master starts
+     * of pages (by session as well), DB sync frames, an agent's command reply and the outcome of a cron rule a console
+     * asked to fire, the release of what a stopped agent owned in RT, the report of its stop - while the stream reads,
+     * and once one waits, every such frame behind it and every part or skip of an operation written after it: that
+     * operation is not the one the held frame waits for. The stop report is the fence the master starts
      * the agent elsewhere behind ({@see self::awaitsStopReport()}), so the old instance's writes are queued here ahead
      * of it; the release lets the master announce them to the peers as the agent's. A report of the
      * start or stop of an agent whose start or stop a held frame reports waits too, as the worker wrote it behind
@@ -987,7 +988,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
      * connection row written right before it, and a group's worker reads who the socket is from its RT copy of the
      * row, so the master queues it behind the write. Every answer to the same socket behind it waits with it - the
      * rotation ticket, the answer to the sign-in - as the worker wrote it behind the response
-     * ({@see self::orderKeyOf()}). HTTP replies, the other answers to browsers, DB sync, the other lifecycle reports,
+     * ({@see self::orderKeyOf()}). HTTP replies, the other answers to browsers, the other lifecycle reports,
      * the stream's answers and the other control frames are handled at once; none of them is read against what the
      * master has not read yet.
      *
@@ -1013,6 +1014,7 @@ class WorkerClient extends AbstractClient implements WorkerClientInterface
             || $workerDTO instanceof WorkerAgentStoppedDTO || $workerDTO instanceof WorkerRtSourceReleasedDTO
             || $workerDTO instanceof WorkerPageAccessReassessMessageDTO
             || $workerDTO instanceof WorkerPageAccessReassessConnectionsMessageDTO || $workerDTO instanceof WorkerTestCronFiredDTO
+            || $workerDTO instanceof WorkerDbSyncMessageInterface || $workerDTO instanceof WorkerDbSyncClearedMessageDTO
             || $workerDTO instanceof WorkerProtectedModeWindowRequestDTO || $workerDTO instanceof WorkerProtectedModeRequestDTO
             || ($workerDTO instanceof WorkerProtectedModeCircleDTO && $workerDTO->last);
 

@@ -41,7 +41,6 @@ use Hilos\Cluster\Peer\DTO\PeerDbReHydrateDTO;
 use Hilos\Cluster\Peer\DTO\PeerRequestVoteDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
-use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSyncStreamDTO;
 use Hilos\Cluster\Peer\DTO\PeerSignalDTO;
 use Hilos\Cluster\Peer\DTO\PeerUploadReserveDTO;
@@ -2682,7 +2681,6 @@ final class PeerLink extends AbstractClient
             $frame instanceof PeerUploadReserveDTO, $frame instanceof PeerUploadGrantedDTO,
             $frame instanceof PeerUploadAcceptedDTO, $frame instanceof PeerUploadReleaseDTO => $this->onUploadControl($frame),
             $frame instanceof PeerRtSyncStreamDTO => $this->onRtSyncStream($frame),
-            $frame instanceof PeerDbSyncDTO => $this->onDbSync($frame),
             $frame instanceof PeerRtSnapshotQueryDTO => $this->onRtSnapshotQuery($frame),
             $frame instanceof PeerRtSnapshotRequestDTO => $this->onRtSnapshotRequest($frame),
             $frame instanceof PeerClientSignalDTO => $this->onClientSignal($frame),
@@ -2923,18 +2921,6 @@ final class PeerLink extends AbstractClient
     public function rtSyncStream(): ?RtSyncStreamChannel
     {
         return $this->nodeSession?->rtSyncStream();
-    }
-
-    /**
-     * Hands a received DB replica to the server for the rows this node holds to be updated.
-     *
-     * @param PeerDbSyncDTO $frame Incoming DB sync frame
-     * @throws PeerTransportException When the frame arrives before the handshake
-     */
-    private function onDbSync(PeerDbSyncDTO $frame): void
-    {
-        $this->requireHandshaked('DB sync');
-        $this->server->onDbSyncReceived($this, $frame);
     }
 
     /**

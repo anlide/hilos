@@ -333,6 +333,7 @@ use Hilos\Socket\Worker\DTO\WorkerDbReReadMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncClearedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncCreatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncDeletedMessageDTO;
+use Hilos\Socket\Worker\DTO\WorkerDbSyncMessageInterface;
 use Hilos\Socket\Worker\DTO\WorkerDbSyncUpdatedMessageDTO;
 use Hilos\Socket\Worker\DTO\WorkerGroupLeaveAllDTO;
 use Hilos\Socket\Worker\DTO\WorkerPageAccessReassessConnectionsMessageDTO;
@@ -7823,6 +7824,9 @@ abstract class DaemonManager extends BaseManager implements
                     } else {
                         $client->sendInTurn($frame, permitted: $permitted);
                     }
+                } elseif ($dto instanceof WorkerDbSyncMessageInterface || $dto instanceof WorkerDbSyncClearedMessageDTO) {
+                    // Receivers reacting to a DB change may read RT rows written before it, so the RT stream goes first.
+                    $client->sendInTurn($frame);
                 } elseif ($dto instanceof WorkerRtStalenessMessageDTO) {
                     $client->sendRtStaleness($dto, $frame, preserveThaws: $preserveThaws);
                 } else {

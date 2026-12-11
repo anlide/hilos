@@ -2380,7 +2380,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * stop; and an answer to a socket whose handshake response waits goes behind that response, so the
      * browser never reads the rotation ticket or the answer to its sign-in ahead of who it is
      * ({@see self::orderKeyOf()}). Every other frame is written at once, as on a peer link ({@see PeerLink::sendFrame()}):
-     * the other lifecycle reports, HTTP replies, the other answers to browsers, DB sync and the control frames.
+     * the other lifecycle reports, HTTP replies, the other answers to browsers and the control frames.
      * Behind a tail of one agent's writes they waited for seconds, and a node's protected-mode entry
      * with them (HIL-2056). The stream's own frames do not come here. A worker leaving writes the
      * frames still waiting behind a stream operation before it writes its buffer out
@@ -2461,7 +2461,9 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      * the one place it is sent from: it tells the browser who it is, and the browser acts on it with frames
      * judged against the connection row the agent wrote right before it - it joins its groups, and the
      * worker of a group reads who the socket is from its RT copy of that row - so the master must not
-     * hand it on ahead of the row. Every other answer to a browser reads no RT.
+     * hand it on ahead of the row. Every other answer to a browser reads no RT. DB sync frames wait behind
+     * preceding RT writes as well, because a receiver reacting to a DB change may read RT rows written right
+     * before it in the same turn.
      *
      * @param WorkerDTO|array<string, mixed> $message Frame to write, as a DTO or a message array
      * @return bool Whether it goes in its turn behind the writes streamed before it
@@ -2484,7 +2486,8 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         return $message instanceof WorkerRtSourceReleasedDTO || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof WorkerTestCronFiredDTO
             || $message instanceof WorkerAgentSignalOutcomeDTO
-            || ($message instanceof WorkerProtectedModeWindowRequestDTO);
+            || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
+            || $message instanceof WorkerProtectedModeWindowRequestDTO;
     }
 
     /**
@@ -2657,7 +2660,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
     /**
      * The next daemon frame to handle. An agent signal or refusal, an access re-decision of pages,
-     * an agent's start or a row's thaw, taken while the stream
+     * a DB sync frame, an agent's start or a row's thaw, taken while the stream
      * still reads or applies a part it took, waits here unhandled ({@see self::waitsForRtSyncStream()}): the pass
      * applies the part's operation in portions ({@see self::runRtPass()}), and a signal to an agent the master wrote
      * after a streamed write must not reach the agent before that write is applied. The master writes such a frame
@@ -2694,15 +2697,15 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
 
     /**
      * Whether a daemon frame waits for the parts the RT stream took. What waits is what the master writes in its turn
-     * behind its writes ({@see WorkerClient::sendInTurn()}) - a signal to an agent, an access re-decision of pages, an
-     * agent's start, a row's thaw ({@see WorkerClient::sendRtStaleness()}) -
+     * behind its writes ({@see WorkerClient::sendInTurn()}) - a signal to an agent, an access re-decision of pages, a
+     * DB sync frame, an agent's start, a row's thaw ({@see WorkerClient::sendRtStaleness()}) -
      * while the stream reads, and once one waits, every such frame behind it and every part or skip of an operation
      * written after it: that operation is not the one the held frame waits for. A frame naming an agent a waiting frame names
      * waits too, so within one agent the order of arrival stays the order of handling (HIL-1012): a stop handled
      * ahead of a signal sent before it would leave the signal no agent to reach. A row's freeze waits behind a
      * waiting thaw of its collection and behind any parked part, so a snapshot receives its notice at the
      * position the master sent it. The other
-     * frames - DB sync, source readiness, control frames, the stream's answers - are handled at once.
+     * frames - source readiness, control frames, the stream's answers - are handled at once.
      *
      * @param WorkerDTO $message Frame just taken from the daemon queue
      * @return bool Whether it waits
@@ -2716,6 +2719,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             || $message instanceof ProtectedModeRequestOutcomeDTO
             || $message instanceof WorkerPageAccessReassessMessageDTO
             || $message instanceof WorkerPageAccessReassessConnectionsMessageDTO || $message instanceof AgentStartDTO
+            || $message instanceof WorkerDbSyncMessageInterface || $message instanceof WorkerDbSyncClearedMessageDTO
             || ($message instanceof WorkerRtStalenessMessageDTO && $message->since === null)) {
             return $this->heldForRtSyncStream !== [] || $this->rtSyncStream?->isReading() === true;
         }

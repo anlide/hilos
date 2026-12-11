@@ -11,11 +11,13 @@ use Hilos\Cluster\Peer\DTO\PeerPingDTO;
 use Closure;
 use Generator;
 use Hilos\Cluster\AgentSignalSink;
+use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\DbSyncSink;
 use Hilos\Cluster\Peer\DTO\PeerRequestOutcomeDTO;
 use Hilos\Cluster\Peer\DTO\PeerAgentStatusDTO;
 use Hilos\Cluster\Peer\DTO\PeerDbSyncDTO;
 use Hilos\Cluster\Peer\DTO\PeerDTO;
+use Hilos\Cluster\Peer\DTO\PeerHttpReplyDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtReplicaOfferDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotQueryDTO;
 use Hilos\Cluster\Peer\DTO\PeerRtSnapshotRequestDTO;
@@ -85,7 +87,7 @@ final class PeerSessionRtStreamTest extends TestCase
 
     private ScriptedPeerNetwork $network;
 
-    /** @var list<string> What b's sinks were handed, in order: an RT write as `rt <row>`, a DB fact as `db <row>` */
+    /** @var list<string> What b's sinks were handed, in order: RT writes, DB facts, unmarked HTTP replies */
     private array $applied = [];
 
     /** @var array<string, array<string, mixed>> Row of each RT write b's sink was handed, by state id */
@@ -125,6 +127,11 @@ final class PeerSessionRtStreamTest extends TestCase
                 $this->applied[] = 'db ' . $signal->data->idString;
             });
             Hilos::$cluster->registerDbSyncSink($db);
+            $client = $this->createStub(ClientSignalSink::class);
+            $client->method('deliverHttpReply')->willReturnCallback(function (SignalDTO $signal): void {
+                $this->applied[] = 'http ' . $signal->signalName->getName();
+            });
+            Hilos::$cluster->registerClientSignalSink($client);
             PeerSourceInterestFrames::publish($this->network->server('b'), [self::COLLECTION], []);
         });
     }
@@ -231,21 +238,21 @@ final class PeerSessionRtStreamTest extends TestCase
         $first->hold($lost);
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r1', ['step' => 1]);
         $this->write($stream, HilosSessionRotation::RT_COLLECTION, 'r2', ['step' => 2]);
-        $this->send($this->fact('independent'));
+        $this->send($this->independentControl('independent'));
         $this->send(new PeerRequestOutcomeDTO(1, DeliveryOutcome::Done, reply: PeerAgentStatusDTO::started(self::AGENT_TYPE, self::AGENT_INDEX, 3)));
         $this->network->run();
         $first->cut();
         $this->network->run();
-        self::assertSame($lost === 'a' ? [] : ['rt r1', 'db independent', 'rt r2'], $this->applied);
+        self::assertSame($lost === 'a' ? [] : ['rt r1', 'http independent', 'rt r2'], $this->applied);
 
         $second = $this->network->link('a', 'b');
         $this->network->run();
 
-        self::assertSame(['rt r1', 'db independent', 'rt r2'], $this->applied);
+        self::assertSame(['rt r1', 'http independent', 'rt r2'], $this->applied);
         $ordered = [
-            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerDbSyncDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE,
+            PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerHttpReplyDTO::MESSAGE_TYPE, PeerRequestOutcomeDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE,
         ];
-        $control = static fn (PeerDTO $frame): bool => $frame instanceof PeerDbSyncDTO || $frame instanceof PeerRequestOutcomeDTO;
+        $control = static fn (PeerDTO $frame): bool => $frame instanceof PeerHttpReplyDTO || $frame instanceof PeerRequestOutcomeDTO;
         self::assertSame($lost === 'a' ? [] : $ordered, $this->order($first, $control));
         self::assertSame(
             $lost === 'a' ? $ordered : [PeerRtSyncStreamDTO::MESSAGE_TYPE, PeerRtSyncStreamDTO::MESSAGE_TYPE],
@@ -424,7 +431,8 @@ final class PeerSessionRtStreamTest extends TestCase
         $pipe->cut();
         $this->network->run();
         // One frame fills the resend window and one more the room for frames waiting behind it.
-        $full = $this->fact('full', str_repeat('x', PeerSession::RESEND_LIMIT_BYTES - strlen($this->fact('full', '')->toJson())));
+        $padding = PeerSession::RESEND_LIMIT_BYTES - strlen($this->packForSession($this->fact('full', ''), $held));
+        $full = $this->fact('full', str_repeat('x', $padding));
         $this->send($full);
         $this->send($full);
         unset($full);
@@ -787,7 +795,8 @@ final class PeerSessionRtStreamTest extends TestCase
     {
         $pipe = $this->network->link('a', 'b');
         $this->network->run();
-        $session = $this->session('a', 'b')->session;
+        $held = $this->session('a', 'b');
+        $session = $held->session;
         $pipe->hold('b');
         $server = $this->network->server('a');
         $send = function (string $name, bool $confirmed) use ($server): void {
@@ -802,7 +811,7 @@ final class PeerSessionRtStreamTest extends TestCase
         $this->network->run();
         $first = $session->writtenThrough();
         self::assertFalse($session->hasReceipt($first));
-        $size = PeerSession::RESEND_LIMIT_BYTES - strlen($this->fact('unrelated', '')->toJson()) - 2048;
+        $size = PeerSession::RESEND_LIMIT_BYTES - strlen($this->packForSession($this->fact('unrelated', ''), $held)) - 2048;
         $this->send($this->fact('unrelated', str_repeat('x', $size)));
         $send('U2', false);
         $send('C3', true);
@@ -959,7 +968,7 @@ final class PeerSessionRtStreamTest extends TestCase
 
         $this->write($sender->rtSyncStream(), self::COLLECTION, 'preceding', ['step' => 1]);
         $this->send(new PeerRtReplicaOfferDTO('a', self::COLLECTION, ['offered' => ['id' => 'offered']]));
-        $this->send($this->fact('independent'));
+        $this->send($this->independentControl('independent'));
         $this->network->run();
 
         $offerLine = $this->frameLine($pipe, PeerRtReplicaOfferDTO::MESSAGE_TYPE);
@@ -967,7 +976,7 @@ final class PeerSessionRtStreamTest extends TestCase
         self::assertSame(1, $offer[PeerSessionWire::FIELD_AFTER]);
         self::assertSame(0, $reader->rtSyncStream()->incomingCompletedThrough());
         self::assertTrue($sender->session->hasReceipt($offer[PeerSessionWire::FIELD_SEQUENCE]));
-        self::assertSame(['db independent'], $this->applied);
+        self::assertSame(['http independent'], $this->applied);
 
         $pipe->cut();
         $this->network->run();
@@ -984,7 +993,7 @@ final class PeerSessionRtStreamTest extends TestCase
             // Replaying the same numbered line models a writer that had yet to see its receipt.
             $replacement->dialerEnd()->write($offerLine . "\n");
             $this->network->run();
-            self::assertSame(['db independent'], $this->applied);
+            self::assertSame(['http independent'], $this->applied);
         }
         $this->network->within('b', static function () use ($reader): void {
             while ($reader->rtSyncStream()->pump(new RtWorkBudget())) {
@@ -992,7 +1001,21 @@ final class PeerSessionRtStreamTest extends TestCase
         });
         $this->network->run();
         self::assertSame(1, $reader->rtSyncStream()->incomingCompletedThrough());
-        self::assertSame($restart ? ['db independent', 'rt preceding'] : ['db independent', 'rt preceding', 'offer'], $this->applied);
+        self::assertSame($restart ? ['http independent', 'rt preceding'] : ['http independent', 'rt preceding', 'offer'], $this->applied);
+    }
+
+    /**
+     * @param string $id Correlation name identifying the unmarked control delivery
+     * @return PeerHttpReplyDTO Reliable control frame that carries no after-write mark
+     */
+    private function independentControl(string $id): PeerHttpReplyDTO
+    {
+        return new PeerHttpReplyDTO('a', 'b', new SignalDTO(
+            new SignalSource(SignalSource::DAEMON),
+            new SignalType(SignalTypeConstants::HTTP_REPLY),
+            new SignalName($id),
+            new SignalData(),
+        ));
     }
 
     /**

@@ -1866,7 +1866,7 @@ The ordinary session ACK covers the numbered position.
 | `peer_topic_snapshot` and `peer_topic_change` for `source_interest` | a new session starts with the whole picture. Consecutive versions replace `rtCollections` and `dbCollections` together. A gap makes the copy stale and withdraws its filter | `state` — what a node reads | `control` | no | topic order | today |
 | `peer_source_interest_answered` | `nodeId` with `version` and `refusedCollections`, or `nodeId` with `repairId` and `refused`, reports the exact session's disposition after its snapshots | `state` — what a node reads | `control` | yes | — | today |
 | **DB** | | | | | | |
-| `peer_db_sync` | session delivery. Copies are re-read after the first handshake that completes the session's hand-overs. A matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | no | — | today |
+| `peer_db_sync` | session delivery. Copies are re-read after the first handshake that completes the session's hand-overs. A matching live session retains the fact across a cut. A keyed fact skips a peer whose interest was cleared | `reliable` | `control` | yes | — | today |
 | `peer_db_rehydrate` | the barrier is incomplete after its 30 s, the node stays fully frozen, and a person decides | `request`, with a deadline of its own | `control` | no | — | today |
 | `peer_db_rehydrated` | as `peer_db_rehydrate` | `request`, with a deadline of its own | `control` | no | — | today |
 | **Freeze** | | | | | | |
@@ -1958,8 +1958,10 @@ Why a row stands as it does, where the row itself does not say:
   control stream's `seq` and `ack`**: each is an ordered stream with its own
   positions. The RT stream's position is the revision an operation was taken
   under; the upload family carries `uploadSeq` and `uploadAck`.
-- **`peer_db_sync` is `reliable`, not a topic**: the base of a cached row is
-  the database, and a node that may have missed a change reads the row again.
+- **`peer_db_sync` is `reliable`, not a topic, and carries `after`**: the base
+  of a cached row is the database, and a node that may have missed a change
+  reads the row again; the mark keeps a DB change behind the preceding RT
+  writes so a reader reacting to the DB row does not observe stale RT state.
 - **`peer_db_rehydrate` with `peer_db_rehydrated`** is the remaining exchange
   with its own request mechanism;
   [Gaps No Leaf Closes Yet](#gaps-no-leaf-closes-yet) lists it.

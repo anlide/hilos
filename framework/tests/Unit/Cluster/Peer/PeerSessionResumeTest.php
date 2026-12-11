@@ -222,9 +222,10 @@ final class PeerSessionResumeTest extends TestCase
     {
         $pipe = $this->network->link('a', 'b', PeerSession::RESEND_LIMIT_BYTES * 2);
         $this->network->run();
-        $sender = $this->session('a', 'b')->session;
+        $held = $this->session('a', 'b');
+        $sender = $held->session;
         $first = $sender->writtenThrough() + 1;
-        $writer = $this->session('a', 'b')->link();
+        $writer = $held->link();
         $pipe->hold('a');
         $expected = [];
         $releaseBytes = $this->socketBufferLimit() * 2;
@@ -232,7 +233,8 @@ final class PeerSessionResumeTest extends TestCase
             $id = (string)count($expected);
             $expected[] = $id;
             $size = min($id === '0' ? $releaseBytes : self::WINDOW_PART_BYTES, $remaining);
-            $this->send($this->fact($id, str_repeat('x', $size - strlen($this->fact($id, '')->toJson()))));
+            $padding = $size - strlen($this->packForSession($this->fact($id, ''), $held));
+            $this->send($this->fact($id, str_repeat('x', $padding)));
             for ($part = 0; $part <= intdiv($size, $this->socketBufferLimit()); ++$part) {
                 $writer->write();
             }
@@ -245,7 +247,8 @@ final class PeerSessionResumeTest extends TestCase
             $id = (string)count($expected);
             $expected[] = $id;
             $size = min($waitingFrameBytes, $remaining);
-            $this->send($this->fact($id, str_repeat('y', $size - strlen($this->fact($id, '')->toJson()))));
+            $padding = $size - strlen($this->packForSession($this->fact($id, ''), $held));
+            $this->send($this->fact($id, str_repeat('y', $padding)));
         }
         self::assertSame($lastInWindow, $sender->writtenThrough());
         self::assertSame($first - 1, $sender->counters()->acknowledged);
@@ -280,7 +283,7 @@ final class PeerSessionResumeTest extends TestCase
         $expected = [];
         for ($i = 0; $i < $frames; ++$i) {
             $expected[] = (string)$i;
-            $padding = $size - strlen($this->fact((string)$i, '')->toJson());
+            $padding = $size - strlen($this->packForSession($this->fact((string)$i, ''), $sender));
             $this->send($this->fact((string)$i, str_repeat('x', $padding)));
             if (($i + 1) % $this->sessionFrameBudget() === 0) {
                 $sender->link()->write();
@@ -413,7 +416,7 @@ final class PeerSessionResumeTest extends TestCase
         $expected = [];
         foreach (array_slice($ids, $portion * 2) as $id) {
             $expected[] = PeerSessionWire::line(PeerSessionEnvelope::numbered(
-                $prefix + $id, $held->session->receivedThrough(), $this->fact((string)$id)->toJson(),
+                $prefix + $id, $held->session->receivedThrough(), $this->packForSession($this->fact((string)$id), $held),
             ));
         }
         self::assertSame($expected, $latest->deliveredFrames('a'));
@@ -537,9 +540,10 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame(5, $granted->bytes);
 
         $oldA = $this->session('a', 'b')->link();
-        $oldB = $this->session('b', 'a')->link();
+        $heldB = $this->session('b', 'a');
+        $oldB = $heldB->link();
         $before = count($old->deliveredFrames('b'));
-        $session = $this->session('b', 'a')->session;
+        $session = $heldB->session;
         $first = $session->writtenThrough() + 1;
         $ack = $session->receivedThrough();
         $prefix = $this->queuePartialPrefix('b', 'a');
@@ -562,11 +566,12 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->run();
         self::assertTrue($old->isCut());
         self::assertSame([], array_slice($old->deliveredFrames('b'), $before));
+        $missingPayload = $this->packForSession($this->fact('b-missing', origin: 'b'), $heldB);
         self::assertSame([
             (new PeerSessionAckDTO($ack))->toJson(),
-            PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $prefix->toJson())),
+            PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $this->packForSession($prefix, $heldB))),
             (new PeerProtectedModeNodeReportDTO(null, null, null, null, null))->toJson(),
-            PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 1, $ack, $this->fact('b-missing', origin: 'b')->toJson())),
+            PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 1, $ack, $missingPayload)),
         ], array_slice($new->deliveredFrames('b'), 1, 4));
         $uploads = array_map(static fn (string $line): array => json_decode($line, true, flags: JSON_THROW_ON_ERROR),
             array_slice($new->deliveredFrames('b'), 5));
@@ -614,7 +619,7 @@ final class PeerSessionResumeTest extends TestCase
         self::assertSame([], $this->network->membership('a')->left);
         self::assertSame(['large'], $this->delivered);
         self::assertSame([
-            PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $fact->toJson())),
+            PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $this->packForSession($fact, $held))),
             PeerSessionWire::line(PeerSessionEnvelope::numbered($first + 1, $ack, $resync->toJson())),
         ], array_slice($pipe->deliveredFrames('a'), $offset, 2));
         self::assertSame($first + 1, $held->session->counters()->acknowledged);
@@ -676,7 +681,7 @@ final class PeerSessionResumeTest extends TestCase
         $prefix = $sender->session->writtenThrough();
         $size = PeerSession::RESEND_LIMIT_BYTES;
         $socketLimit = $this->socketBufferLimit();
-        $padding = $size - strlen($this->fact('full', '')->toJson());
+        $padding = $size - strlen($this->packForSession($this->fact('full', ''), $sender));
         $this->send($this->fact('full', str_repeat('x', $padding)));
         $first->cut();
         $this->network->run();
@@ -694,7 +699,7 @@ final class PeerSessionResumeTest extends TestCase
         $writer->write();
         self::assertSame($welcome . "\n", $pipe->dialerEnd()->read($socketLimit + 1));
         $template = PeerSessionWire::line(PeerSessionEnvelope::numbered(
-            $prefix + 1, $sender->session->receivedThrough(), $this->fact('full', '@')->toJson(),
+            $prefix + 1, $sender->session->receivedThrough(), $this->packForSession($this->fact('full', '@'), $sender),
         ));
         [$head, $tail] = explode('@', $template);
         $remaining = strlen($head) + $padding + strlen($tail) + 1;
@@ -988,7 +993,7 @@ final class PeerSessionResumeTest extends TestCase
         for ($i = 1; $i <= $this->sessionFrameBudget() * 2; ++$i) {
             $frame = $this->fact("retained-{$i}");
             $frames[] = $frame;
-            $expected[] = PeerSessionWire::line(PeerSessionEnvelope::numbered($last + $i, $ack, $frame->toJson()));
+            $expected[] = PeerSessionWire::line(PeerSessionEnvelope::numbered($last + $i, $ack, $this->packForSession($frame, $node)));
         }
         $this->sendSpan($node, $frames);
         $loop = new EventLoop();
@@ -1176,7 +1181,7 @@ final class PeerSessionResumeTest extends TestCase
                 }
             }
             $expected[$node] = [
-                PeerSessionWire::line(PeerSessionEnvelope::numbered($seq + 1, $ack, $fact->toJson())),
+                PeerSessionWire::line(PeerSessionEnvelope::numbered($seq + 1, $ack, $this->packForSession($fact, $held))),
                 PeerSessionWire::line(PeerSessionEnvelope::numbered($seq + 2, $ack, $resync->toJson())),
             ];
             $pings[$node] = $ping->toJson();
@@ -1515,7 +1520,9 @@ final class PeerSessionResumeTest extends TestCase
         $cursor = $this->network->server('a')->sessionClaimFor('b')->receivedThrough;
         $next = $this->network->server('b')->sessionClaimFor('a')->receivedThrough + 1;
         $offset = count($first->deliveredFrames('a'));
+        $held = $this->session('a', 'b');
         $fact = $this->fact('wire');
+        $packedFact = $this->packForSession($fact, $held);
         $probe = new PeerClockProbeDTO('sample');
         $stream = new PeerRtSyncStreamDTO(RtSyncStreamFrame::ack(str_repeat('a', 32), 1, 0, RtSyncStreamStatus::Applied));
         $this->send($fact);
@@ -1524,7 +1531,7 @@ final class PeerSessionResumeTest extends TestCase
         $this->network->run();
         self::assertSame([
             $probe->toJson(),
-            '{"seq":' . $next . ',"ack":' . $cursor . ',' . substr($fact->toJson(), 1),
+            '{"seq":' . $next . ',"ack":' . $cursor . ',' . substr($packedFact, 1),
             $stream->toJson(),
         ], array_slice($first->deliveredFrames('a'), $offset));
 
@@ -2422,7 +2429,8 @@ final class PeerSessionResumeTest extends TestCase
         $held = $this->session('a', 'b');
         $size = PeerSession::RESEND_LIMIT_BYTES;
         foreach (['first', 'second'] as $name) {
-            $this->send($this->fact($name, str_repeat('x', $size - strlen($this->fact($name, '')->toJson()))));
+            $padding = $size - strlen($this->packForSession($this->fact($name, ''), $held));
+            $this->send($this->fact($name, str_repeat('x', $padding)));
         }
         $server = $this->network->server('a');
         $server->setRtSyncStreamWake(static function (): void {});
@@ -2464,7 +2472,7 @@ final class PeerSessionResumeTest extends TestCase
             $ack = $held->session->receivedThrough();
             $offset = count($pipe->deliveredFrames('a'));
             $oversized = $this->fact('env-oversized', str_repeat('x', $limit * 2 + 1024));
-            $expectedLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $oversized->toJson()));
+            $expectedLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($first, $ack, $this->packForSession($oversized, $held)));
             $this->send($oversized);
 
             $remaining = strlen($expectedLine) + 1;
@@ -2495,8 +2503,8 @@ final class PeerSessionResumeTest extends TestCase
             $small = $this->fact('env-span-small', 'ok');
             $spanLarge = $this->fact('env-span-large', str_repeat('y', $limit + 1024));
             $resync = new PeerTopicResyncDTO(PeerTopicName::PlacementView);
-            $smallLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst, $spanAck, $small->toJson()));
-            $spanLargeLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst + 1, $spanAck, $spanLarge->toJson()));
+            $smallLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst, $spanAck, $this->packForSession($small, $held)));
+            $spanLargeLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst + 1, $spanAck, $this->packForSession($spanLarge, $held)));
             $resyncLine = PeerSessionWire::line(PeerSessionEnvelope::numbered($spanFirst + 2, $spanAck, $resync->toJson()));
             $this->sendSpan($held, [$small, $spanLarge, $resync]);
 

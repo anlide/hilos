@@ -388,7 +388,7 @@ final class PeerSessionWaitTest extends TestCase
         if ($packed) {
             $blocks = new PeerPayloadBlocks();
             foreach ($frames as $frame) {
-                $blocks->append($frame->toJson(), $frame->getType());
+                $blocks->append($this->packForSession($frame, $held), $frame->getType());
             }
             self::assertSame(PeerSendAdmission::Accepted, $held->session->sendSpan($blocks->freeze()));
         } else {
@@ -426,7 +426,8 @@ final class PeerSessionWaitTest extends TestCase
         $pipe->cut();
         $this->network->run();
         $before = $held->session->counters()->sent;
-        $full = $this->fact('full', str_repeat('x', PeerSession::RESEND_LIMIT_BYTES - strlen($this->fact('full', '')->toJson())));
+        $empty = $this->fact('full', '');
+        $full = $this->fact('full', str_repeat('x', PeerSession::RESEND_LIMIT_BYTES - strlen($this->packForSession($empty, $held))));
         self::assertTrue($server->sendToNode('b', $full));
         self::assertTrue($server->sendToNode('b', $full));
         unset($full);
@@ -453,7 +454,7 @@ final class PeerSessionWaitTest extends TestCase
             $span = PeerPayloadSpan::single($resync->toJson(), $resync->getType());
             if ($pastBoundary) {
                 $fact = $this->fact('overflow');
-                $span = PeerPayloadSpan::join(PeerPayloadSpan::single($fact->toJson(), $fact->getType()), $span);
+                $span = PeerPayloadSpan::join(PeerPayloadSpan::single($this->packForSession($fact, $held), $fact->getType()), $span);
             }
             self::assertSame($pastBoundary ? PeerSendAdmission::Refused : PeerSendAdmission::RetainedOnOverflow,
                 $held->session->sendSpan($span));
@@ -492,8 +493,9 @@ final class PeerSessionWaitTest extends TestCase
             }
 
             $before = $held->session->counters()->sent;
-            $full = $this->fact('env-full', str_repeat('x', $window - strlen($this->fact('env-full', '')->toJson())));
-            self::assertSame($window, strlen($full->toJson()));
+            $empty = $this->fact('env-full', '');
+            $full = $this->fact('env-full', str_repeat('x', $window - strlen($this->packForSession($empty, $held))));
+            self::assertSame($window, strlen($this->packForSession($full, $held)));
             self::assertTrue($server->sendToNode('b', $full));
             self::assertSame(
                 [$window, 0],
@@ -605,7 +607,7 @@ final class PeerSessionWaitTest extends TestCase
             $frame = $i % 2 === 0 ? new PeerTopicResyncDTO(PeerTopicName::HostedAgents) : $this->fact((string)$i);
             $types[] = $frame->getType();
             if ($prepared) {
-                $blocks->append($frame->toJson(), $frame->getType());
+                $blocks->append($this->packForSession($frame, $old), $frame->getType());
             } else {
                 self::assertTrue($this->network->within('a', fn () => $server->sendToNode('b', $frame)));
             }

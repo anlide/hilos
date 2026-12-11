@@ -2044,7 +2044,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
      */
     private function fillRelayReturnWindow(PeerServer $relay, PeerLink $link, Socket $reader): void
     {
-        $session = $link->nodeSession()->session;
+        $nodeSession = $link->nodeSession();
+        $session = $nodeSession->session;
         if ($session->writtenThrough() > 0) {
             $session->receive(PeerSessionEnvelope::acknowledgement($session->writtenThrough()));
         }
@@ -2054,7 +2055,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         ));
         $parts = 128;
         $size = intdiv(PeerSession::RESEND_LIMIT_BYTES, $parts);
-        $frame = $fact(str_repeat('x', $size - strlen($fact('')->toJson())));
+        $empty = $fact('');
+        $packedEmpty = PeerSessionWire::packAfter($empty->toJson(), $empty->frameDelivery(), $nodeSession->outgoingRtRevision());
+        $frame = $fact(str_repeat('x', $size - strlen($packedEmpty)));
         $first = $session->nextPosition();
         for ($position = 0; $position < $parts; ++$position) {
             self::assertTrue($relay->sendToNode('socket', $frame));
