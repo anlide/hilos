@@ -368,6 +368,30 @@ lose a suppressed count whose summary has not yet been written. These counters
 are process-local diagnostics; no DB/RT journal, durable recovery or diagnostic
 signal is added.
 
+#### Finding a check in Logs
+
+If the selected external role has no key, the moderator returns
+`service_unavailable` before sending a request. The role stays external.
+In Logs Viewer, open the moderator's agent stream on the node that handled the
+check. Search by substring for `Moderation check failure` or
+`moderation_check_failure`. The configuration failure appears as
+`check_unavailable` at `prepare`, with the requested profile and the reason.
+See [reading a node log](logs.md#reading-and-following-one-file-through-its-owner-hil-757-hil-389).
+
+A provider error also results in `service_unavailable`. The failure record's
+stage and reason distinguish an error after dispatch from the missing-key
+refusal during profile resolution. A model reply that denies the content is a
+moderation verdict with a content reason.
+
+For a dispatched call, open Logs Viewer on the node that made the call and
+search by substring using the profile, provider or model. The node log has
+one line per actual call, including local calls and failed calls. It records
+the profile, provider, model, initiating person or absence of a person,
+outcome, and any available [input and output token counts](llm-routing.md#3-the-router-api--one-seam-above-clientfactory).
+A missing-key refusal has only the check failure diagnostic because it
+dispatched no call. The API key value is excluded from the call line
+(not in the code yet — HIL-2534).
+
 ## Models And Settings
 
 Use `hilos.moderation.text` (`ModerationLlmConstants::PROFILE_TEXT`) for `TEXT`
@@ -379,28 +403,47 @@ and `TEXT_WITH_FILES`, and `hilos.moderation.image` (`PROFILE_IMAGE`) for
 separate `IMAGE` check; callers request a rendered JPEG copy with `imageCopy`
 when they need that behavior.
 
-Both models are controlled by framework settings, with environment values as
-defaults and secrets kept in the environment. Each role has four keys of its
-own in
-[ModerationSettingsCatalog](../../../framework/backend/Moderation/ModerationSettingsCatalog.php):
+[ModerationSettingsCatalog](../../../framework/backend/Moderation/ModerationSettingsCatalog.php)
+declares four settings for each role. The text settings are
 `moderation.text.provider`, `moderation.text.model`, `moderation.text.url` and
-`moderation.text.timeout_sec`, and the same four under `moderation.image.*`.
+`moderation.text.timeout_sec`. The image role uses the same suffixes under
+`moderation.image.*`.
 Each defaults to its env value, `HILOS_MODERATION_TEXT_*` or
-`HILOS_MODERATION_IMAGE_*` (`PROVIDER`, `MODEL`, `URL`, `TIMEOUT_SEC`); with
-neither, a role runs `ModerationLlmConstants::DEFAULT_TEXT_MODEL` or
-`DEFAULT_IMAGE_MODEL` on the local provider. An empty URL keeps the address the
-environment resolved. A role switched to `external` takes `LLM_EXTERNAL_URL`
-and `LLM_EXTERNAL_API_KEY` from the environment, and without the key every
-check of that role ends `service_unavailable` until the setting is put right.
+`HILOS_MODERATION_IMAGE_*` (`PROVIDER`, `MODEL`, `URL`, `TIMEOUT_SEC`). The
+built-in defaults select `local` with `ModerationLlmConstants::DEFAULT_TEXT_MODEL`
+or `DEFAULT_IMAGE_MODEL`. See [profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override)
+for the address and credential rules.
 `moderation.check_timeout_sec` (default 90) is how long a whole check may wait.
-How the settings lie over the environment is the *Resolution* section of
-[llm-routing.md](llm-routing.md).
 
-Read effective rules and settings for the next check, not once at startup: a
-change takes effect without a restart. The moderator reads the rules and
-resolves the profile right before each check; a check already with the model
-finishes on the profile it started with, and the client is rebuilt only when
-the profile differs.
+For a keyless text setup, use `HILOS_MODERATION_TEXT_PROVIDER=local` (the
+default). In Settings, select `local` for `moderation.text.provider` and set
+`moderation.text.model` to an installed Ollama model. The image role resolves
+independently, so an external image profile without a key fails only image
+checks. To run both roles without an external key, also use
+`HILOS_MODERATION_IMAGE_PROVIDER=local` and set `moderation.image.provider`
+to `local` with an Ollama model that supports images. If the image env provider
+is `external` and the key is empty, the image check returns `service_unavailable`
+even with `local` saved in Settings. See [§2](llm-routing.md#2-resolution-env-defaults-settings-override).
+Moderation shows the configured model for a kind in **Checked by** even when
+its profile fails to resolve.
+
+The moderator reads the rules and resolves the profile before each check. A
+saved setting takes effect on the next check after synchronization without a
+restart. A check already with the model finishes on its original profile. The
+moderator rebuilds its client when the effective profile differs.
+
+For a mixed setup with named providers, keep text on Ollama and choose OpenAI
+for images in Settings. Enter the model name for each role as free text and
+choose a model with image support for the image role. If you choose the
+OpenAI-compatible service instead, enter that service's separate address in
+Settings. Named OpenAI and Claude use their provider addresses. Saving the
+image role changes its own **Checked by** model and leaves the text role's
+settings in place (not in the code yet — HIL-2538).
+
+Use [Integrations → Service keys](service-keys.md#model-provider-keys) to
+check the credential source for the selected external provider. The
+[stand model resident](../stand-services.md#the-external-model-resident)
+describes how to exercise these routes on a test stand.
 
 ## Switching It On
 

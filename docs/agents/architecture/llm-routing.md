@@ -7,10 +7,8 @@ runtime bot-agent abstraction, Ollama hardening, per-token external API). It is
 the ADR that replaces the single global provider switch with a named-profile
 routing model.
 
-**Status: design (spike output, HIL-256).** The contract below is decided; the
-engine that implements it is HIL-257. Where a name is given (`LlmProfile`,
-`LlmRouter`, `LLM_PROFILES`) it is the target name, not a claim the class
-already exists.
+HIL-256 defined the routing design and HIL-257 implemented the profile engine.
+Markers identify the leaves that will land the remaining routing behavior.
 
 ## Why this exists — historical motivation
 
@@ -91,80 +89,101 @@ attached pictures, profile photos and own-name checks use the framework's
 `hilos.moderation.text` and `hilos.moderation.image` profiles. The demo keeps
 its own profiles for bot replies and context analysis.
 
+Each moderation role can select a named provider from the catalog. That
+selection determines the protocol, endpoint and credential source
+(not in the code yet — HIL-332).
+
 ### 2. Resolution: env defaults, settings override
 
-A profile is resolved by merging two layers, most-specific-wins:
+`LlmRouter::resolve()` first resolves the catalog entry from env. Once the env
+base resolves successfully, the router applies the project's optional
+`LLM_PROFILE_OVERRIDE` source, then `FrameworkLlmProfileOverrideSource` for
+the two moderation roles. That source reads the
+[role settings](moderation.md#models-and-settings) afresh through
+`Hilos::$setting`. Profile resolution makes no request to a model.
 
-1. **Env catalog default.** `EnvCatalogStub` gains a `LLM_PROFILES` structure:
-   for each profile key, the default `{provider, url, model, timeout}` and which
-   apiKey env var it draws from. This keeps framework config declarative and
-   test-friendly (a test env pins profiles without a DB).
-2. **Settings override.** An admin settings row may override any field of a
-   profile at runtime, matching how the chat demo already pulls
-   `CHAT_*_PROVIDER` from settings today. Absent an override, the env default
-   stands.
+An unknown provider or an `external` profile with an empty key raises
+`LLMConfigurationException` in the env base or an override. If env selects
+`external` and the key is empty, resolution stops at the env base before the
+router reads any saved `local` setting.
 
-Resolution is pure and deterministic given (env, settings); it performs no I/O
-to the LLM. Credentials still come only from env/secret, never from a settings
-row written by a browser user — a settings override may switch *which* keyed
-credential a profile uses, but not inline a secret value.
+For `local`, the address comes from the role's `url` setting. An empty setting
+uses the role's `HILOS_MODERATION_*_URL`, then `LLM_LOCAL_URL`. For `external`,
+the address and key come from `LLM_EXTERNAL_URL` and `LLM_EXTERNAL_API_KEY`.
+The moderation role's model comes from its own setting or env default on
+either route.
+`LLM_EXTERNAL_CHAT_MODEL` supplies the external model for the built-in
+`default` profile only. See [Service keys](service-keys.md#model-provider-keys)
+for the credential sources an administrator sees.
 
-For framework moderation, both the text model and the image model have
-framework settings over env defaults. The env defaults are
-`HILOS_MODERATION_TEXT_*` and `HILOS_MODERATION_IMAGE_*` (`PROVIDER`, `MODEL`,
-`URL`, `TIMEOUT_SEC`; one model per role serves both providers). The settings are
-`moderation.text.*` and `moderation.image.*` (`provider`, `model`, `url`,
-`timeout_sec`) in `framework/backend/Moderation/ModerationSettingsCatalog.php`,
-each defaulting to its env value. `FrameworkLlmProfileOverrideSource` applies
-them in every `LlmRouter::resolve()`, whether or not the project sets
-`LLM_PROFILE_OVERRIDE`. A project's own source still runs first and keeps its
-keys (the chat demo's `chat.*`); for the built-in keys the framework source runs
-last and has the last word. Each resolve reads the settings afresh through
-`Hilos::$setting`, with no cache of its own, so the next resolve after a saved
-change returns the changed profile.
+Use `llm:ping` to list profile keys, or `llm:ping hilos.moderation.text` to
+inspect a role's resolved provider, URL and model. The command reports from the
+CLI process's environment and shows key presence and a fingerprint without
+printing the key. Add `--probe` to send a minimal chat request to the resolved
+endpoint. Plain resolution is sufficient for comparing configurations.
 
-Secrets remain in env: a role the settings switch to `external` takes
-`LLM_EXTERNAL_URL` and `LLM_EXTERNAL_API_KEY` from env, and without the key the
-resolve throws `LLMConfigurationException` instead of falling back to local. An
-empty `url` setting is no override: the role's own `HILOS_MODERATION_*_URL`
-stands, then `LLM_LOCAL_URL`, also for a role whose env resolved it as external
-and whose settings switched it to local.
+#### Upgrading an existing external role
 
-The moderator resolves its profile before each check, so a change takes effect
-without restarting it; a check already with the model finishes on the profile it
-started with.
+Before upgrading an installation that uses `external`, record the resolved
+provider, URL and model for each external moderation profile and the key
+source. Retain the saved role settings or role env defaults and the existing
+`LLM_EXTERNAL_*` values in their current roles. Keep the key value out of the
+record.
+
+After the named-provider upgrade, an existing `external` choice in settings
+or the role's env still reaches the same configured URL with the same role
+model and env credential, without asking the administrator to enter the key
+again (not in the code yet — HIL-332).
+
+To verify the upgrade end to end, compare the effective address, model and
+key source and confirm that a moderation check reaches the same destination
+through the [stand emulator](../stand-services.md#the-external-model-resident)
+(not in the code yet — HIL-2545).
 
 ### 3. The router API — one seam above `ClientFactory`
 
 A `Message` may carry pictures as `MessageImage` values alongside its text.
-Ollama's `/api/generate` receives their base64 data in `images`; an
-OpenAI-compatible chat request receives text and `image_url` parts in its
-message content. The profile selects a model with vision support when a caller
-sends pictures; the provider does not change that choice.
+Choose a model with image support whenever the caller sends pictures. Each
+protocol carries images in its own format.
 
-A single framework entry point replaces the three copied branches:
+- Ollama receives base64 image data in `images` on `/api/generate`.
+- The current `external` route sends OpenAI-compatible Chat Completions with
+  text and `image_url` content parts. The client appends `/chat/completions`
+  to the configured base path and uses `/v1` when the URL has no path.
+- Named OpenAI uses the OpenAI address and its own key. A separately named
+  OpenAI-compatible service uses its configured base URL and its own key.
+  Both use Chat Completions for text and images
+  (not in the code yet — HIL-2532).
+- Named Claude uses the Claude address with the Messages protocol for text and
+  images (not in the code yet — HIL-2533).
 
-```php
-interface LlmRouter {
-    /** Resolve a profile key to an immutable, fully-configured profile. */
-    public function resolve(string $profileKey): LlmProfile;
+The common result for Ollama and OpenAI-compatible calls carries reply text
+and separate input and output token counts. A reported zero is a count.
+If the provider omits either count, that count is unavailable
+(not in the code yet — HIL-2531). Claude Messages supplies the same result
+using the counts available in its response (not in the code yet — HIL-2533).
 
-    /** Build (or reuse) an async chat client for a resolved profile. */
-    public function chatClientFor(string $profileKey): AsyncChatLLMInterface;
-}
-```
+Use these methods on the framework's `LlmRouter` class.
 
-- Agents call `chatClientFor('chat.bot')` in their constructor instead of
-  hand-rolling `createChatClient()` vs `createChatClientWithConfig()`.
-- `ClientFactory` stays the low-level constructor of a provider from an explicit
-  `{provider, url, model, apiKey, timeout}` tuple; the router is the policy layer
-  that decides that tuple from a key. `LLM_CHAT_PROVIDER`/`LLM_IMAGE_PROVIDER`
-  become the resolved default of a built-in profile, not a global branch read
-  from three call sites.
-- One client instance per profile per owner (the current one-provider-per-agent
-  reality): a single in-flight request per client is unchanged by this ADR.
-  Concurrency across roles comes from distinct profiles, exactly as the chat
-  demo runs three agents today.
+- `public function resolve(string $profileKey): LlmProfile` returns the
+  immutable profile resolved by [§2](#2-resolution-env-defaults-settings-override).
+- `public function chatClientFor(string $profileKey): AsyncChatLLMInterface`
+  resolves the key and passes the resulting profile to
+  `ClientFactory::createChatClientForProfile()` to build the configured client.
+
+In the built-in catalog, `LLM_CHAT_PROVIDER` selects the env provider for
+`default`. `HILOS_MODERATION_TEXT_PROVIDER` selects it for
+`hilos.moderation.text`, and `HILOS_MODERATION_IMAGE_PROVIDER` selects it for
+`hilos.moderation.image`.
+
+The consumer manages its client instances and handles their requests. Text
+and image moderation use independent provider and model settings. The
+[shared moderator](moderation.md#one-door-and-one-moderator) processes one
+active attempt at a time. For each check, it resolves the effective profile
+and reuses the current client if it was built for that profile. When the
+profile changes, the moderator builds a replacement. A `TEXT` check configured
+for Ollama waits in the shared queue while a slow external `IMAGE` attempt is
+active.
 
 `createChatClientWithConfig()`'s implicit apiKey-means-external rule is retired;
 the router selects provider from the profile's explicit `provider` field.
@@ -197,21 +216,22 @@ door. The test stand points both framework moderation profiles,
 through `HILOS_MODERATION_TEXT_URL` and `HILOS_MODERATION_IMAGE_URL` (see
 [stand-services.md](../stand-services.md)).
 
-What carries the stand's address there is the resolution rule above taken
-literally — "absent an override, the env default stands": an EMPTY URL setting is
-an absent override, so the local address the env profile resolved stands, then
-`LLM_LOCAL_URL` (`demo/chat/backend/Environment/ChatLlmProfileOverrideSource.php`).
-A profile env resolved as external lends no address to the bot role if its
-settings switch it to local; the bot then falls back to `LLM_LOCAL_URL`.
+`FrameworkLlmProfileOverrideSource` applies the local URL rule in
+[§2](#2-resolution-env-defaults-settings-override) to both roles, so the stand's
+env addresses apply when the role's URL setting is empty.
+
+The project bot uses `ChatLlmProfileOverrideSource`. If the bot's env base
+resolves as `external` and Settings switches it to `local` with an empty URL,
+the bot uses `LLM_LOCAL_URL`.
 
 ## Non-goals of this ADR
 
 - **Token streaming.** Both providers hardcode `stream=false`; streaming is a
   separate concern and not introduced by profiles.
-- **Multiplexed in-flight requests per client.** One in-flight request per
-  client stands; concurrency is per-profile.
-- **Cost/usage accounting.** Per-token external cost tracking is HIL-260 and
-  builds on the resolved `EXTERNAL` profile, not defined here.
+- **Multiplexed in-flight requests per client.** Each client handles one
+  in-flight request at a time.
+- **Cost/usage accounting.** Prices, budgets and durable usage reporting
+  belong to AI Usage and Billing (HIL-260).
 - **Placement implementation.** Reserved (§4), delivered with daemon-cluster.
 
 ## Phase-1 leaves this gates
@@ -219,4 +239,4 @@ settings switch it to local; the bot then falls back to `LLM_LOCAL_URL`.
 - **HIL-257** — the `LlmRouter` + profile resolution engine (this contract).
 - **HIL-258** — runtime bot-agent abstraction consuming `chatClientFor()`.
 - **HIL-259** — Ollama local engine hardening behind the `LOCAL` provider.
-- **HIL-260** — per-token external API + cost/usage on the `EXTERNAL` provider.
+- **HIL-260** — cost and usage accounting.

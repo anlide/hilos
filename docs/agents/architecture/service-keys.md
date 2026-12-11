@@ -69,9 +69,19 @@ or an env catalog constant, and `null` leaves the row without an env source.
 `OAUTH_<P>_CLIENT_SECRET` is an example of a demo's naming convention. The
 catalog lists the credential once under its provider.
 
-Per-provider keys for the outside model belong to HIL-2332. The connector
-registry owns connector keys under HIL-203. Billing declares its payment
-keys when that section is built.
+Today the framework catalog declares `LLM_EXTERNAL_API_KEY` as the env-only
+**Outside model API key** row. Supply that env variable for the current
+`external` route and select the role's provider and model in Settings. See
+[profile resolution](llm-routing.md#2-resolution-env-defaults-settings-override).
+
+Integrations shows one Service keys row each for OpenAI, the OpenAI-compatible
+service and Claude. Each row represents at most one effective key and reports
+its source and availability using the existing node coverage rules. The
+compatible service's row also represents the legacy env key
+(not in the code yet — HIL-2535).
+
+The connector registry owns connector keys under HIL-203. Billing declares
+its payment keys when that section is built.
 
 ## The Value Never Reaches A Browser
 
@@ -216,6 +226,37 @@ reason for that source.
 In [admin view mode](admin-view-mode.md), the viewer can read reset details.
 The set, replace and reset controls are disabled and the server refuses
 those writes.
+
+### Model Provider Keys
+
+Choose the [provider and model in Settings](moderation.md#models-and-settings).
+For the OpenAI image role in that example, find the OpenAI row in
+**Integrations → Service keys**.
+Use the [shared Set or Replace dialog](#a-settable-key) to enter the key for
+that provider. When the source is **Set here**, open the shared reset dialog
+to see **Current** and **After reset**. Before confirmation, the preview shows
+**From env** if reset will restore the env key or **Not set** if the provider
+will have no key. The preview also shows whether the affected moderation role
+can still run checks after reset. Set, Replace and Reset affect only the
+selected provider's key
+(not in the code yet — HIL-2537).
+
+The key owner's private storage supplies **Set here** over **From env**.
+If neither source supplies a key, the row shows **Not set** and a role that
+selects that provider [fails before dispatch](moderation.md#finding-a-check-in-logs).
+The browser and diagnostics omit the value. The stored key follows the
+[settable-key storage rules](#the-value-never-reaches-a-browser), including
+`NULLIFY` on anonymized restore (not in the code yet — HIL-2536).
+
+After normal synchronization, the next moderation check uses the updated
+effective key without restarting the moderator. A call already sent keeps its
+original profile and key. To verify rotation or either reset outcome on a
+cluster, change the key on one node and start the next moderation check on
+another after synchronization (not in the code yet — HIL-2542).
+
+For an existing `external` role, keep its configured env key during the
+[upgrade](llm-routing.md#upgrading-an-existing-external-role). The existing env
+credential remains in use without re-entry (not in the code yet — HIL-332).
 
 ## A Section That Uses A Key
 

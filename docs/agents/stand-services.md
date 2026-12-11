@@ -21,8 +21,8 @@ Polls sets both roles to the same `/model` resident on its test stand.
 Concert-tickets wires both roles to this resident on its cluster browser stand;
 the gateway and browser runner are provided by that stand's `e2e` profile.
 This reuses `/model`; it does not introduce a moderator stub or a new container.
-The external-provider emulator is separate HIL-263 work, not a resident this
-moderation change supplies or claims already exists.
+See [the external model resident](#the-external-model-resident) for the planned
+OpenAI-compatible and Claude Messages entrances.
 
 ## Why a Stand Emulates Rather Than Stubs
 
@@ -187,6 +187,9 @@ any delayed response and exposes neither prompt nor bytes. The key identifies a
 test and grants no access. `POST /model/test/forget` with `{key}` idempotently
 removes only that test's observations, unspent answers and model-route behaviors
 through the existing Store lock; it leaves other keys and other routes intact.
+Use [ModelRoutes](../../framework/docker/stand-gateway/src/ModelRoutes.php) as
+the example for dictating a reply, observing a provider request and cleaning
+up by test key.
 
 The halves differ in whom they trust. The provider half checks what the real
 service checks — the Telegram gateway refuses a call without a bearer token,
@@ -235,9 +238,9 @@ result; or the browser.
    are this kind. The local model has moved in (HIL-925): prefix `model`, the
    completion protocol (`POST /model/api/generate`, answered in Ollama's
    envelope, of which the product reads only `response`), and the answer is
-   dictated by the spec (`POST /model/test/answer`). The external one speaks a
-   different protocol in the same role, and would move in as a second set of
-   routes of the same resident; it has no leaf.
+   dictated by the spec (`POST /model/test/answer`). See
+   [the external model resident](#the-external-model-resident) for the next
+   interlocutor.
 3. **A redirect through the browser.** The participant is not the daemon but the
    browser: it leaves for the emulator's page and comes back on the callback
    with a code, and the daemon then exchanges that code for a token over HTTP.
@@ -267,6 +270,29 @@ into one file loses the distinction the kind is built on.
 Name the kind before designing the resident. A leaf that copies the message
 channel's formula for OAuth designs a letter that never exists — exactly the
 mistake this page is written to prevent.
+
+### The External Model Resident
+
+The external model resident supports OpenAI-compatible Chat Completions and
+Claude Messages. Use the [profile's protocol and address](architecture/llm-routing.md#3-the-router-api--one-seam-above-clientfactory)
+to send a real request to the corresponding stand entrance. The stand lets
+the scenario distinguish OpenAI from a separately configured compatible
+service even though both use Chat Completions
+(not in the code yet — HIL-263).
+
+Give each scenario its own correlation key. Dictate a reply and its input and
+output token counts, or arrange a provider error. Trigger a text or image call
+through the product and read the scoped request observations. Check which
+entrance and destination received it, which model was requested and whether
+the expected text or image arrived. Observations identify the test credential
+by an identifier and omit its value. Use the same scoped observations to
+check whether a [moderation refusal](architecture/moderation.md#finding-a-check-in-logs)
+sent a model request (not in the code yet — HIL-263).
+
+Clean up the scenario's observations, unused answers and behaviors by its
+correlation key, following the [local model's route split](#the-halves-of-a-residents-routes).
+Cleanup is scoped to the scenario so parallel scenarios retain their own
+state (not in the code yet — HIL-263).
 
 ## What a Resident Catches Is Read as Mail
 
@@ -712,7 +738,7 @@ The eight directions, and where each stands. This table is also the epic's map:
 | OAuth — `framework/backend/Auth/OAuth/HttpOAuthProvider.php` | the emulator, `/oauth/<profile>`; the three demos sign in through it | — | closed (HIL-923, HIL-924) |
 | Code delivery — `framework/backend/Auth/Verification/LogVerificationDeliverer.php` | writes the code to the log, sunset | delivery through the stand | no leaf yet; leaves with whatever touches it |
 | Local model — `framework/backend/LLM/Local/Chat/AsyncOllamaChatProvider.php` | the stand gateway, `/model`; chat moderation asks it | — | closed (HIL-925 the channel, HIL-927 moderation) |
-| External model — `framework/backend/LLM/External/Chat/AsyncOpenAIChatProvider.php` | nothing | an emulated model | no leaf yet |
+| External model | — | [OpenAI-compatible and Claude Messages emulation](#the-external-model-resident) | (not in the code yet — HIL-263) |
 | Web Push — `framework/backend/Push/WebPushRequestFactory.php`, `Push/Delivery/PushEndpointSend.php` | nothing | does not settle by address substitution | a separate interview of HIL-918, [below](#what-the-house-cannot-house-yet) |
 
 An emulator proves the route, not the provider behind it; what only a real
