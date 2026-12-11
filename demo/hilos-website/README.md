@@ -3,43 +3,91 @@
 **Complexity: 1/5**
 
 The official Hilos site at hilos-dev.org, itself an application on Hilos: what
-Hilos is, the WAWTech video and the catalog of the demos.
+Hilos is, how the AI factory that builds it works, the demos, the video and the
+history.
 
 ## What is this?
 
-### Today
+A Vue site on Hilos. What is not built yet ends with the mark
+`(not built yet: HIL-…)`, naming the task that builds it: closing a list item,
+the mark covers the whole item; in the table of pages, the whole row; inside an
+item, its own sentence. Paths are relative to this directory, except those that
+start with `framework/`, `docs/` or `demo/` — these are from the repository
+root.
 
-A Vue site on Hilos:
+### Pages
 
-- **Home** at `/` explains Hilos and shows the WAWTech walkthrough video.
-  The browser tab and phone home-screen tile show the Hilos logo; the header
-  shows the logo and name (on a narrow screen, only the logo); catalog entries
-  show demo signs; and link previews of the home page carry the logo image.
-  There is no sign-in button. Static brand assets come from
-  `docs/demo-brand/README.md` (see "Installed copies").
-- **History** at `/history` tells the story of Hilos, from the first task
-  sheet of 2009 to v2. The home page links to it from the line under its
-  heading. The text lives in `frontend/src/views/History/History.vue`.
-- **Demo catalog**: two groups — working demos (Chat and E-commerce shop),
-  followed by ten application starters. Each entry carries its demo sign,
-  a description, its frontend, a source link and, where available, an "Open
-  demo" link. Entries without a public address say so. The markup lives in
-  `frontend/src/views/Main/DemoCatalog.vue`; edit it and rebuild to change
-  the catalog.
+| Address | Heading | What the page shows | Its text lives in |
+|---|---|---|---|
+| `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom (not built yet: HIL-2519) | `frontend/src/views/Main/Main.vue` |
+| `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation (not built yet: HIL-2513) | — |
+| `/factory/pipeline` | "How a task travels" | A page of the factory section (not built yet: HIL-2514) | — |
+| `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | — |
+| `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | — |
+| `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" (not built yet: HIL-2517) | `frontend/src/views/Main/DemoCatalog.vue` |
+| `/video` | "Video" | The video about Hilos (not built yet: HIL-2518) | `frontend/src/views/Main/HomeVideo.vue` |
+| `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab (not built yet: HIL-2521) | `frontend/src/views/History/History.vue` |
+| `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom (not built yet: HIL-2522) | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
+
+A dash in the last column means the text of the page is not in the tree.
+
+Terms, Privacy and License — with their revision histories and Dependencies —
+are framework pages that carry the site's text; they open from the footer's
+Site map window, and Privacy from a direct footer link as well.
+
+Each catalog entry carries its demo sign, a description, its frontend, a
+source link and, where available, an "Open demo" link. Entries without a
+public address say so.
+
+The browser tab and phone home-screen tile show the Hilos logo; the header
+shows the logo and name (on a narrow screen, only the logo); catalog entries
+show demo signs; and link previews of the home page carry the logo image.
+There is no sign-in button. Static brand assets come from
+`docs/demo-brand/README.md` (see "Installed copies").
+
+### Menu and the factory section
+
+- **Header menu**: Factory · Demos · Video · History, in the order of the home
+  page's links. The item of the current page is marked. On a narrow screen the
+  menu folds under a button; it opens and is walked from the keyboard. The
+  menu fills the `nav` slot of the SDK shell
+  (`framework/frontend/vue/src/HilosLayout.vue`), the way
+  `demo/chat/frontend/src/App.vue` holds its own (not built yet: HIL-2520).
+- **Site map window**: the footer's Site map window is assembled from
+  framework pages only (`HILOS_SITE_MAP` in
+  `framework/frontend/core/src/routing/hilosPages.ts`); the site's own pages
+  are not in it.
+- **Factory section**: four pages — `/factory` "The factory",
+  `/factory/pipeline` "How a task travels", `/factory/checks` "Checks and
+  acceptance" and `/factory/dark` "Dark factory". Under the heading of each
+  stands a row of four tabs with these full names; the tab of the current page
+  is marked, and every page leads to every other. On a narrow screen the row
+  scrolls sideways. It is the tab row of the static page frame — `navigation`
+  of `HilosStaticPage` (`HilosStaticPageNavigation` in
+  `framework/frontend/core/src/public/staticPageHead.ts`); License ·
+  Dependencies are tied by the same mechanism
+  (`frontend/src/views/License/License.vue`). The line "Pages of this section"
+  that closes `/factory` is text of the page. The nested addresses are served
+  as ready HTML (not built yet: HIL-2513).
+
+### Around the pages
+
 - **Contacts**: the author's name and links — LinkedIn, an email address,
   Telegram and GitHub — close the home page under "Contact the author" and
   follow the About text. They live in `frontend/src/contacts/authorContacts.ts`.
 - **Video**: put `hilos.mp4` in the installation's `media/` data directory
   (`demo/hilos-website/data/media/hilos.mp4` locally). nginx serves it
-  read-only at `/media/hilos.mp4`. The file stays out of git; when it is
-  missing, the player frame shows a placeholder.
-- **Search engines**: `/` is prerendered into `home.html`, with the story and
-  catalog available without JavaScript, a description, Open Graph metadata
-  and a canonical URL. History, About, Terms, Privacy and License are
-  prerendered too and listed in `sitemap.xml`; Privacy explains visit
-  recording. Deep links receive the `index.html` SPA
-  shell. `robots.txt`, `sitemap.xml` and home metadata use `HILOS_SITE_ORIGIN`
-  from the build environment: `https://localhost` by default and
+  read-only at `/media/hilos.mp4`. When the file is missing, the `/video`
+  page says that the video is unavailable and leads to `/demos`
+  (not built yet: HIL-2518). The file stays out of git.
+- **Search engines**: `/` is prerendered into `home.html`, with a description,
+  Open Graph metadata and a canonical URL. Every other page of the table, and
+  Terms, Privacy and License with them, is prerendered into `<address>.html`
+  and listed in `sitemap.xml`; Privacy explains visit recording. Every public
+  page carries its own description, canonical URL and link preview
+  (not built yet: HIL-2523). Deep links receive the `index.html` SPA shell.
+  `robots.txt`, `sitemap.xml` and home metadata use `HILOS_SITE_ORIGIN` from
+  the build environment: `https://localhost` by default and
   `https://hilos-dev.org` in the production compose file.
 - **Sign-in only at `/hilos`**, and registration is closed: an address without
   an account is told so, and no account is created. The one account is issued
@@ -51,6 +99,57 @@ A Vue site on Hilos:
 
 The site has no e2e: its PHP tests and frontend checks and unit tests run in
 its test stack, and the owner accepts the visible result by hand.
+
+### Where the text of a page lives
+
+The words of each page live in its view,
+`frontend/src/views/<Page>/<Page>.vue`, in a folder named by the page key
+(`docs/agents/frontend/page-module-structure.md`); the catalog cards live in
+the catalog component, and the author's contacts in
+`frontend/src/contacts/authorContacts.ts`. The words are accepted by the
+maintainer: a task that builds, moves or re-lays a page carries them over
+verbatim, and changing them is the maintainer's decision.
+
+### How to add a page
+
+History is the sample; each step names its place there.
+
+1. `backend/Constants/PageConstants.php` — the constant of the page key, like
+   `HISTORY = 'history'`.
+2. `backend/Pages/<Name>Page.php` — after `backend/Pages/HistoryPage.php`: an
+   `AbstractPage` with `PAGE`, `REACH = PageReach::ROUTE` and
+   `SUBSCRIPTION_AGENT_TYPE = AgentType::WEBSITE`. No actions, signals or
+   data: the text lives in the frontend.
+3. `backend/Hilos.php` — a row in `PAGES`.
+4. `tests/Unit/HilosWebsiteTopologyRegistryTest.php` — the page in the `PAGES`
+   snapshot, its owning agent as in `testHistoryPageIsOwnedByTheAppAgent`, and
+   its empty `ACTIONS` and `SIGNALS` in `testAppOwnSurfaceStaysTransportOnly`.
+5. `frontend/src/pages/keys.ts` — the key, byte for byte equal to the backend
+   constant.
+6. `frontend/src/pages/routes.ts` — a row of `APP_ROUTES`,
+   `{ path, admin: false }`. The `check` and `test` scripts start with the route
+   guard `check-app-routes.mjs` (`frontend/package.json`); the general rules are
+   in `docs/agents/frontend/page-registry.md`.
+7. `frontend/src/pages/pageTitles.ts` — the title of the browser tab.
+8. `frontend/src/views/<Page>/<Page>.vue` — the view in the `HilosStaticPage`
+   frame (`title`, `icon`, `subtitle`), like
+   `frontend/src/views/History/History.vue`, with its unit test beside it,
+   like `History.test.ts`.
+9. `frontend/src/App.vue` — the import and a row of the `pages` map.
+10. `frontend/scripts/prerenderSite.ts` — a row of `projectPages`: the build
+    writes `<address>.html` and puts the address into `sitemap.xml`. The test
+    is `frontend/test/scripts/prerenderSite.test.ts`: the file and the sitemap
+    line, as for `history`.
+11. A nested address (`/factory/pipeline`) is prerendered and served as ready
+    HTML too; the build writes its files in
+    `frontend/scripts/prerenderEntry.ts` (not built yet: HIL-2513).
+12. A page of a section with tabs passes `navigation` to its frame, as
+    `frontend/src/views/License/License.vue` does; the factory section is the
+    first such section of the site (not built yet: HIL-2513).
+13. The page's own description, canonical URL and link preview
+    (not built yet: HIL-2523).
+14. This README — the row of the page in the table; a task that builds what a
+    mark names removes that mark.
 
 ## Run it locally
 
