@@ -38,6 +38,7 @@ use Hilos\Cluster\Exception\PeerTransportException;
 
 use Hilos\Cluster\AgentSignalMesh;
 use Hilos\Cluster\ClientMesh;
+use Hilos\Cluster\ClientSignalSink;
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Cluster\ClusterNode;
 use Hilos\Cluster\ClusterRegistry;
@@ -3513,33 +3514,59 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onTopicSnapshotReceived(PeerLink|PeerNodeSession $source, PeerTopicSnapshotDTO $frame): void
     {
+        $this->dispatchTopicPublication($source, $frame);
+    }
+
+    /**
+     * @param PeerLink|PeerNodeSession $source Authenticated frame source
+     * @param PeerTopicChangeDTO $frame One change at the topic's next version
+     * @throws HilosException When applying a peer fact or publishing membership fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function onTopicChangeReceived(PeerLink|PeerNodeSession $source, PeerTopicChangeDTO $frame): void
+    {
+        $this->dispatchTopicPublication($source, $frame);
+    }
+
+    /**
+     * @param PeerLink|PeerNodeSession $source Authenticated frame source
+     * @param PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame Ordered topic publication
+     * @throws HilosException When applying a peer fact or publishing membership fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function dispatchTopicPublication(PeerLink|PeerNodeSession $source, PeerTopicSnapshotDTO|PeerTopicChangeDTO $frame): void
+    {
         $held = $source instanceof PeerNodeSession ? $source : $source->nodeSession();
         if ($held === null || ($source instanceof PeerLink && $source->remoteIdentity()?->nodeId !== $held->nodeId)) {
             return;
         }
-        if ($frame->topic->supportsResync()) {
-            $this->receivePlacementTopic($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::SourceInterest) {
-            $this->queueSourceInterest($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::BrowserConnections) {
-            $this->acceptConnectionsSnapshot($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::RtClaims) {
-            $this->queueRtClaimsFrame($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::RtClaimRefusals) {
-            $this->acceptRtClaimRefusalsSnapshot($held, $frame);
-            return;
-        }
-        if ($frame->topic !== PeerTopicName::Membership) {
-            return;
-        }
+
+        match ($frame->topic) {
+            PeerTopicName::HostedAgents, PeerTopicName::PlacementView => $this->receivePlacementTopic($held, $frame),
+            PeerTopicName::SourceInterest => $this->queueSourceInterest($held, $frame),
+            PeerTopicName::BrowserConnections => $frame instanceof PeerTopicSnapshotDTO
+                ? $this->acceptConnectionsSnapshot($held, $frame)
+                : $this->acceptConnectionsChange($held, $frame),
+            PeerTopicName::RtClaims => $this->queueRtClaimsFrame($held, $frame),
+            PeerTopicName::RtClaimRefusals => $frame instanceof PeerTopicSnapshotDTO
+                ? $this->acceptRtClaimRefusalsSnapshot($held, $frame)
+                : $this->acceptRtClaimRefusalsChange($held, $frame),
+            PeerTopicName::Membership => $frame instanceof PeerTopicSnapshotDTO
+                ? $this->acceptMembershipSnapshot($held, $frame)
+                : $this->acceptMembershipChange($held, $frame),
+            // Freeze publications arrive as parts and are assembled separately.
+            PeerTopicName::Freeze => null,
+        };
+    }
+
+    /**
+     * @param PeerNodeSession $held Session from the authenticated publisher
+     * @param PeerTopicSnapshotDTO $frame Complete membership picture
+     * @throws HilosException When applying the snapshot or publishing membership fails
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    private function acceptMembershipSnapshot(PeerNodeSession $held, PeerTopicSnapshotDTO $frame): void
+    {
         $copy = $this->membershipTopic->copyFor($held);
         if ($copy === null) {
             return;
@@ -3558,40 +3585,13 @@ final class PeerServer extends AbstractTlsServer implements
     }
 
     /**
-     * @param PeerLink|PeerNodeSession $source Authenticated frame source
-     * @param PeerTopicChangeDTO $frame One change at the topic's next version
-     * @throws HilosException When applying a peer fact or publishing membership fails
+     * @param PeerNodeSession $held Session from the authenticated publisher
+     * @param PeerTopicChangeDTO $frame Next membership version
+     * @throws HilosException When applying the change or publishing membership fails
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
-    public function onTopicChangeReceived(PeerLink|PeerNodeSession $source, PeerTopicChangeDTO $frame): void
+    private function acceptMembershipChange(PeerNodeSession $held, PeerTopicChangeDTO $frame): void
     {
-        $held = $source instanceof PeerNodeSession ? $source : $source->nodeSession();
-        if ($held === null || ($source instanceof PeerLink && $source->remoteIdentity()?->nodeId !== $held->nodeId)) {
-            return;
-        }
-        if ($frame->topic->supportsResync()) {
-            $this->receivePlacementTopic($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::SourceInterest) {
-            $this->queueSourceInterest($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::BrowserConnections) {
-            $this->acceptConnectionsChange($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::RtClaims) {
-            $this->queueRtClaimsFrame($held, $frame);
-            return;
-        }
-        if ($frame->topic === PeerTopicName::RtClaimRefusals) {
-            $this->acceptRtClaimRefusalsChange($held, $frame);
-            return;
-        }
-        if ($frame->topic !== PeerTopicName::Membership) {
-            return;
-        }
         $copy = $this->membershipTopic->copyFor($held);
         if ($copy === null || !$copy->fresh) {
             return;
@@ -8625,17 +8625,8 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onHttpReplyReceived(PeerLink $link, PeerHttpReplyDTO $frame): void
     {
-        if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
-            Logger::warning(
-                "Dropping peer HTTP reply addressed to node '{$frame->targetNodeId}'"
-                . " received on node '{$this->localIdentity->nodeId}'",
-            );
-            return;
-        }
-
-        $sink = Hilos::$cluster?->clientSignalSink();
+        $sink = $this->resolvePeerReplyClientSignalSink($frame);
         if ($sink === null) {
-            Logger::warning("Dropping peer HTTP reply from node '{$frame->originNodeId}': no local client signal sink registered");
             return;
         }
 
@@ -8654,17 +8645,8 @@ final class PeerServer extends AbstractTlsServer implements
      */
     public function onCommandReplyReceived(PeerLink|PeerNodeSession $source, PeerCommandReplyDTO $frame): void
     {
-        if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
-            Logger::warning(
-                "Dropping peer command reply addressed to node '{$frame->targetNodeId}'"
-                . " received on node '{$this->localIdentity->nodeId}'",
-            );
-            return;
-        }
-
-        $sink = Hilos::$cluster?->clientSignalSink();
+        $sink = $this->resolvePeerReplyClientSignalSink($frame);
         if ($sink === null) {
-            Logger::warning("Dropping peer command reply from node '{$frame->originNodeId}': no local client signal sink registered");
             return;
         }
 
@@ -8673,6 +8655,36 @@ final class PeerServer extends AbstractTlsServer implements
         } catch (Throwable $e) {
             Logger::warning("Failed to deliver peer command reply from node '{$frame->originNodeId}': {$e->getMessage()}");
         }
+    }
+
+    /**
+     * Logs invalid destinations and returns the registered sink for an addressed reply.
+     *
+     * @param PeerHttpReplyDTO|PeerCommandReplyDTO $frame Received reply frame
+     * @return ?ClientSignalSink Local sink, or null when the reply is dropped
+     */
+    private function resolvePeerReplyClientSignalSink(
+        PeerHttpReplyDTO|PeerCommandReplyDTO $frame,
+    ): ?ClientSignalSink {
+        $replyType = $frame instanceof PeerHttpReplyDTO ? 'HTTP' : 'command';
+        if ($frame->targetNodeId !== $this->localIdentity->nodeId) {
+            Logger::warning(
+                "Dropping peer {$replyType} reply addressed to node '{$frame->targetNodeId}'"
+                . " received on node '{$this->localIdentity->nodeId}'",
+            );
+            return null;
+        }
+
+        $sink = Hilos::$cluster?->clientSignalSink();
+        if ($sink === null) {
+            Logger::warning(
+                "Dropping peer {$replyType} reply from node '{$frame->originNodeId}':"
+                . " no local client signal sink registered",
+            );
+            return null;
+        }
+
+        return $sink;
     }
 
     /**

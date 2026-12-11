@@ -28,9 +28,6 @@ final class UploadMemoryInput
     /** @var array<string, UploadMemoryOpening> Recent uses of file ids on this socket */
     private array $seenFiles = [];
 
-    /** @var array<string, UploadMemoryOpening> Current file openings with an outstanding untracked successor */
-    private array $awaitingUntracked = [];
-
     /** @var array<string, UploadMemoryOpening> Successful tracked declarations still owed their first credit request */
     private array $awaitingCredit = [];
 
@@ -92,31 +89,7 @@ final class UploadMemoryInput
      */
     public function opening(string $file): ?UploadMemoryOpening
     {
-        return $this->awaitingCredit[$file] ?? $this->claimedFiles[$file] ?? $this->awaitingUntracked[$file] ?? $this->seenFiles[$file] ?? null;
-    }
-
-    /**
-     * An untracked refusal names no file. At capacity the next Init replaces the oldest
-     * outstanding candidate. Finishing unrelated files only rotates their recent history.
-     *
-     * @param UploadMemoryOpening $next Untracked Init observed at its original socket
-     * @return UploadMemoryOpening Current use of this file, retained while its successor waits
-     */
-    public function holdUntracked(UploadMemoryOpening $next): UploadMemoryOpening
-    {
-        $file = $next->file;
-        $current = $this->opening($file) ?? $this->observeOpening($file, false);
-        $replaced = $this->awaitingUntracked[$file] ?? null;
-        if ($replaced === null && count($this->awaitingUntracked) >= UploadsAgent::MAX_OPEN_UPLOADS_PER_CONNECTION) {
-            $replaced = reset($this->awaitingUntracked);
-        }
-        if ($replaced !== null) {
-            $this->forgetCancels($replaced->untracked);
-            $replaced->untracked = null;
-            unset($this->awaitingUntracked[$replaced->file]);
-        }
-        $current->untracked = $next;
-        return $this->awaitingUntracked[$file] = $current;
+        return $this->awaitingCredit[$file] ?? $this->claimedFiles[$file] ?? $this->seenFiles[$file] ?? null;
     }
 
     /**
@@ -251,10 +224,6 @@ final class UploadMemoryInput
         if ($previous !== null) {
             $previous->retired = true;
             $this->forgetCancels($previous);
-            if ($previous->untracked !== null && $previous->untracked !== $opening) {
-                $this->forgetCancels($previous->untracked);
-            }
-            $previous->untracked = null;
             $opening->reused = true;
         }
         foreach ($this->terminalNotices as $state => $live) {
@@ -262,7 +231,7 @@ final class UploadMemoryInput
                 unset($this->terminalNotices[$state]);
             }
         }
-        unset($this->awaitingUntracked[$file], $this->awaitingCredit[$file], $this->claimedFiles[$file]);
+        unset($this->awaitingCredit[$file], $this->claimedFiles[$file]);
         return $this->remember($opening);
     }
 
@@ -430,7 +399,6 @@ final class UploadMemoryInput
         $this->permissions = [];
         $this->cancels = [];
         $this->seenFiles = [];
-        $this->awaitingUntracked = [];
         $this->awaitingCredit = [];
         $this->claimedFiles = [];
     }

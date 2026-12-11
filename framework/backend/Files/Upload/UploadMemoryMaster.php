@@ -97,9 +97,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
     /** @var WeakMap<UploadMemoryOpening, array<string, UploadStateSignalData>> Latest progress per phase awaiting its replica */
     private readonly WeakMap $pendingProgress;
 
-    /** @var WeakMap<UploadMemoryOpening, UploadMemoryReady> Untracked redeclarations waiting for their new row */
-    private readonly WeakMap $untrackedReady;
-
     /** @var WeakMap<object, int> Incarnations of local owners, their IPCs and assignments while alive */
     private readonly WeakMap $ownerIncarnations;
     private ?AgentManagerDaemon $ownerRoster = null;
@@ -160,7 +157,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $this->seenInits = new WeakMap();
         $this->pendingTerminals = new WeakMap();
         $this->pendingProgress = new WeakMap();
-        $this->untrackedReady = new WeakMap();
         $this->ownerIncarnations = new WeakMap();
         $this->checkedReadyWrites = new WeakMap();
         $this->firstCreditWrites = new WeakMap();
@@ -354,7 +350,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $key = $opening->acceptKey;
         $file = $opening->file;
         $visible = $this->inputs[$key]->opening($file);
-        if ($opening->retired || $opening->intervening?->retired || $visible?->untracked !== null
+        if ($opening->retired || $opening->intervening?->retired
             || ($visible !== null && $visible !== ($opening->recheckingInstalled ? $opening : $opening->intervening))
             || count($this->fileRequests($key, $file)) !== 1) {
             return false;
@@ -526,10 +522,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
             $this->needsWake = true;
             return;
         }
-        if ($opening?->untracked !== null && $opening->untracked->declaredSize === $request->bytes) {
-            $opening->untracked->earlyCredit ??= $request;
-            return;
-        }
         if ($opening?->awaitingCancelIdentity) {
             if ($opening->declaredSize === null || $opening->declaredSize === $request->bytes) {
                 $opening->earlyCredit ??= $request;
@@ -577,9 +569,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
                 || ($visible->ownerTmpIndex !== null && $visible->claimed && !$visible->receivedCredit))) {
             $requests[] = $visible;
         }
-        if ($visible?->untracked !== null) {
-            $requests[] = $visible->untracked;
-        }
         $input->rememberCancel($action->requestId, $file, $requests);
     }
 
@@ -606,23 +595,8 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
             }
             return true;
         }
-        if ($action->action !== HilosSignalConstants::HILOS_UPLOAD_INIT || !is_string($file)
+        if ($action->action !== HilosSignalConstants::HILOS_UPLOAD_INIT || $id === null || !is_string($file)
             || !UploadFrame::isValidId($file)) {
-            return true;
-        }
-        if ($id === null) {
-            $input = $this->inputs[$key] ?? null;
-            if ($input === null || isset($this->seenInits[$action])) {
-                return true;
-            }
-            $this->seenInits[$action] = true;
-            $next = $input->prepareOpening($file, replacesPending: $this->fileRequests($key, $file) !== []);
-            $current = $input->holdUntracked($next);
-            $next->previous = $this->readDeclaration($key, $file)?->tmpIndex ?? $current->declaration;
-            $size = $action->data['size'] ?? null;
-            $next->declaredSize = is_int($size) ? $size : null;
-            unset($this->untrackedReady[$current]);
-            $this->watchDeclarations();
             return true;
         }
         $pending = $this->initRequest($key, $id);
@@ -1035,11 +1009,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
             default => null,
         };
         $current = $input->opening($file);
-        if ($current?->untracked !== null && $change->mutationType === TableMutationType::Create && $change->origin === $key
-            && $change->originRequestId === null && $row?->phase->isReceiving() && $row->staleSince() === null
-            && $row->tmpIndex !== $current->untracked->previous) {
-            $current->untracked->observeCreate($values->field(StateHilosUpload::tmpIndex)?->toNative());
-        }
         $openings = $current === null ? [] : [spl_object_id($current) => $current];
         foreach ($this->fileRequests($key, $file) as $next) {
             $openings[spl_object_id($next)] = $next;
@@ -1081,7 +1050,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
      * @param ?PeerNodeSession $sender Exact peer generation, absent on the local worker path
      * @param ?Closure(SignalDTO): void $write Synchronous write to the authenticated peer frame's local socket
      * @return bool Whether the original delivery may proceed
-     * @throws EnvException When an untracked redeclaration cannot resolve its placement
      * @throws LogicException When unused capacity cannot be canceled
      * @throws PeerTransportException When the original peer reservation cannot be released
      * @throws InvalidArgumentException When a local terminal cannot be queued
@@ -1110,15 +1078,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         if ($state->phase === UploadPhase::READY->value) {
             $offer = new UploadMemoryReady($state, $sender);
             $requests = $this->fileRequests($key, $file);
-            $untracked = $opening?->untracked;
-            if ($untracked !== null && ($untracked->declaredSize === null || $untracked->declaredSize === $state->declaredSize)) {
-                $offer->source = $this->readySource($sender, $signal);
-                $this->untrackedReady[$opening] = $offer;
-                $this->releaseUntracked($input, $opening, $offer, $write);
-                if ($offer->released || $requests === []) {
-                    return false;
-                }
-            }
             if ($requests !== []) {
                 $origin = $sender?->id ?? '';
                 foreach ($requests as $next) {
@@ -1145,7 +1104,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
                 }
                 $next = $opening;
             } elseif ($demand?->tmpIndex !== null && $demand->opening === $opening && $demand->session === $sender
-                && $opening->untracked === null && $this->readDeclaration($key, $file)?->tmpIndex === $demand->tmpIndex) {
+                && $this->readDeclaration($key, $file)?->tmpIndex === $demand->tmpIndex) {
                 $next = $opening;
             } else {
                 $next = $input->prepareOpening($file);
@@ -1245,7 +1204,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $next = $requests[0];
         $input = $this->inputs[$key];
         $current = $input->opening($file);
-        if ($next->ready || count($next->readyOffers) !== 1 || ($current?->untracked !== null && $next->declaration === null)) {
+        if ($next->ready || count($next->readyOffers) !== 1) {
             return;
         }
         $offer = reset($next->readyOffers);
@@ -1265,58 +1224,13 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $this->publishReady($input, $next, $offer, $write);
     }
 
-    /** @return Closure(): bool Exact continuous placement and writer of an unlabeled offer */
-    private function readySource(?PeerNodeSession $sender, SignalDTO $signal): Closure
-    {
-        $assignment = Hilos::$cluster?->placement()?->uploadWorkerAssignment();
-        $worker = $sender === null ? $this->ownerWorker() : null;
-        if ($sender === null && $signal->localSend?->hasOrigin() && ($worker === null || !$signal->localSend->cameFrom($worker))) {
-            return static fn (): bool => false;
-        }
-        $stamp = $worker === null ? null : $this->ownerStamp($worker);
-        $peer = $sender === null ? null : WeakReference::create($sender);
-        return function () use ($assignment, $peer, $stamp): bool {
-            if ($assignment !== Hilos::$cluster?->placement()?->uploadWorkerAssignment()) {
-                return false;
-            }
-            $destination = Hilos::$sr->placeAgentDestination(new AgentDestination(HilosAgentType::HILOS_UPLOADS));
-            if ($peer !== null) {
-                $session = $peer->get();
-                return $destination instanceof RemoteAgentDestination && $session !== null
-                    && $this->peerServer?->uploadSessionToNode($destination->nodeId) === $session;
-            }
-            $worker = $this->ownerWorker();
-            return $destination instanceof AgentDestination && $stamp === ($worker === null ? null : $this->ownerStamp($worker));
-        };
-    }
-
-    /** Release the new action's READY once its own receiving membership distinguishes it from a replay. */
-    private function releaseUntracked(UploadMemoryInput $input, UploadMemoryOpening $previous, UploadMemoryReady $offer, ?Closure $write): void
-    {
-        $next = $previous->untracked;
-        if ($next === null || $input->opening($previous->file) !== $previous || !($offer->source)() || $offer->released) {
-            unset($this->untrackedReady[$previous]);
-            return;
-        }
-        $row = $this->readDeclaration($previous->acceptKey, $previous->file);
-        if (!$next->first && ($next->declaration === null || $row?->tmpIndex !== $next->declaration
-            || $row->staleSince() !== null || !$row->phase->isReceiving() || $offer->state->declaredSize !== $row->declaredSize)) {
-            return;
-        }
-        unset($this->untrackedReady[$previous]);
-        foreach ($this->fileRequests($next->acceptKey, $next->file) as $pending) {
-            $pending->intervening = $next;
-        }
-        $this->publishReady($input, $next, $offer, $write);
-    }
-
     /** Publish the authenticated READY on its socket before allowing the addressed outcome past it. */
     private function publishReady(UploadMemoryInput $input, UploadMemoryOpening $opening, UploadMemoryReady $offer, ?Closure $write): void
     {
         $key = $opening->acceptKey;
         $file = $opening->file;
         $sender = $offer->sender?->get();
-        if (!$opening->ownerStillAccepts() || ($offer->source !== null && !($offer->source)())) {
+        if (!$opening->ownerStillAccepts()) {
             return;
         }
         $this->activateOpening($input, $opening);
@@ -1329,7 +1243,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $opening->readyQueued = $write === null;
         $offer->released = true;
         $this->watchDeclarations();
-        $this->publishState($opening, $offer->state, $write, $offer->source);
+        $this->publishState($opening, $offer->state, $write);
         if ($offer->terminal !== null) {
             $this->pendingTerminals[$opening] = $offer;
             $this->needsWake = true;
@@ -1392,7 +1306,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
     }
 
     /** The peer entry delivers synchronously. A local dispatch carries its opening guard through the physical send. */
-    private function publishState(UploadMemoryOpening $opening, UploadStateSignalData $state, ?Closure $write, ?Closure $source = null): void
+    private function publishState(UploadMemoryOpening $opening, UploadStateSignalData $state, ?Closure $write): void
     {
         $signal = new SignalDTO(new SignalSource(SignalSource::DAEMON), new SignalType(SignalTypeConstants::WS_USER),
             new SignalName(HilosSignalConstants::HILOS_UPLOAD_STATE), new WebSocketSignalData($state, targetAcceptKey: $opening->acceptKey));
@@ -1403,8 +1317,7 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         $check = $opening->ownerCheck;
         Hilos::$sr->queueGuardedSignal($signal->signalSource, $signal->signalType, $signal->signalName, $signal->data,
             fn (): bool => ($this->inputs[$opening->acceptKey] ?? null)?->opening($opening->file) === $opening
-                && ($state->phase !== UploadPhase::READY->value || ($opening->ownerCheck === $check && $opening->ownerStillAccepts()
-                    && ($source === null || $source())))
+                && ($state->phase !== UploadPhase::READY->value || ($opening->ownerCheck === $check && $opening->ownerStillAccepts()))
                 && ($state->phase !== UploadPhase::UPLOADING->value || $opening->terminal === null));
     }
 
@@ -1978,12 +1891,6 @@ final class UploadMemoryMaster implements UploadMemoryDeliverySink
         }
         if (!$readable) {
             return;
-        }
-        foreach ($this->untrackedReady as $previous => $offer) {
-            $input = $this->inputs[$previous->acceptKey] ?? null;
-            if ($input !== null) {
-                $this->releaseUntracked($input, $previous, $offer, null);
-            }
         }
         foreach ($this->pendingProgress as $opening => $states) {
             $input = $this->inputs[$opening->acceptKey] ?? null;

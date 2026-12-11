@@ -687,7 +687,10 @@ tracked actions `hilos_upload_init` (declare a file) and `hilos_upload_cancel`,
 every chunk signed `[1 byte L][L bytes clientUploadId][file bytes]`, and the
 `hilos_upload_state` frame carrying the whole state of one upload (`phase: null`
 = gone). Nonempty uploads also use the two credit control frames below.
-The signed binary payload, init/cancel action contracts and upload-state frame
+The browser's `hilos_upload_init` requires a top-level, non-empty string
+`requestId`. A missing, empty or non-string id gets an `action_error` on the
+same connection without a `requestId`, before routing the action.
+The signed binary payload, init/cancel action payloads and upload-state frame
 keep their existing shapes. Projects without `UPLOADS` keep their ordinary
 `frame_binary` behavior. See [architecture/uploads.md](../architecture/uploads.md).
 In the browser this protocol is spoken by `hilosUploads` from `@hilos/core`;

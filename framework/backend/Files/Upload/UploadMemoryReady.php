@@ -4,7 +4,6 @@ declare(strict_types=1);
 
 namespace Hilos\Files\Upload;
 
-use Closure;
 use Hilos\Cluster\Peer\Session\PeerNodeSession;
 use Hilos\Files\Upload\DTO\UploadStateSignalData;
 use WeakReference;
@@ -17,8 +16,6 @@ final class UploadMemoryReady
     public bool $released = false;
     /** File identified when this READY was attributed to its opening. */
     public ?string $tmpIndex = null;
-    /** @var ?Closure(): bool Continuous source of an untracked READY held for its Create */
-    public ?Closure $source = null;
     public ?UploadStateSignalData $terminal = null;
 
     /**

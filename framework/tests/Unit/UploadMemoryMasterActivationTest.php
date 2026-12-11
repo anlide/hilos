@@ -1090,6 +1090,20 @@ final class UploadMemoryMasterActivationTest extends TestCase
             $worker = $this->manager->workers->worker;
             $worker->receive(new WorkerUploadSettingsDTO(3));
             $init = new UploadInitActionDTO('unit', 'file', 'first.txt', 'text/plain', 3);
+            $before = $this->memory->inspect();
+            $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => $init->getAction(),
+                'data' => $init->toArray()], JSON_THROW_ON_ERROR));
+            $this->manager->drain();
+            $client->write();
+            $wire = $reader->read(4096);
+            self::assertSame(1, substr_count($wire, SignalConstants::ACTION_ERROR));
+            self::assertStringContainsString('Upload init requires a non-empty string requestId.', $wire);
+            self::assertStringNotContainsString('"requestId":', $wire);
+            self::assertSame([], $worker->messages());
+            self::assertSame($before, $this->memory->inspect());
+            self::assertNull(Hilos::$rt->hilosUploads->find($client->acceptKey, 'file'));
+            self::assertDirectoryDoesNotExist($tmp);
+
             foreach (['first', 'repeat'] as $requestId) {
                 $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => $init->getAction(),
                     'requestId' => $requestId, 'data' => $init->toArray()], JSON_THROW_ON_ERROR));
@@ -1184,6 +1198,10 @@ final class UploadMemoryMasterActivationTest extends TestCase
             $client->write();
             self::assertSame(1, substr_count($reader->read(4096), '"sendUpToBytes":3'));
             self::assertSame($index, $signals[SignalConstants::ACTION_SUCCESS]->meta['uploadTmpIndex']);
+            $client->feed("\x82\x08\x04fileabc");
+            $this->manager->drain();
+            $messages = $worker->messages();
+            self::assertSame("\x04fileabc", end($messages)->signal->data->payload);
         } finally {
             RtTruthSourceRegistry::unregister(StateHilosUpload::RT_COLLECTION, HilosAgentType::HILOS_UPLOADS);
             SourceChangeBus::reset();

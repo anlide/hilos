@@ -1211,33 +1211,81 @@ final class PeerUploadStreamTest extends TestCase
         }
     }
 
+    #[TestWith([null], 'request id omitted')]
+    #[TestWith([''], 'empty request id')]
+    #[TestWith([17], 'numeric request id')]
+    public function testBrowserInitWithoutARequestIdStopsBeforeThePeerRoute(string|int|null $id): void
+    {
+        $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use ($id): void {
+            $this->network->within('a', fn () => $this->publishUploadPlacement(2, 'c', 2));
+            $init = new UploadInitActionDTO('unit', 'file', 'a.txt', 'text/plain', 3);
+            $order = $this->network->server('a')->uploadSessionToNode('c')->sentUploadFiles;
+            $waiting = new ReflectionProperty(PeerUploadFileOrder::class, 'waitingBytes');
+            $pending = new ReflectionProperty(UploadMemoryMaster::class, 'pendingInits');
+            $before = [$this->source->inspect(), $ledger->inspect(), $waiting->getValue($order), $pending->getValue($this->source)];
+
+            $this->sendBrowserAction($client, $manager, $init, $id);
+            $wire = $this->readBrowser($client, $reader);
+            self::assertSame(1, substr_count($wire, SignalConstants::ACTION_ERROR));
+            self::assertStringContainsString('Upload init requires a non-empty string requestId.', $wire);
+            self::assertStringNotContainsString('"requestId":', $wire);
+            self::assertSame([], $owner->signals);
+            $this->network->within('c', static function (): void {
+                self::assertNull(Hilos::$rt->hilosUploads->find('browser', 'file'));
+            });
+            self::assertDirectoryDoesNotExist(Hilos::$fs->getTmp()->getPath());
+            self::assertSame($before, [
+                $this->source->inspect(), $ledger->inspect(), $waiting->getValue($order), $pending->getValue($this->source),
+            ]);
+
+            $this->sendBrowserAction($client, $manager, $init, 'retry');
+            self::assertCount(1, $owner->signals);
+            [$ready, $success, $create] = $this->runOwnerInit($agent, $owner->signals[0]);
+            $this->applyOwnerFacts($manager, $create);
+            $this->routeOwnerReply($serving, $ready);
+            $this->routeOwnerReply($serving, $success);
+            $wire = $this->readBrowser($client, $reader);
+            self::assertSame(1, substr_count($wire, '"phase":"ready"'));
+            self::assertSame(1, substr_count($wire, SignalConstants::ACTION_SUCCESS));
+            self::assertStringContainsString('"requestId":"retry"', $wire);
+
+            $cancel = new UploadCancelActionDTO('already-gone');
+            $this->sendBrowserAction($client, $manager, $cancel, null);
+            self::assertCount(2, $owner->signals);
+            $action = $owner->signals[1]->data;
+            self::assertSame($cancel->getAction(), $action->action);
+            self::assertNull($action->requestId);
+            self::assertSame([], $this->ownerAction($agent, $action));
+
+            $this->requestBrowserCredit($client, $manager);
+            $this->network->within('a', $manager->drain(...));
+            self::assertSame(1, substr_count($this->readBrowser($client, $reader), '"sendUpToBytes":3'));
+            $this->writeOwnerPortion($client, $manager, $serving, $ledger, $owner, $agent, 'abc');
+            self::assertSame('abc', file_get_contents(Hilos::$fs->getTmp()[$success->meta['uploadTmpIndex']]->getPath()));
+        }, [HilosSignalConstants::HILOS_UPLOAD_INIT, HilosSignalConstants::HILOS_UPLOAD_CANCEL]);
+    }
+
     #[TestWith([false], 'Create before the reply')]
     #[TestWith([true], 'first snapshot after the reply')]
     #[TestWith([true, 'before'], 'empty Cancel before the parked Init reaches the same owner')]
     #[TestWith([true, 'after'], 'the empty Cancel reply follows the parked Init reply from the same owner')]
-    #[TestWith([true, 'after', true], 'untracked file on the direct route before the parked Init')]
-    public function testTheOlderPlacementWaitExecutesAfterTheSecondFileEnds(
-        bool $snapshot, ?string $cancelReply = null, bool $untracked = false,
-    ): void {
-        $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use (
-            $snapshot, $cancelReply, $untracked,
-        ): void {
+    public function testTheOlderPlacementWaitExecutesAfterTheSecondFileEnds(bool $snapshot, ?string $cancelReply = null): void
+    {
+        $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use ($snapshot, $cancelReply): void {
             $relay = $this->recoverUploadOwner();
             $init = new UploadInitActionDTO('unit', 'file', 'a.txt', 'text/plain', 3);
             $this->sendBrowserAction($client, $manager, $init, 'parked');
             $this->network->within('b', $relay->drain(...));
             self::assertSame(1, $relay->agentSignalHolds()->getWatermark());
             $this->network->within('a', fn () => $this->publishUploadPlacement(2, 'c', 2));
-            $this->sendBrowserAction($client, $manager, $init, $untracked ? null : 'direct');
+            $this->sendBrowserAction($client, $manager, $init, 'direct');
             self::assertCount(1, $owner->signals);
             $direct = $this->ownerAction($agent, $owner->signals[0]->data);
             $this->routeOwnerReply($serving, $direct[HilosSignalConstants::HILOS_UPLOAD_STATE]);
-            if (!$untracked) {
-                $this->routeOwnerReply($serving, $direct[SignalConstants::ACTION_SUCCESS]);
-            }
+            $this->routeOwnerReply($serving, $direct[SignalConstants::ACTION_SUCCESS]);
             $this->applyOwnerFacts($manager, $direct[SignalConstants::RT_SYNC_CREATED]);
             $directWire = $this->readBrowser($client, $reader);
-            self::assertStringContainsString($untracked ? '"phase":"ready"' : '"requestId":"direct"', $directWire);
+            self::assertStringContainsString('"requestId":"direct"', $directWire);
             $cancel = new UploadCancelActionDTO('file');
             $ended = $this->ownerAction($agent, new WebSocketActionSignalDTO('browser', $cancel->getAction(), $cancel->toArray(), 'cancel'));
             $this->applyOwnerFacts($manager, $ended[SignalConstants::RT_SYNC_DELETED]);
@@ -1454,7 +1502,7 @@ final class PeerUploadStreamTest extends TestCase
 
     #[TestWith([true], 'Create before READY')]
     #[TestWith([false], 'READY before Create')]
-    public function testParkedUntrackedInitSurvivesFileHistoryTurnover(bool $createFirst): void
+    public function testParkedInitSurvivesFileHistoryTurnover(bool $createFirst): void
     {
         $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use ($createFirst): void {
             $relay = $this->recoverUploadOwner();
@@ -1463,7 +1511,7 @@ final class PeerUploadStreamTest extends TestCase
             [, $oldIndex] = $this->finishTrackedFile($client, $reader, $manager, $init, $agent, $owner, $serving);
 
             $this->network->within('a', fn () => $this->publishUploadPlacement(3, 'b', 3));
-            $this->sendBrowserAction($client, $manager, $init, null);
+            $this->sendBrowserAction($client, $manager, $init, 'parked');
             $this->network->within('b', $relay->drain(...));
             self::assertSame(1, $relay->agentSignalHolds()->getWatermark());
             $this->network->within('a', fn () => $this->publishUploadPlacement(4, 'c', 4));
@@ -1473,11 +1521,9 @@ final class PeerUploadStreamTest extends TestCase
                 $relay->drain();
             });
             $this->network->run();
-            $action = end($owner->signals)->data;
-            self::assertNull($action->requestId);
-            $new = $this->ownerAction($agent, $action);
-            $ready = $new[HilosSignalConstants::HILOS_UPLOAD_STATE];
-            $create = $new[SignalConstants::RT_SYNC_CREATED];
+            $signal = end($owner->signals);
+            self::assertSame('parked', $signal->data->requestId);
+            [$ready, $success, $create] = $this->runOwnerInit($agent, $signal);
             $index = $create->data->row[StateHilosUpload::tmpIndex];
             self::assertNotSame($oldIndex, $index);
             if ($createFirst) {
@@ -1486,11 +1532,17 @@ final class PeerUploadStreamTest extends TestCase
                 $this->routeOwnerReply($serving, $ready);
             } else {
                 $this->routeOwnerReply($serving, $ready);
-                self::assertSame('', $this->readBrowser($client, $reader));
                 $this->applyOwnerFacts($manager, $create);
             }
             $wire = $this->readBrowser($client, $reader);
             self::assertSame(1, substr_count($wire, '"phase":"ready"'));
+            self::assertStringNotContainsString(SignalConstants::ACTION_SUCCESS, $wire);
+            $this->routeOwnerReply($serving, $success);
+            $this->network->within('a', $manager->drain(...));
+            $wire .= $this->readBrowser($client, $reader);
+            self::assertSame(1, substr_count($wire, '"phase":"ready"'));
+            self::assertSame(1, substr_count($wire, SignalConstants::ACTION_SUCCESS));
+            self::assertLessThan(strpos($wire, '"requestId":"parked"'), strpos($wire, '"phase":"ready"'));
             self::assertStringNotContainsString('"sendUpToBytes"', $wire);
             self::assertSame(0, $this->source->inspect()['usedBytes']);
             $this->requestBrowserCredit($client, $manager);
@@ -1504,33 +1556,37 @@ final class PeerUploadStreamTest extends TestCase
         }, [HilosSignalConstants::HILOS_UPLOAD_INIT, HilosSignalConstants::HILOS_UPLOAD_CANCEL]);
     }
 
-    public function testUntrackedOwnerRefusalsLeaveRoomForTheNextFile(): void
+    public function testOwnerRefusalsLeaveRoomForTheNextFile(): void
     {
         $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent): void {
             $this->network->within('a', fn () => $this->publishUploadPlacement(2, 'c', 2));
             for ($i = 0; $i < UploadsAgent::MAX_OPEN_UPLOADS_PER_CONNECTION; ++$i) {
                 $init = new UploadInitActionDTO('former-target', 'old_' . $i, 'old.txt', 'text/plain', 3);
-                $this->sendBrowserAction($client, $manager, $init, null);
+                $this->sendBrowserAction($client, $manager, $init, 'refused_' . $i);
                 $refused = $this->ownerAction($agent, end($owner->signals)->data);
                 $this->routeOwnerReply($serving, $refused[SignalConstants::ACTION_ERROR]);
-                self::assertStringContainsString(SignalConstants::ACTION_ERROR, $this->readBrowser($client, $reader));
+                $wire = $this->readBrowser($client, $reader);
+                self::assertStringContainsString(SignalConstants::ACTION_ERROR, $wire);
+                self::assertStringContainsString('"requestId":"refused_' . $i . '"', $wire);
             }
             $init = new UploadInitActionDTO('unit', 'file', 'a.txt', 'text/plain', 3);
-            $this->sendBrowserAction($client, $manager, $init, null);
-            $new = $this->ownerAction($agent, end($owner->signals)->data);
-            $this->applyOwnerFacts($manager, $new[SignalConstants::RT_SYNC_CREATED]);
-            $this->routeOwnerReply($serving, $new[HilosSignalConstants::HILOS_UPLOAD_STATE]);
-            self::assertSame(1, substr_count($this->readBrowser($client, $reader), '"phase":"ready"'));
+            $this->sendBrowserAction($client, $manager, $init, 'next');
+            [$ready, $success, $create] = $this->runOwnerInit($agent, end($owner->signals));
+            $this->applyOwnerFacts($manager, $create);
+            $this->routeOwnerReply($serving, $ready);
+            $this->routeOwnerReply($serving, $success);
+            $wire = $this->readBrowser($client, $reader);
+            self::assertSame(1, substr_count($wire, '"phase":"ready"'));
+            self::assertStringContainsString('"requestId":"next"', $wire);
         });
     }
 
-    #[TestWith([false, false], 'ordinary untracked reopening')]
-    #[TestWith([true, false], 'replay after history turnover and a later genuine untracked Init')]
-    #[TestWith([false, true], 'placement returns between untracked READY and its Create')]
-    #[TestWith([false, false, true], 'the credit replica goes stale before its reserved boundary reaches the socket')]
-    public function testAnUntrackedReopeningUsesItsNewMembershipAfterATrackedFile(bool $churn, bool $move, bool $stale = false): void
+    #[TestWith([false], 'ordinary reopening')]
+    #[TestWith([true], 'replay after history turnover and a later genuine Init')]
+    #[TestWith([false, true], 'the credit replica goes stale before its reserved boundary reaches the socket')]
+    public function testReopeningUsesItsNewMembership(bool $churn, bool $stale = false): void
     {
-        $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use ($churn, $move, $stale): void {
+        $this->withUploadSocket(function ($client, $reader, $manager, $owner, $serving, $ledger, $agent) use ($churn, $stale): void {
             $this->network->within('a', fn () => $this->publishUploadPlacement(2, 'c', 2));
             $init = new UploadInitActionDTO('unit', 'file', 'a.txt', 'text/plain', 3);
             [$ready] = $this->finishTrackedFile($client, $reader, $manager, $init, $agent, $owner, $serving);
@@ -1542,24 +1598,18 @@ final class PeerUploadStreamTest extends TestCase
                 $this->routeOwnerReply($serving, $ready);
                 self::assertSame('', $this->readBrowser($client, $reader), 'No new file was requested');
             }
-            $this->sendBrowserAction($client, $manager, $init, null);
-            $action = end($owner->signals)->data;
-            self::assertNull($action->requestId);
-            $new = $this->ownerAction($agent, $action);
-            $this->routeOwnerReply($serving, $new[HilosSignalConstants::HILOS_UPLOAD_STATE]);
+            $this->sendBrowserAction($client, $manager, $init, 'reopen');
+            $signal = end($owner->signals);
+            self::assertSame('reopen', $signal->data->requestId);
+            [$ready, $success, $create] = $this->runOwnerInit($agent, $signal);
+            $this->routeOwnerReply($serving, $ready);
             self::assertSame('', $this->readBrowser($client, $reader), 'The new file still lacks an identifying Create');
-            if ($move) {
-                $this->network->within('a', function (): void {
-                    $this->publishUploadPlacement(3, 'b', 3);
-                    $this->publishUploadPlacement(4, 'c', 4);
-                });
-            }
-            $this->applyOwnerFacts($manager, $new[SignalConstants::RT_SYNC_CREATED]);
-            if ($move) {
-                self::assertSame('', $this->readBrowser($client, $reader));
-                return;
-            }
-            self::assertSame(1, substr_count($this->readBrowser($client, $reader), '"phase":"ready"'));
+            $this->applyOwnerFacts($manager, $create);
+            $this->routeOwnerReply($serving, $success);
+            $this->network->within('a', $manager->drain(...));
+            $wire = $this->readBrowser($client, $reader);
+            self::assertSame(1, substr_count($wire, '"phase":"ready"'));
+            self::assertStringContainsString('"requestId":"reopen"', $wire);
             $this->requestBrowserCredit($client, $manager);
             if ($stale) {
                 $this->network->within('a', function () use ($manager, $client, $reader): void {
@@ -1578,7 +1628,7 @@ final class PeerUploadStreamTest extends TestCase
             $this->network->within('a', $manager->drain(...));
             self::assertSame(1, substr_count($this->readBrowser($client, $reader), '"sendUpToBytes":3'));
             self::assertSame(3, $this->source->inspect()['usedBytes']);
-            $index = $new[SignalConstants::RT_SYNC_CREATED]->data->row[StateHilosUpload::tmpIndex];
+            $index = $create->data->row[StateHilosUpload::tmpIndex];
             $this->writeOwnerPortion($client, $manager, $serving, $ledger, $owner, $agent, 'u');
             self::assertSame('u', file_get_contents(Hilos::$fs->getTmp()[$index]->getPath()));
         }, [HilosSignalConstants::HILOS_UPLOAD_INIT, HilosSignalConstants::HILOS_UPLOAD_CANCEL]);
@@ -3080,11 +3130,11 @@ final class PeerUploadStreamTest extends TestCase
     }
 
     private function sendBrowserAction(
-        DeliveryTestClient $client, UploadMemoryActivationManager $manager, UploadInitActionDTO|UploadCancelActionDTO $action, ?string $id,
+        DeliveryTestClient $client, UploadMemoryActivationManager $manager, UploadInitActionDTO|UploadCancelActionDTO $action, string|int|null $id,
     ): void {
         $this->network->within('a', static function () use ($client, $manager, $action, $id): void {
             $client->acceptJson(json_encode(['type' => SignalTypeConstants::ACTION, 'action' => $action->getAction(),
-                'requestId' => $id, 'data' => $action->toArray()], JSON_THROW_ON_ERROR));
+                ...($id === null ? [] : ['requestId' => $id]), 'data' => $action->toArray()], JSON_THROW_ON_ERROR));
             $manager->drain();
         });
         $this->network->run();

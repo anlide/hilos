@@ -203,10 +203,13 @@ publication response lost after handover.
 
 ## Declaring, Refusing, Sending
 
-`hilos_upload_init {target, clientUploadId, filename, mimeType, size}` is a
-tracked action; success accepts the declaration. A nonempty file then needs
-upload credit before any chunks are sent. It is refused, with no new row
-left behind, in this order: a malformed payload (the reader: an id outside
+`hilos_upload_init {target, clientUploadId, filename, mimeType, size}` requires
+a non-empty string `requestId` in the browser action envelope. A missing,
+empty or non-string id gets an `action_error` on the same connection without
+correlation, before the action is routed or any row, file or upload slot is
+created. Success accepts the declaration. A nonempty file then needs upload
+credit before any chunks are sent. The owner refuses a routed declaration,
+with no new row left behind, in this order: a malformed payload (the reader: an id outside
 1–64 of `[A-Za-z0-9_-]`, an empty or over-255-character name once its path is
 cut, a negative size); a look-only state (a view-only takeover, a freeze) — the
 action does not only read; an unknown target; the target's access level: a viewer

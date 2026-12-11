@@ -19,6 +19,7 @@ use Hilos\Cluster\Peer\Topic\FreezePayloadRetirement;
 use Hilos\Constants\AgentConstants;
 use Hilos\Constants\AppEnv;
 use Hilos\Constants\EnvConstants;
+use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\HttpConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
@@ -2941,6 +2942,14 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
                         SignalConstants::ACTION_MESSAGE_TOO_LARGE_REASON,
                         $requestId,
                         SignalConstants::ACTION_MESSAGE_TOO_LARGE_CODE,
+                    ));
+                    break;
+                }
+
+                if ($actionName === HilosSignalConstants::HILOS_UPLOAD_INIT && $requestId === null) {
+                    $this->queueInboundActionError($acceptKey, new PageActionErrorSignalData(
+                        $actionName,
+                        'Upload init requires a non-empty string requestId.',
                     ));
                     break;
                 }

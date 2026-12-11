@@ -36,8 +36,6 @@ final class UploadMemoryOpening
     public bool $reused = false;
     public bool $ready = false;
     public bool $readyQueued = false;
-    /** Next unlabeled action waiting for an identifying Create on this socket. */
-    public ?UploadMemoryOpening $untracked = null;
     public int $publishedBytes = 0;
     /** @var array<string, UploadMemoryReady> READY facts shared only by requests outstanding at receipt */
     public array $readyOffers = [];
@@ -74,7 +72,7 @@ final class UploadMemoryOpening
      * @param string $acceptKey Socket whose ledger holds this opening
      * @param string $file Browser's file id
      * @param bool $first Whether the socket has a complete history and has never seen this id before
-     * @param ?string $requestId Browser action whose committed Create proves this declaration, absent for an untracked opening
+     * @param ?string $requestId Browser action whose committed Create proves this declaration, absent for an opening inferred from credit or state
      */
     public function __construct(
         public readonly string $acceptKey, public readonly string $file, public readonly bool $first, public readonly ?string $requestId = null,
