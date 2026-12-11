@@ -21,7 +21,7 @@ root.
 |---|---|---|---|
 | `/` | "Hilos" | The name, one line, two paragraphs and four links, a line each — The factory, Demos, Video, History; "Contact the author" at the bottom (not built yet: HIL-2519) | `frontend/src/views/Main/Main.vue` |
 | `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation | `frontend/src/views/Factory/Factory.vue` |
-| `/factory/pipeline` | "How a task travels" | A page of the factory section (not built yet: HIL-2514) | `frontend/src/views/Factory/Pipeline.vue` |
+| `/factory/pipeline` | "How a task travels" | How a task travels from the plan to merged code: who leads it, the plan, the estimate, the interview in three phases, the work, Verify, Ready and Done | `frontend/src/views/Factory/Pipeline.vue` |
 | `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | `frontend/src/views/Factory/Checks.vue` |
 | `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | `frontend/src/views/Factory/Dark.vue` |
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
