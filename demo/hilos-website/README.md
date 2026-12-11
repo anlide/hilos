@@ -24,7 +24,7 @@ root.
 | `/factory/pipeline` | "How a task travels" | A page of the factory section (not built yet: HIL-2514) | `frontend/src/views/Factory/Pipeline.vue` |
 | `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | `frontend/src/views/Factory/Checks.vue` |
 | `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | `frontend/src/views/Factory/Dark.vue` |
-| `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" (not built yet: HIL-2517) | `frontend/src/views/Main/DemoCatalog.vue` |
+| `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
 | `/video` | "Video" | The video about Hilos (not built yet: HIL-2518) | `frontend/src/views/Main/HomeVideo.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab (not built yet: HIL-2521) | `frontend/src/views/History/History.vue` |
 | `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom (not built yet: HIL-2522) | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
@@ -103,7 +103,7 @@ its test stack, and the owner accepts the visible result by hand.
 The words of each page live in its view,
 `frontend/src/views/<Page>/<Page>.vue`, in a folder named by the page key
 (`docs/agents/frontend/page-module-structure.md`); the catalog cards live in
-the catalog component, and the author's contacts in
+`frontend/src/views/Demos/DemoCatalog.vue`, and the author's contacts in
 `frontend/src/contacts/authorContacts.ts`. The words are accepted by the
 maintainer: a task that builds, moves or re-lays a page carries them over
 verbatim, and changing them is the maintainer's decision.

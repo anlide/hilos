@@ -24,23 +24,7 @@ describe('renderSite', () => {
     const document = window.document
 
     expect(document.querySelector('#app h1')?.textContent?.trim()).toBeTruthy()
-    const names = [...document.querySelectorAll('#app article h4')].map(
-      (heading) => heading.textContent?.trim(),
-    )
-    expect(names.sort()).toEqual([
-      'BTC tracker',
-      'Chat',
-      'Concert tickets',
-      'E-commerce shop',
-      'File gallery manager',
-      'Online testing',
-      'PMD',
-      'Polls',
-      'Preferans',
-      'Roblox game server',
-      'Solar system model',
-      'Tasks',
-    ])
+    expect(document.querySelectorAll('#app article')).toHaveLength(0)
     expect(document.title).toBe('Real-time PHP framework · Hilos')
     const description = document
       .querySelector('meta[name="description"]')
@@ -111,6 +95,7 @@ describe('renderSite', () => {
     expect(files['sitemap.xml'].match(/<loc>[^<]+<\/loc>/g)?.sort()).toEqual([
       '<loc>https://hilos-dev.org/</loc>',
       '<loc>https://hilos-dev.org/about</loc>',
+      '<loc>https://hilos-dev.org/demos</loc>',
       '<loc>https://hilos-dev.org/factory/checks</loc>',
       '<loc>https://hilos-dev.org/factory/dark</loc>',
       '<loc>https://hilos-dev.org/factory/pipeline</loc>',
@@ -130,11 +115,13 @@ describe('renderSite', () => {
       'factory/pipeline.html',
       'factory/checks.html',
       'factory/dark.html',
+      'demos.html',
     ]) {
       expect(files[filename]).toContain('<div id="app"><')
     }
     expect(files['index.html']).toBeUndefined()
     expect(document.querySelector('#app a[href="/history"]')).not.toBeNull()
+    expect(document.querySelector('#app a[href="/demos"]')).not.toBeNull()
     await window.happyDOM.close()
   })
 
@@ -150,6 +137,34 @@ describe('renderSite', () => {
     )
     expect(document.querySelectorAll('#app h2')).toHaveLength(6)
     expect(document.querySelector('#app blockquote')).not.toBeNull()
+    await window.happyDOM.close()
+  })
+
+  it('renders the demo catalog without browser globals', async () => {
+    const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
+    const window = new Window()
+    window.document.write(files['demos.html'])
+    const document = window.document
+
+    expect(document.title).toBe('Demos · Hilos')
+    expect(document.querySelector('#app h1')?.textContent?.trim()).toBe('Demos')
+    const names = [...document.querySelectorAll('#app article h3')].map(
+      (heading) => heading.textContent?.trim(),
+    )
+    expect(names.sort()).toEqual([
+      'BTC tracker',
+      'Chat',
+      'Concert tickets',
+      'E-commerce shop',
+      'File gallery manager',
+      'Online testing',
+      'PMD',
+      'Polls',
+      'Preferans',
+      'Roblox game server',
+      'Solar system model',
+      'Tasks',
+    ])
     await window.happyDOM.close()
   })
 

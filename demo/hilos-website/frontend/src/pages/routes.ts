@@ -8,6 +8,7 @@ import {
 } from '@hilos/core/base'
 
 import {
+  PAGE_DEMOS,
   PAGE_FACTORY,
   PAGE_FACTORY_CHECKS,
   PAGE_FACTORY_DARK,
@@ -28,6 +29,7 @@ const APP_ROUTES: Record<string, HilosRouteDeclaration> = {
   [PAGE_FACTORY_PIPELINE]: { path: '/factory/pipeline', admin: false },
   [PAGE_FACTORY_CHECKS]: { path: '/factory/checks', admin: false },
   [PAGE_FACTORY_DARK]: { path: '/factory/dark', admin: false },
+  [PAGE_DEMOS]: { path: '/demos', admin: false },
 }
 
 /**

@@ -5,6 +5,7 @@
 // navigator's currentTitle for the tab and the page-change announcement
 // (WCAG 2.4.2).
 import {
+  PAGE_DEMOS,
   PAGE_FACTORY,
   PAGE_FACTORY_CHECKS,
   PAGE_FACTORY_DARK,
@@ -24,4 +25,5 @@ export const pageTitles: Record<string, string> = {
   [PAGE_FACTORY_PIPELINE]: 'How a task travels',
   [PAGE_FACTORY_CHECKS]: 'Checks and acceptance',
   [PAGE_FACTORY_DARK]: 'Dark factory',
+  [PAGE_DEMOS]: 'Demos',
 }

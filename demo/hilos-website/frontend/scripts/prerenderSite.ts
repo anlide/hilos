@@ -8,6 +8,7 @@ import { createSSRApp, h, type Component } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 
 import {
+  PAGE_DEMOS,
   PAGE_FACTORY,
   PAGE_FACTORY_CHECKS,
   PAGE_FACTORY_DARK,
@@ -18,6 +19,7 @@ import {
 import { appName, pageTitles } from '../src/pages/pageTitles.js'
 import { router } from '../src/pages/routes.js'
 import About from '../src/views/About/About.vue'
+import Demos from '../src/views/Demos/Demos.vue'
 import Checks from '../src/views/Factory/Checks.vue'
 import Dark from '../src/views/Factory/Dark.vue'
 import Factory from '../src/views/Factory/Factory.vue'
@@ -42,6 +44,7 @@ const projectPages: Record<string, Component> = {
   [PAGE_FACTORY_PIPELINE]: Pipeline,
   [PAGE_FACTORY_CHECKS]: Checks,
   [PAGE_FACTORY_DARK]: Dark,
+  [PAGE_DEMOS]: Demos,
 }
 
 /** Resolve the build-time origin used by search-engine metadata. */

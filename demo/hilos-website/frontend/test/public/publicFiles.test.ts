@@ -34,15 +34,19 @@ describe('public static assets', () => {
     await window.happyDOM.close()
   })
 
-  it('ensures all prerendered home images and preview image exist in public/', async () => {
+  it('ensures all prerendered catalog images and the preview image exist in public/', async () => {
     const files = await renderSite(indexTemplate, 'https://hilos-dev.org')
+    const demosHtml = files['demos.html']
+    expect(demosHtml).toBeTruthy()
     const homeHtml = files['home.html']
     expect(homeHtml).toBeTruthy()
 
+    const catalogWindow = new Window()
+    catalogWindow.document.write(demosHtml)
     const window = new Window()
     window.document.write(homeHtml)
 
-    const images = [...window.document.querySelectorAll('#app img')]
+    const images = [...catalogWindow.document.querySelectorAll('#app img')]
     expect(images).toHaveLength(12)
 
     for (const img of images) {
@@ -61,6 +65,7 @@ describe('public static assets', () => {
     const ogImagePath = ogImageUrl.pathname.replace(/^\//, '')
     expect(existsSync(join(publicDir, ogImagePath))).toBe(true)
 
+    await catalogWindow.happyDOM.close()
     await window.happyDOM.close()
   })
 })

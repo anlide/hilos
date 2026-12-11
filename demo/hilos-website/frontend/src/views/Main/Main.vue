@@ -1,16 +1,16 @@
-<!-- The public introduction and demo catalog, independent of the session. -->
+<!-- The public introduction, independent of the session. -->
 <script setup lang="ts">
 import { HilosLink } from '@hilos/vue/base'
 
 import AuthorContacts from '../../contacts/AuthorContacts.vue'
-import { PAGE_HISTORY } from '../../pages/keys.js'
+import { PAGE_DEMOS, PAGE_HISTORY } from '../../pages/keys.js'
 import { router } from '../../pages/routes.js'
-import DemoCatalog from './DemoCatalog.vue'
 import HomeVideo from './HomeVideo.vue'
 
 defineOptions({ name: 'MainPage' })
 
 const historyHref = router.path(PAGE_HISTORY) ?? ''
+const demosHref = router.path(PAGE_DEMOS) ?? ''
 </script>
 
 <template>
@@ -51,7 +51,10 @@ const historyHref = router.path(PAGE_HISTORY) ?? ''
     </section>
 
     <HomeVideo />
-    <DemoCatalog />
+    <p class="mb-0">
+      <strong><HilosLink :to="demosHref">Demos</HilosLink></strong> —
+      Applications built on Hilos. Open one in two windows.
+    </p>
 
     <section aria-labelledby="home-contact-title">
       <h2 id="home-contact-title">Contact the author</h2>

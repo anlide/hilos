@@ -36,4 +36,7 @@ final class PageConstants
 
     /** @var string HilosWebsite dark factory page */
     public const string FACTORY_DARK = 'factory_dark';
+
+    /** @var string HilosWebsite demos catalog page */
+    public const string DEMOS = 'demos';
 }

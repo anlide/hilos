@@ -1,16 +1,14 @@
+<!-- The demo catalog of the Demos page (PAGE_DEMOS): two groups of cards
+under the page head; the cards are accepted text, carried over from the home
+page. -->
 <script setup lang="ts">
 const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
 </script>
 
 <template>
-  <section aria-labelledby="home-demos-title">
-    <h2 id="home-demos-title">Try the demos</h2>
-    <p>
-      Open a demo in two windows to see changes travel between them without a
-      reload.
-    </p>
-    <section aria-labelledby="home-featured-title" class="mt-4">
-      <h3 id="home-featured-title">Explore the working demos</h3>
+  <div>
+    <section aria-labelledby="demos-working-title">
+      <h2 id="demos-working-title">Working demos</h2>
       <div class="row row-cols-1 row-cols-md-2 row-cols-lg-3 g-4">
         <div class="col">
           <article class="card h-100">
@@ -23,7 +21,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Chat</h4>
+                  <h3 class="h5 mb-1">Chat</h3>
                   <span class="badge text-bg-success">Vue</span>
                 </div>
               </div>
@@ -55,7 +53,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">E-commerce shop</h4>
+                  <h3 class="h5 mb-1">E-commerce shop</h3>
                   <span class="badge text-bg-info">React</span>
                 </div>
               </div>
@@ -80,11 +78,11 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
         </div>
       </div>
     </section>
-    <section aria-labelledby="home-starters-title" class="mt-4">
-      <h3 id="home-starters-title">Application starters</h3>
+    <section aria-labelledby="demos-starters-title" class="mt-4">
+      <h2 id="demos-starters-title">Application starters</h2>
       <p>
-        These starters offer sign-in, an admin area and a live status page.
-        Their own products are still ahead.
+        These starters already have sign-in, an admin area and a live status
+        page. Their own products are still ahead.
       </p>
       <div class="row row-cols-1 row-cols-md-2 row-cols-lg-3 g-4">
         <div class="col">
@@ -98,7 +96,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">BTC tracker</h4>
+                  <h3 class="h5 mb-1">BTC tracker</h3>
                   <span class="badge text-bg-success">Vue</span>
                 </div>
               </div>
@@ -126,7 +124,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
               <div class="d-flex align-items-center gap-3">
                 <img src="/demos/pmd-large.svg" width="48" height="48" alt="" />
                 <div>
-                  <h4 class="h5 mb-1">PMD</h4>
+                  <h3 class="h5 mb-1">PMD</h3>
                   <span class="badge text-bg-success">Vue</span>
                 </div>
               </div>
@@ -156,7 +154,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Roblox game server</h4>
+                  <h3 class="h5 mb-1">Roblox game server</h3>
                   <span class="badge text-bg-success">Vue</span>
                 </div>
               </div>
@@ -189,7 +187,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">File gallery manager</h4>
+                  <h3 class="h5 mb-1">File gallery manager</h3>
                   <span class="badge text-bg-info">React</span>
                 </div>
               </div>
@@ -222,7 +220,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Solar system model</h4>
+                  <h3 class="h5 mb-1">Solar system model</h3>
                   <span class="badge text-bg-info">React</span>
                 </div>
               </div>
@@ -255,7 +253,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Tasks</h4>
+                  <h3 class="h5 mb-1">Tasks</h3>
                   <span class="badge text-bg-info">React</span>
                 </div>
               </div>
@@ -287,7 +285,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Concert tickets</h4>
+                  <h3 class="h5 mb-1">Concert tickets</h3>
                   <span class="badge text-bg-danger">Angular</span>
                 </div>
               </div>
@@ -318,7 +316,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Online testing</h4>
+                  <h3 class="h5 mb-1">Online testing</h3>
                   <span class="badge text-bg-danger">Angular</span>
                 </div>
               </div>
@@ -351,7 +349,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Polls</h4>
+                  <h3 class="h5 mb-1">Polls</h3>
                   <span class="badge text-bg-danger">Angular</span>
                 </div>
               </div>
@@ -383,7 +381,7 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
                   alt=""
                 />
                 <div>
-                  <h4 class="h5 mb-1">Preferans</h4>
+                  <h3 class="h5 mb-1">Preferans</h3>
                   <span class="badge text-bg-danger">Angular</span>
                 </div>
               </div>
@@ -405,5 +403,5 @@ const SOURCE_TREE = 'https://github.com/anlide/hilos/tree/total-refac'
         </div>
       </div>
     </section>
-  </section>
+  </div>
 </template>

@@ -29,6 +29,7 @@ use Demo\HilosWebsite\Fs\HilosWebsiteFsContext;
 use Demo\HilosWebsite\Groups\Hilos\NotificationsGroup;
 use Demo\HilosWebsite\Legal\HilosWebsiteLegalCatalog;
 use Demo\HilosWebsite\Notification\HilosWebsiteDeliveryChannelRegistry;
+use Demo\HilosWebsite\Pages\DemosPage;
 use Demo\HilosWebsite\Pages\FactoryPage;
 use Demo\HilosWebsite\Pages\Factory\ChecksPage;
 use Demo\HilosWebsite\Pages\Factory\DarkPage;
@@ -118,6 +119,7 @@ final class Hilos extends HilosFacade
         PipelinePage::PAGE => PipelinePage::class,
         ChecksPage::PAGE => ChecksPage::class,
         DarkPage::PAGE => DarkPage::class,
+        DemosPage::PAGE => DemosPage::class,
         DashboardPage::PAGE => DashboardPage::class,
         AnalyticsPage::PAGE => AnalyticsPage::class,
         BrowserSessionsPage::PAGE => BrowserSessionsPage::class,
