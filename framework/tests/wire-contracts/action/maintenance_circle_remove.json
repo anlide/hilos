@@ -1,0 +1,40 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "maintenance_circle_remove",
+        "data": { "memberId": 1 },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "maintenance_circle_remove",
+          "requestId": "1",
+          "message": "ann@example.test removed from the circle."
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "maintenance_circle_remove",
+          "reason": "This verifier is no longer in the circle",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

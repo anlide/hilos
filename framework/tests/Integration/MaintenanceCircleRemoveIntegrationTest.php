@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -23,6 +27,11 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenanceCirclePage;
 use Hilos\Pages\Maintenance\DTO\MaintenanceCircleRemoveActionDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 
 /**
  * Integration coverage for taking a verifier out from the maintenance section (HIL-1121).
@@ -79,6 +88,53 @@ final class MaintenanceCircleRemoveIntegrationTest extends HilosSessionIntegrati
         self::runCircleStub(down: true);
 
         parent::tearDown();
+    }
+
+    public function testCircleRemoveWireContract(): void
+    {
+        $action = HilosSignalConstants::MAINTENANCE_CIRCLE_REMOVE;
+        $factory = new HilosPageFactory(new MaintenanceCircleRemoveTestAgent(), MaintenanceCircleRemoveTestHilos::class);
+        $pages = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(MaintenanceCircleRemoveTestHilos::getPageActionRoutes()),
+        );
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new IdentityTestBrowser(7, true);
+        try {
+            WireContract::read('action/maintenance_circle_remove.json')->prove([
+                'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                    $case,
+                    $factory,
+                    self::ACCEPT_KEY,
+                    $action,
+                    MaintenanceCircleRemoveActionDTO::class,
+                    [MaintenanceCircleRemoveActionDTO::memberId => 1],
+                ),
+                'reply' => function (WireContractCase $case) use ($pages, $action): void {
+                    $memberId = $this->nameToCircle(self::ANN_EMAIL);
+                    self::assertSame(1, $memberId);
+
+                    $pages->dispatchAction(new WebSocketActionSignalDTO(
+                        self::ACCEPT_KEY,
+                        $action,
+                        [MaintenanceCircleRemoveActionDTO::memberId => $memberId],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ), 'websocket');
+                    MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+                },
+                'refused' => function (WireContractCase $case) use ($pages, $action): void {
+                    $pages->dispatchAction(new WebSocketActionSignalDTO(
+                        self::ACCEPT_KEY,
+                        $action,
+                        [MaintenanceCircleRemoveActionDTO::memberId => self::MISSING_MEMBER_ID],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ), 'websocket');
+                    MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     /**
@@ -247,6 +303,11 @@ final class MaintenanceCircleRemoveIntegrationTest extends HilosSessionIntegrati
  */
 final class MaintenanceCircleRemoveTestPage extends AbstractHilosMaintenanceCirclePage
 {
+}
+
+abstract class MaintenanceCircleRemoveTestHilos extends Hilos
+{
+    public const array PAGES = [HilosPageConstants::HILOS_MAINTENANCE_CIRCLE => MaintenanceCircleRemoveTestPage::class];
 }
 
 /**

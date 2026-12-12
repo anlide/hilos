@@ -1,0 +1,75 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_maintenance_nodes",
+          "payload": {
+            "data": {
+              "pageLabel": "Nodes",
+              "pageLead": "Maintenance reports from the cluster nodes.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_maintenance", "label": "Maintenance" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_maintenance",
+                "label": "Maintenance",
+                "lead": "Node freeze under a destructive operation and manual maintenance: its state, the verifier circle, closing the system to visitors, and the way out of the window."
+              },
+              "pageTabs": [
+                { "page": "hilos_maintenance", "label": "Overview" },
+                { "page": "hilos_maintenance_nodes", "label": "Nodes" }
+              ]
+            },
+            "windows": {
+              "hilosMaintenanceNodes": {
+                "rows": [
+                  {
+                    "rowKey": "node-a",
+                    "slots": {
+                      "node": {
+                        "nodeId": "node-a",
+                        "nodeName": null,
+                        "phase": "verifying",
+                        "quiesced": true,
+                        "isLeader": false,
+                        "isInitiator": false,
+                        "reportState": "current"
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "node-b",
+                    "slots": {
+                      "node": {
+                        "nodeId": "node-b",
+                        "nodeName": null,
+                        "phase": "inactive",
+                        "quiesced": null,
+                        "isLeader": false,
+                        "isInitiator": false,
+                        "reportState": "current"
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "nodeId", "direction": "asc" }],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 2,
+                "totalExact": true,
+                "firstAnchor": { "nodeName": null, "nodeId": "node-a" },
+                "lastAnchor": { "nodeName": null, "nodeId": "node-b" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -51,7 +51,10 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -102,6 +105,38 @@ final class HilosMaintenanceDisableActionTest extends TestCase
         Hilos::$rt = null;
         Hilos::$cluster = $this->previousCluster;
         parent::tearDown();
+    }
+
+    public function testDisableWireContract(): void
+    {
+        WireContract::read('action/maintenance_disable.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                HilosSignalConstants::MAINTENANCE_DISABLE,
+                MaintenanceDisableActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case): void {
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $this->deliverAsk();
+                $exit = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_DISABLE)->data;
+                self::assertInstanceOf(ProtectedModeDisableSignalData::class, $exit);
+                $this->confirmProtectedModeDisable($exit);
+                $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
+                $this->agent->onTick();
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => function (WireContractCase $case): void {
+                $this->row->phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $this->row->initiatorAgentType = 'other-agent';
+                $this->deliverAsk();
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+        ]);
     }
 
     public function testServerIdentityTravelsThroughDeclaredAskAndDoneRoutesAfterPageRecreation(): void
@@ -408,10 +443,10 @@ final class HilosMaintenanceDisableActionTest extends TestCase
         );
     }
 
-    private function dispatch(array $data = []): void
+    private function dispatch(array $data = [], string $requestId = self::REQUEST_ID): void
     {
         $this->pages->dispatchAction(new WebSocketActionSignalDTO(
-            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_DISABLE, $data, self::REQUEST_ID,
+            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_DISABLE, $data, $requestId,
         ), 'websocket');
     }
 

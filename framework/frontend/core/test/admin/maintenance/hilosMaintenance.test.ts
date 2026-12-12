@@ -15,6 +15,7 @@ import {
   MAINTENANCE_STATE_SIGNAL,
   MAINTENANCE_STATE_SIGNAL_SCHEMAS,
   maintenancePassReplySchema,
+  type HilosMaintenanceActions,
   type HilosMaintenancePassReply,
   type HilosMaintenanceCircleTableView,
   type HilosMaintenanceContext,
@@ -28,23 +29,36 @@ import {
   hilosMaintenanceWatchdogThresholds,
   resolveHilosMaintenanceCircleRow,
 } from '../../../src/admin/maintenance/hilosMaintenance.js'
+import { createHilosMaintenanceNodesTable } from '../../../src/admin/maintenance/hilosMaintenanceNodes.js'
+import { createHilosMaintenanceWordsTable } from '../../../src/admin/maintenance/hilosMaintenanceWords.js'
 import { HILOS_TABLE_ACTIONS_KEY } from '../../../src/table/hilosTableColumn.js'
 import { formatMoment } from '../../../src/format/moment.js'
 import { bindTimeZoneState } from '../../../src/timeZone/timeZoneState.js'
 import type { ActionSuccessSignal } from '../../../src/protocol/parseSignal.js'
-import { ActionLifecycle } from '../../../src/connection/actionLifecycle.js'
+import {
+  ActionError,
+  ActionLifecycle,
+} from '../../../src/connection/actionLifecycle.js'
 import { Emitter } from '../../../src/connection/events.js'
 import {
-  type HilosConnection,
+  HilosConnection,
   type HilosConnectionEventMap,
   type TableViewportDescriptor,
   type TableWindowDescriptorSource,
 } from '../../../src/connection/HilosConnection.js'
+import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { type TableRow } from '../../../src/state/TableRowsStore.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../../src/protocol/constants.js'
+import { bindPageScope } from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from '../../wireContract/wireContract.js'
 
 /** A view whose main action records that it was pressed. */
 function circleView(pressed: string[] = []): HilosMaintenanceCircleTableView {
@@ -609,6 +623,157 @@ describe('createHilosMaintenanceCircleTable', () => {
 })
 
 describe('createHilosMaintenanceActions', () => {
+  it.each([
+    {
+      name: 'enable',
+      sample: () => readWireContract('action/maintenance_enable.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceEnable(),
+      message: 'Maintenance is on — the system is closed to visitors',
+      reason:
+        'Another operation is already running on this node; wait for it to finish',
+    },
+    {
+      name: 'disable',
+      sample: () => readWireContract('action/maintenance_disable.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceDisable(),
+      message: 'Maintenance is off — pages are reloading',
+      reason: 'manual maintenance was initiated by another agent',
+    },
+    {
+      name: 'pass',
+      sample: () => readWireContract('action/maintenance_pass.json'),
+      send: (actions: HilosMaintenanceActions) => actions.sendMaintenancePass(),
+      message: 'Code issued',
+      reply: { pass: 'manual-sample-pass' },
+      reason: 'manual maintenance was initiated by another agent',
+    },
+    {
+      name: 'restore_pass',
+      sample: () => readWireContract('action/maintenance_restore_pass.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceRestorePass(),
+      message: 'Code issued',
+      reply: { pass: 'restore-sample-pass' },
+      reason: 'This agent did not start the restore',
+    },
+    {
+      name: 'restore_open',
+      sample: () => readWireContract('action/maintenance_restore_open.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceRestoreOpen(),
+      message: 'The system is open',
+      reason: 'This agent did not start the restore',
+    },
+    {
+      name: 'restore_close',
+      sample: () => readWireContract('action/maintenance_restore_close.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceRestoreClose(),
+      message: 'The window is closed again',
+      reason: 'This agent did not start the restore',
+    },
+    {
+      name: 'circle_add',
+      sample: () => readWireContract('action/maintenance_circle_add.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceCircleAdd('operator@example.test'),
+      message: 'operator@example.test added to the circle.',
+      reason: 'This address is already in the circle',
+    },
+    {
+      name: 'circle_remove',
+      sample: () => readWireContract('action/maintenance_circle_remove.json'),
+      send: (actions: HilosMaintenanceActions) =>
+        actions.sendMaintenanceCircleRemove(1),
+      message: 'ann@example.test removed from the circle.',
+      reason: 'This verifier is no longer in the circle',
+    },
+  ])(
+    'sends and settles $name on the wire',
+    async ({ sample, send, message, reply, reason }) => {
+      const submit = () => {
+        const socket = new Socket()
+        const connection = new HilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+        })
+        const actions = createHilosMaintenanceActions({
+          connection,
+          scopes: new ScopeManager(),
+          actions: new ActionLifecycle(connection),
+        })
+        connection.connect()
+        socket.emit('open')
+
+        const handle = send(actions)
+        const sent = String(socket.send.mock.lastCall?.[0])
+        const settled = handle.done.then(
+          (result) => ({ result }),
+          (error: unknown) => ({ error }),
+        )
+
+        return { socket, connection, handle, sent, settled }
+      }
+
+      const answer = (
+        contractCase: WireContractCase,
+        outcome: 'success' | 'fail',
+      ) => {
+        const { socket, connection, handle, sent, settled } = submit()
+        try {
+          const { action } = JSON.parse(sent) as { action: string }
+          const data = contractCase.frame.data as WireJsonObject
+          expect(data.action).toBe(action)
+          expect(data.requestId).toBe(handle.requestId)
+          expect(contractCase.frame.requestId).toBe(handle.requestId)
+          expect(contractCase.frame.outcome).toBe(outcome)
+
+          socket.emit('message', { data: contractCase.text })
+
+          return { action, settled }
+        } finally {
+          // Closing settles the request even if the frame did not correlate.
+          connection.close()
+        }
+      }
+
+      await sample().prove({
+        request: async (contractCase) => {
+          const { connection, sent, settled } = submit()
+          try {
+            contractCase.expectSent(sent)
+          } finally {
+            connection.close()
+          }
+          expect(await settled).toMatchObject({
+            error: expect.any(ActionError),
+          })
+        },
+        reply: async (contractCase) => {
+          const { settled } = answer(contractCase, 'success')
+          expect(await settled).toEqual({ result: { message, reply } })
+        },
+        refused: async (contractCase) => {
+          const { settled, action } = answer(contractCase, 'fail')
+          const result = await settled
+          expect(result).toMatchObject({ error: expect.any(ActionError) })
+          expect(result).toMatchObject({
+            error: {
+              action,
+              outcome: 'fail',
+              message: reason,
+              errorType: undefined,
+              errorDetail: undefined,
+              errorCode: undefined,
+            },
+          })
+        },
+      })
+    },
+  )
+
   it('dispatches restore pass with the code schema and open or close with an empty payload', () => {
     const sendAction = vi.fn(() => true)
     const actions = new ActionLifecycle({
@@ -842,6 +1007,169 @@ describe('createHilosMaintenanceActions', () => {
     ])
   })
 })
+describe('Maintenance page response wire contracts', () => {
+  const maintenanceLead =
+    'Node freeze under a destructive operation and manual maintenance: its state, the verifier circle, closing the system to visitors, and the way out of the window.'
+  const overviewTab = { page: HilosPages.MAINTENANCE, label: 'Overview' }
+
+  it.each([
+    {
+      label: 'Maintenance',
+      lead: maintenanceLead,
+      page: HilosPages.MAINTENANCE,
+      tabs: [overviewTab],
+      sample: () => readWireContract('page/hilos_maintenance.json'),
+    },
+    {
+      label: 'Circle',
+      lead: 'Who will check the system after an operation.',
+      page: HilosPages.MAINTENANCE_CIRCLE,
+      tabs: [
+        overviewTab,
+        { page: HilosPages.MAINTENANCE_CIRCLE, label: 'Circle' },
+      ],
+      sample: () => readWireContract('page/hilos_maintenance_circle.json'),
+      window: {
+        create: (context: HilosMaintenanceContext) =>
+          createHilosMaintenanceCircleTable(
+            context,
+            circleView(),
+            HilosPages.MAINTENANCE_CIRCLE,
+          ),
+        limit: 10,
+        rows: [],
+      },
+    },
+    {
+      label: 'Nodes',
+      lead: 'Maintenance reports from the cluster nodes.',
+      page: HilosPages.MAINTENANCE_NODES,
+      tabs: [
+        overviewTab,
+        { page: HilosPages.MAINTENANCE_NODES, label: 'Nodes' },
+      ],
+      sample: () => readWireContract('page/hilos_maintenance_nodes.json'),
+      window: {
+        create: createHilosMaintenanceNodesTable,
+        limit: 25,
+        rows: [
+          {
+            nodeId: 'node-a',
+            phase: 'verifying',
+            quiesced: true,
+            reportState: 'current',
+          },
+          {
+            nodeId: 'node-b',
+            phase: 'inactive',
+            quiesced: null,
+            reportState: 'current',
+          },
+        ],
+      },
+    },
+    {
+      label: 'Words',
+      lead: 'The words used to announce maintenance.',
+      page: HilosPages.MAINTENANCE_WORDS,
+      tabs: [
+        overviewTab,
+        { page: HilosPages.MAINTENANCE_WORDS, label: 'Words' },
+      ],
+      sample: () => readWireContract('page/hilos_maintenance_words.json'),
+      window: {
+        create: createHilosMaintenanceWordsTable,
+        limit: 25,
+        rows: [
+          {
+            operation: 'default',
+            title: 'Maintenance in progress',
+            bannerMessage:
+              'Maintenance has finished and is being verified. The system is still closed to everyone else.',
+            usesDefault: false,
+          },
+          {
+            operation: 'manual_maintenance',
+            title: 'Closed for maintenance',
+            bannerMessage:
+              'Manual maintenance is on: the system is closed to visitors. Turn it off in the Maintenance section.',
+            usesDefault: false,
+          },
+          {
+            operation: 'restore',
+            title: null,
+            bannerMessage: null,
+            usesDefault: true,
+          },
+        ],
+      },
+    },
+  ])('opens the $label scope from its page response', async (entry) => {
+    await entry.sample().prove({
+      admin: (contractCase) => {
+        const socket = new Socket()
+        const { connection, actions } = createHilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const table = entry.window?.create({ connection, scopes, actions })
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(entry.page)
+          table?.start()
+
+          expect(pages.pageIdentity.get()).toBeUndefined()
+          if (table !== undefined) {
+            expect(table.controller.loaded.get()).toBe(false)
+          }
+          socket.emit('message', { data: contractCase.text })
+
+          expect(pages.pageIdentity.get()).toEqual({
+            label: entry.label,
+            lead: entry.lead,
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.MAINTENANCE, label: 'Maintenance' },
+            ],
+            children: [],
+            pageHeadOwner: {
+              page: HilosPages.MAINTENANCE,
+              label: 'Maintenance',
+              lead: maintenanceLead,
+              icon: null,
+            },
+            pageTabs: entry.tabs,
+          })
+          if (table !== undefined && entry.window !== undefined) {
+            const { controller } = table
+            expect(controller.loaded.get()).toBe(true)
+            expect(controller.frame.footer.get()).toMatchObject({
+              totalCount: entry.window.rows.length,
+              totalExact: true,
+            })
+            expect(controller.rows.get().map((view) => view.row)).toMatchObject(
+              entry.window.rows,
+            )
+            expect(
+              Object.values(connection.tableWindowDescriptors()),
+            ).toMatchObject([{ limit: entry.window.limit }])
+            expect(controller.rowsBefore.get()).toBe(0)
+          }
+        } finally {
+          table?.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+})
+
 const STARTED_AT = '2026-10-10T10:00:00+00:00'
 const NOW = Date.parse('2026-10-10T10:23:00+00:00')
 
@@ -880,6 +1208,58 @@ function state(
 }
 
 describe('maintenance state frame', () => {
+  it('reads the first and viewer state frames through the connection', async () => {
+    const readState = (
+      contractCase: WireContractCase,
+      expected: HilosMaintenanceState,
+    ) => {
+      const socket = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: () => socket,
+      })
+      const handle = createHilosMaintenanceState({
+        connection,
+        actions,
+        scopes: new ScopeManager(),
+      })
+      const parsed = vi.fn()
+      connection.on('projectSignal', parsed)
+
+      try {
+        connection.connect()
+        socket.emit('open')
+        handle.start()
+        expect(handle.state.get()).toBeNull()
+        expect(parsed).not.toHaveBeenCalled()
+
+        socket.emit('message', { data: contractCase.text })
+
+        expect(parsed).toHaveBeenCalledExactlyOnceWith(
+          expect.objectContaining({
+            type: MAINTENANCE_STATE_SIGNAL,
+            data: contractCase.frame.data,
+          }),
+        )
+        expect(handle.state.get()).toEqual(expected)
+        expect(handle.state.get()?.watchdogAlertEmails).toBe(
+          expected.watchdogAlertEmails,
+        )
+      } finally {
+        handle.dispose()
+        connection.close()
+      }
+    }
+
+    await readWireContract(
+      'frame/subscription_page_hilos_maintenance.json',
+    ).prove({
+      first: (contractCase) => readState(contractCase, state()),
+      viewer: (contractCase) =>
+        readState(contractCase, state({ watchdogAlertEmails: HIDDEN_VALUE })),
+    })
+  })
+
   it.each(['North', null])(
     'keeps registry names and watchdog pairs %s',
     (nodeName) => {

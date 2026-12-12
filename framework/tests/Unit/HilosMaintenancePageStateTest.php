@@ -13,6 +13,7 @@ use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalData;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
@@ -34,6 +35,9 @@ use Hilos\Runtime\State\Item\HilosClusterNode;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -155,6 +159,44 @@ final class HilosMaintenancePageStateTest extends TestCase
             HilosMaintenanceStateSignalData::watchdogManualRestartIsNormal => null,
         ], $this->payload($signal));
         $this->assertSame(SignalTypeConstants::PAGE_RESPONSE, Hilos::$sr?->getNextQueuedSignal()?->signalName->getName());
+    }
+
+    public function testSendsTheOverviewAnswerOfItsWireContractSample(): void
+    {
+        WireContract::read('page/hilos_maintenance.json')->prove([
+            'admin' => function (WireContractCase $case): void {
+                $router = $this->getMockBuilder(SignalRouter::class)->onlyMethods(['hilosClass'])->getMock();
+                $router->method('hilosClass')->willReturn(MaintenanceStateTestHilos::class);
+                Hilos::$sr = $router;
+                MaintenanceStateTestHilos::initBrowser(new IdentityTestBrowser(userId: 1, admin: true));
+                try {
+                    $this->mount(StateProtectedModeRuntime::PHASE_INACTIVE);
+                    $this->page()->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+
+                    $state = Hilos::$sr?->getNextQueuedSignal();
+                    self::assertSame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_MAINTENANCE, $state?->signalName->getName());
+                    $response = Hilos::$sr?->getNextQueuedSignal();
+                    self::assertNotNull($response);
+                    self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $response->signalName->getName());
+                    $case->assertSent(WireContractServer::frame($response));
+                } finally {
+                    Hilos::initBrowser();
+                }
+            },
+        ]);
+    }
+
+    public function testSendsTheStateFramesOfItsWireContractSample(): void
+    {
+        WireContract::read('frame/subscription_page_hilos_maintenance.json')->prove([
+            'first' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->subscribeForOpenState()));
+            },
+            'viewer' => function (WireContractCase $case): void {
+                Hilos::$browser = new MaintenanceStateViewerBrowser();
+                $case->assertSent(WireContractServer::frame($this->subscribeForOpenState()));
+            },
+        ]);
     }
 
     public function testNoRuntimeRowSendsNoStateFrame(): void
@@ -795,6 +837,19 @@ final class HilosMaintenancePageStateTest extends TestCase
         $this->assertSame($policy, $wire[HilosMaintenanceStateSignalData::watchdogManualRestartIsNormal]);
     }
 
+    /** @return SignalDTO The state frame that leaves before the open page's answer */
+    private function subscribeForOpenState(): SignalDTO
+    {
+        $this->mount(StateProtectedModeRuntime::PHASE_INACTIVE);
+        $this->page()->onSubscribe(self::ACCEPT_KEY, new PageRouteParams([]));
+        $frame = Hilos::$sr?->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertSame(SignalTypeConstants::PAGE_RESPONSE, Hilos::$sr?->getNextQueuedSignal()?->signalName->getName());
+        self::assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        return $frame;
+    }
+
     private function page(): MaintenanceStateTestPage
     {
         return new MaintenanceStateTestPage(new MaintenanceStateTestAgent());
@@ -879,6 +934,11 @@ final class HilosMaintenancePageStateTest extends TestCase
 
 final class MaintenanceStateTestPage extends AbstractHilosMaintenancePage
 {
+}
+
+abstract class MaintenanceStateTestHilos extends Hilos
+{
+    public const array PAGES = [MaintenanceStateTestPage::PAGE => MaintenanceStateTestPage::class];
 }
 
 final class MaintenanceStateTestRtContext extends RtContext

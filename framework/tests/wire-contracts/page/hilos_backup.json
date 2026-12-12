@@ -1,0 +1,73 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_backup",
+          "payload": {
+            "data": {
+              "backupRestore": { "uiEnabled": true, "targetEnv": "test" },
+              "backupReopen": { "offered": true },
+              "pageLabel": "Backups",
+              "pageLead": "Database and file backup jobs and their history.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_backup", "label": "Backups" }
+              ],
+              "pageChildren": []
+            },
+            "windows": {
+              "hilosBackups": {
+                "rows": [
+                  {
+                    "rowKey": "2026-08-24_11-00-00",
+                    "slots": {
+                      "backup": {
+                        "rowKey": "2026-08-24_11-00-00",
+                        "createdAt": "2026-08-24T11:00:00.000000Z",
+                        "env": "test",
+                        "scope": "full",
+                        "sizeBytes": 512,
+                        "durationSeconds": 4,
+                        "keep": false,
+                        "status": "success",
+                        "finished": true,
+                        "failureReason": null,
+                        "checksumState": "none",
+                        "verifiedAt": null,
+                        "shipState": "none",
+                        "shippedAt": null,
+                        "shipError": null,
+                        "restorePhase": null,
+                        "restoreOutcome": null,
+                        "restoreFinishedAt": null,
+                        "restoreFailureReason": null,
+                        "restoreDatabaseTouched": false,
+                        "restoreMigrationDecision": "allow",
+                        "restoreMigrationBehind": null,
+                        "restoreMigrationNotice": "connection 1: archive records no migration level (sidecar predates the field); restoring without the compatibility check",
+                        "holderNode": null,
+                        "holderNodeName": null,
+                        "journalArchiveOmissions": []
+                      }
+                    }
+                  }
+                ],
+                "sort": [{ "field": "createdAt", "direction": "desc" }],
+                "filter": { "timeZone": "UTC" },
+                "limit": 10,
+                "totalCount": 1,
+                "totalExact": true,
+                "firstAnchor": { "createdAt": "2026-08-24T11:00:00.000000Z", "rowKey": "2026-08-24_11-00-00" },
+                "lastAnchor": { "createdAt": "2026-08-24T11:00:00.000000Z", "rowKey": "2026-08-24_11-00-00" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

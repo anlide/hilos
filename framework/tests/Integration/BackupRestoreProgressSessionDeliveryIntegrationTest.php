@@ -6,30 +6,30 @@ namespace Hilos\Tests\Integration;
 
 use Closure;
 use Hilos\Backup\Agent\BackupAgent;
-use Hilos\Backup\Agent\DTO\BackupRestoreProgressSignalData;
+use Hilos\Backup\BackupScope;
+use Hilos\Backup\BackupStatus;
+use Hilos\Backup\RestorePhase;
 use Hilos\Constants\HilosSignalConstants;
-use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Daemon\AgentDaemonInterface;
 use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Daemon\DaemonManager;
-use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Router\DTO\SignalDTO;
-use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
-use Hilos\Core\Router\SignalSource;
-use Hilos\Core\Router\SignalType;
-use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\State\Item\RestoreRuntime as StateRestoreRuntime;
+use Hilos\Runtime\View\Item\RestoreRuntime;
 use Hilos\Socket\Client\Interface\WebSocketClientInterface;
 use Hilos\Socket\Client\WebSocketClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\Worker\DTO\WorkerAgentMessageDTO;
 use Hilos\Socket\Server\WebSocketServer;
 use Hilos\Socket\Server\WorkerServer;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use LogicException;
 use PHPUnit\Framework\TestCase;
@@ -61,6 +61,8 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
     private const string STRANGER_SESSION_TOKEN = 'fedcba9876543210fedcba9876543210';
 
     private const string BACKUP_ID = '2026-08-24_11-00-00';
+
+    private const string FAILURE_REASON = 'the archive checksum did not match';
 
     private ?SignalRouter $previousSignalRouter = null;
 
@@ -103,12 +105,13 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
         $reloaded = $server->connect(self::INITIATOR_SESSION_TOKEN);
         $server->forgetHandshakeBytes();
 
-        $this->queueProgress('importing');
+        $this->queueProgress(RestorePhase::IMPORTING);
         $manager->dispatch();
         $server->drainDeliveries();
 
         foreach ([$started, $reloaded] as $probe) {
-            $frame = $this->deliveredFrame($probe);
+            $frame = json_decode($this->deliveredFrame($probe), true, flags: JSON_THROW_ON_ERROR);
+            $this->assertIsArray($frame);
             $this->assertSame(HilosSignalConstants::BACKUP_RESTORE_PROGRESS, $frame['type'] ?? null);
             $this->assertSame(self::BACKUP_ID, $frame['data']['backupId'] ?? null);
             $this->assertSame('importing', $frame['data']['phase'] ?? null);
@@ -132,7 +135,7 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
         $stranger = $server->connect(self::STRANGER_SESSION_TOKEN);
         $server->forgetHandshakeBytes();
 
-        $this->queueProgress('importing');
+        $this->queueProgress(RestorePhase::IMPORTING);
         $manager->dispatch();
         $server->drainDeliveries();
 
@@ -150,54 +153,84 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
         $watching = $server->connect(self::INITIATOR_SESSION_TOKEN);
         $server->forgetHandshakeBytes();
 
-        $this->queueProgress('failed', 'the archive checksum did not match');
+        $this->queueProgress(RestorePhase::FAILED, self::FAILURE_REASON);
         $manager->dispatch();
         $server->drainDeliveries();
 
-        $frame = $this->deliveredFrame($watching);
+        $frame = json_decode($this->deliveredFrame($watching), true, flags: JSON_THROW_ON_ERROR);
+        $this->assertIsArray($frame);
         $this->assertSame('error', $frame['data']['outcome'] ?? null);
-        $this->assertSame('the archive checksum did not match', $frame['data']['failureReason'] ?? null);
+        $this->assertSame(self::FAILURE_REASON, $frame['data']['failureReason'] ?? null);
         $this->assertSame('2026-08-24T11:00:00.000000Z', $frame['data']['startedAt']);
         $this->assertSame('2026-08-24T11:01:00.123456Z', $frame['data']['phaseStartedAt']);
         $this->assertSame('2026-08-24T11:02:00.654321Z', $frame['data']['finishedAt']);
     }
 
-    /**
-     * Queues one progress frame the way {@see BackupAgent::reportRestoreProgress()} does: the
-     * payload it builds, addressed by the hash of the initiator's session token. The worker JSON
-     * crosses a real socket into WorkerClient before the master dispatches it to the session.
-     *
-     * @param string $phase Restore phase the frame reports
-     * @param ?string $failureReason Why the run failed, or null while it is still going
-     * @throws InvalidArgumentException When the queued signal carries an empty name
-     */
-    private function queueProgress(string $phase, ?string $failureReason = null): void
+    public function testSendsTheRestoreProgressWireContract(): void
     {
-        $progress = new BackupRestoreProgressSignalData(
-            running: $failureReason === null,
-            backupId: self::BACKUP_ID,
-            scope: 'full',
-            phase: $phase,
-            phaseStartedAt: '2026-08-24T11:01:00.123456Z',
-            startedAt: '2026-08-24T11:00:00.000000Z',
-            finishedAt: $failureReason === null ? null : '2026-08-24T11:02:00.654321Z',
-            outcome: $failureReason === null ? null : 'error',
-            failureReason: $failureReason,
-            estimatedSeconds: null,
-            rehydrateComplete: $failureReason === null,
-            rehydrateProblems: [],
-            databaseTouched: $failureReason !== null,
-        );
+        WireContract::read('frame/backup_restore_progress.json')->prove([
+            'importing' => function (WireContractCase $case): void {
+                $case->assertSent($this->deliverProgress(RestorePhase::IMPORTING));
+            },
+            'failed' => function (WireContractCase $case): void {
+                $case->assertSent($this->deliverProgress(RestorePhase::FAILED, self::FAILURE_REASON));
+            },
+        ]);
+    }
 
-        $signal = new SignalDTO(
-            signalSource: new SignalSource(SignalSource::AGENT),
-            signalType: new SignalType(SignalTypeConstants::WS_SESSION),
-            signalName: new SignalName(HilosSignalConstants::BACKUP_RESTORE_PROGRESS),
-            data: new WebSocketSignalData(
-                data: $progress,
-                targetSessionTokenHash: StateProtectedModeRuntime::hashSessionToken(self::INITIATOR_SESSION_TOKEN),
-            ),
+    /**
+     * Delivers the first progress frame on a fresh initiator connection.
+     *
+     * @param RestorePhase $phase Restore phase the frame reports
+     * @param ?string $failureReason Why the run failed, or null while it is still going
+     * @return string Application signal JSON delivered by the daemon
+     */
+    private function deliverProgress(RestorePhase $phase, ?string $failureReason = null): string
+    {
+        $manager = new RestoreProgressDeliveryTestManager();
+        $server = $manager->addWebSocketServer();
+        $watching = $server->connect(self::INITIATOR_SESSION_TOKEN);
+        $server->forgetHandshakeBytes();
+
+        $this->queueProgress($phase, $failureReason);
+        $manager->dispatch();
+        $server->drainDeliveries();
+
+        return $this->deliveredFrame($watching);
+    }
+
+    /**
+     * Has {@see BackupAgent} send a prepared restore snapshot to the initiator's session. The
+     * worker JSON crosses a real socket into WorkerClient before the master dispatches it.
+     *
+     * @param RestorePhase $phase Restore phase the frame reports
+     * @param ?string $failureReason Why the run failed, or null while it is still going
+     */
+    private function queueProgress(RestorePhase $phase, ?string $failureReason = null): void
+    {
+        $runtime = new RestoreRuntime(StateRestoreRuntime::fromRow([
+            StateRestoreRuntime::running => $failureReason === null,
+            StateRestoreRuntime::backupId => self::BACKUP_ID,
+            StateRestoreRuntime::scope => BackupScope::FULL->value,
+            StateRestoreRuntime::phase => $phase->value,
+            StateRestoreRuntime::phaseStartedAt => '2026-08-24T11:01:00.123456Z',
+            StateRestoreRuntime::startedAt => '2026-08-24T11:00:00.000000Z',
+            StateRestoreRuntime::finishedAt => $failureReason === null ? null : '2026-08-24T11:02:00.654321Z',
+            StateRestoreRuntime::outcome => $failureReason === null ? null : BackupStatus::ERROR->value,
+            StateRestoreRuntime::failureReason => $failureReason,
+            StateRestoreRuntime::estimatedSeconds => null,
+            StateRestoreRuntime::rehydrateComplete => false,
+            StateRestoreRuntime::rehydrateProblems => [],
+            StateRestoreRuntime::databaseTouched => true,
+        ]));
+        new ReflectionMethod(BackupAgent::class, 'sendRestoreProgress')->invoke(
+            new BackupAgent(),
+            $runtime,
+            'accept-initiator',
+            StateProtectedModeRuntime::hashSessionToken(self::INITIATOR_SESSION_TOKEN),
         );
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
         $pair = [];
         $this->assertTrue(socket_create_pair(AF_UNIX, SOCK_STREAM, 0, $pair));
         try {
@@ -220,12 +253,12 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
     }
 
     /**
-     * Decodes the one frame the dispatch pass queued and a due delivery drain wrote to this connection.
+     * Reads the JSON the dispatch and delivery passes wrote to this connection.
      *
      * @param WebSocketClientTestProbe $probe Connection to read the delivery off
-     * @return array<string, mixed> Decoded signal frame
+     * @return string Application signal JSON inside the WebSocket frame
      */
-    private function deliveredFrame(WebSocketClientTestProbe $probe): array
+    private function deliveredFrame(WebSocketClientTestProbe $probe): string
     {
         $bytes = $probe->outboundBytes();
         $this->assertNotSame('', $bytes, 'Nothing was written to this connection');
@@ -234,10 +267,7 @@ final class BackupRestoreProgressSessionDeliveryIntegrationTest extends TestCase
         $headerLength = $lengthByte === 126 ? 4 : 2;
         $payloadLength = $lengthByte === 126 ? unpack('n', substr($bytes, 2, 2))[1] : $lengthByte;
 
-        $decoded = json_decode(substr($bytes, $headerLength, $payloadLength), true);
-        $this->assertIsArray($decoded);
-
-        return $decoded;
+        return substr($bytes, $headerLength, $payloadLength);
     }
 }
 

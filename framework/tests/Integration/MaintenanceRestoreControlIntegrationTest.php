@@ -16,6 +16,7 @@ use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
 use Hilos\Core\Agent\Hilos\AbstractHilosIndexAgent;
 use Hilos\Core\Page\ActionRouteConfig;
@@ -33,6 +34,9 @@ use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
 use Hilos\Pages\Maintenance\DTO\HilosMaintenanceStateSignalData;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreCloseActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestoreOpenActionDTO;
+use Hilos\Pages\Maintenance\DTO\MaintenanceRestorePassActionDTO;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlDoneSignalData;
 use Hilos\ProtectedMode\DTO\MaintenanceRestoreControlSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeDisableSignalData;
@@ -52,7 +56,10 @@ use Hilos\Socket\Command\DTO\CommandRequestDTO;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
 use ReflectionProperty;
@@ -74,6 +81,8 @@ final class MaintenanceRestoreControlIntegrationTest extends TestCase
     private ?ClusterContext $previousCluster = null;
 
     private BackupAgent $operator;
+
+    private HilosPageFactory $factory;
 
     private PageSignalRouter $pages;
 
@@ -107,8 +116,9 @@ final class MaintenanceRestoreControlIntegrationTest extends TestCase
         ]);
         $rt->mountFeatureItem(StateProtectedModeRuntime::RT_ITEM, $this->row);
         $this->operator = new BackupAgent();
+        $this->factory = new HilosPageFactory(new MaintenanceRestoreControlIndex(), MaintenanceRestoreControlHilos::class);
         $this->pages = new PageSignalRouter(
-            new HilosPageFactory(new MaintenanceRestoreControlIndex(), MaintenanceRestoreControlHilos::class),
+            $this->factory,
             new ActionRouteConfig(MaintenanceRestoreControlHilos::getPageActionRoutes()),
             new SignalRouteConfig(MaintenanceRestoreControlHilos::getPageSignalRoutes()),
         );
@@ -123,6 +133,93 @@ final class MaintenanceRestoreControlIntegrationTest extends TestCase
         Hilos::$rt = null;
         Hilos::$cluster = $this->previousCluster;
         parent::tearDown();
+    }
+
+    public function testRestorePassWireContract(): void
+    {
+        $action = HilosSignalConstants::MAINTENANCE_RESTORE_PASS;
+        WireContract::read('action/maintenance_restore_pass.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                $action,
+                MaintenanceRestorePassActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case) use ($action): void {
+                $this->dispatch($action, MaintenanceActionWireProof::REQUEST_ID);
+                $signal = $this->nextNamed(HilosSignalConstants::MAINTENANCE_AGENT_RESTORE_CONTROL);
+                self::assertInstanceOf(AgentSignalData::class, $signal->data);
+                $ask = $signal->data->data;
+                self::assertInstanceOf(MaintenanceRestoreControlSignalData::class, $ask);
+                self::assertSame(MaintenanceRestoreControlSignalData::CONTROL_PASS, $ask->control);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+                // Supply the owner's result with a fixed code. The operator's hash wait is covered separately.
+                $pass = 'restore-sample-pass';
+                $this->row->passHashes = [hash('sha256', $pass)];
+                $this->giveToPage(new MaintenanceRestoreControlDoneSignalData(
+                    HandoverAnswerSignalData::to($ask, null),
+                    $pass,
+                ));
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => fn (WireContractCase $case) => $this->proveRestoreControlRefusal($case, $action),
+        ]);
+    }
+
+    public function testRestoreOpenWireContract(): void
+    {
+        $action = HilosSignalConstants::MAINTENANCE_RESTORE_OPEN;
+        WireContract::read('action/maintenance_restore_open.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                $action,
+                MaintenanceRestoreOpenActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case) use ($action): void {
+                $this->dispatch($action, MaintenanceActionWireProof::REQUEST_ID);
+                $this->deliverAsk();
+                $disable = $this->nextNamed(SignalTypeConstants::PROTECTED_MODE_DISABLE)->data;
+                self::assertInstanceOf(ProtectedModeDisableSignalData::class, $disable);
+                $release = $this->operator->takeProtectedModeRequest($disable);
+                self::assertInstanceOf(ProtectedModeAgentRequest::class, $release);
+                $this->operator->deliverProtectedModeOutcome($release, new ProtectedModeRequestOutcome(DeliveryOutcome::Done));
+                $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
+                $this->tick();
+                $this->giveToPage($this->takeDone());
+                $this->row->phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => fn (WireContractCase $case) => $this->proveRestoreControlRefusal($case, $action),
+        ]);
+    }
+
+    public function testRestoreCloseWireContract(): void
+    {
+        $action = HilosSignalConstants::MAINTENANCE_RESTORE_CLOSE;
+        WireContract::read('action/maintenance_restore_close.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                $action,
+                MaintenanceRestoreCloseActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case) use ($action): void {
+                $this->dispatch($action, MaintenanceActionWireProof::REQUEST_ID);
+                $this->deliverAsk();
+                $this->nextNamed(SignalTypeConstants::PROTECTED_MODE_REFREEZE);
+                $this->row->phase = StateProtectedModeRuntime::PHASE_ACTIVE;
+                $this->tick();
+                $this->giveToPage($this->takeDone());
+                $this->row->phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => fn (WireContractCase $case) => $this->proveRestoreControlRefusal($case, $action),
+        ]);
     }
 
     public function testPassOpenAndCloseWaitForTheRowBeforeThePageAnswers(): void
@@ -363,6 +460,19 @@ final class MaintenanceRestoreControlIntegrationTest extends TestCase
         );
         $this->assertTrue($wire[HilosMaintenanceStateSignalData::agentStartGateClosed]);
         $this->assertFalse($wire[HilosMaintenanceStateSignalData::manual]);
+    }
+
+    /**
+     * @param WireContractCase $case Refusal sent to the browser
+     * @param string $action Restore control forwarded to the owner
+     */
+    private function proveRestoreControlRefusal(WireContractCase $case, string $action): void
+    {
+        $this->dispatch($action, MaintenanceActionWireProof::REQUEST_ID);
+        $this->row->initiatorAgentType = HilosAgentType::HILOS_INDEX;
+        $this->deliverAsk();
+        $this->giveToPage($this->takeDone());
+        MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
     }
 
     private function dispatch(string $action, string $requestId = self::REQUEST_ID): void

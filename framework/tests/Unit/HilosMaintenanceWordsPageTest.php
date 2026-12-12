@@ -35,6 +35,9 @@ use Hilos\Pages\Maintenance\DTO\MaintenanceEnableActionDTO;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
 use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTableRow;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -100,6 +103,9 @@ final class HilosMaintenanceWordsPageTest extends TestCase
 
     public function testTheFirstTableWindowRidesTheWordsPageResponseThroughTopology(): void
     {
+        $router = $this->getMockBuilder(SignalRouter::class)->onlyMethods(['hilosClass'])->getMock();
+        $router->method('hilosClass')->willReturn(MaintenanceWordsUnitHilos::class);
+        Hilos::$sr = $router;
         $factory = new HilosPageFactory($this->createMock(PageAgentInterface::class), MaintenanceWordsUnitHilos::class);
 
         $factory->getPage(HilosPageConstants::HILOS_MAINTENANCE_WORDS)->onSubscribe('words', new PageRouteParams([]));
@@ -119,6 +125,12 @@ final class HilosMaintenanceWordsPageTest extends TestCase
         self::assertSame(TableConstants::DEFAULT_WINDOW_SIZE, $window[TableWindowSignalData::limit]);
         self::assertNotNull(Hilos::$sr->getTableViewport('words', HilosMaintenanceWordsTable::TABLE));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        WireContract::read('page/hilos_maintenance_words.json')->prove([
+            'admin' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testViewerDeliveryViaRealPersonalDataBridgeShowsAllFieldsWithoutFalseMutation(): void
@@ -174,9 +186,15 @@ final class MaintenanceWordsUnitPage extends AbstractHilosMaintenanceWordsPage
     public const string SUBSCRIPTION_AGENT_TYPE = 'words-test-index';
 }
 
+final class MaintenanceWordsUnitOverview extends AbstractHilosMaintenancePage
+{
+    public const string SUBSCRIPTION_AGENT_TYPE = MaintenanceWordsUnitPage::SUBSCRIPTION_AGENT_TYPE;
+}
+
 abstract class MaintenanceWordsUnitHilos extends Hilos
 {
     public const array PAGES = [
+        MaintenanceWordsUnitOverview::PAGE => MaintenanceWordsUnitOverview::class,
         MaintenanceWordsUnitPage::PAGE => MaintenanceWordsUnitPage::class,
     ];
 

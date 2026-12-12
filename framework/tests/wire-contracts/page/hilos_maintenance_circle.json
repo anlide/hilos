@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_maintenance_circle",
+          "payload": {
+            "data": {
+              "pageLabel": "Circle",
+              "pageLead": "Who will check the system after an operation.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_maintenance", "label": "Maintenance" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_maintenance",
+                "label": "Maintenance",
+                "lead": "Node freeze under a destructive operation and manual maintenance: its state, the verifier circle, closing the system to visitors, and the way out of the window."
+              },
+              "pageTabs": [
+                { "page": "hilos_maintenance", "label": "Overview" },
+                { "page": "hilos_maintenance_circle", "label": "Circle" }
+              ]
+            },
+            "windows": {
+              "hilosVerifierCircle": {
+                "rows": [],
+                "sort": [{ "field": "identifier", "direction": "asc" }],
+                "filter": {},
+                "limit": 10,
+                "totalCount": 0,
+                "totalExact": true,
+                "firstAnchor": null,
+                "lastAnchor": null,
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -21,7 +21,9 @@ import {
   HILOS_BACKUP_MAINTENANCE_PATH,
   HILOS_BACKUP_CIRCLE_TAB_POINTER_COPY,
   HILOS_BACKUP_CIRCLE_TAB_POINTER_PATH,
+  createHilosBackupsActions,
   createHilosBackupsReopenGate,
+  createHilosBackupsRestoreGate,
   createHilosBackupsTable,
   hasBackupFailureDetail,
   hasRestoreOutcome,
@@ -37,17 +39,24 @@ import {
   offersBackupRestore,
   resolveHilosBackupRow,
   type HilosBackupRow,
+  type HilosBackupsActions,
   type HilosBackupsContext,
   type HilosProgressAnchors,
   type HilosRestoreStatus,
 } from '../../src/admin/backup/hilosBackups.js'
-import { type ActionLifecycle } from '../../src/connection/actionLifecycle.js'
+import {
+  ActionError,
+  ActionLifecycle,
+  type ActionHandle,
+} from '../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import {
   HilosConnection,
   type TableViewportDescriptor,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { HIDDEN_VALUE, isHiddenValue } from '../../src/state/hiddenValue.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
@@ -57,7 +66,13 @@ import {
   PAGE_SIGNAL_SCHEMAS,
 } from '../../src/subscription/bindPageScope.js'
 import { type HilosTableProgress } from '../../src/table/tableProgress.js'
+import { type HilosTableSelectionTarget } from '../../src/table/tableSelection.js'
 import { bindTimeZoneState } from '../../src/timeZone/timeZoneState.js'
+import {
+  readWireContract,
+  type WireContractCase,
+  type WireJsonObject,
+} from '../wireContract/wireContract.js'
 
 /** Deliver the existing session response to the real reader-zone binding. */
 function zoneSource() {
@@ -1080,6 +1095,311 @@ describe('createHilosBackupsReopenGate', () => {
 
     scopes.openPage('hilos_users')
     expect(gate.get()).toBe(false)
+  })
+})
+
+type SendBackupWireAction = (context: HilosBackupsContext) => ActionHandle
+
+/** Opens a connection with the real lifecycle and records what reaches the socket. */
+function backupWireClient() {
+  const socket = new BackupSocket()
+  const connection = new HilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const context = {
+    connection,
+    scopes: new ScopeManager(),
+    actions: new ActionLifecycle(connection),
+  }
+  connection.connect()
+  socket.emit('open')
+
+  return {
+    socket,
+    submit(send: SendBackupWireAction) {
+      const before = socket.sent.length
+      const handle = send(context)
+      const settled = handle.done.then(
+        (result) => ({ result }),
+        (error: unknown) => ({ error }),
+      )
+      expect(socket.sent).toHaveLength(before + 1)
+      const sent = socket.sent[before]
+      if (sent === undefined) throw new Error('No action reached the socket')
+
+      return { handle, sent, settled }
+    },
+    close: () => connection.close(),
+  }
+}
+
+/** Compares a captured browser request with its sample. */
+function proveBackupWireRequest(
+  contractCase: WireContractCase,
+  send: SendBackupWireAction,
+) {
+  const client = backupWireClient()
+  try {
+    contractCase.expectSent(client.submit(send).sent)
+  } finally {
+    client.close()
+  }
+}
+
+/** Delivers a server frame and closes the socket so a lost correlation settles immediately. */
+function receiveBackupWireReply(
+  contractCase: WireContractCase,
+  send: SendBackupWireAction,
+  outcome: 'success' | 'fail',
+  client = backupWireClient(),
+) {
+  try {
+    const { handle, sent, settled } = client.submit(send)
+    const { action } = JSON.parse(sent) as { action: string }
+    const data = contractCase.frame.data as WireJsonObject
+    expect(data.action).toBe(action)
+    expect(data.requestId).toBe(handle.requestId)
+    expect(contractCase.frame.requestId).toBe(handle.requestId)
+    expect(contractCase.frame.outcome).toBe(outcome)
+
+    client.socket.emit('message', { data: contractCase.text })
+
+    return { action, settled }
+  } finally {
+    client.close()
+  }
+}
+
+/** Checks what the real action handle reports when the server refuses a request. */
+async function proveBackupWireRefusal(
+  contractCase: WireContractCase,
+  send: SendBackupWireAction,
+  reason: string,
+  client?: ReturnType<typeof backupWireClient>,
+) {
+  const { action, settled } = receiveBackupWireReply(
+    contractCase,
+    send,
+    'fail',
+    client,
+  )
+  const outcome = await settled
+  expect(outcome).toMatchObject({ error: expect.any(ActionError) })
+  expect(outcome).toMatchObject({
+    error: {
+      action,
+      outcome: 'fail',
+      message: reason,
+      errorType: undefined,
+      errorDetail: undefined,
+      errorCode: undefined,
+    },
+  })
+}
+
+/** Runs the delete operation declared on the actual backup table. */
+function sendBackupBulkDelete(
+  target: HilosTableSelectionTarget,
+): SendBackupWireAction {
+  return (context) => {
+    const table = createHilosBackupsTable(context, {
+      openCreate: () => undefined,
+    })
+    const button = table.controller.frame.declaration?.bulkActions?.find(
+      (action) => action.key === 'delete',
+    )
+    if (button === undefined) throw new Error('No backup bulk delete button')
+
+    return button.run(target)
+  }
+}
+
+describe('Backup action wire contracts', () => {
+  it.each([
+    {
+      name: 'create',
+      sample: () => readWireContract('action/backup_create.json'),
+      send: (actions: HilosBackupsActions) => actions.sendBackupCreate('full'),
+      reason: 'Backups are not configured: BACKUP_DIR',
+    },
+    {
+      name: 'delete',
+      sample: () => readWireContract('action/backup_delete.json'),
+      send: (actions: HilosBackupsActions) =>
+        actions.sendBackupDelete('backup-one'),
+      reason: 'Cannot delete a backup that is in progress',
+    },
+    {
+      name: 'set keep',
+      sample: () => readWireContract('action/backup_set_keep.json'),
+      send: (actions: HilosBackupsActions) =>
+        actions.sendBackupSetKeep('backup-one', true),
+      reason: 'Only a successful backup can be pinned',
+    },
+    {
+      name: 'restore',
+      sample: () => readWireContract('action/backup_restore.json'),
+      send: (actions: HilosBackupsActions) =>
+        actions.sendBackupRestore('backup-one'),
+      reason:
+        'Restoring from the UI is disabled on this environment; use the CLI',
+    },
+  ])(
+    'sends and settles $name on the wire',
+    async ({ sample, send, reason }) => {
+      const submit: SendBackupWireAction = (context) =>
+        send(createHilosBackupsActions(context))
+
+      await sample().prove({
+        request: (contractCase) => proveBackupWireRequest(contractCase, submit),
+        reply: async (contractCase) => {
+          const { settled } = receiveBackupWireReply(
+            contractCase,
+            submit,
+            'success',
+          )
+          expect(await settled).toEqual({
+            result: { message: undefined, reply: undefined },
+          })
+        },
+        refused: (contractCase) =>
+          proveBackupWireRefusal(contractCase, submit, reason),
+      })
+    },
+  )
+
+  it('sends both bulk delete targets and settles their acceptance on the wire', async () => {
+    const rows = sendBackupBulkDelete({
+      kind: 'rows',
+      rowKeys: ['backup-one', 'backup-schema'],
+    })
+    const filter = sendBackupBulkDelete({
+      kind: 'filter',
+      filter: { scope: 'full', [BACKUP_FILTER_TIME_ZONE]: 'UTC' },
+    })
+
+    await readWireContract('action/backup_bulk_delete.json').prove({
+      'request-rows': (contractCase) =>
+        proveBackupWireRequest(contractCase, rows),
+      'request-filter': (contractCase) =>
+        proveBackupWireRequest(contractCase, filter),
+      'reply-rows': async (contractCase) => {
+        const { settled } = receiveBackupWireReply(
+          contractCase,
+          rows,
+          'success',
+        )
+        expect(await settled).toEqual({
+          result: {
+            message: undefined,
+            reply: { progressKey: 'hilosBackups:1', total: 2 },
+          },
+        })
+      },
+      'reply-filter': async (contractCase) => {
+        const { settled } = receiveBackupWireReply(
+          contractCase,
+          filter,
+          'success',
+        )
+        expect(await settled).toEqual({
+          result: {
+            message: undefined,
+            reply: { progressKey: 'hilosBackups:1', total: 1 },
+          },
+        })
+      },
+      refused: async (contractCase) => {
+        const client = backupWireClient()
+        try {
+          client.submit(rows)
+          await proveBackupWireRefusal(
+            contractCase,
+            rows,
+            'A bulk action is already running here',
+            client,
+          )
+        } finally {
+          client.close()
+        }
+      },
+    })
+  })
+})
+
+describe('Backup page response wire contract', () => {
+  it('opens the Backup scope and its first history window', async () => {
+    await readWireContract('page/hilos_backup.json').prove({
+      admin: (contractCase) => {
+        const socket = new BackupSocket()
+        const { connection, actions } = createHilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const context = { connection, actions, scopes }
+        const table = createHilosBackupsTable(context, {
+          openCreate: () => undefined,
+        })
+        const { controller } = table
+        const restore = createHilosBackupsRestoreGate(context)
+        const reopen = createHilosBackupsReopenGate(context)
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.BACKUP)
+          table.start()
+
+          expect(pages.pageIdentity.get()).toBeUndefined()
+          expect(controller.loaded.get()).toBe(false)
+          expect(reopen.get()).toBe(false)
+          socket.emit('message', { data: contractCase.text })
+
+          expect(pages.pageIdentity.get()).toEqual({
+            label: 'Backups',
+            lead: 'Database and file backup jobs and their history.',
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.BACKUP, label: 'Backups' },
+            ],
+            children: [],
+          })
+          expect(restore.get()).toEqual({ uiEnabled: true, targetEnv: 'test' })
+          expect(reopen.get()).toBe(true)
+          expect(controller.loaded.get()).toBe(true)
+          expect(controller.rows.get().map((view) => view.row)).toMatchObject([
+            {
+              id: '2026-08-24_11-00-00',
+              createdAt: '2026-08-24T11:00:00.000000Z',
+              env: 'test',
+              scope: 'full',
+              sizeBytes: 512,
+              status: 'success',
+              finished: true,
+              restoreMigrationDecision: 'allow',
+            },
+          ])
+          expect(controller.frame.footer.get()).toMatchObject({
+            totalCount: 1,
+            totalExact: true,
+          })
+          expect(
+            Object.values(connection.tableWindowDescriptors()),
+          ).toMatchObject([
+            { limit: 10, filter: { [BACKUP_FILTER_TIME_ZONE]: 'UTC' } },
+          ])
+          expect(controller.rowsBefore.get()).toBe(0)
+        } finally {
+          table.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
   })
 })
 

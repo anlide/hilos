@@ -1,0 +1,83 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_maintenance_words",
+          "payload": {
+            "data": {
+              "pageLabel": "Words",
+              "pageLead": "The words used to announce maintenance.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_maintenance", "label": "Maintenance" }
+              ],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_maintenance",
+                "label": "Maintenance",
+                "lead": "Node freeze under a destructive operation and manual maintenance: its state, the verifier circle, closing the system to visitors, and the way out of the window."
+              },
+              "pageTabs": [
+                { "page": "hilos_maintenance", "label": "Overview" },
+                { "page": "hilos_maintenance_words", "label": "Words" }
+              ]
+            },
+            "windows": {
+              "hilosMaintenanceWords": {
+                "rows": [
+                  {
+                    "rowKey": "default",
+                    "slots": {
+                      "stub": {
+                        "operation": "default",
+                        "title": "Maintenance in progress",
+                        "message": "The application is briefly unavailable while a maintenance operation finishes. It will come back on its own.",
+                        "bannerMessage": "Maintenance has finished and is being verified. The system is still closed to everyone else.",
+                        "usesDefault": false
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "manual_maintenance",
+                    "slots": {
+                      "stub": {
+                        "operation": "manual_maintenance",
+                        "title": "Closed for maintenance",
+                        "message": "The application is closed for maintenance. Please check back later.",
+                        "bannerMessage": "Manual maintenance is on: the system is closed to visitors. Turn it off in the Maintenance section.",
+                        "usesDefault": false
+                      }
+                    }
+                  },
+                  {
+                    "rowKey": "restore",
+                    "slots": {
+                      "stub": {
+                        "operation": "restore",
+                        "title": null,
+                        "message": null,
+                        "bannerMessage": null,
+                        "usesDefault": true
+                      }
+                    }
+                  }
+                ],
+                "sort": [],
+                "filter": {},
+                "limit": 25,
+                "totalCount": 3,
+                "totalExact": true,
+                "firstAnchor": { "operation": "default" },
+                "lastAnchor": { "operation": "restore" },
+                "rowsBefore": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

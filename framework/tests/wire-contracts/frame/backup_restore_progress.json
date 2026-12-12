@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "importing": {
+      "from": "server",
+      "frame": {
+        "type": "backup_restore_progress",
+        "data": {
+          "running": true,
+          "backupId": "2026-08-24_11-00-00",
+          "scope": "full",
+          "phase": "importing",
+          "phaseStartedAt": "2026-08-24T11:01:00.123456Z",
+          "startedAt": "2026-08-24T11:00:00.000000Z",
+          "finishedAt": null,
+          "outcome": null,
+          "failureReason": null,
+          "estimatedSeconds": null,
+          "rehydrateComplete": false,
+          "rehydrateProblems": [],
+          "databaseTouched": true
+        }
+      }
+    },
+    "failed": {
+      "from": "server",
+      "frame": {
+        "type": "backup_restore_progress",
+        "data": {
+          "running": false,
+          "backupId": "2026-08-24_11-00-00",
+          "scope": "full",
+          "phase": "failed",
+          "phaseStartedAt": "2026-08-24T11:01:00.123456Z",
+          "startedAt": "2026-08-24T11:00:00.000000Z",
+          "finishedAt": "2026-08-24T11:02:00.654321Z",
+          "outcome": "error",
+          "failureReason": "the archive checksum did not match",
+          "estimatedSeconds": null,
+          "rehydrateComplete": false,
+          "rehydrateProblems": [],
+          "databaseTouched": true
+        }
+      }
+    }
+  }
+}

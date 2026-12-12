@@ -52,7 +52,10 @@ use Hilos\Runtime\View\Collection\HilosClusterNodes;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -103,6 +106,36 @@ final class HilosMaintenancePassActionTest extends TestCase
         Hilos::$rt = null;
         Hilos::$cluster = $this->previousCluster;
         parent::tearDown();
+    }
+
+    public function testPassWireContract(): void
+    {
+        WireContract::read('action/maintenance_pass.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                HilosSignalConstants::MAINTENANCE_PASS,
+                MaintenancePassActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case): void {
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $this->deliverAsk();
+                $mint = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_PASS)->data;
+                self::assertInstanceOf(ProtectedModePassSignalData::class, $mint);
+                $this->row->passHashes = [$mint->passHash];
+                $this->agent->onTick();
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => function (WireContractCase $case): void {
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $this->row->initiatorAgentType = 'other-agent';
+                $this->deliverAsk();
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+        ]);
     }
 
     public function testServerIdentityTravelsThroughDeclaredAskAndDoneRoutesAfterPageRecreation(): void
@@ -520,10 +553,10 @@ final class HilosMaintenancePassActionTest extends TestCase
         );
     }
 
-    private function dispatch(array $data = []): void
+    private function dispatch(array $data = [], string $requestId = self::REQUEST_ID): void
     {
         $this->pages->dispatchAction(new WebSocketActionSignalDTO(
-            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_PASS, $data, self::REQUEST_ID,
+            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_PASS, $data, $requestId,
         ), 'websocket');
     }
 
@@ -588,6 +621,12 @@ final class MaintenancePassTestAgent extends AbstractHilosIndexAgent
     /** No worker boot is needed to exercise the real signal handler and protected-mode request. */
     public function __construct()
     {
+    }
+
+    /** @return string Fixed code for the test window */
+    protected function createProtectedModePass(): string
+    {
+        return 'manual-sample-pass';
     }
 }
 

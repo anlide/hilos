@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "maintenance_restore_pass", "data": {}, "requestId": "1" },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "maintenance_restore_pass",
+          "requestId": "1",
+          "message": "Code issued",
+          "reply": { "pass": "restore-sample-pass" }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "maintenance_restore_pass",
+          "reason": "This agent did not start the restore",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

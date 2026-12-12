@@ -1,0 +1,63 @@
+{
+  "cases": {
+    "request-rows": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "backup_bulk_delete",
+        "data": { "tableKey": "hilosBackups", "rowKeys": ["backup-one", "backup-schema"] },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "request-filter": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "backup_bulk_delete",
+        "data": { "tableKey": "hilosBackups", "filter": { "scope": "full", "timeZone": "UTC" } },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply-rows": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "backup_bulk_delete",
+          "requestId": "1",
+          "reply": { "progressKey": "hilosBackups:1", "total": 2 }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "reply-filter": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "backup_bulk_delete",
+          "requestId": "1",
+          "reply": { "progressKey": "hilosBackups:1", "total": 1 }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "backup_bulk_delete",
+          "reason": "A bulk action is already running here",
+          "requestId": "2"
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    }
+  }
+}

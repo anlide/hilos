@@ -18,6 +18,7 @@ import {
   bindTimeZoneState,
   hilosTimeZone,
 } from '../../src/timeZone/timeZoneState.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** A socket driven only by frames the test explicitly supplies. */
 class Socket implements WebSocketLike {
@@ -143,6 +144,58 @@ afterEach(() => {
 })
 
 describe('the shared restore shell', () => {
+  it('reads the progress and outcome frames of its wire contract', async () => {
+    const socket = new Socket()
+    const { connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const progress = createHilosRestoreProgress(connection)
+    const ongoing: HilosRestoreStatus = {
+      running: true,
+      backupId: '2026-08-24_11-00-00',
+      scope: 'full',
+      phase: 'importing',
+      phaseStartedAt: '2026-08-24T11:01:00.123456Z',
+      startedAt: '2026-08-24T11:00:00.000000Z',
+      finishedAt: null,
+      outcome: null,
+      failureReason: null,
+      estimatedSeconds: null,
+      rehydrateComplete: false,
+      rehydrateProblems: [],
+      databaseTouched: true,
+    }
+
+    try {
+      connection.connect()
+      socket.emit('open')
+      progress.start()
+      expect(progress.status.get()).toBeNull()
+
+      await readWireContract('frame/backup_restore_progress.json').prove({
+        importing: (contractCase) => {
+          socket.emit('message', { data: contractCase.text })
+          expect(progress.status.get()).toEqual(ongoing)
+        },
+        failed: (contractCase) => {
+          socket.emit('message', { data: contractCase.text })
+          expect(progress.status.get()).toEqual({
+            ...ongoing,
+            running: false,
+            phase: 'failed',
+            finishedAt: '2026-08-24T11:02:00.654321Z',
+            outcome: 'error',
+            failureReason: 'the archive checksum did not match',
+          })
+        },
+      })
+    } finally {
+      progress.dispose()
+      connection.close()
+    }
+  })
+
   it('listens only while started, without an admin import, page scope or action', () => {
     const socket = new Socket()
     const { connection } = createHilosConnection({

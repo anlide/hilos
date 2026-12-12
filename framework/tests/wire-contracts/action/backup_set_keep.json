@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "backup_set_keep",
+        "data": { "backupId": "backup-one", "keep": true },
+        "requestId": "1"
+      },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "backup_set_keep", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "backup_set_keep",
+          "reason": "Only a successful backup can be pinned",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

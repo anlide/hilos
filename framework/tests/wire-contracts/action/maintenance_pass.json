@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "maintenance_pass", "data": {}, "requestId": "1" },
+      "any": { "/requestId": "id" }
+    },
+    "reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "maintenance_pass",
+          "requestId": "1",
+          "message": "Code issued",
+          "reply": { "pass": "manual-sample-pass" }
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "maintenance_pass",
+          "reason": "manual maintenance was initiated by another agent",
+          "requestId": "1"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

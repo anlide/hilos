@@ -59,8 +59,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_user_update_fail.json 1
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_legal_acceptances_export_state.json 1 # HIL-2586
 WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_legal_acceptances.json 1 # HIL-2586
 # HIL-2587 Maintenance and Backup
-WIRE-CONTRACT framework/tests/wire-contracts/frame/backup_restore_progress.json 1 # HIL-2587
-WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_maintenance.json 1 # HIL-2587
 # HIL-2588 Logs and Daemon
 WIRE-CONTRACT framework/tests/wire-contracts/frame/logs_lines_appended.json 1 # HIL-2588
 WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_hilos_logs.json 1 # HIL-2588

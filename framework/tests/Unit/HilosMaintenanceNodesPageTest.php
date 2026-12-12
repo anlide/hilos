@@ -15,6 +15,7 @@ use Hilos\Cluster\Peer\PeerLink;
 use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\HilosPageFactory;
@@ -36,6 +37,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketTableViewportSignalDTO;
 use Hilos\Tables\ProtectedMode\HilosMaintenanceNodesTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Cluster\Peer\NamedPeerTestTransport;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestMarkers;
 use Hilos\Tests\Unit\Cluster\Peer\PeerTestStart;
@@ -81,9 +85,12 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
         $this->publish([self::node('node-b'), self::node('node-a', 'verifying', true)]);
         $this->drain();
         $this->subscribe();
-        $frames = $this->drain();
-        self::assertSame(['page_response'], array_column($frames, 'name'));
-        $payload = $frames[0]['wire']['payload'];
+        $frame = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($frame);
+        self::assertSame(SignalTypeConstants::PAGE_RESPONSE, $frame->signalName->getName());
+        self::assertInstanceOf(WebSocketSignalData::class, $frame->data);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+        $payload = $frame->data->data->toArray()['payload'];
         self::assertSame('hilos_maintenance', $payload['data']['pageHeadOwner']['page']);
         self::assertSame('Maintenance', $payload['data']['pageHeadOwner']['label']);
         self::assertSame([
@@ -99,6 +106,12 @@ final class HilosMaintenanceNodesPageTest extends MaintenanceNodesTestCase
         self::assertSame(['nodeName' => null, 'nodeId' => 'node-b'], $window['lastAnchor']);
         self::assertSame(['rowKey' => 'node-a', 'slots' => ['node' => self::node('node-a', 'verifying', true)]], $window['rows'][0]);
         self::assertFalse(Hilos::$sr->isTableWindowOwed('nodes', HilosMaintenanceNodesTable::TABLE));
+
+        WireContract::read('page/hilos_maintenance_nodes.json')->prove([
+            'admin' => static function (WireContractCase $case) use ($frame): void {
+                $case->assertSent(WireContractServer::frame($frame));
+            },
+        ]);
     }
 
     public function testNameOnlyUpdateMovesTheRetainedRowWithoutChangingTheWindowAddress(): void

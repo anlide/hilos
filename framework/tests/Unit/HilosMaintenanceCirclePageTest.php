@@ -38,6 +38,9 @@ use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\ProtectedMode\HilosVerifierCircleTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 use ReflectionClass;
@@ -102,6 +105,9 @@ final class HilosMaintenanceCirclePageTest extends TestCase
 
     public function testTheFirstTableWindowRidesTheCirclePageResponseThroughTopology(): void
     {
+        $router = $this->getMockBuilder(SignalRouter::class)->onlyMethods(['hilosClass'])->getMock();
+        $router->method('hilosClass')->willReturn(MaintenanceCircleUnitHilos::class);
+        Hilos::$sr = $router;
         $members = $this->createMock(VerifierCircleMembers::class);
         $members->expects(self::once())->method('listAll')->willReturn([]);
         $db = $this->createMock(HilosDbContext::class);
@@ -126,6 +132,12 @@ final class HilosMaintenanceCirclePageTest extends TestCase
         self::assertSame(10, $window[TableWindowSignalData::limit]);
         self::assertNotNull(Hilos::$sr->getTableViewport('circle', HilosVerifierCircleTable::TABLE));
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        WireContract::read('page/hilos_maintenance_circle.json')->prove([
+            'admin' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testTheLegacyOverviewSubscriptionDispatchesTheUnchangedActionToCircle(): void

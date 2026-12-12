@@ -5,21 +5,39 @@ declare(strict_types=1);
 namespace Hilos\Tests\Integration;
 
 use Generator;
+use Hilos\Backup\BackupConnectionMeta;
+use Hilos\Backup\BackupMetadata;
+use Hilos\Backup\BackupScope;
+use Hilos\Backup\BackupStatus;
+use Hilos\Constants\AppEnv;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
+use Hilos\Core\Table\Context\TableContext;
+use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
+use Hilos\Database\ChangeLog\ChangeLogDatabase;
 use Hilos\Environment\EnvAccessor;
 use Hilos\Hilos;
 use Hilos\Pages\Backup\AbstractHilosBackupPage;
 use Hilos\Runtime\RtRowReader;
 use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\State\Collection\BackupHistories as StateBackupHistories;
 use Hilos\Runtime\State\Collection\HilosSessionConnections;
+use Hilos\Runtime\State\Item\BackupHistory;
 use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
+use Hilos\Runtime\View\Collection\BackupHistories;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tables\Backup\HilosBackupHistoryTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -79,6 +97,55 @@ final class BackupReopenSubscriptionSectionIntegrationTest extends TestCase
         $this->mount(StateProtectedModeRuntime::PHASE_VERIFYING, self::INITIATOR_SESSION_TOKEN);
 
         $this->assertTrue($this->offeredTo(self::INITIATOR_ACCEPT_KEY));
+    }
+
+    public function testSendsTheFullBackupSubscriptionWireContract(): void
+    {
+        WireContract::read('page/hilos_backup.json')->prove([
+            'admin' => function (WireContractCase $case): void {
+                $this->mount(StateProtectedModeRuntime::PHASE_VERIFYING, self::INITIATOR_SESSION_TOKEN);
+                $this->mountBackupHistory();
+                $previousRouter = Hilos::$sr;
+                $previousBrowser = Hilos::$browser;
+                $previousTables = Hilos::$table;
+                try {
+                    $router = $this->getMockBuilder(SignalRouter::class)->onlyMethods(['hilosClass'])->getMock();
+                    $router->method('hilosClass')->willReturn(BackupReopenSectionTestHilos::class);
+                    Hilos::$sr = $router;
+                    BackupReopenSectionTestHilos::initBrowser(new IdentityTestBrowser(userId: 1, admin: true));
+                    Hilos::$table = new class extends TableContext {
+                        public function configure(): void
+                        {
+                            $this->register(HilosBackupHistoryTable::TABLE, new HilosBackupHistoryTable());
+                        }
+                    };
+                    Hilos::$table->configure();
+                    $router->reportTableWindows(self::INITIATOR_ACCEPT_KEY, [
+                        HilosBackupHistoryTable::TABLE => new TableWindowDescriptorDTO(
+                            filter: [HilosBackupHistoryTable::FILTER_TIME_ZONE => 'UTC'],
+                            sort: Hilos::$table->{HilosBackupHistoryTable::TABLE}->defaultSort(),
+                            limit: 10,
+                        ),
+                    ]);
+
+                    $page = new BackupReopenSectionTestPage(new BackupReopenSectionTestAgent());
+                    $page->onSubscribe(self::INITIATOR_ACCEPT_KEY, new PageRouteParams([]));
+
+                    while (($signal = $router->getNextQueuedSignal()) !== null) {
+                        if ($signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE) {
+                            $case->assertSent(WireContractServer::frame($signal));
+
+                            return;
+                        }
+                    }
+                    self::fail('The Backup subscription did not send a page response');
+                } finally {
+                    Hilos::$sr = $previousRouter;
+                    Hilos::$browser = $previousBrowser;
+                    Hilos::$table = $previousTables;
+                }
+            },
+        ]);
     }
 
     /**
@@ -162,6 +229,25 @@ final class BackupReopenSubscriptionSectionIntegrationTest extends TestCase
         return $offered;
     }
 
+    /** Mounts one finished archive for the real Backup table's first window. */
+    private function mountBackupHistory(): void
+    {
+        $histories = StateBackupHistories::init();
+        $histories->add(BackupHistory::fromMetadata(new BackupMetadata(
+            id: '2026-08-24_11-00-00',
+            createdAt: '2026-08-24T11:00:00Z',
+            env: AppEnv::TEST->value,
+            scope: BackupScope::FULL,
+            connections: [new BackupConnectionMeta(ChangeLogDatabase::CONNECTION_INDEX, 'archive-journal', null)],
+            sizeBytes: 512,
+            durationSeconds: 4,
+            keep: false,
+            status: BackupStatus::SUCCESS,
+        ), null));
+        Hilos::$rt->mountFeatureCollection(BackupHistory::RT_COLLECTION, $histories);
+        Hilos::$rt->setRepresent(BackupHistory::RT_COLLECTION, BackupHistories::class);
+    }
+
     /**
      * Mounts a runtime holding a freeze row and the two browsers of these cases.
      *
@@ -240,6 +326,15 @@ final class BackupReopenSectionTestAgent implements PageAgentInterface
     {
         return new SignalSource(SignalSource::AGENT, 'hilos_index');
     }
+}
+
+abstract class BackupReopenSectionTestHilos extends Hilos
+{
+    public const array PAGES = [BackupReopenSectionTestPage::PAGE => BackupReopenSectionTestPage::class];
+
+    public const array TABLES = [HilosBackupHistoryTable::TABLE => HilosBackupHistoryTable::class];
+
+    public const array PAGE_TABLES = [BackupReopenSectionTestPage::PAGE => [HilosBackupHistoryTable::TABLE => []]];
 }
 
 /**

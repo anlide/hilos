@@ -4,11 +4,15 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalPayloadConstants;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\DTO\PageActionSuccessSignalData;
+use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -23,6 +27,11 @@ use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenanceCirclePage;
 use Hilos\Pages\Maintenance\DTO\MaintenanceCircleAddActionDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use Hilos\Utils\Helpers\TimeHelper;
 
 /**
@@ -85,6 +94,55 @@ final class MaintenanceCircleAddIntegrationTest extends HilosSessionIntegrationT
         self::runCircleStub(down: true);
 
         parent::tearDown();
+    }
+
+    public function testCircleAddWireContract(): void
+    {
+        self::seedIdentity(self::ANN_USER_ID, self::EMAIL_TYPE, 'operator@example.test');
+        self::seedIdentity(self::BOB_USER_ID, self::EMAIL_TYPE, self::BOB_EMAIL);
+
+        $action = HilosSignalConstants::MAINTENANCE_CIRCLE_ADD;
+        $factory = new HilosPageFactory(new MaintenanceCircleAddTestAgent(), MaintenanceCircleAddTestHilos::class);
+        $pages = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(MaintenanceCircleAddTestHilos::getPageActionRoutes()),
+        );
+        $previousBrowser = Hilos::$browser;
+        Hilos::$browser = new IdentityTestBrowser(7, true);
+        try {
+            WireContract::read('action/maintenance_circle_add.json')->prove([
+                'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                    $case,
+                    $factory,
+                    self::ACCEPT_KEY,
+                    $action,
+                    MaintenanceCircleAddActionDTO::class,
+                    [MaintenanceCircleAddActionDTO::identifier => 'operator@example.test'],
+                ),
+                'reply' => function (WireContractCase $case) use ($pages, $action): void {
+                    $pages->dispatchAction(new WebSocketActionSignalDTO(
+                        self::ACCEPT_KEY,
+                        $action,
+                        [MaintenanceCircleAddActionDTO::identifier => 'operator@example.test'],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ), 'websocket');
+                    MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+                },
+                'refused' => function (WireContractCase $case) use ($pages, $action): void {
+                    Hilos::$db->verifierCircle->actions->add(self::EMAIL_TYPE, self::BOB_EMAIL);
+
+                    $pages->dispatchAction(new WebSocketActionSignalDTO(
+                        self::ACCEPT_KEY,
+                        $action,
+                        [MaintenanceCircleAddActionDTO::identifier => self::BOB_EMAIL],
+                        MaintenanceActionWireProof::REQUEST_ID,
+                    ), 'websocket');
+                    MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+                },
+            ]);
+        } finally {
+            Hilos::$browser = $previousBrowser;
+        }
     }
 
     /**
@@ -314,6 +372,11 @@ final class MaintenanceCircleAddIntegrationTest extends HilosSessionIntegrationT
  */
 final class MaintenanceCircleAddTestPage extends AbstractHilosMaintenanceCirclePage
 {
+}
+
+abstract class MaintenanceCircleAddTestHilos extends Hilos
+{
+    public const array PAGES = [HilosPageConstants::HILOS_MAINTENANCE_CIRCLE => MaintenanceCircleAddTestPage::class];
 }
 
 /**

@@ -1,0 +1,72 @@
+{
+  "cases": {
+    "first": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_maintenance",
+        "data": {
+          "phase": "inactive",
+          "operation": null,
+          "manual": false,
+          "startedAt": null,
+          "enteredFromBrowser": false,
+          "passCount": 0,
+          "circleNamed": 0,
+          "circleAdmitted": 0,
+          "initiatorAgentType": null,
+          "initiatorNodeId": null,
+          "initiatorNodeName": null,
+          "activatedAt": null,
+          "progressAt": null,
+          "isInitiator": false,
+          "diagnosticsNodeId": null,
+          "diagnosticsNodeName": null,
+          "stoppedAgentCount": null,
+          "preservedAgentTypes": null,
+          "agentStartGateClosed": null,
+          "watchdogVerdict": null,
+          "watchdogPendingNodes": [],
+          "watchdogQuiesceTimeoutSeconds": null,
+          "watchdogSilenceTimeoutSeconds": null,
+          "watchdogAlertIntervalSeconds": null,
+          "watchdogAlertEmails": null,
+          "watchdogManualRestartIsNormal": null
+        }
+      }
+    },
+    "viewer": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_maintenance",
+        "data": {
+          "phase": "inactive",
+          "operation": null,
+          "manual": false,
+          "startedAt": null,
+          "enteredFromBrowser": false,
+          "passCount": 0,
+          "circleNamed": 0,
+          "circleAdmitted": 0,
+          "initiatorAgentType": null,
+          "initiatorNodeId": null,
+          "initiatorNodeName": null,
+          "activatedAt": null,
+          "progressAt": null,
+          "isInitiator": false,
+          "diagnosticsNodeId": null,
+          "diagnosticsNodeName": null,
+          "stoppedAgentCount": null,
+          "preservedAgentTypes": null,
+          "agentStartGateClosed": null,
+          "watchdogVerdict": null,
+          "watchdogPendingNodes": [],
+          "watchdogQuiesceTimeoutSeconds": null,
+          "watchdogSilenceTimeoutSeconds": null,
+          "watchdogAlertIntervalSeconds": null,
+          "watchdogAlertEmails": { "_hidden": true },
+          "watchdogManualRestartIsNormal": null
+        }
+      }
+    }
+  }
+}

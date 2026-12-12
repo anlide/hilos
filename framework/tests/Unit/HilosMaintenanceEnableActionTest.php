@@ -30,6 +30,7 @@ use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Hilos;
 use Hilos\Pages\Maintenance\AbstractHilosMaintenancePage;
+use Hilos\Pages\Maintenance\DTO\MaintenanceEnableActionDTO;
 use Hilos\ProtectedMode\DTO\ManualMaintenanceEnableSignalData;
 use Hilos\ProtectedMode\DTO\ProtectedModeEnableSignalData;
 use Hilos\ProtectedMode\ProtectedModeAgentRequest;
@@ -51,7 +52,10 @@ use Hilos\Runtime\View\Collection\HilosClusterNodes;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
+use Hilos\Tests\Unit\Fixtures\MaintenanceActionWireProof;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
@@ -93,6 +97,49 @@ final class HilosMaintenanceEnableActionTest extends TestCase
         Hilos::$rt = null;
         Hilos::$cluster = $this->previousCluster;
         parent::tearDown();
+    }
+
+    public function testEnableWireContract(): void
+    {
+        WireContract::read('action/maintenance_enable.json')->prove([
+            'request' => fn (WireContractCase $case) => MaintenanceActionWireProof::request(
+                $case,
+                $this->factory,
+                self::ACCEPT_KEY,
+                HilosSignalConstants::MAINTENANCE_ENABLE,
+                MaintenanceEnableActionDTO::class,
+            ),
+            'reply' => function (WireContractCase $case): void {
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $ask = $this->deliverAsk();
+                $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE)->data;
+                self::assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
+                $this->row->phase = StateProtectedModeRuntime::PHASE_VERIFYING;
+                $this->row->entryMode = StateProtectedModeRuntime::ENTRY_MODE_VERIFICATION_WINDOW;
+                $this->row->operation = StateProtectedModeRuntime::OPERATION_MANUAL_MAINTENANCE;
+                $this->row->initiatorAcceptKey = self::ACCEPT_KEY;
+                $this->row->initiatorSessionTokenHash = $ask->sessionHash;
+                $this->agent->deliverProtectedModeOutcome(
+                    $this->queuedEnable($entry),
+                    new ProtectedModeRequestOutcome(DeliveryOutcome::Done),
+                );
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+            'refused' => function (WireContractCase $case): void {
+                $this->row->phase = StateProtectedModeRuntime::PHASE_INACTIVE;
+                $this->dispatch(requestId: MaintenanceActionWireProof::REQUEST_ID);
+                $this->deliverAsk();
+                $entry = $this->nextSignal(SignalTypeConstants::PROTECTED_MODE_ENABLE)->data;
+                self::assertInstanceOf(ProtectedModeEnableSignalData::class, $entry);
+                $this->agent->deliverProtectedModeOutcome($this->queuedEnable($entry), new ProtectedModeRequestOutcome(
+                    DeliveryOutcome::Refused,
+                    new DeliveryRefusal(DeliveryRefusalReason::FreezeConflict),
+                ));
+                $this->deliverDone();
+                MaintenanceActionWireProof::answer($case, self::ACCEPT_KEY);
+            },
+        ]);
     }
 
     public function testServerIdentityTravelsThroughDeclaredAskAndDoneRoutesAfterPageRecreation(): void
@@ -247,10 +294,10 @@ final class HilosMaintenanceEnableActionTest extends TestCase
         );
     }
 
-    private function dispatch(array $data = []): void
+    private function dispatch(array $data = [], string $requestId = self::REQUEST_ID): void
     {
         $this->pages->dispatchAction(new WebSocketActionSignalDTO(
-            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_ENABLE, $data, self::REQUEST_ID,
+            self::ACCEPT_KEY, HilosSignalConstants::MAINTENANCE_ENABLE, $data, $requestId,
         ), 'websocket');
     }
 
