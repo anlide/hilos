@@ -232,18 +232,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_translate_ui_page_i
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_ui_page.json 1 # HIL-2585
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_i18n_ui_pages.json 1 # HIL-2585
 # HIL-2586 Legal administration
-WIRE-CONTRACT framework/tests/wire-contracts/action/legal_acceptances_export.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/action/legal_setting_set.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_acceptances.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_document.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_document_deviations.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_document_revisions.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_document_set.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_documents.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_revision.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_revision_text.json 1 # HIL-2586
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_legal_settings.json 1 # HIL-2586
 # HIL-2587 Maintenance and Backup
 # HIL-2588 Logs and Daemon
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_daemon_agent_restart.json 1 # HIL-2588

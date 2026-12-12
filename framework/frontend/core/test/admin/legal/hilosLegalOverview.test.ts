@@ -4,9 +4,16 @@ import {
   createHilosLegalOverview,
   legalOverviewSchema,
 } from '../../../src/admin/legal/hilosLegalOverview.js'
+import {
+  LEGAL_CATALOG_REFUSAL_SECTION,
+  legalCatalogRefusalSchema,
+} from '../../../src/admin/legal/hilosLegal.js'
 import type { HilosLegalContext } from '../../../src/legal/legalAgreements.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { withLegalPageAnswer } from './legalPageWire.js'
 
 const overview = {
   documentCount: 2,
@@ -105,6 +112,41 @@ describe('legalOverviewSchema', () => {
 })
 
 describe('createHilosLegalOverview', () => {
+  it('reads the Legal overview answer of its wire contract sample', async () => {
+    await readWireContract('page/hilos_legal.json').prove({
+      admin: ({ text }) => {
+        withLegalPageAnswer(HilosPages.LEGAL, {}, text, (context) => {
+          expect(pageIdentity(context.scopes).get()).toMatchObject({
+            label: 'Legal',
+            breadcrumb: [
+              { page: HilosPages.DASHBOARD, label: 'Hilos' },
+              { page: HilosPages.LEGAL, label: 'Legal' },
+            ],
+          })
+          expect(
+            legalCatalogRefusalSchema.parse(
+              context.scopes
+                .pageDataSignal(LEGAL_CATALOG_REFUSAL_SECTION)
+                .get(),
+            ),
+          ).toBeNull()
+          expect(createHilosLegalOverview(context).get()).toEqual({
+            documentCount: 1,
+            documents: [
+              {
+                document: 'terms',
+                documentLabel: 'Terms of use',
+                window: 0,
+                lapsed: 3,
+              },
+            ],
+            newerSetCount: 0,
+          })
+        })
+      },
+    })
+  })
+
   it('reads the server summary and replaces all document rows on update', () => {
     const scopes = new ScopeManager()
     const page = scopes.openPage(HilosPages.LEGAL)

@@ -10,21 +10,37 @@ import {
   hilosLegalAcceptancesExportStatus,
   hilosLegalAcceptancesExportStatusRoom,
   legalAcceptancesExportNodeSchema,
+  LEGAL_ACCEPTANCES_EXPORT_ACTION,
   LEGAL_ACCEPTANCES_EXPORT_SIGNAL,
   type HilosLegalAcceptancesExportNode,
 } from '../../../src/admin/legal/hilosLegalAcceptancesExport.js'
 import {
+  LEGAL_DOCUMENT_FILTER,
+  LEGAL_REVISION_FILTER,
+} from '../../../src/admin/legal/hilosLegal.js'
+import { HILOS_STEP_UP_START_ACTION } from '../../../src/auth/stepUp.js'
+import {
   bindStepUpConfirmed,
   SIGNAL_STEP_UP_CONFIRMED,
 } from '../../../src/auth/stepUpConfirmed.js'
-import { ActionError } from '../../../src/connection/actionLifecycle.js'
+import {
+  ActionError,
+  type ActionHandle,
+} from '../../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { type HilosConnection } from '../../../src/connection/HilosConnection.js'
 import { formatBytes } from '../../../src/format/bytes.js'
 import { type HilosLegalContext } from '../../../src/legal/legalAgreements.js'
+import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../../src/protocol/parseSignal.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../../src/session/serverClock.js'
 import { ScopeManager } from '../../../src/state/ScopeManager.js'
 import { createSignal } from '../../../src/state/signal.js'
+import { deferred, Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { withLegalPageAnswer } from './legalPageWire.js'
 
 const preparing = {
   state: 'preparing',
@@ -54,6 +70,84 @@ const failed = {
   sizeBytes: null,
   records: null,
 } as const satisfies HilosLegalAcceptancesExportNode
+
+const wirePreparing = {
+  state: 'preparing',
+  document: 'terms',
+  revisionId: 'old',
+  search: 'alice',
+  requestedAt: 1767225600000,
+  finishedAt: null,
+  expiresAt: null,
+  sizeBytes: null,
+  records: null,
+} as const satisfies HilosLegalAcceptancesExportNode
+
+async function withAcceptanceOrder(
+  assertOrder: (
+    socket: Socket,
+    frame: string,
+    handle: ActionHandle,
+  ) => void | Promise<void>,
+): Promise<void> {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const dispatch = vi.spyOn(actions, 'dispatch')
+  const exporter = createHilosLegalAcceptancesExport(
+    { connection, actions, scopes: new ScopeManager() },
+    {
+      filter: createSignal({
+        [LEGAL_DOCUMENT_FILTER]: 'terms',
+        [LEGAL_REVISION_FILTER]: 'old',
+      }),
+      search: createSignal('alice'),
+    },
+  )
+
+  connection.connect()
+  socket.emit('open')
+  exporter.start()
+  const complete = exporter.export()
+
+  try {
+    expect(dispatch.mock.calls[0]?.[0]).toBe(HILOS_STEP_UP_START_ACTION)
+    const opening = dispatch.mock.results[0]
+    if (opening?.type !== 'return') throw new Error('Expected step-up request')
+
+    const sent = deferred<string>()
+    socket.send.mockImplementationOnce((text: string) => sent.resolve(text))
+    socket.emit('message', {
+      data: JSON.stringify({
+        type: SIGNAL_TYPE_ACTION_SUCCESS,
+        outcome: 'success',
+        requestId: opening.value.requestId,
+        data: {
+          requestId: opening.value.requestId,
+          action: HILOS_STEP_UP_START_ACTION,
+          reply: { required: false, purpose: 'export acceptance records' },
+        },
+      }),
+    })
+
+    const frame = await Promise.race([
+      sent.promise,
+      complete.then(() => {
+        throw new Error('Export completed without sending an order')
+      }),
+    ])
+    expect(dispatch.mock.calls[1]?.[0]).toBe(LEGAL_ACCEPTANCES_EXPORT_ACTION)
+    const order = dispatch.mock.results[1]
+    if (order?.type !== 'return') throw new Error('Expected tracked order')
+    await assertOrder(socket, frame, order.value)
+  } finally {
+    connection.close()
+    await complete
+    exporter.dispose()
+  }
+}
 
 /**
  * A page, its frames and its actions; the step-up answers by `stepUp`.
@@ -143,6 +237,92 @@ function world(
 afterEach(() => {
   vi.useRealTimers()
   applyServerTime(Date.now())
+})
+
+describe('acceptance export wire contracts', () => {
+  it('reads the existing export when the page answers', async () => {
+    await readWireContract('page/hilos_legal_acceptances.json').prove({
+      admin: ({ text }) => {
+        withLegalPageAnswer(
+          HilosPages.LEGAL_ACCEPTANCES,
+          {},
+          text,
+          (context) => {
+            const store = createHilosLegalAcceptancesExportStore(context)
+            store.start()
+            try {
+              expect(store.state.get()).toEqual(wirePreparing)
+              const identity = pageIdentity(context.scopes).get()
+              expect(identity?.label).toBe('Acceptances')
+              expect(identity?.breadcrumb.at(-1)).toEqual({
+                page: HilosPages.LEGAL_ACCEPTANCES,
+                label: 'Acceptances',
+              })
+            } finally {
+              store.dispose()
+            }
+          },
+        )
+      },
+    })
+  })
+
+  it('takes the standalone preparing state from the connection', async () => {
+    await readWireContract(
+      'frame/hilos_legal_acceptances_export_state.json',
+    ).prove({
+      preparing: ({ text }) => {
+        const socket = new Socket()
+        const { connection } = createHilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+        })
+        const store = createHilosLegalAcceptancesExportStore({
+          connection,
+          scopes: new ScopeManager(),
+        })
+        try {
+          connection.connect()
+          socket.emit('open')
+          store.start()
+          expect(store.state.get()).toBeNull()
+
+          socket.emit('message', { data: text })
+
+          expect(store.state.get()).toEqual(wirePreparing)
+        } finally {
+          store.dispose()
+          connection.close()
+        }
+      },
+    })
+  })
+
+  it('sends the order and settles its tracked success and refusal', async () => {
+    await readWireContract('action/legal_acceptances_export.json').prove({
+      request: (contractCase) =>
+        withAcceptanceOrder((_socket, frame) => contractCase.expectSent(frame)),
+      refused: ({ text }) =>
+        withAcceptanceOrder(async (socket, _frame, handle) => {
+          socket.emit('message', { data: text })
+          await expect(handle.done).rejects.toBeInstanceOf(ActionError)
+          await expect(handle.done).rejects.toMatchObject({
+            action: 'legal_acceptances_export',
+            outcome: 'fail',
+            message:
+              'Your confirmation has expired. Close this window and start again.',
+          })
+        }),
+      ordered: ({ text }) =>
+        withAcceptanceOrder(async (socket, _frame, handle) => {
+          socket.emit('message', { data: text })
+          await expect(handle.done).resolves.toEqual({
+            message: undefined,
+            reply: undefined,
+          })
+        }),
+    })
+  })
 })
 
 describe('the export node', () => {

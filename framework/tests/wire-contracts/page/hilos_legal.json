@@ -1,0 +1,43 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal",
+          "payload": {
+            "data": {
+              "legalCatalogRefusal": null,
+              "legalOverview": {
+                "documentCount": 1,
+                "documents": [
+                  {
+                    "document": "terms",
+                    "documentLabel": "Terms of use",
+                    "window": 0,
+                    "lapsed": 3
+                  }
+                ],
+                "newerSetCount": 0
+              },
+              "pageLabel": "Legal",
+              "pageLead": "What the project declares, and who accepted it.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_legal",
+                  "label": "Legal"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

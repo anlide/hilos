@@ -4,18 +4,32 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Unit\Pages\Legal;
 
+use Hilos\Constants\HilosAgentType;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
+use Hilos\Core\Page\AbstractHilosPage;
+use Hilos\Core\Page\ActionRouteConfig;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageReach;
 use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
+use Hilos\Core\Page\SignalRouteConfig;
+use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Table\DTO\TableWindowDescriptorDTO;
 use Hilos\AdminViewMode\WireField;
+use Hilos\Database\Settings\Library\DTO\SettingWriteSignalData;
 use Hilos\Database\View\Collection\LegalAcceptances;
 use Hilos\Hilos;
 use Hilos\Legal\DTO\LegalOverviewData;
@@ -41,9 +55,14 @@ use Hilos\Pages\Legal\AbstractHilosLegalRevisionTextPage;
 use Hilos\Pages\Legal\AbstractHilosLegalSettingsPage;
 use Hilos\Pages\Legal\DTO\HilosLegalSettingSetActionDTO;
 use Hilos\Pages\Legal\LegalAdminAudience;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tables\Legal\HilosLegalChecksTable;
 use Hilos\Tables\Legal\HilosLegalDocumentsTable;
 use Hilos\Tables\Legal\HilosLegalRevisionsTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionClass;
 use ReflectionMethod;
@@ -52,6 +71,9 @@ use ReflectionProperty;
 /** First-response contents, catalog refusal and validation at the read-only admin boundary. */
 final class LegalAdminPagesTest extends LegalAdminTestCase
 {
+    private const string SETTINGS_ACCEPT_KEY = 'legal-settings-admin';
+    private const string SETTINGS_REQUEST_ID = '1';
+
     /** @return array<string, array{class-string<AbstractHilosLegalDocumentPage>}> All document pages */
     public static function documentPages(): array
     {
@@ -61,6 +83,42 @@ final class LegalAdminPagesTest extends LegalAdminTestCase
             'deviations' => [LegalDocumentDeviationsPageFixture::class],
             'revisions' => [LegalDocumentRevisionsPageFixture::class],
         ];
+    }
+
+    /** @return array<string, array{string, class-string<AbstractHilosPage>, array<string, string>}> Page answers and their routes */
+    public static function pageWireContracts(): array
+    {
+        $document = ['documentKey' => 'terms'];
+        $revision = [...$document, 'revisionId' => 'current'];
+
+        return [
+            'overview' => ['page/hilos_legal.json', LegalRootPageFixture::class, []],
+            'documents' => ['page/hilos_legal_documents.json', LegalDocumentsPageFixture::class, []],
+            'document' => ['page/hilos_legal_document.json', LegalDocumentPageFixture::class, $document],
+            'document-set' => ['page/hilos_legal_document_set.json', LegalDocumentSetPageFixture::class, $document],
+            'document-deviations' => ['page/hilos_legal_document_deviations.json', LegalDocumentDeviationsPageFixture::class, $document],
+            'document-revisions' => ['page/hilos_legal_document_revisions.json', LegalDocumentRevisionsPageFixture::class, $document],
+            'revision' => ['page/hilos_legal_revision.json', LegalRevisionPageFixture::class, $revision],
+            'revision-text' => ['page/hilos_legal_revision_text.json', LegalRevisionTextPageFixture::class, $revision],
+            'settings' => ['page/hilos_legal_settings.json', LegalSettingsPageFixture::class, []],
+        ];
+    }
+
+    /**
+     * @param string $sample Wire contract address
+     * @param class-string<AbstractHilosPage> $pageClass Page answering the subscription
+     * @param array<string, string> $params Route keys of the subscription
+     */
+    #[DataProvider('pageWireContracts')]
+    public function testSendsThePageAnswerOfItsWireContractSample(string $sample, string $pageClass, array $params): void
+    {
+        LegalPageWireHilos::initBrowser(Hilos::$browser);
+
+        WireContract::read($sample)->prove([
+            'admin' => function (WireContractCase $case) use ($pageClass, $params): void {
+                $case->assertSent(WireContractServer::frame($this->pageAnswerFrame($pageClass, $params)));
+            },
+        ]);
     }
 
     public function testEveryLegalPageRequiresAdmin(): void
@@ -580,6 +638,129 @@ final class LegalAdminPagesTest extends LegalAdminTestCase
         self::assertSame($dto->toArray(), HilosLegalSettingSetActionDTO::fromArray($dto->toArray())->toArray());
     }
 
+    /** Reads the browser request and proves both replies from separately prepared requests. */
+    public function testLegalSettingWriteWireContract(): void
+    {
+        $action = HilosSignalConstants::LEGAL_SETTING_SET;
+        Hilos::$browser->method('connectionIdentity')->willReturn(ConnectionIdentity::resolved(1));
+        $factory = new HilosPageFactory($this->legalPageAgent(), LegalSettingsWireHilos::class);
+        $router = new PageSignalRouter(
+            $factory,
+            new ActionRouteConfig(LegalSettingsWireHilos::getPageActionRoutes()),
+            new SignalRouteConfig(LegalSettingsWireHilos::getPageSignalRoutes()),
+        );
+
+        WireContract::read('action/legal_setting_set.json')->prove([
+            'request' => function (WireContractCase $case) use ($action, $factory): void {
+                $client = WebSocketClientTestProbe::createSocketless();
+                $client->acceptKey = self::SETTINGS_ACCEPT_KEY;
+                $client->acceptedActions = [$action];
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                self::assertSame(self::SETTINGS_ACCEPT_KEY, $signal->data->acceptKey);
+                self::assertSame($action, $signal->data->action);
+                self::assertSame(self::SETTINGS_REQUEST_ID, $signal->data->requestId);
+                $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                self::assertInstanceOf(HilosLegalSettingSetActionDTO::class, $dto);
+                self::assertSame('legal.consent_form', $dto->key);
+                self::assertSame('line', $dto->value);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+            'saved' => function (WireContractCase $case) use ($action, $router): void {
+                $this->dispatchLegalSettingWrite($router, 'legal.consent_form');
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(HilosSignalConstants::HILOS_SETTING_WRITE, $signal->signalName->getName());
+                self::assertInstanceOf(AgentSignalData::class, $signal->data);
+                $ask = $signal->data->data;
+                self::assertInstanceOf(SettingWriteSignalData::class, $ask);
+                self::assertSame('legal.consent_form', $ask->key);
+                self::assertSame('line', $ask->value);
+                self::assertSame(self::SETTINGS_ACCEPT_KEY, $ask->acceptKey);
+                self::assertSame(self::SETTINGS_REQUEST_ID, $ask->requestId);
+                self::assertSame($action, $ask->action);
+                self::assertSame(HilosSignalConstants::HILOS_LEGAL_SETTING_WRITE_DONE, $ask->replySignal);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal(), 'The reply waits for the settings writer.');
+
+                $router->dispatchAgentSignal(new AgentSignalData(HandoverAnswerSignalData::to($ask, null)), 'writer', $ask->replySignal);
+                $case->assertSent($this->legalSettingReplyFrame());
+            },
+            'refused' => function (WireContractCase $case) use ($router): void {
+                $this->dispatchLegalSettingWrite($router, 'legal.consent_forms');
+                $case->assertSent($this->legalSettingReplyFrame());
+            },
+        ]);
+    }
+
+    /**
+     * @param PageSignalRouter $router Router of the Legal page agent
+     * @param string $key Requested setting key
+     */
+    private function dispatchLegalSettingWrite(PageSignalRouter $router, string $key): void
+    {
+        $router->dispatchAction(
+            new WebSocketActionSignalDTO(
+                self::SETTINGS_ACCEPT_KEY,
+                HilosSignalConstants::LEGAL_SETTING_SET,
+                [HilosLegalSettingSetActionDTO::key => $key, HilosLegalSettingSetActionDTO::value => 'line'],
+                self::SETTINGS_REQUEST_ID,
+            ),
+            'websocket',
+        );
+    }
+
+    /** @return string Serialized action reply to the initiating administrator */
+    private function legalSettingReplyFrame(): string
+    {
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame(self::SETTINGS_ACCEPT_KEY, $signal->data->targetAcceptKey);
+        self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        return WireContractServer::frame($signal);
+    }
+
+    /**
+     * @param class-string<AbstractHilosPage> $pageClass Page fixture
+     * @param array<string, string> $params Route keys
+     * @return SignalDTO Page response addressed to this subscriber
+     */
+    private function pageAnswerFrame(string $pageClass, array $params): SignalDTO
+    {
+        $acceptKey = 'legal-admin';
+        Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+        (new $pageClass($this->legalPageAgent()))->onSubscribe($acceptKey, new PageRouteParams($params));
+
+        while (($frame = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($frame->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE
+                && $frame->data instanceof WebSocketSignalData
+                && $frame->data->targetAcceptKey === $acceptKey
+                && $frame->data->data instanceof PageResponseSignalData
+                && $frame->data->data->pageKey === $pageClass::PAGE
+            ) {
+                return $frame;
+            }
+        }
+
+        self::fail('No page response for ' . $pageClass::PAGE . " addressed to {$acceptKey}");
+    }
+
+    /** @return PageAgentInterface Agent serving the Legal pages in this test */
+    private function legalPageAgent(): PageAgentInterface
+    {
+        $agent = $this->createStub(PageAgentInterface::class);
+        $agent->method('getId')->willReturn('legal-agent');
+        $agent->method('getAgentSignalSource')->willReturn(new SignalSource(SignalSource::AGENT, HilosAgentType::HILOS_LEGAL));
+
+        return $agent;
+    }
+
     /**
      * @param class-string<AbstractHilosLegalPage> $pageClass Page fixture
      * @param array<string, string> $params Route keys
@@ -662,6 +843,18 @@ abstract class LegalOverviewTestHilos extends Hilos
     protected const ?string LEGAL_CATALOG = LegalOverviewTestCatalog::class;
 }
 
+/** Gives the wire fixture a deadline independent of the test date. */
+final class LegalPageWireCatalog extends LegalAdminTestCatalog
+{
+    protected const ?string CURRENT_EFFECTIVE_ON = '2020-03-01';
+}
+
+/** Binds the wire catalog separately from the tests of standing transitions. */
+abstract class LegalPageWireHilos extends LegalAdminTestHilos
+{
+    protected const ?string LEGAL_CATALOG = LegalPageWireCatalog::class;
+}
+
 /** Concrete document tab for shared-payload checks. */
 final class LegalDocumentSetPageFixture extends AbstractHilosLegalDocumentSetPage
 {
@@ -674,5 +867,16 @@ final class LegalDocumentDeviationsPageFixture extends AbstractHilosLegalDocumen
 
 /** Concrete document tab for shared-payload checks. */
 final class LegalDocumentRevisionsPageFixture extends AbstractHilosLegalDocumentRevisionsPage
+{
+}
+
+/** Mounts the settings page for its action and signal DTO routes. */
+abstract class LegalSettingsWireHilos extends Hilos
+{
+    public const array PAGES = [LegalSettingsPageFixture::PAGE => LegalSettingsPageFixture::class];
+}
+
+/** Concrete Settings page for the subscription and action wire proofs. */
+final class LegalSettingsPageFixture extends AbstractHilosLegalSettingsPage
 {
 }

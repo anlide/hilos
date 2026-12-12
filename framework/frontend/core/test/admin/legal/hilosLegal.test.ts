@@ -15,6 +15,10 @@ import {
   legalAdminDocumentSchema,
   legalAdminRevisionSchema,
   LEGAL_ACCEPTANCES_SIGNAL,
+  LEGAL_CATALOG_REFUSAL_SECTION,
+  LEGAL_DOCUMENT_FILTER,
+  LEGAL_REVISION_FILTER,
+  legalCatalogRefusalSchema,
   HilosLegalTableKey,
   resolveHilosLegalAcceptanceRow,
   resolveHilosLegalDocumentSetRow,
@@ -32,7 +36,9 @@ import {
   type TableViewportDescriptor,
   type WebSocketLike,
 } from '../../../src/connection/HilosConnection.js'
+import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { formatMoment } from '../../../src/format/moment.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
 import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { createAppPageRouter } from '../../../src/routing/appPageRouter.js'
 import { createHilosRouter } from '../../../src/routing/HilosRouter.js'
@@ -46,6 +52,9 @@ import {
   bindPageScope,
   PAGE_SIGNAL_SCHEMAS,
 } from '../../../src/subscription/bindPageScope.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { withLegalPageAnswer } from './legalPageWire.js'
 
 const revision = {
   revisionId: 'current',
@@ -282,6 +291,201 @@ function connectedHarness() {
     },
   }
 }
+
+describe('legal page wire contracts', () => {
+  it('updates the acceptance filter controls from the standalone vocabulary', async () => {
+    await readWireContract(
+      'frame/subscription_page_hilos_legal_acceptances.json',
+    ).prove({
+      filters: ({ text }) => {
+        const socket = new Socket()
+        const { connection, actions } = createHilosConnection({
+          url: 'ws://test/ws',
+          webSocketFactory: () => socket,
+        })
+        const scopes = new ScopeManager()
+        const pages = bindPageScope(connection, scopes)
+        const table = createHilosLegalAcceptancesTable({
+          connection,
+          actions,
+          scopes,
+        })
+
+        try {
+          connection.connect()
+          socket.emit('open')
+          pages.releaseOnSession()
+          pages.subscribe(HilosPages.LEGAL_ACCEPTANCES, {})
+          table.start()
+          const filters = table.controller.frame.filters
+            .get()
+            .map(({ filter }) => filter)
+          const documents = filters.find(
+            (filter) =>
+              filter.kind === 'select' && filter.key === LEGAL_DOCUMENT_FILTER,
+          )
+          const revisions = filters.find(
+            (filter) =>
+              filter.kind === 'select' && filter.key === LEGAL_REVISION_FILTER,
+          )
+          if (documents?.kind !== 'select' || revisions?.kind !== 'select') {
+            throw new Error('Expected document and revision selects')
+          }
+          expect(documents.options()).toEqual([])
+
+          socket.emit('message', { data: text })
+
+          expect(documents.options().map(({ value }) => value)).toEqual([
+            'terms',
+            'retired',
+          ])
+          table.controller.ingestSubscriptionWindow(
+            [],
+            0,
+            true,
+            null,
+            null,
+            25,
+            undefined,
+            {},
+            [],
+          )
+          table.controller.setFilter(LEGAL_DOCUMENT_FILTER, 'terms')
+          expect(revisions.options()).toEqual([
+            { value: 'current', label: 'current' },
+            { value: 'first', label: 'first' },
+            { value: 'gone', label: 'gone (not in code)' },
+          ])
+          table.controller.setFilter(LEGAL_DOCUMENT_FILTER, 'retired')
+          expect(revisions.options().map(({ value }) => value)).toEqual([
+            'z',
+            'a',
+          ])
+        } finally {
+          table.dispose()
+          pages.unsubscribe()
+          connection.close()
+        }
+      },
+    })
+  })
+
+  it('reads the Documents answer', async () => {
+    await readWireContract('page/hilos_legal_documents.json').prove({
+      admin: ({ text }) => {
+        withLegalPageAnswer(
+          HilosPages.LEGAL_DOCUMENTS,
+          {},
+          text,
+          ({ scopes }) => {
+            expect(
+              legalCatalogRefusalSchema.parse(
+                scopes.pageDataSignal(LEGAL_CATALOG_REFUSAL_SECTION).get(),
+              ),
+            ).toBeNull()
+            expect(pageIdentity(scopes).get()).toMatchObject({
+              label: 'Documents',
+              breadcrumb: [
+                { page: HilosPages.DASHBOARD, label: 'Hilos' },
+                { page: HilosPages.LEGAL, label: 'Legal' },
+                { page: HilosPages.LEGAL_DOCUMENTS, label: 'Documents' },
+              ],
+            })
+          },
+        )
+      },
+    })
+  })
+
+  it.each([
+    ['page/hilos_legal_document.json', HilosPages.LEGAL_DOCUMENT, 'Document'],
+    [
+      'page/hilos_legal_document_set.json',
+      HilosPages.LEGAL_DOCUMENT_SET,
+      'Standard set',
+    ],
+    [
+      'page/hilos_legal_document_deviations.json',
+      HilosPages.LEGAL_DOCUMENT_DEVIATIONS,
+      'Deviations',
+    ],
+    [
+      'page/hilos_legal_document_revisions.json',
+      HilosPages.LEGAL_DOCUMENT_REVISIONS,
+      'Revisions',
+    ],
+  ] as const)(
+    'reads the document answer from %s',
+    async (sample, page, label) => {
+      await readWireContract(sample).prove({
+        admin: ({ text }) => {
+          withLegalPageAnswer(
+            page,
+            { documentKey: 'terms' },
+            text,
+            (context) => {
+              const identity = pageIdentity(context.scopes).get()
+              expect(identity?.label).toBe(label)
+              expect(identity?.breadcrumb.at(-1)).toEqual({ page, label })
+              expect(createHilosLegalDocument(context).get()).toMatchObject({
+                document: 'terms',
+                declared: true,
+                covered: 2,
+                window: 0,
+                lapsed: 3,
+                revision: { revisionId: 'current', effectiveOn: '2020-03-01' },
+                set: { version: 1 },
+                newerSet: null,
+                deviations: [],
+              })
+            },
+          )
+        },
+      })
+    },
+  )
+
+  it.each([
+    ['page/hilos_legal_revision.json', HilosPages.LEGAL_REVISION, 'Revision'],
+    [
+      'page/hilos_legal_revision_text.json',
+      HilosPages.LEGAL_REVISION_TEXT,
+      'Text',
+    ],
+  ] as const)(
+    'reads the revision answer from %s',
+    async (sample, page, label) => {
+      await readWireContract(sample).prove({
+        admin: ({ text }) => {
+          withLegalPageAnswer(
+            page,
+            { documentKey: 'terms', revisionId: 'current' },
+            text,
+            (context) => {
+              const identity = pageIdentity(context.scopes).get()
+              expect(identity?.label).toBe(label)
+              expect(identity?.breadcrumb.at(-1)).toEqual({ page, label })
+              const revision = createHilosLegalRevision(context).get()
+              expect(revision).toMatchObject({
+                document: 'terms',
+                revisionId: 'current',
+                declared: true,
+                current: true,
+                predecessorId: 'first',
+                changes: [],
+                revision: { effectiveOn: '2020-03-01' },
+              })
+              expect(revision?.clauses).toHaveLength(6)
+              expect(revision?.clauses?.[0]?.text).toContain(
+                'Files you upload are reachable only by you.',
+              )
+            },
+          )
+        },
+      })
+    },
+  )
+})
 
 describe('document page data and catalog rows', () => {
   it('roundtrips the common shape with server counts and catalog class names', () => {

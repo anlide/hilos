@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "legal_acceptances_export",
+        "data": {
+          "document": "terms",
+          "revisionId": "old",
+          "search": "alice"
+        },
+        "requestId": "2"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "legal_acceptances_export",
+          "requestId": "2",
+          "reason": "Your confirmation has expired. Close this window and start again."
+        },
+        "outcome": "fail",
+        "requestId": "2"
+      }
+    },
+    "ordered": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "legal_acceptances_export",
+          "requestId": "2"
+        },
+        "outcome": "success",
+        "requestId": "2"
+      }
+    }
+  }
+}

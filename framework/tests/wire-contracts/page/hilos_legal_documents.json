@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal_documents",
+          "payload": {
+            "data": {
+              "legalCatalogRefusal": null,
+              "pageLabel": "Documents",
+              "pageLead": "Declared documents and their acceptance coverage.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_legal",
+                  "label": "Legal"
+                },
+                {
+                  "page": "hilos_legal_documents",
+                  "label": "Documents"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

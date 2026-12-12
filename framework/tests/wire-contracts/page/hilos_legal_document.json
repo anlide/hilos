@@ -1,0 +1,89 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal_document",
+          "payload": {
+            "data": {
+              "legalCatalogRefusal": null,
+              "legalDocument": {
+                "document": "terms",
+                "declared": true,
+                "revision": {
+                  "revisionId": "current",
+                  "publishedOn": "2020-02-01",
+                  "effectiveOn": "2020-03-01",
+                  "significance": "substantial",
+                  "setVersion": 1,
+                  "deviationCount": 0
+                },
+                "set": {
+                  "version": 1,
+                  "publishedOn": "2026-09-17",
+                  "significance": "substantial",
+                  "clauses": [
+                    {
+                      "clauseKey": "standard.file_access",
+                      "statement": "Files are reachable only by their owner."
+                    },
+                    {
+                      "clauseKey": "standard.retention",
+                      "statement": "Content is kept for 12 months."
+                    },
+                    {
+                      "clauseKey": "standard.moderation",
+                      "statement": "Content is read by automation only."
+                    },
+                    {
+                      "clauseKey": "standard.availability",
+                      "statement": "The service is provided as is, with no uptime promise."
+                    },
+                    {
+                      "clauseKey": "standard.account_rules",
+                      "statement": "What gets an account blocked."
+                    },
+                    {
+                      "clauseKey": "standard.ownership",
+                      "statement": "What you write stays yours."
+                    }
+                  ]
+                },
+                "newerSet": null,
+                "deviations": [],
+                "covered": 2,
+                "window": 0,
+                "lapsed": 3,
+                "standardSetCatalogClass": "Hilos\\Legal\\StandardSetCatalog",
+                "projectCatalogClass": "Hilos\\Tests\\Unit\\Pages\\Legal\\LegalPageWireCatalog"
+              },
+              "pageLabel": "Document",
+              "pageLead": "The standard set, project deviations, and declared revisions.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_legal",
+                  "label": "Legal"
+                },
+                {
+                  "page": "hilos_legal_documents",
+                  "label": "Documents"
+                },
+                {
+                  "page": "hilos_legal_document",
+                  "label": "Document"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

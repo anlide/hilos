@@ -1,0 +1,46 @@
+{
+  "cases": {
+    "filters": {
+      "from": "server",
+      "frame": {
+        "type": "subscription_page_hilos_legal_acceptances",
+        "data": {
+          "documents": [
+            {
+              "document": "terms",
+              "declared": true,
+              "revisions": [
+                {
+                  "revisionId": "current",
+                  "declared": true
+                },
+                {
+                  "revisionId": "first",
+                  "declared": true
+                },
+                {
+                  "revisionId": "gone",
+                  "declared": false
+                }
+              ]
+            },
+            {
+              "document": "retired",
+              "declared": false,
+              "revisions": [
+                {
+                  "revisionId": "z",
+                  "declared": false
+                },
+                {
+                  "revisionId": "a",
+                  "declared": false
+                }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

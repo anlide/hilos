@@ -1,0 +1,113 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal_revision",
+          "payload": {
+            "data": {
+              "legalCatalogRefusal": null,
+              "legalRevision": {
+                "document": "terms",
+                "revisionId": "current",
+                "declared": true,
+                "revision": {
+                  "revisionId": "current",
+                  "publishedOn": "2020-02-01",
+                  "effectiveOn": "2020-03-01",
+                  "significance": "substantial",
+                  "setVersion": 1,
+                  "deviationCount": 0
+                },
+                "current": true,
+                "predecessorId": "first",
+                "clauses": [
+                  {
+                    "clauseKey": "standard.file_access",
+                    "standardStatement": "Files are reachable only by their owner.",
+                    "source": "standard",
+                    "statement": "Files are reachable only by their owner.",
+                    "text": "Files you upload are reachable only by you.\n\nA file is served only to the account that uploaded it. Nobody else can open it, including by guessing or sharing its address.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.retention",
+                    "standardStatement": "Content is kept for 12 months.",
+                    "source": "standard",
+                    "statement": "Content is kept for 12 months.",
+                    "text": "Content is kept for 12 months.\n\nMessages and other content you create are kept for 12 months and then deleted. Deleting your account deletes your content sooner.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.moderation",
+                    "standardStatement": "Content is read by automation only.",
+                    "source": "standard",
+                    "statement": "Content is read by automation only.",
+                    "text": "Content is read by automation only.\n\nThe service may check content automatically to stop spam and abuse. No person reads your content as part of that check.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.availability",
+                    "standardStatement": "The service is provided as is, with no uptime promise.",
+                    "source": "standard",
+                    "statement": "The service is provided as is, with no uptime promise.",
+                    "text": "The service is provided as is, with no promise of uptime.\n\nThe service is run with care, but it may be unavailable at times, for maintenance or because something failed. No particular level of availability is promised, and no compensation is owed for time it was unavailable.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.account_rules",
+                    "standardStatement": "What gets an account blocked.",
+                    "source": "standard",
+                    "statement": "What gets an account blocked.",
+                    "text": "An account can be blocked for breaking the rules of the service.\n\nAn account is blocked for abuse of the service or of other people: sending spam, attacking the service, impersonating someone, or publishing content that is unlawful. A blocked account cannot sign in. Blocking is decided by the people operating the service.",
+                    "direction": null
+                  },
+                  {
+                    "clauseKey": "standard.ownership",
+                    "standardStatement": "What you write stays yours.",
+                    "source": "standard",
+                    "statement": "What you write stays yours.",
+                    "text": "What you write stays yours.\n\nContent you create remains your own. By putting it into the service you let the service store it and show it to the people you shared it with, for as long as the content exists - and nothing beyond that.",
+                    "direction": null
+                  }
+                ],
+                "changes": []
+              },
+              "pageLabel": "Revision",
+              "pageLead": "The exact text, its changes, and its acceptances.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_legal",
+                  "label": "Legal"
+                },
+                {
+                  "page": "hilos_legal_documents",
+                  "label": "Documents"
+                },
+                {
+                  "page": "hilos_legal_document",
+                  "label": "Document"
+                },
+                {
+                  "page": "hilos_legal_document_revisions",
+                  "label": "Revisions"
+                },
+                {
+                  "page": "hilos_legal_revision",
+                  "label": "Revision"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

@@ -4,9 +4,103 @@ import {
   createHilosLegalSettingsActions,
   createHilosLegalSettingsTable,
 } from '../../../src/admin/legal/hilosLegal.js'
-import { type ActionHandle } from '../../../src/connection/actionLifecycle.js'
+import {
+  ActionError,
+  type ActionHandle,
+} from '../../../src/connection/actionLifecycle.js'
+import { createHilosConnection } from '../../../src/connection/createHilosConnection.js'
 import { type HilosLegalContext } from '../../../src/legal/legalAgreements.js'
+import { pageIdentity } from '../../../src/routing/hilosPageIdentity.js'
+import { HilosPages } from '../../../src/routing/hilosPages.js'
 import { HIDDEN_VALUE } from '../../../src/state/hiddenValue.js'
+import { Socket } from '../../status/fixtures.js'
+import { readWireContract } from '../../wireContract/wireContract.js'
+import { withLegalPageAnswer } from './legalPageWire.js'
+
+function startLegalSettingWrite(key: string) {
+  const socket = new Socket()
+  const { connection, actions } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  connection.connect()
+  socket.emit('open')
+  const handle = createHilosLegalSettingsActions({ actions }).sendSettingSet(
+    key,
+    'line',
+  )
+
+  return { connection, socket, handle }
+}
+
+describe('legal settings wire contracts', () => {
+  it('reads the settings page identity from its wire contract sample', async () => {
+    await readWireContract('page/hilos_legal_settings.json').prove({
+      admin: (contractCase) =>
+        withLegalPageAnswer(
+          HilosPages.LEGAL_SETTINGS,
+          {},
+          contractCase.text,
+          ({ scopes }) => {
+            expect(pageIdentity(scopes).get()).toEqual({
+              label: 'Settings',
+              lead: 'How consent is given, and what a refusal after the deadline leads to.',
+              breadcrumb: [
+                { page: HilosPages.DASHBOARD, label: 'Hilos' },
+                { page: HilosPages.LEGAL, label: 'Legal' },
+                { page: HilosPages.LEGAL_SETTINGS, label: 'Settings' },
+              ],
+              children: [],
+            })
+          },
+        ),
+    })
+  })
+
+  it('sends the setting write and settles both answers from its wire contract sample', async () => {
+    await readWireContract('action/legal_setting_set.json').prove({
+      request: async (contractCase) => {
+        const { connection, socket, handle } =
+          startLegalSettingWrite('legal.consent_form')
+        try {
+          contractCase.expectSent(String(socket.send.mock.lastCall?.[0]))
+        } finally {
+          connection.close()
+          await expect(handle.done).rejects.toBeInstanceOf(ActionError)
+        }
+      },
+      saved: async (contractCase) => {
+        const { connection, socket, handle } =
+          startLegalSettingWrite('legal.consent_form')
+        try {
+          socket.emit('message', { data: contractCase.text })
+          await expect(handle.done).resolves.toEqual({
+            message: 'Legal setting saved.',
+            reply: undefined,
+          })
+        } finally {
+          connection.close()
+        }
+      },
+      refused: async (contractCase) => {
+        const { connection, socket, handle } = startLegalSettingWrite(
+          'legal.consent_forms',
+        )
+        try {
+          socket.emit('message', { data: contractCase.text })
+          await expect(handle.done).rejects.toBeInstanceOf(ActionError)
+          await expect(handle.done).rejects.toMatchObject({
+            action: 'legal_setting_set',
+            outcome: 'fail',
+            message: 'Unknown legal setting',
+          })
+        } finally {
+          connection.close()
+        }
+      },
+    })
+  })
+})
 
 function harness(initial: unknown = 'checkbox') {
   const focus: string[] = []

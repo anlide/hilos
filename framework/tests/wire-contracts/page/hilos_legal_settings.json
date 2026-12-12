@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal_settings",
+          "payload": {
+            "data": {
+              "pageLabel": "Settings",
+              "pageLead": "How consent is given, and what a refusal after the deadline leads to.",
+              "pageBreadcrumb": [
+                { "page": "hilos", "label": "Hilos" },
+                { "page": "hilos_legal", "label": "Legal" },
+                { "page": "hilos_legal_settings", "label": "Settings" }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

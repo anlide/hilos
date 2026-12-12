@@ -23,15 +23,25 @@ use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
+use Hilos\Constants\SignalConstants;
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Agent\Hilos\AbstractHilosLegalAgent;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Catalog\CatalogProviderInterface;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
+use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\HilosPageFactory;
+use Hilos\Core\Page\PageRouteParams;
+use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\Interest\SourceConsumer;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Core\Source\SourceChange;
@@ -73,6 +83,7 @@ use Hilos\Legal\LegalDocument;
 use Hilos\Legal\LegalRevision;
 use Hilos\Legal\LegalSignificance;
 use Hilos\Log\AgentLogStream;
+use Hilos\Pages\Legal\AbstractHilosLegalAcceptancesPage;
 use Hilos\Pages\Legal\DTO\HilosLegalAcceptancesExportActionDTO;
 use Hilos\Pages\Legal\LegalAdminAudience;
 use Hilos\Runtime\RtRowReader;
@@ -84,8 +95,14 @@ use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Http\DTO\HttpReplyDTO;
 use Hilos\Socket\Http\DTO\HttpRequestDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Tables\Legal\AbstractHilosLegalAcceptancesTable;
 use Hilos\Tables\Legal\HilosLegalAcceptanceTableRow;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
+use Hilos\Tests\Unit\WebSocketClientTestProbe;
+use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\SecondFactorFate;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
@@ -129,6 +146,7 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
     /** 2026-01-01T00:00:00Z in epoch milliseconds. */
     private const int PAST = 1767225600000;
     private const int CONFIRMATION_PAST = 1767225600000;
+    private const string WIRE_REQUEST_ID = '2';
 
     /** The person every refusal and erasure case is about: no administrator. */
     private const int PERSON_ID = 101;
@@ -239,6 +257,7 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
         Hilos::$table = new LegalExportIntegrationTables();
         Hilos::$table->configure();
         Hilos::$setting = new SettingsAccessor(LegalExportIntegrationSettingsCatalog::class);
+        AccountStandingResolver::forgetAll();
         LegalExportIntegrationHilos::initBrowser();
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
@@ -278,6 +297,7 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
         LegalAcceptancesExports::reset();
         LegalAdminAudience::reset();
         SourceChangeBus::reset();
+        AccountStandingResolver::forgetAll();
         Logger::resetLogFile();
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
@@ -301,6 +321,83 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
         self::dropExtraTables();
         Schema::reset();
         parent::tearDown();
+    }
+
+    /** A returning administrator receives their existing export in the first page response. */
+    public function testAcceptancePageWireContract(): void
+    {
+        WireContract::read('page/hilos_legal_acceptances.json')->prove([
+            'admin' => function (WireContractCase $case): void {
+                $agent = self::startedAgent();
+                Hilos::$db->legalAcceptanceExports->actions->order(self::ADMIN_ID, 'terms', 'old', 'alice', self::PAST);
+                $this->subscribeToAcceptances($this->acceptancesFactory($agent));
+
+                $case->assertSent($this->addressedFrame(SignalTypeConstants::PAGE_RESPONSE));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
+    }
+
+    /** The browser's order is decoded, and independently prepared orders produce both acknowledgements. */
+    public function testAcceptanceExportActionWireContract(): void
+    {
+        $action = HilosSignalConstants::LEGAL_ACCEPTANCES_EXPORT;
+        $factory = $this->acceptancesFactory(self::startedAgent());
+        $router = new PageSignalRouter($factory, new ActionRouteConfig(LegalExportIntegrationHilos::getPageActionRoutes()));
+
+        WireContract::read('action/legal_acceptances_export.json')->prove([
+            'request' => static function (WireContractCase $case) use ($action, $factory): void {
+                $client = WebSocketClientTestProbe::createSocketless();
+                $client->acceptKey = self::ADMIN_KEY;
+                $client->acceptedActions = [$action];
+                $client->acceptJson($case->json());
+
+                $signal = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($signal);
+                self::assertSame(SignalTypeConstants::ACTION, $signal->signalType->getType());
+                self::assertInstanceOf(WebSocketActionSignalDTO::class, $signal->data);
+                self::assertSame(self::ADMIN_KEY, $signal->data->acceptKey);
+                self::assertSame($action, $signal->data->action);
+                self::assertSame(self::WIRE_REQUEST_ID, $signal->data->requestId);
+                $dto = $factory->createActionPayloadDTO($signal->data->action, $signal->data->data);
+                self::assertInstanceOf(HilosLegalAcceptancesExportActionDTO::class, $dto);
+                self::assertSame('terms', $dto->document);
+                self::assertSame('old', $dto->revisionId);
+                self::assertSame('alice', $dto->search);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+            'refused' => function (WireContractCase $case) use ($router): void {
+                $this->dispatchExportOrder($router);
+                $case->assertSent($this->addressedFrame(SignalConstants::ACTION_ERROR));
+                self::assertNull(self::exportOf(self::ADMIN_ID));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+            'ordered' => function (WireContractCase $case) use ($router): void {
+                self::confirm(self::ADMIN_TOKEN, self::ADMIN_ID);
+                $this->dispatchExportOrder($router);
+                $case->assertSent($this->addressedFrame(SignalConstants::ACTION_SUCCESS));
+                self::assertSame(LegalAcceptancesExportState::PREPARING, self::exportOf(self::ADMIN_ID)?->state);
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
+    }
+
+    /** Placing an order sends its preparing state to the administrator subscribed to Acceptances. */
+    public function testAcceptanceExportStateWireContract(): void
+    {
+        WireContract::read('frame/hilos_legal_acceptances_export_state.json')->prove([
+            'preparing' => function (WireContractCase $case): void {
+                $agent = self::startedAgent();
+                $this->subscribeToAcceptances($this->acceptancesFactory($agent));
+                $this->addressedFrame(SignalTypeConstants::PAGE_RESPONSE);
+
+                self::confirm(self::ADMIN_TOKEN, self::ADMIN_ID);
+                self::order($agent, self::ADMIN_KEY, 'terms', 'old', 'alice');
+
+                $case->assertSent($this->addressedFrame(HilosSignalConstants::HILOS_LEGAL_ACCEPTANCES_EXPORT_STATE));
+                self::assertNull(Hilos::$sr->getNextQueuedSignal());
+            },
+        ]);
     }
 
     /**
@@ -1501,6 +1598,62 @@ final class LegalAcceptancesExportIntegrationTest extends HilosSessionIntegratio
     }
 
     /**
+     * Binds the browser to the test project's page and the mounted session connections.
+     *
+     * @param LegalExportIntegrationAgent $agent Running Legal agent
+     * @return HilosPageFactory Factory resolving the concrete Acceptances page
+     */
+    private function acceptancesFactory(LegalExportIntegrationAgent $agent): HilosPageFactory
+    {
+        LegalExportIntegrationHilos::initBrowser(new LegalExportIntegrationBrowser());
+
+        return new HilosPageFactory($agent, LegalExportIntegrationHilos::class);
+    }
+
+    /** @param HilosPageFactory $factory Factory of the Legal agent serving Acceptances */
+    private function subscribeToAcceptances(HilosPageFactory $factory): void
+    {
+        $factory->getPage(HilosPageConstants::HILOS_LEGAL_ACCEPTANCES)->onSubscribe(self::ADMIN_KEY, new PageRouteParams([]));
+        $this->addressedFrame(HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_LEGAL_ACCEPTANCES);
+    }
+
+    /** @param PageSignalRouter $router Router of the Legal agent serving Acceptances */
+    private function dispatchExportOrder(PageSignalRouter $router): void
+    {
+        $router->dispatchAction(
+            new WebSocketActionSignalDTO(
+                self::ADMIN_KEY,
+                HilosSignalConstants::LEGAL_ACCEPTANCES_EXPORT,
+                [
+                    HilosLegalAcceptancesExportActionDTO::document => 'terms',
+                    HilosLegalAcceptancesExportActionDTO::revisionId => 'old',
+                    HilosLegalAcceptancesExportActionDTO::search => 'alice',
+                ],
+                self::WIRE_REQUEST_ID,
+            ),
+            'websocket',
+        );
+    }
+
+    /**
+     * @param string $name Expected next browser signal
+     * @return string Serialized frame addressed to the subscribing administrator
+     */
+    private function addressedFrame(string $name): string
+    {
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->data instanceof WebSocketSignalData) {
+                self::assertSame($name, $signal->signalName->getName());
+                self::assertSame(self::ADMIN_KEY, $signal->data->targetAcceptKey);
+
+                return WireContractServer::frame($signal);
+            }
+        }
+
+        self::fail("No {$name} frame for the ordering administrator");
+    }
+
+    /**
      * Gives an administrator a finished order: ready, its file on disk, when a file is named, failed otherwise.
      *
      * @param int $userId Administrator
@@ -2169,10 +2322,30 @@ final class LegalExportIntegrationCatalog implements LegalCatalogProviderInterfa
     }
 }
 
-/** Binds the fixture catalog. */
+/** Binds the fixture catalog and the Acceptances page. */
 abstract class LegalExportIntegrationHilos extends Hilos
 {
+    public const array PAGES = [HilosPageConstants::HILOS_LEGAL_ACCEPTANCES => LegalExportIntegrationPage::class];
+
     protected const ?string LEGAL_CATALOG = LegalExportIntegrationCatalog::class;
+}
+
+/** The framework page with the integration project's bindings. */
+final class LegalExportIntegrationPage extends AbstractHilosLegalAcceptancesPage
+{
+}
+
+/** Resolves the wire proof's browser through the fixture's session connections. */
+final class LegalExportIntegrationBrowser extends BrowserContext
+{
+    /**
+     * @param string $acceptKey Connection asking the Legal agent
+     * @return ConnectionIdentity Settled identity of that connection
+     */
+    protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+    {
+        return ConnectionIdentity::resolved(Hilos::$rt?->sessionConnectionsSource()?->get($acceptKey)?->userId);
+    }
 }
 
 /** The settings the step-up gate and its proof resolver read. */

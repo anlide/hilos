@@ -89,8 +89,10 @@ abstract class LegalAdminTestCase extends TestCase
 }
 
 /** Two declarations, with the first acceptance's deadline falling today. */
-final class LegalAdminTestCatalog implements LegalCatalogProviderInterface
+class LegalAdminTestCatalog implements LegalCatalogProviderInterface
 {
+    protected const ?string CURRENT_EFFECTIVE_ON = null;
+
     /** @return array<string, list<LegalRevision>> Catalog fixture */
     public static function revisions(): array
     {
@@ -102,7 +104,7 @@ final class LegalAdminTestCatalog implements LegalCatalogProviderInterface
                 '2020-02-01',
                 1,
                 LegalSignificance::SUBSTANTIAL,
-                LegalStandingResolver::today(),
+                static::CURRENT_EFFECTIVE_ON ?? LegalStandingResolver::today(),
                 [],
             ),
         ]];

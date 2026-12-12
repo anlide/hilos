@@ -1,0 +1,45 @@
+{
+  "cases": {
+    "admin": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_legal_acceptances",
+          "payload": {
+            "data": {
+              "legalAcceptancesExport": {
+                "state": "preparing",
+                "document": "terms",
+                "revisionId": "old",
+                "search": "alice",
+                "requestedAt": 1767225600000,
+                "finishedAt": null,
+                "expiresAt": null,
+                "sizeBytes": null,
+                "records": null
+              },
+              "pageLabel": "Acceptances",
+              "pageLead": "Who accepted which revision, and when.",
+              "pageBreadcrumb": [
+                {
+                  "page": "hilos",
+                  "label": "Hilos"
+                },
+                {
+                  "page": "hilos_legal",
+                  "label": "Legal"
+                },
+                {
+                  "page": "hilos_legal_acceptances",
+                  "label": "Acceptances"
+                }
+              ],
+              "pageChildren": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

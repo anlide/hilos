@@ -10,6 +10,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Page\ActionRouteConfig;
+use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\HilosPageFactory;
 use Hilos\Core\Page\PageResender;
 use Hilos\Core\Page\PageSignalRouter;
@@ -49,6 +50,9 @@ use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
 use Hilos\Tables\Legal\HilosLegalDocumentTableRow;
 use Hilos\Tables\Legal\HilosLegalDocumentsTable;
 use Hilos\Tables\Legal\HilosLegalChecksTable;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use Hilos\Legal\LegalCatalogProviderInterface;
 use Hilos\Legal\Exception\UnknownRevisionException;
@@ -627,6 +631,26 @@ final class LegalAdminAudienceTest extends LegalAdminTestCase
         LegalAdminAudience::onAgentTick($agent);
         self::assertSame([], $this->filterTargets());
         self::assertSame(3, $this->reads->revisionReads);
+    }
+
+    /** Proves the complete vocabulary sent before the acceptance page answer. */
+    public function testAcceptanceFiltersWireContract(): void
+    {
+        WireContract::read('frame/subscription_page_hilos_legal_acceptances.json')->prove([
+            'filters' => function (WireContractCase $case): void {
+                $this->reads->recorded = ['retired' => ['a', 'z'], 'terms' => ['first', 'gone', 'current']];
+                Hilos::$browser->method('buildSubscribeSnapshot')->willReturn(new PagePayload());
+                $page = new LegalAudienceAcceptancesPage($this->createStub(PageAgentInterface::class));
+                $page->onSubscribe('viewer', new PageRouteParams([]));
+
+                $filters = Hilos::$sr->getNextQueuedSignal();
+                self::assertNotNull($filters);
+                self::assertInstanceOf(WebSocketSignalData::class, $filters->data);
+                self::assertSame('viewer', $filters->data->targetAcceptKey);
+                $case->assertSent(WireContractServer::frame($filters));
+                self::assertSame(SignalTypeConstants::PAGE_RESPONSE, Hilos::$sr->getNextQueuedSignal()?->signalName->getName());
+            },
+        ]);
     }
 
     public function testDateChangeDoesNotReadOrSendFilters(): void
