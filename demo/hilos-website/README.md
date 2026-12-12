@@ -23,7 +23,7 @@ root.
 | `/factory` | "The factory" | How Hilos is built: the figures as of 7 December 2026, what makes it a factory, what it does not need, four practices, four vendors, self-observation | `frontend/src/views/Factory/Factory.vue` |
 | `/factory/pipeline` | "How a task travels" | How a task travels from the plan to merged code: who leads it, the plan, the estimate, the interview in three phases, the work, Verify, Ready and Done | `frontend/src/views/Factory/Pipeline.vue` |
 | `/factory/checks` | "Checks and acceptance" | A page of the factory section (not built yet: HIL-2515) | `frontend/src/views/Factory/Checks.vue` |
-| `/factory/dark` | "Dark factory" | A page of the factory section, with the table "Where the person stays" (not built yet: HIL-2516) | `frontend/src/views/Factory/Dark.vue` |
+| `/factory/dark` | "Dark factory" | Why the factory keeps a person in the loop: what "dark" means, the table "Where the person stays", money, subscriptions, the checks worth keeping, when Hilos is published, commercial projects | `frontend/src/views/Factory/Dark.vue` |
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
 | `/video` | "Video" | The video about Hilos (not built yet: HIL-2518) | `frontend/src/views/Main/HomeVideo.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
