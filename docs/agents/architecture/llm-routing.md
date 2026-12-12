@@ -119,10 +119,13 @@ Each provider has its own protocol, address and API key variable:
 | `claude` | `claude-messages` | `https://api.anthropic.com` | `LLM_CLAUDE_API_KEY` |
 
 `LLM_PROVIDER_ENDPOINT_URL` moves `openai` and `claude` to another host. When it
-is set, their addresses are `<base>/openai` and `<base>/claude`, and a trailing
+is set, their addresses are `<base>/openai/v1` and `<base>/claude`, and a trailing
 slash on the base is forgiven. It is empty by default and never moves `external`
-or `local`. The router and the framework and chat override sources take a remote
-provider's address from `LlmProvider::remoteUrl()` and its key from
+or `local`. The `openai` provider then sends Chat Completions to
+`<base>/openai/v1/chat/completions`; `external` uses its full `LLM_EXTERNAL_URL`
+base and appends `/chat/completions` to a nonempty path, or `/v1/chat/completions`
+when that path is empty. The router and the framework and chat override sources
+take a remote provider's address from `LlmProvider::remoteUrl()` and its key from
 `LlmProvider::requireApiKey()`.
 
 Two provider refusals raise `LLMConfigurationException`, in the env base or in

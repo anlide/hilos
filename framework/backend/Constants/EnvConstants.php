@@ -262,7 +262,7 @@ enum EnvConstants
     case LLM_CLAUDE_API_KEY;
 
     /**
-     * @var string Base URL the openai and claude providers build their address from, as <base>/openai and
+     * @var string Base URL the openai and claude providers build their address from, as <base>/openai/v1 and
      * <base>/claude. Empty (the default) leaves each on the provider's own address. The test stand points it
      * at its own emulator, which is the only reason it is configurable at all; the external and local
      * providers are not affected.

@@ -283,6 +283,14 @@ from a separately configured compatible service even though both speak Chat
 Completions. Use the [profile's protocol and address](architecture/llm-routing.md#3-the-router-api--one-seam-above-clientfactory)
 to send a real request to the corresponding stand entrance:
 
+With `LLM_PROVIDER_ENDPOINT_URL` set to the stand's `/external-model` prefix,
+the named `openai` profile resolves to `<base>/openai/v1` and sends
+`POST /external-model/openai/v1/chat/completions`. The `external` profile uses
+the full `LLM_EXTERNAL_URL` as its base; for example,
+`https://stand-gateway.test/external-model/compatible/v1` sends
+`POST /external-model/compatible/v1/chat/completions`. A nonempty path on that
+base is kept as given; `/v1` is used only when the path is empty.
+
 | Entrance | Destination | Protocol |
 |---|---|---|
 | `POST /external-model/openai/v1/chat/completions` | `openai` | `chat-completions` |

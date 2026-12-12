@@ -68,6 +68,7 @@ use Hilos\LLM\Exception\LLMException;
 use Hilos\LLM\Exception\LLMRequestException;
 use Hilos\LLM\Exception\LLMResponseException;
 use Hilos\LLM\External\Chat\AsyncClaudeMessagesChatProvider;
+use Hilos\LLM\External\Chat\AsyncOpenAIChatProvider;
 use Hilos\LLM\Routing\LlmProfile;
 use Hilos\LLM\Routing\LlmProvider;
 use Hilos\LLM\Routing\LlmRouter;
@@ -332,6 +333,8 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
     private const float SAVED_TIMEOUT_SEC = 7.5;
     private const string EXTERNAL_KEY = 'moderation-test-key';
     private const string CLAUDE_KEY = 'moderation-claude-test-key';
+    private const string OPENAI_RESIDENT_KEY = 'moderation-openai-test-key';
+    private const string EXTERNAL_RESIDENT_KEY = 'moderation-external-test-key';
     private const string RESIDENT_HOST = 'stand-gateway.test';
     private const string RESIDENT_PATH = '/external-model';
 
@@ -581,37 +584,17 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             $provider->name => LLMConstants::PROVIDER_CLAUDE,
         ];
         $previous = [];
-        $this->agent->useClaudeResident = true;
         $status = $dictation['status'] ?? null;
 
-        self::forgetResidentKey();
+        self::forgetResidentKey(self::PERSON_NAME);
         try {
             foreach ($environment as $name => $value) {
                 $previous[$name] = getenv($name);
                 putenv("{$name}={$value}");
             }
             $this->save($role->modelKey, $model);
-
-            $route = $status === null ? '/test/answer' : '/test/error';
-            $reply = self::residentRequest(HttpConstants::METHOD_POST, $route, ['key' => self::PERSON_NAME] + $dictation);
-            self::assertSame(['ok' => true], $reply);
-            $check = $this->openCheck($role);
-            $this->tick(); // Start the check and open the socket.
-            $this->tick(); // Connect.
-            $this->tick(); // Complete TLS.
-            $this->tick(); // Send the request and let the resident answer.
-            $this->tick(); // Consume the reply and emit the verdict.
-
-            $hashes = $role->kind === ModerationAgentIntegrationKinds::PICTURE ? [self::expectedJpegHash()] : [];
-            self::assertSame([[
-                'ordinal' => 1,
-                'key' => self::PERSON_NAME,
-                'destination' => 'claude',
-                'protocol' => 'messages',
-                'model' => $model,
-                'credential' => substr(hash('sha256', self::CLAUDE_KEY), 0, 8),
-                'imageHashes' => $hashes,
-            ]], self::residentRequest(HttpConstants::METHOD_GET, '/test/requests?key=' . rawurlencode(self::PERSON_NAME)));
+            $check = $this->openResidentCheck($role, self::PERSON_NAME, $dictation);
+            self::assertResidentRequest($role, self::PERSON_NAME, 'claude', 'messages', $model, self::CLAUDE_KEY);
             $this->assertVerdict($check, $allow, $reason);
 
             if ($status !== null || isset($dictation['stopReason'])) {
@@ -644,7 +627,95 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
             foreach ($previous as $name => $value) {
                 putenv($value === false ? $name : "{$name}={$value}");
             }
-            self::forgetResidentKey();
+            self::forgetResidentKey(self::PERSON_NAME);
+        }
+    }
+
+    /**
+     * @return iterable<string, array{
+     *     LlmProvider, string, string, ModerationAgentIntegrationRole, array<string, string|int>, bool, string
+     * }> Chat Completions verdict cases by provider and role
+     */
+    public static function chatCompletionsVerdicts(): iterable
+    {
+        $roles = iterator_to_array(self::roles());
+        $text = $roles['text'][0];
+        $image = $roles['image copy'][0];
+        $providers = [
+            [LlmProvider::OPENAI, 'openai', self::OPENAI_RESIDENT_KEY],
+            [LlmProvider::EXTERNAL, 'compatible', self::EXTERNAL_RESIDENT_KEY],
+        ];
+        foreach ($providers as [$provider, $destination, $credential]) {
+            $case = [$provider, $destination, $credential];
+            yield "{$provider->value} text allowed" => [...$case, $text, ['response' => self::ALLOWED], true, ModerationReason::OK];
+            yield "{$provider->value} text denied" => [...$case, $text, ['response' => '{"allow":false,"reason":"spam"}'], false, 'spam'];
+            yield "{$provider->value} image allowed" => [...$case, $image, ['response' => self::ALLOWED], true, ModerationReason::OK];
+            yield "{$provider->value} image denied" => [...$case, $image, ['response' => '{"allow":false,"reason":"nudity"}'], false, 'nudity'];
+            yield "{$provider->value} rate limit" => [...$case, $text, ['status' => 429], false, ModerationReason::SERVICE_UNAVAILABLE];
+        }
+    }
+
+    /**
+     * @param LlmProvider $provider Provider to select through the role's environment variable
+     * @param string $destination Expected provider entrance observed by the resident
+     * @param string $credential Expected API key of the selected provider
+     * @param ModerationAgentIntegrationRole $role Kind and profile to exercise
+     * @param array<string, string|int> $dictation Answer or error for the external model resident
+     * @param bool $allow Whether the verdict permits the content
+     * @param string $reason Expected moderation reason
+     */
+    #[DataProvider('chatCompletionsVerdicts')]
+    public function testChatCompletionsProduceTheModerationVerdict(
+        LlmProvider $provider,
+        string $destination,
+        string $credential,
+        ModerationAgentIntegrationRole $role,
+        array $dictation,
+        bool $allow,
+        string $reason,
+    ): void {
+        $model = $provider->value . '-moderation-' . $role->profileKey;
+        $isImage = $role->profileKey === ModerationLlmConstants::PROFILE_IMAGE;
+        $providerEnv = $isImage
+            ? EnvConstants::HILOS_MODERATION_IMAGE_PROVIDER
+            : EnvConstants::HILOS_MODERATION_TEXT_PROVIDER;
+        $baseUrl = 'https://' . self::RESIDENT_HOST . self::RESIDENT_PATH;
+        $environment = [
+            EnvConstants::LLM_PROVIDER_ENDPOINT_URL->name => $baseUrl,
+            EnvConstants::LLM_OPENAI_API_KEY->name => self::OPENAI_RESIDENT_KEY,
+            EnvConstants::LLM_EXTERNAL_URL->name => $baseUrl . '/compatible/v1',
+            EnvConstants::LLM_EXTERNAL_API_KEY->name => self::EXTERNAL_RESIDENT_KEY,
+            $providerEnv->name => $provider->value,
+        ];
+        $previous = [];
+
+        // The text case is recognized by the submitted name in the HTTP request.
+        self::assertStringNotContainsString(self::NAME, self::PERSON_NAME);
+        $residentKey = $isImage ? self::PERSON_NAME : self::NAME;
+        self::forgetResidentKey($residentKey);
+        try {
+            foreach ($environment as $name => $value) {
+                $previous[$name] = getenv($name);
+                putenv("{$name}={$value}");
+            }
+            $this->save($role->modelKey, $model);
+            $check = $this->openResidentCheck($role, $residentKey, $dictation);
+            self::assertResidentRequest($role, $residentKey, $destination, 'chat-completions', $model, $credential);
+            $this->assertVerdict($check, $allow, $reason);
+
+            if (isset($dictation['status'])) {
+                $entries = $this->diagnostics($this->agent->getId(), true);
+                self::assertCount(1, $entries);
+                self::assertSame(ModerationFailure::MODEL_FAILURE, $entries[0][ModerationFailure::outcome]);
+                self::assertSame($check->requestId, $entries[0][ModerationFailure::requestId]);
+                self::assertSame($dictation['status'], $entries[0][ModerationFailure::httpStatus]);
+                self::assertSame(LLMRequestException::class, $entries[0][ModerationFailure::errorClass]);
+            }
+        } finally {
+            foreach ($previous as $name => $value) {
+                putenv($value === false ? $name : "{$name}={$value}");
+            }
+            self::forgetResidentKey($residentKey);
         }
     }
 
@@ -1214,10 +1285,10 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         return $image;
     }
 
-    /** Removes the dictations and observations for this fixture's key. */
-    private static function forgetResidentKey(): void
+    /** @param string $residentKey Correlation key whose dictations and observations to remove */
+    private static function forgetResidentKey(string $residentKey): void
     {
-        self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, '/test/forget', ['key' => self::PERSON_NAME]));
+        self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, '/test/forget', ['key' => $residentKey]));
     }
 
     /**
@@ -1245,6 +1316,57 @@ final class ModerationAgentIntegrationTest extends ModerationAgentIntegrationEnv
         }
 
         return json_decode($http->consumeResult()->body, true, flags: JSON_THROW_ON_ERROR);
+    }
+
+    /**
+     * @param ModerationAgentIntegrationRole $role Kind to check through the resident
+     * @param string $residentKey Correlation key the resident must find in the request
+     * @param array<string, string|int> $dictation Answer or error for the check
+     * @return HilosModerationCheck Check after the agent has consumed the resident's reply
+     */
+    private function openResidentCheck(
+        ModerationAgentIntegrationRole $role,
+        string $residentKey,
+        array $dictation,
+    ): HilosModerationCheck {
+        $route = isset($dictation['status']) ? '/test/error' : '/test/answer';
+        self::assertSame(['ok' => true], self::residentRequest(HttpConstants::METHOD_POST, $route, ['key' => $residentKey] + $dictation));
+        $this->agent->useResident = true;
+        $check = $this->openCheck($role);
+        $this->tick(); // Start the check and open the socket.
+        $this->tick(); // Connect.
+        $this->tick(); // Complete TLS.
+        $this->tick(); // Send the request and let the resident answer.
+        $this->tick(); // Consume the reply and emit the verdict.
+
+        return $check;
+    }
+
+    /**
+     * @param ModerationAgentIntegrationRole $role Kind that supplied the request content
+     * @param string $residentKey Correlation key expected in the observation
+     * @param string $destination Expected provider entrance
+     * @param string $protocol Expected wire protocol
+     * @param string $model Model saved for the role
+     * @param string $credential Expected API key, compared by fingerprint
+     */
+    private static function assertResidentRequest(
+        ModerationAgentIntegrationRole $role,
+        string $residentKey,
+        string $destination,
+        string $protocol,
+        string $model,
+        string $credential,
+    ): void {
+        self::assertSame([[
+            'ordinal' => 1,
+            'key' => $residentKey,
+            'destination' => $destination,
+            'protocol' => $protocol,
+            'model' => $model,
+            'credential' => substr(hash('sha256', $credential), 0, 8),
+            'imageHashes' => $role->kind === ModerationAgentIntegrationKinds::PICTURE ? [self::expectedJpegHash()] : [],
+        ]], self::residentRequest(HttpConstants::METHOD_GET, '/test/requests?key=' . rawurlencode($residentKey)));
     }
 
     /**
@@ -1643,21 +1765,24 @@ final class ModerationAgentIntegrationFsContext extends FsContext
  */
 final class ModerationAgentIntegrationAgent extends ModerationAgent
 {
-    public bool $useClaudeResident = false;
+    public bool $useResident = false;
 
     /** @var list<ModerationAgentIntegrationModel> Clients built, in order */
     public array $clients = [];
 
     /**
      * @param LlmProfile $profile Effective profile the moderator resolved for the next check
-     * @return AsyncChatLLMInterface A scripted client or the factory's Claude client on a socket pair
+     * @return AsyncChatLLMInterface A scripted client or the factory's provider client on a socket pair
      */
     protected function createChatClient(LlmProfile $profile): AsyncChatLLMInterface
     {
-        if ($this->useClaudeResident) {
+        if ($this->useResident) {
             $client = parent::createChatClient($profile);
-            Assert::assertInstanceOf(AsyncClaudeMessagesChatProvider::class, $client);
-            $transport = new ReflectionProperty(AsyncClaudeMessagesChatProvider::class, 'httpClient');
+            Assert::assertInstanceOf(
+                $profile->provider === LlmProvider::CLAUDE ? AsyncClaudeMessagesChatProvider::class : AsyncOpenAIChatProvider::class,
+                $client,
+            );
+            $transport = new ReflectionProperty($client::class, 'httpClient');
             $http = $transport->getValue($client);
             $transport->setValue($client, new ModerationAgentIntegrationResidentHttpClient(
                 new ReflectionProperty(AsyncHttpClient::class, 'host')->getValue($http),

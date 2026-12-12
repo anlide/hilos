@@ -79,7 +79,7 @@ final class LlmProviderTest extends TestCase
     {
         putenv('LLM_PROVIDER_ENDPOINT_URL=' . self::STAND_BASE);
 
-        self::assertSame(self::STAND_BASE . '/openai', LlmProvider::OPENAI->remoteUrl());
+        self::assertSame(self::STAND_BASE . '/openai/v1', LlmProvider::OPENAI->remoteUrl());
         self::assertSame(self::STAND_BASE . '/claude', LlmProvider::CLAUDE->remoteUrl());
     }
 
@@ -87,7 +87,7 @@ final class LlmProviderTest extends TestCase
     {
         putenv('LLM_PROVIDER_ENDPOINT_URL=' . self::STAND_BASE . '/');
 
-        self::assertSame(self::STAND_BASE . '/openai', LlmProvider::OPENAI->remoteUrl());
+        self::assertSame(self::STAND_BASE . '/openai/v1', LlmProvider::OPENAI->remoteUrl());
     }
 
     public function testExternalIsWhereItsOwnUrlPointsAndTheStandBaseDoesNotMoveIt(): void
