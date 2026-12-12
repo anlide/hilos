@@ -150,6 +150,7 @@ export const HilosPages = {
   BILLING_PAYMENTS: 'hilos_billing_payments',
   BILLING_REFUNDS: 'hilos_billing_refunds',
   PUBLIC_STATUS: 'status',
+  PUBLIC_CONTACTS: 'hilos_public_contacts',
   ABOUT: 'hilos_about',
   TERMS: 'hilos_terms',
   TERMS_HISTORY: 'hilos_terms_history',
@@ -610,6 +611,7 @@ export const HILOS_ROUTE_DECLARATIONS: Record<
     admin: true,
   },
   [HilosPages.PUBLIC_STATUS]: { path: '/status', admin: false },
+  [HilosPages.PUBLIC_CONTACTS]: { path: '/contacts', admin: false },
   [HilosPages.ABOUT]: { path: '/about', admin: false },
   [HilosPages.TERMS]: { path: '/terms', admin: false },
   [HilosPages.TERMS_HISTORY]: { path: '/terms/history', admin: false },
@@ -696,6 +698,7 @@ export const HILOS_SITE_MAP: readonly HilosSiteMapGroup[] = [
     label: 'About',
     entries: [
       { page: HilosPages.ABOUT, label: 'About', prerender: true },
+      { page: HilosPages.PUBLIC_CONTACTS, label: 'Contacts' },
       { page: HilosPages.PUBLIC_STATUS, label: 'Status' },
     ],
   },

@@ -16,6 +16,7 @@ const publicTitles = [
   [HilosPages.PRIVACY, 'Privacy'],
   [HilosPages.LICENSE, 'License'],
   [HilosPages.ABOUT, 'About'],
+  [HilosPages.PUBLIC_CONTACTS, 'Contacts'],
   [HilosPages.PUBLIC_STATUS, 'Status'],
   [HilosPages.TERMS_HISTORY, 'Terms · Revision history'],
   [HilosPages.PRIVACY_HISTORY, 'Privacy · Revision history'],
@@ -35,7 +36,7 @@ describe('hilosPublicPageTitle', () => {
 describe('hilosSiteMapView', () => {
   const publicPages = publicTitles.map(([page]) => page)
 
-  it('resolves the five rows in two groups when every page is mounted', () => {
+  it('resolves the six rows in two groups when every page is mounted', () => {
     const groups = hilosSiteMapView(new Set(publicPages))
 
     expect(
@@ -56,6 +57,7 @@ describe('hilosSiteMapView', () => {
         'About',
         [
           [HilosPages.ABOUT, null],
+          [HilosPages.PUBLIC_CONTACTS, null],
           [HilosPages.PUBLIC_STATUS, null],
         ],
       ],
@@ -76,12 +78,15 @@ describe('hilosSiteMapView', () => {
     })
   })
 
-  it('keeps the About row when Status is unmounted', () => {
+  it('keeps the About and Contacts rows when Status is unmounted', () => {
     const routed = new Set(publicPages)
     routed.delete(HilosPages.PUBLIC_STATUS)
 
     const [, about] = hilosSiteMapView(routed)
-    expect(about.rows.map(({ main }) => main.page)).toEqual([HilosPages.ABOUT])
+    expect(about.rows.map(({ main }) => main.page)).toEqual([
+      HilosPages.ABOUT,
+      HilosPages.PUBLIC_CONTACTS,
+    ])
   })
 
   it('keeps Terms without its second link when Revision history is unmounted', () => {
@@ -104,9 +109,10 @@ describe('hilosSiteMapView', () => {
     ])
   })
 
-  it('drops the About group when neither About nor Status is mounted', () => {
+  it('drops the About group when none of About, Contacts or Status is mounted', () => {
     const routed = new Set(publicPages)
     routed.delete(HilosPages.ABOUT)
+    routed.delete(HilosPages.PUBLIC_CONTACTS)
     routed.delete(HilosPages.PUBLIC_STATUS)
 
     expect(hilosSiteMapView(routed).map(({ label }) => label)).toEqual([

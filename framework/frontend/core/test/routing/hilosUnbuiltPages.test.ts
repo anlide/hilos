@@ -373,10 +373,29 @@ describe('hilosUnbuiltPages', () => {
     }
   })
 
-  it('lists admin pages and only the public Status exception, with distinct layers', () => {
+  it('serves the public Contacts page in Vue while React and Angular stay unbuilt', () => {
+    expect(HILOS_UNBUILT_PAGES[HilosPages.PUBLIC_CONTACTS]).toEqual([
+      'react',
+      'angular',
+    ])
+    expect(hilosUnbuiltPages('vue').has(HilosPages.PUBLIC_CONTACTS)).toBe(false)
+    expect(hilosUnbuiltPages('react').has(HilosPages.PUBLIC_CONTACTS)).toBe(
+      true,
+    )
+    expect(hilosUnbuiltPages('angular').has(HilosPages.PUBLIC_CONTACTS)).toBe(
+      true,
+    )
+    expect(
+      hilosUnbuiltPages('react', [HilosPages.PUBLIC_CONTACTS]).has(
+        HilosPages.PUBLIC_CONTACTS,
+      ),
+    ).toBe(false)
+  })
+
+  it('lists admin pages and only approved public exceptions, with distinct layers', () => {
     for (const [key, layers] of Object.entries(HILOS_UNBUILT_PAGES)) {
       expect(HILOS_ROUTE_DECLARATIONS[key as HilosPageKey].admin).toBe(
-        key !== HilosPages.PUBLIC_STATUS,
+        key !== HilosPages.PUBLIC_STATUS && key !== HilosPages.PUBLIC_CONTACTS,
       )
       expect(layers.length).toBeGreaterThan(0)
       expect(new Set(layers).size).toBe(layers.length)

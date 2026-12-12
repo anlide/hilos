@@ -351,6 +351,9 @@ final class HilosPageConstants
     /** @var string Hilos — public About page */
     public const string HILOS_ABOUT = 'hilos_about';
 
+    /** Hilos — public Contacts page. */
+    public const string HILOS_PUBLIC_CONTACTS = 'hilos_public_contacts';
+
     /** @var string Hilos — public Terms page */
     public const string HILOS_TERMS = 'hilos_terms';
 

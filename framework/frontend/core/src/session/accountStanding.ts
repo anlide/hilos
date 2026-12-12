@@ -67,6 +67,7 @@ export const HILOS_FROZEN_OPEN_PAGES: readonly string[] = [
   HilosPages.PROFILE_AGREEMENTS,
   HilosPages.PROFILE_AGREEMENTS_HISTORY,
   HilosPages.ABOUT,
+  HilosPages.PUBLIC_CONTACTS,
   HilosPages.TERMS,
   HilosPages.PRIVACY,
   HilosPages.LICENSE,

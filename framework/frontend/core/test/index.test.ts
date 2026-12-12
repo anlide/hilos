@@ -41,8 +41,13 @@ import {
   createAuthGate,
   createAuthFlow,
   PASSWORD_FLOW_METHOD,
+  HilosPages,
   HILOS_ROUTE_DECLARATIONS,
   HILOS_PAGE_ROUTES,
+  HILOS_PUBLIC_CONTACTS_LIST,
+  HILOS_PUBLIC_CONTACTS_INTRO_LINE_KEY,
+  createHilosPublicContacts,
+  groupPublicContacts,
   SIGNAL_TYPE_PAGE_RESPONSE,
   createDeferredFlagState,
   DEFAULT_SKELETON_DELAY_MS,
@@ -184,7 +189,12 @@ it('exports the @hilos/core public surface', () => {
   expect(readHilosAccountStanding(null)).toBeNull()
   expect(ACCOUNT_FROZEN_ERROR_CODE).toBe('account_frozen')
   expect(ACCOUNT_STANDING_STRIP_COPY.keep).toBe('Keep my account')
-  expect(HILOS_FROZEN_OPEN_PAGES).toHaveLength(7)
+  expect(HILOS_FROZEN_OPEN_PAGES).toHaveLength(8)
+  expect(HILOS_FROZEN_OPEN_PAGES).toContain(HilosPages.PUBLIC_CONTACTS)
+  expect(HILOS_PUBLIC_CONTACTS_LIST).toBe('hilosPublicContacts')
+  expect(HILOS_PUBLIC_CONTACTS_INTRO_LINE_KEY).toBe('introLine')
+  expect(createHilosPublicContacts).toBeTypeOf('function')
+  expect(groupPublicContacts).toBeTypeOf('function')
   expect(createHilosUserStanding).toBeTypeOf('function')
   expect(HILOS_USER_ERASURE_SECTION).toBe('accountErasure')
   expect(readHilosAccountErasure).toBeTypeOf('function')

@@ -79,6 +79,9 @@ assert.ok(modules(base).some((id) => id.startsWith('src/HilosTableText.vue')))
 assert.ok(
   modules(base).some((id) => id.startsWith('src/profile/HilosProfileHead.vue')),
 )
+assert.ok(
+  modules(base).some((id) => id.startsWith('src/public/HilosContactsPage.vue')),
+)
 const textTypes = await readFile(
   join(packageDir, 'dist/HilosTableText.vue.d.ts'),
   'utf8',
@@ -102,11 +105,11 @@ for (const name of ['@hilos/vue', '@hilos/core']) {
 // alias and no fixture written into the repository.
 const typeFixture = join(packageDir, 'test/__packaging_types__.ts')
 const typeSource = `
-  import { HilosProfileHead, HilosTableText } from '@hilos/vue/base'
+  import { HilosContactsPage, HilosProfileHead, HilosTableText } from '@hilos/vue/base'
   import { HilosStatusPage, HilosStatusComponentsPage, HilosStatusIncidentModal, HilosStatusSubscribersPage, HilosStatusRemoveSubscriberModal, HilosStatusWorksPage, HilosStatusWorkModal, HilosStatusCancelWorkModal } from '@hilos/vue/admin/status'
   import { HilosIntegrationsPage, HilosIntegrationsSecretsPage } from '@hilos/vue/admin/integrations'
   import { HilosStatusPage as PublicStatusPage } from '@hilos/vue/status'
-  import type { ActionLifecycle, HilosConnection, HilosProfileHeadStore, HilosProfilePageContext } from '@hilos/core/base'
+  import type { ActionLifecycle, HilosConnection, HilosProfileHeadStore, HilosProfilePageContext, HilosStaticPageNavigation, ScopeManager } from '@hilos/core/base'
   import { HilosModerationPage, HilosModerationKindRulesPage } from '@hilos/vue/admin/moderation'
   import type { HilosStatusContext, HilosStatusIncidentController, HilosStatusSubscribersContext, HilosStatusSubscriberController, HilosStatusWorksContext, HilosStatusWorksState, HilosStatusWorkCreate, HilosStatusWorkEdit, HilosStatusWorkCancel } from '@hilos/core/admin/status'
   import type { HilosIntegrationsOverview, HilosIntegrationsOverviewContext, HilosIntegrationsServiceKeysContext } from '@hilos/core/admin/integrations'
@@ -126,8 +129,22 @@ const typeSource = `
   type RulesProps = InstanceType<typeof HilosModerationKindRulesPage>['$props']
   type Props = InstanceType<typeof HilosTableText>['$props']
   type PublicProps = InstanceType<typeof PublicStatusPage>['$props']
+  type ContactsProps = InstanceType<typeof HilosContactsPage>['$props']
   type Same<A, B> = (<T>() => T extends A ? 1 : 2) extends
     (<T>() => T extends B ? 1 : 2) ? true : false
+  const contactsScopes: Same<ContactsProps['scopes'], ScopeManager> = true
+  const contactsNavigation: Same<ContactsProps['navigation'], HilosStaticPageNavigation | undefined> = true
+  declare const scopes: ScopeManager
+  declare const navigation: HilosStaticPageNavigation
+  const contactsMinimal: ContactsProps = { scopes }
+  const contactsWithNav: ContactsProps = { scopes, navigation }
+  // @ts-expect-error Public Contacts requires the application's scope manager.
+  const missingContactsScopes: ContactsProps = {}
+  void contactsScopes
+  void contactsNavigation
+  void contactsMinimal
+  void contactsWithNav
+  void missingContactsScopes
   type ProfileHeadProps = InstanceType<typeof HilosProfileHead>['$props']
   const profileContext: Same<ProfileHeadProps['context'], HilosProfilePageContext> = true
   const profileStore: Same<ProfileHeadProps['store'], HilosProfileHeadStore | undefined> = true
@@ -254,6 +271,11 @@ const publicEvidence = sdkEvidence(packageDir)
 const publicInputs = publicEvidence.modules('@hilos/vue/status')
 const baseInputs = new Set(publicEvidence.modules('@hilos/vue/base'))
 assert.ok(
+  [...baseInputs].some((id) =>
+    id.endsWith('/core/src/public/publicContacts.ts'),
+  ),
+)
+assert.ok(
   publicInputs.some((id) => id.endsWith('/core/src/status/publicStatus.ts')),
 )
 // Core/base owns the shared page identity and view-mode primitives. Public
@@ -283,6 +305,12 @@ for (const [name, entry] of Object.entries(manifest.exports)) {
   const section = closure(entry.import.replace('./dist/', ''))
   assert.ok(!modules(section).includes('src/index.ts'), name)
   assert.ok(!modules(section).includes('src/admin/hilosAdminViews.ts'), name)
+  assert.ok(
+    !modules(section).some((id) =>
+      id.startsWith('src/public/HilosContactsPage.vue'),
+    ),
+    name,
+  )
 }
 const styles = [...new Set([...base].flatMap((name) => graph[name].css))]
 assert.ok(styles.length > 0, 'Base must deliver its own stylesheet')
@@ -354,6 +382,10 @@ try {
               'formatRestorePhaseLine',
               'PROTECTED_MODE_FALLBACK_COPY',
               'PROTECTED_MODE_PASS_COPY',
+              'HILOS_PUBLIC_CONTACTS_LIST',
+              'HILOS_PUBLIC_CONTACTS_INTRO_LINE_KEY',
+              'createHilosPublicContacts',
+              'groupPublicContacts',
             ]
               .map((key) => `coreBase.${key} !== undefined`)
               .join(' && ')}
@@ -377,6 +409,9 @@ try {
               .join(' && ')}
             export const settingsPage = typeof HilosSettingsPage === 'object'
             export const historyPage = base.HilosLegalHistoryPage !== undefined
+            export const contactsPage =
+              base.HilosContactsPage !== undefined &&
+              !(HilosPages.PUBLIC_CONTACTS in hilosAdminViews())
             export const samePublicStatus =               PublicStatusPage !== adminStatus.HilosStatusPage && !('HilosPublicStatusPage' in base) &&
               !(HilosPages.PUBLIC_STATUS in hilosAdminViews())
             export const samePageHead =
@@ -434,6 +469,7 @@ try {
   assert.equal(consumer.tokenValues, true)
   assert.equal(consumer.settingsPage, true)
   assert.equal(consumer.historyPage, true)
+  assert.equal(consumer.contactsPage, true)
   assert.equal(consumer.samePublicStatus, true)
   assert.equal(consumer.samePageHead, true)
   assert.equal(consumer.sameProfileHead, true)

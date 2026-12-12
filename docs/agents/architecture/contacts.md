@@ -25,8 +25,7 @@ tables (`hilos_contact_block` and `hilos_contact`). It exposes two surfaces:
 
 - **The public `/contacts` page** (`PageAccessLevel::PUBLIC`), served as an
   ordinary WebSocket-connected page backed by live framework lists rather than
-  a socketless static file projection like `/status`
-  (not in the code yet — HIL-2490).
+  a socketless static file projection like `/status`.
 - **The `/hilos/contacts` admin section** (`PageAccessLevel::ADMIN`), a
   standalone admin section rather than a CMS tab, built as one single page with
   no child tabs and no separate per-block page
@@ -61,7 +60,7 @@ neither a feedback form nor multilingual labels.
   block (`position`, `>= 1`), and a visibility flag (`visible`: shown or hidden).
   When a label is set, a guest on `/contacts` sees the type icon and the label as
   the link; when the label is empty, the contact value itself is rendered as
-  the link alongside the icon (not in the code yet — HIL-2490). Contact
+  the link alongside the icon. Contact
   creation and contact editing both allow an empty label under that rule
   (not in the code yet — HIL-2495) (not in the code yet — HIL-2496).
 - **Intro line:** A single section-level string with no table of its own,
@@ -72,8 +71,7 @@ neither a feedback form nor multilingual labels.
   without `\r`/`\n` or other control characters). Write it through
   `SettingsLibraryAgent` from the intro-line modal on `/hilos/contacts`
   (not in the code yet — HIL-2500). When the setting is empty, render no intro
-  line on `/contacts` (not in the code yet — HIL-2490)
-  (not in the code yet — HIL-2500).
+  line on `/contacts` (not in the code yet — HIL-2500).
 
 ## Contact Types
 
@@ -88,8 +86,7 @@ Each `ContactType` case owns three responsibilities:
 1. **Decorative icon:** `ContactType::icon()` supplies its `bootstrap-icons`
    class (`bi-envelope`, `bi-telephone`, `bi-globe`, `bi-telegram`,
    `bi-linkedin`, `bi-github`). Render the icon as purely decorative with no
-   accessible name of its own so the accessible name belongs to the link
-   (not in the code yet — HIL-2490).
+   accessible name of its own so the accessible name belongs to the link.
 2. **Server-side `href` assembly:** `ContactType::buildHref()` re-validates the
    value and assembles the target `href` (`mailto:`, `tel:`, `https://...`) on
    the server from the contact type and value so an arbitrary or foreign URI
@@ -161,28 +158,27 @@ personal data of application users: both entities declare `_pii = []` and
 Place `/contacts` (`PageAccessLevel::PUBLIC`) alongside `About`, `Terms`,
 `Privacy` and `License`, and register it in `HILOS_SITE_MAP` under the `About`
 group immediately after `About` and before `Status`, without adding a direct
-link to the footer bar (not in the code yet — HIL-2490).
+link to the footer bar.
 
 Deliver `/contacts` as an ordinary socket-backed page fed by live framework
 lists (`REQUIRED_LISTS` / `BROWSER_LISTS` / `PAGE_LISTS`), not as a socketless
 static file like `/status`: every edit in `/hilos/contacts` updates an open
 `/contacts` tab live without a reload, including on cluster replicas via
-standard DB sync (not in the code yet — HIL-2490).
+standard DB sync.
 
 Filter guest payloads on the server: send only shown contacts and only blocks
-that contain at least one shown contact (not in the code yet — HIL-2490). Strip
+that contain at least one shown contact. Strip
 hidden contacts and blocks with zero shown contacts (even when a block carries
 a text line) on the server so they never reach a guest socket
-(not in the code yet — HIL-2490) (not in the code yet — HIL-2499).
+(not in the code yet — HIL-2499).
 
 When nothing is shown, render the page heading, the intro line (if non-empty),
-and the explicit empty-state line `No contacts yet.`
-(not in the code yet — HIL-2490).
+and the explicit empty-state line `No contacts yet.`.
 
 During prerender builds (`demo/hilos-website`), prerender `/contacts` as a
 static frame without reading the database (heading and loading state, matching
 `Terms` and `Privacy`); blocks and contacts arrive over the page subscription
-after mount (not in the code yet — HIL-2490) (not in the code yet — HIL-2505).
+after mount (not in the code yet — HIL-2505).
 
 ## The Admin Section (/hilos/contacts), Actions And View Mode
 
@@ -251,8 +247,8 @@ declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
 shared `SettingsLibraryAgent` pair in `Hilos::AGENTS`; register thin `/contacts`
 (`PUBLIC`) and `/hilos/contacts` (`ADMIN`) pages on the project's index agent
 in `Hilos::PAGES`, bind their live lists in `Hilos::BROWSER_LISTS` and
-`Hilos::PAGE_LISTS`, and mount the SDK views for Vue
-(not in the code yet — HIL-2490) (not in the code yet — HIL-2491), React
+`Hilos::PAGE_LISTS`, and mount the SDK views for Vue (`/contacts` is live;
+`/hilos/contacts` (not in the code yet — HIL-2491)), React
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2502), and Angular
 (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
@@ -260,9 +256,9 @@ Roll the frontend out layer by layer under `SHELL-PARITY`:
 
 - **Vue first** across the four Vue demos (`chat`, `binance-btc-tracker`,
   `pmd`, `roblox-game-server`), listing Contacts in `HILOS_UNBUILT_PAGES` for
-  React and Angular: `/contacts` (not in the code yet — HIL-2490),
-  `/hilos/contacts` (not in the code yet — HIL-2491), and the nine admin
-  actions (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
+  React and Angular: `/contacts` is live, while `/hilos/contacts`
+  (not in the code yet — HIL-2491) and the nine admin actions
+  (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
   (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
   (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
   (not in the code yet — HIL-2498) (not in the code yet — HIL-2499)
@@ -285,12 +281,15 @@ created or explicitly reserved and restores `contacts.intro_line` to its
 captured snapshot; distributing end-to-end scenarios across the carrier demos of
 the three view layers belongs to HIL-2506.
 
-`demo/chat` activates `HilosFeature::CONTACTS` and starts empty without contact
-seeds (migrations `184_framework_install_contact_block.sql` and
-`185_framework_install_contact.sql`, plus the six Change Log service triggers);
-all twelve ordinary demos activate `HilosFeature::CONTACTS` and start empty
-without contact seeds
-(not in the code yet — HIL-2490) (not in the code yet — HIL-2491)
+All four Vue demos (`demo/chat`, `demo/binance-btc-tracker`, `demo/pmd`, and
+`demo/roblox-game-server`) activate `HilosFeature::CONTACTS`, mount public
+`/contacts`, and start empty without contact seeds (in `demo/chat`, migrations
+`184_framework_install_contact_block.sql` and
+`185_framework_install_contact.sql`, plus the six Change Log service triggers),
+with `/hilos/contacts` still to be mounted there
+(not in the code yet — HIL-2491); the remaining React and Angular ordinary
+demos activate `HilosFeature::CONTACTS`, mount `/contacts` and
+`/hilos/contacts`, and start empty without contact seeds
 (not in the code yet — HIL-2501) (not in the code yet — HIL-2503).
 `demo/hilos-website` activates `HilosFeature::CONTACTS`, mounts `/contacts` (in
 prerender and sitemap) and `/hilos/contacts`, populates initial contacts once

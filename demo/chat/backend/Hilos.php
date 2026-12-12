@@ -211,6 +211,7 @@ use Demo\Chat\Pages\Hilos\ProfileSecurityPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
+use Demo\Chat\Pages\Hilos\PublicContactsPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityStepUpPage;
 use Demo\Chat\Pages\Hilos\Security\SecurityTwoFactorPage;
 use Demo\Chat\Pages\Hilos\SettingsPage;
@@ -290,6 +291,7 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
 use Hilos\Pages\Users\HilosUserSessionsBrowserList;
@@ -543,6 +545,7 @@ final class Hilos extends HilosFacade
         ChangeLogTableTriggersPage::PAGE => ChangeLogTableTriggersPage::class,
         ChangeLogTableHistoryPage::PAGE => ChangeLogTableHistoryPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -836,6 +839,7 @@ final class Hilos extends HilosFacade
         UserProfileBrowserList::LIST => UserProfileBrowserList::class,
         HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
     ];
 
     public const array BROWSER_DATA = [
@@ -919,6 +923,9 @@ final class Hilos extends HilosFacade
         UserSessionsPage::PAGE => [
             HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::BINDING,
             HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
         ],
     ];
 

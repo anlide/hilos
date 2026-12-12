@@ -144,6 +144,7 @@
   "src/protocol/scopePayload.ts",
   "src/protocol/settingPresetsSignals.ts",
   "src/protocol/statusSignals.ts",
+  "src/public/publicContacts.ts",
   "src/public/supportTiers.ts",
   "src/routing/HilosRouter.ts",
   "src/routing/PageRouter.ts",

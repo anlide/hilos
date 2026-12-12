@@ -717,6 +717,40 @@ describe('HILOS_ROUTE_DECLARATIONS', () => {
     )
   })
 
+  it('addresses the public Contacts page in the About site-map group without footer or prerender flags', () => {
+    const page = HilosPages.PUBLIC_CONTACTS
+    const path = '/contacts'
+    const router = createPageRouter(HILOS_ROUTE_DECLARATIONS)
+    const php = readFileSync(
+      new URL(
+        '../../../../backend/Constants/HilosPageConstants.php',
+        import.meta.url,
+      ),
+      'utf8',
+    )
+
+    expect(page).toBe('hilos_public_contacts')
+    expect(php).toContain(`HILOS_PUBLIC_CONTACTS = '${page}';`)
+    expect(HILOS_ROUTE_DECLARATIONS[page]).toEqual({ path, admin: false })
+    expect(HILOS_PAGE_ROUTES[page]).toBe(path)
+    expect(resolveHilosPath(page)).toBe(path)
+    expect(router.match(path)).toEqual({ page, params: {}, admin: false })
+    expect(router.match(`${path}/1`).page).toBeNull()
+    expect(HILOS_FOOTER_PAGES.map((link) => link.page)).not.toContain(page)
+    expect(HILOS_PRERENDER_PAGES).not.toContain(page)
+    const aboutGroup = HILOS_SITE_MAP.find(({ label }) => label === 'About')
+    expect(
+      aboutGroup?.entries.map((entry) => [entry.page, entry.label]),
+    ).toEqual([
+      [HilosPages.ABOUT, 'About'],
+      [HilosPages.PUBLIC_CONTACTS, 'Contacts'],
+      [HilosPages.PUBLIC_STATUS, 'Status'],
+    ])
+    expect(hilosUnbuiltPages('vue').has(page)).toBe(false)
+    expect(hilosUnbuiltPages('react').has(page)).toBe(true)
+    expect(hilosUnbuiltPages('angular').has(page)).toBe(true)
+  })
+
   it('addresses the Moderation admin page without parameters with the PHP key', () => {
     const page = HilosPages.MODERATION
     const path = '/hilos/moderation'

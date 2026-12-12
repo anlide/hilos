@@ -45,6 +45,7 @@ export const HILOS_UNBUILT_PAGES: Readonly<
   [HilosPages.BILLING_PROVIDER]: ['vue', 'react', 'angular'],
   [HilosPages.BILLING_PAYMENTS]: ['vue', 'react', 'angular'],
   [HilosPages.BILLING_REFUNDS]: ['vue', 'react', 'angular'],
+  [HilosPages.PUBLIC_CONTACTS]: ['react', 'angular'],
 }
 
 /**

@@ -13,6 +13,9 @@ use Hilos\Constants\HilosPageConstants;
  */
 final class PageConstants
 {
+    /** @var string Hilos public Contacts page */
+    public const string HILOS_PUBLIC_CONTACTS = HilosPageConstants::HILOS_PUBLIC_CONTACTS;
+
     /** @var string Hilos public Terms history page */
     public const string HILOS_TERMS_HISTORY = HilosPageConstants::HILOS_TERMS_HISTORY;
 

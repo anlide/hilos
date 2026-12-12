@@ -1,0 +1,83 @@
+{
+  "cases": {
+    "guest-populated": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_public_contacts",
+          "payload": {
+            "data": {
+              "introLine": "Questions or ideas — reach out directly."
+            },
+            "lists": {
+              "hilosPublicContacts": {
+                "items": [
+                  {
+                    "itemKey": 1,
+                    "slots": {
+                      "contacts": {
+                        "id": 1,
+                        "blockId": 1,
+                        "type": "email",
+                        "label": "Support",
+                        "value": "support@example.com",
+                        "position": 1,
+                        "icon": "bi-envelope",
+                        "href": "mailto:support@example.com"
+                      },
+                      "contactBlocks": {
+                        "id": 1,
+                        "title": "General",
+                        "description": "Direct lines for the team.",
+                        "position": 1
+                      }
+                    }
+                  },
+                  {
+                    "itemKey": 2,
+                    "slots": {
+                      "contacts": {
+                        "id": 2,
+                        "blockId": 2,
+                        "type": "github",
+                        "label": null,
+                        "value": "hilos-dev/hilos",
+                        "position": 1,
+                        "icon": "bi-github",
+                        "href": "https://github.com/hilos-dev/hilos"
+                      },
+                      "contactBlocks": {
+                        "id": 2,
+                        "title": "Project",
+                        "description": null,
+                        "position": 2
+                      }
+                    }
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    "guest-empty": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_public_contacts",
+          "payload": {
+            "data": {
+              "introLine": ""
+            },
+            "lists": {
+              "hilosPublicContacts": []
+            }
+          }
+        }
+      }
+    }
+  }
+}

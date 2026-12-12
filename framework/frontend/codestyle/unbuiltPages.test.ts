@@ -60,7 +60,7 @@ function withHonestCopy<T>(check: (root: string) => T): T {
   }
 }
 
-it('accepts only public Status as a non-admin registry entry without a PHP page', () => {
+it('accepts only approved public Status and Contacts keys as non-admin registry entries', () => {
   withHonestCopy((root) => {
     const keys = join(root, KEYS_PATH)
     writeFileSync(
@@ -68,11 +68,11 @@ it('accepts only public Status as a non-admin registry entry without a PHP page'
       readFileSync(keys, 'utf8')
         .replace(
           'export const HilosPages = {',
-          "export const HilosPages = {\n  PUBLIC_STATUS: 'status',",
+          "export const HilosPages = {\n  PUBLIC_STATUS: 'status',\n  PUBLIC_CONTACTS: 'hilos_public_contacts',",
         )
         .replace(
           'export const HILOS_ROUTE_DECLARATIONS = {',
-          "export const HILOS_ROUTE_DECLARATIONS = {\n  [HilosPages.PUBLIC_STATUS]: { path: '/status', admin: false },",
+          "export const HILOS_ROUTE_DECLARATIONS = {\n  [HilosPages.PUBLIC_STATUS]: { path: '/status', admin: false },\n  [HilosPages.PUBLIC_CONTACTS]: { path: '/contacts', admin: false },",
         ),
     )
     const registry = join(
@@ -84,7 +84,7 @@ it('accepts only public Status as a non-admin registry entry without a PHP page'
       registry,
       original.replace(
         'export const HILOS_UNBUILT_PAGES = {',
-        "export const HILOS_UNBUILT_PAGES = {\n  [HilosPages.PUBLIC_STATUS]: ['react', 'angular'],",
+        "export const HILOS_UNBUILT_PAGES = {\n  [HilosPages.PUBLIC_STATUS]: ['react', 'angular'],\n  [HilosPages.PUBLIC_CONTACTS]: ['react', 'angular'],",
       ),
     )
     expect(checkTree(root)).toEqual([])

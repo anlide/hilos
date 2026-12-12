@@ -23,6 +23,7 @@ use Hilos\Pages\AbstractHilosProfileSessionsPage;
 use Hilos\Pages\AbstractHilosProfileSignInPage;
 use Hilos\Pages\AbstractHilosTermsHistoryPage;
 use Hilos\Pages\AbstractHilosTermsPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
 use PHPUnit\Framework\TestCase;
 use RecursiveDirectoryIterator;
 use RecursiveIteratorIterator;
@@ -46,6 +47,7 @@ final class PageAccessLevelRegistryTest extends TestCase
         AbstractHilosPrivacyPage::class,
         AbstractHilosTermsHistoryPage::class,
         AbstractHilosTermsPage::class,
+        AbstractHilosPublicContactsPage::class,
     ];
 
     /** Exact set of framework pages open to any signed-in user. */

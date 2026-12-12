@@ -151,9 +151,9 @@ See [service-keys.md](service-keys.md).
 Contacts is a Mode-1 feature under `HilosFeature::CONTACTS` that the project
 activates. The framework owns two journaled tables behind one Contacts library
 agent, the closed contact-type list and the intro-line settings catalog
-fragment. It also owns the public `/contacts` page backed by live guest lists
-(not in the code yet — HIL-2490), the single `/hilos/contacts` admin section
-page (not in the code yet — HIL-2491), and its modal and inline row actions
+fragment. It also owns the public `/contacts` page backed by live guest lists,
+the single `/hilos/contacts` admin section page
+(not in the code yet — HIL-2491), and its modal and inline row actions
 (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
 (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
 (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)

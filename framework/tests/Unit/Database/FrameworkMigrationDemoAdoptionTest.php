@@ -1054,9 +1054,11 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
                 $base = $project->root . '/' . $indicesForPair[$index] . '_' . $pair;
                 $origins[] = $catalog->verifyPair(FsPath::read($base . '.sql'), FsPath::read($base . '_down.sql'));
             }
-            if ($index === 0) {
-                $origins[] = $this->contactsInstallPair($project->root, 184, 'contact_block', $catalog, $schema);
-                $origins[] = $this->contactsInstallPair($project->root, 185, 'contact', $catalog, $schema);
+            $contactsPairs = [0 => [184, 185], 3 => [122, 123]];
+            if (isset($contactsPairs[$index])) {
+                [$blockNumber, $contactNumber] = $contactsPairs[$index];
+                $origins[] = $this->contactsInstallPair($project->root, $blockNumber, 'contact_block', $catalog, $schema);
+                $origins[] = $this->contactsInstallPair($project->root, $contactNumber, 'contact', $catalog, $schema);
             }
             self::assertSame([], $catalog->missingParts(array_column($schema->selectedUnits($project->facade), 'key'), $origins));
         }
@@ -1120,19 +1122,26 @@ final class FrameworkMigrationDemoAdoptionTest extends TestCase
         }
     }
 
-    public function testChatCarriesTheContactsInstallPairsWithoutTouchingOtherDemos(): void
+    public function testVueDemosCarryTheContactsInstallPairsWithoutTouchingOtherDemos(): void
     {
         $schema = new FrameworkSchemaCatalog();
         $catalog = new FrameworkMigrationCatalog($schema);
         $catalog->verifyCurrentStubs(['contact_block', 'contact']);
         $projects = FrameworkMigrationProjectRegistry::load(dirname(__DIR__, 4) . '/framework-projects.json');
+        $contactsPairs = [
+            0 => [184, 185],
+            3 => [122, 123],
+            7 => [33, 34],
+            10 => [25, 26],
+        ];
         foreach ($projects as $index => $project) {
             $selected = array_column($schema->selectedUnits($project->facade), 'key');
-            if ($index === 0) {
+            if (isset($contactsPairs[$index])) {
+                [$blockNumber, $contactNumber] = $contactsPairs[$index];
                 self::assertContains('contact_block', $selected);
                 self::assertContains('contact', $selected);
-                $this->contactsInstallPair($project->root, 184, 'contact_block', $catalog, $schema);
-                $this->contactsInstallPair($project->root, 185, 'contact', $catalog, $schema);
+                $this->contactsInstallPair($project->root, $blockNumber, 'contact_block', $catalog, $schema);
+                $this->contactsInstallPair($project->root, $contactNumber, 'contact', $catalog, $schema);
                 continue;
             }
             self::assertNotContains('contact_block', $selected);

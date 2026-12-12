@@ -100,6 +100,7 @@ use Demo\RobloxGameServer\Pages\Hilos\ProfileDataPage;
 use Demo\RobloxGameServer\Pages\Hilos\ProfileNotificationsPage;
 use Demo\RobloxGameServer\Pages\Hilos\ProfilePage;
 use Demo\RobloxGameServer\Pages\Hilos\ProfileSessionsPage;
+use Demo\RobloxGameServer\Pages\Hilos\PublicContactsPage;
 use Demo\RobloxGameServer\Pages\Hilos\SettingsPage;
 use Demo\RobloxGameServer\Pages\Hilos\AppearancePage;
 use Demo\RobloxGameServer\Pages\Hilos\TermsPage;
@@ -117,6 +118,8 @@ use Hilos\Backup\Agent\BackupAgent;
 use Hilos\Backup\Agent\BackupAgentDaemon;
 use Hilos\Cluster\Probe\ClusterProbe;
 use Hilos\Constants\HilosAgentType;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -202,6 +205,7 @@ use Hilos\Tables\ProtectedMode\HilosMaintenanceWordsTable;
 use Hilos\Tables\Settings\HilosSettingsTable;
 use Hilos\Tables\Users\HilosUserDetailBrowserTable;
 use Hilos\Tables\Users\HilosUserPhotoBrowserTable;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
 use Hilos\Pages\Users\HilosUserSessionsBrowserList;
@@ -272,6 +276,7 @@ class Hilos extends HilosFacade
         HilosFeature::DAEMON,
         HilosFeature::BACKUP,
         HilosFeature::LOGS,
+        HilosFeature::CONTACTS,
     ];
 
     protected const array DATABASE_GUARANTEES = [
@@ -338,6 +343,7 @@ class Hilos extends HilosFacade
         ModerationKindPage::PAGE => ModerationKindPage::class,
         ModerationKindRulesPage::PAGE => ModerationKindRulesPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -419,6 +425,11 @@ class Hilos extends HilosFacade
         SettingsLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
             AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         MailDeliveryChannelAgent::AGENT_TYPE => [
@@ -554,6 +565,7 @@ class Hilos extends HilosFacade
         ProfileSessionsBrowserList::LIST => ProfileSessionsBrowserList::class,
         HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::class,
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
     ];
 
     public const array BROWSER_TABLES = [
@@ -586,6 +598,9 @@ class Hilos extends HilosFacade
         UserSessionsPage::PAGE => [
             HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::BINDING,
             HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
         ],
     ];
 

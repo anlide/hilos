@@ -2406,6 +2406,7 @@ describe('core public entries', () => {
     'legal/legalPublicDocument.ts',
     'legal/legalPrivacy.ts',
     'legal/legalHistory.ts',
+    'public/publicContacts.ts',
     'routing/pageTitle.ts',
     'routing/PageRouter.ts',
     'routing/hilosPages.ts',

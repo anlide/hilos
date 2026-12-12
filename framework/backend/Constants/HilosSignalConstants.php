@@ -3716,6 +3716,9 @@ final class HilosSignalConstants
     public const string SUBSCRIPTION_PAGE_HILOS_LEGAL_ACCEPTANCES = 'subscription_page_hilos_legal_acceptances';
     public const string SUBSCRIPTION_PAGE_HILOS_LEGAL_SETTINGS = 'subscription_page_hilos_legal_settings';
 
+    /** Browser metadata for the public Contacts page. */
+    public const string SUBSCRIPTION_PAGE_HILOS_PUBLIC_CONTACTS = 'subscription_page_hilos_public_contacts';
+
     /** Writes one of the legal section settings. */
     public const string LEGAL_SETTING_SET = 'legal_setting_set';
 

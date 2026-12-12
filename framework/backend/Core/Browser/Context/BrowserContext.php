@@ -46,6 +46,7 @@ use Hilos\Core\Daemon\Worker\WorkerTickUnit;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Exception\LogicException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\DTO\PageSubscriptionErrorSignalData;
@@ -68,6 +69,8 @@ use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Pages\AbstractHilosI18nPage;
 use Hilos\Pages\ChangeLog\AbstractHilosChangeLogDashboardPage;
+use Hilos\Pages\Contacts\AbstractHilosPublicContactsPage;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Integrations\AbstractHilosIntegrationsPage;
 use Hilos\Pages\Security\AbstractHilosSecurityPage;
 use Hilos\Pages\Status\AbstractHilosStatusPage;
@@ -2670,6 +2673,28 @@ abstract class BrowserContext
             }
         }
 
+        $introLineChanged = array_any($this->changes->all(), AbstractHilosPublicContactsPage::observesIntroLineChange(...))
+            || $databaseBack;
+        if ($introLineChanged) {
+            $router = Hilos::$sr;
+            foreach ($router?->pageSubscriptionRecords() ?? [] as $acceptKey => $subscription) {
+                $context = new PageSubscriptionContext($router, (string) $acceptKey, $subscription);
+                $page = $subscription->page;
+                if ($page !== HilosPageConstants::HILOS_PUBLIC_CONTACTS
+                    || $this->shouldSkipPageFanOut($context, $skippedSubscriptions)) {
+                    continue;
+                }
+                $this->publishPageData(
+                    HilosPageConstants::HILOS_PUBLIC_CONTACTS,
+                    (string) $acceptKey,
+                    static fn (): PagePayload => new PagePayload(data: [
+                        AbstractHilosPublicContactsPage::DATA_INTRO_LINE => AbstractHilosPublicContactsPage::readIntroLine(),
+                    ]),
+                    [],
+                );
+            }
+        }
+
         $this->recountMarkedWindows($skippedSubscriptions);
 
         foreach ($this->buildBrowserPayloads($signalTables) as $acceptKey => $pages) {
@@ -3365,6 +3390,15 @@ abstract class BrowserContext
         }
 
         if (Hilos::$sr?->hasPageDeliveryFailure($acceptKey) === true) {
+            if ($page === HilosPageConstants::HILOS_PUBLIC_CONTACTS
+                && AbstractHilosPublicContactsPage::observesIntroLineChange($change)
+            ) {
+                $this->resendPageWhole($page, $acceptKey);
+                unset($signalTables[$acceptKey]);
+
+                return;
+            }
+
             foreach ($this->pageBindings($page) as $pageBinding) {
                 $browserConfig = $this->browserConfig($pageBinding->browserKey);
                 if ($browserConfig === null || !$this->browserObservesChange($browserConfig, $change)) {
@@ -3885,6 +3919,18 @@ abstract class BrowserContext
                 return Hilos::$db->countries->cardSummary((int)$rowKey)->toArray();
             } catch (HilosException $exception) {
                 throw new PageInternalErrorException('Country card summary could not be resolved', $exception);
+            }
+        }
+
+        if ($browserKey === HilosPublicContactsBrowserList::LIST
+            && ($field === HilosPublicContactsBrowserList::FIELD_ICON || $field === HilosPublicContactsBrowserList::FIELD_HREF)
+        ) {
+            try {
+                $contact = Hilos::$db->contacts[(int) $rowKey];
+
+                return $field === HilosPublicContactsBrowserList::FIELD_ICON ? $contact->icon() : $contact->href();
+            } catch (DatabaseException|ValidationException|InvalidArgumentException|LogicException $exception) {
+                throw new PageInternalErrorException('Contact link field could not be resolved', $exception);
             }
         }
 

@@ -62,6 +62,7 @@ use Demo\Pmd\Pages\Hilos\ProfilePage;
 use Demo\Pmd\Pages\Hilos\ProfileSecurityPage;
 use Demo\Pmd\Pages\Hilos\ProfileSessionsPage;
 use Demo\Pmd\Pages\Hilos\ProfileSignInPage;
+use Demo\Pmd\Pages\Hilos\PublicContactsPage;
 use Demo\Pmd\Pages\Hilos\Security\SecurityImpersonationPage;
 use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsPage;
 use Demo\Pmd\Pages\Hilos\Integrations\IntegrationsSecretsPage;
@@ -83,6 +84,8 @@ use Demo\Pmd\Tables\HilosUser\HilosUsersTable;
 use Demo\Pmd\Tables\PmdTableContext;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgent;
 use Hilos\Auth\Throttle\Agent\AuthThrottleAgentDaemon;
+use Hilos\Contacts\Library\ContactsLibraryAgent;
+use Hilos\Contacts\Library\ContactsLibraryAgentDaemon;
 use Hilos\Core\Agent\AgentRegistry;
 use Hilos\Core\Agent\Config\AgentPlacement;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
@@ -119,6 +122,7 @@ use Hilos\Moderation\Library\ModerationRulesLibraryAgent;
 use Hilos\Moderation\Library\ModerationRulesLibraryAgentDaemon;
 use Hilos\Moderation\ModerationAgent;
 use Hilos\Moderation\ModerationAgentDaemon;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
 use Hilos\Pages\Users\HilosUserSessionsBrowserList;
@@ -164,6 +168,7 @@ class Hilos extends HilosFacade
     public const array PAGES = [
         MainPage::PAGE => MainPage::class,
         AboutPage::PAGE => AboutPage::class,
+        PublicContactsPage::PAGE => PublicContactsPage::class,
         TermsPage::PAGE => TermsPage::class,
         PrivacyPage::PAGE => PrivacyPage::class,
         TermsHistoryPage::PAGE => TermsHistoryPage::class,
@@ -245,6 +250,11 @@ class Hilos extends HilosFacade
         SettingsLibraryAgent::AGENT_TYPE => [
             AgentRegistryKey::WORKER => SettingsLibraryAgent::class,
             AgentRegistryKey::DAEMON => SettingsLibraryAgentDaemon::class,
+            AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
+        ],
+        ContactsLibraryAgent::AGENT_TYPE => [
+            AgentRegistryKey::WORKER => ContactsLibraryAgent::class,
+            AgentRegistryKey::DAEMON => ContactsLibraryAgentDaemon::class,
             AgentRegistryKey::PLACEMENT => AgentPlacement::POLICY,
         ],
         NotificationsLibraryAgent::AGENT_TYPE => [
@@ -351,6 +361,7 @@ class Hilos extends HilosFacade
         HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::class,
         ProfileSessionsBrowserList::LIST => ProfileSessionsBrowserList::class,
         ProfileDevicesBrowserList::LIST => ProfileDevicesBrowserList::class,
+        HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::class,
     ];
 
     public const array BROWSER_DATA = [
@@ -391,6 +402,9 @@ class Hilos extends HilosFacade
         UserSessionsPage::PAGE => [
             HilosUserSessionsBrowserList::LIST => HilosUserSessionsBrowserList::BINDING,
             HilosUserActingSessionsBrowserList::LIST => HilosUserActingSessionsBrowserList::BINDING,
+        ],
+        PublicContactsPage::PAGE => [
+            HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING,
         ],
     ];
 
@@ -501,6 +515,7 @@ class Hilos extends HilosFacade
         HilosFeature::PROFILE_PHOTO,
         HilosFeature::MODERATION,
         HilosFeature::ANALYTICS,
+        HilosFeature::CONTACTS,
     ];
 
     protected const array DATABASE_GUARANTEES = [

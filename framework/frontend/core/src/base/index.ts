@@ -1271,6 +1271,16 @@ export {
   type HilosSupportTierKey,
 } from '../public/supportTiers.js'
 export {
+  HILOS_PUBLIC_CONTACTS_INTRO_LINE_KEY,
+  HILOS_PUBLIC_CONTACTS_LIST,
+  createHilosPublicContacts,
+  groupPublicContacts,
+  type HilosPublicContactBlock,
+  type HilosPublicContactItem,
+  type HilosPublicContactRow,
+  type HilosPublicContactsState,
+} from '../public/publicContacts.js'
+export {
   resolveHilosPath,
   hilosCrumbLinks,
   hilosRefusalCrumbLinks,

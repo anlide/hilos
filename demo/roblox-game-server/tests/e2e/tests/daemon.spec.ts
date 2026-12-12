@@ -1533,6 +1533,15 @@ test.describe('daemon node pages', () => {
   }
 })
 
+/** Filter the Agents table to the restart subject so pagination never hides its row. */
+async function filterRestartAgent(viewer: Page): Promise<void> {
+  await typeInto(viewer.getByTestId('hilos-table-search'), RESTART_AGENT)
+  await expect(
+    shownByTestId(viewer, `hilos-table-row-${RESTART_AGENT}`),
+  ).toBeVisible()
+  await expect(viewer.getByTestId('hilos-table-loading')).toHaveCount(0)
+}
+
 test.describe('restarting an agent', () => {
   test.afterEach(() => setAdminViewMode(false))
 
@@ -1551,6 +1560,7 @@ test.describe('restarting an agent', () => {
       '/hilos/daemon/node/standalone/agents',
       PAGE_READY,
     )
+    await filterRestartAgent(page)
     const observer = await context.newPage()
     const newcomer = await context.newPage()
     try {
@@ -1560,6 +1570,7 @@ test.describe('restarting an agent', () => {
         '/hilos/daemon/node/standalone/agents',
         PAGE_READY,
       )
+      await filterRestartAgent(observer)
       const button = shownByTestId(
         page,
         `hilos-daemon-agent-restart-${RESTART_AGENT}`,
@@ -1600,6 +1611,7 @@ test.describe('restarting an agent', () => {
           '/hilos/daemon/node/standalone/agents',
           PAGE_READY,
         )
+        await filterRestartAgent(newcomer)
         await expect(shownByTestId(newcomer, mark)).toHaveText('Restarting')
         await expect(
           shownByTestId(
@@ -1647,6 +1659,7 @@ test.describe('restarting an agent', () => {
         PAGE_READY,
       )
       await expect(page.getByTestId('view-mode-banner')).toBeVisible()
+      await filterRestartAgent(page)
       await expectViewerRestartRefused(expect, page, RESTART_AGENT, viewer)
       await expect(page.getByTestId('modal')).toHaveCount(0)
     } finally {

@@ -1,10 +1,12 @@
 // @vitest-environment node
 
+import { ScopeManager } from '@hilos/core/base'
 import { createSSRApp, h } from 'vue'
 import { renderToString } from 'vue/server-renderer'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import HilosModal from './HilosModal.vue'
+import HilosContactsPage from './public/HilosContactsPage.vue'
 import HilosLicensePage from './public/HilosLicensePage.vue'
 import HilosLicenseDependenciesPage from './public/HilosLicenseDependenciesPage.vue'
 
@@ -91,6 +93,25 @@ describe('Vue server rendering', () => {
     expect(html.match(/data-id="license-package-open"/g)).toHaveLength(4)
     expect(html).not.toContain('data-id="modal"')
     expect(html).not.toContain('data-id="hilos-table-loading"')
+    expect(html.match(/<h1\b/g)).toHaveLength(1)
+  })
+
+  it('renders the public contacts loading state without browser globals', async () => {
+    vi.stubGlobal('document', undefined)
+    vi.stubGlobal('window', undefined)
+    vi.stubGlobal('navigator', undefined)
+    const html = await renderToString(
+      createSSRApp({
+        render: () => h(HilosContactsPage, { scopes: new ScopeManager() }),
+      }),
+    )
+
+    expect(html).toContain('Contacts')
+    expect(html).toContain('data-id="contacts-loading"')
+    expect(html).toContain('Loading contacts…')
+    expect(html).not.toContain('data-id="contacts-intro-line"')
+    expect(html).not.toContain('data-id="contacts-empty"')
+    expect(html).not.toContain('data-id="contacts-block"')
     expect(html.match(/<h1\b/g)).toHaveLength(1)
   })
 })

@@ -571,6 +571,7 @@ use Hilos\Tables\I18n\HilosI18nCountriesTable;
 use Hilos\Tables\I18n\HilosI18nLanguageLocalesTable;
 use Hilos\Tables\I18n\HilosI18nLanguagesTable;
 use Hilos\I18n\Library\I18nLibraryAgentDaemon;
+use Hilos\Pages\Contacts\HilosPublicContactsBrowserList;
 use Hilos\Pages\Profile\HilosProfileIdentitiesBrowserList;
 use Hilos\Pages\Users\HilosUserActingSessionsBrowserList;
 use Hilos\Pages\Users\HilosUserSessionsBrowserList;
@@ -587,6 +588,7 @@ use Demo\Chat\Pages\Hilos\ProfileSecurityPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsPage;
 use Demo\Chat\Pages\Hilos\ProfileAgreementsHistoryPage;
 use Demo\Chat\Pages\Hilos\ProfileDataPage;
+use Demo\Chat\Pages\Hilos\PublicContactsPage;
 use PHPUnit\Framework\TestCase;
 use ReflectionProperty;
 use ReflectionClass;
@@ -961,6 +963,37 @@ final class ChatTopologyRegistryTest extends TestCase
             'contact_block' => [[ContactBlock::_table], [], 0],
             'contact' => [[Contact::_table], ['contact_block'], 0],
         ], $contactsUnits);
+    }
+
+    /** The public contacts page is served by the index agent and binds the live visible-contacts list. */
+    public function testPublicContactsPageUsesIndexOwnerAndBindsLiveList(): void
+    {
+        self::assertSame('hilos_public_contacts', PublicContactsPage::PAGE);
+        self::assertSame(HilosPageConstants::HILOS_PUBLIC_CONTACTS, PageConstants::HILOS_PUBLIC_CONTACTS);
+        self::assertSame(PublicContactsPage::class, Hilos::PAGES[PublicContactsPage::PAGE]);
+        self::assertSame(AgentType::HILOS_INDEX, PublicContactsPage::SUBSCRIPTION_AGENT_TYPE);
+        self::assertSame(AgentType::HILOS_INDEX, Hilos::getPageRoutes()[PublicContactsPage::PAGE]);
+        self::assertSame(PageAccessLevel::PUBLIC, PublicContactsPage::ACCESS_LEVEL);
+        self::assertSame(PageReach::ROUTE, PublicContactsPage::REACH);
+        self::assertSame([
+            BrowserConfigKey::SIGNAL => HilosSignalConstants::SUBSCRIPTION_PAGE_HILOS_PUBLIC_CONTACTS,
+        ], PublicContactsPage::BROWSER);
+        self::assertSame([HilosPublicContactsBrowserList::class], PublicContactsPage::REQUIRED_LISTS);
+        self::assertSame(
+            HilosPublicContactsBrowserList::class,
+            Hilos::BROWSER_LISTS[HilosPublicContactsBrowserList::LIST],
+        );
+        self::assertSame(
+            [HilosPublicContactsBrowserList::LIST => HilosPublicContactsBrowserList::BINDING],
+            Hilos::PAGE_LISTS[PublicContactsPage::PAGE],
+        );
+        self::assertSame([], PublicContactsPage::ACTIONS);
+        self::assertSame([], PublicContactsPage::SIGNALS);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, Hilos::PAGE_TABLES);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, HilosPageCatalog::CATALOG);
+        self::assertArrayNotHasKey(PublicContactsPage::PAGE, PageCatalog::pages());
+        $factory = new HilosPageFactory($this->createStub(PageAgentInterface::class), Hilos::class);
+        self::assertInstanceOf(PublicContactsPage::class, $factory->getPage(PublicContactsPage::PAGE));
     }
 
     /** Pins the Daemon section's pages, owners and placement in the chat topology. */

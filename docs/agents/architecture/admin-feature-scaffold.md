@@ -936,8 +936,9 @@ For the section's rules, read [service-keys.md](service-keys.md).
 ### contacts — the Contacts section
 
 Contacts (`HilosFeature::CONTACTS`) is a Mode-1 framework-owned feature. Its
-full rules live in [contacts.md](contacts.md). Steps 1 and 2 are in the code;
-steps 3 to 5 stay with their marked leaves. Activate it in five steps:
+full rules live in [contacts.md](contacts.md). Steps 1 to 3 and the Vue
+`/contacts` mount of step 5 are in the code; step 4 and the remaining mounts of
+step 5 stay with their marked leaves. Activate it in five steps:
 
 1. Declare `HilosFeature::CONTACTS` in `Hilos::FEATURES`, merge
    `ContactsSettingsCatalog::getCatalog()` into `SETTINGS_CATALOG`, and run
@@ -948,18 +949,24 @@ steps 3 to 5 stay with their marked leaves. Activate it in five steps:
    (`HilosAgentType::HILOS_CONTACTS_LIBRARY`) with `AgentPlacement::POLICY`
    (and no project subclass) alongside the shared `SettingsLibraryAgent` pair
    in `Hilos::AGENTS`.
-3. Register the thin public `/contacts` page (`PageAccessLevel::PUBLIC`) on the
-   project's index agent in `Hilos::PAGES` and bind its live lists in
-   `Hilos::BROWSER_LISTS` and `Hilos::PAGE_LISTS`
-   (not in the code yet — HIL-2490).
+3. Register a thin `PublicContactsPage extends Hilos\Pages\Contacts\AbstractHilosPublicContactsPage`
+   (`PageAccessLevel::PUBLIC`) on the project's index agent in `Hilos::PAGES`
+   (`HilosPageConstants::HILOS_PUBLIC_CONTACTS`), register
+   `HilosPublicContactsBrowserList::class` under
+   `HilosPublicContactsBrowserList::LIST` (`hilosPublicContacts`) in
+   `Hilos::BROWSER_LISTS`, and bind it with
+   `HilosPublicContactsBrowserList::BINDING` (`[]`) under
+   `PublicContactsPage::PAGE` in `Hilos::PAGE_LISTS`.
 4. Register the thin `/hilos/contacts` section page (`PageAccessLevel::ADMIN`)
    on the project's index agent in `Hilos::PAGES` and bind the section's lists
    (including hidden contacts) in `Hilos::BROWSER_LISTS` and
    `Hilos::PAGE_LISTS`, holding up the [admin view mode](admin-view-mode.md)
    (not in the code yet — HIL-2491).
 5. Mount the `/contacts` and `/hilos/contacts` views of the chosen SDK through
-   thin wrappers: Vue `/contacts` (not in the code yet — HIL-2490) and
-   `/hilos/contacts` (not in the code yet — HIL-2491) with its actions
+   thin wrappers: Vue `/contacts` (`HilosContactsPage` from `@hilos/vue/base`
+   under `HilosPages.PUBLIC_CONTACTS`, passing `:scopes="scopes"`, already
+   mounted in `chat`, `binance-btc-tracker`, `pmd` and `roblox-game-server`)
+   and `/hilos/contacts` (not in the code yet — HIL-2491) with its actions
    (not in the code yet — HIL-2492) (not in the code yet — HIL-2493)
    (not in the code yet — HIL-2494) (not in the code yet — HIL-2495)
    (not in the code yet — HIL-2496) (not in the code yet — HIL-2497)
@@ -968,9 +975,9 @@ steps 3 to 5 stay with their marked leaves. Activate it in five steps:
    (not in the code yet — HIL-2502), and Angular
    (not in the code yet — HIL-2503) (not in the code yet — HIL-2504).
 
-Do not generate against unbuilt class names for steps 3 to 5: each marked leaf
-supplies its concrete contract, and the detailed behavior stays in
-[contacts.md](contacts.md).
+Do not generate against unbuilt class names for step 4 and the unbuilt parts of
+step 5: each marked leaf supplies its concrete contract, and the detailed
+behavior stays in [contacts.md](contacts.md).
 
 ### a future framework feature (roles, …)
 
