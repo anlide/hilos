@@ -400,6 +400,55 @@ describe('parseSignal', () => {
     }
   })
 
+  it('reads the action success frames of its wire contract sample', async () => {
+    const accept = ({ frame, text, name }: WireContractCase): void => {
+      const data = z.record(z.string(), z.unknown()).parse(frame['data'])
+      expect(parseSignal(text), name).toStrictEqual({
+        ok: true,
+        signal: {
+          kind: 'actionSuccess',
+          action: data['action'],
+          message: data['message'],
+          reply: data['reply'],
+          requestId: data['requestId'],
+          envelope: { ...frame, type: 'action_success', outcome: 'success' },
+        },
+      })
+    }
+
+    await readWireContract('frame/action_success.json').prove({
+      plain: accept,
+      'with-message': accept,
+      'with-reply': accept,
+    })
+  })
+
+  it('reads the action error frames of its wire contract sample', async () => {
+    const accept = ({ frame, text, name }: WireContractCase): void => {
+      const data = z.record(z.string(), z.unknown()).parse(frame['data'])
+      expect(parseSignal(text), name).toStrictEqual({
+        ok: true,
+        signal: {
+          kind: 'actionError',
+          action: data['action'],
+          reason: data['reason'],
+          errorCode: data['errorCode'],
+          errorType: data['errorType'],
+          errorDetail: data['errorDetail'],
+          requestId: data['requestId'],
+          envelope: { ...frame, type: 'action_error', outcome: 'fail' },
+        },
+      })
+    }
+
+    await readWireContract('frame/action_error.json').prove({
+      tracked: accept,
+      untracked: accept,
+      'rate-limited': accept,
+      'admin-detail': accept,
+    })
+  })
+
   it('parses an action_error frame as a framework signal without registration', () => {
     const result = parseSignal(
       '{"type":"action_error","data":{"action":"message","reason":"Message rate limit is active"},"outcome":"fail"}',

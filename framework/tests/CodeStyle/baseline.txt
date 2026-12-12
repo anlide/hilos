@@ -58,7 +58,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/page_subscribe.json 1 # HIL-2
 WIRE-CONTRACT framework/tests/wire-contracts/frame/page_unsubscribe.json 1 # HIL-2572
 WIRE-CONTRACT framework/tests/wire-contracts/frame/page_update_subscription.json 1 # HIL-2572
 # HIL-2573 action frame
-WIRE-CONTRACT framework/tests/wire-contracts/frame/action.json 1 # HIL-2573
 # HIL-2574 table requests
 WIRE-CONTRACT framework/tests/wire-contracts/frame/table_facets.json 1 # HIL-2574
 WIRE-CONTRACT framework/tests/wire-contracts/frame/table_rendered.json 1 # HIL-2574

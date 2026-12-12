@@ -17,7 +17,10 @@ import {
 import { bindTableViewport } from '../../src/subscription/bindTableViewport.js'
 import { TableViewportController } from '../../src/table/TableViewportController.js'
 import { type TablePresentationChange } from '../../src/table/tableViewportGeometry.js'
-import { readWireContract } from '../wireContract/wireContract.js'
+import {
+  readWireContract,
+  type WireContractCase,
+} from '../wireContract/wireContract.js'
 
 /**
  * Scripted stand-in for the browser WebSocket. Nothing fires on its own —
@@ -642,6 +645,46 @@ describe('action send', () => {
     expect(socket.sent).toEqual([
       '{"type":"action","action":"message","data":{"content":"hi"}}',
     ])
+  })
+
+  it('sends the action frames of its wire contract sample', async () => {
+    const send = (
+      contractCase: WireContractCase,
+      data: { label: string },
+      requestId?: string,
+      pageSubscriptionProof?: string,
+    ): void => {
+      const { connection } = createConnection()
+      connection.connect()
+      const socket = MockWebSocket.last
+      socket.readyState = WebSocket.OPEN
+      socket.open()
+
+      expect(
+        connection.sendAction(
+          'probe_action',
+          data,
+          requestId,
+          pageSubscriptionProof,
+        ),
+      ).toBe(true)
+      expect(socket.sent).toHaveLength(1)
+      const [frame] = socket.sent
+      if (typeof frame !== 'string') {
+        throw new Error(
+          `The ${contractCase.name} action did not send a text frame`,
+        )
+      }
+      contractCase.expectSent(frame)
+    }
+
+    await readWireContract('frame/action.json').prove({
+      tracked: (contractCase) =>
+        send(contractCase, { label: 'Draft' }, 'req-1'),
+      untracked: (contractCase) => send(contractCase, { label: 'Preview' }),
+      'page-proof': (contractCase) =>
+        send(contractCase, { label: 'Review' }, 'req-2', 'a'.repeat(64)),
+    })
   })
 
   it('carries a tracked page proof beside the action data and request id', () => {

@@ -1,0 +1,42 @@
+{
+  "cases": {
+    "plain": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "plain_action",
+          "requestId": "req-2"
+        },
+        "outcome": "success",
+        "requestId": "req-2"
+      }
+    },
+    "with-message": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "message_action",
+          "requestId": "req-3",
+          "message": "Leaked message."
+        },
+        "outcome": "success",
+        "requestId": "req-3"
+      }
+    },
+    "with-reply": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "reply_action",
+          "requestId": "req-1",
+          "reply": { "token": "abc" }
+        },
+        "outcome": "success",
+        "requestId": "req-1"
+      }
+    }
+  }
+}

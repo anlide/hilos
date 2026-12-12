@@ -12,9 +12,12 @@ use Hilos\Core\Action\DTO\HandoverAnswerSignalData;
 use Hilos\Core\Action\HandoverAskInterface;
 use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Page\AbstractPage;
 use Hilos\Core\Page\DTO\PageActionErrorSignalData;
+use Hilos\Core\Page\Exception\ActionRateLimitedException;
 use Hilos\Core\Page\HandoverGatekeeperTrait;
+use Hilos\Core\Page\PageAccessGate;
 use Hilos\Core\Page\PageAccessLevel;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageException;
@@ -25,6 +28,9 @@ use Hilos\Core\Table\Exception\TableActionException;
 use Hilos\Database\DatabaseException;
 use Hilos\Hilos;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\AdminViewModeTestNode;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -164,6 +170,46 @@ final class ActionRefusalTest extends TestCase
                 );
             }
         }
+    }
+
+    /** Encodes the queued replies for ordinary refusals, a throttle verdict, and an admin diagnostic. */
+    public function testSendsTheActionErrorFramesOfItsWireContractSample(): void
+    {
+        $reply = new ActionReply($this->replyPage());
+        $missingLabel = new ValidationException('A label is required.');
+        $assertSent = function (WireContractCase $case): void {
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            $this->assertNotNull($signal, $case->name);
+            $this->assertSame(SignalConstants::ACTION_ERROR, $signal->signalName->getName());
+            $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+            $case->assertSent(WireContractServer::frame($signal));
+        };
+
+        WireContract::read('frame/action_error.json')->prove([
+            'tracked' => function (WireContractCase $case) use ($reply, $missingLabel, $assertSent): void {
+                $reply->sendFailure('ak-1', 'probe_action', 'req-1', $missingLabel, detailAllowed: false);
+                $assertSent($case);
+            },
+            'untracked' => function (WireContractCase $case) use ($reply, $missingLabel, $assertSent): void {
+                $reply->sendException('ak-1', 'probe_action', $missingLabel);
+                $assertSent($case);
+            },
+            'rate-limited' => function (WireContractCase $case) use ($reply, $assertSent): void {
+                $reply->sendFailure('ak-1', 'probe_action', 'req-2', new ActionRateLimitedException(37), detailAllowed: false);
+                $assertSent($case);
+            },
+            'admin-detail' => function (WireContractCase $case) use ($reply, $assertSent): void {
+                Hilos::$browser = new IdentityTestBrowser(userId: 7, admin: true);
+                $reply->sendFailure(
+                    'ak-1',
+                    'probe_action',
+                    'req-3',
+                    new RuntimeException('The sample could not be read.'),
+                    detailAllowed: PageAccessGate::provesAdmin(ActionRefusalTestPage::class, 'ak-1'),
+                );
+                $assertSent($case);
+            },
+        ]);
     }
 
     public function testASentenceTheWriterComposedTravelsAlone(): void

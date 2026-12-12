@@ -1,0 +1,31 @@
+{
+  "cases": {
+    "tracked": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "probe_action",
+        "data": { "label": "Draft" },
+        "requestId": "req-1"
+      }
+    },
+    "untracked": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "probe_action",
+        "data": { "label": "Preview" }
+      }
+    },
+    "page-proof": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "probe_action",
+        "data": { "label": "Review" },
+        "requestId": "req-2",
+        "pageSubscriptionProof": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    }
+  }
+}

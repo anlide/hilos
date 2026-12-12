@@ -28,6 +28,9 @@ use Hilos\Database\DatabaseException;
 use Hilos\Hilos as HilosFacade;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Fixtures\AdminViewModeTestNode;
 use Hilos\Tests\Unit\Fixtures\IdentityTestBrowser;
 use PHPUnit\Framework\TestCase;
@@ -98,6 +101,27 @@ final class PageSignalRouterActionReplyTest extends TestCase
         $this->assertNotNull($ack);
         $this->assertNull($ack->reply);
         $this->assertArrayNotHasKey('reply', $ack->toArray());
+    }
+
+    /** Encodes the success replies that the page dispatcher queued for the browser. */
+    public function testSendsTheActionSuccessFramesOfItsWireContractSample(): void
+    {
+        $router = $this->makeRouter();
+        $send = function (WireContractCase $case, string $action, string $requestId) use ($router): void {
+            $router->dispatchAction(new WebSocketActionSignalDTO('ak-1', $action, [], $requestId), 'websocket');
+
+            $signal = HilosFacade::$sr->getNextQueuedSignal();
+            $this->assertNotNull($signal, $case->name);
+            $this->assertSame(SignalConstants::ACTION_SUCCESS, $signal->signalName->getName());
+            $this->assertNull(HilosFacade::$sr->getNextQueuedSignal());
+            $case->assertSent(WireContractServer::frame($signal));
+        };
+
+        WireContract::read('frame/action_success.json')->prove([
+            'plain' => fn (WireContractCase $case) => $send($case, ActionReplyTestPage::PLAIN_ACTION, 'req-2'),
+            'with-message' => fn (WireContractCase $case) => $send($case, ActionReplyTestPage::MESSAGE_ACTION, 'req-3'),
+            'with-reply' => fn (WireContractCase $case) => $send($case, ActionReplyTestPage::REPLY_ACTION, 'req-1'),
+        ]);
     }
 
     public function testUntrackedActionReplyIsDroppedWithNoAck(): void

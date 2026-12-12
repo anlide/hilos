@@ -1,0 +1,58 @@
+{
+  "cases": {
+    "tracked": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "probe_action",
+          "reason": "A label is required.",
+          "requestId": "req-1"
+        },
+        "outcome": "fail",
+        "requestId": "req-1"
+      }
+    },
+    "untracked": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "probe_action",
+          "reason": "A label is required."
+        },
+        "outcome": "fail"
+      }
+    },
+    "rate-limited": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "probe_action",
+          "reason": "Too many attempts. Please wait a moment and try again.",
+          "requestId": "req-2",
+          "errorCode": "rate_limited",
+          "retryAfter": 37
+        },
+        "outcome": "fail",
+        "requestId": "req-2"
+      }
+    },
+    "admin-detail": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "probe_action",
+          "reason": "The action could not be completed.",
+          "requestId": "req-3",
+          "errorType": "RuntimeException",
+          "errorDetail": "The sample could not be read."
+        },
+        "outcome": "fail",
+        "requestId": "req-3"
+      }
+    }
+  }
+}
