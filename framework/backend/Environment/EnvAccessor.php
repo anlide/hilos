@@ -15,10 +15,12 @@ use Hilos\Environment\Exception\EnvKeyInvalidException;
 use Hilos\Environment\Exception\EnvMutationNotSupportedException;
 use Hilos\Environment\Exception\EnvNotInCatalogException;
 use Hilos\Environment\Exception\MissingEnvironmentVariableException;
+use Hilos\Fs\Exception\FileNotFoundException;
+use Hilos\Fs\Exception\FileReadException;
 use Hilos\Fs\FsException;
 use Hilos\Fs\FsPath;
 use Hilos\HilosException;
-use Throwable;
+use ValueError;
 
 /**
  * Catalog-backed environment accessor: Hilos::$env[$key] hands back the typed reader that
@@ -47,6 +49,9 @@ class EnvAccessor implements ArrayAccess
 
     /** Validated request head timeout of the accepting process. */
     private ?HttpRequestHeadTimeout $httpRequestHeadTimeout = null;
+
+    /** Validated memory ceilings of the process that bootstrapped this accessor. */
+    private ?NodeMemoryCeilings $nodeMemoryCeilings = null;
 
     private ?string $rootPath = null;
 
@@ -143,9 +148,10 @@ class EnvAccessor implements ArrayAccess
         $this->envPath = $this->rootPath . '/.env';
         $this->examplePath = $this->rootPath . '/.env.example';
 
-        $this->envCache = file_exists($this->envPath) ? $this->parseEnvFile($this->envPath) : [];
+        $this->envCache = file_exists($this->envPath) ? $this->parseEnvFileIfReadable($this->envPath) : [];
         $this->exampleCache = $this->readExampleFile();
         $this->httpRequestHeadTimeout = null;
+        $this->nodeMemoryCeilings = null;
     }
 
     /**
@@ -164,7 +170,7 @@ class EnvAccessor implements ArrayAccess
         }
 
         $this->envPath = $envFilePath;
-        $this->envCache = $this->parseEnvFile($envFilePath);
+        $this->envCache = $this->parseEnvFileIfReadable($envFilePath);
         $this->httpRequestHeadTimeout = null;
     }
 
@@ -184,46 +190,59 @@ class EnvAccessor implements ArrayAccess
     }
 
     /**
-     * Reloads the active env and example caches after checking the new request head timeout.
+     * Validates and retains the memory ceilings once for this process startup.
      *
-     * @throws EnvException When the new request head timeout cannot be read
+     * @internal
+     * @throws EnvException When a required environment value cannot be read
+     * @throws EnvInvalidValueException When a ceiling violates its catalog bound or a startup ratio
+     */
+    public function prepareNodeMemoryCeilings(): void
+    {
+        $this->nodeMemoryCeilings ??= NodeMemoryCeilingsStartupGuard::read($this);
+    }
+
+    /**
+     * Returns only the ceilings installed at startup. Reloads and file-cache clears leave them in force.
+     *
+     * @internal
+     * @return ?NodeMemoryCeilings Startup ceilings, or null outside daemon and worker startup
+     */
+    public function nodeMemoryCeilings(): ?NodeMemoryCeilings
+    {
+        return $this->nodeMemoryCeilings;
+    }
+
+    /**
+     * Reloads the active env and example caches after checking the timeout and any startup ceilings.
+     *
+     * @throws EnvException When an env file or a required environment value cannot be read
+     * @throws EnvInvalidValueException When the candidate violates a ceiling bound or startup ratio
      */
     public function reload(): void
     {
         $candidate = $this->prepareReload();
-        $this->envCache = $candidate->envCache;
-        $this->exampleCache = $candidate->exampleCache;
-        $this->httpRequestHeadTimeout = $candidate->httpRequestHeadTimeout;
+        if ($this->nodeMemoryCeilings !== null) {
+            NodeMemoryCeilingsStartupGuard::read($candidate);
+        }
+        $this->acceptReload($candidate);
     }
 
     /**
-     * Lets a synchronous configuration check read the candidate files before accepting the reload.
-     *
-     * The accepted timeout stays in force during the check. A refusal restores both file caches.
+     * Checks the timeout, memory ceilings and caller's configuration before publishing any candidate values.
      *
      * @internal
      * @template T
-     * @param Closure(): T $validate Check of the candidate configuration, without publishing any changes
+     * @param Closure(EnvAccessor, NodeMemoryCeilings): T $validate Check of the candidate env and its validated ceilings
      * @return T Result of the check
-     * @throws EnvException When the new request head timeout cannot be read
+     * @throws EnvException When an env file or a required environment value cannot be read
+     * @throws EnvInvalidValueException When the candidate violates a ceiling bound or startup ratio
      * @throws HilosException When the supplied configuration check refuses the candidate
      */
     public function reloadChecking(Closure $validate): mixed
     {
         $candidate = $this->prepareReload();
-        $previousEnv = $this->envCache;
-        $previousExample = $this->exampleCache;
-        $this->envCache = $candidate->envCache;
-        $this->exampleCache = $candidate->exampleCache;
-        try {
-            $result = $validate();
-        } catch (Throwable $error) {
-            $this->envCache = $previousEnv;
-            $this->exampleCache = $previousExample;
-            throw $error;
-        }
-
-        $this->httpRequestHeadTimeout = $candidate->httpRequestHeadTimeout;
+        $result = $validate($candidate, NodeMemoryCeilingsStartupGuard::read($candidate));
+        $this->acceptReload($candidate);
         return $result;
     }
 
@@ -414,7 +433,7 @@ class EnvAccessor implements ArrayAccess
     public function readFilesFromDisk(): EnvFiles
     {
         return new EnvFiles(
-            $this->envPath !== null && file_exists($this->envPath) ? $this->parseEnvFile($this->envPath) : [],
+            $this->envPath !== null && file_exists($this->envPath) ? $this->parseEnvFileIfReadable($this->envPath) : [],
             $this->readExampleFile(),
         );
     }
@@ -551,11 +570,15 @@ class EnvAccessor implements ArrayAccess
      * Builds the candidate from one read of the active file pair, leaving the accepted values in place.
      *
      * @return self Candidate env snapshot
-     * @throws EnvException When the new request head timeout cannot be read
+     * @throws EnvException When an env file or the new request head timeout cannot be read
      */
     private function prepareReload(): self
     {
-        $files = $this->readFilesFromDisk();
+        clearstatcache(true);
+        $files = new EnvFiles(
+            $this->readReloadFile($this->envPath),
+            $this->readReloadFile($this->examplePath),
+        );
         $catalog = $this->getCatalog();
         $candidate = clone $this;
         $candidate->envCache = $files->env;
@@ -565,6 +588,18 @@ class EnvAccessor implements ArrayAccess
             $candidate->prepareHttpRequestHeadTimeout();
         }
         return $candidate;
+    }
+
+    /**
+     * Publishes the checked file caches and the request head timeout.
+     *
+     * @param self $candidate Validated reload snapshot
+     */
+    private function acceptReload(self $candidate): void
+    {
+        $this->envCache = $candidate->envCache;
+        $this->exampleCache = $candidate->exampleCache;
+        $this->httpRequestHeadTimeout = $candidate->httpRequestHeadTimeout;
     }
 
     /**
@@ -623,38 +658,172 @@ class EnvAccessor implements ArrayAccess
      */
     private function readExampleFile(): array
     {
-        return $this->examplePath !== null && file_exists($this->examplePath) ? $this->parseEnvFile($this->examplePath) : [];
+        return $this->examplePath !== null && file_exists($this->examplePath) ? $this->parseEnvFileIfReadable($this->examplePath) : [];
     }
 
     /**
-     * Parses a dotenv-style key/value file.
+     * @param ?string $filePath Optional env file path from the active accessor
+     * @return array<string, string> Complete file values, empty for an absent file
+     * @throws EnvException When the file cannot be opened or read to its end
+     */
+    private function readReloadFile(?string $filePath): array
+    {
+        if ($filePath === null) {
+            return [];
+        }
+
+        try {
+            return $this->parseEnvLines($this->readReloadLines($filePath));
+        } catch (FileNotFoundException $error) {
+            if ($this->isMissingEnvFile($filePath)) {
+                return [];
+            }
+            throw new EnvException("Cannot verify that environment file '{$filePath}' resolves to a regular file", previous: $error);
+        } catch (FileReadException $error) {
+            throw new EnvException($error->getMessage(), previous: $error);
+        }
+    }
+
+    /**
+     * Reads each line under the filesystem diagnostic boundary and yields it outside that boundary.
      *
      * @param string $filePath Env file path
-     * @return array<string, string> Parsed env values
+     * @return iterable<int, string> Complete lines in file order
+     * @throws FileNotFoundException When the path does not resolve to a regular file
+     * @throws FileReadException When the file cannot be opened
+     * @throws EnvException When a stream operation raises a diagnostic or cannot reach EOF
      */
-    private function parseEnvFile(string $filePath): array
+    private function readReloadLines(string $filePath): iterable
     {
-        $env = [];
-        try {
-            foreach (FsPath::readLines($filePath) as $line) {
-                $line = trim($line);
-                if ($line === '' || str_starts_with($line, '#')) {
-                    continue;
-                }
-                if (!str_contains($line, '=')) {
-                    continue;
-                }
-
-                [$key, $value] = explode('=', $line, 2);
-                $key = trim($key);
-                if ($key === '') {
-                    continue;
-                }
-
-                $env[$key] = trim(trim($value), '"\'');
+        $handle = $this->withReloadFileDiagnostics($filePath, static fn () => FsPath::openForReading($filePath));
+        $read = static function () use ($handle, $filePath): string|false {
+            $line = fgets($handle);
+            if ($line === false && !feof($handle)) {
+                throw new EnvException("Cannot read environment file '{$filePath}' to its end");
             }
+            return $line;
+        };
+        try {
+            while (($line = $this->withReloadFileDiagnostics($filePath, $read)) !== false) {
+                yield $line;
+            }
+        } finally {
+            $this->withReloadFileDiagnostics($filePath, static fn () => fclose($handle));
+        }
+    }
+
+    /**
+     * Checks the first unresolved component by name under its resolved parent.
+     *
+     * @param string $filePath Env file path rejected by the file reader
+     * @return bool Whether the file or an ancestor is known to be absent
+     * @throws EnvException When PHP rejects the path or reports a lookup failure other than absence
+     */
+    private function isMissingEnvFile(string $filePath): bool
+    {
+        // A native lookup cannot establish absence inside a stream wrapper.
+        if (preg_match('~^[a-zA-Z0-9+.-]+://~', $filePath) === 1) {
+            return false;
+        }
+
+        try {
+            $path = $filePath;
+            while (($directory = dirname($path)) !== $path) {
+                $localDirectory = $this->withReloadFileDiagnostics($filePath, static fn () => realpath($directory));
+                if ($localDirectory === false) {
+                    $path = $directory;
+                    continue;
+                }
+
+                // linkinfo() looks up the entry itself. Only its ENOENT warning proves absence.
+                $localPath = $localDirectory . '/' . basename($path);
+                $missing = false;
+                $this->withReloadFileDiagnostics(
+                    $filePath,
+                    static fn () => linkinfo($localPath),
+                    static function (string $message) use (&$missing): bool {
+                        $missing = $message === 'linkinfo(): ' . posix_strerror(SOCKET_ENOENT);
+                        return $missing;
+                    },
+                );
+                return $missing;
+            }
+        } catch (ValueError $error) {
+            throw new EnvException("Cannot resolve environment file '{$filePath}': {$error->getMessage()}", previous: $error);
+        }
+
+        return false;
+    }
+
+    /**
+     * Converts a filesystem diagnostic before the manager can treat it as a process error.
+     *
+     * @template T
+     * @param string $filePath Env file path for the diagnostic
+     * @param Closure(): T $operation One filesystem operation
+     * @param (Closure(string): bool)|null $acceptWarning Optional handler for an expected warning
+     * @return T Result of the filesystem operation
+     * @throws EnvException When PHP reports an unexpected filesystem warning or notice
+     */
+    private function withReloadFileDiagnostics(string $filePath, Closure $operation, ?Closure $acceptWarning = null): mixed
+    {
+        $previous = get_error_handler();
+        $handler = static function (int $severity, string $message, string $file, int $line) use ($previous, $filePath, $acceptWarning): bool {
+            if ($severity === E_WARNING && $acceptWarning !== null && $acceptWarning($message)) {
+                return true;
+            }
+            if ($severity === E_WARNING || $severity === E_NOTICE) {
+                throw new EnvException("Cannot read environment file '{$filePath}': {$message}");
+            }
+
+            return $previous !== null && $previous($severity, $message, $file, $line) !== false;
+        };
+        set_error_handler($handler);
+        try {
+            return $operation();
+        } finally {
+            restore_error_handler();
+        }
+    }
+
+    /**
+     * @param string $filePath Env file path
+     * @return array<string, string> Parsed values or an empty map on read failure
+     */
+    private function parseEnvFileIfReadable(string $filePath): array
+    {
+        try {
+            return $this->parseEnvLines(FsPath::readLines($filePath));
         } catch (FsException) {
             return [];
+        }
+    }
+
+    /**
+     * Parses dotenv-style key/value lines in one pass.
+     *
+     * @param iterable<int, string> $lines File lines
+     * @return array<string, string> Parsed env values
+     */
+    private function parseEnvLines(iterable $lines): array
+    {
+        $env = [];
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line === '' || str_starts_with($line, '#')) {
+                continue;
+            }
+            if (!str_contains($line, '=')) {
+                continue;
+            }
+
+            [$key, $value] = explode('=', $line, 2);
+            $key = trim($key);
+            if ($key === '') {
+                continue;
+            }
+
+            $env[$key] = trim(trim($value), '"\'');
         }
 
         return $env;

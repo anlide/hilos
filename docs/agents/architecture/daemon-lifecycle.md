@@ -30,17 +30,24 @@ is the daemon's own check of required names, in step 1, after the prelude.
    the watchdog then hands the child its own descriptors. With the addresses set and
    another name missing, the list lands in the daemon's raw output pair, and the container
    log shows it once the watchdog quotes the daemon's last words on the first failure.
-   Only the daemon checks: in a container
+   Only the daemon checks the project's full required-name set: in a container
    `docker.php` is the watchdog and runs `daemon.php` as its child, so the containerized
    start passes through here anyway, and the worker comes up under a daemon that already
-   answered.
-2. `NodeMemoryCeilingsStartupGuard::assertConsistent()` validates the node's
-   per-node memory ceilings right after `NodeName::fromEnv()` and **ahead of**
-   `LogRootOwnershipGuard::claimLogRoot()` and `Logger::setLogFile()`. It always
-   reads the three non-cluster keys (`SOCKET_JSON_FRAME_MAX_BYTES`,
-   `WEBSOCKET_WRITE_BUFFER_MAX_BYTES`, `AGENT_SIGNAL_HOLD_MAX_PER_AGENT`) so
-   their catalog bounds (`>= 1`, integer) fail at startup rather than on the
-   first connection, and requires
+   passed this check. Workers still check their own memory ceilings in step 2.
+2. `DaemonApplication::run()` calls `Hilos::$env->prepareNodeMemoryCeilings()`,
+   which validates and retains the result of `NodeMemoryCeilingsStartupGuard::read()`
+   right after `NodeName::fromEnv()` and **ahead of**
+   `LogRootOwnershipGuard::claimLogRoot()` and `Logger::setLogFile()`. Each worker
+   runs the same check for its own environment after loading it and before creating
+   its manager or registering with the daemon
+   ([worker startup](worker-lifecycle.md#startup)). Every running process keeps its
+   checked numbers until its next start, so later connections in that process use
+   the same ceilings. A worker launched later checks its effective environment again.
+   The catalog checks the type and bounds of every ceiling the guard reads. It
+   always reads the three non-cluster keys (`SOCKET_JSON_FRAME_MAX_BYTES`,
+   `WEBSOCKET_WRITE_BUFFER_MAX_BYTES`, `AGENT_SIGNAL_HOLD_MAX_PER_AGENT`); their
+   catalog bounds (`>= 1`, integer) fail at process startup rather than on the
+   first connection, and it requires
    `SOCKET_JSON_FRAME_MAX_BYTES >= SocketConstants::MAX_AGENT_SIGNAL_BYTES`
    (4 MiB). On a standalone node (`CLUSTER_ENABLED=false`) the three cluster
    ceiling keys are neither read nor checked. In cluster mode
@@ -54,13 +61,14 @@ is the daemon's own check of required names, in step 1, after the prelude.
    and
    `CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES >= CLUSTER_SESSION_RESEND_WINDOW_BYTES`.
    Every violated ratio is collected into one `EnvInvalidValueException` naming
-   the participating keys and read values. The guard checks only this node's own
-   values (there is no cross-node check). Because it stands before
-   `Logger::setLogFile()`, a refusal lands on stdout/stderr (`docker logs` or
-   the daemon's raw output pair quoted by the watchdog). Only
-   `DaemonApplication::run()` runs it: workers inherit the decision of an
-   already validated daemon, and the CLI skips it so an operator can repair
-   the environment.
+   the participating keys and read values. The guard checks only this process's own
+   values (there is no cross-node check). Because the master's check stands before
+   `Logger::setLogFile()`, its refusal lands on stdout/stderr (`docker logs` or the
+   daemon's raw output pair quoted by the watchdog). A worker refusal uses the
+   existing bootstrap error path, which logs the key and reason and exits before
+   registration. The master handles that exit through the normal `WorkerServer`
+   pool path; a persistent bad environment can cause repeated refusals. The CLI
+   does not run this guard, so an operator can still use it to repair the environment.
 3. `LogRootOwnershipGuard::claimLogRoot()` claims this daemon as the owner of the log
    directory, or refuses the start when a marker already names another environment or
    node, or cannot be read. It runs after the required-environment check — `APP_ENV` and
@@ -721,6 +729,25 @@ rename to the Daemon section, and other pages pick it up on their next update or
 A standalone rename takes effect on restart.
 `CLUSTER_NODE_ROLE` takes effect at startup. If the configured role changes, the daemon
 rejects the entire reload before updating its identity or announcing a membership change.
+
+Each daemon or worker reload reads the active `.env` and `.env.example` once into a
+candidate. Before publishing either file cache or the HTTP request-head timeout, it
+validates the timeout and the process's startup ceilings against that candidate.
+`cluster:reload` also runs the existing cluster identity checks. If any applicable
+check refuses the candidate, the active env and example caches, HTTP timeout, startup
+ceilings, identity and registry remain in place. On success, the HTTP timeout keeps its
+existing hot-reload behavior; the running process continues to use its startup ceilings
+until it restarts.
+
+`SIGHUP` follows `Hilos::reloadEnv()` → `EnvAccessor::reload()`. A refused reload logs
+the reason and returns before the manager requests its ordinary restart; a successful
+reload keeps the existing restart path. A successful `cluster:reload` keeps its normal
+response and, when effective ceilings differ from the master's startup set, appends a
+line such as `Takes effect after restart: WEBSOCKET_WRITE_BUFFER_MAX_BYTES`. It compares
+with that startup set on every call,
+so repeating the same candidate shows the same keys and returning a key to its startup
+value removes it from the line. Other node registration and announcement changes keep
+their existing behavior.
 
 **Trust.** One authority per cluster, one certificate per node, and the certificate's
 common name (CN) is the node id. A neighbour is accepted only when its certificate is

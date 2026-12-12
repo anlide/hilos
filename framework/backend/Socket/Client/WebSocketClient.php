@@ -432,7 +432,8 @@ abstract class WebSocketClient extends AbstractClient implements WebSocketClient
     {
         $acceptedAtMs = $this->deliveryNowMs();
         parent::__construct($socket, $transport);
-        $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
+        $this->maxWriteBufferBytes = Hilos::$env->nodeMemoryCeilings()?->webSocketWriteBufferMaxBytes
+            ?? Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
         $this->requestHeadDeadlineMs = $acceptedAtMs + Hilos::$env[EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS]->int();
     }
 

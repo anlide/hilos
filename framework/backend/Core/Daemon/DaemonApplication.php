@@ -21,7 +21,6 @@ use Hilos\Database\Schema\JournalCoverageGuard;
 use Hilos\Database\Schema\MountedCollectionKeyGuard;
 use Hilos\Database\Schema\SetOwnershipGuard;
 use Hilos\Environment\Exception\MissingRequiredEnvironmentException;
-use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use Hilos\I18n\DefaultLanguage;
 use Hilos\I18n\LanguageAddresses;
@@ -98,7 +97,7 @@ final class DaemonApplication
             }
 
             NodeName::fromEnv();
-            NodeMemoryCeilingsStartupGuard::assertConsistent();
+            Hilos::$env->prepareNodeMemoryCeilings();
 
             DefaultLanguage::assertConfiguredFor($hilosClass);
             LanguageAddresses::assertConfiguredFor($hilosClass);

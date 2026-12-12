@@ -35,7 +35,10 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Core\Daemon\DaemonManager;
 use Hilos\Core\Daemon\Module\PeerModule;
 use Hilos\Core\Exception\InvalidFormatException;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\NodeMemoryCeilings;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\ProtectedMode\ClusterProtectedMode;
@@ -1083,44 +1086,64 @@ final class ClusterContext
     }
 
     /**
-     * Re-reads cluster configuration and refreshes the local node in the registry.
+     * Re-reads cluster configuration and reports whether the local node record changed.
      *
-     * If the configured role differs from the startup role, the daemon rejects the entire
-     * reload before replacing the local identity. Accepted edits to the name, capabilities
-     * or advertised address update the registry. The peer mesh and the membership observer
-     * receive the changed record so peers and the workers' runtime roster see the edit.
-     * The node id is treated as stable and requires a restart to change.
-     *
-     * @return bool True when the local node record changed meaningfully
+     * @return bool Whether the local node record changed meaningfully
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws ClusterConfigurationException When the node config is missing, invalid or changes the startup role
      * @throws EnvException When a cluster env value cannot be read
+     * @throws EnvInvalidValueException When a memory ceiling violates a bound or startup ratio
      * @throws HilosException When the reloaded membership fails its quorum duties
      * @throws RandomException When a membership recipient's session end encounters an entropy refusal
      */
     public function reload(): bool
     {
+        return $this->reloadWithResult()->changed;
+    }
+
+    /**
+     * Re-reads cluster configuration and refreshes the local node in the registry.
+     *
+     * Checks the configured role against the startup role before accepting edits.
+     * The peer mesh and membership observer receive meaningful changes to the node record.
+     * Memory ceiling differences are measured against the process's startup values.
+     *
+     * @internal
+     * @return ClusterReloadResult Membership change and keys whose effective values require a restart
+     * @throws ClusterDisabledException When cluster mode is disabled
+     * @throws ClusterConfigurationException When the node config is missing, invalid or changes the startup role
+     * @throws EnvException When a cluster env value cannot be read
+     * @throws EnvInvalidValueException When a memory ceiling violates a bound or startup ratio
+     * @throws HilosException When the reloaded membership fails its quorum duties
+     * @throws RandomException When a membership recipient's session end encounters an entropy refusal
+     */
+    public function reloadWithResult(): ClusterReloadResult
+    {
         if (!$this->isEnabled()) {
             throw new ClusterDisabledException('The cluster registry cannot be reloaded while cluster mode is disabled');
         }
 
-        $candidate = Hilos::$env->reloadChecking(function (): NodeIdentity {
-            $candidate = NodeIdentity::fromEnv();
-            if ($this->identity !== null && $candidate->role !== $this->identity->role) {
-                throw new ClusterConfigurationException('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role');
-            }
-            $this->assertRegistryEnabled();
-            return $candidate;
-        });
+        $startupCeilings = Hilos::$env->nodeMemoryCeilings();
+        [$identity, $restartRequiredKeys] = Hilos::$env->reloadChecking(
+            function (EnvAccessor $env, NodeMemoryCeilings $ceilings) use ($startupCeilings): array {
+                $identity = NodeIdentity::fromEnv($env);
+                if ($this->identity !== null && $identity->role !== $this->identity->role) {
+                    throw new ClusterConfigurationException('CLUSTER_NODE_ROLE takes effect at startup; restart the node to change its role');
+                }
+                $this->assertRegistryEnabled($env);
 
-        $this->identity = $candidate;
-        $changed = $this->registry()->merge($candidate, true, microtime(true));
+                return [$identity, $startupCeilings === null ? [] : $ceilings->changedKeysComparedTo($startupCeilings)];
+            },
+        );
+
+        $this->identity = $identity;
+        $changed = $this->registry()->merge($identity, true, microtime(true));
         if ($changed) {
             $this->localAnnouncer?->announceLocalNode();
-            $this->notifyNodeJoined(ClusterNode::fromIdentity($candidate, true, microtime(true)));
+            $this->notifyNodeJoined(ClusterNode::fromIdentity($identity, true, microtime(true)));
         }
 
-        return $changed;
+        return new ClusterReloadResult($changed, $restartRequiredKeys);
     }
 
     /**
@@ -1263,12 +1286,13 @@ final class ClusterContext
     /**
      * Checks whether the environment being read permits a cluster registry.
      *
+     * @param ?EnvAccessor $env Candidate configuration, or null to check the live configuration
      * @throws ClusterDisabledException When cluster mode is disabled
      * @throws EnvException When the cluster-enabled flag is invalid
      */
-    private function assertRegistryEnabled(): void
+    private function assertRegistryEnabled(?EnvAccessor $env = null): void
     {
-        if (!$this->isEnabled()) {
+        if (!($env ?? Hilos::$env)[EnvConstants::CLUSTER_ENABLED]->bool()) {
             throw new ClusterDisabledException('The cluster registry is unavailable while cluster mode is disabled');
         }
     }

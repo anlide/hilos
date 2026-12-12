@@ -14,11 +14,8 @@ use Hilos\Environment\Exception\EnvException;
  * ClusterReloadCommand - reload cluster config and re-announce the local node.
  *
  * Sends `cluster:reload` over the command channel; the running daemon re-reads
- * its environment, rebuilds the local node's role/capabilities/address, refreshes
- * the master registry, and gossips the change to the peer mesh. This picks up an
- * operator's capability or role edits without a restart. It does not rebind the
- * peer listener or re-dial new seeds, and it treats the node id as stable:
- * changing the bind address, seeds, or node id still needs a restart.
+ * its environment and announces accepted node record changes to peers. Memory
+ * ceilings are checked during reload and take effect at process startup.
  */
 class ClusterReloadCommand implements CommandInterface
 {
@@ -70,6 +67,9 @@ Description:
   If CLUSTER_NODE_ROLE changes, the daemon refuses the entire reload. Restart
   the node to apply its new role. Changes to the peer listener, seeds, or node
   id also require a restart. Cluster mode must be enabled.
+  Invalid memory ceilings refuse the entire reload. When effective ceiling
+  values differ from those at daemon startup, the command lists the keys
+  that take effect after restart.
 
 Usage:
   php cli.php cluster:reload
@@ -140,6 +140,11 @@ HELP;
                 : '-';
 
             echo "  {$nodeId}  \"{$name}\"  role={$role}  {$online}  capabilities={$capabilitiesText}\n";
+        }
+
+        $restartRequiredKeys = $payload[ClusterCommandConstants::FIELD_RESTART_REQUIRED_KEYS] ?? [];
+        if (is_array($restartRequiredKeys) && $restartRequiredKeys !== []) {
+            echo 'Takes effect after restart: ' . implode(', ', $restartRequiredKeys) . "\n";
         }
     }
 }

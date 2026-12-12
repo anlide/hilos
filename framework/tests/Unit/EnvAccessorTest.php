@@ -10,6 +10,7 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\EnvSource;
 use Hilos\Environment\EnvResolution;
+use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Environment\Exception\EnvMutationNotSupportedException;
 use Hilos\Environment\Exception\EnvNotInCatalogException;
@@ -237,6 +238,136 @@ final class EnvAccessorTest extends TestCase
 
         $env->clearCache();
         $this->assertSame('second', $env[self::STRING_KEY]->string());
+    }
+
+    public function testReloadAcceptsMissingFilesAnEmptyFileAndAReadableSymlink(): void
+    {
+        $root = $this->envRootWith([
+            '.env' => self::STRING_KEY . '=active',
+            '.env.example' => self::STRING_KEY . '=example',
+        ]);
+        $env = $this->env([
+            self::STRING_KEY => $this->entry(EnvCatalogConstants::TYPE_STRING, 'fallback'),
+        ]);
+        $env->init($root);
+
+        unlink($root . '/.env');
+        unlink($root . '/.env.example');
+        $env->reload();
+        self::assertSame('fallback', $env[self::STRING_KEY]->string());
+
+        file_put_contents($root . '/.env', '');
+        file_put_contents($root . '/example.env', self::STRING_KEY . '=linked');
+        symlink('example.env', $root . '/.env.example');
+        $env->reload();
+        self::assertSame('linked', $env[self::STRING_KEY]->string());
+        self::assertSame(EnvSource::EXAMPLE, $env->resolutionFor(self::STRING_KEY)->source);
+    }
+
+    /** @return iterable<string, array{string}> Misconfigured example link targets */
+    public static function unresolvedExampleLinkTargets(): iterable
+    {
+        yield 'self-referencing target' => ['.env.example'];
+        yield 'missing target' => ['missing.env'];
+    }
+
+    #[DataProvider('unresolvedExampleLinkTargets')]
+    public function testReloadRefusesUnresolvedExampleLinkAndKeepsBothCaches(string $target): void
+    {
+        $root = $this->envRootWith([
+            '.env' => self::STRING_KEY . '=active',
+            '.env.example' => self::INTEGER_KEY . '=42',
+        ]);
+        $env = $this->env([
+            self::STRING_KEY => $this->entry(EnvCatalogConstants::TYPE_STRING, 'fallback'),
+            self::INTEGER_KEY => $this->entry(EnvCatalogConstants::TYPE_INTEGER, 0),
+        ]);
+        $env->init($root);
+
+        file_put_contents($root . '/.env', self::STRING_KEY . "=edited\n");
+        $example = $root . '/.env.example';
+        unlink($example);
+        symlink($target, $example);
+
+        try {
+            $env->reload();
+            self::fail('An example link with an unresolved target must refuse reload');
+        } catch (EnvException $error) {
+            self::assertStringContainsString($example, $error->getMessage());
+        }
+        self::assertSame('active', $env[self::STRING_KEY]->string());
+        self::assertSame(42, $env[self::INTEGER_KEY]->int());
+    }
+
+    public function testReloadRefusesLookupUnderAFileAndAcceptsMissingAncestor(): void
+    {
+        $root = $this->envRootWith(['.env.example' => self::STRING_KEY . '=example']);
+        $env = $this->env([
+            self::STRING_KEY => $this->entry(EnvCatalogConstants::TYPE_STRING, 'fallback'),
+        ]);
+        $env->init($root);
+        $directory = $root . '/active';
+        $path = $directory . '/.env';
+        mkdir($directory);
+        try {
+            file_put_contents($path, self::STRING_KEY . "=active\n");
+            $env->load($path);
+        } finally {
+            unlink($path);
+            rmdir($directory);
+        }
+
+        file_put_contents($directory, 'Replaced directory');
+        $previousHandler = get_error_handler();
+        try {
+            $env->reload();
+            self::fail('Looking up an env file under a regular file must refuse reload');
+        } catch (EnvException $error) {
+            self::assertStringContainsString($path, $error->getMessage());
+            self::assertStringContainsString('linkinfo(): ' . posix_strerror(SOCKET_ENOTDIR), $error->getMessage());
+        }
+        self::assertSame($previousHandler, get_error_handler());
+        self::assertSame('active', $env[self::STRING_KEY]->string());
+
+        unlink($directory);
+        $env->reload();
+        self::assertSame('example', $env[self::STRING_KEY]->string());
+        self::assertSame(EnvSource::EXAMPLE, $env->resolutionFor(self::STRING_KEY)->source);
+    }
+
+    public function testReloadAcceptsMissingExampleInSearchableDirectoryWithoutReadPermission(): void
+    {
+        $root = $this->envRootWith(['.env' => self::STRING_KEY . '=original']);
+        $env = $this->env([
+            self::STRING_KEY => $this->entry(EnvCatalogConstants::TYPE_STRING, 'fallback'),
+        ]);
+        $env->init($root);
+
+        $path = $root . '/.env';
+        file_put_contents($path, self::STRING_KEY . "=updated\n");
+        self::assertTrue(chmod($path, 0644));
+        $originalUid = posix_geteuid();
+        $unprivilegedUid = $originalUid;
+        if ($originalUid === 0) {
+            $nobody = posix_getpwnam('nobody');
+            self::assertIsArray($nobody);
+            $unprivilegedUid = $nobody['uid'];
+            self::assertNotSame(0, $unprivilegedUid);
+        }
+
+        try {
+            self::assertTrue(chmod($root, 0111));
+            self::assertTrue(posix_seteuid($unprivilegedUid));
+            $env->reload();
+        } finally {
+            $restored = posix_seteuid($originalUid);
+            if ($restored) {
+                self::assertTrue(chmod($root, 0700));
+            }
+            self::assertTrue($restored);
+        }
+
+        self::assertSame('updated', $env[self::STRING_KEY]->string());
     }
 
     public function testPreparedHeadTimeoutKeepsItsSourceUntilTheActiveFileIsReloaded(): void

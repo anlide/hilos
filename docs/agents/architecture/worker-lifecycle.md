@@ -7,11 +7,23 @@ are raised one per agent that finds none free.
 
 ## Startup
 
-1. `worker.php` (Bootstrap) runs in forked process
-2. `WorkerManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManager`
-3. Worker connects back to daemon via `WorkerDaemonClient` (TCP)
-4. Worker sends `WORKERS_READY` signal when initialized
-5. Main loop starts: reads messages from daemon socket, ticks agents
+1. `worker.php` (Bootstrap) runs in a forked process and loads its environment.
+2. Before constructing a manager or registering with the daemon,
+   `WorkerApplication::createManager()` calls
+   `Hilos::$env->prepareNodeMemoryCeilings()`. The worker validates and retains its
+   own effective ceilings. Catalog type and bounds checks and the applicable startup
+   ratios run here; a worker launched later reads its effective environment again.
+3. `WorkerManager::__construct()` → `Hilos::initSignalRouter()`, creates `AgentManager`.
+4. Worker connects back to daemon via `WorkerDaemonClient` (TCP).
+5. Worker sends `WORKERS_READY` signal when initialized.
+6. Main loop starts: reads messages from daemon socket, ticks agents.
+
+If the startup check refuses a value, the existing bootstrap handler logs the key and
+reason and exits with an error before registration. The master notices the exit and
+uses the normal `WorkerServer` pool path to start a needed worker. Other workers and
+the master continue running; a persistent bad environment can produce repeated
+refusals. After the environment is corrected, the next needed worker start checks it
+again and can register normally.
 
 Initial process-wide source snapshots arrive before agent starts (HIL-1232).
 The worker holds starts and their addressed frames behind its registration-time

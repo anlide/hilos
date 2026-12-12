@@ -8,32 +8,30 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\SocketConstants;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Environment\Exception\EnvInvalidValueException;
-use Hilos\Hilos;
 
 /**
- * Refuses startup when a node's configured memory ceilings violate startup ratios.
+ * Checks a node's configured memory ceilings and their startup ratios.
  *
- * Reads the catalog accessor and stores nothing. Non-cluster ceilings are always read so catalog
- * bounds fail at startup rather than on the first connection; cluster ceilings are read and
- * checked only when CLUSTER_ENABLED is true.
+ * Non-cluster ceilings are always read so catalog bounds fail at startup. Cluster ceilings
+ * are read and checked only when CLUSTER_ENABLED is true.
  */
 final class NodeMemoryCeilingsStartupGuard
 {
     private const int RESEND_WINDOW_MIN_BYTES = 16 * SocketConstants::MAX_AGENT_SIGNAL_BYTES;
 
     /**
-     * Refuses startup when any configured node memory ceiling is invalid or breaks a startup ratio.
-     *
      * Collects every violated ratio into one refusal naming the participating keys and read values.
      *
+     * @param EnvAccessor $env Accessor carrying the startup or candidate configuration
+     * @return NodeMemoryCeilings Checked ceilings from this configuration
      * @throws EnvException When a required key is absent from the catalog or has an incompatible type
      * @throws EnvInvalidValueException When a ceiling fails catalog validation or violates a ratio
      */
-    public static function assertConsistent(): void
+    public static function read(EnvAccessor $env): NodeMemoryCeilings
     {
-        $jsonFrameMaxBytes = Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
-        Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
-        Hilos::$env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
+        $jsonFrameMaxBytes = $env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
+        $webSocketWriteBufferMaxBytes = $env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int();
+        $agentSignalHoldMaxPerAgent = $env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
 
         $violations = [];
         if ($jsonFrameMaxBytes < SocketConstants::MAX_AGENT_SIGNAL_BYTES) {
@@ -44,10 +42,11 @@ final class NodeMemoryCeilingsStartupGuard
             );
         }
 
-        if (Hilos::$env[EnvConstants::CLUSTER_ENABLED]->bool()) {
-            $peerWriteBufferMaxBytes = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
-            $resendWindowBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
-            $afterHoldMaxBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
+        $cluster = null;
+        if ($env[EnvConstants::CLUSTER_ENABLED]->bool()) {
+            $peerWriteBufferMaxBytes = $env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
+            $resendWindowBytes = $env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
+            $afterHoldMaxBytes = $env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
 
             if ($peerWriteBufferMaxBytes < SocketConstants::MAX_AGENT_SIGNAL_BYTES) {
                 $violations[] = self::singleCeilingViolation(
@@ -88,11 +87,15 @@ final class NodeMemoryCeilingsStartupGuard
                     $resendWindowBytes,
                 );
             }
+
+            $cluster = new ClusterMemoryCeilings($peerWriteBufferMaxBytes, $resendWindowBytes, $afterHoldMaxBytes);
         }
 
         if ($violations !== []) {
             throw new EnvInvalidValueException(implode("\n", $violations));
         }
+
+        return new NodeMemoryCeilings($jsonFrameMaxBytes, $webSocketWriteBufferMaxBytes, $agentSignalHoldMaxPerAgent, $cluster);
     }
 
     /**

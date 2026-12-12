@@ -299,7 +299,8 @@ final class PeerLink extends AbstractClient
 
         $this->keepaliveIntervalSec = Hilos::$env[EnvConstants::CLUSTER_LINK_KEEPALIVE_INTERVAL_MS]->int() / TimeConstants::MS_PER_SECOND;
         $this->linkTimeoutSec = Hilos::$env[EnvConstants::CLUSTER_LINK_TIMEOUT_MS]->int() / TimeConstants::MS_PER_SECOND;
-        $this->maxWriteBufferBytes = Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
+        $this->maxWriteBufferBytes = Hilos::$env->nodeMemoryCeilings()?->requireCluster()->linkWriteBufferMaxBytes
+            ?? Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int();
         $this->lastHeardAt = hrtime(true) / TimeConstants::NS_PER_MILLISECOND / TimeConstants::MS_PER_SECOND;
         $link = WeakReference::create($this);
         $this->inputCursor = new JsonFrameCursor(

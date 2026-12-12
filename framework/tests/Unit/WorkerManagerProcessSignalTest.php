@@ -7,12 +7,14 @@ namespace Hilos\Tests\Unit;
 use Closure;
 use Event;
 use EventBase;
+use Hilos\Constants\EnvConstants;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Source\Interest\SourceInterestRegistry;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\DTO\WorkerRegisterDTO;
@@ -64,6 +66,55 @@ final class WorkerManagerProcessSignalTest extends TestCase
                 socket_close($peer);
             }
         });
+    }
+
+    /** A SIGHUP with a mistyped ceiling is logged and a corrected file can still be applied. */
+    public function testMistypedCeilingLeavesWorkerRunningAfterSighup(): void
+    {
+        $envFile = tempnam(sys_get_temp_dir(), 'hilos-worker-reload-');
+        self::assertIsString($envFile);
+        $key = EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+        $original = getenv($key->name);
+        putenv($key->name);
+
+        try {
+            $this->withManager(function (WorkerProcessSignalManager $manager) use ($envFile, $key): void {
+                file_put_contents($envFile, "{$key->name}=20\n");
+                Hilos::$env = new EnvAccessor();
+                Hilos::$env->load($envFile);
+                Hilos::$env->prepareNodeMemoryCeilings();
+                $startup = Hilos::$env->nodeMemoryCeilings();
+
+                file_put_contents($envFile, "{$key->name}=twenty\n");
+                $invalid = new EnvAccessor();
+                $invalid->load($envFile);
+                try {
+                    $invalid->prepareNodeMemoryCeilings();
+                    self::fail('The startup guard must refuse the mistyped ceiling');
+                } catch (EnvInvalidValueException $error) {
+                    $reason = $error->getMessage();
+                }
+
+                self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+                $manager->pollSignals();
+                self::assertFalse($manager->exitRequested());
+                self::assertSame([], $manager->actions);
+                self::assertSame(["Worker #1 refused environment reload: {$reason}"], $manager->errors);
+                self::assertSame(20, Hilos::$env[$key]->int());
+                self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+
+                file_put_contents($envFile, "{$key->name}=40\n");
+                self::assertTrue(posix_kill(posix_getpid(), SIGHUP));
+                $manager->pollSignals();
+                self::assertTrue($manager->exitRequested());
+                self::assertSame(['restart'], $manager->actions);
+                self::assertSame(40, Hilos::$env[$key]->int());
+                self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+            });
+        } finally {
+            putenv($original === false ? $key->name : $key->name . '=' . $original);
+            unlink($envFile);
+        }
     }
 
     /**
@@ -343,6 +394,10 @@ final class WorkerProcessSignalManager extends WorkerManager
 {
     /** @var list<string> Lifecycle actions outside event callbacks */
     public array $actions = [];
+
+    /** @var list<string> Errors the lifecycle asked the worker to log */
+    public array $errors = [];
+
     public bool $lifecycleInsideLoop = false;
     public bool $connectAttempted = false;
     public bool $cleanedUp = false;
@@ -451,6 +506,12 @@ final class WorkerProcessSignalManager extends WorkerManager
     protected function onRestartSignal(): void
     {
         $this->recordAction('restart');
+    }
+
+    /** @param string $message Error reported by the running manager */
+    protected function logError(string $message): void
+    {
+        $this->errors[] = $message;
     }
 
     /**

@@ -9,6 +9,7 @@ use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\EnvCatalogConstants;
 use Hilos\Environment\EnvCatalogStub;
 use Hilos\Environment\Exception\EnvInvalidValueException;
+use Hilos\Environment\NodeMemoryCeilings;
 use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use PHPUnit\Framework\Attributes\DataProvider;
@@ -132,22 +133,23 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
     {
         putenv(EnvConstants::CLUSTER_ENABLED->name . '=false');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        $ceilings = NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
-        $this->assertSame(1073741824, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
-        $this->assertSame(8388608, Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int());
-        $this->assertSame(1000, Hilos::$env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int());
+        $this->assertSame(1073741824, $ceilings->jsonFrameMaxBytes);
+        $this->assertSame(8388608, $ceilings->webSocketWriteBufferMaxBytes);
+        $this->assertSame(1000, $ceilings->agentSignalHoldMaxPerAgent);
+        $this->assertNull($ceilings->cluster);
     }
 
     public function testDefaultsPassInCluster(): void
     {
         putenv(EnvConstants::CLUSTER_ENABLED->name . '=true');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        $clusterCeilings = NodeMemoryCeilingsStartupGuard::read(Hilos::$env)->requireCluster();
 
-        $this->assertSame(8388608, Hilos::$env[EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES]->int());
-        $this->assertSame(67108864, Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int());
-        $this->assertSame(67108864, Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int());
+        $this->assertSame(8388608, $clusterCeilings->linkWriteBufferMaxBytes);
+        $this->assertSame(67108864, $clusterCeilings->sessionResendWindowBytes);
+        $this->assertSame(67108864, $clusterCeilings->sessionAfterHoldMaxBytes);
     }
 
     public function testEmptyValuesFallBackToDefaultsAndPass(): void
@@ -160,7 +162,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name . '=');
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(1073741824, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
     }
@@ -172,7 +174,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES->name . '=1');
         putenv(EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT->name . '=1');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(4194304, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
         $this->assertSame(1, Hilos::$env[EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES]->int());
@@ -189,7 +191,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=67108864');
         putenv(EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name . '=71303168');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(71303168, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
         $this->assertSame(67108864, Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int());
@@ -202,7 +204,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=134217728');
         putenv(EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES->name . '=142606336');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(134217728, Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int());
         $this->assertSame(142606336, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
@@ -226,7 +228,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
 
         $this->expectException(EnvInvalidValueException::class);
         $this->expectExceptionMessage($expectedMessage);
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
     }
 
     public function testSumRatioRefusesNearMaxIntWithoutOverflow(): void
@@ -243,7 +245,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
             "Environment variables 'SOCKET_JSON_FRAME_MAX_BYTES' >= 'CLUSTER_SESSION_RESEND_WINDOW_BYTES' + 'CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES'"
             . " must hold; got {$maxInt}, {$maxInt} and 4194304",
         );
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
     }
 
     public function testSumRatioPassesAtMaxIntBoundary(): void
@@ -256,7 +258,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=' . $resendWindow);
         putenv(EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES->name . '=4194304');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame($maxInt, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
     }
@@ -273,7 +275,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
             "Environment variables 'SOCKET_JSON_FRAME_MAX_BYTES' >= 'CLUSTER_SESSION_RESEND_WINDOW_BYTES' + 'CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES'"
             . ' must hold; got 33554432, 67108864 and 1048576',
         ]));
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
     }
 
     public function testAllFiveViolationsAreReportedInOneRefusal(): void
@@ -294,7 +296,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
             "Environment variables 'CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES' >= 'CLUSTER_SESSION_RESEND_WINDOW_BYTES'"
             . ' must hold; got 1048576 and 33554432',
         ]));
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
     }
 
     public function testSingleNodeStartsWithInconsistentClusterCeilings(): void
@@ -305,7 +307,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name . '=1');
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=1');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(4194304, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
     }
@@ -317,7 +319,7 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         putenv(EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES->name . '=abc');
         putenv(EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES->name . '=-5');
 
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
 
         $this->assertSame(1073741824, Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int());
     }
@@ -335,7 +337,59 @@ final class NodeMemoryCeilingsStartupGuardTest extends TestCase
         $this->expectExceptionMessage(
             "Environment variable '{$key->name}' value must be an integer greater than or equal to 1",
         );
-        NodeMemoryCeilingsStartupGuard::assertConsistent();
+        NodeMemoryCeilingsStartupGuard::read(Hilos::$env);
+    }
+
+    public function testStartupCeilingsSurviveBothReloadsAndClearingFileCaches(): void
+    {
+        $envFile = tempnam(sys_get_temp_dir(), 'hilos-memory-ceilings-');
+        self::assertIsString($envFile);
+        $key = EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT;
+
+        try {
+            file_put_contents($envFile, "{$key->name}=20\n");
+            Hilos::$env->load($envFile);
+            Hilos::$env->prepareNodeMemoryCeilings();
+            $startup = Hilos::$env->nodeMemoryCeilings();
+            self::assertSame(20, $startup->agentSignalHoldMaxPerAgent);
+
+            file_put_contents($envFile, "{$key->name}=30\n");
+            Hilos::$env->reload();
+            self::assertSame(30, Hilos::$env[$key]->int());
+            self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+
+            file_put_contents($envFile, "{$key->name}=40\n");
+            $candidate = Hilos::$env->reloadChecking(
+                static function (EnvAccessor $env, NodeMemoryCeilings $ceilings) use ($key): NodeMemoryCeilings {
+                    self::assertSame(30, Hilos::$env[$key]->int());
+                    self::assertSame(40, $env[$key]->int());
+                    return $ceilings;
+                },
+            );
+            self::assertSame(40, $candidate->agentSignalHoldMaxPerAgent);
+            self::assertSame(40, Hilos::$env[$key]->int());
+            self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+
+            Hilos::$env->clearCache();
+            Hilos::$env->prepareNodeMemoryCeilings();
+            self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+        } finally {
+            unlink($envFile);
+        }
+    }
+
+    public function testIndependentStartupUsesItsOwnEffectiveCeilings(): void
+    {
+        $key = EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT;
+        putenv("{$key->name}=20");
+        Hilos::$env->prepareNodeMemoryCeilings();
+
+        putenv("{$key->name}=30");
+        $other = new EnvAccessor();
+        $other->prepareNodeMemoryCeilings();
+
+        self::assertSame(20, Hilos::$env->nodeMemoryCeilings()->agentSignalHoldMaxPerAgent);
+        self::assertSame(30, $other->nodeMemoryCeilings()->agentSignalHoldMaxPerAgent);
     }
 
     protected function setUp(): void

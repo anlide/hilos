@@ -8,6 +8,7 @@ use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Cluster\Placement\NodeCapacities;
 use Hilos\Cluster\Peer\PeerAddress;
 use Hilos\Constants\EnvConstants;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 
@@ -46,18 +47,20 @@ final class NodeIdentity
      * Called only when cluster mode is enabled, so a missing id or role is a
      * configuration error rather than a single-node default.
      *
+     * @param ?EnvAccessor $env Candidate configuration, or null to read the live environment
      * @return self Resolved node identity
      * @throws ClusterConfigurationException When id or role is missing, the role is invalid, or the name violates its rules
      * @throws EnvException When a node config env value cannot be read
      */
-    public static function fromEnv(): self
+    public static function fromEnv(?EnvAccessor $env = null): self
     {
-        $nodeId = trim(Hilos::$env[EnvConstants::CLUSTER_NODE_ID]->string());
+        $env ??= Hilos::$env;
+        $nodeId = trim($env[EnvConstants::CLUSTER_NODE_ID]->string());
         if ($nodeId === '') {
             throw ClusterConfigurationException::missingField(EnvConstants::CLUSTER_NODE_ID->name);
         }
 
-        $roleValue = trim(Hilos::$env[EnvConstants::CLUSTER_NODE_ROLE]->string());
+        $roleValue = trim($env[EnvConstants::CLUSTER_NODE_ROLE]->string());
         if ($roleValue === '') {
             throw ClusterConfigurationException::missingField(EnvConstants::CLUSTER_NODE_ROLE->name);
         }
@@ -69,10 +72,10 @@ final class NodeIdentity
 
         return new self(
             $nodeId,
-            NodeName::fromEnv(),
+            NodeName::fromEnv($env),
             $role,
-            self::parseCapabilities(Hilos::$env[EnvConstants::CLUSTER_NODE_CAPABILITIES]->string()),
-            self::resolveAdvertiseAddress(),
+            self::parseCapabilities($env[EnvConstants::CLUSTER_NODE_CAPABILITIES]->string()),
+            self::resolveAdvertiseAddress($env),
         );
     }
 
@@ -83,18 +86,19 @@ final class NodeIdentity
      * malformed, falls back to the peer bind host:port (which is only reachable
      * when the bind host is a concrete address, not a wildcard).
      *
+     * @param EnvAccessor $env Configuration being checked
      * @return ?PeerAddress Advertised address, or null when none can be resolved
      * @throws EnvException When a peer address env value cannot be read
      */
-    private static function resolveAdvertiseAddress(): ?PeerAddress
+    private static function resolveAdvertiseAddress(EnvAccessor $env): ?PeerAddress
     {
-        $advertised = PeerAddress::fromString(Hilos::$env[EnvConstants::CLUSTER_PEER_ADVERTISE]->string());
+        $advertised = PeerAddress::fromString($env[EnvConstants::CLUSTER_PEER_ADVERTISE]->string());
         if ($advertised !== null) {
             return $advertised;
         }
 
-        $host = trim(Hilos::$env[EnvConstants::CLUSTER_PEER_HOST]->string());
-        $port = Hilos::$env[EnvConstants::CLUSTER_PEER_PORT]->int();
+        $host = trim($env[EnvConstants::CLUSTER_PEER_HOST]->string());
+        $port = $env[EnvConstants::CLUSTER_PEER_PORT]->int();
 
         return $host !== '' && $port > 0 ? new PeerAddress($host, $port) : null;
     }

@@ -6,6 +6,7 @@ namespace Hilos\Cluster;
 
 use Hilos\Cluster\Exception\ClusterConfigurationException;
 use Hilos\Constants\EnvConstants;
+use Hilos\Environment\EnvAccessor;
 use Hilos\Environment\Exception\EnvException;
 use Hilos\Hilos;
 
@@ -15,13 +16,14 @@ final class NodeName
     public const int MAX_LENGTH = 64;
 
     /**
+     * @param ?EnvAccessor $env Candidate configuration, or null to read the live environment
      * @return string Trimmed name of this node
      * @throws EnvException When the required node name cannot be read
      * @throws ClusterConfigurationException When the name is too long or contains controls or line/paragraph separators
      */
-    public static function fromEnv(): string
+    public static function fromEnv(?EnvAccessor $env = null): string
     {
-        $name = trim(Hilos::$env[EnvConstants::CLUSTER_NODE_NAME]->string());
+        $name = trim(($env ?? Hilos::$env)[EnvConstants::CLUSTER_NODE_NAME]->string());
         if (mb_strlen($name) > self::MAX_LENGTH || preg_match('/[\p{Cc}\p{Zl}\p{Zp}]/u', $name) === 1) {
             throw ClusterConfigurationException::invalidName();
         }

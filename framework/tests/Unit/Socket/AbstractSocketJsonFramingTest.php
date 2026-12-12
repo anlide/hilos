@@ -289,6 +289,40 @@ JSON;
         }
     }
 
+    public function testFirstFrameOnNewSocketUsesTheStartupByteCeilingAfterReload(): void
+    {
+        $previousEnv = Hilos::$env;
+        $envFile = tempnam(sys_get_temp_dir(), 'hilos-json-ceiling-');
+        self::assertIsString($envFile);
+        $key = EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES;
+        $cluster = EnvConstants::CLUSTER_ENABLED;
+        $newLimit = SocketConstants::MAX_AGENT_SIGNAL_BYTES;
+        $startupLimit = $newLimit + 1;
+
+        try {
+            file_put_contents($envFile, "{$key->name}={$startupLimit}\n{$cluster->name}=false\n");
+            Hilos::$env = new EnvAccessor();
+            Hilos::$env->load($envFile);
+            Hilos::$env->prepareNodeMemoryCeilings();
+
+            file_put_contents($envFile, "{$key->name}={$newLimit}\n{$cluster->name}=false\n");
+            Hilos::$env->reload();
+            self::assertSame($newLimit, Hilos::$env[$key]->int());
+
+            $socket = new AbstractSocketJsonFramingTestProbe();
+            $padding = $startupLimit - strlen('{"a":""}' . "\n");
+            $payload = '{"a":"' . str_repeat('a', $padding) . '"}';
+            $buffer = $payload . "\n";
+
+            self::assertSame($payload, $socket->extract($buffer));
+            self::assertSame('', $buffer);
+            self::assertFalse($socket->markedForClose);
+        } finally {
+            Hilos::$env = $previousEnv;
+            unlink($envFile);
+        }
+    }
+
     /**
      * @return iterable<string, array{string, string}> Object and array delimiters
      */

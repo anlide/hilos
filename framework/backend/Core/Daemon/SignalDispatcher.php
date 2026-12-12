@@ -63,7 +63,6 @@ use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Environment\Exception\EnvException;
-use Hilos\Environment\NodeMemoryCeilingsStartupGuard;
 use Hilos\Hilos;
 use Hilos\Runtime\Row\RtRowArena;
 use Hilos\Runtime\View\Context\RtContext;
@@ -3904,11 +3903,8 @@ class SignalDispatcher
     }
 
     /**
-     * Reads the per-agent hold ceiling once on dispatcher creation.
-     *
-     * Daemon startup validates this key in {@see NodeMemoryCeilingsStartupGuard};
-     * catching here preserves constructor and lifecycle sink contracts if a dispatcher
-     * is created outside daemon startup with an unreadable env value.
+     * Uses the startup ceiling in the daemon. A standalone dispatcher keeps the catalog read
+     * and can still be constructed if the accessor is absent or the value is unreadable.
      *
      * @return int Maximum held obligations per addressed agent
      */
@@ -3919,7 +3915,8 @@ class SignalDispatcher
             return AgentSignalHolds::MAX_HELD_PER_AGENT;
         }
         try {
-            return $env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
+            return $env->nodeMemoryCeilings()?->agentSignalHoldMaxPerAgent
+                ?? $env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
         } catch (EnvException $failure) {
             Logger::error('Agent signal hold ceiling is unreadable; using default', ['error' => $failure->getMessage()]);
 

@@ -632,8 +632,11 @@ final class PeerServer extends AbstractTlsServer implements
     ) {
         parent::__construct($host, $port, $tls->certificateFile, $tls->trustFile);
 
-        $this->sessionResendWindowBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
-        $this->sessionAfterHoldLimitBytes = Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
+        $clusterCeilings = Hilos::$env->nodeMemoryCeilings()?->requireCluster();
+        $this->sessionResendWindowBytes = $clusterCeilings?->sessionResendWindowBytes
+            ?? Hilos::$env[EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES]->int();
+        $this->sessionAfterHoldLimitBytes = $clusterCeilings?->sessionAfterHoldMaxBytes
+            ?? Hilos::$env[EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES]->int();
         $this->localIdentity = $localIdentity;
         $this->localStart = RandomHelper::hex(self::START_BYTES);
         $server = WeakReference::create($this);

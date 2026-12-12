@@ -577,7 +577,8 @@ abstract class WorkerServer extends AbstractServer implements
         $this->minRegular = Hilos::$env[EnvConstants::WORKER_MIN_REGULAR]->int();
         $this->minMonopolistic = Hilos::$env[EnvConstants::WORKER_MIN_MONOPOLISTIC]->int();
         $this->maxRegular = Hilos::$env[EnvConstants::WORKER_MAX_REGULAR]->int();
-        $this->maxHeldSignalsPerAgent = Hilos::$env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
+        $this->maxHeldSignalsPerAgent = Hilos::$env->nodeMemoryCeilings()?->agentSignalHoldMaxPerAgent
+            ?? Hilos::$env[EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT]->int();
 
         // Ensure log directory exists at startup to avoid repeated is_dir() checks
         $this->ensureLogDirectory();

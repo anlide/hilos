@@ -49,6 +49,7 @@ use Hilos\Cluster\Peer\PeerProtocol;
 use Hilos\Cluster\Peer\PeerCleanup;
 use Hilos\Cluster\Peer\PeerFrameDelivery;
 use Hilos\Cluster\Peer\PeerLink;
+use Hilos\Cluster\Peer\PeerServer;
 use Hilos\Cluster\Peer\PeerWriteLane;
 use Hilos\Cluster\Peer\PeerSendAdmission;
 use Hilos\Cluster\Peer\Request\PeerRequestOutcome;
@@ -85,6 +86,7 @@ use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
 use Hilos\Runtime\Stream\RtSyncStreamSettle;
+use Hilos\Socket\Client\AbstractClient;
 use Hilos\Socket\Client\WorkerClient;
 use Hilos\Socket\DeliveryOutcome;
 use Hilos\Utils\Logger;
@@ -2560,6 +2562,49 @@ final class PeerSessionResumeTest extends TestCase
             self::assertTrue($writer->shouldClose());
         } finally {
             Hilos::$env = $previousEnv;
+        }
+    }
+
+    public function testNewPeerConnectionAndSessionKeepTheStartupCeilingsAfterReload(): void
+    {
+        $previousEnv = Hilos::$env;
+        $envFile = tempnam(sys_get_temp_dir(), 'hilos-peer-ceilings-');
+        self::assertIsString($envFile);
+        $enabled = EnvConstants::CLUSTER_ENABLED;
+        $writeBuffer = EnvConstants::CLUSTER_LINK_WRITE_BUFFER_MAX_BYTES;
+        $resendWindow = EnvConstants::CLUSTER_SESSION_RESEND_WINDOW_BYTES;
+        $afterHold = EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES;
+        $network = new ScriptedPeerNetwork(self::WINDOW_PART_BYTES);
+
+        try {
+            file_put_contents($envFile, "{$enabled->name}=true\n{$writeBuffer->name}=4194304\n"
+                . "{$resendWindow->name}=67108864\n{$afterHold->name}=75497472\n");
+            Hilos::$env = new EnvAccessor();
+            Hilos::$env->load($envFile);
+            Hilos::$env->prepareNodeMemoryCeilings();
+
+            file_put_contents($envFile, "{$enabled->name}=true\n{$writeBuffer->name}=8388608\n"
+                . "{$resendWindow->name}=134217728\n{$afterHold->name}=150994944\n");
+            Hilos::$env->reload();
+            self::assertSame(8388608, Hilos::$env[$writeBuffer]->int());
+            self::assertSame(134217728, Hilos::$env[$resendWindow]->int());
+            self::assertSame(150994944, Hilos::$env[$afterHold]->int());
+
+            $network->addNode('a');
+            $network->addNode('b');
+            $network->link('a', 'b');
+            $network->run();
+            $server = $network->server('a');
+            $held = $server->workingFreezeSession('b');
+            self::assertNotNull($held);
+
+            self::assertSame(4194304, new ReflectionProperty(AbstractClient::class, 'maxWriteBufferBytes')->getValue($held->link()));
+            self::assertSame(67108864, $held->session->resendWindowBytes());
+            self::assertSame(75497472, new ReflectionProperty(PeerServer::class, 'sessionAfterHoldLimitBytes')->getValue($server));
+        } finally {
+            $network->close();
+            Hilos::$env = $previousEnv;
+            unlink($envFile);
         }
     }
 }

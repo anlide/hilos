@@ -295,9 +295,10 @@ class CommandClient extends AbstractClient implements CommandClientInterface
                 // Rare operator action: re-read config and re-announce on the master.
                 // A bad config or disabled cluster must reply an error, not throw here.
                 try {
-                    $changed = Hilos::$cluster?->reload() ?? false;
+                    $result = Hilos::$cluster?->reloadWithResult();
                     $payload = Hilos::$cluster?->snapshot() ?? [];
-                    $payload[ClusterCommandConstants::FIELD_CHANGED] = $changed;
+                    $payload[ClusterCommandConstants::FIELD_CHANGED] = $result?->changed ?? false;
+                    $payload[ClusterCommandConstants::FIELD_RESTART_REQUIRED_KEYS] = $result?->restartRequiredKeys ?? [];
                     $reply = CommandReplyDTO::ok($request->correlationId, $payload);
                 } catch (HilosException $e) {
                     $reply = CommandReplyDTO::error($request->correlationId, $e->getMessage());

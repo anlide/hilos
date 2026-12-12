@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Core\CLI\Commands;
 
 use Hilos\Cluster\ClusterCommandConstants;
 use Hilos\Constants\CliCommands;
+use Hilos\Constants\EnvConstants;
 use Hilos\Constants\ExitCode;
 use Hilos\Core\CLI\Commands\ClusterNodesCommand;
 use Hilos\Core\CLI\Commands\ClusterReloadCommand;
@@ -79,6 +80,36 @@ final class ClusterCommandsTest extends TestCase
         );
         self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
         self::assertSame([[$wireName, [], null]], $command->calls);
+    }
+
+    /** @return iterable<string, array{list<string>, string}> Restart keys and their additional output */
+    public static function reloadRestartHints(): iterable
+    {
+        yield 'changed ceilings' => [
+            [EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES->name, EnvConstants::AGENT_SIGNAL_HOLD_MAX_PER_AGENT->name],
+            "Takes effect after restart: WEBSOCKET_WRITE_BUFFER_MAX_BYTES, AGENT_SIGNAL_HOLD_MAX_PER_AGENT\n",
+        ];
+        yield 'matching ceilings' => [[], ''];
+    }
+
+    /**
+     * @param list<string> $keys Keys that take effect after restart
+     * @param string $hint Additional line printed when any key requires a restart
+     */
+    #[DataProvider('reloadRestartHints')]
+    public function testReloadPrintsTheRestartHintOnlyForChangedCeilings(array $keys, string $hint): void
+    {
+        $command = new ClusterReloadCommandDouble(CommandChannelResult::replied(
+            CommandReplyDTO::ok('cluster-command', [
+                ClusterCommandConstants::FIELD_CHANGED => false,
+                ClusterCommandConstants::FIELD_NODES => [],
+                ClusterCommandConstants::FIELD_RESTART_REQUIRED_KEYS => $keys,
+            ]),
+            '127.0.0.1:8094',
+        ));
+
+        $this->expectOutputString("Cluster config reloaded; local node unchanged.\nCluster nodes (0):\n" . $hint);
+        self::assertSame(ExitCode::SUCCESS, $command->execute([], []));
     }
 }
 

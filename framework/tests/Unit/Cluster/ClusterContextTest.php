@@ -41,6 +41,8 @@ use Hilos\Cluster\StandaloneLeadership;
 use Hilos\Constants\EnvConstants;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Environment\EnvAccessor;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Environment\Exception\MissingEnvironmentVariableException;
 use Hilos\Hilos;
 use Hilos\Runtime\State\Item\AdminViewModeRuntime as StateAdminViewModeRuntime;
@@ -75,6 +77,10 @@ final class ClusterContextTest extends TestCase
             EnvConstants::CLUSTER_NODE_NAME,
             EnvConstants::CLUSTER_NODE_ROLE,
             EnvConstants::CLUSTER_NODE_CAPABILITIES,
+            EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS,
+            EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES,
+            EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES,
+            EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES,
         ] as $key) {
             $this->previousClusterEnv[$key->name] = getenv($key->name);
         }
@@ -170,6 +176,201 @@ final class ClusterContextTest extends TestCase
         $this->assertSame(2, $context->registry()->version());
         $this->assertFalse($context->reload());
         $this->assertSame(2, $context->registry()->version());
+    }
+
+    /** @return iterable<string, array{EnvConstants, string}> Operator mistakes in ceiling settings */
+    public static function invalidReloadCeilings(): iterable
+    {
+        yield 'non-numeric browser write ceiling' => [EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES, 'twenty'];
+        yield 'JSON ceiling below the startup ratio' => [EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES, '1'];
+    }
+
+    /**
+     * @param EnvConstants $key Ceiling edited on disk
+     * @param string $value Invalid value in the candidate environment
+     */
+    #[DataProvider('invalidReloadCeilings')]
+    public function testInvalidCeilingRefusesTheWholeClusterReload(EnvConstants $key, string $value): void
+    {
+        $this->withReloadFiles(function (string $envPath, string $examplePath, string $nodeConfig) use ($key, $value): void {
+            $context = new ClusterContext();
+            $identity = $context->identity();
+            $registry = $context->registry();
+            $nodes = $registry->snapshot();
+            $version = $registry->version();
+            $ceilings = Hilos::$env->nodeMemoryCeilings();
+            $announcer = $this->createMock(LocalNodeAnnouncer::class);
+            $announcer->expects($this->never())->method('announceLocalNode');
+            $context->registerLocalAnnouncer($announcer);
+            $observer = $this->createMock(MembershipObserver::class);
+            $observer->expects($this->never())->method('onNodeJoined');
+            $context->registerMembershipObserver($observer);
+
+            $name = EnvConstants::CLUSTER_NODE_NAME;
+            $capabilities = EnvConstants::CLUSTER_NODE_CAPABILITIES;
+            $timeout = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS;
+            file_put_contents($envPath, $nodeConfig . "{$name->name}=Renamed node\n{$timeout->name}=3000\n{$key->name}={$value}\n");
+            file_put_contents($examplePath, "{$capabilities->name}=changed\n");
+
+            try {
+                $context->reload();
+                self::fail('An invalid memory ceiling must refuse the reload');
+            } catch (EnvInvalidValueException $error) {
+                self::assertStringContainsString($key->name, $error->getMessage());
+            }
+
+            self::assertSame('Original name', Hilos::$env[$name]->string());
+            self::assertSame('original', Hilos::$env[$capabilities]->string());
+            self::assertSame(2_000, Hilos::$env[$timeout]->int());
+            self::assertSame($ceilings, Hilos::$env->nodeMemoryCeilings());
+            self::assertSame($identity, $context->identity());
+            self::assertSame($registry, $context->registry());
+            self::assertSame($nodes, $registry->snapshot());
+            self::assertSame($version, $registry->version());
+        });
+    }
+
+    /** @return iterable<string, array{bool, bool}> Reload entry point and misplaced file */
+    public static function misplacedReloadFiles(): iterable
+    {
+        yield 'cluster reload, active env' => [true, false];
+        yield 'cluster reload, example env' => [true, true];
+        yield 'manager reload, active env' => [false, false];
+        yield 'manager reload, example env' => [false, true];
+    }
+
+    /**
+     * @param bool $clusterReload Whether to use the cluster command's entry point
+     * @param bool $misplacedExample Whether the example path holds the directory
+     */
+    #[DataProvider('misplacedReloadFiles')]
+    public function testReloadRefusesADirectoryInPlaceOfAnEnvironmentFile(bool $clusterReload, bool $misplacedExample): void
+    {
+        $this->withReloadFiles(function (string $envPath, string $examplePath, string $nodeConfig) use ($clusterReload, $misplacedExample): void {
+            $context = new ClusterContext();
+            $identity = $context->identity();
+            $registry = $context->registry();
+            $version = $registry->version();
+            $ceilings = Hilos::$env->nodeMemoryCeilings();
+            $announcer = $this->createMock(LocalNodeAnnouncer::class);
+            $announcer->expects($this->never())->method('announceLocalNode');
+            $context->registerLocalAnnouncer($announcer);
+
+            $name = EnvConstants::CLUSTER_NODE_NAME;
+            $capabilities = EnvConstants::CLUSTER_NODE_CAPABILITIES;
+            $timeout = EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS;
+            $ceiling = EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+            $misplacedPath = $misplacedExample ? $examplePath : $envPath;
+            $readablePath = $misplacedExample ? $envPath : $examplePath;
+            file_put_contents(
+                $readablePath,
+                $nodeConfig . "{$name->name}=Renamed node\n{$capabilities->name}=changed\n{$timeout->name}=3000\n{$ceiling->name}=40\n",
+            );
+            $backupPath = $misplacedPath . '.original';
+            rename($misplacedPath, $backupPath);
+
+            try {
+                mkdir($misplacedPath);
+                try {
+                    if ($clusterReload) {
+                        $context->reload();
+                    } else {
+                        Hilos::$env->reload();
+                    }
+                    self::fail('A directory in place of an env file must refuse the reload');
+                } catch (EnvException $error) {
+                    self::assertStringContainsString('Cannot', $error->getMessage());
+                    self::assertStringContainsString($misplacedPath, $error->getMessage());
+                    self::assertStringNotContainsString('Renamed node', $error->getMessage());
+                }
+
+                self::assertSame('Original name', Hilos::$env[$name]->string());
+                self::assertSame('original', Hilos::$env[$capabilities]->string());
+                self::assertSame(2_000, Hilos::$env[$timeout]->int());
+                self::assertSame(20, Hilos::$env[$ceiling]->int());
+                self::assertSame($ceilings, Hilos::$env->nodeMemoryCeilings());
+                self::assertSame($identity, $context->identity());
+                self::assertSame($registry, $context->registry());
+                self::assertSame($version, $registry->version());
+            } finally {
+                if (is_dir($misplacedPath)) {
+                    rmdir($misplacedPath);
+                }
+                rename($backupPath, $misplacedPath);
+            }
+        });
+    }
+
+    public function testRepeatedClusterReloadReportsTheSameCeilingsAgainstStartup(): void
+    {
+        $this->withReloadFiles(function (string $envPath, string $examplePath, string $nodeConfig): void {
+            $context = new ClusterContext();
+            $context->registry();
+            $startup = Hilos::$env->nodeMemoryCeilings();
+            $browserLimit = EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+            $afterHoldLimit = EnvConstants::CLUSTER_SESSION_AFTER_HOLD_MAX_BYTES;
+            $afterHold = $startup->requireCluster()->sessionAfterHoldMaxBytes + 1;
+            file_put_contents($envPath, $nodeConfig . "CLUSTER_NODE_NAME=Renamed node\nHTTP_REQUEST_HEAD_TIMEOUT_MS=3000\n"
+                . "{$afterHoldLimit->name}={$afterHold}\n{$browserLimit->name}=40\n");
+
+            $first = $context->reloadWithResult();
+            $second = $context->reloadWithResult();
+
+            self::assertTrue($first->changed);
+            self::assertFalse($second->changed);
+            self::assertSame([$browserLimit->name, $afterHoldLimit->name], $first->restartRequiredKeys);
+            self::assertSame($first->restartRequiredKeys, $second->restartRequiredKeys);
+            self::assertSame('Renamed node', $context->identity()->name);
+            self::assertSame(3_000, Hilos::$env[EnvConstants::HTTP_REQUEST_HEAD_TIMEOUT_MS]->int());
+            self::assertSame(40, Hilos::$env[$browserLimit]->int());
+            self::assertSame($startup, Hilos::$env->nodeMemoryCeilings());
+        });
+    }
+
+    public function testClusterReloadDropsTheRestartHintOnReturnToTheEffectiveStartupNumber(): void
+    {
+        $this->withReloadFiles(function (string $envPath, string $examplePath, string $nodeConfig): void {
+            $context = new ClusterContext();
+            $context->registry();
+            $key = EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+
+            file_put_contents($examplePath, "CLUSTER_NODE_CAPABILITIES=original\n{$key->name}=40\n");
+            $changedCeiling = $context->reloadWithResult();
+            self::assertFalse($changedCeiling->changed);
+            self::assertSame([$key->name], $changedCeiling->restartRequiredKeys);
+
+            file_put_contents($examplePath, "CLUSTER_NODE_CAPABILITIES=original\n{$key->name}=020\n");
+            $restoredCeiling = $context->reloadWithResult();
+            self::assertFalse($restoredCeiling->changed);
+            self::assertSame([], $restoredCeiling->restartRequiredKeys);
+            self::assertSame(20, Hilos::$env[$key]->int());
+        });
+    }
+
+    /** @param callable(string, string, string): void $check Receives the paths and the fixed node settings */
+    private function withReloadFiles(callable $check): void
+    {
+        $root = sys_get_temp_dir() . '/hilos-cluster-reload-' . uniqid();
+        mkdir($root);
+        $envPath = $root . '/.env';
+        $examplePath = $root . '/.env.example';
+
+        try {
+            foreach (array_keys($this->previousClusterEnv) as $key) {
+                putenv($key);
+            }
+            $nodeConfig = "CLUSTER_ENABLED=true\nCLUSTER_NODE_ID=node-a\nCLUSTER_NODE_ROLE=master\n";
+            file_put_contents($envPath, $nodeConfig . "CLUSTER_NODE_NAME=Original name\nHTTP_REQUEST_HEAD_TIMEOUT_MS=2000\n");
+            file_put_contents($examplePath, "CLUSTER_NODE_CAPABILITIES=original\nWEBSOCKET_WRITE_BUFFER_MAX_BYTES=20\n");
+            Hilos::$env->init($root);
+            Hilos::$env->prepareHttpRequestHeadTimeout();
+            Hilos::$env->prepareNodeMemoryCeilings();
+            $check($envPath, $examplePath, $nodeConfig);
+        } finally {
+            unlink($envPath);
+            unlink($examplePath);
+            rmdir($root);
+        }
     }
 
     /** @return iterable<string, array{?string}> Invalid reload names */

@@ -1880,7 +1880,8 @@ abstract class Hilos implements TruthSourceOwner
     /**
      * Reloads the active environment accessor from its current env path.
      *
-     * @throws EnvException When the new request head timeout cannot be read
+     * @throws EnvException When a required environment value cannot be read
+     * @throws EnvInvalidValueException When the candidate violates a ceiling bound or startup ratio
      */
     public static function reloadEnv(): void
     {

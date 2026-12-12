@@ -373,7 +373,8 @@ abstract class AbstractSocket
      */
     protected function jsonFrameMaxBytes(): int
     {
-        return $this->jsonFrameMaxBytes ??= Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
+        return $this->jsonFrameMaxBytes ??= Hilos::$env->nodeMemoryCeilings()?->jsonFrameMaxBytes
+            ?? Hilos::$env[EnvConstants::SOCKET_JSON_FRAME_MAX_BYTES]->int();
     }
 
     /**

@@ -386,6 +386,34 @@ final class WebSocketClientInboundLimitTest extends TestCase
         }
     }
 
+    public function testNewBrowserConnectionKeepsTheStartupWriteBufferAfterReload(): void
+    {
+        $previousEnv = Hilos::$env;
+        $envFile = tempnam(sys_get_temp_dir(), 'hilos-ws-ceiling-');
+        self::assertIsString($envFile);
+        $key = EnvConstants::WEBSOCKET_WRITE_BUFFER_MAX_BYTES;
+
+        try {
+            file_put_contents($envFile, "{$key->name}=20\n");
+            Hilos::$env = new EnvAccessor();
+            Hilos::$env->load($envFile);
+            Hilos::$env->prepareNodeMemoryCeilings();
+
+            file_put_contents($envFile, "{$key->name}=40\n");
+            Hilos::$env->reload();
+            self::assertSame(40, Hilos::$env[$key]->int());
+
+            $client = new InboundLimitTestClient(new stdClass(), $this->createStub(SocketTransportInterface::class));
+            $client->establish();
+            $client->sendFrameBinary(str_repeat('a', 19));
+            self::assertTrue($client->shouldClose());
+            self::assertFalse($client->hasPendingWrite());
+        } finally {
+            Hilos::$env = $previousEnv;
+            unlink($envFile);
+        }
+    }
+
     public function testCloseFollowsCappedOutputWithARetainedPrefix(): void
     {
         $client = $this->client();

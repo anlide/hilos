@@ -10,6 +10,8 @@ use Hilos\Core\Bootstrap\EntrypointPrelude;
 use Hilos\Core\Feature\HilosFeature;
 use Hilos\Core\Daemon\Exception\InvalidWorkerIdException;
 use Hilos\Database\ChangeLog\CustomTriggerWriteColumnSource;
+use Hilos\Environment\Exception\EnvException;
+use Hilos\Environment\Exception\EnvInvalidValueException;
 use Hilos\Hilos;
 use Hilos\Log\LogWriteLevelApplier;
 use Hilos\Utils\Helpers\ArgumentHelper;
@@ -66,7 +68,7 @@ final class WorkerApplication
             ArgumentHelper::getWorkerLaunch($argv);
             CustomTriggerWriteColumnSource::verifyAndPublish();
 
-            $workerManager = new $workerClass($workerIndex, $argv);
+            $workerManager = self::createManager($workerClass, $workerIndex, $argv);
             $workerManager->run();
         } catch (InvalidWorkerIdException $e) {
             Logger::error('Worker bootstrap failed: ' . $e->getMessage(), [
@@ -85,5 +87,24 @@ final class WorkerApplication
         }
 
         exit(ExitCode::SUCCESS);
+    }
+
+    /**
+     * Checks the worker's loaded environment before construction can initialize worker-local services.
+     *
+     * @internal
+     * @param class-string<WorkerManager> $workerClass Project worker manager class
+     * @param int $workerIndex Worker index assigned by the daemon
+     * @param list<string> $argv Validated worker launch arguments
+     * @return WorkerManager Manager ready to enter its run loop
+     * @throws EnvException When a required environment value cannot be read
+     * @throws EnvInvalidValueException When a ceiling violates its catalog bound or a startup ratio
+     * @throws InvalidWorkerIdException When supplied arguments omit a valid launch number
+     */
+    public static function createManager(string $workerClass, int $workerIndex, array $argv): WorkerManager
+    {
+        Hilos::$env->prepareNodeMemoryCeilings();
+
+        return new $workerClass($workerIndex, $argv);
     }
 }

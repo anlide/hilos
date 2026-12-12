@@ -7,9 +7,8 @@ namespace Hilos\Cluster;
 /**
  * Wire keys for the cluster command-channel payloads.
  *
- * These name the fields of the `cluster:nodes` reply payload, and of the richer
- * `test:cluster:inspect` reply (HIL-325), so the CLI client and the daemon agree
- * on the shape without magic strings.
+ * The CLI client and the daemon share these keys for the `cluster:nodes`,
+ * `cluster:reload` and `test:cluster:inspect` replies.
  */
 final class ClusterCommandConstants
 {
@@ -18,6 +17,9 @@ final class ClusterCommandConstants
 
     /** @var string Reply key: whether a cluster:reload changed the local node record */
     public const string FIELD_CHANGED = 'changed';
+
+    /** @var string Reload reply key: names of memory ceilings requiring a restart */
+    public const string FIELD_RESTART_REQUIRED_KEYS = 'restartRequiredKeys';
 
     /** @var string Reply key: list of node rows the daemon knows about */
     public const string FIELD_NODES = 'nodes';
