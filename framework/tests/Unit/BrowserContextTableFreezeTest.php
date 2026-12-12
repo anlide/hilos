@@ -19,6 +19,7 @@ use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -49,6 +50,9 @@ use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Utils\Logger;
 use PHPUnit\Framework\TestCase;
@@ -82,7 +86,7 @@ final class BrowserContextTableFreezeTest extends TestCase
     /** Temporary main log file the assertions read the written lines back from */
     private string $logFile = '';
 
-    /** @var list<array{0: string, 1: string, 2: mixed}> Signals taken off the router since the last drain, by tab, name and payload */
+    /** @var list<array{WebSocketSignalData, SignalDTO}> Addressed signals taken off the router since the last drain */
     private array $taken = [];
 
     protected function setUp(): void
@@ -123,13 +127,20 @@ final class BrowserContextTableFreezeTest extends TestCase
         $before = TimeHelper::nowMs();
         $this->flushChange('a');
 
-        $frozen = $this->payloadsNamed(SignalTypeConstants::TABLE_VIEWPORT_FROZEN);
-        $this->assertCount(1, $frozen);
-        $this->assertInstanceOf(TableViewportFrozenSignalData::class, $frozen[0]);
-        $this->assertSame(FreezeUnitContext::PAGE, $frozen[0]->page);
-        $this->assertSame($table::TABLE, $frozen[0]->tableKey);
-        $this->assertGreaterThanOrEqual($before, $frozen[0]->since);
+        $queued = $this->queued(name: SignalTypeConstants::TABLE_VIEWPORT_FROZEN);
+        $this->assertCount(1, $queued);
+        [, $frozen, $signal] = $queued[0];
+        $this->assertInstanceOf(TableViewportFrozenSignalData::class, $frozen);
+        $this->assertSame(FreezeUnitContext::PAGE, $frozen->page);
+        $this->assertSame($table::TABLE, $frozen->tableKey);
+        $this->assertGreaterThanOrEqual($before, $frozen->since);
         $this->assertTrue(Hilos::$sr?->isTableWindowOwed('ak-1', $table::TABLE));
+
+        WireContract::read('frame/table_viewport_frozen.json')->prove([
+            'change-cannot-be-built' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     /**
@@ -158,9 +169,11 @@ final class BrowserContextTableFreezeTest extends TestCase
         $viewport = Hilos::$sr->getTableViewport('ak-1', $table::TABLE);
         $this->assertNotNull($viewport);
         new FreezeUnitContext()->sendTableWindow(FreezeUnitContext::PAGE, 'ak-1', $viewport, 'before-freeze');
-        $tracked = $this->payloadsNamed(SignalTypeConstants::TABLE_WINDOW);
+        $tracked = $this->queued(name: SignalTypeConstants::TABLE_WINDOW);
         $this->assertCount(1, $tracked);
-        $this->assertSame('before-freeze', $tracked[0]->requestId);
+        [, $requested, $requestedSignal] = $tracked[0];
+        $this->assertInstanceOf(TableWindowSignalData::class, $requested);
+        $this->assertSame('before-freeze', $requested->requestId);
         $this->drain();
         Hilos::$sr?->setTableFacets('ak-1', $table::TABLE, [FreezeUnitTable::FILTER_LABEL => ['Alpha', 'Beta']]);
         $this->flushChange('a');
@@ -175,7 +188,7 @@ final class BrowserContextTableFreezeTest extends TestCase
             [SignalTypeConstants::TABLE_WINDOW, SignalTypeConstants::TABLE_FACET_COUNTS],
             array_values(array_filter($names, static fn(string $name): bool => str_starts_with($name, 'table_'))),
         );
-        $window = $queued[array_search(SignalTypeConstants::TABLE_WINDOW, $names, true)][1];
+        [, $window, $recoveredSignal] = $queued[array_search(SignalTypeConstants::TABLE_WINDOW, $names, true)];
         $this->assertInstanceOf(TableWindowSignalData::class, $window);
         $this->assertNull($window->requestId);
         $this->assertArrayNotHasKey(TableWindowSignalData::requestId, $window->toArray());
@@ -186,6 +199,15 @@ final class BrowserContextTableFreezeTest extends TestCase
         $this->assertInstanceOf(TableFacetCountsSignalData::class, $facets);
         $this->assertSame($table::TABLE, $facets->tableKey);
         $this->assertFalse(Hilos::$sr?->isTableWindowOwed('ak-1', $table::TABLE));
+
+        WireContract::read('frame/table_window.json')->prove([
+            'requested' => static function (WireContractCase $case) use ($requestedSignal): void {
+                $case->assertSent(WireContractServer::frame($requestedSignal));
+            },
+            'recovered' => static function (WireContractCase $case) use ($recoveredSignal): void {
+                $case->assertSent(WireContractServer::frame($recoveredSignal));
+            },
+        ]);
     }
 
     public function testOnceCaughtUpTheWindowGetsDeltasAgain(): void
@@ -1312,20 +1334,22 @@ final class BrowserContextTableFreezeTest extends TestCase
      * Each signal taken off the router must be addressed to a tab subscribed to the page.
      *
      * @param string $acceptKey Tab the signals went to
-     * @return list<array{0: string, 1: mixed}> Signal name and its addressed payload
+     * @param ?string $name Signal name to keep, or null for all names
+     * @return list<array{string, mixed, SignalDTO}> Signal name, addressed payload and original signal
      */
-    private function queued(string $acceptKey = 'ak-1'): array
+    private function queued(string $acceptKey = 'ak-1', ?string $name = null): array
     {
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
             $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
             $this->assertArrayHasKey($signal->data->targetAcceptKey, Hilos::$sr->getPageSubscriptions());
-            $this->taken[] = [$signal->data->targetAcceptKey, $signal->signalName->getName(), $signal->data->data];
+            $this->taken[] = [$signal->data, $signal];
         }
 
         $queued = [];
-        foreach ($this->taken as [$target, $name, $payload]) {
-            if ($target === $acceptKey) {
-                $queued[] = [$name, $payload];
+        foreach ($this->taken as [$addressed, $signal]) {
+            $queuedName = $signal->signalName->getName();
+            if ($addressed->targetAcceptKey === $acceptKey && ($name === null || $queuedName === $name)) {
+                $queued[] = [$queuedName, $addressed->data, $signal];
             }
         }
 
@@ -1341,14 +1365,7 @@ final class BrowserContextTableFreezeTest extends TestCase
      */
     private function payloadsNamed(string $name, string $acceptKey = 'ak-1'): array
     {
-        $payloads = [];
-        foreach ($this->queued($acceptKey) as [$queuedName, $payload]) {
-            if ($queuedName === $name) {
-                $payloads[] = $payload;
-            }
-        }
-
-        return $payloads;
+        return array_column($this->queued($acceptKey, $name), 1);
     }
 
     /**

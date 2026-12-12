@@ -47,6 +47,9 @@ use Hilos\Runtime\State\Item\TableLagRuntime as StateTableLagRuntime;
 use Hilos\Runtime\State\Item\TableRefusalRuntime as StateTableRefusalRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -215,6 +218,7 @@ final class BrowserContextTableWindowTest extends TestCase
         $this->assertNotNull($signal);
         $this->assertSame(SignalTypeConstants::TABLE_WINDOW_REFUSED, $signal->signalName->getName());
         $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        $this->assertSame('ak-1', $signal->data->targetAcceptKey);
         $this->assertInstanceOf(TableWindowRefusedSignalData::class, $signal->data->data);
         $this->assertSame(
             [
@@ -227,6 +231,12 @@ final class BrowserContextTableWindowTest extends TestCase
         );
         $this->assertTrue(Hilos::$sr->isTableWindowOwed('ak-1', 'no_such_table'));
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        WireContract::read('frame/table_window_refused.json')->prove([
+            'table-not-served' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testSendTableWindowSkipsGuardFailedSubscription(): void
@@ -475,6 +485,12 @@ final class BrowserContextTableWindowTest extends TestCase
         $this->assertSame(2, $label[TableConstants::FACET_KEY_OPTIONS]['Beta']->count);
         $this->assertSame(0, $label[TableConstants::FACET_KEY_OPTIONS]['Gamma']->count);
         $this->assertNull(Hilos::$sr->getNextQueuedSignal());
+
+        WireContract::read('frame/table_facet_counts.json')->prove([
+            'label-counts' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testOnlyTheFiltersNamedAreCountedAgain(): void

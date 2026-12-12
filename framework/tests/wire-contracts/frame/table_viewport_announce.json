@@ -1,0 +1,19 @@
+{
+  "cases": {
+    "above-window": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_announce",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "rowKey": "zeta",
+          "placement": "above",
+          "totalCount": 3,
+          "totalExact": true,
+          "pageCount": 1
+        }
+      }
+    }
+  }
+}

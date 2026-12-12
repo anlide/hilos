@@ -1,0 +1,22 @@
+{
+  "cases": {
+    "row-gone": {
+      "from": "server",
+      "frame": {
+        "type": "table_bulk_report",
+        "data": {
+          "page": "bulk_integration",
+          "tableKey": "bulkIntegrationTable",
+          "progressKey": "bulkIntegrationTable:1",
+          "touched": 3,
+          "untouched": [
+            {
+              "rowKey": "3",
+              "reason": "The row was gone by the time its turn came"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

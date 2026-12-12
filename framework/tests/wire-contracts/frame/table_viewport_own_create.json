@@ -1,0 +1,64 @@
+{
+  "cases": {
+    "tracked-action": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_own_create",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "row": {
+            "rowKey": "beta",
+            "slots": {
+              "viewportDeltaRows": {
+                "key": "beta",
+                "label": "Beta"
+              }
+            }
+          },
+          "position": 1,
+          "totalCount": 3,
+          "totalExact": true,
+          "pageCount": 1,
+          "firstAnchor": {
+            "key": "alpha"
+          },
+          "lastAnchor": {
+            "key": "gamma"
+          },
+          "requestId": "req-1"
+        }
+      }
+    },
+    "untracked-write": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_own_create",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "row": {
+            "rowKey": "beta",
+            "slots": {
+              "viewportDeltaRows": {
+                "key": "beta",
+                "label": "Beta"
+              }
+            }
+          },
+          "position": 1,
+          "totalCount": 2,
+          "totalExact": true,
+          "pageCount": 1,
+          "firstAnchor": {
+            "key": "alpha"
+          },
+          "lastAnchor": {
+            "key": "beta"
+          },
+          "requestId": null
+        }
+      }
+    }
+  }
+}

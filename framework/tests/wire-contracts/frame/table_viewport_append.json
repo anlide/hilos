@@ -1,0 +1,32 @@
+{
+  "cases": {
+    "last-page-tail": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_append",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "row": {
+            "rowKey": "beta",
+            "slots": {
+              "viewportDeltaRows": {
+                "key": "beta",
+                "label": "Beta"
+              }
+            }
+          },
+          "totalCount": 2,
+          "totalExact": true,
+          "pageCount": 1,
+          "firstAnchor": {
+            "key": "alpha"
+          },
+          "lastAnchor": {
+            "key": "beta"
+          }
+        }
+      }
+    }
+  }
+}

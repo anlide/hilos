@@ -1,0 +1,33 @@
+{
+  "cases": {
+    "first-row-judged": {
+      "from": "server",
+      "frame": {
+        "type": "table_progress",
+        "data": {
+          "page": "bulk_integration",
+          "tableKey": "bulkIntegrationTable",
+          "scope": "bulk",
+          "progressKey": "bulkIntegrationTable:1",
+          "current": 1,
+          "total": 4
+        }
+      }
+    },
+    "run-ended": {
+      "from": "server",
+      "frame": {
+        "type": "table_progress",
+        "data": {
+          "page": "bulk_integration",
+          "tableKey": "bulkIntegrationTable",
+          "scope": "bulk",
+          "progressKey": "bulkIntegrationTable:1",
+          "current": 4,
+          "total": 4,
+          "ended": true
+        }
+      }
+    }
+  }
+}

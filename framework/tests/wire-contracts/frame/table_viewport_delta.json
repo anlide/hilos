@@ -1,0 +1,60 @@
+{
+  "cases": {
+    "row-updated": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_delta",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "kind": "row_updated",
+          "rowKey": "alpha",
+          "row": {
+            "rowKey": "alpha",
+            "slots": {
+              "viewportDeltaRows": {
+                "key": "alpha",
+                "label": "Alpha"
+              }
+            }
+          }
+        }
+      }
+    },
+    "row-moved": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_delta",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "kind": "row_moved",
+          "rowKey": "mike",
+          "row": {
+            "rowKey": "mike",
+            "slots": {
+              "viewportDeltaRows": {
+                "key": "mike",
+                "label": "Tango"
+              }
+            }
+          },
+          "position": 2
+        }
+      }
+    },
+    "row-removed": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_delta",
+        "data": {
+          "page": "viewport_delta_page",
+          "tableKey": "viewportDeltaTable",
+          "kind": "row_removed",
+          "rowKey": "alpha",
+          "reason": "deleted"
+        }
+      }
+    }
+  }
+}

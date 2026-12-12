@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Exception\InvalidFormatException;
 use Hilos\Core\Execution\ExecutionContext;
@@ -14,6 +15,7 @@ use Hilos\Core\Page\Exception\PageNotFoundException;
 use Hilos\Core\Page\PageAgentInterface;
 use Hilos\Core\Page\PageSignalRouter;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -23,6 +25,7 @@ use Hilos\Core\Table\Context\TableContext;
 use Hilos\Core\Table\DTO\TableBulkAcceptedReplyDTO;
 use Hilos\Core\Table\DTO\TableBulkActionDTO;
 use Hilos\Core\Table\DTO\TableBulkReportSignalData;
+use Hilos\Core\Table\DTO\TableProgressSignalData;
 use Hilos\Core\Table\DTO\TableQueryDTO;
 use Hilos\Core\Table\DTO\TableRowMutationDTO;
 use Hilos\Core\Table\DTO\TableSnapshotDTO;
@@ -40,6 +43,9 @@ use Hilos\Database\Object\Item\Object_;
 use Hilos\Database\Object\Objects;
 use Hilos\Database\PhpType;
 use Hilos\Hilos as HilosFacade;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 
 /**
  * Integration test: the bulk action's acceptance criterion, against a real row source (HIL-799).
@@ -134,15 +140,47 @@ final class TableBulkActionIntegrationTest extends FrameworkIntegrationTestCase
         [$router, $page] = $this->openLine();
         Database::sql('DELETE FROM `' . self::TABLE . '` WHERE `id` = ?', [3]);
 
-        $this->startRun($page, ['1', '2', '3', '4']);
+        $reply = $this->startRun($page, ['1', '2', '3', '4']);
+        $this->assertSame([], $this->takeBulkSignals(SignalTypeConstants::TABLE_PROGRESS, SignalTypeConstants::TABLE_BULK_REPORT));
         $this->drive($router);
 
-        $report = $this->report();
+        $queued = $this->takeBulkSignals(SignalTypeConstants::TABLE_PROGRESS, SignalTypeConstants::TABLE_BULK_REPORT);
+        $this->assertGreaterThanOrEqual(3, count($queued));
+        [$firstName, $firstProgress, $firstSignal] = $queued[0];
+        [
+            [$reportName, $reportPayload, $reportSignal],
+            [$finalName, $finalProgress, $finalSignal],
+        ] = array_slice($queued, -2);
+        $this->assertSame(SignalTypeConstants::TABLE_PROGRESS, $firstName);
+        $this->assertSame(SignalTypeConstants::TABLE_BULK_REPORT, $reportName);
+        $this->assertSame(SignalTypeConstants::TABLE_PROGRESS, $finalName);
+        $this->assertSame(1, array_count_values(array_column($queued, 0))[SignalTypeConstants::TABLE_BULK_REPORT]);
+
+        $this->assertInstanceOf(TableProgressSignalData::class, $firstProgress);
+        $this->assertInstanceOf(TableProgressSignalData::class, $finalProgress);
+        $report = TableBulkReportSignalData::fromArray($reportPayload->toArray());
+        $this->assertSame($reply->progressKey, $firstProgress->progress->progressKey);
+        $this->assertSame($reply->progressKey, $report->progressKey);
+        $this->assertSame($reply->progressKey, $finalProgress->progress->progressKey);
         $this->assertSame(3, $report->touched);
         $this->assertCount(1, $report->untouched);
         $this->assertSame('3', $report->untouched[0]->rowKey);
         $this->assertSame(TableConstants::BULK_REASON_ROW_GONE, $report->untouched[0]->reason);
         $this->assertSame([5, 6], $this->remainingIds(2));
+
+        WireContract::read('frame/table_progress.json')->prove([
+            'first-row-judged' => static function (WireContractCase $case) use ($firstSignal): void {
+                $case->assertSent(WireContractServer::frame($firstSignal));
+            },
+            'run-ended' => static function (WireContractCase $case) use ($finalSignal): void {
+                $case->assertSent(WireContractServer::frame($finalSignal));
+            },
+        ]);
+        WireContract::read('frame/table_bulk_report.json')->prove([
+            'row-gone' => static function (WireContractCase $case) use ($reportSignal): void {
+                $case->assertSent(WireContractServer::frame($reportSignal));
+            },
+        ]);
     }
 
     /**
@@ -262,19 +300,34 @@ final class TableBulkActionIntegrationTest extends FrameworkIntegrationTestCase
      */
     private function report(): TableBulkReportSignalData
     {
-        $reports = [];
+        $reports = $this->takeBulkSignals(SignalTypeConstants::TABLE_BULK_REPORT);
+        $this->assertCount(1, $reports);
+
+        return TableBulkReportSignalData::fromArray($reports[0][1]->toArray());
+    }
+
+    /**
+     * Drains the queue and verifies the recipient of each requested bulk frame.
+     *
+     * @param string ...$names Bulk signal names to keep
+     * @return list<array{string, SignalDataInterface, SignalDTO}> Signal name, addressed payload and original signal in queue order
+     */
+    private function takeBulkSignals(string ...$names): array
+    {
+        $queued = [];
         while (($signal = HilosFacade::$sr?->getNextQueuedSignal()) instanceof SignalDTO) {
-            $data = $signal->data;
-            if (!$data instanceof WebSocketSignalData || $signal->signalName->getName() !== 'table_bulk_report') {
+            $name = $signal->signalName->getName();
+            if (!in_array($name, $names, true)) {
                 continue;
             }
 
-            $this->assertSame(self::ACCEPT_KEY, $data->targetAcceptKey);
-            $reports[] = $data->data->toArray();
+            $addressed = $signal->data;
+            $this->assertInstanceOf(WebSocketSignalData::class, $addressed);
+            $this->assertSame(self::ACCEPT_KEY, $addressed->targetAcceptKey);
+            $queued[] = [$name, $addressed->data, $signal];
         }
-        $this->assertCount(1, $reports);
 
-        return TableBulkReportSignalData::fromArray($reports[0]);
+        return $queued;
     }
 
     /**

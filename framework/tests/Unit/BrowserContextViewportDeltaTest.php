@@ -14,6 +14,7 @@ use Hilos\Core\Exception\InvalidArgumentException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -46,6 +47,9 @@ use Hilos\Core\Table\TableRowPlacement;
 use Hilos\Hilos;
 use Hilos\HilosException;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -61,28 +65,20 @@ final class BrowserContextViewportDeltaTest extends TestCase
         parent::tearDown();
     }
 
-    public function testInWindowUpdateEmitsRowUpdatedDelta(): void
+    /** Checks the addressed frames for an update, a move, and a removal. */
+    public function testViewportDeltaWireContract(): void
     {
-        $context = $this->boot(
-            [new ViewportDeltaUnitRow('alpha', 'Alpha')],
-            ['alpha'],
-            1,
-        );
-        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Alpha']));
-        $context->flushToSignalRouter();
-
-        $delta = $this->nextDelta();
-        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $delta->kind);
-        $this->assertSame('alpha', $delta->rowKey);
-        $this->assertSame(
-            [
-                PagePayload::rowKey => 'alpha',
-                PagePayload::slots => [
-                    ViewportDeltaUnitTable::SLOT => ['key' => 'alpha', 'label' => 'Alpha'],
-                ],
-            ],
-            $delta->row,
-        );
+        WireContract::read('frame/table_viewport_delta.json')->prove([
+            'row-updated' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->inWindowUpdateSignal()));
+            },
+            'row-moved' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->inWindowMoveSignal()));
+            },
+            'row-removed' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->inWindowRemovalSignal()));
+            },
+        ]);
     }
 
     public function testUnchangedRenderedRowEmitsNothing(): void
@@ -326,22 +322,6 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $delta = $this->nextDelta();
         $this->assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $delta->kind);
         $this->assertNull($delta->position);
-    }
-
-    public function testAnEditThatChangesTheRowsSlotMovesItInsideTheWindow(): void
-    {
-        $context = $this->bootOrdered(
-            [self::row('alpha', 'Alpha'), self::row('mike', 'Tango'), self::row('sierra', 'Sierra'), self::row('zulu', 'Zulu')],
-            [self::row('alpha', 'Alpha'), self::row('mike', 'Mike'), self::row('sierra', 'Sierra'), self::row('zulu', 'Zulu')],
-        );
-
-        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'mike', ['label' => 'Tango']));
-        $context->flushToSignalRouter();
-
-        // Alpha, Sierra, Tango, Zulu: the row passed one neighbour and lands in the third slot.
-        $delta = $this->nextDelta();
-        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_MOVED, $delta->kind);
-        $this->assertSame(2, $delta->position);
     }
 
     public function testAnEditPastTheTopOfAWindowHoldingTheStartMovesItToTheEdgeOfTheWindow(): void
@@ -948,24 +928,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
-    public function testInWindowDeleteEmitsRowRemovedDeltaAndForgetsTheRow(): void
-    {
-        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
-        $context = $this->bootWithViewport([], $viewport);
-
-        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
-        $context->flushToSignalRouter();
-
-        $this->assertSame(0, $this->nextCount()->totalCount);
-
-        $delta = $this->nextDelta();
-        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $delta->kind);
-        $this->assertSame('alpha', $delta->rowKey);
-        $this->assertSame(TableViewportDeltaDTO::REASON_DELETED, $delta->reason);
-        $this->assertFalse($viewport->hasRow('alpha'));
-    }
-
+    /** Checks the withdrawal frame before the count after an off-window deletion. */
     public function testADeletedRowTheWindowDoesNotHoldIsUnannouncedBeforeTheCount(): void
     {
         $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
@@ -975,7 +938,10 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta']));
         $context->flushToSignalRouter();
 
-        $unannounce = $this->nextUnannounce();
+        [$unannounce, $signal] = $this->nextViewportFrame(
+            SignalTypeConstants::TABLE_VIEWPORT_UNANNOUNCE,
+            TableViewportUnannounceDTO::class,
+        );
         $this->assertSame(ViewportDeltaUnitContext::PAGE, $unannounce->page);
         $this->assertSame(ViewportDeltaUnitTable::TABLE, $unannounce->tableKey);
         $this->assertSame('beta', $unannounce->rowKey);
@@ -985,6 +951,12 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull($count->hasRowsAfter);
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
         $this->assertTrue($viewport->hasRow('alpha'));
+
+        WireContract::read('frame/table_viewport_unannounce.json')->prove([
+            'deleted-outside-window' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testDeletesAboveAnOrderedWindowRecountOnceAndKeepTheRowsAfterIt(): void
@@ -1200,6 +1172,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertTrue($this->nextDelta()->own);
     }
 
+    /** Checks the append frame and the last page after a tail arrival. */
     public function testLastPageWithRoomCreateAppends(): void
     {
         $viewport = new TableViewportSubscription(
@@ -1218,7 +1191,10 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $context->record(SourceChange::dbCreated(ViewportDeltaUnitTable::SOURCE_KEY, 'beta', ['key' => 'beta', 'label' => 'Beta']));
         $context->flushToSignalRouter();
 
-        $append = $this->nextAppend();
+        [$append, $signal] = $this->nextViewportFrame(
+            SignalTypeConstants::TABLE_VIEWPORT_APPEND,
+            TableViewportAppendDTO::class,
+        );
         $this->assertSame(2, $append->totalCount);
         $this->assertSame(1, $append->pageCount);
         $this->assertSame(['key' => 'alpha'], $append->firstAnchor?->toArray());
@@ -1235,6 +1211,12 @@ final class BrowserContextViewportDeltaTest extends TestCase
         );
         $this->assertTrue($viewport->hasRow('beta'));
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        WireContract::read('frame/table_viewport_append.json')->prove([
+            'last-page-tail' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testAnAppendSetsBothBoundariesOfAnEmptyWindow(): void
@@ -1288,71 +1270,17 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
-    public function testOwnCreateArrivesPlacedWhereTheSortPutsIt(): void
+    /** Checks own creates with and without a tracked action. */
+    public function testViewportOwnCreateWireContract(): void
     {
-        $viewport = new TableViewportSubscription(
-            tableKey: ViewportDeltaUnitTable::TABLE,
-            limit: 10,
-            sort: TableSortOrderDTO::of(new TableSortDTO('key', TableConstants::ORDER_ASC)),
-        );
-        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, null, null);
-        $context = $this->bootWithViewport(
-            [
-                new ViewportDeltaUnitRow('alpha', 'Alpha'),
-                new ViewportDeltaUnitRow('beta', 'Beta'),
-                new ViewportDeltaUnitRow('gamma', 'Gamma'),
-            ],
-            $viewport,
-        );
-
-        $context->record(SourceChange::dbCreated(
-            ViewportDeltaUnitTable::SOURCE_KEY,
-            'beta',
-            ['key' => 'beta', 'label' => 'Beta'],
-            'ak-1',
-            'req-1',
-        ));
-        $context->flushToSignalRouter();
-
-        $ownCreate = $this->nextOwnCreate();
-        $this->assertSame(1, $ownCreate->position);
-        $this->assertSame(3, $ownCreate->totalCount);
-        $this->assertSame(1, $ownCreate->pageCount);
-        $this->assertSame('req-1', $ownCreate->requestId);
-        $this->assertSame(['key' => 'alpha'], $ownCreate->firstAnchor?->toArray());
-        $this->assertSame(['key' => 'gamma'], $ownCreate->lastAnchor?->toArray());
-        $this->assertSame(
-            [
-                PagePayload::rowKey => 'beta',
-                PagePayload::slots => [
-                    ViewportDeltaUnitTable::SLOT => ['key' => 'beta', 'label' => 'Beta'],
-                ],
-            ],
-            $ownCreate->row,
-        );
-        $this->assertTrue($viewport->hasRow('beta'));
-        // One road only: the tail append never runs for the author.
-        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
-    }
-
-    public function testOwnCreateWithNoActionBehindItCarriesNoRequestId(): void
-    {
-        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
-        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
-        $context = $this->bootWithViewport(
-            [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
-            $viewport,
-        );
-
-        $context->record(SourceChange::dbCreated(
-            ViewportDeltaUnitTable::SOURCE_KEY,
-            'beta',
-            ['key' => 'beta', 'label' => 'Beta'],
-            'ak-1',
-        ));
-        $context->flushToSignalRouter();
-
-        $this->assertNull($this->nextOwnCreate()->requestId);
+        WireContract::read('frame/table_viewport_own_create.json')->prove([
+            'tracked-action' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->trackedOwnCreateSignal()));
+            },
+            'untracked-write' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->untrackedOwnCreateSignal()));
+            },
+        ]);
     }
 
     public function testNeighborOnTheSameCreateKeepsTheGeneralRules(): void
@@ -1382,6 +1310,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
+    /** Checks the announcement frame for an arrival above the window. */
     public function testARowSortedAboveADescendingWindowIsAnnounced(): void
     {
         $viewport = new TableViewportSubscription(
@@ -1405,7 +1334,10 @@ final class BrowserContextViewportDeltaTest extends TestCase
         // The table this leaf was written for: newest first, so the new row's place is the top
         // of the first page. The window has room at its tail, and that is not where it belongs -
         // so the row is not put in, and the window is told it exists.
-        $announce = $this->nextAnnounce();
+        [$announce, $signal] = $this->nextViewportFrame(
+            SignalTypeConstants::TABLE_VIEWPORT_ANNOUNCE,
+            TableViewportAnnounceDTO::class,
+        );
         $this->assertSame(TableRowPlacement::Above, $announce->placement);
         $this->assertSame('zeta', $announce->rowKey);
         $this->assertSame(3, $announce->totalCount);
@@ -1413,6 +1345,12 @@ final class BrowserContextViewportDeltaTest extends TestCase
         $this->assertSame(1, $announce->pageCount);
         $this->assertFalse($viewport->hasRow('zeta'));
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        WireContract::read('frame/table_viewport_announce.json')->prove([
+            'above-window' => static function (WireContractCase $case) use ($signal): void {
+                $case->assertSent(WireContractServer::frame($signal));
+            },
+        ]);
     }
 
     public function testARowBelowAFullWindowThatHoldsTheEndIsOnlyCounted(): void
@@ -2971,15 +2909,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
      */
     private function nextDelta(): TableViewportDeltaDTO
     {
-        $signal = Hilos::$sr?->getNextQueuedSignal();
-        $this->assertNotNull($signal);
-        $this->assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
-        $this->assertSame(SignalTypeConstants::TABLE_VIEWPORT_DELTA, $signal->signalName->getName());
-        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        $this->assertSame('ak-1', $signal->data->targetAcceptKey);
-        $this->assertInstanceOf(TableViewportDeltaDTO::class, $signal->data->data);
-
-        return $signal->data->data;
+        return $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_DELTA, TableViewportDeltaDTO::class)[0];
     }
 
     /**
@@ -3007,15 +2937,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
      */
     private function nextAppend(): TableViewportAppendDTO
     {
-        $signal = Hilos::$sr?->getNextQueuedSignal();
-        $this->assertNotNull($signal);
-        $this->assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
-        $this->assertSame(SignalTypeConstants::TABLE_VIEWPORT_APPEND, $signal->signalName->getName());
-        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        $this->assertSame('ak-1', $signal->data->targetAcceptKey);
-        $this->assertInstanceOf(TableViewportAppendDTO::class, $signal->data->data);
-
-        return $signal->data->data;
+        return $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_APPEND, TableViewportAppendDTO::class)[0];
     }
 
     /**
@@ -3025,15 +2947,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
      */
     private function nextAnnounce(): TableViewportAnnounceDTO
     {
-        $signal = Hilos::$sr?->getNextQueuedSignal();
-        $this->assertNotNull($signal);
-        $this->assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
-        $this->assertSame(SignalTypeConstants::TABLE_VIEWPORT_ANNOUNCE, $signal->signalName->getName());
-        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        $this->assertSame('ak-1', $signal->data->targetAcceptKey);
-        $this->assertInstanceOf(TableViewportAnnounceDTO::class, $signal->data->data);
-
-        return $signal->data->data;
+        return $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_ANNOUNCE, TableViewportAnnounceDTO::class)[0];
     }
 
     /**
@@ -3043,15 +2957,7 @@ final class BrowserContextViewportDeltaTest extends TestCase
      */
     private function nextUnannounce(): TableViewportUnannounceDTO
     {
-        $signal = Hilos::$sr?->getNextQueuedSignal();
-        $this->assertNotNull($signal);
-        $this->assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
-        $this->assertSame(SignalTypeConstants::TABLE_VIEWPORT_UNANNOUNCE, $signal->signalName->getName());
-        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
-        $this->assertSame('ak-1', $signal->data->targetAcceptKey);
-        $this->assertInstanceOf(TableViewportUnannounceDTO::class, $signal->data->data);
-
-        return $signal->data->data;
+        return $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_UNANNOUNCE, TableViewportUnannounceDTO::class)[0];
     }
 
     /**
@@ -3072,22 +2978,172 @@ final class BrowserContextViewportDeltaTest extends TestCase
         return $signal->data->data;
     }
 
+    /** @return SignalDTO In-window update signal */
+    private function inWindowUpdateSignal(): SignalDTO
+    {
+        $context = $this->boot(
+            [new ViewportDeltaUnitRow('alpha', 'Alpha')],
+            ['alpha'],
+            1,
+        );
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['label' => 'Alpha']));
+        $context->flushToSignalRouter();
+
+        [$delta, $signal] = $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_DELTA, TableViewportDeltaDTO::class);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_UPDATED, $delta->kind);
+        $this->assertSame('alpha', $delta->rowKey);
+        $this->assertSame(
+            [
+                PagePayload::rowKey => 'alpha',
+                PagePayload::slots => [
+                    ViewportDeltaUnitTable::SLOT => ['key' => 'alpha', 'label' => 'Alpha'],
+                ],
+            ],
+            $delta->row,
+        );
+
+        return $signal;
+    }
+
+    /** @return SignalDTO In-window move signal */
+    private function inWindowMoveSignal(): SignalDTO
+    {
+        $context = $this->bootOrdered(
+            [self::row('alpha', 'Alpha'), self::row('mike', 'Tango'), self::row('sierra', 'Sierra'), self::row('zulu', 'Zulu')],
+            [self::row('alpha', 'Alpha'), self::row('mike', 'Mike'), self::row('sierra', 'Sierra'), self::row('zulu', 'Zulu')],
+        );
+
+        $context->record(SourceChange::dbUpdated(ViewportDeltaUnitTable::SOURCE_KEY, 'mike', ['label' => 'Tango']));
+        $context->flushToSignalRouter();
+
+        // Alpha, Sierra, Tango, Zulu: the row passed one neighbour and lands in the third slot.
+        [$delta, $signal] = $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_DELTA, TableViewportDeltaDTO::class);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_MOVED, $delta->kind);
+        $this->assertSame(2, $delta->position);
+
+        return $signal;
+    }
+
+    /** @return SignalDTO In-window removal signal */
+    private function inWindowRemovalSignal(): SignalDTO
+    {
+        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $context = $this->bootWithViewport([], $viewport);
+
+        $context->record(SourceChange::dbDeleted(ViewportDeltaUnitTable::SOURCE_KEY, 'alpha', ['key' => 'alpha']));
+        $context->flushToSignalRouter();
+
+        $this->assertSame(0, $this->nextCount()->totalCount);
+
+        [$delta, $signal] = $this->nextViewportFrame(SignalTypeConstants::TABLE_VIEWPORT_DELTA, TableViewportDeltaDTO::class);
+        $this->assertSame(TableViewportDeltaDTO::KIND_ROW_REMOVED, $delta->kind);
+        $this->assertSame('alpha', $delta->rowKey);
+        $this->assertSame(TableViewportDeltaDTO::REASON_DELETED, $delta->reason);
+        $this->assertFalse($viewport->hasRow('alpha'));
+
+        return $signal;
+    }
+
+    /** @return SignalDTO Own-create signal for a tracked action */
+    private function trackedOwnCreateSignal(): SignalDTO
+    {
+        $viewport = new TableViewportSubscription(
+            tableKey: ViewportDeltaUnitTable::TABLE,
+            limit: 10,
+            sort: TableSortOrderDTO::of(new TableSortDTO('key', TableConstants::ORDER_ASC)),
+        );
+        $viewport->recordWindow(self::windowOf(['alpha', 'gamma']), 2, true, null, null);
+        $context = $this->bootWithViewport(
+            [
+                new ViewportDeltaUnitRow('alpha', 'Alpha'),
+                new ViewportDeltaUnitRow('beta', 'Beta'),
+                new ViewportDeltaUnitRow('gamma', 'Gamma'),
+            ],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(
+            ViewportDeltaUnitTable::SOURCE_KEY,
+            'beta',
+            ['key' => 'beta', 'label' => 'Beta'],
+            'ak-1',
+            'req-1',
+        ));
+        $context->flushToSignalRouter();
+
+        [$ownCreate, $signal] = $this->nextViewportFrame(
+            SignalTypeConstants::TABLE_VIEWPORT_OWN_CREATE,
+            TableViewportOwnCreateDTO::class,
+        );
+        $this->assertSame(1, $ownCreate->position);
+        $this->assertSame(3, $ownCreate->totalCount);
+        $this->assertSame(1, $ownCreate->pageCount);
+        $this->assertSame('req-1', $ownCreate->requestId);
+        $this->assertSame(['key' => 'alpha'], $ownCreate->firstAnchor?->toArray());
+        $this->assertSame(['key' => 'gamma'], $ownCreate->lastAnchor?->toArray());
+        $this->assertSame(
+            [
+                PagePayload::rowKey => 'beta',
+                PagePayload::slots => [
+                    ViewportDeltaUnitTable::SLOT => ['key' => 'beta', 'label' => 'Beta'],
+                ],
+            ],
+            $ownCreate->row,
+        );
+        $this->assertTrue($viewport->hasRow('beta'));
+        // One road only: the tail append never runs for the author.
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        return $signal;
+    }
+
+    /** @return SignalDTO Own-create signal for an untracked write */
+    private function untrackedOwnCreateSignal(): SignalDTO
+    {
+        $viewport = new TableViewportSubscription(tableKey: ViewportDeltaUnitTable::TABLE, limit: 10);
+        $viewport->recordWindow(self::windowOf(['alpha']), 1, true, null, null);
+        $context = $this->bootWithViewport(
+            [new ViewportDeltaUnitRow('alpha', 'Alpha'), new ViewportDeltaUnitRow('beta', 'Beta')],
+            $viewport,
+        );
+
+        $context->record(SourceChange::dbCreated(
+            ViewportDeltaUnitTable::SOURCE_KEY,
+            'beta',
+            ['key' => 'beta', 'label' => 'Beta'],
+            'ak-1',
+        ));
+        $context->flushToSignalRouter();
+
+        [$ownCreate, $signal] = $this->nextViewportFrame(
+            SignalTypeConstants::TABLE_VIEWPORT_OWN_CREATE,
+            TableViewportOwnCreateDTO::class,
+        );
+        $this->assertNull($ownCreate->requestId);
+
+        return $signal;
+    }
+
     /**
-     * Asserts the next queued signal is an addressed table viewport own create and returns it.
+     * Takes the next signal in delivery order and keeps the address for encoding.
      *
-     * @return TableViewportOwnCreateDTO The own-create payload
+     * @template T of object
+     * @param string $name Expected viewport signal name
+     * @param class-string<T> $payloadClass Expected inner payload class
+     * @return array{T, SignalDTO} Verified payload and original addressed signal
      */
-    private function nextOwnCreate(): TableViewportOwnCreateDTO
+    private function nextViewportFrame(string $name, string $payloadClass): array
     {
         $signal = Hilos::$sr?->getNextQueuedSignal();
         $this->assertNotNull($signal);
         $this->assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
-        $this->assertSame(SignalTypeConstants::TABLE_VIEWPORT_OWN_CREATE, $signal->signalName->getName());
+        $this->assertSame($name, $signal->signalName->getName());
         $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
         $this->assertSame('ak-1', $signal->data->targetAcceptKey);
-        $this->assertInstanceOf(TableViewportOwnCreateDTO::class, $signal->data->data);
+        $this->assertInstanceOf($payloadClass, $signal->data->data);
 
-        return $signal->data->data;
+        return [$signal->data->data, $signal];
     }
 }
 

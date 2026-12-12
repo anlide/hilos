@@ -1,0 +1,85 @@
+{
+  "cases": {
+    "requested": {
+      "from": "server",
+      "frame": {
+        "type": "table_window",
+        "data": {
+          "page": "table_freeze_page",
+          "tableKey": "tableFreezeTable",
+          "rows": [
+            {
+              "rowKey": "a",
+              "slots": {
+                "tableFreezeRows": {
+                  "key": "a",
+                  "label": "Alpha"
+                }
+              }
+            },
+            {
+              "rowKey": "b",
+              "slots": {
+                "tableFreezeRows": {
+                  "key": "b",
+                  "label": "Beta"
+                }
+              }
+            }
+          ],
+          "totalCount": 2,
+          "totalExact": true,
+          "limit": 10,
+          "firstAnchor": {
+            "key": "a"
+          },
+          "lastAnchor": {
+            "key": "b"
+          },
+          "rowsBefore": 0,
+          "requestId": "before-freeze"
+        }
+      }
+    },
+    "recovered": {
+      "from": "server",
+      "frame": {
+        "type": "table_window",
+        "data": {
+          "page": "table_freeze_page",
+          "tableKey": "tableFreezeTable",
+          "rows": [
+            {
+              "rowKey": "a",
+              "slots": {
+                "tableFreezeRows": {
+                  "key": "a",
+                  "label": "Alpha"
+                }
+              }
+            },
+            {
+              "rowKey": "b",
+              "slots": {
+                "tableFreezeRows": {
+                  "key": "b",
+                  "label": "Beta"
+                }
+              }
+            }
+          ],
+          "totalCount": 2,
+          "totalExact": true,
+          "limit": 10,
+          "firstAnchor": {
+            "key": "a"
+          },
+          "lastAnchor": {
+            "key": "b"
+          },
+          "rowsBefore": 0
+        }
+      }
+    }
+  }
+}

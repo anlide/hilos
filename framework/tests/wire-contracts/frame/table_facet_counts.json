@@ -1,0 +1,36 @@
+{
+  "cases": {
+    "label-counts": {
+      "from": "server",
+      "frame": {
+        "type": "table_facet_counts",
+        "data": {
+          "page": "table_window_unit_page",
+          "tableKey": "windowUnitTable",
+          "facets": {
+            "label": {
+              "any": {
+                "count": 3,
+                "exact": true
+              },
+              "options": {
+                "Alpha": {
+                  "count": 1,
+                  "exact": true
+                },
+                "Beta": {
+                  "count": 2,
+                  "exact": true
+                },
+                "Gamma": {
+                  "count": 0,
+                  "exact": true
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

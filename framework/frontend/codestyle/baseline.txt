@@ -38,18 +38,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/page_moved.json 1 # HIL-2572
 WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_group_error.json 1 # HIL-2572
 WIRE-CONTRACT framework/tests/wire-contracts/frame/subscription_page_error.json 1 # HIL-2572
 # HIL-2575 table frames the server sends
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_bulk_report.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_facet_counts.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_progress.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_announce.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_append.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_count.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_delta.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_frozen.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_own_create.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_viewport_unannounce.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_window.json 1 # HIL-2575
-WIRE-CONTRACT framework/tests/wire-contracts/frame/table_window_refused.json 1 # HIL-2575
 # HIL-2576 file upload
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_credit.json 1 # HIL-2576
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_upload_state.json 1 # HIL-2576

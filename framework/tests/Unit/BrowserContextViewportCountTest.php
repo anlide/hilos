@@ -12,6 +12,7 @@ use Hilos\Core\Browser\Context\BrowserContext;
 use Hilos\Core\Browser\DTO\BrowserPageSignalData;
 use Hilos\Core\Page\DTO\PagePayload;
 use Hilos\Core\Page\Exception\PageInternalErrorException;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\TableViewportSubscription;
 use Hilos\Core\Router\WebSocketSignalData;
@@ -30,6 +31,9 @@ use Hilos\Core\Table\Row\AbstractTableRow;
 use Hilos\Core\Table\TableConstants;
 use Hilos\Hilos;
 use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -51,22 +55,17 @@ final class BrowserContextViewportCountTest extends TestCase
         parent::tearDown();
     }
 
-    public function testAChangeToARowOutsideTheWindowRecountsTheTotalAtEndOfFlush(): void
+    /** Checks an exact recount and the transition to a count at the ceiling. */
+    public function testViewportCountWireContract(): void
     {
-        $viewport = $this->searchingViewport(40);
-        $context = $this->boot($viewport, inSet: ['alpha'], totalCount: 41);
-
-        $context->record(SourceChange::dbUpdated(CountingUnitTable::SOURCE_KEY, 'gamma', ['label' => 'Gamma']));
-        $context->flushToSignalRouter();
-
-        // Whether gamma was in the set a moment ago is a question about its previous state, and
-        // nobody keeps that. The total is re-queried once at the end of the flush.
-        $count = $this->nextCount();
-        $this->assertSame(41, $count->totalCount);
-        $this->assertTrue($count->totalExact);
-        $this->assertSame(5, $count->pageCount);
-        $this->assertSame(41, $viewport->totalCount());
-        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+        WireContract::read('frame/table_viewport_count.json')->prove([
+            'exact-recount' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->exactRecountSignal()));
+            },
+            'past-ceiling' => function (WireContractCase $case): void {
+                $case->assertSent(WireContractServer::frame($this->pastCeilingCountSignal()));
+            },
+        ]);
     }
 
     public function testADeleteToARowOutsideTheWindowRecountsTheTotalAtEndOfFlush(): void
@@ -214,28 +213,6 @@ final class BrowserContextViewportCountTest extends TestCase
         $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
     }
 
-    public function testAnExactCountGrowingPastTheCeilingIsSentOnceAndThenGoesQuiet(): void
-    {
-        $viewport = $this->searchingViewport(TableConstants::COUNT_CEILING);
-        $context = $this->boot($viewport, inSet: ['alpha', 'delta', 'epsilon']);
-
-        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
-        $context->flushToSignalRouter();
-
-        $count = $this->nextCount();
-        $this->assertSame(TableConstants::COUNT_CEILING, $count->totalCount);
-        $this->assertFalse($count->totalExact);
-        $this->assertNull($count->pageCount);
-        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
-
-        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'epsilon', ['key' => 'epsilon']));
-        $context->flushToSignalRouter();
-
-        // "At least 500" plus one row is still "at least 500", so a create above the ceiling
-        // sends nothing and does not mark the window for recount.
-        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
-    }
-
     /**
      * Builds a viewport whose window is addressed under an active search.
      *
@@ -301,12 +278,60 @@ final class BrowserContextViewportCountTest extends TestCase
         return $table;
     }
 
-    /**
-     * Asserts the next queued signal is an addressed table viewport count and returns it.
-     *
-     * @return TableViewportCountDTO The count payload
-     */
+    /** @return SignalDTO Exact count signal after a recount */
+    private function exactRecountSignal(): SignalDTO
+    {
+        $viewport = $this->searchingViewport(40);
+        $context = $this->boot($viewport, inSet: ['alpha'], totalCount: 41);
+
+        $context->record(SourceChange::dbUpdated(CountingUnitTable::SOURCE_KEY, 'gamma', ['label' => 'Gamma']));
+        $context->flushToSignalRouter();
+
+        // Whether gamma was in the set a moment ago is a question about its previous state, and
+        // nobody keeps that. The total is re-queried once at the end of the flush.
+        [$count, $signal] = $this->nextCountFrame();
+        $this->assertSame(41, $count->totalCount);
+        $this->assertTrue($count->totalExact);
+        $this->assertSame(5, $count->pageCount);
+        $this->assertSame(41, $viewport->totalCount());
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        return $signal;
+    }
+
+    /** @return SignalDTO Inexact count signal at the ceiling */
+    private function pastCeilingCountSignal(): SignalDTO
+    {
+        $viewport = $this->searchingViewport(TableConstants::COUNT_CEILING);
+        $context = $this->boot($viewport, inSet: ['alpha', 'delta', 'epsilon']);
+
+        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'delta', ['key' => 'delta']));
+        $context->flushToSignalRouter();
+
+        [$count, $signal] = $this->nextCountFrame();
+        $this->assertSame(TableConstants::COUNT_CEILING, $count->totalCount);
+        $this->assertFalse($count->totalExact);
+        $this->assertNull($count->pageCount);
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        $context->record(SourceChange::dbCreated(CountingUnitTable::SOURCE_KEY, 'epsilon', ['key' => 'epsilon']));
+        $context->flushToSignalRouter();
+
+        // "At least 500" plus one row is still "at least 500", so a create above the ceiling
+        // sends nothing and does not mark the window for recount.
+        $this->assertNull(Hilos::$sr?->getNextQueuedSignal());
+
+        return $signal;
+    }
+
+    /** @return TableViewportCountDTO The next addressed count payload */
     private function nextCount(): TableViewportCountDTO
+    {
+        return $this->nextCountFrame()[0];
+    }
+
+    /** @return array{TableViewportCountDTO, SignalDTO} Verified count payload and original addressed signal */
+    private function nextCountFrame(): array
     {
         $signal = Hilos::$sr?->getNextQueuedSignal();
         $this->assertNotNull($signal);
@@ -316,7 +341,7 @@ final class BrowserContextViewportCountTest extends TestCase
         $this->assertSame('ak-1', $signal->data->targetAcceptKey);
         $this->assertInstanceOf(TableViewportCountDTO::class, $signal->data->data);
 
-        return $signal->data->data;
+        return [$signal->data->data, $signal];
     }
 
     /**

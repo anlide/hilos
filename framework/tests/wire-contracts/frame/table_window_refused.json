@@ -1,0 +1,16 @@
+{
+  "cases": {
+    "table-not-served": {
+      "from": "server",
+      "frame": {
+        "type": "table_window_refused",
+        "data": {
+          "page": "table_window_unit_page",
+          "tableKey": "no_such_table",
+          "errorCode": "table_not_served",
+          "requestId": "window-refused"
+        }
+      }
+    }
+  }
+}

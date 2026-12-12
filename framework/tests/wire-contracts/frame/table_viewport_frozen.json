@@ -1,0 +1,18 @@
+{
+  "cases": {
+    "change-cannot-be-built": {
+      "from": "server",
+      "frame": {
+        "type": "table_viewport_frozen",
+        "data": {
+          "page": "table_freeze_page",
+          "tableKey": "tableFreezeTable",
+          "since": 1790000000123
+        }
+      },
+      "any": {
+        "/data/since": "time"
+      }
+    }
+  }
+}

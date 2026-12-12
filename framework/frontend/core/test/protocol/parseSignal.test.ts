@@ -585,26 +585,50 @@ describe('parseSignal', () => {
     }
   })
 
-  it('parses a table_window frame as a framework signal', () => {
-    const result = parseSignal(
-      '{"type":"table_window","data":{"page":"hilos_settings","tableKey":"settings","rows":[{"rowKey":"theme","slots":{"settings":{"key":"theme"}}}],"totalCount":12,"totalExact":true,"limit":10,"firstAnchor":{"key":"theme"},"lastAnchor":{"key":"theme"}}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableWindow') {
-      expect(result.signal.data).toMatchObject({
-        page: 'hilos_settings',
-        tableKey: 'settings',
-        totalCount: 12,
-        totalExact: true,
-        limit: 10,
-        firstAnchor: { key: 'theme' },
-        lastAnchor: { key: 'theme' },
-      })
-      expect(result.signal.data.rows[0]).toEqual({
-        rowKey: 'theme',
-        slots: { settings: { key: 'theme' } },
-      })
+  it('reads the requested and recovered table_window wire contract frames', async () => {
+    const window = {
+      page: 'table_freeze_page',
+      tableKey: 'tableFreezeTable',
+      rows: [
+        {
+          rowKey: 'a',
+          slots: { tableFreezeRows: { key: 'a', label: 'Alpha' } },
+        },
+        {
+          rowKey: 'b',
+          slots: { tableFreezeRows: { key: 'b', label: 'Beta' } },
+        },
+      ],
+      totalCount: 2,
+      totalExact: true,
+      limit: 10,
+      firstAnchor: { key: 'a' },
+      lastAnchor: { key: 'b' },
+      rowsBefore: 0,
     }
+
+    await readWireContract('frame/table_window.json').prove({
+      requested: (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableWindow',
+            data: { ...window, requestId: 'before-freeze' },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      recovered: (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableWindow',
+            data: window,
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('rejects a table_window frame missing its metadata', () => {
@@ -620,18 +644,24 @@ describe('parseSignal', () => {
     }
   })
 
-  it('parses a table_window_refused frame as a framework signal', () => {
-    const result = parseSignal(
-      '{"type":"table_window_refused","data":{"page":"hilos_settings","tableKey":"settings","errorCode":"internal_error"}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableWindowRefused') {
-      expect(result.signal.data).toEqual({
-        page: 'hilos_settings',
-        tableKey: 'settings',
-        errorCode: 'internal_error',
-      })
-    }
+  it('reads the table_window_refused wire contract frame', async () => {
+    await readWireContract('frame/table_window_refused.json').prove({
+      'table-not-served': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableWindowRefused',
+            data: {
+              page: 'table_window_unit_page',
+              tableKey: 'no_such_table',
+              errorCode: 'table_not_served',
+              requestId: 'window-refused',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('rejects a table_window_refused frame without errorCode', () => {
@@ -647,18 +677,23 @@ describe('parseSignal', () => {
     }
   })
 
-  it('parses a table_viewport_frozen frame as a framework signal', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_frozen","data":{"page":"hilos_settings","tableKey":"settings","since":1790000000123}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportFrozen') {
-      expect(result.signal.data).toEqual({
-        page: 'hilos_settings',
-        tableKey: 'settings',
-        since: 1790000000123,
-      })
-    }
+  it('reads the table_viewport_frozen wire contract frame', async () => {
+    await readWireContract('frame/table_viewport_frozen.json').prove({
+      'change-cannot-be-built': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportFrozen',
+            data: {
+              page: 'table_freeze_page',
+              tableKey: 'tableFreezeTable',
+              since: 1790000000123,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('rejects a table_viewport_frozen frame whose since is not an integer', () => {
@@ -674,33 +709,98 @@ describe('parseSignal', () => {
     }
   })
 
-  it('parses a table_viewport_delta row_updated frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_delta","data":{"page":"hilos_settings","tableKey":"settings","kind":"row_updated","rowKey":"theme","row":{"rowKey":"theme","slots":{"settings":{"key":"theme"}}}}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportDelta') {
-      expect(result.signal.data.kind).toBe('row_updated')
-      expect(result.signal.data.rowKey).toBe('theme')
-      expect(result.signal.data.row).toEqual({
-        rowKey: 'theme',
-        slots: { settings: { key: 'theme' } },
-      })
+  it('reads the table_viewport_delta wire contract frames', async () => {
+    const address = {
+      page: 'viewport_delta_page',
+      tableKey: 'viewportDeltaTable',
     }
+
+    await readWireContract('frame/table_viewport_delta.json').prove({
+      'row-updated': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportDelta',
+            data: {
+              ...address,
+              kind: 'row_updated',
+              rowKey: 'alpha',
+              row: {
+                rowKey: 'alpha',
+                slots: { viewportDeltaRows: { key: 'alpha', label: 'Alpha' } },
+              },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'row-moved': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportDelta',
+            data: {
+              ...address,
+              kind: 'row_moved',
+              rowKey: 'mike',
+              row: {
+                rowKey: 'mike',
+                slots: { viewportDeltaRows: { key: 'mike', label: 'Tango' } },
+              },
+              position: 2,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'row-removed': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportDelta',
+            data: {
+              ...address,
+              kind: 'row_removed',
+              rowKey: 'alpha',
+              reason: 'deleted',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
-  it('parses a table_viewport_count frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_count","data":{"page":"p","tableKey":"t","totalCount":3,"totalExact":true,"pageCount":1}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportCount') {
-      expect(result.signal.data).toMatchObject({
-        totalCount: 3,
-        totalExact: true,
-        pageCount: 1,
-      })
-    }
+  it('reads the table_viewport_count wire contract frames', async () => {
+    const address = { page: 'viewport_count_page', tableKey: 'countingTable' }
+
+    await readWireContract('frame/table_viewport_count.json').prove({
+      'exact-recount': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportCount',
+            data: {
+              ...address,
+              totalCount: 41,
+              totalExact: true,
+              pageCount: 5,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'past-ceiling': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportCount',
+            data: { ...address, totalCount: 500, totalExact: false },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it.each([true, false, undefined])(
@@ -732,7 +832,35 @@ describe('parseSignal', () => {
     expect(result.ok).toBe(false)
   })
 
-  it('parses a table_facet_counts frame', () => {
+  it('reads the table_facet_counts wire contract frame', async () => {
+    await readWireContract('frame/table_facet_counts.json').prove({
+      'label-counts': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableFacetCounts',
+            data: {
+              page: 'table_window_unit_page',
+              tableKey: 'windowUnitTable',
+              facets: {
+                label: {
+                  any: { count: 3, exact: true },
+                  options: {
+                    Alpha: { count: 1, exact: true },
+                    Beta: { count: 2, exact: true },
+                    Gamma: { count: 0, exact: true },
+                  },
+                },
+              },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
+  })
+
+  it('accepts inexact facet counts alongside exact option counts', () => {
     const result = parseSignal(
       '{"type":"table_facet_counts","data":{"page":"p","tableKey":"t","facets":{"channel":{"any":{"count":500,"exact":false},"options":{"email":{"count":412,"exact":true},"sms":{"count":0,"exact":true}}}}}}',
     )
@@ -758,63 +886,105 @@ describe('parseSignal', () => {
     }
   })
 
-  it('parses a table_viewport_append frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_append","data":{"page":"p","tableKey":"t","row":{"rowKey":"x","slots":{}},"totalCount":4,"totalExact":true,"pageCount":1,"firstAnchor":{"key":"a"},"lastAnchor":{"key":"x"}}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportAppend') {
-      expect(result.signal.data).toMatchObject({
-        row: { rowKey: 'x', slots: {} },
-        totalCount: 4,
-        totalExact: true,
-        pageCount: 1,
-        firstAnchor: { key: 'a' },
-        lastAnchor: { key: 'x' },
-      })
-    }
+  it('reads the table_viewport_append wire contract frame', async () => {
+    await readWireContract('frame/table_viewport_append.json').prove({
+      'last-page-tail': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportAppend',
+            data: {
+              page: 'viewport_delta_page',
+              tableKey: 'viewportDeltaTable',
+              row: {
+                rowKey: 'beta',
+                slots: { viewportDeltaRows: { key: 'beta', label: 'Beta' } },
+              },
+              totalCount: 2,
+              totalExact: true,
+              pageCount: 1,
+              firstAnchor: { key: 'alpha' },
+              lastAnchor: { key: 'beta' },
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
-  it('parses a table_viewport_own_create frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_own_create","data":{"page":"p","tableKey":"t","row":{"rowKey":"x","slots":{}},"position":2,"totalCount":4,"totalExact":true,"pageCount":1,"firstAnchor":{"key":"a"},"lastAnchor":{"key":"x"},"requestId":"req-1"}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportOwnCreate') {
-      expect(result.signal.data).toMatchObject({
-        row: { rowKey: 'x', slots: {} },
-        position: 2,
-        totalCount: 4,
-        totalExact: true,
-        pageCount: 1,
-        firstAnchor: { key: 'a' },
-        lastAnchor: { key: 'x' },
-        requestId: 'req-1',
-      })
+  it('reads the table_viewport_own_create wire contract frames', async () => {
+    const ownCreate = {
+      page: 'viewport_delta_page',
+      tableKey: 'viewportDeltaTable',
+      row: {
+        rowKey: 'beta',
+        slots: { viewportDeltaRows: { key: 'beta', label: 'Beta' } },
+      },
+      position: 1,
+      totalExact: true,
+      pageCount: 1,
     }
+
+    await readWireContract('frame/table_viewport_own_create.json').prove({
+      'tracked-action': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportOwnCreate',
+            data: {
+              ...ownCreate,
+              totalCount: 3,
+              firstAnchor: { key: 'alpha' },
+              lastAnchor: { key: 'gamma' },
+              requestId: 'req-1',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'untracked-write': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportOwnCreate',
+            data: {
+              ...ownCreate,
+              totalCount: 2,
+              firstAnchor: { key: 'alpha' },
+              lastAnchor: { key: 'beta' },
+              requestId: null,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
-  it('parses a table_viewport_own_create frame whose write was not tracked', () => {
+  it('parses an own-create frame with null boundaries', () => {
     const result = parseSignal(
       '{"type":"table_viewport_own_create","data":{"page":"p","tableKey":"t","row":{"rowKey":"x","slots":{}},"position":0,"totalCount":1,"totalExact":true,"pageCount":1,"firstAnchor":null,"lastAnchor":null,"requestId":null}}',
     )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportOwnCreate') {
-      expect(result.signal.data.requestId).toBeNull()
-      expect(result.signal.data.firstAnchor).toBeNull()
-      expect(result.signal.data.lastAnchor).toBeNull()
+    if (!result.ok || result.signal.kind !== 'tableViewportOwnCreate') {
+      throw new Error('Expected a tableViewportOwnCreate signal')
     }
+    expect(result.signal.data.row).toStrictEqual({ rowKey: 'x', slots: {} })
+    expect(result.signal.data.requestId).toBeNull()
+    expect(result.signal.data.firstAnchor).toBeNull()
+    expect(result.signal.data.lastAnchor).toBeNull()
   })
 
   it('parses an append frame with null boundaries', () => {
     const result = parseSignal(
       '{"type":"table_viewport_append","data":{"page":"p","tableKey":"t","row":{"rowKey":"x","slots":{}},"totalCount":1,"totalExact":true,"firstAnchor":null,"lastAnchor":null}}',
     )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportAppend') {
-      expect(result.signal.data.firstAnchor).toBeNull()
-      expect(result.signal.data.lastAnchor).toBeNull()
+    if (!result.ok || result.signal.kind !== 'tableViewportAppend') {
+      throw new Error('Expected a tableViewportAppend signal')
     }
+    expect(result.signal.data.row).toStrictEqual({ rowKey: 'x', slots: {} })
+    expect(result.signal.data.firstAnchor).toBeNull()
+    expect(result.signal.data.lastAnchor).toBeNull()
   })
 
   it.each(['table_viewport_append', 'table_viewport_own_create'])(
@@ -836,35 +1006,46 @@ describe('parseSignal', () => {
     },
   )
 
-  it('parses a table_viewport_announce frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_announce","data":{"page":"p","tableKey":"t","rowKey":"x","placement":"above","totalCount":4,"totalExact":true,"pageCount":1}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportAnnounce') {
-      expect(result.signal.data).toMatchObject({
-        rowKey: 'x',
-        placement: 'above',
-        totalCount: 4,
-        totalExact: true,
-        pageCount: 1,
-      })
-    }
+  it('reads the table_viewport_announce wire contract frame', async () => {
+    await readWireContract('frame/table_viewport_announce.json').prove({
+      'above-window': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportAnnounce',
+            data: {
+              page: 'viewport_delta_page',
+              tableKey: 'viewportDeltaTable',
+              rowKey: 'zeta',
+              placement: 'above',
+              totalCount: 3,
+              totalExact: true,
+              pageCount: 1,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
-  it('parses a table_viewport_unannounce frame', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_unannounce","data":{"page":"p","tableKey":"t","rowKey":"x"}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok) {
-      expect(result.signal.kind).toBe('tableViewportUnannounce')
-      expect('data' in result.signal && result.signal.data).toEqual({
-        page: 'p',
-        tableKey: 't',
-        rowKey: 'x',
-      })
-    }
+  it('reads the table_viewport_unannounce wire contract frame', async () => {
+    await readWireContract('frame/table_viewport_unannounce.json').prove({
+      'deleted-outside-window': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableViewportUnannounce',
+            data: {
+              page: 'viewport_delta_page',
+              tableKey: 'viewportDeltaTable',
+              rowKey: 'beta',
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('rejects a table_viewport_unannounce frame without the row key', () => {
@@ -885,6 +1066,72 @@ describe('parseSignal', () => {
     if (!result.ok) {
       expect(result.failure.kind).toBe('invalid-signal-data')
     }
+  })
+
+  it('reads the table_progress wire contract frames', async () => {
+    await readWireContract('frame/table_progress.json').prove({
+      'first-row-judged': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableProgress',
+            data: {
+              page: 'bulk_integration',
+              tableKey: 'bulkIntegrationTable',
+              scope: 'bulk',
+              progressKey: 'bulkIntegrationTable:1',
+              current: 1,
+              total: 4,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+      'run-ended': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableProgress',
+            data: {
+              page: 'bulk_integration',
+              tableKey: 'bulkIntegrationTable',
+              scope: 'bulk',
+              progressKey: 'bulkIntegrationTable:1',
+              current: 4,
+              total: 4,
+              ended: true,
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
+  })
+
+  it('reads the table_bulk_report wire contract frame', async () => {
+    await readWireContract('frame/table_bulk_report.json').prove({
+      'row-gone': (contractCase) => {
+        expect(parseSignal(contractCase.text)).toStrictEqual({
+          ok: true,
+          signal: {
+            kind: 'tableBulkReport',
+            data: {
+              page: 'bulk_integration',
+              tableKey: 'bulkIntegrationTable',
+              progressKey: 'bulkIntegrationTable:1',
+              touched: 3,
+              untouched: [
+                {
+                  rowKey: '3',
+                  reason: 'The row was gone by the time its turn came',
+                },
+              ],
+            },
+            envelope: contractCase.frame,
+          },
+        })
+      },
+    })
   })
 
   it('parses a table_progress frame', () => {
@@ -926,18 +1173,6 @@ describe('parseSignal', () => {
         kind: 'invalid-signal-data',
         type: 'table_progress',
       })
-    }
-  })
-
-  it('parses a table_viewport_count frame that carries no page count', () => {
-    const result = parseSignal(
-      '{"type":"table_viewport_count","data":{"page":"p","tableKey":"t","totalCount":500,"totalExact":false}}',
-    )
-    expect(result.ok).toBe(true)
-    if (result.ok && result.signal.kind === 'tableViewportCount') {
-      expect(result.signal.data.totalCount).toBe(500)
-      expect(result.signal.data.totalExact).toBe(false)
-      expect(result.signal.data.pageCount).toBeUndefined()
     }
   })
 
