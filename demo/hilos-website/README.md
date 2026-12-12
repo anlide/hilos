@@ -27,7 +27,7 @@ root.
 | `/demos` | "Demos" | The catalog in two groups — "Working demos" (Chat, E-commerce shop) and "Application starters" | `frontend/src/views/Demos/Demos.vue`; the cards in `frontend/src/views/Demos/DemoCatalog.vue` |
 | `/video` | "Video" | The video about Hilos under the page head; when it cannot be played, a line leading to `/demos` | `frontend/src/views/Video/Video.vue`; the player in `frontend/src/views/Video/VideoPlayer.vue` |
 | `/history` | "History" | The chronicle from 2007–2009 to the factory of 2026, with the quote of 2023; kosk.online, hleb.studio and hilos-dev.org are external links that open in a new tab | `frontend/src/views/History/History.vue` |
-| `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom (not built yet: HIL-2522) | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
+| `/about` | "About" | What the site is, with links to the factory, the demos, the video and the history; the author's contacts at the bottom | `frontend/src/views/About/About.vue`, in the framework's frame `HilosAboutPage` |
 
 Terms, Privacy and License — with their revision histories and Dependencies —
 are framework pages that carry the site's text; they open from the footer's

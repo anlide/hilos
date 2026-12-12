@@ -177,6 +177,33 @@ describe('renderSite', () => {
     await window.happyDOM.close()
   })
 
+  it('renders the about text and links without browser globals', async () => {
+    const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
+    const window = new Window()
+    window.document.write(files['about.html'])
+    const document = window.document
+
+    const lead = document.querySelector('#app p.lead')
+    const site = lead?.nextElementSibling
+    const navigation = site?.nextElementSibling
+
+    expect(lead?.textContent?.replace(/\s+/g, ' ').trim()).toContain(
+      'This is the official website of Hilos',
+    )
+    expect(site?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      "The site is itself an application on Hilos, built from the same SDK as the framework's demos and by the same factory that builds the framework.",
+    )
+    expect(navigation?.textContent?.replace(/\s+/g, ' ').trim()).toBe(
+      'On it: what Hilos is, how the factory works, the demos, a video and the history of the project since 2009.',
+    )
+    expect(
+      Array.from(navigation?.querySelectorAll('a') ?? [], (link) =>
+        link.getAttribute('href'),
+      ),
+    ).toEqual(['/factory', '/demos', '/video', '/history'])
+    await window.happyDOM.close()
+  })
+
   it('renders the demo catalog without browser globals', async () => {
     const files = await renderSite(TEMPLATE, 'https://hilos-dev.org')
     const window = new Window()
