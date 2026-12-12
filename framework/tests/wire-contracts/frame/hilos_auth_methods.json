@@ -1,0 +1,41 @@
+{
+  "cases": {
+    "providers-unconfigured": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_auth_methods",
+        "data": {
+          "authMethods": [
+            { "key": "password", "name": null, "ready": true },
+            { "key": "passkey", "name": null, "ready": true },
+            { "key": "oauth:github", "name": "GitHub", "ready": false },
+            { "key": "oauth:google", "name": "Google", "ready": false }
+          ],
+          "passkeyAllowsUnproven": false
+        }
+      }
+    },
+    "github-ready": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_auth_methods",
+        "data": {
+          "authMethods": [
+            { "key": "password", "name": null, "ready": true },
+            { "key": "passkey", "name": null, "ready": true },
+            { "key": "oauth:github", "name": "GitHub", "ready": true },
+            { "key": "oauth:google", "name": "Google", "ready": false }
+          ],
+          "passkeyAllowsUnproven": true
+        }
+      }
+    },
+    "no-methods": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_auth_methods",
+        "data": { "authMethods": [], "passkeyAllowsUnproven": false }
+      }
+    }
+  }
+}

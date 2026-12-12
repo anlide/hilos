@@ -55,6 +55,8 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\Agent\AbstractUserAgent;
 use Hilos\Users\DTO\UserThemePickWriteDoneSignalData;
@@ -75,6 +77,7 @@ use Throwable;
 final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int PERSON = 7;
     private const int STRANGER = 9;
@@ -160,6 +163,45 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /** @throws HilosException When an action or a delivery hop fails */
+    public function testThemeAdoptionWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_THEME_ADOPT;
+        WireContract::read('action/hilos_theme_adopt.json')->prove([
+            'adopt' => fn (WireContractCase $case) => $this->assertWireRequest(
+                $case,
+                $this->users,
+                self::TAB_A,
+                $action,
+                ThemeAdoptActionDTO::class,
+                '1',
+                [ThemeAdoptActionDTO::themePick => 'dark'],
+            ),
+            'accepted' => fn (WireContractCase $case) => $case->assertSent($this->themeChoiceReply($action, 'dark')),
+            'signed-out' => function (WireContractCase $case) use ($action): void {
+                Hilos::$db->sessions->findByToken(self::TOKEN_A)->actions->unbindUser();
+                $case->assertSent($this->themeChoiceReply($action, 'dark'));
+            },
+        ]);
+    }
+
+    public function testThemePickWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_THEME_PICK;
+        $read = fn (WireContractCase $case, ?string $pick) => $this->assertWireRequest(
+            $case, $this->users, self::TAB_A, $action, ThemePickActionDTO::class, '1', [ThemePickActionDTO::themePick => $pick],
+        );
+        WireContract::read('action/hilos_theme_pick.json')->prove([
+            'pick' => fn (WireContractCase $case) => $read($case, 'dark'),
+            'reset' => fn (WireContractCase $case) => $read($case, null),
+            'accepted' => fn (WireContractCase $case) => $case->assertSent($this->themeChoiceReply($action, 'dark')),
+            'reset-accepted' => fn (WireContractCase $case) => $case->assertSent($this->themeChoiceReply($action, null)),
+            'signed-out' => function (WireContractCase $case) use ($action): void {
+                Hilos::$db->sessions->findByToken(self::TOKEN_A)->actions->unbindUser();
+                $case->assertSent($this->themeChoiceReply($action, 'dark'));
+            },
+        ]);
+    }
+
     public function testAdoptionRestatesBothTokensAndEveryTabWithoutTellingTheStranger(): void
     {
         $this->submitAdoption(self::TAB_A, 'dark', 'adopt-first');
@@ -587,6 +629,18 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
     }
 
     /**
+     * @param string $action Account theme action to run
+     * @param ?string $pick Theme to save, or null to reset it
+     * @return string The resulting action reply
+     */
+    private function themeChoiceReply(string $action, ?string $pick): string
+    {
+        return $this->choiceReplyFrame($this->users, new WebSocketActionSignalDTO(
+            self::TAB_A, $action, [ThemePickActionDTO::themePick => $pick], '1',
+        ));
+    }
+
+    /**
      * @param string $acceptKey Initiating tab
      * @param string $pick Proposed browser choice
      * @param string $requestId Action correlation
@@ -647,8 +701,8 @@ final class ThemeAccountSessionIntegrationTest extends HilosSessionIntegrationTe
     {
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $frames[] = $queued;
             $signal = SignalDTO::fromArray($queued->toArray());
-            $frames[] = $signal;
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }

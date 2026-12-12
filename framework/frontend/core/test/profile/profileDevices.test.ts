@@ -10,8 +10,22 @@ import {
   type HilosProfileDevice,
   type HilosProfileDeviceKind,
 } from '../../src/base/index.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
+import { readWireContract } from '../wireContract/wireContract.js'
+import { profilePageWireProof } from './profilePageWireProof.js'
 
 describe('profile devices', () => {
+  it('reads the devices page answers from its wire contract', async () => {
+    const page = HilosPages.PROFILE_DEVICES
+    const label = 'Devices'
+    const lead =
+      'Where push notifications are delivered. Not the same as sessions.'
+    await readWireContract('page/hilos_profile_devices.json').prove({
+      'without-factor': profilePageWireProof(page, label, lead, false),
+      'with-factor': profilePageWireProof(page, label, lead, true),
+    })
+  })
+
   it('marks the current and expired push destinations', () => {
     const devices = resolveHilosProfileDevices(
       [

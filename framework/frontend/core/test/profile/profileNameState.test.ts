@@ -17,6 +17,7 @@ import {
   type SessionScopeOptions,
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 const releases: Array<() => void> = []
 
@@ -57,6 +58,7 @@ function fixture(options: SessionScopeOptions = {}) {
     sent: () => sockets.flatMap((socket) => socket.sent),
     open,
     tell,
+    receive: (text: string) => sockets.at(-1)!.receive(text),
     state: (userId: number | null, change: HilosProfileNameChange | null) =>
       tell('hilos_profile_name_state', { userId, change }),
     identity: (id: number | null) =>
@@ -87,17 +89,21 @@ function socketDouble() {
     },
   }
 
+  const receive = (text: string) => {
+    for (const listener of listeners.get('message') ?? []) {
+      listener({ data: text })
+    }
+  }
+
   return {
     socket,
     sent,
     open: () => {
       for (const listener of listeners.get('open') ?? []) listener({})
     },
-    message: (type: string, data: unknown) => {
-      for (const listener of listeners.get('message') ?? []) {
-        listener({ data: JSON.stringify({ type, data }) })
-      }
-    },
+    message: (type: string, data: unknown) =>
+      receive(JSON.stringify({ type, data })),
+    receive,
   }
 }
 
@@ -198,6 +204,54 @@ describe('held profile name STATE', () => {
     expect(hilosProfileNameIdentity.get()).toBe(1)
     expect(hilosProfileNameStateKnown.get()).toBe(true)
     expect(hilosProfileNameState.get()).toEqual({ userId: 1, change: null })
+  })
+
+  it('reads the profile name wire contract through each held phase', async () => {
+    const tab = fixture()
+    tab.identity(1137)
+    const received = vi.fn()
+    tab.connection.on('projectSignal', (signal) => received(signal.type))
+
+    function show(
+      text: string,
+      phase: HilosProfileNameChange['phase'] | null,
+      name = 'Grace',
+      refusal: string | null = null,
+    ) {
+      received.mockClear()
+      tab.receive(text)
+
+      expect(received).toHaveBeenCalledExactlyOnceWith(
+        SIGNAL_PROFILE_NAME_STATE,
+      )
+      expect(hilosProfileNameStateKnown.get()).toBe(true)
+      expect(hilosProfileNameState.get()).toEqual({
+        userId: 1137,
+        change:
+          phase === null
+            ? null
+            : {
+                requestId: expect.any(String),
+                name,
+                phase,
+                refusal,
+              },
+      })
+    }
+
+    await readWireContract('frame/hilos_profile_name_state.json').prove({
+      idle: (sample) => show(sample.text, null),
+      checking: (sample) => show(sample.text, 'checking'),
+      applying: (sample) => show(sample.text, 'applying'),
+      done: (sample) => show(sample.text, 'done'),
+      refused: (sample) =>
+        show(
+          sample.text,
+          'refused',
+          'Katherine',
+          'This name was not accepted because it appears to contain an insult.',
+        ),
+    })
   })
 
   it('holds whole phase snapshots before a view mounts, replaces attempts and clears', () => {

@@ -1,0 +1,12 @@
+{
+  "cases": {
+    "started": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_toast_reading", "data": { "reading": true } }
+    },
+    "stopped": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_toast_reading", "data": { "reading": false } }
+    }
+  }
+}

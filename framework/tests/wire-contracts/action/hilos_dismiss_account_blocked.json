@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_dismiss_account_blocked", "data": {}, "requestId": "1" }
+    },
+    "dismissed": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_dismiss_account_blocked", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "no-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_dismiss_account_blocked",
+          "requestId": "1",
+          "reason": "The session behind this tab could not be found; reload the page and try again"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -1,0 +1,30 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_logout", "data": {}, "requestId": "1" }
+    },
+    "signed-out": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_logout", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "no-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_logout",
+          "requestId": "1",
+          "reason": "The session behind this tab could not be found; reload the page and try again"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -9,6 +9,11 @@
 // follows came later (HIL-707), and the closed window that waits for a return it
 // posted before closing later still (HIL-926).
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { Socket } from '../status/fixtures.js'
+import {
+  readWireContract,
+  type WireContractProof,
+} from '../wireContract/wireContract.js'
 import { type ZodType } from 'zod'
 import {
   type HilosConnection,
@@ -24,6 +29,7 @@ import {
 } from '../../src/connection/actionLifecycle.js'
 import {
   AUTH_ACTION_LINK_OAUTH_START,
+  AUTH_ACTION_OAUTH_CALLBACK,
   AUTH_ACTION_OAUTH_START,
 } from '../../src/auth/authProtocol.js'
 import { createHilosAuthContext } from '../../src/auth/authContext.js'
@@ -47,6 +53,7 @@ import {
 } from '../../src/auth/oauthSignals.js'
 import {
   SIGNAL_TYPE_PAGE_RESPONSE,
+  SIGNAL_TYPE_ACTION_SUCCESS,
   SIGNAL_TYPE_PAGE_SUBSCRIPTION_ERROR,
 } from '../../src/protocol/constants.js'
 import { type ProjectSignal } from '../../src/protocol/parseSignal.js'
@@ -151,6 +158,7 @@ let active: TripWorld | null = null
 function tripWorld(transport?: {
   connection: HilosConnection
   scopes: ScopeManager
+  actions?: ActionLifecycle
   receive: (type: string, data: Record<string, unknown>) => void
 }): TripWorld {
   const listeners: Array<(signal: ProjectSignal) => void> = []
@@ -214,6 +222,8 @@ function tripWorld(transport?: {
       options?: { replySchema?: ZodType },
     ) => {
       world.dispatched.push({ action, payload })
+      if (transport?.actions)
+        return transport.actions.dispatch(action, payload, options)
       if (action === 'hilos_oauth_resume') {
         return {
           requestId: `req-${world.dispatched.length}`,
@@ -1349,5 +1359,148 @@ describe('the OAuth trip machine', () => {
     expect(world.outcomes).toEqual([
       { kind: 'error', message: 'This sign-in link is invalid or incomplete.' },
     ])
+  })
+})
+
+it('proves the OAuth resume wire contract on the replacement socket', async () => {
+  const refusal = 'OAuth login failed. Please try again.'
+  const noSession =
+    'The session behind this tab could not be found; reload the page and try again'
+
+  function resumeProof(known?: boolean | 'no-session'): WireContractProof {
+    return async (wireCase) => {
+      vi.useFakeTimers()
+      const first = new Socket()
+      const returning = new Socket()
+      const { connection, actions } = createHilosConnection({
+        url: 'ws://test/ws',
+        webSocketFactory: vi
+          .fn()
+          .mockReturnValueOnce(first)
+          .mockReturnValueOnce(returning),
+      })
+      const dispatch = vi.spyOn(actions, 'dispatch')
+      const scopes = new ScopeManager()
+      const pages = bindPageScope(connection, scopes, {
+        pageResponseMatchers: new Map([['main', () => true]]),
+      })
+      const world = tripWorld({
+        connection,
+        actions,
+        scopes,
+        receive: (type, data) => first.push(type, data),
+      })
+      const page = { page: 'main', payload: {} }
+
+      function acknowledgeSetup(action: string): void {
+        expect(dispatch.mock.lastCall?.[0]).toBe(action)
+        const requestId = dispatch.mock.results.at(-1)?.value.requestId
+        first.emit('message', {
+          data: JSON.stringify({
+            type: SIGNAL_TYPE_ACTION_SUCCESS,
+            data: { action, requestId },
+            outcome: 'success',
+            requestId,
+          }),
+        })
+      }
+
+      try {
+        pages.subscribe('main')
+        connection.connect()
+        first.emit('open')
+        pages.releaseOnSession()
+        first.push(SIGNAL_TYPE_PAGE_RESPONSE, page)
+        const started = world.oauth.startOAuthLogin(GITHUB)
+        await vi.advanceTimersByTimeAsync(0)
+        acknowledgeSetup(AUTH_ACTION_OAUTH_START)
+        await started
+        first.push(OAUTH_AUTHORIZE_SIGNAL, {
+          acceptKey: 'accept-1',
+          authorizeUrl: AUTHORIZE_URL,
+          tripId: lastTripId(world),
+          provider: GITHUB,
+        })
+        world.courier({
+          type: OAUTH_RETURN_MESSAGE_TYPE,
+          code: 'code-1',
+          state: 'state-1',
+          error: '',
+        })
+        await vi.advanceTimersByTimeAsync(0)
+        acknowledgeSetup(AUTH_ACTION_OAUTH_CALLBACK)
+        const tripKey = world.dispatched.at(-1)?.payload.tripKey
+        expect(tripKey).toMatch(/^[0-9a-f]{32}$/)
+
+        first.emit('close')
+        await vi.advanceTimersByTimeAsync(DEFAULT_RECONNECT_OPTIONS.baseDelayMs)
+        returning.emit('open')
+        pages.releaseOnSession()
+        returning.send.mockClear()
+        returning.push(SIGNAL_TYPE_PAGE_RESPONSE, page)
+
+        expect(returning.send).toHaveBeenCalledOnce()
+        const sent = String(returning.send.mock.lastCall?.[0])
+        expect(JSON.parse(sent).data).toEqual({ tripKey })
+        if (known === undefined) {
+          wireCase.expectSent(sent)
+          return
+        }
+
+        const handle = dispatch.mock.results.at(-1)?.value
+        expect(handle?.sent).toBe(true)
+        const resolved = vi.fn()
+        const rejected = vi.fn()
+        void handle?.done.then(resolved, rejected)
+        await Promise.resolve()
+        expect(resolved).not.toHaveBeenCalled()
+        expect(rejected).not.toHaveBeenCalled()
+
+        returning.emit('message', { data: wireCase.text })
+        await vi.advanceTimersByTimeAsync(0)
+        if (known === 'no-session') {
+          expect(resolved).not.toHaveBeenCalled()
+          expect(rejected).toHaveBeenCalledOnce()
+          const error: unknown = rejected.mock.lastCall?.[0]
+          expect(error).toBeInstanceOf(ActionError)
+          expect(error).toMatchObject({
+            action: 'hilos_oauth_resume',
+            outcome: 'fail',
+            message: noSession,
+            errorCode: undefined,
+          })
+          expect(world.outcomes).toEqual([
+            { kind: 'error', message: noSession },
+          ])
+          expect(world.oauth.trip.get()).toBeNull()
+        } else {
+          expect(rejected).not.toHaveBeenCalled()
+          expect(resolved).toHaveBeenCalledExactlyOnceWith({
+            message: undefined,
+            reply: { known, message: known ? null : refusal },
+          })
+          expect(world.outcomes).toEqual(
+            known ? [] : [{ kind: 'error', message: refusal }],
+          )
+          expect(world.oauth.trip.get()?.phase).toBe(
+            known ? 'exchanging' : undefined,
+          )
+        }
+      } finally {
+        world.oauth.cancelOAuthTrip()
+        world.unbind()
+        active = null
+        connection.close()
+        vi.restoreAllMocks()
+        vi.useRealTimers()
+      }
+    }
+  }
+
+  await readWireContract('action/hilos_oauth_resume.json').prove({
+    request: resumeProof(),
+    'unavailable-trip': resumeProof(false),
+    'known-trip': resumeProof(true),
+    'no-session': resumeProof('no-session'),
   })
 })

@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Demo\OnlineTesting\Agents\OnlineTestingAgent;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Session\DTO\DismissSessionToastActionDTO;
@@ -16,6 +17,8 @@ use Hilos\Auth\Session\SessionToastSeverity;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Router\AgentSignalData;
+use Hilos\Core\Router\DTO\ActionPayloadDTO;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChangeBus;
@@ -35,9 +38,14 @@ use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastStack;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime as StateProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
+use stdClass;
 
 /**
  * The road a session's toast travels, from the sender's raise to the tabs and back (HIL-768).
@@ -53,6 +61,8 @@ use Hilos\Users\AccountStandingResolver;
  */
 final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTestCase
 {
+    use SessionActionWireProof;
+
     /**
      * @var list<string> Framework tables the handshake case needs. `hilos_setting` is the one
      *     framework collection loaded eagerly, so mounting the context reaches for it. The tick
@@ -168,6 +178,28 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
         $this->assertNotSame('', $toasts[0][StateHilosSessionToastStack::TOAST_KEY]);
     }
 
+    public function testSessionToastStackWireContract(): void
+    {
+        $agent = new SessionToastDeliveryTestAgent();
+        $agent->onSignalAgent(
+            new AgentSignalData(data: $this->raise()),
+            'test',
+            HilosSignalConstants::HILOS_SESSION_TOAST_RAISE,
+        );
+        $shown = $this->toastWireFrame();
+        $agent->onAgentAction(
+            self::TAB_A,
+            HilosSignalConstants::HILOS_TOAST_DISMISS,
+            new DismissSessionToastActionDTO($this->raisedKey()),
+        );
+        $empty = $this->toastWireFrame();
+
+        WireContract::read('frame/hilos_session_toasts.json')->prove([
+            'shown' => static fn (WireContractCase $case) => $case->assertSent($shown),
+            'empty' => static fn (WireContractCase $case) => $case->assertSent($empty),
+        ]);
+    }
+
     public function testASessionWithNoLiveSocketIsRaisedNothing(): void
     {
         $agent = new SessionToastDeliveryTestAgent();
@@ -243,6 +275,22 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
         $this->assertNotNull($rotation);
         $this->assertSame($frames[1]->sessionToken, $rotation->sessionToken);
         $this->assertSame([self::TAB_A], $rotation->acceptKeysToDrop);
+    }
+
+    public function testLogoutWireContract(): void
+    {
+        $this->signIn();
+        $agent = new SessionToastDeliveryTestAgent();
+        $action = HilosSignalConstants::HILOS_LOGOUT;
+        $request = new WebSocketActionSignalDTO(self::TAB_B, $action, [], '1');
+        $missing = new WebSocketActionSignalDTO('accept-unbound', $action, $request->data, $request->requestId);
+        $this->withSessionWireTopology(function (?OnlineTestingAgent $recipient) use ($agent, $request, $missing): void {
+            WireContract::read('action/hilos_logout.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $agent, $request, LogoutActionDTO::class),
+                'signed-out' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request, $recipient)),
+                'no-session' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $missing)),
+            ]);
+        }, [self::TAB_A => self::SESSION_TOKEN, self::TAB_B => self::SESSION_TOKEN]);
     }
 
     /**
@@ -345,6 +393,55 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
         $frame = $this->lastToastFrame();
         $this->assertNotNull($frame);
         $this->assertCount(1, $frame->data->toArray()['toasts'] ?? []);
+    }
+
+    public function testToastDismissWireContract(): void
+    {
+        $agent = new SessionToastDeliveryTestAgent();
+        $this->withSessionWireTopology(fn () => WireContract::read('action/hilos_toast_dismiss.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertToastWireRequest(
+                $case,
+                $agent,
+                HilosSignalConstants::HILOS_TOAST_DISMISS,
+                DismissSessionToastActionDTO::class,
+                ['key' => 'k1'],
+            ),
+        ]));
+    }
+
+    public function testToastExpiredWireContract(): void
+    {
+        $agent = new SessionToastDeliveryTestAgent();
+        $this->withSessionWireTopology(fn () => WireContract::read('action/hilos_toast_expired.json')->prove([
+            'request' => fn (WireContractCase $case) => $this->assertToastWireRequest(
+                $case,
+                $agent,
+                HilosSignalConstants::HILOS_TOAST_EXPIRED,
+                SessionToastExpiredActionDTO::class,
+                ['key' => 'k1'],
+            ),
+        ]));
+    }
+
+    public function testToastReadingWireContract(): void
+    {
+        $agent = new SessionToastDeliveryTestAgent();
+        $this->withSessionWireTopology(fn () => WireContract::read('action/hilos_toast_reading.json')->prove([
+            'started' => fn (WireContractCase $case) => $this->assertToastWireRequest(
+                $case,
+                $agent,
+                HilosSignalConstants::HILOS_TOAST_READING,
+                SessionToastReadingActionDTO::class,
+                ['reading' => true],
+            ),
+            'stopped' => fn (WireContractCase $case) => $this->assertToastWireRequest(
+                $case,
+                $agent,
+                HilosSignalConstants::HILOS_TOAST_READING,
+                SessionToastReadingActionDTO::class,
+                ['reading' => false],
+            ),
+        ]));
     }
 
     public function testACountdownReportedInOneTabWaitsWhileTheOtherIsRead(): void
@@ -538,12 +635,53 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
     }
 
     /**
+     * @param WireContractCase $case Browser action frame with no correlated reply
+     * @param SessionToastDeliveryTestAgent $agent Sessions library that owns the action
+     * @param string $action Action expected from the socket
+     * @param class-string<ActionPayloadDTO> $payloadClass DTO declared for the action
+     * @param array<string, string|bool> $expectedData Data the owner must read from the frame
+     */
+    private function assertToastWireRequest(
+        WireContractCase $case,
+        SessionToastDeliveryTestAgent $agent,
+        string $action,
+        string $payloadClass,
+        array $expectedData,
+    ): void {
+        self::assertInstanceOf(stdClass::class, json_decode($case->json(), flags: JSON_THROW_ON_ERROR)->data);
+        $this->assertWireRequest($case, $agent, self::TAB_A, $action, $payloadClass, null, $expectedData);
+    }
+
+    /** @return string Serialized toast stack addressed to the fixture session */
+    private function toastWireFrame(): string
+    {
+        $signal = $this->lastToastSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame($this->sessionHash(), $signal->data->targetSessionTokenHash);
+
+        return WireContractServer::frame($signal);
+    }
+
+    /** @return ?WebSocketSignalData Last toast frame's session address and payload */
+    private function lastToastFrame(): ?WebSocketSignalData
+    {
+        $signal = $this->lastToastSignal();
+        if ($signal === null) {
+            return null;
+        }
+        $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
+
+        return $signal->data;
+    }
+
+    /**
      * Drains the queue and returns the last toast frame in it, ignoring the RT-sync traffic a
      * write leaves behind.
      *
-     * @return ?WebSocketSignalData Last frame addressed to a session, or null when none was queued
+     * @return ?SignalDTO Last toast signal addressed to a session, or null when none was queued
      */
-    private function lastToastFrame(): ?WebSocketSignalData
+    private function lastToastSignal(): ?SignalDTO
     {
         $frame = null;
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
@@ -553,7 +691,7 @@ final class SessionToastDeliveryIntegrationTest extends FrameworkIntegrationTest
                 continue;
             }
             $this->assertInstanceOf(WebSocketSignalData::class, $signal->data);
-            $frame = $signal->data;
+            $frame = $signal;
         }
 
         return $frame;

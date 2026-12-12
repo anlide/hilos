@@ -1,0 +1,51 @@
+{
+  "cases": {
+    "scheduled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_account_standing_state",
+        "data": {
+          "userId": 1137,
+          "accountStanding": {
+            "shown": "deletion_scheduled",
+            "blocked": false,
+            "frozen": false,
+            "deletionEffectiveAt": 1790510400000,
+            "deletionGraceDays": 1,
+            "lapsed": [],
+            "window": [],
+            "mergedInto": null,
+            "mergedIntoName": null
+          },
+          "accountErasure": null,
+          "accountMerge": null,
+          "accountMergeAvailability": { "reserved": false, "available": true }
+        }
+      },
+      "any": { "/data/accountStanding/deletionEffectiveAt": "time" }
+    },
+    "canceled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_account_standing_state",
+        "data": {
+          "userId": 1137,
+          "accountStanding": {
+            "shown": "none",
+            "blocked": false,
+            "frozen": false,
+            "deletionEffectiveAt": null,
+            "deletionGraceDays": null,
+            "lapsed": [],
+            "window": [],
+            "mergedInto": null,
+            "mergedIntoName": null
+          },
+          "accountErasure": null,
+          "accountMerge": null,
+          "accountMergeAvailability": { "reserved": false, "available": true }
+        }
+      }
+    }
+  }
+}

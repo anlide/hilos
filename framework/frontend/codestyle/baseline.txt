@@ -65,18 +65,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_second_factor_state.jso
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_moderation_check.json 1 # HIL-2580
 WIRE-CONTRACT framework/tests/wire-contracts/frame/profile_password_updated.json 1 # HIL-2580
 # HIL-2581 session
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_account_standing_state.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_auth_methods.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_code_delivery.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_code_send_progress.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_impersonation_policy.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_languages_state.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_profile_flows.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_profile_name_state.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_second_factor_policy.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_session_toasts.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_step_up_confirmed.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_theme_settings.json 1 # HIL-2581
 # HIL-2582 account deletion, data export, agreements
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_account_deletion_state.json 1 # HIL-2582
 WIRE-CONTRACT framework/tests/wire-contracts/frame/hilos_data_export_state.json 1 # HIL-2582

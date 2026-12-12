@@ -1,0 +1,101 @@
+{
+  "cases": {
+    "without-factor": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_sessions",
+          "payload": {
+            "data": {
+              "profilePhoto": true,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [],
+                "backupCodesLeft": 0,
+                "backupCodesTotal": 0,
+                "required": false,
+                "resetWait": {
+                  "days": 8,
+                  "pendingDays": null,
+                  "pendingFrom": null,
+                  "defaultDays": 8,
+                  "minDays": 1,
+                  "maxDays": 30
+                },
+                "reset": null
+              },
+              "pageLabel": "Sessions",
+              "pageLead": "Where you are signed in. End one sign-in or all others at once.",
+              "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                { "page": "hilos_profile_sessions", "label": "Sessions" },
+                { "page": "hilos_profile_devices", "label": "Devices" }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "with-factor": {
+      "from": "server",
+      "frame": {
+        "type": "page_response",
+        "data": {
+          "page": "hilos_profile_sessions",
+          "payload": {
+            "data": {
+              "profilePhoto": true,
+              "secondFactor": {
+                "enabled": true,
+                "authenticators": [
+                  {
+                    "id": 1,
+                    "label": "Phone",
+                    "createdAt": 1735689600000,
+                    "lastUsedAt": null
+                  }
+                ],
+                "backupCodesLeft": 1,
+                "backupCodesTotal": 1,
+                "required": false,
+                "resetWait": {
+                  "days": 8,
+                  "pendingDays": null,
+                  "pendingFrom": null,
+                  "defaultDays": 8,
+                  "minDays": 1,
+                  "maxDays": 30
+                },
+                "reset": null
+              },
+              "pageLabel": "Sessions",
+              "pageLead": "Where you are signed in. End one sign-in or all others at once.",
+              "pageBreadcrumb": [{ "page": "hilos_profile", "label": "Profile" }],
+              "pageChildren": [],
+              "pageHeadOwner": {
+                "page": "hilos_profile",
+                "label": "Profile",
+                "lead": "Your account and everything that belongs to it."
+              },
+              "pageTabs": [
+                { "page": "hilos_profile_sessions", "label": "Sessions" },
+                { "page": "hilos_profile_devices", "label": "Devices" }
+              ]
+            }
+          }
+        }
+      },
+      "any": {
+        "/data/payload/data/secondFactor/authenticators/0/id": "id",
+        "/data/payload/data/secondFactor/authenticators/0/createdAt": "time"
+      }
+    }
+  }
+}

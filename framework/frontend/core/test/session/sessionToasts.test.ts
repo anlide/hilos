@@ -4,6 +4,8 @@ import {
   HilosConnection,
   type WebSocketLike,
 } from '../../src/connection/HilosConnection.js'
+import { DEFAULT_RECONNECT_OPTIONS } from '../../src/connection/backoff.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { createSignal } from '../../src/state/signal.js'
 import { createHilosToastStore } from '../../src/state/toasts.js'
 import type {
@@ -19,6 +21,7 @@ import {
   TOAST_ACTION_READING,
 } from '../../src/session/sessionToasts.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** Scripted stand-in for the browser WebSocket; the test drives it explicitly. */
 class MockWebSocket implements WebSocketLike {
@@ -107,11 +110,9 @@ describe('session toast binder', () => {
   })
 
   function boot(): { connection: HilosConnection; store: HilosToastStore } {
-    const connection = new HilosConnection({
+    const { connection } = createHilosConnection({
       url: 'ws://test/ws',
       webSocketFactory: (url) => new MockWebSocket(url),
-      random: () => 1,
-      projectSchemas: { ...SESSION_SIGNAL_SCHEMAS },
     })
     const store = createHilosToastStore()
     bindSessionToasts(connection, store)
@@ -132,11 +133,15 @@ describe('session toast binder', () => {
     )
   }
 
-  /** The action frames this socket has sent, in order. */
+  /** The original action frames this socket has sent, in order. */
+  function actionTexts(): string[] {
+    return MockWebSocket.last.sent.filter((raw) => raw !== 'ping')
+  }
+
   function actions(): { action?: string; data?: unknown }[] {
-    return MockWebSocket.last.sent
-      .filter((raw) => raw !== 'ping')
-      .map((raw) => JSON.parse(raw) as { action?: string; data?: unknown })
+    return actionTexts().map(
+      (raw) => JSON.parse(raw) as { action?: string; data?: unknown },
+    )
   }
 
   /**
@@ -173,7 +178,48 @@ describe('session toast binder', () => {
     expect(store.toasts.get()).toEqual([])
   })
 
-  it('sends the close of a card once, and again if it is raised anew', () => {
+  it('reads the session toast stack wire contract into the store', async () => {
+    const { connection, store } = boot()
+    const received = vi.fn()
+    connection.on('projectSignal', (signal) => received(signal.type))
+
+    try {
+      await readWireContract('frame/hilos_session_toasts.json').prove({
+        shown: (sample) => {
+          MockWebSocket.last.message(sample.text)
+
+          expect(received).toHaveBeenLastCalledWith(SIGNAL_SESSION_TOASTS)
+          expect(store.toasts.get()).toMatchObject([
+            {
+              sessionKey: expect.any(String),
+              message: 'Backup "2026-09-03_11-00-00" is ready.',
+              scope: 'session',
+              severity: 'success',
+              source: 'Backup',
+              destination: '/hilos/backup',
+              repeats: 1,
+            },
+          ])
+        },
+        empty: (sample) => {
+          store.syncSession([card({ key: 'previous-card' })])
+          expect(store.toasts.get()).toHaveLength(1)
+          received.mockClear()
+
+          MockWebSocket.last.message(sample.text)
+
+          expect(received).toHaveBeenCalledExactlyOnceWith(
+            SIGNAL_SESSION_TOASTS,
+          )
+          expect(store.toasts.get()).toEqual([])
+        },
+      })
+    } finally {
+      connection.close()
+    }
+  })
+
+  it('sends the close of a card once, and again if it is raised anew', async () => {
     const { store } = boot()
     deliver([card({ key: 'k1' })])
 
@@ -183,6 +229,9 @@ describe('session toast binder', () => {
     expect(actions()).toEqual([
       { type: 'action', action: TOAST_ACTION_DISMISS, data: { key: 'k1' } },
     ])
+    await readWireContract('action/hilos_toast_dismiss.json').prove({
+      request: (sample) => sample.expectSent(actionTexts()[0]),
+    })
 
     // The server takes the card away and raises the same sentence again: this is
     // a new card, and the answer about it is new too.
@@ -193,7 +242,7 @@ describe('session toast binder', () => {
     expect(actions()).toHaveLength(2)
   })
 
-  it('reports a burned-down countdown of its own tab', () => {
+  it('reports a burned-down countdown of its own tab', async () => {
     const { store } = boot()
     const viewer = store.attach()
     viewer.setViewportHeight(600)
@@ -205,11 +254,14 @@ describe('session toast binder', () => {
     expect(actions()).toEqual([
       { type: 'action', action: TOAST_ACTION_EXPIRED, data: { key: 'k1' } },
     ])
+    await readWireContract('action/hilos_toast_expired.json').prove({
+      request: (sample) => sample.expectSent(actionTexts()[0]),
+    })
     // The card is still up: what happens to it is the server's to say.
     expect(store.toasts.get()).toHaveLength(1)
   })
 
-  it('says when the stack is read here and when it stops being read', () => {
+  it('says when the stack is read here and when it stops being read', async () => {
     const { store } = boot()
     const viewer = store.attach()
 
@@ -228,6 +280,10 @@ describe('session toast binder', () => {
         data: { reading: false },
       },
     ])
+    await readWireContract('action/hilos_toast_reading.json').prove({
+      started: (sample) => sample.expectSent(actionTexts()[0]),
+      stopped: (sample) => sample.expectSent(actionTexts()[1]),
+    })
   })
 
   it('says everything again on a reconnect, because the accept key is new', () => {
@@ -250,7 +306,7 @@ describe('session toast binder', () => {
     vi.advanceTimersByTime(20_000)
     MockWebSocket.last.drop()
     // The backoff opens the replacement socket; nothing this tab said reached it.
-    vi.advanceTimersByTime(1000)
+    vi.advanceTimersByTime(DEFAULT_RECONNECT_OPTIONS.baseDelayMs)
     MockWebSocket.last.open()
 
     expect(actions().map((frame) => frame.action)).toEqual([

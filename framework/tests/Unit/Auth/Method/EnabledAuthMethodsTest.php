@@ -5,10 +5,19 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit\Auth\Method;
 
 use Hilos\Auth\AuthMethodKey;
+use Hilos\Auth\Method\DTO\AuthMethodsSignalData;
 use Hilos\Auth\Method\EnabledAuthMethods;
 use Hilos\Auth\OAuth\OAuthProviderPreset;
+use Hilos\Constants\SignalTypeConstants;
+use Hilos\Core\Router\SignalRouter;
+use Hilos\Core\Router\SignalSource;
+use Hilos\Hilos;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestHilos;
 use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestProviderDirectory;
+use Hilos\Tests\Unit\Auth\Method\Fixtures\AuthMethodTestSettings;
 use PHPUnit\Framework\TestCase;
 
 /**
@@ -107,5 +116,43 @@ final class EnabledAuthMethodsTest extends TestCase
 
         self::assertTrue($ready[OAuthProviderPreset::GITHUB->value]);
         self::assertFalse($ready[OAuthProviderPreset::GOOGLE->value]);
+    }
+
+    public function testAuthMethodsBroadcastWireContract(): void
+    {
+        $disabled = AuthMethodKey::MAGIC_LINK . ',' . AuthMethodKey::SMS;
+        AuthMethodTestHilos::mount($disabled);
+        $unconfigured = $this->broadcastMethods();
+
+        AuthMethodTestProviderDirectory::configureGitHub();
+        AuthMethodTestSettings::$passkeyAllowsUnproven = true;
+        $githubReady = $this->broadcastMethods();
+
+        AuthMethodTestHilos::unmount();
+        $empty = $this->broadcastMethods();
+
+        WireContract::read('frame/hilos_auth_methods.json')->prove([
+            'providers-unconfigured' => static fn (WireContractCase $case) => $case->assertSent($unconfigured),
+            'github-ready' => static fn (WireContractCase $case) => $case->assertSent($githubReady),
+            'no-methods' => static fn (WireContractCase $case) => $case->assertSent($empty),
+        ]);
+    }
+
+    /** @return string The daemon's text for the one queued broadcast */
+    private function broadcastMethods(): string
+    {
+        $previousRouter = Hilos::$sr;
+        Hilos::$sr = new SignalRouter();
+        try {
+            AuthMethodsSignalData::current()->broadcast(new SignalSource(SignalSource::AGENT));
+            $signal = Hilos::$sr->getNextQueuedSignal();
+            self::assertNotNull($signal);
+            self::assertSame(SignalTypeConstants::WS_ALL_CONNECTED, $signal->signalType->getType());
+            self::assertNull(Hilos::$sr->getNextQueuedSignal());
+
+            return WireContractServer::frame($signal);
+        } finally {
+            Hilos::$sr = $previousRouter;
+        }
     }
 }

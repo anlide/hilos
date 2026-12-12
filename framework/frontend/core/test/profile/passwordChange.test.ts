@@ -1,3 +1,9 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import {
+  readWireContract,
+  type WireContractProof,
+} from '../wireContract/wireContract.js'
+import { SIGNAL_TYPE_ACTION_SUCCESS } from '../../src/protocol/constants.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   PROFILE_FLOW_STEP_CODE_SENT,
@@ -644,5 +650,72 @@ describe.each(['password'])('send-progress visibility: %s', () => {
     await sendingNow
     expect(flow.sendProgress.get()).toMatchObject(line('old'))
     dispose()
+  })
+})
+
+it('proves the profile-flow discard wire contract', async () => {
+  const noSession =
+    'The session behind this tab could not be found; reload the page and try again'
+  const discardProof =
+    (reply?: 'accepted' | 'no-session'): WireContractProof =>
+    async (wireCase) => {
+      let flow:
+        ReturnType<typeof createHilosProfilePasswordChangeFlow> | undefined
+      vi.useFakeTimers()
+      try {
+        await sessionActionProof(
+          async ({ actions, socket }) => {
+            tell([record('code_sent')])
+            const dispatch = vi.spyOn(actions, 'dispatch')
+            flow = createHilosProfilePasswordChangeFlow({ actions })
+            const opened = flow.open()
+            function answerOpening(reply: unknown) {
+              const action = dispatch.mock.lastCall?.[0]
+              const requestId = dispatch.mock.results.at(-1)?.value.requestId
+              expect(requestId).toBeDefined()
+              socket.emit('message', {
+                data: JSON.stringify({
+                  type: SIGNAL_TYPE_ACTION_SUCCESS,
+                  data: { action, requestId, reply },
+                  outcome: 'success',
+                  requestId,
+                }),
+              })
+            }
+            answerOpening(SKIP)
+            await vi.advanceTimersByTimeAsync(0)
+            answerOpening(OPENING)
+            await opened
+
+            expect(flow.step.get()).toBe('code')
+            socket.send.mockClear()
+            flow.close()
+            expect(flow.step.get()).toBe('code')
+            return dispatch.mock.results.at(-1)?.value
+          },
+          reply === 'no-session'
+            ? {
+                action: 'hilos_profile_flow_cancel',
+                reason: noSession,
+                errorCode: undefined,
+              }
+            : reply,
+        )(wireCase)
+        await vi.advanceTimersByTimeAsync(0)
+        if (reply === 'accepted') expect(flow?.step.get()).toBe('closed')
+        if (reply === 'no-session') {
+          expect(flow?.step.get()).toBe('code')
+          expect(flow?.refusal.get()).toBe(noSession)
+        }
+      } finally {
+        flow?.dispose()
+        vi.useRealTimers()
+      }
+    }
+
+  await readWireContract('action/hilos_profile_flow_cancel.json').prove({
+    request: discardProof(),
+    discarded: discardProof('accepted'),
+    'no-session': discardProof('no-session'),
   })
 })

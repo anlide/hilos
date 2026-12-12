@@ -1,0 +1,24 @@
+{
+  "cases": {
+    "open": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_flows",
+        "data": {
+          "flows": [
+            {
+              "operation": "change_email",
+              "step": "current_proven",
+              "address": "current@example.test",
+              "target": null
+            }
+          ]
+        }
+      }
+    },
+    "empty": {
+      "from": "server",
+      "frame": { "type": "hilos_profile_flows", "data": { "flows": [] } }
+    }
+  }
+}

@@ -1,3 +1,5 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
@@ -8,8 +10,10 @@ import {
   type ActionHandle,
   type ActionLifecycle,
 } from '../../src/base/index.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import { applyServerTime } from '../../src/session/serverClock.js'
 import { hilosTimeZone } from '../../src/timeZone/timeZoneState.js'
+import { profilePageWireProof } from './profilePageWireProof.js'
 
 afterEach(() => {
   vi.restoreAllMocks()
@@ -17,6 +21,17 @@ afterEach(() => {
 })
 
 describe('profile sessions', () => {
+  it('reads the sessions page answers from its wire contract', async () => {
+    const page = HilosPages.PROFILE_SESSIONS
+    const label = 'Sessions'
+    const lead =
+      'Where you are signed in. End one sign-in or all others at once.'
+    await readWireContract('page/hilos_profile_sessions.json').prove({
+      'without-factor': profilePageWireProof(page, label, lead, false),
+      'with-factor': profilePageWireProof(page, label, lead, true),
+    })
+  })
+
   it('groups live tabs, marks the subscriber, and orders the current session first', () => {
     const sessions = resolveHilosProfileSessions(
       [
@@ -163,5 +178,43 @@ describe('profile sessions', () => {
       { action: 'hilos_session_end', payload: { sessionId: 42 } },
       { action: 'hilos_sessions_end_others', payload: {} },
     ])
+  })
+})
+
+it('proves the session-end wire contract', async () => {
+  const end: Parameters<typeof sessionActionProof>[0] = ({ actions }) =>
+    createHilosProfileSessionActions({ actions }).endSession(2)
+
+  await readWireContract('action/hilos_session_end.json').prove({
+    request: sessionActionProof(end),
+    ended: sessionActionProof(end, { message: 'Session #2 ended' }),
+    'already-ended': sessionActionProof(end, {
+      action: 'hilos_session_end',
+      reason: 'This session has already ended',
+      errorCode: undefined,
+    }),
+  })
+})
+
+it('proves the end-other-sessions wire contract', async () => {
+  const endOthers: Parameters<typeof sessionActionProof>[0] = ({ actions }) =>
+    createHilosProfileSessionActions({ actions }).endOtherSessions()
+
+  await readWireContract('action/hilos_sessions_end_others.json').prove({
+    request: sessionActionProof(endOthers),
+    'none-ended': sessionActionProof(endOthers, {
+      message: 'No other sessions were signed in',
+    }),
+    'one-ended': sessionActionProof(endOthers, {
+      message: 'Signed out of 1 session',
+    }),
+    'several-ended': sessionActionProof(endOthers, {
+      message: 'Signed out of 2 sessions',
+    }),
+    'current-session-ended': sessionActionProof(endOthers, {
+      action: 'hilos_sessions_end_others',
+      reason: 'This session has already ended',
+      errorCode: undefined,
+    }),
   })
 })

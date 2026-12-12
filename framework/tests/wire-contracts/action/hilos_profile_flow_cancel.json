@@ -1,0 +1,35 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_profile_flow_cancel",
+        "data": { "operation": "change_password" },
+        "requestId": "3"
+      }
+    },
+    "discarded": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_profile_flow_cancel", "requestId": "3" },
+        "outcome": "success",
+        "requestId": "3"
+      }
+    },
+    "no-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_profile_flow_cancel",
+          "requestId": "3",
+          "reason": "The session behind this tab could not be found; reload the page and try again"
+        },
+        "outcome": "fail",
+        "requestId": "3"
+      }
+    }
+  }
+}

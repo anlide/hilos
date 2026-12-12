@@ -21,6 +21,9 @@ use Hilos\I18n\DTO\AvailableLanguageRow;
 use Hilos\I18n\DTO\AvailableLanguagesSignalData;
 use Hilos\I18n\DTO\AvailableLocaleRow;
 use Hilos\I18n\Library\I18nLibraryAgent;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
@@ -88,6 +91,23 @@ final class AvailableLanguagesAudienceTest extends TestCase
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
         AvailableLanguagesAudience::onAgentTick($this->agent);
         self::assertNull(Hilos::$sr->getNextQueuedSignal());
+    }
+
+    public function testAvailableLanguagesWireContract(): void
+    {
+        new AvailableLanguagesAudience()->onSourceChange(
+            SourceChange::dbUpdated(HilosDbContext::languages, '1', []),
+            SourceChangeProvenance::LocalWrite,
+        );
+        AvailableLanguagesAudience::onAgentTick($this->agent);
+        $signal = Hilos::$sr->getNextQueuedSignal();
+        self::assertNotNull($signal);
+        self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
+        self::assertSame(AbstractHilosLanguagesGroup::GROUP, $signal->data->targetGroup);
+
+        WireContract::read('frame/hilos_languages_state.json')->prove([
+            'catalog' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($signal)),
+        ]);
     }
 
     /** A failed snapshot read leaves the committed change pending for the next tick. */

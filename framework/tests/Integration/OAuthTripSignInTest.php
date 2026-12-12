@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Hilos\Auth\AccountOperation\AccountMergeAccess;
 use Hilos\Auth\Flow\AuthFlowOutcome;
 use Generator;
@@ -37,6 +39,7 @@ use Hilos\Runtime\State\Item\OAuthPendingLogin;
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosOAuthTrip as ViewHilosOAuthTrip;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use PHPUnit\Framework\Attributes\DataProvider;
 
@@ -51,6 +54,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
 {
+    use SessionActionWireProof;
+
     private const int CREATED_AT = 1788254100000;
 
     /** Cookie the trip is started under. */
@@ -154,6 +159,31 @@ final class OAuthTripSignInTest extends AccountMergeGuardIntegrationTestCase
         self::assertSame(self::USER_ID, $this->trip()?->userId);
         self::assertNull(Hilos::$db->sessions->findByToken(self::SESSION_TOKEN)->userId);
         self::assertCount(0, Hilos::$rt->hilosSessionRotations);
+    }
+
+    public function testOAuthResumeWireContract(): void
+    {
+        self::seedSession(self::SESSION_TOKEN, null, self::CREATED_AT, null);
+        $agent = new OAuthTripSignInTestAgent();
+        $request = new WebSocketActionSignalDTO(
+            self::RETURNING_ACCEPT_KEY,
+            HilosSignalConstants::HILOS_OAUTH_RESUME,
+            [OAuthResumeActionDTO::tripKey => self::TRIP_KEY],
+            '3',
+        );
+        $missing = new WebSocketActionSignalDTO('accept-unbound', $request->action, $request->data, $request->requestId);
+        $this->withSessionWireTopology(function () use ($agent, $request, $missing): void {
+            WireContract::read('action/hilos_oauth_resume.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $agent, $request, OAuthResumeActionDTO::class),
+                'unavailable-trip' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request)),
+                'known-trip' => function (WireContractCase $case) use ($agent, $request): void {
+                    $this->openTrip($agent, self::DROPPED_ACCEPT_KEY);
+                    $case->assertSent($this->dispatchSessionWireAction($agent, $request));
+                    self::assertSame(self::RETURNING_ACCEPT_KEY, $this->trip()?->acceptKey);
+                },
+                'no-session' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $missing)),
+            ]);
+        });
     }
 
     /**

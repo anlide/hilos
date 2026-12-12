@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\DTO\AuthOtherSessionsEndSignalData;
@@ -35,6 +37,7 @@ use Hilos\Runtime\State\Item\HilosSessionConnection;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastStack;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserBrowserTrustRevokeDoneSignalData;
 use Hilos\Users\DTO\UserPasswordChangeDoneSignalData;
@@ -51,6 +54,8 @@ use PHPUnit\Framework\Attributes\DataProvider;
  */
 final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
 {
+    use SessionActionWireProof;
+
     use PersonAgentFrames;
 
     private const int USER_ID = 41;
@@ -319,6 +324,60 @@ final class SessionsEndActionsTest extends HilosSessionIntegrationTestCase
             $this->storedSessionLanguage((int)$other->id),
             'The ended browser keeps the account language it was showing (HIL-2305)',
         );
+    }
+
+    public function testSessionEndWireContract(): void
+    {
+        $this->session(self::CURRENT_TOKEN, self::CURRENT_ACCEPT_KEY);
+        $other = $this->session(self::OTHER_TOKEN, self::OTHER_ACCEPT_KEY);
+        $agent = new SessionsEndActionsAgent();
+        $request = new WebSocketActionSignalDTO(
+            self::CURRENT_ACCEPT_KEY,
+            HilosSignalConstants::HILOS_SESSION_END,
+            [SessionEndActionDTO::sessionId => (int)$other->id],
+            '1',
+        );
+        $this->withSessionWireTopology(function () use ($agent, $request): void {
+            WireContract::read('action/hilos_session_end.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $agent, $request, SessionEndActionDTO::class),
+                'ended' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request)),
+                'already-ended' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request)),
+            ]);
+        });
+    }
+
+    public function testSessionsEndOthersWireContract(): void
+    {
+        $current = $this->session(self::CURRENT_TOKEN, self::CURRENT_ACCEPT_KEY);
+        $agent = new SessionsEndActionsAgent();
+        $request = new WebSocketActionSignalDTO(self::CURRENT_ACCEPT_KEY, HilosSignalConstants::HILOS_SESSIONS_END_OTHERS, [], '1');
+        $this->withSessionWireTopology(function () use ($agent, $request, $current): void {
+            WireContract::read('action/hilos_sessions_end_others.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $agent,
+                    $request,
+                    SessionsEndOthersActionDTO::class,
+                ),
+                'none-ended' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request)),
+                'one-ended' => function (WireContractCase $case) use ($agent, $request): void {
+                    $this->session(self::OTHER_TOKEN, self::OTHER_ACCEPT_KEY);
+
+                    $case->assertSent($this->dispatchSessionWireAction($agent, $request));
+                },
+                'several-ended' => function (WireContractCase $case) use ($agent, $request): void {
+                    $this->session(self::ADMIN_TOKEN, self::ADMIN_ACCEPT_KEY);
+                    $this->session(self::OUTGOING_TOKEN, self::OUTGOING_ACCEPT_KEY);
+
+                    $case->assertSent($this->dispatchSessionWireAction($agent, $request));
+                },
+                'current-session-ended' => function (WireContractCase $case) use ($agent, $request, $current): void {
+                    $current->actions->unbindUser();
+
+                    $case->assertSent($this->dispatchSessionWireAction($agent, $request));
+                },
+            ]);
+        });
     }
 
     public function testEndingAllOthersKeepsCurrentAndAdministratorSessions(): void

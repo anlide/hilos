@@ -1,0 +1,27 @@
+{
+  "cases": {
+    "shown": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_session_toasts",
+        "data": {
+          "toasts": [
+            {
+              "key": "toast-key",
+              "message": "Backup \"2026-09-03_11-00-00\" is ready.",
+              "severity": "success",
+              "source": "Backup",
+              "destination": "/hilos/backup",
+              "repeats": 1
+            }
+          ]
+        }
+      },
+      "any": { "/data/toasts/0/key": "id" }
+    },
+    "empty": {
+      "from": "server",
+      "frame": { "type": "hilos_session_toasts", "data": { "toasts": [] } }
+    }
+  }
+}

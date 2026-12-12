@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Demo\OnlineTesting\Agents\OnlineTestingAgent;
+use Demo\OnlineTesting\Constants\OnlineTestingSignalConstants;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\AbstractUsersLibraryAgent;
@@ -14,10 +16,7 @@ use Hilos\Constants\EnvConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\SignalTypeConstants;
-use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\Config\AgentRegistryKey;
-use Hilos\Core\Agent\Exception\AgentUnknownSignalException;
-use Hilos\Core\Agent\Exception\InvalidAgentSignalPayloadException;
 use Hilos\Core\Exception\ValidationException;
 use Hilos\Core\Execution\ExecutionContext;
 use Hilos\Core\Execution\ExecutionFrame;
@@ -39,7 +38,6 @@ use Hilos\Core\Source\Subscriber\ViewCacheSubscriber;
 use Hilos\Core\Sync\DTO\DbSyncUpdatedSignalData;
 use Hilos\Core\TruthSource\OwnershipDeclaration;
 use Hilos\Core\TruthSource\TruthSourceKeys;
-use Hilos\Core\TruthSource\TruthSourceOperation;
 use Hilos\Core\TruthSource\TruthSourceRegistry;
 use Hilos\Database\Context\HilosDbContext;
 use Hilos\Database\Database;
@@ -63,6 +61,8 @@ use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Utils\Helpers\TimeHelper;
 use PHPUnit\Framework\Attributes\DataProvider;
 use ReflectionProperty;
@@ -71,13 +71,13 @@ use ReflectionProperty;
  * A guest's language choice crosses the real sessions library and the stamped handshake (HIL-2299).
  *
  * Browser actions go through the production router and serialize at every agent hop. One guest
- * browser has two tabs beside a stranger's guest tab and a signed-in tab of a person; the fixture host
- * builds identity from the database, answers a tracked library action after its handshakes and uses the
- * real handshake stamps.
+ * browser has two tabs beside a stranger's guest tab and a signed-in tab of a person. The Online Testing
+ * session host builds identity from the database and answers a tracked library action after its handshakes.
  */
 final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int PERSON = 7;
     private const string TOKEN_GUEST = '0123456789abcdef0123456789abcdef';
@@ -100,7 +100,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
     ];
 
     private GuestLanguageChoiceTestSessionsLibrary $sessions;
-    private GuestLanguageChoiceTestHost $host;
+    private OnlineTestingAgent $host;
     private ?SignalRouter $previousRouter = null;
     private ?RtContext $previousRuntime = null;
     private ?string $previousAppClass = null;
@@ -112,6 +112,27 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
     private int $ruLocaleId;
     private int $ruUaId;
     private int $deId;
+
+    public function testLanguageChoiceWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE;
+        $read = fn (WireContractCase $case, ?int $localeId) => $this->assertWireRequest(
+            $case,
+            $this->sessions,
+            self::TAB_A,
+            $action,
+            GuestLanguageChoiceActionDTO::class,
+            '1',
+            [GuestLanguageChoiceActionDTO::languageId => 2, GuestLanguageChoiceActionDTO::localeId => $localeId],
+        );
+        WireContract::read('action/hilos_guest_language_choice.json')->prove([
+            'choose-region' => fn (WireContractCase $case) => $read($case, 7),
+            'choose-language-only' => fn (WireContractCase $case) => $read($case, null),
+            'accepted' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->ruId, $this->ruUaId)),
+            'language-only-accepted' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->ruId, null)),
+            'unavailable-language' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->deId, null)),
+        ]);
+    }
 
     public function testLanguageFromOneTabIsStoredAndMovesEveryTabOfThatBrowserOnly(): void
     {
@@ -153,7 +174,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
 
         ExecutionContext::run(
             new ExecutionFrame(agentId: $this->host->getId()),
-            static fn () => Hilos::$rt->guestConnections[self::TAB_A]->actions->unregister(),
+            static fn () => Hilos::$rt->connections[self::TAB_A]->actions->unregister(),
         );
         $this->handshake(self::TAB_A, self::TOKEN_GUEST);
         $again = $this->framesFor($this->handshakeFrames($this->carryFrames()), self::TAB_A);
@@ -344,6 +365,19 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         self::assertNull($payload['data']['tabLanguage']);
     }
 
+    /** Loads the real project session host into the framework suite. */
+    public static function setUpBeforeClass(): void
+    {
+        parent::setUpBeforeClass();
+
+        $backend = dirname(__DIR__, 3) . '/demo/online-testing/backend';
+        require_once $backend . '/Constants/AgentType.php';
+        require_once $backend . '/Constants/OnlineTestingSignalConstants.php';
+        require_once $backend . '/Runtime/View/Context/OnlineTestingRtContext.php';
+        require_once $backend . '/Agents/OnlineTestingAgent.php';
+        require_once $backend . '/Hilos.php';
+    }
+
     protected function setUp(): void
     {
         parent::setUp();
@@ -377,7 +411,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         SourceChangeBus::reset();
         SourceChangeBus::subscribe(new ViewCacheSubscriber());
         $this->sessions = new GuestLanguageChoiceTestSessionsLibrary();
-        $this->host = new GuestLanguageChoiceTestHost();
+        $this->host = new OnlineTestingAgent();
         foreach ([$this->sessions, $this->host] as $agent) {
             OwnershipDeclaration::claimAll($agent);
         }
@@ -389,7 +423,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
                 self::TAB_PERSON => self::TOKEN_PERSON,
             ] as $acceptKey => $token) {
                 $session = Hilos::$db->sessions->findByToken($token);
-                Hilos::$rt->guestConnections->actions->register($acceptKey, $session->userId, $token, (int)$session->id);
+                Hilos::$rt->connections->actions->register($acceptKey, $session->userId, $token, (int)$session->id);
             }
         });
         $this->carryFrames();
@@ -556,13 +590,28 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         );
     }
 
+    /**
+     * @param int $languageId Language in the seeded catalog
+     * @param ?int $localeId Chosen region, or null for a language-only choice
+     * @return string The resulting action reply
+     */
+    private function languageChoiceReply(int $languageId, ?int $localeId): string
+    {
+        return $this->choiceReplyFrame($this->sessions, new WebSocketActionSignalDTO(
+            self::TAB_A,
+            HilosSignalConstants::HILOS_GUEST_LANGUAGE_CHOICE,
+            [GuestLanguageChoiceActionDTO::languageId => $languageId, GuestLanguageChoiceActionDTO::localeId => $localeId],
+            '1',
+        ));
+    }
+
     /** @return list<SignalDTO> All frames observed, including the real intermediate hops */
     private function carryFrames(): array
     {
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $frames[] = $queued;
             $signal = SignalDTO::fromArray($queued->toArray());
-            $frames[] = $signal;
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }
@@ -570,7 +619,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
             self::assertInstanceOf(AgentSignalData::class, $signal->data);
             $agent = match ($destination->agentType) {
                 GuestLanguageChoiceTestSessionsLibrary::AGENT_TYPE => $this->sessions,
-                GuestLanguageChoiceTestHost::AGENT_TYPE => $this->host,
+                OnlineTestingAgent::AGENT_TYPE => $this->host,
                 default => self::fail('Unexpected destination: ' . $destination->agentType),
             };
             ExecutionContext::run(new ExecutionFrame(agentId: $agent->getId()), static fn () => $agent->onSignalAgent(
@@ -609,7 +658,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
     private function handshakeFrames(array $frames): array
     {
         $handshakes = [];
-        foreach ($this->framesNamed($frames, GuestLanguageChoiceTestHost::HANDSHAKE_RESPONSE) as $signal) {
+        foreach ($this->framesNamed($frames, OnlineTestingSignalConstants::HANDSHAKE_RESPONSE) as $signal) {
             self::assertSame(SignalTypeConstants::WS_USER, $signal->signalType->getType());
             self::assertInstanceOf(WebSocketSignalData::class, $signal->data);
             self::assertInstanceOf(HandshakeResponseSignalData::class, $signal->data->data);
@@ -707,7 +756,7 @@ final class GuestLanguageChoiceIntegrationTest extends HilosSessionIntegrationTe
         self::assertNull($answers[0]->data->data->reply);
         $lastHandshake = max(array_keys(array_filter(
             $frames,
-            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === GuestLanguageChoiceTestHost::HANDSHAKE_RESPONSE,
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === OnlineTestingSignalConstants::HANDSHAKE_RESPONSE,
         )));
         self::assertGreaterThan($lastHandshake, array_search($answers[0], $frames, true));
         self::assertSame([], $this->framesNamed($frames, SignalConstants::ACTION_ERROR));
@@ -775,53 +824,6 @@ final class GuestLanguageChoiceTestUsersLibrary extends AbstractUsersLibraryAgen
     public const string AGENT_TYPE = 'guest_language_test_users';
 }
 
-/** Minimal project session receiver: the framework's identity builder, the stamped send and the deferred answer. */
-final class GuestLanguageChoiceTestHost extends AbstractAgent
-{
-    public const string AGENT_TYPE = 'guest_language_test_host';
-    public const string HANDSHAKE_RESPONSE = 'handshake_response';
-    public const array AGENT_SIGNALS = [HilosSignalConstants::HILOS_SESSION_STATE => SessionStateSignalData::class];
-    public const array OWNS_RT = [GuestLanguageChoiceTestRuntime::guestConnections => TruthSourceOperation::ALL];
-
-    /** No lifecycle cleanup is needed in this in-process fixture. */
-    public function onStop(): void
-    {
-    }
-
-    /**
-     * @param AgentSignalData $data Serialized session-state wrapper
-     * @param string $sender Sender identity, unused by the fixture
-     * @param string $name Session-state signal name
-     * @throws HilosException When identity construction or runtime settlement fails
-     */
-    public function onSignalAgent(AgentSignalData $data, string $sender, string $name): void
-    {
-        switch ($name) {
-            case HilosSignalConstants::HILOS_SESSION_STATE:
-                if (!$data->data instanceof SessionStateSignalData) {
-                    throw new InvalidAgentSignalPayloadException($name, SessionStateSignalData::class, $data->data);
-                }
-                $state = $data->data;
-                $identity = $this->handshakeIdentity($state);
-                foreach (Hilos::$rt->guestConnections->acceptKeysForSessionFrame($state->acceptKeys, $state->sessionToken) as $acceptKey) {
-                    if (!isset(Hilos::$rt->guestConnections[$acceptKey])) {
-                        Hilos::$rt->guestConnections->actions->register($acceptKey, $state->userId, $state->sessionToken, $state->sessionId);
-                    } else {
-                        Hilos::$rt->guestConnections[$acceptKey]->actions->bindUser($state->userId);
-                    }
-                    $this->sendHandshakeResponse(self::HANDSHAKE_RESPONSE, $acceptKey, $identity, $state);
-                }
-                $initiator = $state->initiatorAcceptKey();
-                if ($state->requestId !== null && $state->action !== null && $initiator !== null) {
-                    $this->sendActionSuccess($initiator, $state->action, $state->requestId);
-                }
-                return;
-            default:
-                throw new AgentUnknownSignalException($name);
-        }
-    }
-}
-
 /** Fixture registry retains the inherited production action declarations. */
 abstract class GuestLanguageChoiceTestHilos extends Hilos
 {
@@ -834,7 +836,7 @@ abstract class GuestLanguageChoiceTestHilos extends Hilos
             AgentRegistryKey::WORKER => IntegrationUserAgent::class,
             AgentRegistryKey::INDEXED => true,
         ],
-        GuestLanguageChoiceTestHost::AGENT_TYPE => [AgentRegistryKey::WORKER => GuestLanguageChoiceTestHost::class],
+        OnlineTestingAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => OnlineTestingAgent::class],
     ];
 }
 
@@ -854,10 +856,10 @@ final class GuestLanguageChoiceTestRouter extends SignalRouter
     }
 }
 
-/** @property-read GuestLanguageChoiceTestConnections $guestConnections Fixture sockets */
+/** @property-read GuestLanguageChoiceTestConnections $connections Fixture sockets */
 final class GuestLanguageChoiceTestRuntime extends RtContext
 {
-    public const string guestConnections = 'guestConnections';
+    public const string connections = 'connections';
 
     /**
      * Mounts a fully represented session-stage collection; every mutation uses actions.
@@ -866,9 +868,9 @@ final class GuestLanguageChoiceTestRuntime extends RtContext
      */
     public function configure(): void
     {
-        $this->_stateCollections[self::guestConnections] = GuestLanguageChoiceTestConnectionStates::init();
+        $this->_stateCollections[self::connections] = GuestLanguageChoiceTestConnectionStates::init();
         $this->setRepresent(
-            self::guestConnections,
+            self::connections,
             GuestLanguageChoiceTestConnections::class,
             GuestLanguageChoiceTestConnectionsActions::class,
             GuestLanguageChoiceTestConnectionActions::class,

@@ -1,0 +1,55 @@
+{
+  "cases": {
+    "queued": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_send_progress",
+        "data": {
+          "state": "queued",
+          "channel": "email",
+          "purpose": "change_password",
+          "detail": null,
+          "ticket": "ticket-1186",
+          "reason": null,
+          "resendAt": null,
+          "expiresAt": null,
+          "message": null
+        }
+      }
+    },
+    "failed": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_send_progress",
+        "data": {
+          "state": "failed",
+          "channel": "email",
+          "purpose": "change_password",
+          "detail": "Mailbox unavailable (550)",
+          "ticket": "ticket-1186",
+          "reason": "code_send_failed",
+          "resendAt": null,
+          "expiresAt": null,
+          "message": "Could not send the code. Please try again."
+        }
+      }
+    },
+    "empty": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_send_progress",
+        "data": {
+          "state": null,
+          "channel": null,
+          "purpose": null,
+          "detail": null,
+          "ticket": null,
+          "reason": null,
+          "resendAt": null,
+          "expiresAt": null,
+          "message": null
+        }
+      }
+    }
+  }
+}

@@ -1,0 +1,64 @@
+{
+  "cases": {
+    "required-for-admins": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_policy",
+        "data": {
+          "enabled": true,
+          "required": "admins",
+          "trustDays": 30,
+          "backupCodes": 10,
+          "resetWaitDefaultDays": 8,
+          "resetWaitMinDays": 1,
+          "resetWaitMaxDays": 30
+        }
+      }
+    },
+    "required-for-everyone": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_policy",
+        "data": {
+          "enabled": true,
+          "required": "everyone",
+          "trustDays": 30,
+          "backupCodes": 10,
+          "resetWaitDefaultDays": 8,
+          "resetWaitMinDays": 1,
+          "resetWaitMaxDays": 30
+        }
+      }
+    },
+    "optional": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_policy",
+        "data": {
+          "enabled": true,
+          "required": "none",
+          "trustDays": 30,
+          "backupCodes": 10,
+          "resetWaitDefaultDays": 8,
+          "resetWaitMinDays": 1,
+          "resetWaitMaxDays": 30
+        }
+      }
+    },
+    "disabled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_second_factor_policy",
+        "data": {
+          "enabled": false,
+          "required": "none",
+          "trustDays": 30,
+          "backupCodes": 10,
+          "resetWaitDefaultDays": 8,
+          "resetWaitMinDays": 1,
+          "resetWaitMaxDays": 30
+        }
+      }
+    }
+  }
+}

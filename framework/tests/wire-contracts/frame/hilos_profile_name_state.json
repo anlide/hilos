@@ -1,0 +1,60 @@
+{
+  "cases": {
+    "idle": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_name_state",
+        "data": { "userId": 1137, "change": null }
+      }
+    },
+    "checking": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_name_state",
+        "data": {
+          "userId": 1137,
+          "change": { "requestId": "rename-1", "name": "Grace", "phase": "checking", "refusal": null }
+        }
+      },
+      "any": { "/data/change/requestId": "id" }
+    },
+    "applying": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_name_state",
+        "data": {
+          "userId": 1137,
+          "change": { "requestId": "rename-1", "name": "Grace", "phase": "applying", "refusal": null }
+        }
+      },
+      "any": { "/data/change/requestId": "id" }
+    },
+    "done": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_name_state",
+        "data": {
+          "userId": 1137,
+          "change": { "requestId": "rename-1", "name": "Grace", "phase": "done", "refusal": null }
+        }
+      },
+      "any": { "/data/change/requestId": "id" }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_profile_name_state",
+        "data": {
+          "userId": 1137,
+          "change": {
+            "requestId": "rename-2",
+            "name": "Katherine",
+            "phase": "refused",
+            "refusal": "This name was not accepted because it appears to contain an insult."
+          }
+        }
+      },
+      "any": { "/data/change/requestId": "id" }
+    }
+  }
+}

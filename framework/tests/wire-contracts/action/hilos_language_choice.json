@@ -1,0 +1,65 @@
+{
+  "cases": {
+    "choose-region": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_language_choice",
+        "data": {
+          "languageId": 2,
+          "localeId": 7
+        },
+        "requestId": "1"
+      }
+    },
+    "choose-language-only": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_language_choice",
+        "data": {
+          "languageId": 2,
+          "localeId": null
+        },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_language_choice",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "language-only-accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_language_choice",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "unavailable-language": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_language_choice",
+          "requestId": "1",
+          "reason": "Choose a language that is switched on."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

@@ -12,6 +12,7 @@ use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\TimeConstants;
 use Hilos\Core\Feature\Definition\AuthFeature;
 use Hilos\Core\Feature\HilosFeature;
+use Hilos\Core\Router\DTO\SignalDTO;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\WebSocketSignalData;
 use Hilos\Core\Source\SourceChangeBus;
@@ -32,6 +33,9 @@ use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastSta
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use ReflectionProperty;
@@ -125,10 +129,16 @@ final class StepUpConfirmedSessionIntegrationTest extends HilosSessionIntegratio
 
         $frames = $this->confirmedFrames();
         self::assertCount(1, $frames);
-        self::assertSame(self::TAB_B, $frames[0]->targetAcceptKey);
-        self::assertNull($frames[0]->targetSessionTokenHash);
-        self::assertInstanceOf(StepUpConfirmedSignalData::class, $frames[0]->data);
-        self::assertSame([StepUpOperationKey::CHANGE_EMAIL, StepUpOperationKey::EXPORT_DATA], $frames[0]->data->operations);
+        $frame = $frames[0]->data;
+        self::assertInstanceOf(WebSocketSignalData::class, $frame);
+        self::assertSame(self::TAB_B, $frame->targetAcceptKey);
+        self::assertNull($frame->targetSessionTokenHash);
+        self::assertInstanceOf(StepUpConfirmedSignalData::class, $frame->data);
+        self::assertSame([StepUpOperationKey::CHANGE_EMAIL, StepUpOperationKey::EXPORT_DATA], $frame->data->operations);
+
+        WireContract::read('frame/hilos_step_up_confirmed.json')->prove([
+            'confirmed' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($frames[0])),
+        ]);
     }
 
     /**
@@ -206,17 +216,14 @@ final class StepUpConfirmedSessionIntegrationTest extends HilosSessionIntegratio
     }
 
     /**
-     * @return list<WebSocketSignalData> Every confirmation frame queued since the last call, in order
+     * @return list<SignalDTO> Every confirmation frame queued since the last call, in order
      */
     private function confirmedFrames(): array
     {
         $frames = [];
         while (($signal = Hilos::$sr?->getNextQueuedSignal()) !== null) {
-            if (
-                $signal->signalName->getName() === HilosSignalConstants::HILOS_STEP_UP_CONFIRMED
-                && $signal->data instanceof WebSocketSignalData
-            ) {
-                $frames[] = $signal->data;
+            if ($signal->signalName->getName() === HilosSignalConstants::HILOS_STEP_UP_CONFIRMED) {
+                $frames[] = $signal;
             }
         }
 

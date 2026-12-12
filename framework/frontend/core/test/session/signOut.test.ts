@@ -1,3 +1,5 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ActionLifecycle,
@@ -172,5 +174,28 @@ describe('signOut', () => {
     expect(() => signOut()).toThrow(
       'signOut() before bindSignOut(): bootHilos binds the control.',
     )
+  })
+})
+
+it('proves the sign-out wire contract', async () => {
+  const signOutOnSocket: Parameters<typeof sessionActionProof>[0] = ({
+    scopes,
+    actions,
+    handshake,
+    onClose,
+  }) => {
+    onClose(bindSignOut(scopes, actions))
+    handshake({ id: 1, name: 'Ada' })
+    return signOut()
+  }
+  await readWireContract('action/hilos_logout.json').prove({
+    request: sessionActionProof(signOutOnSocket),
+    'signed-out': sessionActionProof(signOutOnSocket, 'accepted'),
+    'no-session': sessionActionProof(signOutOnSocket, {
+      action: 'hilos_logout',
+      reason:
+        'The session behind this tab could not be found; reload the page and try again',
+      errorCode: undefined,
+    }),
   })
 })

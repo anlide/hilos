@@ -1,0 +1,25 @@
+{
+  "cases": {
+    "fixed-system": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_theme_settings",
+        "data": { "switchingEnabled": false, "defaultTheme": "system" }
+      }
+    },
+    "fixed-dark": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_theme_settings",
+        "data": { "switchingEnabled": false, "defaultTheme": "dark" }
+      }
+    },
+    "switchable-light": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_theme_settings",
+        "data": { "switchingEnabled": true, "defaultTheme": "light" }
+      }
+    }
+  }
+}

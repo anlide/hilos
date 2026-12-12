@@ -1,0 +1,63 @@
+{
+  "cases": {
+    "pick": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_theme_pick",
+        "data": {
+          "themePick": "dark"
+        },
+        "requestId": "1"
+      }
+    },
+    "reset": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_theme_pick",
+        "data": {
+          "themePick": null
+        },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_theme_pick",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "reset-accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_theme_pick",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "signed-out": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_theme_pick",
+          "requestId": "1",
+          "reason": "Theme choice requires your current signed-in session"
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

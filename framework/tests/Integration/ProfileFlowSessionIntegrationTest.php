@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Hilos\Auth\Session\DTO\ProfileFlowCancelActionDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Generator;
 use Hilos\Auth\Code\DTO\CodeSendStepSignalData;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
@@ -37,6 +40,8 @@ use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastSta
 use Hilos\Runtime\State\Item\ProtectedModeRuntime;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Utils\Helpers\TimeHelper;
 use ReflectionProperty;
@@ -55,6 +60,8 @@ use ReflectionProperty;
  */
 final class ProfileFlowSessionIntegrationTest extends HilosSessionIntegrationTestCase
 {
+    use SessionActionWireProof;
+
     public const string SESSION_TOKEN = '0123456789abcdef0123456789a01182';
 
     public const string OTHER_SESSION_TOKEN = 'fedcba9876543210fedcba9876501182';
@@ -276,6 +283,115 @@ final class ProfileFlowSessionIntegrationTest extends HilosSessionIntegrationTes
         self::assertNull($this->sendLineOf(self::SESSION_TOKEN));
     }
 
+    public function testCodeSendProgressWireContract(): void
+    {
+        self::seedSession(self::SESSION_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $holder = new ProfileFlowSessionTestHolder();
+        $this->openSendLine($holder);
+        $queued = $this->sessionFrame(HilosSignalConstants::HILOS_CODE_SEND_PROGRESS, self::SESSION_TOKEN);
+
+        $holder->onSignalAgent(
+            new AgentSignalData(data: CodeSendStepSignalData::step(
+                self::TICKET,
+                StateHilosCodeSendAttempt::STATE_FAILED,
+                detail: 'Mailbox unavailable (550)',
+                reason: StateHilosCodeSendAttempt::REASON_SEND_FAILED,
+            )),
+            'test',
+            HilosSignalConstants::HILOS_CODE_SEND_STEP,
+        );
+        $failed = $this->sessionFrame(HilosSignalConstants::HILOS_CODE_SEND_PROGRESS, self::SESSION_TOKEN);
+
+        $this->handshake($holder, self::OTHER_BROWSER_TAB, self::OTHER_SESSION_TOKEN);
+        $empty = $this->sessionFrame(HilosSignalConstants::HILOS_CODE_SEND_PROGRESS, self::OTHER_SESSION_TOKEN);
+
+        WireContract::read('frame/hilos_code_send_progress.json')->prove([
+            'queued' => static fn (WireContractCase $case) => $case->assertSent($queued),
+            'failed' => static fn (WireContractCase $case) => $case->assertSent($failed),
+            'empty' => static fn (WireContractCase $case) => $case->assertSent($empty),
+        ]);
+    }
+
+    public function testProfileFlowsWireContract(): void
+    {
+        self::seedSession(self::SESSION_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $holder = new ProfileFlowSessionTestHolder();
+        $this->step($holder, StateHilosProfileFlow::STEP_CURRENT_PROVEN);
+        $this->drain();
+
+        $this->handshake($holder, self::TAB_B, self::SESSION_TOKEN);
+        $open = $this->sessionFrame(HilosSignalConstants::HILOS_PROFILE_FLOWS, self::SESSION_TOKEN);
+
+        $this->handshake($holder, self::OTHER_BROWSER_TAB, self::OTHER_SESSION_TOKEN);
+        $empty = $this->sessionFrame(HilosSignalConstants::HILOS_PROFILE_FLOWS, self::OTHER_SESSION_TOKEN);
+
+        WireContract::read('frame/hilos_profile_flows.json')->prove([
+            'open' => static fn (WireContractCase $case) => $case->assertSent($open),
+            'empty' => static fn (WireContractCase $case) => $case->assertSent($empty),
+        ]);
+    }
+
+    public function testProfileFlowCancelWireContract(): void
+    {
+        self::seedSession(self::SESSION_TOKEN, self::USER_ID, self::CREATED_AT, null);
+        $holder = new ProfileFlowSessionTestHolder();
+        $operation = StepUpOperationKey::CHANGE_PASSWORD;
+        $holder->onSignalAgent(
+            new AgentSignalData(data: new ProfileFlowStepSignalData(
+                self::SESSION_TOKEN,
+                self::USER_ID,
+                $operation,
+                StateHilosProfileFlow::STEP_CURRENT_SENT,
+                self::CURRENT,
+                null,
+                TimeHelper::nowMs() + self::CODE_LIFETIME_MS,
+                self::TAB_A,
+            )),
+            'test',
+            HilosSignalConstants::HILOS_PROFILE_FLOW_STEP,
+        );
+        $this->drain();
+        $hash = ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN);
+        self::assertCount(1, Hilos::$rt->hilosProfileFlows->forSessionTokenHash($hash));
+        $request = new WebSocketActionSignalDTO(
+            self::TAB_A,
+            HilosSignalConstants::HILOS_PROFILE_FLOW_CANCEL,
+            [ProfileFlowCancelActionDTO::operation => $operation],
+            '3',
+        );
+        $missing = new WebSocketActionSignalDTO('accept-unbound', $request->action, $request->data, $request->requestId);
+        $this->withSessionWireTopology(function () use ($holder, $request, $missing): void {
+            WireContract::read('action/hilos_profile_flow_cancel.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest(
+                    $case,
+                    $holder,
+                    $request,
+                    ProfileFlowCancelActionDTO::class,
+                ),
+                'discarded' => function (WireContractCase $case) use ($holder, $request): void {
+                    $reply = $this->sessionReplyFrame($holder, $request, null, function (): array {
+                        $signals = $this->drain();
+                        $list = $this->indexOfList($signals);
+                        self::assertNotNull($list);
+                        self::assertInstanceOf(WebSocketSignalData::class, $signals[$list]->data);
+                        self::assertInstanceOf(ProfileFlowsSignalData::class, $signals[$list]->data->data);
+                        self::assertSame([], $signals[$list]->data->data->flows);
+
+                        return $signals;
+                    });
+                    $case->assertSent($reply);
+                },
+                'no-session' => function (WireContractCase $case) use ($holder, $missing): void {
+                    // The connection still names the person who opened the window, but carries no session.
+                    Hilos::$rt->sessionConnectionsSource()->add(ProfileFlowSessionTestConnection::create($missing->acceptKey, self::USER_ID));
+
+                    $case->assertSent($this->dispatchSessionWireAction($holder, $missing));
+                },
+            ]);
+        });
+        self::assertSame([], Hilos::$rt->hilosProfileFlows->forSessionTokenHash($hash));
+    }
+
     /**
      * Reports one step of the email window of a session, as the users library does.
      *
@@ -366,6 +482,24 @@ final class ProfileFlowSessionIntegrationTest extends HilosSessionIntegrationTes
         }
 
         return $last;
+    }
+
+    /**
+     * @param string $name Signal to take from the holder's queue
+     * @param string $sessionToken Session the frame must be sent to
+     * @return string Serialized frame
+     */
+    private function sessionFrame(string $name, string $sessionToken): string
+    {
+        $frames = array_values(array_filter(
+            $this->drain(),
+            static fn (SignalDTO $signal): bool => $signal->signalName->getName() === $name,
+        ));
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame(ProtectedModeRuntime::hashSessionToken($sessionToken), $frames[0]->data->targetSessionTokenHash);
+
+        return WireContractServer::frame($frames[0]);
     }
 
     /**

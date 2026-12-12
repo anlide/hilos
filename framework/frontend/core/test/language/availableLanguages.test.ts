@@ -26,6 +26,7 @@ import {
   sessionUserId,
 } from '../../src/session/sessionScope.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 const english = {
   id: 1,
@@ -75,7 +76,11 @@ class TestSocket implements WebSocketLike {
   }
 
   message(type: string, data: unknown): void {
-    this.emit('message', { data: JSON.stringify({ type, data }) })
+    this.receive(JSON.stringify({ type, data }))
+  }
+
+  receive(text: string): void {
+    this.emit('message', { data: text })
   }
 
   joins(): unknown[] {
@@ -201,6 +206,36 @@ describe('available languages', () => {
 
     store.clear()
     expect(store.languages.get()).toBeNull()
+  })
+
+  it('reads the languages wire contract into the live catalog', async () => {
+    const { connection, socket, store } = joinAsGuest()
+    const received = vi.fn()
+    connection.on('projectSignal', (signal) => received(signal.type))
+
+    await readWireContract('frame/hilos_languages_state.json').prove({
+      catalog: (sample) => {
+        socket.receive(sample.text)
+
+        expect(received).toHaveBeenCalledExactlyOnceWith(SIGNAL_LANGUAGES_STATE)
+        expect(store.languages.get()).toEqual([
+          {
+            id: 1,
+            code: 'en',
+            nativeName: 'English',
+            locales: [
+              { id: 2, code: 'en', countryCode: null, countryName: null },
+              {
+                id: 3,
+                code: 'en-GB',
+                countryCode: 'gb',
+                countryName: 'United Kingdom',
+              },
+            ],
+          },
+        ])
+      },
+    })
   })
 
   it('keeps the list and warns when its group answer is unreadable', () => {

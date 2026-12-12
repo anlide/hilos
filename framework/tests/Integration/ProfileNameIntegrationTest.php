@@ -85,6 +85,9 @@ use Hilos\Utils\Helpers\TimeHelper;
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Runtime\View\Item\HilosModerationCheck;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AccountStandingResolver;
 use Hilos\Users\DTO\AdminRenameSignalData;
@@ -690,6 +693,40 @@ final class ProfileNameIntegrationTest extends ProfileIntegrationTestCase
         self::assertSame('done', $this->change()->phase);
         $this->assertChecking([]);
         self::assertSame([], $this->take(SignalConstants::ACTION_ERROR));
+    }
+
+    public function testProfileNameStateWireContract(): void
+    {
+        ExecutionContext::run(new ExecutionFrame(agentId: $this->holder->getId()), fn () => $this->holder->onSignalHandshake(
+            new WebSocketHandshakeSignalDTO(headers: [], acceptKey: self::ACCEPT_KEY, cookies: [],
+                clientIp: null, sessionToken: self::SESSION_TOKEN), 'test', 'handshake',
+        ));
+        $idle = $this->take(HilosSignalConstants::HILOS_PROFILE_NAME_STATE);
+        self::assertCount(1, $idle);
+
+        $this->dispatchName('Grace');
+        $checking = $this->take(HilosSignalConstants::HILOS_PROFILE_NAME_STATE);
+        self::assertCount(1, $checking);
+
+        $this->verdict(true, ModerationReason::OK);
+        $finished = $this->take(HilosSignalConstants::HILOS_PROFILE_NAME_STATE);
+        self::assertCount(2, $finished);
+
+        $this->dispatchName('Katherine');
+        self::assertCount(1, $this->take(HilosSignalConstants::HILOS_PROFILE_NAME_STATE));
+        $this->verdict(false, ProfileNameRefusal::REASON_INSULT);
+        $refused = $this->take(HilosSignalConstants::HILOS_PROFILE_NAME_STATE);
+        self::assertCount(1, $refused);
+        self::assertInstanceOf(WebSocketSignalData::class, $refused[0]->data);
+        self::assertSame(ProtectedModeRuntime::hashSessionToken(self::SESSION_TOKEN), $refused[0]->data->targetSessionTokenHash);
+
+        WireContract::read('frame/hilos_profile_name_state.json')->prove([
+            'idle' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($idle[0])),
+            'checking' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($checking[0])),
+            'applying' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($finished[0])),
+            'done' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($finished[1])),
+            'refused' => static fn (WireContractCase $case) => $case->assertSent(WireContractServer::frame($refused[0])),
+        ]);
     }
 
     public function testContinueBeforeItsSourceRowDoesNotLoseOrDuplicateTheAcceptedCheck(): void

@@ -5,6 +5,7 @@ import {
 } from '../../src/connection/actionLifecycle.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
 import { type HilosProfilePageContext } from '../../src/profile/profileRoot.js'
+import { HilosPages } from '../../src/routing/hilosPages.js'
 import {
   type ActionSuccessSignal,
   type ProjectSignal,
@@ -30,6 +31,12 @@ let pageEvents: EventTarget & { visibilityState: DocumentVisibilityState }
 const disposers: (() => void)[] = []
 
 /** A session echo uses the real zone binding; actions use the real lifecycle. */
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
+
 function setup(projectTimeZone = 'Asia/Tokyo') {
   const listeners = new Map<string, Set<(signal: never) => void>>()
   const source = {
@@ -134,6 +141,34 @@ afterEach(() => {
   vi.unstubAllGlobals()
   vi.useRealTimers()
   applyServerTime(Date.now())
+})
+
+it('proves the time zone pick, reset and unknown zone wire frames', async () => {
+  function pick(timeZone: string | null): SessionActionSender {
+    return ({ connection, actions, scopes, onClose }) => {
+      scopes.openPage(HilosPages.PROFILE)
+      const picker = createHilosTimeZonePicker({ connection, actions, scopes })
+      onClose(() => picker.dispose())
+
+      return picker.pick(timeZone)
+    }
+  }
+
+  const warsaw = pick('Europe/Warsaw')
+  const automatic = pick(null)
+  const unknown = pick('Unknown/Zone')
+  await readWireContract('action/hilos_time_zone_pick.json').prove({
+    pick: sessionActionProof(warsaw),
+    reset: sessionActionProof(automatic),
+    'unknown-zone': sessionActionProof(unknown),
+    accepted: sessionActionProof(warsaw, 'accepted'),
+    'reset-accepted': sessionActionProof(automatic, 'accepted'),
+    refused: sessionActionProof(unknown, {
+      action: 'hilos_time_zone_pick',
+      reason: 'Choose a valid IANA time zone or Automatic.',
+      errorCode: undefined,
+    }),
+  })
 })
 
 describe('normalized profile catalog and search', () => {

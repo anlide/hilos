@@ -25,6 +25,7 @@ use Hilos\Auth\StepUp\StepUpOperationKey;
 use Hilos\Auth\StepUp\StepUpSettingsCatalog;
 use Hilos\Constants\CliCommands;
 use Hilos\Constants\CommandConstants;
+use Hilos\Constants\HilosPageConstants;
 use Hilos\Constants\HilosSignalConstants;
 use Hilos\Constants\SignalConstants;
 use Hilos\Constants\TimeConstants;
@@ -97,6 +98,10 @@ use Hilos\Pages\AbstractHilosProfileDataPage;
 use Hilos\Pages\AbstractHilosProfilePage;
 use Hilos\Pages\AbstractHilosTermsPage;
 use Hilos\Pages\Users\AbstractHilosUserPage;
+use Hilos\Pages\Users\AccountStandingAudience;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
+use Hilos\Tests\Fixtures\WireContractServer;
 use Hilos\Runtime\State\Item\HilosSessionRotation as StateHilosSessionRotation;
 use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastStack;
 use Hilos\Runtime\View\Context\RtContext;
@@ -709,6 +714,33 @@ final class AccountStandingIntegrationTest extends ProfileIntegrationTestCase
         foreach ($canceled as $state) {
             self::assertNull($state->accountStanding[AccountStanding::deletionEffectiveAt]);
             self::assertNull($state->accountStanding[AccountStanding::deletionGraceDays]);
+        }
+    }
+
+    public function testAccountStandingStateWireContract(): void
+    {
+        self::accept(self::USER_ID, 'terms', 'second');
+        self::accept(self::USER_ID, 'privacy', 'privacy');
+        $agent = new StandingTestAgent();
+        try {
+            AccountStandingAudience::addSubscriber(self::ADMIN_ACCEPT_KEY, self::USER_ID);
+            Hilos::$db->accountDeletions->actions->request(
+                self::USER_ID,
+                TimeHelper::nowMs() + TimeConstants::SECONDS_PER_DAY * TimeConstants::MS_PER_SECOND,
+            );
+            AccountStandingAudience::onAgentTick($agent);
+            $scheduled = $this->standingCardFrame();
+
+            Hilos::$db->accountDeletions->liveOf(self::USER_ID)->actions->cancel();
+            AccountStandingAudience::onAgentTick($agent);
+            $canceled = $this->standingCardFrame();
+
+            WireContract::read('frame/hilos_account_standing_state.json')->prove([
+                'scheduled' => static fn (WireContractCase $case) => $case->assertSent($scheduled),
+                'canceled' => static fn (WireContractCase $case) => $case->assertSent($canceled),
+            ]);
+        } finally {
+            AccountStandingAudience::removeSubscriber(self::ADMIN_ACCEPT_KEY);
         }
     }
 
@@ -1576,6 +1608,22 @@ final class AccountStandingIntegrationTest extends ProfileIntegrationTestCase
         return $found;
     }
 
+    /** @return string Serialized update sent to the administrator's open card */
+    private function standingCardFrame(): string
+    {
+        $frames = [];
+        while (($signal = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            if ($signal->signalName->getName() === HilosSignalConstants::HILOS_ACCOUNT_STANDING_STATE) {
+                $frames[] = $signal;
+            }
+        }
+        self::assertCount(1, $frames);
+        self::assertInstanceOf(WebSocketSignalData::class, $frames[0]->data);
+        self::assertSame(self::ADMIN_ACCEPT_KEY, $frames[0]->data->targetAcceptKey);
+
+        return WireContractServer::frame($frames[0]);
+    }
+
     /**
      * Drains the queue and returns the first payload sent under one signal name.
      *
@@ -1761,7 +1809,14 @@ abstract class StandingIntegrationHilos extends Hilos
         UploadsAgent::AGENT_TYPE => [AgentRegistryKey::WORKER => UploadsAgent::class],
     ];
 
+    public const array PAGES = [HilosPageConstants::HILOS_USER => StandingTestUserPage::class];
+
     protected const ?string LEGAL_CATALOG = StandingIntegrationCatalog::class;
+}
+
+/** User card serving its live standing to the fixture administrator. */
+final class StandingTestUserPage extends AbstractHilosUserPage
+{
 }
 
 /** Binds the catalog that keeps the person frozen throughout both hold phases. */

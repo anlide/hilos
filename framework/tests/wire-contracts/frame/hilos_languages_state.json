@@ -1,0 +1,23 @@
+{
+  "cases": {
+    "catalog": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_languages_state",
+        "data": {
+          "languages": [
+            {
+              "id": 1,
+              "code": "en",
+              "nativeName": "English",
+              "locales": [
+                { "id": 2, "code": "en", "countryCode": null, "countryName": null },
+                { "id": 3, "code": "en-GB", "countryCode": "gb", "countryName": "United Kingdom" }
+              ]
+            }
+          ]
+        }
+      }
+    }
+  }
+}

@@ -1,3 +1,5 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ActionLifecycle,
@@ -256,5 +258,25 @@ describe('stopImpersonation', () => {
 
   it('throws when nothing is bound', () => {
     expect(() => stopImpersonation()).toThrow(Error)
+  })
+})
+
+it('proves the stop-impersonation wire contract', async () => {
+  const stop: Parameters<typeof sessionActionProof>[0] = ({
+    scopes,
+    actions,
+    onClose,
+  }) => {
+    onClose(bindImpersonation(scopes, actions))
+    return stopImpersonation()
+  }
+  await readWireContract('action/hilos_impersonate_stop.json').prove({
+    request: sessionActionProof(stop),
+    stopped: sessionActionProof(stop, 'accepted'),
+    'no-takeover': sessionActionProof(stop, {
+      action: 'hilos_impersonate_stop',
+      reason: 'Session is not impersonating',
+      errorCode: undefined,
+    }),
   })
 })

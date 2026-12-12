@@ -70,7 +70,7 @@
  * each, and a person edits the file.
  */
 import { readFileSync } from 'node:fs'
-import { fileURLToPath } from 'node:url'
+import { fileURLToPath, URL as NodeURL } from 'node:url'
 import { assert } from 'vitest'
 import {
   FIELD_ACTION,
@@ -142,7 +142,7 @@ export interface WireContract {
   prove(proofs: Readonly<Record<string, WireContractProof>>): Promise<void>
 }
 
-const DEFAULT_HOME = new URL(
+const DEFAULT_HOME = new NodeURL(
   '../../../../tests/wire-contracts/',
   import.meta.url,
 )
@@ -237,8 +237,8 @@ export function readWireContract(
   path: string,
   home: URL = DEFAULT_HOME,
 ): WireContract {
-  const base = home.href.endsWith('/') ? home : new URL(`${home.href}/`)
-  const file = fileURLToPath(new URL(path, base))
+  const base = home.href.endsWith('/') ? home : new NodeURL(`${home.href}/`)
+  const file = fileURLToPath(new NodeURL(path, base))
   const place = `Wire contract ${file}`
   const address = ADDRESS.exec(path)
   if (address === null) {

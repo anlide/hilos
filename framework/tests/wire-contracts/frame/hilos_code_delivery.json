@@ -1,0 +1,32 @@
+{
+  "cases": {
+    "both": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_delivery",
+        "data": { "codeDelivery": { "email": true, "phone": true } }
+      }
+    },
+    "email-only": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_delivery",
+        "data": { "codeDelivery": { "email": true, "phone": false } }
+      }
+    },
+    "phone-only": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_delivery",
+        "data": { "codeDelivery": { "email": false, "phone": true } }
+      }
+    },
+    "neither": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_code_delivery",
+        "data": { "codeDelivery": { "email": false, "phone": false } }
+      }
+    }
+  }
+}

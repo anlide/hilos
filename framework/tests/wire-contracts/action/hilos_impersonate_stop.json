@@ -1,0 +1,26 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": { "type": "action", "action": "hilos_impersonate_stop", "data": {}, "requestId": "1" }
+    },
+    "stopped": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": { "action": "hilos_impersonate_stop", "requestId": "1" },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "no-takeover": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": { "action": "hilos_impersonate_stop", "requestId": "1", "reason": "Session is not impersonating" },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

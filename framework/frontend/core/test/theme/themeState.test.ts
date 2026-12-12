@@ -31,6 +31,12 @@ import {
   setHilosThemePick,
 } from '../../src/theme/themeState.js'
 
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
+
 function fakeStorage(): Storage {
   const entries = new Map<string, string>()
 
@@ -189,6 +195,63 @@ afterEach(() => {
   release = null
   vi.unstubAllGlobals()
   vi.useRealTimers()
+})
+
+describe('theme choice wire contracts', () => {
+  const adoptDark: SessionActionSender = ({
+    connection,
+    actions,
+    scopes,
+    handshake,
+    onClose,
+  }) => {
+    storage.setItem(THEME_PICK_STORAGE_KEY, 'dark')
+    onClose(bindThemeState(connection, scopes, actions))
+    const dispatch = vi.spyOn(actions, 'dispatch')
+    handshake({ id: 1, themePick: null, themePickInitialized: false })
+    expect(dispatch).toHaveBeenCalledOnce()
+
+    return dispatch.mock.results[0]!.value
+  }
+
+  function pick(
+    themePick: Parameters<typeof sendHilosThemePick>[0],
+  ): SessionActionSender {
+    return ({ connection, actions, scopes, handshake, onClose }) => {
+      onClose(bindThemeState(connection, scopes, actions))
+      handshake({ id: 1, themePick: 'light', themePickInitialized: true })
+
+      return sendHilosThemePick(themePick)
+    }
+  }
+
+  it('proves the background adoption request and replies', async () => {
+    await readWireContract('action/hilos_theme_adopt.json').prove({
+      adopt: sessionActionProof(adoptDark),
+      accepted: sessionActionProof(adoptDark, 'accepted'),
+      'signed-out': sessionActionProof(adoptDark, {
+        action: 'hilos_theme_adopt',
+        reason: 'Theme adoption requires your current signed-in session',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('proves the explicit choice and reset requests and replies', async () => {
+    const dark = pick('dark')
+    const reset = pick(null)
+    await readWireContract('action/hilos_theme_pick.json').prove({
+      pick: sessionActionProof(dark),
+      reset: sessionActionProof(reset),
+      accepted: sessionActionProof(dark, 'accepted'),
+      'reset-accepted': sessionActionProof(reset, 'accepted'),
+      'signed-out': sessionActionProof(dark, {
+        action: 'hilos_theme_pick',
+        reason: 'Theme choice requires your current signed-in session',
+        errorCode: undefined,
+      }),
+    })
+  })
 })
 
 describe('explicit account theme choice', () => {

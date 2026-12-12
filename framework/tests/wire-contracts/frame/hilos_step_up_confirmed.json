@@ -1,0 +1,11 @@
+{
+  "cases": {
+    "confirmed": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_step_up_confirmed",
+        "data": { "operations": ["change_email", "export_data"] }
+      }
+    }
+  }
+}

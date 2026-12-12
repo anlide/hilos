@@ -135,24 +135,6 @@ WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile.json 1 # HIL-258
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_security.json 1 # HIL-2580
 WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_sign_in.json 1 # HIL-2580
 # HIL-2581 session
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_dismiss_account_blocked.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_dismiss_session_ack.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_guest_language_choice.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_impersonate_stop.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_language_choice.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_logout.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_oauth_resume.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_profile_flow_cancel.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_session_end.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_sessions_end_others.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_theme_adopt.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_theme_pick.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_time_zone_pick.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_toast_dismiss.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_toast_expired.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_toast_reading.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_devices.json 1 # HIL-2581
-WIRE-CONTRACT framework/tests/wire-contracts/page/hilos_profile_sessions.json 1 # HIL-2581
 # HIL-2582 account deletion, data export, agreements
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_cancel.json 1 # HIL-2582
 WIRE-CONTRACT framework/tests/wire-contracts/action/hilos_account_deletion_code.json 1 # HIL-2582

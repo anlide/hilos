@@ -1,3 +1,8 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import {
+  readWireContract,
+  type WireContractProof,
+} from '../wireContract/wireContract.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import * as oauthLogin from '../../src/auth/oauthLogin.js'
 import { createAuthActions } from '../../src/auth/authActions.js'
@@ -5,6 +10,7 @@ import { createHilosAuthContext } from '../../src/auth/authContext.js'
 import {
   type AuthFlowForm,
   type AuthFlowState,
+  type AuthFlowSubmitOutcome,
 } from '../../src/auth/authFlow.js'
 import {
   type ConnectionState,
@@ -20,7 +26,17 @@ import { bindPageReady } from '../../src/subscription/pageReadyGate.js'
 import { setHilosThemePick } from '../../src/theme/themeState.js'
 import { SIGNAL_TYPE_PAGE_RESPONSE } from '../../src/protocol/constants.js'
 import { consentTerms } from '../legal/consentFixture.js'
-import { codeSendProgressSchema } from '../../src/auth/authSendProgress.js'
+import {
+  bindCodeSendProgress,
+  codeSendProgressSchema,
+  hilosCodeSendProgress,
+  hilosCodeSendProgressFor,
+  SIGNAL_CODE_SEND_PROGRESS,
+  type CodeSendProgressSignalData,
+} from '../../src/auth/authSendProgress.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
+import { PASSWORD_CHANGE_OPERATION } from '../../src/profile/passwordChange.js'
+import { Socket } from '../status/fixtures.js'
 
 const FORM: AuthFlowForm = {
   identifier: 'person@example.test',
@@ -839,5 +855,135 @@ describe('auth action failures', () => {
     const outcome = await actions.onSubmit('submit', SIGN_IN, FORM)
 
     expect(outcome).toEqual({ ok: false, message: 'Wrong email or password.' })
+  })
+})
+
+it('reads the code send progress wire contract into the password window', async () => {
+  const socket = new Socket()
+  const { connection } = createHilosConnection({
+    url: 'ws://test/ws',
+    webSocketFactory: () => socket,
+  })
+  const unbind = bindCodeSendProgress(connection)
+  const progress = hilosCodeSendProgressFor(PASSWORD_CHANGE_OPERATION)
+  const received = vi.fn()
+  connection.on('projectSignal', (signal) => received(signal.type, signal.data))
+  connection.connect()
+  socket.emit('open')
+
+  function receiveSnapshot(text: string, expected: CodeSendProgressSignalData) {
+    received.mockClear()
+    socket.emit('message', { data: text })
+
+    expect(received).toHaveBeenCalledExactlyOnceWith(
+      SIGNAL_CODE_SEND_PROGRESS,
+      expected,
+    )
+    expect(JSON.parse(text).data).toStrictEqual(expected)
+  }
+
+  try {
+    await readWireContract('frame/hilos_code_send_progress.json').prove({
+      queued: (sample) => {
+        const expected = {
+          state: 'queued',
+          channel: 'email',
+          purpose: 'change_password',
+          detail: null,
+          ticket: 'ticket-1186',
+          reason: null,
+          resendAt: null,
+          expiresAt: null,
+          message: null,
+        }
+        receiveSnapshot(sample.text, expected)
+        expect(progress.get()).toEqual(expected)
+      },
+      failed: (sample) => {
+        const expected = {
+          state: 'failed',
+          channel: 'email',
+          purpose: 'change_password',
+          detail: 'Mailbox unavailable (550)',
+          ticket: 'ticket-1186',
+          reason: 'code_send_failed',
+          resendAt: null,
+          expiresAt: null,
+          message: 'Could not send the code. Please try again.',
+        }
+        receiveSnapshot(sample.text, expected)
+        expect(progress.get()).toEqual(expected)
+      },
+      empty: (sample) => {
+        receiveSnapshot(sample.text, {
+          state: null,
+          channel: null,
+          purpose: null,
+          detail: null,
+          ticket: null,
+          reason: null,
+          resendAt: null,
+          expiresAt: null,
+          message: null,
+        })
+        expect(hilosCodeSendProgress.get()).toBeNull()
+        expect(progress.get()).toBeNull()
+      },
+    })
+  } finally {
+    unbind()
+    connection.close()
+  }
+})
+
+it('proves the Continue wire contract', async () => {
+  const reason =
+    'The session behind this tab could not be found; reload the page and try again'
+  function continueProof(expected?: AuthFlowSubmitOutcome): WireContractProof {
+    return async (wireCase) => {
+      let submitted: Promise<AuthFlowSubmitOutcome> | undefined
+      await sessionActionProof(
+        async ({ connection, scopes, actions, socket, handshake, onClose }) => {
+          const pages = bindPageScope(connection, scopes)
+          pages.subscribe('main')
+          onClose(() => pages.unsubscribe())
+          handshake(null)
+          pages.releaseOnSession()
+          socket.send.mockClear()
+
+          const dispatch = vi.spyOn(actions, 'dispatch')
+          const auth = createAuthActions(
+            createHilosAuthContext({
+              connection,
+              scopes,
+              actions,
+              channels: [],
+            }),
+          )
+          submitted = auth.onSubmit('submit', { ...FLOW, step: 'done' }, FORM)
+          await Promise.resolve()
+          const handle = dispatch.mock.results[0]?.value
+          expect(handle).toBeDefined()
+          return handle
+        },
+        expected === undefined
+          ? undefined
+          : expected.ok
+            ? 'accepted'
+            : {
+                action: 'hilos_dismiss_session_ack',
+                reason,
+                errorCode: undefined,
+              },
+      )(wireCase)
+      if (expected !== undefined)
+        await expect(submitted).resolves.toEqual(expected)
+    }
+  }
+
+  await readWireContract('action/hilos_dismiss_session_ack.json').prove({
+    request: continueProof(),
+    dismissed: continueProof({ ok: true }),
+    'no-session': continueProof({ ok: false, message: reason }),
   })
 })

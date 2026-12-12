@@ -1,6 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
+import { EMAIL_CHANGE_OPERATION } from '../../src/profile/emailChange.js'
 import {
   bindProfileFlows,
   hilosProfileFlowFor,
@@ -15,6 +17,8 @@ import {
   SIGNAL_PROFILE_FLOWS,
 } from '../../src/profile/profileFlows.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
+import { Socket } from '../status/fixtures.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** Bind the held list to a fake connection and return what pushes a frame into it. */
 function bound(): (flows: unknown[]) => void {
@@ -108,6 +112,49 @@ describe('profile flows frame', () => {
     // And the empty list is held as the absence it means, not ignored.
     expect(hilosProfileFlows.get()).toEqual([])
     expect(hilosProfileFlowFor('change_email').get()).toBeNull()
+  })
+
+  it('reads the profile flows wire contract into the held list', async () => {
+    const socket = new Socket()
+    const { connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const unbind = bindProfileFlows(connection)
+    const email = hilosProfileFlowFor(EMAIL_CHANGE_OPERATION)
+    const received = vi.fn()
+    connection.on('projectSignal', (signal) => received(signal.type))
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await readWireContract('frame/hilos_profile_flows.json').prove({
+        open: (sample) => {
+          socket.emit('message', { data: sample.text })
+
+          const expected = {
+            operation: 'change_email',
+            step: 'current_proven',
+            address: 'current@example.test',
+            target: null,
+          }
+          expect(received).toHaveBeenCalledExactlyOnceWith(SIGNAL_PROFILE_FLOWS)
+          expect(hilosProfileFlows.get()).toStrictEqual([expected])
+          expect(email.get()).toEqual(expected)
+        },
+        empty: (sample) => {
+          received.mockClear()
+          socket.emit('message', { data: sample.text })
+
+          expect(received).toHaveBeenCalledExactlyOnceWith(SIGNAL_PROFILE_FLOWS)
+          expect(hilosProfileFlows.get()).toEqual([])
+          expect(email.get()).toBeNull()
+        },
+      })
+    } finally {
+      unbind()
+      connection.close()
+    }
   })
 
   it('is merged into every connection rather than one project at a time', () => {

@@ -28,6 +28,12 @@ import { bindSignOut } from '../../src/session/signOut.js'
 import { ScopeManager } from '../../src/state/ScopeManager.js'
 import { subscribeSignal } from '../../src/state/signal.js'
 
+import {
+  sessionActionProof,
+  type SessionActionSender,
+} from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
+
 const GERMAN: HilosLanguageChoice = { languageId: 2, localeId: 7 }
 const ENGLISH: HilosLanguageChoice = { languageId: 1, localeId: null }
 
@@ -334,6 +340,54 @@ describe('reading the choice off a handshake response', () => {
     connection.deliver(carried[0]!)
 
     expect(hilosLanguageChoice.get()).toEqual(GERMAN)
+  })
+})
+
+describe('language choice wire contracts', () => {
+  function choose(
+    currentUser: typeof PERSON | null,
+    choice: HilosLanguageChoice,
+  ): SessionActionSender {
+    return ({ connection, actions, scopes, handshake, onClose }) => {
+      vi.stubGlobal('location', new URL('https://example.org/'))
+      onClose(bindSignOut(scopes, actions))
+      onClose(bindLanguageChoiceState(connection, actions))
+      handshake(currentUser)
+
+      return sendHilosLanguageChoice(choice)
+    }
+  }
+
+  it('proves the guest language requests and replies', async () => {
+    const regionalChoice = choose(null, GERMAN)
+    const languageOnly = choose(null, { ...GERMAN, localeId: null })
+    await readWireContract('action/hilos_guest_language_choice.json').prove({
+      'choose-region': sessionActionProof(regionalChoice),
+      'choose-language-only': sessionActionProof(languageOnly),
+      accepted: sessionActionProof(regionalChoice, 'accepted'),
+      'language-only-accepted': sessionActionProof(languageOnly, 'accepted'),
+      'unavailable-language': sessionActionProof(regionalChoice, {
+        action: 'hilos_guest_language_choice',
+        reason: 'Choose a language that is switched on.',
+        errorCode: undefined,
+      }),
+    })
+  })
+
+  it('proves the account language requests and replies', async () => {
+    const regionalChoice = choose(PERSON, GERMAN)
+    const languageOnly = choose(PERSON, { ...GERMAN, localeId: null })
+    await readWireContract('action/hilos_language_choice.json').prove({
+      'choose-region': sessionActionProof(regionalChoice),
+      'choose-language-only': sessionActionProof(languageOnly),
+      accepted: sessionActionProof(regionalChoice, 'accepted'),
+      'language-only-accepted': sessionActionProof(languageOnly, 'accepted'),
+      'unavailable-language': sessionActionProof(regionalChoice, {
+        action: 'hilos_language_choice',
+        reason: 'Choose a language that is switched on.',
+        errorCode: undefined,
+      }),
+    })
   })
 })
 

@@ -1,3 +1,5 @@
+import { sessionActionProof } from '../wireContract/sessionActionProof.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ActionLifecycle,
@@ -184,5 +186,27 @@ describe('dismissAccountBlocked', () => {
 
   it('throws when nothing is bound', () => {
     expect(() => dismissAccountBlocked()).toThrow(Error)
+  })
+})
+
+it('proves the dismiss-blocked-account wire contract', async () => {
+  const dismiss: Parameters<typeof sessionActionProof>[0] = ({
+    scopes,
+    actions,
+    connection,
+    onClose,
+  }) => {
+    onClose(bindAccountBlocked(scopes, actions, connection))
+    return dismissAccountBlocked()
+  }
+  await readWireContract('action/hilos_dismiss_account_blocked.json').prove({
+    request: sessionActionProof(dismiss),
+    dismissed: sessionActionProof(dismiss, 'accepted'),
+    'no-session': sessionActionProof(dismiss, {
+      action: 'hilos_dismiss_account_blocked',
+      reason:
+        'The session behind this tab could not be found; reload the page and try again',
+      errorCode: undefined,
+    }),
   })
 })

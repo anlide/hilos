@@ -53,6 +53,8 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserTimeZoneWriteDoneSignalData;
 use Hilos\Users\DTO\UserTimeZoneWriteSignalData;
@@ -69,6 +71,7 @@ use PHPUnit\Framework\Attributes\DataProvider;
 final class TimeZoneAccountSessionIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int PERSON = 7;
     private const int STRANGER = 9;
@@ -233,6 +236,22 @@ final class TimeZoneAccountSessionIntegrationTest extends HilosSessionIntegratio
                 self::assertNotSame(self::TAB_STRANGER, $signal->data->targetAcceptKey);
             }
         }
+    }
+
+    public function testTimeZonePickWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_TIME_ZONE_PICK;
+        $read = fn (WireContractCase $case, ?string $timeZone) => $this->assertWireRequest(
+            $case, $this->users, self::TAB_A, $action, TimeZonePickActionDTO::class, '1', [TimeZonePickActionDTO::timeZone => $timeZone],
+        );
+        WireContract::read('action/hilos_time_zone_pick.json')->prove([
+            'pick' => fn (WireContractCase $case) => $read($case, 'Europe/Warsaw'),
+            'reset' => fn (WireContractCase $case) => $read($case, null),
+            'unknown-zone' => fn (WireContractCase $case) => $read($case, 'Unknown/Zone'),
+            'accepted' => fn (WireContractCase $case) => $case->assertSent($this->timeZoneReply('Europe/Warsaw')),
+            'reset-accepted' => fn (WireContractCase $case) => $case->assertSent($this->timeZoneReply(null)),
+            'refused' => fn (WireContractCase $case) => $case->assertSent($this->timeZoneReply('Unknown/Zone')),
+        ]);
     }
 
     public function testAnUnknownBrowserChoiceReturnsTheOwnersCorrelatedFailureWithoutRestating(): void
@@ -438,6 +457,17 @@ final class TimeZoneAccountSessionIntegrationTest extends HilosSessionIntegratio
     }
 
     /**
+     * @param ?string $timeZone The zone to send, or null for Automatic
+     * @return string The resulting action reply
+     */
+    private function timeZoneReply(?string $timeZone): string
+    {
+        return $this->choiceReplyFrame($this->users, new WebSocketActionSignalDTO(
+            self::TAB_A, HilosSignalConstants::HILOS_TIME_ZONE_PICK, [TimeZonePickActionDTO::timeZone => $timeZone], '1',
+        ));
+    }
+
+    /**
      * @param string $acceptKey Tab arriving or reconnecting
      * @param string $token Browser cookie token
      */
@@ -454,8 +484,8 @@ final class TimeZoneAccountSessionIntegrationTest extends HilosSessionIntegratio
     {
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $frames[] = $queued;
             $signal = SignalDTO::fromArray($queued->toArray());
-            $frames[] = $signal;
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }

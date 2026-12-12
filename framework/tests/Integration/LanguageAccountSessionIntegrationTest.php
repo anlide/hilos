@@ -60,6 +60,8 @@ use Hilos\Runtime\View\Item\HilosSessionConnection;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
 use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
 use Hilos\Socket\WebSocket\DTO\WebSocketHandshakeSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\DTO\UserLanguageWriteDoneSignalData;
 use Hilos\Users\DTO\UserLanguageWriteSignalData;
@@ -76,6 +78,7 @@ use ReflectionProperty;
 final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegrationTestCase
 {
     use PersonAgentFrames;
+    use SessionActionWireProof;
 
     private const int PERSON = 7;
     private const int STRANGER = 9;
@@ -164,6 +167,27 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
             $tabLocaleId,
             [self::TAB_C, 'language-new-tab'],
         );
+    }
+
+    public function testLanguageChoiceWireContract(): void
+    {
+        $action = HilosSignalConstants::HILOS_LANGUAGE_CHOICE;
+        $read = fn (WireContractCase $case, ?int $localeId) => $this->assertWireRequest(
+            $case,
+            $this->users,
+            self::TAB_A,
+            $action,
+            LanguageChoiceActionDTO::class,
+            '1',
+            [LanguageChoiceActionDTO::languageId => 2, LanguageChoiceActionDTO::localeId => $localeId],
+        );
+        WireContract::read('action/hilos_language_choice.json')->prove([
+            'choose-region' => fn (WireContractCase $case) => $read($case, 7),
+            'choose-language-only' => fn (WireContractCase $case) => $read($case, null),
+            'accepted' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->ruId, $this->ruUaId)),
+            'language-only-accepted' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->ruId, null)),
+            'unavailable-language' => fn (WireContractCase $case) => $case->assertSent($this->languageChoiceReply($this->deId, null)),
+        ]);
     }
 
     public function testVariantChoiceFromSessionARestatesAllTabsOfBothSessions(): void
@@ -643,13 +667,28 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
         ));
     }
 
+    /**
+     * @param int $languageId Language in the seeded catalog
+     * @param ?int $localeId Chosen region, or null for a language-only choice
+     * @return string The resulting action reply
+     */
+    private function languageChoiceReply(int $languageId, ?int $localeId): string
+    {
+        return $this->choiceReplyFrame($this->users, new WebSocketActionSignalDTO(
+            self::TAB_A,
+            HilosSignalConstants::HILOS_LANGUAGE_CHOICE,
+            [LanguageChoiceActionDTO::languageId => $languageId, LanguageChoiceActionDTO::localeId => $localeId],
+            '1',
+        ));
+    }
+
     /** @return list<SignalDTO> All frames observed, including the real intermediate hops */
     private function carryFrames(): array
     {
         $frames = [];
         while (($queued = Hilos::$sr->getNextQueuedSignal()) !== null) {
+            $frames[] = $queued;
             $signal = SignalDTO::fromArray($queued->toArray());
-            $frames[] = $signal;
             if ($signal->signalType->getType() !== SignalTypeConstants::AGENT_SIGNAL) {
                 continue;
             }
@@ -676,6 +715,7 @@ final class LanguageAccountSessionIntegrationTest extends HilosSessionIntegratio
 
         return $frames;
     }
+
 
     private function agentDestination(SignalDTO $signal): AgentDestination
     {

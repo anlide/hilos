@@ -7,8 +7,11 @@ import {
   stepUpConfirmedSchema,
 } from '../../src/auth/stepUpConfirmed.js'
 import { type HilosConnection } from '../../src/connection/HilosConnection.js'
+import { createHilosConnection } from '../../src/connection/createHilosConnection.js'
 import { SESSION_SIGNAL_SCHEMAS } from '../../src/session/sessionScope.js'
 import { subscribeSignal } from '../../src/state/signal.js'
+import { Socket } from '../status/fixtures.js'
+import { readWireContract } from '../wireContract/wireContract.js'
 
 /** Bind the held frame to a fake connection and return what pushes a frame into it. */
 function bound(): (operations: string[]) => void {
@@ -63,6 +66,37 @@ describe('step-up confirmed frame', () => {
     expect(heard).toHaveBeenCalledTimes(2)
     expect(hilosStepUpConfirmed.get()).not.toBe(first)
     stop()
+  })
+
+  it('reads the step-up confirmed wire contract into the held operations', async () => {
+    const socket = new Socket()
+    const { connection } = createHilosConnection({
+      url: 'ws://test/ws',
+      webSocketFactory: () => socket,
+    })
+    const unbind = bindStepUpConfirmed(connection)
+    const received = vi.fn()
+    connection.on('projectSignal', (signal) => received(signal.type))
+    connection.connect()
+    socket.emit('open')
+
+    try {
+      await readWireContract('frame/hilos_step_up_confirmed.json').prove({
+        confirmed: (sample) => {
+          socket.emit('message', { data: sample.text })
+
+          expect(received).toHaveBeenCalledExactlyOnceWith(
+            SIGNAL_STEP_UP_CONFIRMED,
+          )
+          expect(hilosStepUpConfirmed.get()).toEqual({
+            operations: ['change_email', 'export_data'],
+          })
+        },
+      })
+    } finally {
+      unbind()
+      connection.close()
+    }
   })
 
   it('is merged into every connection rather than one project at a time', () => {

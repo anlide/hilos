@@ -4,6 +4,9 @@ declare(strict_types=1);
 
 namespace Hilos\Tests\Integration;
 
+use Demo\OnlineTesting\Agents\OnlineTestingAgent;
+use Hilos\Socket\WebSocket\DTO\WebSocketActionSignalDTO;
+use Hilos\Tests\Fixtures\WireContract;
 use Generator;
 use Hilos\Auth\Library\AbstractSessionsLibraryAgent;
 use Hilos\Auth\Library\DTO\AuthSessionGrantSignalData;
@@ -37,6 +40,7 @@ use Hilos\Runtime\State\Item\HilosSessionToastStack as StateHilosSessionToastSta
 use Hilos\Runtime\View\Context\RtContext;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\Command\DTO\CommandRequestDTO;
+use Hilos\Tests\Fixtures\WireContractCase;
 use Hilos\Tests\Unit\Auth\Session\ImpersonationTwoStepTest;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use Hilos\Users\AdminCommandConstants;
@@ -78,6 +82,8 @@ use Hilos\Utils\Helpers\TimeHelper;
  */
 final class ImpersonationCommandRouteIntegrationTest extends FrameworkIntegrationTestCase
 {
+    use SessionActionWireProof;
+
     /** Token of the acting session; the shape SessionToken accepts. */
     private const string TOKEN = '4f9c1b8e2d7a6053c4e1f8b90a2d3c56';
 
@@ -467,6 +473,21 @@ final class ImpersonationCommandRouteIntegrationTest extends FrameworkIntegratio
         self::assertSame(HilosSignalConstants::HILOS_IMPERSONATE_STOP, $state->action);
         self::assertSame(self::ADMIN_USER_ID, $state->userId);
         self::assertSame([self::ADMIN_USER_ID, null], self::soleSessionIds());
+    }
+
+    public function testImpersonationStopWireContract(): void
+    {
+        self::seedSession(self::TOKEN, self::TARGET_USER_ID, self::ADMIN_USER_ID);
+        $this->mountLiveConnection();
+        $agent = new ImpersonationRouteTestAgent();
+        $request = new WebSocketActionSignalDTO(self::ACCEPT_KEY, HilosSignalConstants::HILOS_IMPERSONATE_STOP, [], '1');
+        $this->withSessionWireTopology(function (?OnlineTestingAgent $recipient) use ($agent, $request): void {
+            WireContract::read('action/hilos_impersonate_stop.json')->prove([
+                'request' => fn (WireContractCase $case) => $this->assertSessionWireRequest($case, $agent, $request, ImpersonateStopActionDTO::class),
+                'stopped' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request, $recipient)),
+                'no-takeover' => fn (WireContractCase $case) => $case->assertSent($this->dispatchSessionWireAction($agent, $request, $recipient)),
+            ]);
+        }, [self::ACCEPT_KEY => self::TOKEN]);
     }
 
     /**

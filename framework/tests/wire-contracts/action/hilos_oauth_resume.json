@@ -1,0 +1,53 @@
+{
+  "cases": {
+    "request": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_oauth_resume",
+        "data": { "tripKey": "fedcba9876543210fedcba9876543210" },
+        "requestId": "3"
+      },
+      "any": { "/data/tripKey": "id" }
+    },
+    "unavailable-trip": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_oauth_resume",
+          "requestId": "3",
+          "reply": { "known": false, "message": "OAuth login failed. Please try again." }
+        },
+        "outcome": "success",
+        "requestId": "3"
+      }
+    },
+    "known-trip": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_oauth_resume",
+          "requestId": "3",
+          "reply": { "known": true, "message": null }
+        },
+        "outcome": "success",
+        "requestId": "3"
+      }
+    },
+    "no-session": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_oauth_resume",
+          "requestId": "3",
+          "reason": "The session behind this tab could not be found; reload the page and try again"
+        },
+        "outcome": "fail",
+        "requestId": "3"
+      }
+    }
+  }
+}

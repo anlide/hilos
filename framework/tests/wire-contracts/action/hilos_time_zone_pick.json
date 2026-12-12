@@ -1,0 +1,74 @@
+{
+  "cases": {
+    "pick": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_time_zone_pick",
+        "data": {
+          "timeZone": "Europe/Warsaw"
+        },
+        "requestId": "1"
+      }
+    },
+    "reset": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_time_zone_pick",
+        "data": {
+          "timeZone": null
+        },
+        "requestId": "1"
+      }
+    },
+    "unknown-zone": {
+      "from": "browser",
+      "frame": {
+        "type": "action",
+        "action": "hilos_time_zone_pick",
+        "data": {
+          "timeZone": "Unknown/Zone"
+        },
+        "requestId": "1"
+      }
+    },
+    "accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_time_zone_pick",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "reset-accepted": {
+      "from": "server",
+      "frame": {
+        "type": "action_success",
+        "data": {
+          "action": "hilos_time_zone_pick",
+          "requestId": "1"
+        },
+        "outcome": "success",
+        "requestId": "1"
+      }
+    },
+    "refused": {
+      "from": "server",
+      "frame": {
+        "type": "action_error",
+        "data": {
+          "action": "hilos_time_zone_pick",
+          "requestId": "1",
+          "reason": "Choose a valid IANA time zone or Automatic."
+        },
+        "outcome": "fail",
+        "requestId": "1"
+      }
+    }
+  }
+}

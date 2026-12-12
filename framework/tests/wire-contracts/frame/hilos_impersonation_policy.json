@@ -1,0 +1,49 @@
+{
+  "cases": {
+    "view-only": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_impersonation_policy",
+        "data": {
+          "viewOnly": true,
+          "carryAdmin": false,
+          "allowed": true,
+          "accountAccess": false,
+          "blocked": true,
+          "frozen": true,
+          "equal": true
+        }
+      }
+    },
+    "may-act": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_impersonation_policy",
+        "data": {
+          "viewOnly": false,
+          "carryAdmin": false,
+          "allowed": true,
+          "accountAccess": false,
+          "blocked": true,
+          "frozen": true,
+          "equal": true
+        }
+      }
+    },
+    "disabled": {
+      "from": "server",
+      "frame": {
+        "type": "hilos_impersonation_policy",
+        "data": {
+          "viewOnly": false,
+          "carryAdmin": false,
+          "allowed": false,
+          "accountAccess": false,
+          "blocked": true,
+          "frozen": true,
+          "equal": true
+        }
+      }
+    }
+  }
+}
