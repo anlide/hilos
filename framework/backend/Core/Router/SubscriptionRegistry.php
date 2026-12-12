@@ -604,19 +604,24 @@ final class SubscriptionRegistry
      *
      * A test-and-set rather than a setter with a reader beside it: the answer has to be the
      * state BEFORE this call, and two calls would leave room for the second flush of the same
-     * tick to read the flag this one had not written yet. A debt being paid was told already, so
-     * the answer is false; the failure is kept for the exit of the paying frame, which then leaves
-     * the debt standing, because that page was assembled before it.
+     * tick to read the flag this one had not written yet. While a paying answer is in flight, the
+     * first failure marks the flight once and answers true so an error frame can be queued behind
+     * the paying frame; further failures during the same flight answer false, and the paying
+     * frame's exit leaves the debt standing because that page was assembled before the failure.
      *
      * @param string $acceptKey Client accept key
-     * @return bool Whether this connection has not been told yet, and is owed the error frame
+     * @return bool Whether this connection is owed the error frame for this failure
      */
     public function markPageDeliveryFailure(string $acceptKey): bool
     {
         if (isset($this->pageDeliveryFailurePayers[$acceptKey])) {
+            if (isset($this->pageDeliveryFailureRemarks[$acceptKey])) {
+                return false;
+            }
+
             $this->pageDeliveryFailureRemarks[$acceptKey] = true;
 
-            return false;
+            return true;
         }
         if ($acceptKey === '' || isset($this->pageDeliveryFailures[$acceptKey])) {
             return false;

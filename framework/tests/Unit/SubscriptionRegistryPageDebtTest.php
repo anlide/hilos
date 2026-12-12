@@ -60,16 +60,34 @@ final class SubscriptionRegistryPageDebtTest extends TestCase
         $this->assertFalse($registry->markPageDeliveryFailure('ak'));
     }
 
-    public function testAFailureWhileTheDebtIsPaidIsNotToldAgainAndOutlivesTheExit(): void
+    public function testAFailureWhileTheDebtIsPaidIsToldOncePerFlightAndOutlivesTheExit(): void
     {
         $registry = new SubscriptionRegistry();
         $attempt = $this->attempt();
         $registry->markPageDeliveryFailure('ak');
         $registry->payPageDeliveryFailure($attempt);
 
+        $this->assertTrue($registry->markPageDeliveryFailure('ak'));
         $this->assertFalse($registry->markPageDeliveryFailure('ak'));
 
         $registry->settlePageDeliveryFailure($attempt);
+
+        $this->assertTrue($registry->hasPageDeliveryFailure('ak'));
+        $this->assertNull($registry->pageDeliveryFailurePayer('ak'));
+        $this->assertFalse($registry->markPageDeliveryFailure('ak'));
+    }
+
+    public function testAFailureWhileTheDebtIsPaidLeavesStandingDebtWhenTheMainFrameStaysBehind(): void
+    {
+        $registry = new SubscriptionRegistry();
+        $attempt = $this->attempt();
+        $registry->markPageDeliveryFailure('ak');
+        $registry->payPageDeliveryFailure($attempt);
+
+        $this->assertTrue($registry->markPageDeliveryFailure('ak'));
+        $this->assertFalse($registry->markPageDeliveryFailure('ak'));
+
+        $registry->restorePageDeliveryFailure($attempt);
 
         $this->assertTrue($registry->hasPageDeliveryFailure('ak'));
         $this->assertNull($registry->pageDeliveryFailurePayer('ak'));

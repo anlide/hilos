@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace Hilos\Tests\Unit;
 
 use Closure;
+use Generator;
 use Hilos\Constants\AgentConstants;
 use Hilos\Auth\AccountOperation\AccountMergeAdmissionManifest;
 use Hilos\Auth\AccountOperation\AccountMergeHandover;
@@ -30,12 +31,21 @@ use Hilos\Constants\SignalTypeConstants;
 use Hilos\Core\Agent\AbstractAgent;
 use Hilos\Core\Agent\AgentInterface;
 use Hilos\Core\Agent\AgentManager;
+use Hilos\Core\Browser\Context\BrowserContext;
+use Hilos\Core\Browser\Context\ConnectionIdentity;
 use Hilos\Core\Daemon\ContainedFailure;
+use Hilos\Core\Daemon\PageHandoffIdentity;
+use Hilos\Core\Daemon\PageSubscriptionContext;
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Daemon\WorkerManager;
 use Hilos\Core\Execution\ExecutionContext;
+use Hilos\Core\Page\DTO\PagePayload;
+use Hilos\Core\Page\DTO\PageResponseSignalData;
 use Hilos\Core\Page\PageAccessReassessment;
+use Hilos\Core\Page\PageResendOutcome;
 use Hilos\Core\Router\AgentSignalData;
 use Hilos\Core\Router\DTO\SignalDTO;
+use Hilos\Core\Router\PageAnswerAttempt;
 use Hilos\Core\Router\SignalDataInterface;
 use Hilos\Core\Router\SignalName;
 use Hilos\Core\Router\SignalRouter;
@@ -58,27 +68,40 @@ use Hilos\Hilos;
 use Hilos\Runtime\Ordinary\RtOrdinaryAdmission;
 use Hilos\Runtime\Ordinary\RtOrdinaryQueue;
 use Hilos\Runtime\Row\RtRowArena;
+use Hilos\Runtime\RtRowReader;
+use Hilos\Runtime\RtRowWriter;
 use Hilos\Runtime\RtStaleness;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
+use Hilos\Runtime\Snapshot\RtWork;
+use Hilos\Runtime\Snapshot\RtWorkBudget;
 use Hilos\Runtime\Snapshot\RtWorkScheduler;
 use Hilos\Runtime\Stream\RtSyncStreamChannel;
 use Hilos\Runtime\Stream\RtSyncStreamFrame;
+use Hilos\Runtime\State\Collection\HilosConnections as StateHilosConnections;
 use Hilos\Runtime\State\Collection\HilosProbeFleetStatuses;
 use Hilos\Runtime\State\Collection\HilosProbeNotes;
+use Hilos\Runtime\State\Item\HilosConnection as StateHilosConnection;
 use Hilos\Runtime\State\Item\HilosProbeFleetStatus;
 use Hilos\Runtime\State\Item\HilosProbeNote;
 use Hilos\Runtime\State\Item\RtState;
 use Hilos\Runtime\Stream\RtSyncStreamStatus;
+use Hilos\Runtime\View\Actions\Collection\HilosConnectionsActions;
 use Hilos\Runtime\View\Actions\Collection\RtActions;
 use Hilos\Runtime\View\Actions\Collection\HilosProbeNotesActions;
+use Hilos\Runtime\View\Actions\Item\HilosConnectionActions;
 use Hilos\Runtime\View\Actions\Item\RtActions as RtItemActions;
 use Hilos\Runtime\View\Actions\Item\HilosProbeNoteActions;
+use Hilos\Runtime\View\Collection\HilosConnections as ViewHilosConnections;
 use Hilos\Runtime\View\Collection\RtCollection;
 use Hilos\Runtime\View\Collection\HilosProbeNotes as ViewHilosProbeNotes;
 use Hilos\Runtime\View\Context\RtContext;
+use Hilos\Runtime\View\Item\HilosConnection as ViewHilosConnection;
 use Hilos\Runtime\View\Item\RtItem;
 use Hilos\Socket\Command\DTO\CommandReplyDTO;
 use Hilos\Socket\WebSocket\DTO\HandshakeResponseSignalData;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageSubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUnsubscribeSignalDTO;
+use Hilos\Socket\WebSocket\DTO\WebSocketPageUpdateSubscriptionSignalDTO;
 use Hilos\Socket\Worker\DaemonConnectionState;
 use Hilos\Socket\Worker\DTO\AgentStartDTO;
 use Hilos\Socket\Worker\DTO\AgentStopDTO;
@@ -104,6 +127,7 @@ use Hilos\Socket\Worker\WorkerDaemonClient;
 use Hilos\Socket\Worker\WorkerDTO;
 use Hilos\TruthSource\RtTruthSourceRegistry;
 use LogicException;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\Attributes\TestWith;
 use PHPUnit\Framework\TestCase;
 use ReflectionMethod;
@@ -148,17 +172,23 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
 
     private ?HilosDbContext $previousDb;
 
+    private ?BrowserContext $previousBrowser;
+
     protected function setUp(): void
     {
         $this->previousRouter = Hilos::$sr;
         $this->previousRt = Hilos::$rt;
         $this->previousDb = Hilos::$db;
+        $this->previousBrowser = Hilos::$browser;
         RtOrdinaryAdmission::reset();
         ExecutionContext::clear();
     }
 
     protected function tearDown(): void
     {
+        while (RtNativeRetirement::hasPending()) {
+            RtNativeRetirement::advance(new RtWorkBudget());
+        }
         RtOrdinaryAdmission::reset();
         // run() states what kind of process this is, process-wide.
         SourceInterestRegistry::readsWhatItMounts();
@@ -171,6 +201,7 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         Hilos::$sr = $this->previousRouter;
         Hilos::$rt = $this->previousRt;
         Hilos::$db = $this->previousDb;
+        Hilos::$browser = $this->previousBrowser;
 
         parent::tearDown();
     }
@@ -286,13 +317,13 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
         Hilos::initSignalRouter(new class extends SignalRouter {
             private bool $firstDrain = true;
 
-            public function getNextQueuedSignal(): ?SignalDTO
+            public function takeNextQueuedSignal(): ?SignalDTO
             {
                 if ($this->firstDrain) {
                     $this->firstDrain = false;
                     throw new LogicException('First dispatch interrupted');
                 }
-                return parent::getNextQueuedSignal();
+                return parent::takeNextQueuedSignal();
             }
         });
         new ReflectionMethod(WorkerManager::class, 'handleReleasedFrame')->invoke($worker, $this->agentDelivery($agent, PHP_INT_MAX));
@@ -916,6 +947,317 @@ final class WorkerRtSyncStreamHoldTest extends TestCase
             'answer accept-1', 'final part 1'], $manager->client->written(),
             'The response and the ticket behind it leave behind the write\'s last part, the other socket\'s answer at once');
         $this->assertSame([], $manager->failures);
+    }
+
+    /**
+     * @return array<string, array{
+     *     scenario: string,
+     *     expectedFrames: list<string>,
+     *     expectedLeft: bool,
+     *     expectedEffectCount: int,
+     *     expectedDebtStanding: bool,
+     * }> Deferred page answer outcomes behind a waiting handshake turn
+     */
+    public static function deferredPageAnswerCases(): array
+    {
+        return [
+            'current answer writes atomically behind handshake' => [
+                'scenario' => 'current',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    'own_state accept-1',
+                    SignalTypeConstants::PAGE_RESPONSE . ' accept-1',
+                    'after_response accept-1',
+                    WorkerAgentMessageDTO::class,
+                    SignalTypeConstants::TABLE_WINDOW . ' accept-1',
+                ],
+                'expectedLeft' => true,
+                'expectedEffectCount' => 1,
+                'expectedDebtStanding' => false,
+            ],
+            'merge between queueing and write cancels attempt and keeps debt' => [
+                'scenario' => 'merge',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    WorkerAgentMessageDTO::class,
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
+            'unsubscribe between queueing and write drops attempt without debt' => [
+                'scenario' => 'unsubscribe',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    WorkerAgentMessageDTO::class,
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => false,
+            ],
+            'rt staleness losing admitted identity cancels attempt and keeps debt' => [
+                'scenario' => 'rt_staleness',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    WorkerAgentMessageDTO::class,
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
+            'closed stream rejects attempt synchronously before retirement drains' => [
+                'scenario' => 'closed_stream',
+                'expectedFrames' => [
+                    'part 0',
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
+            'worker cleanup rejects attempt before releasing waiting frames without agents' => [
+                'scenario' => 'cleanup',
+                'expectedFrames' => [
+                    'part 0',
+                    'handshake accept-1',
+                    WorkerAgentMessageDTO::class,
+                    WorkerRtSourceReleasedDTO::class,
+                    'agent_stopped ' . WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE,
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
+            'router replacement rejects attempt and keeps debt on original router' => [
+                'scenario' => 'router_replaced',
+                'expectedFrames' => [
+                    'part 0',
+                    'final part 1',
+                    'handshake accept-1',
+                    WorkerAgentMessageDTO::class,
+                ],
+                'expectedLeft' => false,
+                'expectedEffectCount' => 0,
+                'expectedDebtStanding' => true,
+            ],
+        ];
+    }
+
+    /**
+     * A page answer attempt queued behind a socket's waiting handshake response decides its exit at
+     * write time as one atomic unit: a current attempt writes its early companion, main page_response,
+     * and late companion contiguously ahead of an unrelated agent signal, applies its staged effect,
+     * settles the page debt, and admits a dependent behind-guarded frame; an invalidated attempt, a
+     * retired stream, worker cleanup, or a replaced router drops every frame of the attempt and its
+     * dependent frame without running staged effects.
+     *
+     * @param string $scenario Branch exercising validity, invalidation, stream retirement, cleanup, or router replacement
+     * @param list<string> $expectedFrames Exact frames written to the daemon link, in order
+     * @param bool $expectedLeft Whether the attempt's main frame leaves the worker
+     * @param int $expectedEffectCount Number of times the attempt's staged consequence runs
+     * @param bool $expectedDebtStanding Whether the connection's page debt still stands on the original router after the run
+     */
+    #[DataProvider('deferredPageAnswerCases')]
+    public function testADeferredPageAnswerDecidesItsExitBehindAWaitingHandshakeTurn(
+        string $scenario,
+        array $expectedFrames,
+        bool $expectedLeft,
+        int $expectedEffectCount,
+        bool $expectedDebtStanding,
+    ): void {
+        $acceptKey = 'accept-1';
+        $page = 'deferred_page';
+        $rtContext = new WorkerRtSyncStreamHoldTestConnectionsContext();
+        $rtContext->configure();
+        $rtContext->connectionsSource()->add(WorkerRtSyncStreamHoldTestConnection::create($acceptKey, 7));
+        Hilos::$rt = $rtContext;
+        Hilos::$browser = new WorkerRtSyncStreamHoldTestBrowser(ConnectionIdentity::resolved(7));
+
+        $agent = $scenario === 'cleanup' ? new WorkerRtSyncStreamHoldTestAgent() : null;
+        $effectCount = 0;
+        $attempt = null;
+        $originalRouter = null;
+        $stepTwoRan = false;
+        $synchronousClosedStreamChecked = false;
+        $frameLimit = in_array($scenario, ['closed_stream', 'cleanup'], true) ? PHP_INT_MAX : count($expectedFrames);
+
+        $manager = new WorkerRtSyncStreamHoldTestWriter(
+            new RtSyncCreatedSignalData(
+                self::COLLECTION,
+                'row-1',
+                ['blob' => str_repeat('x', RtSyncStreamFrame::MAX_PART_BYTES)],
+            ),
+            $frameLimit,
+            [
+                1 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use (
+                    $acceptKey,
+                    $page,
+                    &$effectCount,
+                    &$attempt,
+                    &$originalRouter,
+                ): void {
+                    $writer->client->answering = false;
+                    $router = Hilos::$sr;
+                    self::assertInstanceOf(SignalRouter::class, $router);
+                    $originalRouter = $router;
+
+                    $identity = PageHandoffIdentity::current($acceptKey);
+                    self::assertNotNull($identity);
+                    $router->subscribeToPage($page, new WebSocketPageSubscribeSignalDTO($acceptKey, $page, ['tab' => 'one']));
+                    $subscription = $router->pageSubscription($acceptKey);
+                    self::assertNotNull($subscription);
+                    $subscription->admittedIdentity = $identity;
+                    self::assertTrue($router->markPageDeliveryFailure($acceptKey));
+
+                    WorkerRtSyncStreamHoldTestWriter::answerSocket('handshake', $acceptKey, new HandshakeResponseSignalData());
+
+                    $fanOutContext = new PageSubscriptionContext($router, $acceptKey, $subscription)->forFanOutAnswer();
+                    $outcome = $router->withPageFanOutAnswer(
+                        $fanOutContext,
+                        static function () use ($router, $acceptKey, $page, &$effectCount, &$attempt): PageResendOutcome {
+                            WorkerRtSyncStreamHoldTestWriter::answerSocket('own_state', $acceptKey, new SystemSignalDTO('own_state'));
+                            WorkerRtSyncStreamHoldTestWriter::answerSocket(
+                                SignalTypeConstants::PAGE_RESPONSE,
+                                $acceptKey,
+                                new PageResponseSignalData($page, new PagePayload()),
+                            );
+                            $router->stagePageAnswerEffect($acceptKey, static function () use (&$effectCount): void {
+                                ++$effectCount;
+                            });
+                            WorkerRtSyncStreamHoldTestWriter::agentSignal();
+                            WorkerRtSyncStreamHoldTestWriter::answerSocket('after_response', $acceptKey, new SystemSignalDTO('after_response'));
+                            $attempt = $router->pageDeliveryFailurePayer($acceptKey);
+
+                            return PageResendOutcome::Answered;
+                        },
+                        $identity,
+                    );
+
+                    self::assertSame(PageResendOutcome::Answered, $outcome);
+                    self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+                    self::assertTrue($router->hasPageDeliveryFailure($acceptKey));
+                    self::assertSame($attempt, $router->pageDeliveryFailurePayer($acceptKey));
+
+                    $router->queueGuardedSignal(
+                        new SignalSource(SignalSource::AGENT, WorkerRtSyncStreamHoldTestAgent::AGENT_TYPE),
+                        new SignalType(SignalTypeConstants::WS_USER),
+                        new SignalName(SignalTypeConstants::TABLE_WINDOW),
+                        new WebSocketSignalData(new SystemSignalDTO(SignalTypeConstants::TABLE_WINDOW), $acceptKey),
+                        static fn (): bool => $attempt->hasLeft(),
+                    );
+                },
+                2 => static function (WorkerRtSyncStreamHoldTestWriter $writer) use (
+                    $scenario,
+                    $acceptKey,
+                    $page,
+                    &$effectCount,
+                    &$attempt,
+                    &$originalRouter,
+                    &$stepTwoRan,
+                    &$synchronousClosedStreamChecked,
+                ): void {
+                    $stepTwoRan = true;
+                    self::assertInstanceOf(SignalRouter::class, $originalRouter);
+                    self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+                    self::assertSame(['part 0'], $writer->client->written());
+                    self::assertSame(0, $effectCount);
+                    self::assertFalse($attempt->isDecided());
+                    self::assertSame($attempt, $originalRouter->pageDeliveryFailurePayer($acceptKey));
+
+                    switch ($scenario) {
+                        case 'current':
+                            $writer->client->answer();
+                            break;
+
+                        case 'merge':
+                            $originalRouter->updatePageSubscription(
+                                $page,
+                                new WebSocketPageUpdateSubscriptionSignalDTO($acceptKey, $page, ['tab' => 'two']),
+                            );
+                            $writer->client->answer();
+                            break;
+
+                        case 'unsubscribe':
+                            $originalRouter->unsubscribeFromPage($page, new WebSocketPageUnsubscribeSignalDTO($acceptKey));
+                            $writer->client->answer();
+                            break;
+
+                        case 'rt_staleness':
+                            RtStaleness::mark(WorkerRtSyncStreamHoldTestConnectionsContext::CONNECTIONS, [$acceptKey], 123.5);
+                            $writer->client->answer();
+                            break;
+
+                        case 'closed_stream':
+                            new ReflectionMethod(WorkerManager::class, 'retireDaemonRtStream')->invoke($writer);
+                            self::assertTrue(
+                                RtNativeRetirement::hasPending(),
+                                'The synchronous check runs before RtNativeRetirement drains retired turns',
+                            );
+                            self::assertTrue($attempt->isDecided());
+                            self::assertFalse($attempt->hasLeft());
+                            self::assertSame(0, $effectCount);
+                            self::assertTrue($originalRouter->hasPageDeliveryFailure($acceptKey));
+                            self::assertNull($originalRouter->pageDeliveryFailurePayer($acceptKey));
+                            self::assertSame(['part 0'], $writer->client->written());
+                            $synchronousClosedStreamChecked = true;
+                            $writer->stop();
+                            break;
+
+                        case 'cleanup':
+                            $writer->handleShutdown();
+                            break;
+
+                        case 'router_replaced':
+                            Hilos::initSignalRouter(new SignalRouter());
+                            $writer->client->answer();
+                            break;
+                    }
+                },
+            ],
+            $agent === null ? [] : [$agent],
+            runCleanup: $scenario === 'cleanup',
+        );
+
+        try {
+            $manager->run();
+            while (RtNativeRetirement::hasPending()) {
+                RtNativeRetirement::advance(new RtWorkBudget());
+            }
+        } finally {
+            $manager->unbindRtPass();
+            while (RtNativeRetirement::hasPending()) {
+                RtNativeRetirement::advance(new RtWorkBudget());
+            }
+            RtStaleness::reset();
+            Hilos::$sr = $this->previousRouter;
+            Hilos::$rt = $this->previousRt;
+            Hilos::$browser = $this->previousBrowser;
+        }
+
+        self::assertTrue($stepTwoRan);
+        self::assertInstanceOf(SignalRouter::class, $originalRouter);
+        self::assertInstanceOf(PageAnswerAttempt::class, $attempt);
+        self::assertSame($expectedFrames, $manager->client->written());
+        self::assertTrue($attempt->isDecided());
+        self::assertSame($expectedLeft, $attempt->hasLeft());
+        self::assertSame($expectedEffectCount, $effectCount);
+        self::assertSame($expectedDebtStanding, $originalRouter->hasPageDeliveryFailure($acceptKey));
+        self::assertNull($originalRouter->pageDeliveryFailurePayer($acceptKey));
+        self::assertSame([], $manager->failures);
+        if ($scenario === 'closed_stream') {
+            self::assertTrue($synchronousClosedStreamChecked);
+        }
+        if ($agent !== null) {
+            self::assertSame([self::COLLECTION, WorkerRtSyncStreamHoldTestAgent::STOPPED], $agent->heard);
+            self::assertSame([], $manager->activeAgents());
+        }
     }
 
     /**
@@ -1669,6 +2011,9 @@ abstract class WorkerRtSyncStreamHoldTestLoop extends WorkerManager
     /** @var list<ContainedFailure> Failures the worker contained, in order */
     public array $failures = [];
 
+    /** Whether {@see self::cleanup()} delegates to {@see WorkerManager::cleanup()} */
+    protected bool $runCleanup = false;
+
     /**
      * @param list<WorkerDTO> $frames Frames the daemon wrote, in order
      */
@@ -1731,6 +2076,9 @@ abstract class WorkerRtSyncStreamHoldTestLoop extends WorkerManager
 
     protected function cleanup(): void
     {
+        if ($this->runCleanup) {
+            parent::cleanup();
+        }
     }
 }
 
@@ -1786,14 +2134,17 @@ final class WorkerRtSyncStreamHoldTestWriter extends WorkerRtSyncStreamHoldTestL
      * @param int $frames Frames the worker writes in all, as {@see WorkerRtSyncStreamHoldTestClient::written()} counts them
      * @param array<int, Closure(self): void> $steps What the case does on each tick, by its number, after the write is queued
      * @param list<AbstractAgent> $agents Agents running on the worker
+     * @param bool $runCleanup Whether loop exit runs {@see WorkerManager::cleanup()}
      */
     public function __construct(
         private readonly RtSyncCreatedSignalData $write,
         private readonly int $frames,
         private readonly array $steps,
         array $agents = [],
+        bool $runCleanup = false,
     ) {
         parent::__construct([]);
+        $this->runCleanup = $runCleanup;
         foreach ($agents as $agent) {
             $this->agentManager->addAgent($agent->getId(), $agent);
         }
@@ -1885,6 +2236,18 @@ final class WorkerRtSyncStreamHoldTestWriter extends WorkerRtSyncStreamHoldTestL
     public function reportAgentStarted(string $agentType): void
     {
         new ReflectionMethod(WorkerManager::class, 'notifyAgentStarted')->invoke($this, $agentType, $agentType, null);
+    }
+
+    /** Ends the loop after the current tick without invoking shutdown cleanup signals. */
+    public function stop(): void
+    {
+        $this->shouldExit = true;
+    }
+
+    /** @return array<string, AgentInterface> Agents currently registered on this worker */
+    public function activeAgents(): array
+    {
+        return $this->agentManager->getAgents();
     }
 
     protected function onTick(): void
@@ -2368,5 +2731,116 @@ final class WorkerRtSyncStreamHoldTestDbContext extends HilosDbContext
     public function reHydrateCollection(string $name): void
     {
         $this->agent->heard[] = SignalConstants::DB_SYNC_CLEARED . ':' . $name;
+    }
+}
+
+/** Minimal presence-stage connection row for deferred page answer identity checks. */
+final class WorkerRtSyncStreamHoldTestConnection extends StateHilosConnection
+{
+    /** @return Generator<int, RtWork, int, void> No project fields */
+    protected function initOwn(): Generator
+    {
+        yield new RtWork();
+    }
+
+    /**
+     * @param RtRowReader $row Serialized runtime row
+     * @return Generator<int, RtWork, int, void> No project fields
+     */
+    protected function hydrateOwn(RtRowReader $row): Generator
+    {
+        yield new RtWork();
+    }
+
+    /**
+     * @param RtRowWriter $out Segmented destination
+     * @return Generator<int, RtWork, int, void> No project fields
+     */
+    protected function exportOwn(RtRowWriter $out): Generator
+    {
+        yield new RtWork();
+    }
+
+    /**
+     * @param RtRowReader $diff Partial update
+     * @return Generator<int, RtWork, int, void> No project fields
+     */
+    protected function applyOwnDiff(RtRowReader $diff): Generator
+    {
+        yield new RtWork();
+    }
+}
+
+/** @extends StateHilosConnections<WorkerRtSyncStreamHoldTestConnection> */
+final class WorkerRtSyncStreamHoldTestConnectionStates extends StateHilosConnections
+{
+    public const string STATE_CLASS = WorkerRtSyncStreamHoldTestConnection::class;
+}
+
+/** @extends ViewHilosConnection<WorkerRtSyncStreamHoldTestConnection> */
+final class WorkerRtSyncStreamHoldTestConnectionItem extends ViewHilosConnection
+{
+}
+
+/** @extends HilosConnectionActions<WorkerRtSyncStreamHoldTestConnectionItem> */
+final class WorkerRtSyncStreamHoldTestConnectionItemActions extends HilosConnectionActions
+{
+}
+
+/** @extends HilosConnectionsActions<WorkerRtSyncStreamHoldTestConnectionItem, WorkerRtSyncStreamHoldTestConnectionView> */
+final class WorkerRtSyncStreamHoldTestConnectionCollectionActions extends HilosConnectionsActions
+{
+}
+
+/** @extends ViewHilosConnections<WorkerRtSyncStreamHoldTestConnectionItem, WorkerRtSyncStreamHoldTestConnectionCollectionActions> */
+final class WorkerRtSyncStreamHoldTestConnectionView extends ViewHilosConnections
+{
+    /**
+     * @param RtState $state Backing state row
+     * @return WorkerRtSyncStreamHoldTestConnectionItem View item over the row
+     */
+    protected function createRtItem(RtState $state): WorkerRtSyncStreamHoldTestConnectionItem
+    {
+        /** @var WorkerRtSyncStreamHoldTestConnection $state */
+        return new WorkerRtSyncStreamHoldTestConnectionItem($state);
+    }
+}
+
+/** Minimal RT context mounting a represented connections collection for identity checks. */
+final class WorkerRtSyncStreamHoldTestConnectionsContext extends RtContext
+{
+    public const string CONNECTIONS = 'unitRtStreamHoldConnections';
+
+    /** Mounts and represents the test connections collection. */
+    public function configure(): void
+    {
+        $this->_stateCollections[self::CONNECTIONS] = WorkerRtSyncStreamHoldTestConnectionStates::init();
+        $this->setRepresent(
+            self::CONNECTIONS,
+            WorkerRtSyncStreamHoldTestConnectionView::class,
+            WorkerRtSyncStreamHoldTestConnectionCollectionActions::class,
+            WorkerRtSyncStreamHoldTestConnectionItemActions::class,
+        );
+    }
+}
+
+/** Minimal browser context answering one fixed connection identity for deferred page tests. */
+final class WorkerRtSyncStreamHoldTestBrowser extends BrowserContext
+{
+    /**
+     * @param ConnectionIdentity $identity Identity reported for every accept key
+     */
+    public function __construct(private readonly ConnectionIdentity $identity)
+    {
+        parent::__construct();
+    }
+
+    /**
+     * @param string $acceptKey Subscriber accept key
+     * @return ConnectionIdentity Configured test identity
+     */
+    protected function resolveConnectionIdentity(string $acceptKey): ConnectionIdentity
+    {
+        return $this->identity;
     }
 }

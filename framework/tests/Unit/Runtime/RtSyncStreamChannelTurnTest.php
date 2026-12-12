@@ -6,6 +6,7 @@ namespace Hilos\Tests\Unit\Runtime;
 
 use Closure;
 use Hilos\Cluster\Peer\Topic\FreezePeerTurn;
+use Hilos\Core\Daemon\RtNativeRetirement;
 use Hilos\Core\Sync\DTO\RtSyncCreatedSignalData;
 use Hilos\Hilos;
 use Hilos\Runtime\Snapshot\RtSnapshotScope;
@@ -189,6 +190,86 @@ final class RtSyncStreamChannelTurnTest extends TestCase
         $channel->receive(RtSyncStreamFrame::ack($channel->streamId, 1, 0, RtSyncStreamStatus::Refused));
         $this->assertSame(['part 1.0', self::SIGNAL], $this->wire, 'A write given up does not hold the signal');
         $this->assertTrue($channel->isIdle());
+    }
+
+    public function testWriteInTurnCallsUnwrittenSynchronouslyAfterWorkerOutgoingRetires(): void
+    {
+        $channel = $this->channel();
+        $channel->retireWorkerOutgoing();
+
+        $unwritten = 0;
+        $channel->writeInTurn(
+            function (): void {
+                $this->wire[] = self::SIGNAL;
+            },
+            unwritten: static function () use (&$unwritten): void {
+                ++$unwritten;
+            },
+        );
+
+        self::assertSame([], $this->wire);
+        self::assertSame(1, $unwritten);
+    }
+
+    public function testBehindWritesCallUnwrittenWhenDiscardedOnWorkerOutgoingRetirement(): void
+    {
+        $channel = $this->channel();
+        $channel->send($this->twoPartWrite('row-1'));
+        self::assertSame(['part 1.0'], $this->wire);
+
+        $unwritten = [];
+        $channel->writeInTurn(
+            function (): void {
+                $this->wire[] = 'ordinary';
+            },
+            unwritten: static function () use (&$unwritten): void {
+                $unwritten[] = 'ordinary';
+            },
+        );
+        $channel->writeInTurn(
+            function (): void {
+                $this->wire[] = 'budgeted';
+            },
+            budgeted: true,
+            unwritten: static function () use (&$unwritten): void {
+                $unwritten[] = 'budgeted';
+            },
+        );
+        self::assertSame(['part 1.0'], $this->wire);
+        self::assertSame([], $unwritten);
+
+        try {
+            $channel->retireWorkerOutgoing();
+            while (RtNativeRetirement::hasPending()) {
+                RtNativeRetirement::advance(new RtWorkBudget());
+            }
+            self::assertSame(['part 1.0'], $this->wire);
+            self::assertSame(['ordinary', 'budgeted'], $unwritten);
+        } finally {
+            while (RtNativeRetirement::hasPending()) {
+                RtNativeRetirement::advance(new RtWorkBudget());
+            }
+        }
+    }
+
+    public function testBehindWriteWithUnwrittenRunsWriteAndSkipsUnwrittenWhenTurnCompletes(): void
+    {
+        $channel = $this->channel();
+        $channel->send($this->twoPartWrite('row-1'));
+
+        $unwritten = 0;
+        $channel->writeInTurn(
+            function (): void {
+                $this->wire[] = self::SIGNAL;
+            },
+            unwritten: static function () use (&$unwritten): void {
+                ++$unwritten;
+            },
+        );
+
+        $channel->receive(RtSyncStreamFrame::ack($channel->streamId, 1, 0, RtSyncStreamStatus::Next));
+        self::assertSame(['part 1.0', 'final part 1.1', self::SIGNAL], $this->wire);
+        self::assertSame(0, $unwritten);
     }
 
     /**

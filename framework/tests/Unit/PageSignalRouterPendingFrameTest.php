@@ -22,6 +22,7 @@ use Hilos\Core\Router\DTO\ActionPayloadDTO;
 use Hilos\Core\Router\DTO\ActionReplyDTO;
 use Hilos\Core\Router\DTO\PageSubscriptionProofAction;
 use Hilos\Core\Router\DTO\UnknownActionPayloadDTO;
+use Hilos\Core\Router\PageAnswerAttempt;
 use Hilos\Core\Router\SignalRouter;
 use Hilos\Core\Router\SignalSource;
 use Hilos\Core\Router\SignalSourceInterface;
@@ -1092,9 +1093,15 @@ final class PendingFrameTestBrowser extends BrowserContext
      * @param string $acceptKey Connection the counts are for (unused)
      * @param TableViewportSubscription $viewport Window whose set would be counted
      * @param ?list<string> $only Filters to count again, or null for every declared filter
+     * @param ?PageAnswerAttempt $behind Paying page answer guarding these counts (unused)
      */
-    public function sendTableFacetCounts(string $page, string $acceptKey, TableViewportSubscription $viewport, ?array $only = null): void
-    {
+    public function sendTableFacetCounts(
+        string $page,
+        string $acceptKey,
+        TableViewportSubscription $viewport,
+        ?array $only = null,
+        ?PageAnswerAttempt $behind = null,
+    ): void {
         $this->facetCounts[] = [$viewport->tableKey, $only];
     }
 

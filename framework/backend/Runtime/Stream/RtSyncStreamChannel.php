@@ -179,7 +179,14 @@ final class RtSyncStreamChannel
     /** Revision of the operation the encoder cuts: the position its parts, or the skip in its place, go out under */
     private int $sendingRevision = 0;
     /**
-     * @var SplQueue<array{0: int, 1: Closure, 2?: ?Closure(): bool, 3?: bool, 4?: SplQueue<array{Closure(): void, ?Closure(): void}>}>
+     * @var SplQueue<array{
+     *     0: int,
+     *     1: Closure,
+     *     2?: ?Closure(): bool,
+     *     3?: bool,
+     *     4?: ?SplQueue<array{Closure(): void, ?Closure(): void}>,
+     *     5?: ?Closure(): void,
+     * }>
      *      Ordinary host writes in turn order, including the physical boundary of a peer continuation.
      */
     private SplQueue $behind;
@@ -775,11 +782,14 @@ final class RtSyncStreamChannel
      *
      * @param Closure(): void $write Writes the frame
      * @param bool $budgeted Whether this worker notice must spend an outgoing step, even at an empty turn
+     * @param ?Closure(): void $unwritten Optional callback invoked if outgoing work retires before this turn runs
      */
-    public function writeInTurn(Closure $write, bool $budgeted = false): void
+    public function writeInTurn(Closure $write, bool $budgeted = false, ?Closure $unwritten = null): void
     {
         if (!$this->emitting) {
             if ($this->workerOutgoingRetired) {
+                $unwritten?->__invoke();
+
                 return;
             }
             $this->observeReplicaFreezePreparation();
@@ -789,7 +799,11 @@ final class RtSyncStreamChannel
 
             return;
         }
-        $this->behind->enqueue($budgeted ? [$this->revision, $write, null, true] : [$this->revision, $write]);
+        $this->behind->enqueue(match (true) {
+            $unwritten !== null => [$this->revision, $write, null, $budgeted, null, $unwritten],
+            $budgeted => [$this->revision, $write, null, true],
+            default => [$this->revision, $write],
+        });
     }
 
     /**
@@ -945,9 +959,12 @@ final class RtSyncStreamChannel
             } elseif ($windows !== null && !$windows->isEmpty() && $windows->bottom()->afterWrites <= $taken) {
                 $unwritten = $windows->dequeue()->unwritten;
             } else {
-                $followers = $writes->bottom()[4] ?? null;
+                $entry = $writes->bottom();
+                $followers = $entry[4] ?? null;
                 if ($followers !== null && !$followers->isEmpty()) {
                     [, $unwritten] = $followers->dequeue();
+                } elseif ($followers === null) {
+                    $unwritten = $entry[5] ?? null;
                 }
                 if ($followers?->isEmpty() ?? true) {
                     $writes->dequeue();

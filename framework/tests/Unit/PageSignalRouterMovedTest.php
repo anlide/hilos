@@ -203,7 +203,9 @@ final class PageSignalRouterMovedTest extends TestCase
         $this->assertSame(PageResendOutcome::Refused, $outcome);
         $this->assertSame([MovedTestSignalRouter::RELEASED, SignalConstants::PAGE_MOVED], $this->signals->events);
         // A refused probe keeps the debt it found (BrowserContext::resendWholePage()): marked again
-        // while the move is on its way, the debt is not told twice and outlives the move's exit.
+        // while the move is on its way, the first in-flight mark reports true once, a repeat stays
+        // silent, and the debt outlives the move's exit.
+        $this->assertTrue(Hilos::$sr?->markPageDeliveryFailure(self::ACCEPT_KEY));
         $this->assertFalse(Hilos::$sr?->markPageDeliveryFailure(self::ACCEPT_KEY));
         $this->assertSame(['slug' => self::NEW_SLUG], $this->onlyPageMoved()->targetParams);
         $this->assertTrue(Hilos::$sr?->hasPageDeliveryFailure(self::ACCEPT_KEY));

@@ -415,27 +415,45 @@ the same agent, connection and request — and the debt is paid. A frame that
 does not leave — the answer was canceled because its address stopped being
 current, or the address changed — applies nothing: the debt stands as it stood
 before the answer, and a canceled first subscribe that had no debt gets none.
+When the worker's stream to the master is waiting on a `handshake_response`
+turn for the same socket, the exit is not decided when the frame is taken from
+the router's queue; it is deferred to the moment the turn actually writes to
+the stream, for the whole attempt together (main frame and its companions)
+(HIL-2526). If the stream closes or the worker cleans up before that turn
+writes, the attempt does not leave: nothing is applied and the debt stands.
 The exit is decided by the router that drains the frame, so a router that lost
 the connection to another decides none: its frames are never drained, nothing
 of them is applied, and its debt stays being paid while the new router serves
-the tab through its own subscription. A debt set again while the answer is in
-flight, by another delivery that failed, stands after the exit.
+the tab through its own subscription. A failure while a paying answer is in
+flight is recorded once per flight: its page release is staged on that answer
+and one `subscription_page_error` frame is queued behind it, guarded by its
+exit, while the debt stands after the exit. If the paying answer leaves, the
+error frame follows the `page_response` (whose arrival cleared the earlier
+error on the tab); if the paying answer is canceled and does not leave, both
+the staged release and the error frame are dropped with it.
 
-Only the answer itself tells a debt being paid from a standing one, in three
-places. The facet counts beside its windows go with it, counted over the window
-it is building. A `table_viewport` under the debt starts no second answer while
-one is in flight and otherwise tries the page once; its window is built only
-behind an accepted answer and leaves only after it. The retry bookkeeping lets
-the exit, not the outcome `Answered` or `Moved`, clear the debt. Everybody else
-reads a debt being paid as standing, as before the answer: a publisher sends
-the whole page instead of a delta, and the one try of the flush keeps it to one
-answer, so no second whole page and no partial frame follow; partial work stays
-silent, because the tab has not received the new page and its focus and windows
-belong to the old one; error frames and log lines stay silent, because the tab
-was already told; a project action refused on an owed page and a viewer not
-counted on one stay so until the frame leaves, which is when the page's resource
-is bound; and a recovery after a pause is recorded and left to the flush's one
-try.
+Only the answer itself — and the paths that guard their follow-up work behind
+its exit — tells a debt being paid from a standing one. The facet counts
+beside its windows go with it, counted over the window it is building. A
+`table_viewport` under the debt starts no second answer while one is in flight
+and otherwise tries the page once; its window is built only behind an accepted
+answer and leaves only after it, and when it replaces a window while a paying
+answer is already in flight, its `table_facet_counts` are queued behind that
+same answer with its exit guard (unchanged windows of other tables are not
+recounted). The retry bookkeeping lets the exit, not the outcome `Answered` or
+`Moved`, clear the debt. The first delivery failure while a paying answer is
+in flight stages its page release on that answer and queues one
+`subscription_page_error` behind its exit (since the exiting answer clears the
+earlier error on the tab), while further failures during the same flight stay
+silent and log lines stay silent because the failure was already logged.
+Everybody else reads a debt being paid as standing, as before the answer: a
+publisher sends the whole page instead of a delta, and the one try of the
+flush keeps it to one answer, so no second whole page and no partial frame
+follow; partial work stays silent, because the tab has not received the new
+page and its focus and windows belong to the old one; a project action refused
+on an owed page and a viewer not counted on one stay so until the frame leaves,
+which is when the page's resource is bound; and a recovery after a pause is
+recorded and left to the flush's one try.
 
 Any window pays the window's debt. A refusal never pays it: it changes the
 visible state to the tile, and the debt stands.

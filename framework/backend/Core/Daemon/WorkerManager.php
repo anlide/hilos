@@ -379,6 +379,14 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     private array $waitingInTurn = [];
     /**
+     * @var array<int, DeferredPageAnswer> Page answer attempts held behind the RT stream for a socket,
+     *      indexed by spl_object_id($attempt), until their single outgoing turn decides or rejects them.
+     *      Process-local like the stream: gone with the connection.
+     */
+    private array $deferredPageAnswers = [];
+    /** Whether {@see self::cleanup()} is tearing this worker down, so queued page answers are rejected rather than written */
+    private bool $cleaningUp = false;
+    /**
      * @var array<string, array<int, int>> Agents and stop order IDs whose RT claim and stop report wait for cleanup their FIFO still
      *      owes ({@see RtOrdinaryAdmission::owes()}), by agent id, until {@see self::reportStopsPaidUp()} lets them go.
      *      Process-local like the stream: a worker leaving lets them go with the debt unpaid ({@see self::cleanup()}).
@@ -1024,6 +1032,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->rtSnapshotsContested = [];
         $this->heldForRtSyncStream = [];
         $this->waitingInTurn = [];
+        $this->deferredPageAnswers = [];
         $this->agentSignalOutcomes = [];
 
         // Send worker registration message (will be sent when connection is established)
@@ -5674,106 +5683,114 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
      */
     protected function cleanup(): void
     {
-        if ($this->rtPassWake !== null) {
-            RtRowArena::process()->unbindPassWake($this->rtPassWake);
-            $this->rtPassWake = null;
-        }
-        $this->dispatchProcessSignals();
-        $this->settleProtectedModeConnectionLoss();
-        $stoppedAgentIds = [];
-        // Stop all agents
-        foreach ($this->agentManager->getAgents() as $agentId => $agent) {
-            try {
-                $this->runAgentStopHook($agent);
-            } catch (Throwable $e) {
-                // A failing stop hook must not abort the cleanup of the remaining agents,
-                // the daemon transport, and analytics.
-                Logger::logAgentError($agent->getId(), "Stop hook failed during worker cleanup: {$e->getMessage()}");
-            }
-            Hilos::$ac?->closeAgentSession($agent->getType(), $agent->getIndex());
-            Logger::info("Agent {$agentId} stopped during cleanup");
-            Logger::logAgentInfo($agentId, "Agent stopped during worker cleanup [workerIndex={$this->workerIndex}]");
-            $stoppedAgentIds[] = $agentId;
-        }
-        // Clear all agents
-        foreach ($this->agentManager->getAgents() as $agentId => $agent) {
-            $this->agentManager->removeAgent($agentId);
-        }
-
-        // The last analytics batch goes out with the same dispatch as the stop hooks' frames
-        // (HIL-1154): closed after the transport, it would have nowhere to go.
-        Hilos::$ac?->closeWorkerSession();
-        Hilos::$ac?->shutdown();
-
-        // What the stop hooks queued goes out before the transport does (HIL-1136): an attempt,
-        // not a guarantee - worker-lifecycle.md, "Graceful shutdown".
-        if ($this->daemonClient !== null) {
-            $this->setCurrentAgentId(null);
-            try {
-                $this->dispatchSignals();
-            } catch (Throwable $failure) {
-                $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_DISPATCH_SIGNALS, $failure);
+        $this->cleaningUp = true;
+        try {
+            if ($this->rtPassWake !== null) {
+                RtRowArena::process()->unbindPassWake($this->rtPassWake);
+                $this->rtPassWake = null;
             }
             $this->dispatchProcessSignals();
-            // Each agent's release goes behind the writes its stop hook made, the report of its stop
-            // with it when the worker leaves on a stop signal.
-            foreach ($stoppedAgentIds as $agentId) {
-                if ($this->leavingOnStopSignal) {
-                    $this->notifyAgentStopped($agentId);
-                } elseif (!isset($this->stopsBehindDebt[$agentId])) {
-                    $this->notifyRtSourcesReleased($agentId);
+            $this->settleProtectedModeConnectionLoss();
+            $stoppedAgentIds = [];
+            // Stop all agents
+            foreach ($this->agentManager->getAgents() as $agentId => $agent) {
+                try {
+                    $this->runAgentStopHook($agent);
+                } catch (Throwable $e) {
+                    // A failing stop hook must not abort the cleanup of the remaining agents,
+                    // the daemon transport, and analytics.
+                    Logger::logAgentError($agent->getId(), "Stop hook failed during worker cleanup: {$e->getMessage()}");
                 }
+                Hilos::$ac?->closeAgentSession($agent->getType(), $agent->getIndex());
+                Logger::info("Agent {$agentId} stopped during cleanup");
+                Logger::logAgentInfo($agentId, "Agent stopped during worker cleanup [workerIndex={$this->workerIndex}]");
+                $stoppedAgentIds[] = $agentId;
             }
-            // Nor does a FIFO free from here, so a cleanup an agent still owes stays unpaid, as the
-            // unwritten parts below stay unwritten: the RT claims kept for such debts go, and their
-            // releases and stop reports with them.
-            foreach ($this->stopsBehindDebt as $agentId => $stopIds) {
-                RtTruthSourceRegistry::unregisterAgent((string)$agentId);
-                if ($this->leavingOnStopSignal) {
-                    $this->sendStop((string)$agentId, stopIds: $stopIds);
-                } else {
-                    $this->notifyRtSourcesReleased((string)$agentId);
-                }
+            // Clear all agents
+            foreach ($this->agentManager->getAgents() as $agentId => $agent) {
+                $this->agentManager->removeAgent($agentId);
             }
-            $this->stopsBehindDebt = [];
-            // No RT pass and no answer of the master runs from here, so a frame still waiting behind
-            // a streamed write would never get its turn: it goes into the buffer now, in the order it
-            // was written, and the part of the write that is not out stays unwritten - so a stop
-            // report let go here still has no write of its agent behind it on the link.
-            $stream = $this->rtSyncStream;
-            $this->rtSyncStream = null;
-            $stream?->releaseWaiting();
-            $stream?->retireWorkerInput();
-            $stream?->retireWorkerOutgoing();
-            try {
-                $this->flushDaemonClient();
-            } catch (SocketException $e) {
-                Logger::warning(
-                    "Worker #{$this->workerIndex}: the daemon went before the stop hooks' frames were written: "
-                    . get_class($e) . ' ' . $e->getMessage()
-                );
-            }
-        }
+            // Reject deferred page answers before flushing stop reports so releaseWaiting()
+            // never writes them or runs staged page consequences after agents are gone.
+            $this->rejectDeferredPageAnswers();
 
-        // Close daemon connection
-        $this->retireDaemonRtStream();
-        $this->dispatchProcessSignals();
-        if ($this->daemonClient !== null) {
-            try {
-                $this->retireQueuedWindowRequests($this->daemonClient);
-            } catch (EnvException | InvalidFormatException $failure) {
-                $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_DISPATCH_SIGNALS, $failure);
+            // The last analytics batch goes out with the same dispatch as the stop hooks' frames
+            // (HIL-1154): closed after the transport, it would have nowhere to go.
+            Hilos::$ac?->closeWorkerSession();
+            Hilos::$ac?->shutdown();
+
+            // What the stop hooks queued goes out before the transport does (HIL-1136): an attempt,
+            // not a guarantee - worker-lifecycle.md, "Graceful shutdown".
+            if ($this->daemonClient !== null) {
+                $this->setCurrentAgentId(null);
+                try {
+                    $this->dispatchSignals();
+                } catch (Throwable $failure) {
+                    $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_DISPATCH_SIGNALS, $failure);
+                }
+                $this->dispatchProcessSignals();
+                // Each agent's release goes behind the writes its stop hook made, the report of its stop
+                // with it when the worker leaves on a stop signal.
+                foreach ($stoppedAgentIds as $agentId) {
+                    if ($this->leavingOnStopSignal) {
+                        $this->notifyAgentStopped($agentId);
+                    } elseif (!isset($this->stopsBehindDebt[$agentId])) {
+                        $this->notifyRtSourcesReleased($agentId);
+                    }
+                }
+                // Nor does a FIFO free from here, so a cleanup an agent still owes stays unpaid, as the
+                // unwritten parts below stay unwritten: the RT claims kept for such debts go, and their
+                // releases and stop reports with them.
+                foreach ($this->stopsBehindDebt as $agentId => $stopIds) {
+                    RtTruthSourceRegistry::unregisterAgent((string)$agentId);
+                    if ($this->leavingOnStopSignal) {
+                        $this->sendStop((string)$agentId, stopIds: $stopIds);
+                    } else {
+                        $this->notifyRtSourcesReleased((string)$agentId);
+                    }
+                }
+                $this->stopsBehindDebt = [];
+                // No RT pass and no answer of the master runs from here, so a frame still waiting behind
+                // a streamed write would never get its turn: it goes into the buffer now, in the order it
+                // was written, and the part of the write that is not out stays unwritten - so a stop
+                // report let go here still has no write of its agent behind it on the link.
+                $stream = $this->rtSyncStream;
+                $this->rtSyncStream = null;
+                $stream?->releaseWaiting();
+                $stream?->retireWorkerInput();
+                $stream?->retireWorkerOutgoing();
+                try {
+                    $this->flushDaemonClient();
+                } catch (SocketException $e) {
+                    Logger::warning(
+                        "Worker #{$this->workerIndex}: the daemon went before the stop hooks' frames were written: "
+                        . get_class($e) . ' ' . $e->getMessage()
+                    );
+                }
             }
-            try {
-                $this->daemonClient->close();
-            } catch (SocketException $e) {
-                // Ignore errors during cleanup
+
+            // Close daemon connection
+            $this->retireDaemonRtStream();
+            $this->dispatchProcessSignals();
+            if ($this->daemonClient !== null) {
+                try {
+                    $this->retireQueuedWindowRequests($this->daemonClient);
+                } catch (EnvException | InvalidFormatException $failure) {
+                    $this->containFailure(WorkerTickUnit::SIGNAL_DISPATCH, self::ADDRESS_DISPATCH_SIGNALS, $failure);
+                }
+                try {
+                    $this->daemonClient->close();
+                } catch (SocketException $e) {
+                    // Ignore errors during cleanup
+                }
+                $this->daemonClient = null;
             }
-            $this->daemonClient = null;
+            $this->pendingUploadReceiptIds = [];
+            $this->agentSignalOutcomes = [];
+            $this->localSignalFailures = [];
+        } finally {
+            $this->cleaningUp = false;
         }
-        $this->pendingUploadReceiptIds = [];
-        $this->agentSignalOutcomes = [];
-        $this->localSignalFailures = [];
     }
 
     /** Retires the exact IPC direction once the process no longer uses its physical stream. */
@@ -5782,9 +5799,32 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $stream = $this->rtSyncStream;
         $this->rtSyncStream = null;
         $this->rtStreamOwed = false;
+        $this->rejectDeferredPageAnswers();
+        $this->waitingInTurn = [];
         RtOrdinaryAdmission::consumeBy(null);
         $stream?->retireWorkerInput();
         $stream?->retireWorkerOutgoing();
+    }
+
+    /**
+     * Synchronously rejects every page answer attempt still waiting behind the RT stream.
+     *
+     * Marks each held record settled before invoking the router so later retirement or
+     * release callbacks on the detached stream become no-ops.
+     */
+    private function rejectDeferredPageAnswers(): void
+    {
+        if ($this->deferredPageAnswers === []) {
+            return;
+        }
+        $deferred = $this->deferredPageAnswers;
+        $this->deferredPageAnswers = [];
+        foreach ($deferred as $entry) {
+            $entry->settled = true;
+            if ($entry->mainSignal !== null) {
+                $entry->router->rejectPageAnswerExit($entry->mainSignal);
+            }
+        }
     }
 
     /**
@@ -6510,19 +6550,25 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
     }
 
     /**
-     * Settles window requests that never reached the connection's write path before shutdown.
+     * Settles window requests and page answers that never reached the connection's write path before shutdown.
      *
      * @param WorkerDaemonClient $client The daemon connection this worker is leaving
      * @throws InvalidFormatException Never: locally assigned request numbers are positive
      */
     private function retireQueuedWindowRequests(WorkerDaemonClient $client): void
     {
-        while (($entry = Hilos::$sr?->consumeDispatchEntry()) !== null) {
+        $router = Hilos::$sr;
+        if ($router === null) {
+            return;
+        }
+        while (($entry = $router->consumeDispatchEntry()) !== null) {
             if ($entry instanceof SignalDTO && $entry->data instanceof ProtectedModeWindowSignalData) {
                 WorkerDaemonClient::reportWindowOutcome(new ProtectedModeWindowOutcomeDTO(
                     $client->nextWindowRequestId(),
                     DeliveryOutcome::NotDelivered,
                 ));
+            } elseif ($entry instanceof SignalDTO && $router->pageAnswerExitAttempt($entry) !== null) {
+                $router->rejectPageAnswerExit($entry);
             }
         }
     }
@@ -6636,11 +6682,77 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             return;
         }
 
-        // A page answer's main frame was admitted or refused once, as the router handed it out,
-        // and leaves only with its consequences applied; every other frame is admitted here.
-        while (($router = Hilos::$sr) !== null && ($signal = $router->getNextQueuedSignal()) !== null) {
+        // A page answer's main frame leaves either immediately (direct path) or behind the socket's
+        // waiting RT turn (deferred path); during cleanup any queued page answer is rejected.
+        while (($router = Hilos::$sr) !== null && ($signal = $router->takeNextQueuedSignal()) !== null) {
+            if ($this->cleaningUp) {
+                $isPageResponse = $signal->signalType->getType() === SignalTypeConstants::WS_USER
+                    && $signal->signalName->getName() === SignalTypeConstants::PAGE_RESPONSE
+                    && $signal->data instanceof WebSocketSignalData;
+                if ($router->pageAnswerExitAttempt($signal) !== null || $isPageResponse) {
+                    $router->rejectPageAnswerExit($signal);
+                    continue;
+                }
+                $companion = $router->pageAnswerCompanionAttempt($signal);
+                if ($companion !== null && !$companion->hasLeft()) {
+                    continue;
+                }
+            }
+
+            $companion = $router->pageAnswerCompanionAttempt($signal);
+            if ($companion !== null && $companion->isDecided() && !$companion->hasLeft()) {
+                continue;
+            }
+
+            $orderKey = null;
+            $deferredTurn = false;
+            if (
+                $signal->signalType->getType() === SignalTypeConstants::WS_USER
+                && $signal->data instanceof WebSocketSignalData
+                && $signal->data->targetAcceptKey !== null
+            ) {
+                $orderKey = self::ORDER_OF_SOCKET . $signal->data->targetAcceptKey;
+                $deferredTurn = $this->rtSyncStream !== null
+                    && isset($this->waitingInTurn[$orderKey])
+                    && !($signal->data->data instanceof HandshakeResponseSignalData);
+            }
+            if ($deferredTurn) {
+                $this->deferSocketSignal($router, $signal, $orderKey);
+                continue;
+            }
+
+            if ($companion !== null && !$companion->isDecided()) {
+                $buffered = $this->deferredPageAnswers[spl_object_id($companion)] ?? null;
+                if ($buffered !== null && !$buffered->scheduled) {
+                    if (!$companion->hasAcceptedResponse()) {
+                        $router->isSignalApplicable($signal);
+                        continue;
+                    }
+                    $frame = $this->buildWorkerAgentMessage($signal);
+                    if ($frame !== null) {
+                        $buffered->frames[] = [$signal, $frame];
+                    }
+                    continue;
+                }
+            }
+
+            $directAttempt = $router->pageAnswerExitAttempt($signal);
+            $bufferedEarly = $directAttempt === null ? null : ($this->deferredPageAnswers[spl_object_id($directAttempt)] ?? null);
+            if ($bufferedEarly !== null) {
+                $bufferedEarly->settled = true;
+                unset($this->deferredPageAnswers[spl_object_id($directAttempt)]);
+            }
+
+            $router->decidePageAnswerExit($signal);
             if (!$router->isSignalApplicable($signal)) {
                 continue;
+            }
+            if ($bufferedEarly !== null) {
+                foreach ($bufferedEarly->frames as [$queuedSignal, $queuedFrame]) {
+                    if ($router->isSignalApplicable($queuedSignal)) {
+                        $this->sendToDaemon($queuedFrame);
+                    }
+                }
             }
             $signalType = $signal->signalType->getType();
 
@@ -6818,17 +6930,7 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
             // Worker browser flush signals may be already-addressed WebSocket deliveries.
             // The daemon ignores agentId for WorkerAgentMessageDTO and routes the inner
             // SignalDTO by its signal type and WebSocket target metadata.
-            $agentType = $signal->signalSource->getType();
-            $agentIndex = $signal->signalSource->getIndex();
-            // An unaddressed message is the normal case here, not a missing value:
-            // BrowserContext flushes carry SignalSource::WORKER with no agent type,
-            // so the message carries no agent id at all rather than an empty one.
-            $agentId = $this->agentManager->buildAgentId($agentType, $agentIndex);
-
-            $frame = $this->accountOperationProbe->intercept(
-                new WorkerAgentMessageDTO($agentId, $signal, $signal->localSend?->sendId, $signal->localSend?->reportDone ?? false),
-                $agentId === null ? null : $this->agentManager->getAgent($agentId),
-            );
+            $frame = $this->buildWorkerAgentMessage($signal);
             if ($frame !== null) {
                 $this->sendToDaemon($frame);
             }
@@ -6838,6 +6940,162 @@ abstract class WorkerManager extends BaseManager implements PageResender, PageDe
         $this->reportStopsPaidUp();
         // The stream took what was queued; committed cells the room now covers are handed on.
         RtOrdinaryAdmission::handOnCommitted();
+    }
+
+    /**
+     * Defers a socket-addressed browser signal behind the RT stream turn already holding that socket.
+     *
+     * A page answer attempt takes one outgoing turn for its entire frame sequence so its
+     * decision, consequences, and FIFO frames run atomically when the turn arrives.
+     *
+     * @param SignalRouter $router Router that owns the signal and its page answer state
+     * @param SignalDTO $signal Dequeued WS_USER signal addressed to a socket waiting in turn
+     * @param string $orderKey Socket order key holding this signal in turn
+     * @throws InvalidFormatException When a probed envelope has invalid assignment fields
+     */
+    private function deferSocketSignal(SignalRouter $router, SignalDTO $signal, string $orderKey): void
+    {
+        $stream = $this->rtSyncStream;
+        if ($stream === null) {
+            return;
+        }
+        $frame = $this->buildWorkerAgentMessage($signal);
+        if ($frame === null) {
+            return;
+        }
+
+        // (a) Companion frame of an undecided page answer attempt.
+        $companion = $router->pageAnswerCompanionAttempt($signal);
+        if ($companion !== null && !$companion->isDecided()) {
+            if (!$companion->hasAcceptedResponse()) {
+                $router->isSignalApplicable($signal);
+
+                return;
+            }
+            $attemptId = spl_object_id($companion);
+            $deferred = $this->deferredPageAnswers[$attemptId] ??= new DeferredPageAnswer($router, $companion, $orderKey);
+            $deferred->frames[] = [$signal, $frame];
+
+            return;
+        }
+
+        // (b) Main frame of a page answer attempt: schedule one turn for the whole attempt.
+        $attempt = $router->pageAnswerExitAttempt($signal);
+        if ($attempt !== null) {
+            $attemptId = spl_object_id($attempt);
+            $deferred = $this->deferredPageAnswers[$attemptId] ??= new DeferredPageAnswer($router, $attempt, $orderKey);
+            $deferred->mainSignal = $signal;
+            $deferred->frames[] = [$signal, $frame];
+            $deferred->scheduled = true;
+            $this->waitingInTurn[$orderKey] = ($this->waitingInTurn[$orderKey] ?? 0) + 1;
+            $client = $this->daemonClient;
+            $stream->writeInTurn(
+                function () use ($router, $deferred, $attemptId, $orderKey, $signal, $client, $stream): void {
+                    $this->decrementWaitingInTurn($orderKey);
+                    if ($deferred->settled) {
+                        return;
+                    }
+                    $deferred->settled = true;
+                    unset($this->deferredPageAnswers[$attemptId]);
+                    if (
+                        $this->cleaningUp
+                        || $this->rtSyncStream !== $stream
+                        || Hilos::$sr !== $router
+                        || $client === null
+                        || $this->daemonClient !== $client
+                        || !$client->isConnected()
+                    ) {
+                        $router->rejectPageAnswerExit($signal);
+
+                        return;
+                    }
+                    $router->decidePageAnswerExit($signal);
+                    if (!$router->isSignalApplicable($signal)) {
+                        return;
+                    }
+                    foreach ($deferred->frames as [$queuedSignal, $queuedFrame]) {
+                        if ($queuedSignal === $signal || $router->isSignalApplicable($queuedSignal)) {
+                            $client->send($queuedFrame);
+                        }
+                    }
+                },
+                unwritten: function () use ($router, $deferred, $attemptId, $orderKey, $signal, $stream): void {
+                    if ($deferred->settled) {
+                        return;
+                    }
+                    $deferred->settled = true;
+                    unset($this->deferredPageAnswers[$attemptId]);
+                    if ($this->rtSyncStream === $stream) {
+                        $this->decrementWaitingInTurn($orderKey);
+                    }
+                    $router->rejectPageAnswerExit($signal);
+                },
+            );
+
+            return;
+        }
+
+        // (c) Any other deferred WS_USER frame for this socket (independent, behind-guarded, or bare page_response).
+        $this->waitingInTurn[$orderKey] = ($this->waitingInTurn[$orderKey] ?? 0) + 1;
+        $client = $this->daemonClient;
+        $stream->writeInTurn(
+            function () use ($router, $orderKey, $signal, $frame, $client, $stream): void {
+                $this->decrementWaitingInTurn($orderKey);
+                if (
+                    $this->cleaningUp
+                    || $this->rtSyncStream !== $stream
+                    || Hilos::$sr !== $router
+                    || $client === null
+                    || $this->daemonClient !== $client
+                    || !$client->isConnected()
+                ) {
+                    return;
+                }
+                $router->decidePageAnswerExit($signal);
+                if ($router->isSignalApplicable($signal)) {
+                    $client->send($frame);
+                }
+            },
+            unwritten: function () use ($orderKey, $stream): void {
+                if ($this->rtSyncStream === $stream) {
+                    $this->decrementWaitingInTurn($orderKey);
+                }
+            },
+        );
+    }
+
+    /**
+     * Builds the worker-to-daemon agent message frame for a queued signal, applying the test probe.
+     *
+     * @param SignalDTO $signal Queued signal to wrap for the daemon
+     * @return ?WorkerAgentMessageDTO Outgoing frame, or null while held by the account-operation probe
+     * @throws InvalidFormatException When a probed account-operation envelope has invalid assignment fields
+     */
+    private function buildWorkerAgentMessage(SignalDTO $signal): ?WorkerAgentMessageDTO
+    {
+        $agentType = $signal->signalSource->getType();
+        $agentIndex = $signal->signalSource->getIndex();
+        // An unaddressed message is the normal case here, not a missing value:
+        // BrowserContext flushes carry SignalSource::WORKER with no agent type,
+        // so the message carries no agent id at all rather than an empty one.
+        $agentId = $this->agentManager->buildAgentId($agentType, $agentIndex);
+
+        return $this->accountOperationProbe->intercept(
+            new WorkerAgentMessageDTO($agentId, $signal, $signal->localSend?->sendId, $signal->localSend?->reportDone ?? false),
+            $agentId === null ? null : $this->agentManager->getAgent($agentId),
+        );
+    }
+
+    /**
+     * Decrements the pending turn counter for one order key, removing the key at zero.
+     *
+     * @param string $orderKey Agent or socket order key ({@see self::orderKeyOf()})
+     */
+    private function decrementWaitingInTurn(string $orderKey): void
+    {
+        if (isset($this->waitingInTurn[$orderKey]) && --$this->waitingInTurn[$orderKey] === 0) {
+            unset($this->waitingInTurn[$orderKey]);
+        }
     }
 
     /**

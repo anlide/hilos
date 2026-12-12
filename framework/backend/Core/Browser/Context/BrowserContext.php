@@ -760,8 +760,10 @@ abstract class BrowserContext
         // frame leaves the worker, so the window asks the answer, not the debt: it is built only
         // behind an accepted whole page, and leaves only if that page left.
         $paying = null;
+        $replacedInFlight = false;
         if (Hilos::$sr->hasPageDeliveryFailure($acceptKey)) {
             $paying = Hilos::$sr->pageDeliveryFailurePayer($acceptKey);
+            $replacedInFlight = $paying !== null;
             if ($paying === null && !$this->triedWhole($context)) {
                 // Written here rather than handed back: this path answers a bool and has no list for
                 // the worker's tick to write, so a re-send that failed would otherwise leave the
@@ -798,6 +800,9 @@ abstract class BrowserContext
         // Only a window that left for the tab pays. A refusal sets the debt and does not pay it
         // (sendTableWindowRefusal()).
         Hilos::$sr->clearTableWindowDebt($acceptKey, $viewport->tableKey);
+        if ($replacedInFlight) {
+            $this->sendTableFacetCounts($page, $acceptKey, $viewport, behind: $paying);
+        }
 
         return true;
     }
@@ -880,18 +885,25 @@ abstract class BrowserContext
      * holds by then. Being the one door every count passes through, this is the one place that can
      * hold them all - the answer to table_facets, the recount after a new window and the counts that
      * follow a page response alike. A request made outside any agent is counted at once, because no
-     * agent tick would ever come round to release it.
+     * agent tick would ever come round to release it; counts guarded behind an in-flight paying page
+     * answer are likewise counted immediately so they stay bound to that answer's exit.
      *
      * @param string $page Page the table belongs to
      * @param string $acceptKey Connection the counts are for
      * @param TableViewportSubscription $viewport Window whose search and filters describe the set
      * @param ?list<string> $only Filters to count again, or null for every filter the connection declared
+     * @param ?PageAnswerAttempt $behind Paying page answer whose exit must precede these counts, or null outside in-flight replacement
      * @throws InvalidArgumentException When the facet-counts signal cannot be named
      */
-    public function sendTableFacetCounts(string $page, string $acceptKey, TableViewportSubscription $viewport, ?array $only = null): void
-    {
+    public function sendTableFacetCounts(
+        string $page,
+        string $acceptKey,
+        TableViewportSubscription $viewport,
+        ?array $only = null,
+        ?PageAnswerAttempt $behind = null,
+    ): void {
         $agentId = ExecutionContext::currentAgentId();
-        if ($agentId !== null && (Hilos::$rt?->hilosTableLagRuntime?->facetsMs ?? 0) > 0) {
+        if ($behind === null && $agentId !== null && (Hilos::$rt?->hilosTableLagRuntime?->facetsMs ?? 0) > 0) {
             $this->heldFacetCounts[] = new HeldFacetCounts(
                 agentId: $agentId,
                 page: $page,
@@ -904,7 +916,7 @@ abstract class BrowserContext
             return;
         }
 
-        $this->countAndSendTableFacets($page, $acceptKey, $viewport, $only);
+        $this->countAndSendTableFacets($page, $acceptKey, $viewport, $only, $behind);
     }
 
     /**
@@ -912,11 +924,14 @@ abstract class BrowserContext
      *
      * The body {@see self::sendTableFacetCounts()} runs when nothing holds it back, and the one
      * {@see self::releaseHeldFacetCounts()} runs once the test-only lag lets a held count go.
+     * When `$behind` names the in-flight paying page answer whose window the tab replaced, the counts
+     * are allowed under the page debt and queued with that answer's exit guard.
      *
      * @param string $page Page the table belongs to
      * @param string $acceptKey Connection the counts are for
      * @param TableViewportSubscription $viewport Window whose search and filters describe the set
      * @param ?list<string> $only Filters to count again, or null for every filter the connection declared
+     * @param ?PageAnswerAttempt $behind Paying page answer whose exit must precede these counts, or null outside in-flight replacement
      * @throws InvalidArgumentException When the facet-counts signal cannot be named
      */
     private function countAndSendTableFacets(
@@ -924,13 +939,21 @@ abstract class BrowserContext
         string $acceptKey,
         TableViewportSubscription $viewport,
         ?array $only = null,
+        ?PageAnswerAttempt $behind = null,
     ): void {
         $router = Hilos::$sr;
-        // The answer paying the page debt counts beside its own windows; nobody else counts for an owed page.
+        $payingAllowed = $router !== null && ($router->isPageDebtPaidByActiveAnswer($acceptKey)
+            || ($behind !== null && $behind->hasAcceptedResponse() && $router->pageDeliveryFailurePayer($acceptKey) === $behind));
+        // The answer paying the page debt counts beside its own windows, and a window that replaced
+        // the tab's window in flight counts behind that same answer; nobody else counts for an owed page.
         if ($router === null
-            || ($router->hasPageDeliveryFailure($acceptKey) && !$router->isPageDebtPaidByActiveAnswer($acceptKey))
+            || ($router->hasPageDeliveryFailure($acceptKey) && !$payingAllowed)
             || !$this->isFanOutCurrent($acceptKey, $viewport)
         ) {
+            return;
+        }
+        $address = $behind === null ? null : $this->publicationAddress($page, $acceptKey);
+        if ($behind !== null && $address === null) {
             return;
         }
         $context = $this->activePageFanOut($acceptKey);
@@ -987,7 +1010,9 @@ abstract class BrowserContext
             SignalTypeConstants::TABLE_FACET_COUNTS,
             new TableFacetCountsSignalData($page, $viewport->tableKey, new TableFacetsDTO($facets)),
             $acceptKey,
+            context: $address,
             window: $viewport,
+            behind: $behind,
         );
     }
 
@@ -3193,7 +3218,7 @@ abstract class BrowserContext
     }
 
     /**
-     * Tells one connection that its page could not be delivered, at most once per subscription.
+     * Tells one connection that its page could not be delivered, at most once per failure cycle.
      *
      * Until this frame existed the delivery paths failed in silence: the page a subscriber was
      * looking at simply stopped moving, with nothing on the wire to say so and no way for the
@@ -3201,31 +3226,47 @@ abstract class BrowserContext
      * error frame rather than inventing a name, because the client already knows how to show
      * one. Its public wording comes from the status catalog; diagnostic text stays in the journal.
      *
-     * Once per subscription and not once per failure. The defect is in a declaration or in the
+     * Once per failure cycle and not once per failure. The defect is in a declaration or in the
      * wiring, so it is present on every flush; a frame per flush would be ten a second for as
-     * long as it lasted. The registry holds the bit, and a delivery that succeeds clears it.
+     * long as it lasted. When a paying page answer is already in flight, the first failure during
+     * that flight stages the page release onto that answer and queues one subscription_page_error
+     * behind it: if the answer leaves, the release and error follow it (keeping the debt standing);
+     * if the answer is canceled, both are dropped with it.
      *
      * @param PageSubscriptionContext $context Original address receiving the error
      * @param bool $fromFanOut Whether to retain the original address until worker drain
      */
     private function tellPageDeliveryFailed(PageSubscriptionContext $context, bool $fromFanOut = true): void
     {
-        if (!$context->isCurrent() || !$context->router->markPageDeliveryFailure($context->acceptKey)) {
+        if (!$context->isCurrent()) {
+            return;
+        }
+        $payer = $context->router->pageDeliveryFailurePayer($context->acceptKey);
+        if (!$context->router->markPageDeliveryFailure($context->acceptKey)) {
             return;
         }
 
         $page = $context->subscription->page;
         $acceptKey = $context->acceptKey;
-        try {
-            if ($this->pageResender instanceof PageDeliveryReleaser) {
-                $this->pageResender->releaseFailedPageDelivery($page, $acceptKey);
+        $release = function () use ($context, $page, $acceptKey): void {
+            if (!$context->isCurrent()) {
+                return;
             }
-        } catch (Throwable $failure) {
-            Logger::error("Browser release after delivery failure failed: page={$page}, acceptKey={$acceptKey}, {$failure->getMessage()}");
-        }
-
-        if (!$context->isCurrent()) {
-            return;
+            try {
+                if ($this->pageResender instanceof PageDeliveryReleaser) {
+                    $this->pageResender->releaseFailedPageDelivery($page, $acceptKey);
+                }
+            } catch (Throwable $failure) {
+                Logger::error("Browser release after delivery failure failed: page={$page}, acceptKey={$acceptKey}, {$failure->getMessage()}");
+            }
+        };
+        if ($payer !== null) {
+            $payer->stage($release);
+        } else {
+            $release();
+            if (!$context->isCurrent()) {
+                return;
+            }
         }
 
         try {
@@ -3236,8 +3277,9 @@ abstract class BrowserContext
                     httpCode: HttpConstants::HTTP_INTERNAL_ERROR,
                     errorCode: self::DELIVERY_FAILURE_CODE,
                 ),
-                $context->acceptKey,
-                $fromFanOut ? $context : null,
+                $acceptKey,
+                $fromFanOut || $payer !== null ? $context : null,
+                behind: $payer,
             );
         } catch (InvalidArgumentException $e) {
             // The frame that says the page failed could not be named, which is a mistake in the

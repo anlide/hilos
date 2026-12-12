@@ -79,6 +79,7 @@ use Hilos\Core\Agent\Daemon\AgentManagerDaemon;
 use Hilos\Core\Agent\Exception\AgentDaemonCreationFailedException;
 use Hilos\Core\Agent\Exception\NoSuitableWorkerException;
 use Hilos\Core\Browser\Config\BrowserConfigKey;
+use Hilos\Core\Browser\Config\BrowserGuardKey;
 use Hilos\Core\Browser\Config\BrowserPageBindings;
 use Hilos\Core\Browser\Config\BrowserPageConfig;
 use Hilos\Core\Browser\Context\BrowserContext;
@@ -115,8 +116,10 @@ use Hilos\Core\Page\Exception\PageMovedException;
 use Hilos\Core\Page\Exception\PageResourceNotFoundException;
 use Hilos\Core\Page\Exception\PageUnauthorizedException;
 use Hilos\Core\Page\PageAccessLevel;
+use Hilos\Core\Page\PageDeliveryReleaser;
 use Hilos\Core\Page\PageRouteParams;
 use Hilos\Core\Page\PageResource;
+use Hilos\Core\Page\PageResourceAnswer;
 use Hilos\Core\Page\PageResender;
 use Hilos\Core\Page\PageResendOutcome;
 use Hilos\Core\Page\PageSignalRouter;
@@ -3838,6 +3841,8 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         yield 'table_rendered of the window the page wrote before assembly while the answer is in flight' => ['page window rendered', true];
         yield 'table_rendered of a new window the page wrote before assembly while the answer is in flight' => ['page new window rendered', true];
         yield 'tab viewport while the answer is in flight' => ['viewport in flight', true];
+        yield 'delivery failure while the answer is in flight' => ['failure in flight', true];
+        yield 'delivery failure while the answer is in flight then canceled' => ['failure in flight cancel', false];
     }
 
     #[DataProvider('ordinaryFanOutContinuations')]
@@ -3891,11 +3896,13 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
         $refusal = $raw || $change === 'owed refusal';
         // The rows below the first twelve also carry a second recipient, independent frames and the next fact.
         $nested = $change === 'nested viewport' || $change === 'nested viewport cancel';
+        $failureInFlight = $change === 'failure in flight' || $change === 'failure in flight cancel';
         $canceled = in_array($change, ['facets cancel', 'after cancel', 'page window cancel', 'nested viewport cancel'], true);
         $pageWindow = $change === 'page window rendered' || $change === 'page new window rendered';
-        $windowed = $canceled || $nested || $pageWindow || in_array($change, ['rendered in flight', 'viewport in flight'], true);
+        $windowed = $canceled || $nested || $pageWindow || $failureInFlight || in_array($change, ['rendered in flight', 'viewport in flight'], true);
         $continued = $windowed || $change === 'move stays' || $change === 'debt in flight';
-        $owedAfter = $refusal || !$delivered || $change === 'debt in flight';
+        $owedAfter = $refusal || !$delivered || $change === 'debt in flight' || $change === 'failure in flight';
+        $events = [];
         $tableKey = 'hilosLogKeys';
         $browser = $windowed ? new DeliveryRestoredWindowBrowser() : $this->browser;
         $table = new DeliveryRestoredWindowTable($key);
@@ -3970,6 +3977,11 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
             } elseif ($continued) {
                 $router->bindPageResource($key, $earlier);
                 $this->factory->page()->resource = $resource;
+                if ($failureInFlight) {
+                    $this->factory->page()->onQueued = static function () use (&$events): void {
+                        $events[] = 'on_queued';
+                    };
+                }
             }
             $bind = static function () use ($router, $key, $page): void {
                 $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
@@ -4022,51 +4034,122 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 );
             } else {
                 $resends = 0;
-                $resender->expects($continued && $owedAfter ? self::exactly(2) : self::once())->method('resendPage')->willReturnCallback(
-                    function (string $page, string $key, array $params, bool $reportRefusal) use (
-                        $worker, $router, $change, $refusal, $subscribe, $canceled, $tableKey, $tabWindow, &$resends,
-                    ): PageResendOutcome {
-                        $outcome = $worker->resendPage($page, $key, $params, $reportRefusal);
-                        if (++$resends === 2) {
-                            self::assertSame(PageResendOutcome::Answered, $outcome, 'The next fact answers the owed page whole.');
-
-                            return $outcome;
-                        }
-                        if ($change === 'guard' || $change === 'assembly' || $canceled) {
-                            self::assertSame(PageResendOutcome::Unserved, $outcome);
-
-                            return $outcome;
-                        }
-                        self::assertSame(match (true) {
-                            $refusal => PageResendOutcome::Refused,
-                            $change === 'move stays' => PageResendOutcome::Moved,
-                            default => PageResendOutcome::Answered,
-                        }, $outcome);
-                        // What reaches the worker between the answer and the drain of its queue.
-                        match ($change) {
-                            'subscribe', 'move stays' => $subscribe($router),
-                            'merge' => $router->updatePageSubscription($page, new WebSocketPageUpdateSubscriptionSignalDTO($key, $page, $params)),
-                            'owner', 'owner back' => $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, 'new-owner'),
-                            'router' => $subscribe(Hilos::$sr = new SignalRouter()),
-                            'debt in flight' => $router->markPageDeliveryFailure($key),
-                            'rendered in flight', 'page window rendered', 'page new window rendered' => $this->pages->dispatchTableRendered(
-                                new WebSocketTableRenderedSignalDTO($key, $page, $tableKey, ['label']), SignalSource::WEBSOCKET, $page,
-                            ),
-                            'viewport in flight' => $this->pages->dispatchTableViewport($tabWindow(1), SignalSource::WEBSOCKET, $page),
-                            default => null,
-                        };
-                        if ($change === 'session') {
-                            Hilos::$rt = $this->sessionHandoffRuntime($key, 102);
-                        }
-                        if (in_array($change, ['bind', 'owed refusal', 'owner back', 'session', 'opt-in'], true)) {
-                            $proof = $router->pageSubscription($key)->admittedIdentity;
-                            $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
-                            $router->pageSubscription($key)->admittedIdentity = $proof;
-                        }
+                $resendCallback = function (string $page, string $key, array $params, bool $reportRefusal) use (
+                    $worker, $router, $browser, $change, $refusal, $subscribe, $canceled, $tableKey, $tabWindow, &$resends,
+                ): PageResendOutcome {
+                    $outcome = $worker->resendPage($page, $key, $params, $reportRefusal);
+                    if (++$resends === 2) {
+                        self::assertSame(PageResendOutcome::Answered, $outcome, 'The next fact answers the owed page whole.');
 
                         return $outcome;
-                    },
-                );
+                    }
+                    if ($change === 'guard' || $change === 'assembly' || $canceled) {
+                        self::assertSame(PageResendOutcome::Unserved, $outcome);
+
+                        return $outcome;
+                    }
+                    self::assertSame(match (true) {
+                        $refusal => PageResendOutcome::Refused,
+                        $change === 'move stays' => PageResendOutcome::Moved,
+                        default => PageResendOutcome::Answered,
+                    }, $outcome);
+                    // What reaches the worker between the answer and the drain of its queue.
+                    match ($change) {
+                        'subscribe', 'move stays' => $subscribe($router),
+                        'merge' => $router->updatePageSubscription($page, new WebSocketPageUpdateSubscriptionSignalDTO($key, $page, $params)),
+                        'owner', 'owner back' => $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, 'new-owner'),
+                        'router' => $subscribe(Hilos::$sr = new SignalRouter()),
+                        'debt in flight' => $router->markPageDeliveryFailure($key),
+                        'rendered in flight', 'page window rendered', 'page new window rendered' => $this->pages->dispatchTableRendered(
+                            new WebSocketTableRenderedSignalDTO($key, $page, $tableKey, ['label']), SignalSource::WEBSOCKET, $page,
+                        ),
+                        'viewport in flight' => $this->pages->dispatchTableViewport($tabWindow(1), SignalSource::WEBSOCKET, $page),
+                        'failure in flight', 'failure in flight cancel' => (function () use (
+                            $browser, $tabWindow, $page, $change, $router, $key, $params,
+                        ): void {
+                            $browser->brokenGuard = true;
+                            $this->pages->dispatchTableViewport($tabWindow(2), SignalSource::WEBSOCKET, $page);
+                            $this->pages->dispatchTableViewport($tabWindow(2), SignalSource::WEBSOCKET, $page);
+                            $browser->brokenGuard = false;
+                            if ($change === 'failure in flight cancel') {
+                                $router->updatePageSubscription($page, new WebSocketPageUpdateSubscriptionSignalDTO($key, $page, $params));
+                            }
+                        })(),
+                        default => null,
+                    };
+                    if ($change === 'session') {
+                        Hilos::$rt = $this->sessionHandoffRuntime($key, 102);
+                    }
+                    if (in_array($change, ['bind', 'owed refusal', 'owner back', 'session', 'opt-in'], true)) {
+                        $proof = $router->pageSubscription($key)->admittedIdentity;
+                        $router->bindPageAgent($key, $page, DeliveryFlowAgent::AGENT_TYPE, null);
+                        $router->pageSubscription($key)->admittedIdentity = $proof;
+                    }
+
+                    return $outcome;
+                };
+                if ($failureInFlight) {
+                    $resender = new class($worker, $resendCallback, $events) implements PageResender, PageDeliveryReleaser {
+                        /**
+                         * @param DeliveryFlowWorker $worker Worker serving the fixture page
+                         * @param Closure(string, string, array<string, string>, bool): PageResendOutcome $resend Resend handler
+                         * @param list<string> $events Recorded lifecycle events
+                         */
+                        public function __construct(
+                            private readonly DeliveryFlowWorker $worker,
+                            private readonly Closure $resend,
+                            private array &$events,
+                        ) {
+                        }
+
+                        /**
+                         * @param string $page Page to re-send
+                         * @param string $acceptKey Connection to answer
+                         * @param array<string, string> $params Route params
+                         * @param bool $reportRefusal Whether to report domain refusal
+                         * @return PageResendOutcome Outcome of the resend attempt
+                         */
+                        public function resendPage(string $page, string $acceptKey, array $params, bool $reportRefusal = false): PageResendOutcome
+                        {
+                            return ($this->resend)($page, $acceptKey, $params, $reportRefusal);
+                        }
+
+                        /**
+                         * @param string $page Page whose row was deleted
+                         * @param string $acceptKey Connection to refuse
+                         * @return PageResendOutcome Always unserved in this case
+                         */
+                        public function refuseDeletedResource(string $page, string $acceptKey): PageResendOutcome
+                        {
+                            return PageResendOutcome::Unserved;
+                        }
+
+                        /**
+                         * @param string $page Page whose address changed
+                         * @param string $acceptKey Connection to move
+                         * @param array<string, string> $targetParams Target route params
+                         * @return PageResendOutcome Always unserved in this case
+                         */
+                        public function moveRenamedResource(string $page, string $acceptKey, array $targetParams): PageResendOutcome
+                        {
+                            return PageResendOutcome::Unserved;
+                        }
+
+                        /**
+                         * @param string $page Page whose delivery failed
+                         * @param string $acceptKey Connection released after failure
+                         */
+                        public function releaseFailedPageDelivery(string $page, string $acceptKey): void
+                        {
+                            $this->events[] = 'release';
+                            $this->worker->releaseFailedPageDelivery($page, $acceptKey);
+                        }
+                    };
+                } else {
+                    $resender->expects($continued && $owedAfter ? self::exactly(2) : self::once())
+                        ->method('resendPage')
+                        ->willReturnCallback($resendCallback);
+                }
             }
             $browser->bindPageResender($resender);
             if ($continued) {
@@ -4093,6 +4176,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertNull($router->pageResource($key));
             }
             self::assertSame(1, $router->answers, 'The real worker dispatch uses the compatible router override.');
+            if ($failureInFlight) {
+                self::assertSame([], $events);
+            }
             $replies = [];
             $names = [];
             $frames = [];
@@ -4109,11 +4195,22 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                     $answerRows = $reply->payload->windows[$tableKey]['rows'] ?? [];
                     $replies[] = $signal->signalName->getName();
                 } elseif ($reply instanceof PageSubscriptionErrorSignalData) {
-                    self::assertSame(HttpConstants::HTTP_NOT_FOUND, $reply->httpCode);
+                    if ($change === 'failure in flight') {
+                        self::assertSame(HttpConstants::HTTP_INTERNAL_ERROR, $reply->httpCode);
+                        self::assertSame('internal_error', $reply->errorCode);
+                    } else {
+                        self::assertSame(HttpConstants::HTTP_NOT_FOUND, $reply->httpCode);
+                    }
                     $replies[] = $signal->signalName->getName();
                 }
             }
-            self::assertSame($delivered ? [$refusal ? SignalConstants::SUBSCRIPTION_PAGE_ERROR : SignalTypeConstants::PAGE_RESPONSE] : [], $replies);
+            $expectedReplies = match (true) {
+                !$delivered => [],
+                $refusal => [SignalConstants::SUBSCRIPTION_PAGE_ERROR],
+                $change === 'failure in flight' => [SignalTypeConstants::PAGE_RESPONSE, SignalConstants::SUBSCRIPTION_PAGE_ERROR],
+                default => [SignalTypeConstants::PAGE_RESPONSE],
+            };
+            self::assertSame($expectedReplies, $replies);
             if ($change === 'bind') {
                 // The answer binds its resource as it leaves the worker.
                 self::assertSame($resource, $router->pageResource($key));
@@ -4123,8 +4220,10 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 // The second recipient and the first one's independent frames keep their order around the answer.
                 $expected = [['independent_before', $key], [SignalTypeConstants::PAGE_RESPONSE, $neighbor]];
                 if ($delivered) {
-                    // The counts beside a window the tab replaced in flight go with that window.
-                    $counts = $change === 'viewport in flight' ? [] : [[SignalTypeConstants::TABLE_FACET_COUNTS, $key]];
+                    // The counts beside a window the tab replaced in flight do not come from the earlier snapshot.
+                    $counts = ($change === 'viewport in flight' || $change === 'failure in flight')
+                        ? []
+                        : [[SignalTypeConstants::TABLE_FACET_COUNTS, $key]];
                     // A page writing its window before assembly sends no state of its own there.
                     $ownState = $pageWindow ? [] : [['own_state', $key]];
                     $expected = [...$expected, ...$ownState, [SignalTypeConstants::PAGE_RESPONSE, $key], ...$counts,
@@ -4133,10 +4232,22 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 if ($change === 'nested viewport' || $change === 'viewport in flight') {
                     $expected[] = [SignalTypeConstants::TABLE_WINDOW, $key];
                 }
+                if ($change === 'viewport in flight') {
+                    $expected[] = [SignalTypeConstants::TABLE_FACET_COUNTS, $key];
+                }
+                if ($change === 'failure in flight') {
+                    $expected[] = [SignalConstants::SUBSCRIPTION_PAGE_ERROR, $key];
+                }
                 $expected[] = ['independent_after', $key];
                 self::assertSame($expected, $frames);
             } elseif (!$delivered) {
                 self::assertSame([], $names);
+            }
+            if ($change === 'failure in flight') {
+                self::assertSame(['on_queued', 'release'], $events);
+                self::assertNull($router->pageDeliveryFailurePayer($key));
+            } elseif ($change === 'failure in flight cancel') {
+                self::assertSame([], $events);
             }
             // The page debt stands where it stood before the answer when the answer does not leave.
             self::assertSame($owedAfter, $router->hasPageDeliveryFailure($key));
@@ -4183,6 +4294,7 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 $this->factory->page()->projection = null;
                 $this->factory->page()->beforeResponse = null;
                 $this->factory->page()->afterResponse = null;
+                $this->factory->page()->onQueued = null;
                 foreach ([$neighbor, $key] as $acceptKey) {
                     $browser->publishPageData($page, $acceptKey, static fn () => new PagePayload(data: ['portion' => 'next']), []);
                 }
@@ -4191,6 +4303,9 @@ final class WebSocketDeliveryIntegrationTest extends TestCase
                 self::assertSame([[$neighbor, 'next'], [$key, $owedAfter ? null : 'next']],
                     $this->drainWorkerPageReplies($worker, $daemon, $reader));
                 self::assertFalse($router->hasPageDeliveryFailure($key));
+                if ($failureInFlight) {
+                    self::assertSame(2, $resends);
+                }
             }
         } finally {
             $daemon->close();
@@ -9852,6 +9967,17 @@ class DeliveryFlowPage extends AbstractPage
     public ?Closure $afterResponse = null;
     public ?Closure $projection = null;
     public ?PageResource $resource = null;
+    /** @var ?Closure(): void Bookkeeping staged onto the exiting page_response */
+    public ?Closure $onQueued = null;
+
+    protected function prepareResourceAnswer(string $acceptKey, PageRouteParams $params): ?PageResourceAnswer
+    {
+        if ($this->resource !== null && $this->onQueued !== null) {
+            return new PageResourceAnswer($this->resource, new PagePayload(), $this->onQueued);
+        }
+
+        return null;
+    }
 
     protected function resolvePageResource(string $acceptKey, PageRouteParams $params): ?PageResource
     {
@@ -9966,6 +10092,7 @@ final class DeliveryFlowBrowser extends BrowserContext
 final class DeliveryRestoredWindowBrowser extends BrowserContext
 {
     public ConnectionIdentity $identity;
+    public bool $brokenGuard = false;
 
     /** Starts with an identified anonymous connection. */
     public function __construct(private readonly bool $secondWindow = false)
@@ -10000,7 +10127,12 @@ final class DeliveryRestoredWindowBrowser extends BrowserContext
      */
     protected function resolveBrowserPageConfig(string $page): ?BrowserPageConfig
     {
-        return BrowserPageConfig::fromArray([BrowserConfigKey::SIGNAL => 'own_state']);
+        $config = [BrowserConfigKey::SIGNAL => 'own_state'];
+        if ($this->brokenGuard) {
+            $config[BrowserConfigKey::GUARDS] = [[BrowserGuardKey::TYPE => 'broken']];
+        }
+
+        return BrowserPageConfig::fromArray($config);
     }
 
     /**

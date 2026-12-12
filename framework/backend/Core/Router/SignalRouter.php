@@ -278,6 +278,9 @@ class SignalRouter
     /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose consequences wait for this queued main frame to leave */
     private WeakMap $pageAnswerExits;
 
+    /** @var WeakMap<SignalDTO, PageAnswerAttempt> Attempt whose exit gates this queued companion frame */
+    private WeakMap $pageAnswerCompanions;
+
     /** @var WeakMap<AgentAddressedDestination, true> Addresses resolved by placement, eligible for a fresh lookup */
     private WeakMap $placementDestinations;
 
@@ -332,6 +335,7 @@ class SignalRouter
         $this->waitingReaders = new WeakMap();
         $this->signalGuards = new WeakMap();
         $this->pageAnswerExits = new WeakMap();
+        $this->pageAnswerCompanions = new WeakMap();
         $this->placementDestinations = new WeakMap();
         $this->subscriptions = new SubscriptionRegistry();
         $this->emitter = RandomHelper::hex(self::EMITTER_RANDOM_BYTES);
@@ -652,6 +656,7 @@ class SignalRouter
         }
         $attempt = null;
         $attemptOutcome = null;
+        $companionAttempt = null;
         if ($signalType->getType() === SignalTypeConstants::WS_USER && $signalData instanceof WebSocketSignalData
             && $signalData->targetAcceptKey !== null) {
             $isDeliveryComplete = $signalData->data instanceof DeliveryCompleteSignalData;
@@ -708,6 +713,7 @@ class SignalRouter
                     if (!$this->isPageAnswerCurrent($signalData->targetAcceptKey)) {
                         return;
                     }
+                    $companionAttempt = $activeAttempt;
                     $attemptGuard = $activeAttempt->companionFrameGuard();
                     $current = $current === null ? $attemptGuard : static fn (): bool => $attemptGuard() && $current();
                 }
@@ -731,6 +737,8 @@ class SignalRouter
         $queued = $this->enqueueEnvelope($signal, $localSend, $current);
         if ($attempt !== null && $attemptOutcome !== null) {
             $this->acceptPageAnswerFrame($attempt, $attemptOutcome, $queued);
+        } elseif ($companionAttempt !== null) {
+            $this->pageAnswerCompanions[$queued] = $companionAttempt;
         }
     }
 
@@ -738,9 +746,10 @@ class SignalRouter
      * Records the main frame an attempt put into the FIFO, and hands it a page debt to pay.
      *
      * A whole page or a move starts paying the connection's page debt here, and the attempt
-     * finishes paying it only when this frame leaves the worker ({@see self::getNextQueuedSignal()}).
+     * finishes paying it only when this frame leaves the worker ({@see self::decidePageAnswerExit()}).
      * The settlement is staged now, so the consequences the answer stages after its frame — the
-     * page's resource and its own bookkeeping — run after the debt is paid, as before.
+     * page's resource and its own bookkeeping — run after the debt is paid, as before. A diagnostic
+     * error queued after an accepted whole page follows that attempt as a companion frame.
      *
      * @param PageAnswerAttempt $attempt Attempt that queued the frame
      * @param PageAnswerOutcome $outcome Kind of the frame
@@ -749,7 +758,13 @@ class SignalRouter
     private function acceptPageAnswerFrame(PageAnswerAttempt $attempt, PageAnswerOutcome $outcome, SignalDTO $queued): void
     {
         $attempt->acceptMainFrame($outcome);
-        if ($outcome === PageAnswerOutcome::Error || !$attempt->holdsMainFrame($outcome)) {
+        if ($outcome === PageAnswerOutcome::Error) {
+            if ($attempt->hasAcceptedResponse()) {
+                $this->pageAnswerCompanions[$queued] = $attempt;
+            }
+            return;
+        }
+        if (!$attempt->holdsMainFrame($outcome)) {
             return;
         }
 
@@ -1096,7 +1111,7 @@ class SignalRouter
      *
      * Inside the attempt answering this connection the consequence joins that attempt, after
      * everything it staged before, and runs once its page_response or page_moved leaves the
-     * worker ({@see self::getNextQueuedSignal()}); a main frame that does not leave throws it
+     * worker ({@see self::decidePageAnswerExit()}); a main frame that does not leave throws it
      * away. A consequence staged after the main frame was accepted joins the same attempt and
      * waits for the same exit. Outside such an attempt it runs at once.
      *
@@ -1783,7 +1798,37 @@ class SignalRouter
     }
 
     /**
-     * Get next queued signal, deciding the exit of a page answer on its main frame
+     * Takes the next queued signal without deciding the exit of a page answer.
+     *
+     * Returns one signal from the queue and removes it, or null when the queue is empty.
+     * Callers that defer a main frame until its outgoing turn decide or reject the exit later
+     * ({@see self::decidePageAnswerExit()}, {@see self::rejectPageAnswerExit()}).
+     *
+     * @return ?SignalDTO Queued signal DTO or null
+     * @throws InvalidArgumentException When a local notification carries an empty signal name
+     * @throws Throwable When a local notification's candidate source or admission callback fails
+     */
+    public function takeNextQueuedSignal(): ?SignalDTO
+    {
+        while (!$this->queuedSignals->isEmpty()) {
+            $entry = $this->queuedSignals->bottom();
+            if ($entry instanceof SignalDTO) {
+                $this->consumeDispatchEntry();
+                return $entry;
+            }
+            $signal = $entry->consumeSignal();
+            if ($entry->isComplete()) {
+                $this->consumeDispatchEntry();
+            }
+            if ($signal !== null) {
+                return $signal;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Get next queued signal, deciding the exit of a page answer on its main frame.
      *
      * Returns one signal from queue and removes it.
      * Returns null if queue is empty.
@@ -1806,36 +1851,42 @@ class SignalRouter
      */
     public function getNextQueuedSignal(): ?SignalDTO
     {
-        while (!$this->queuedSignals->isEmpty()) {
-            $entry = $this->queuedSignals->bottom();
-            if ($entry instanceof SignalDTO) {
-                $this->consumeDispatchEntry();
-                $this->decidePageAnswerExit($entry);
-                return $entry;
-            }
-            $signal = $entry->consumeSignal();
-            if ($entry->isComplete()) {
-                $this->consumeDispatchEntry();
-            }
-            if ($signal !== null) {
-                $this->decidePageAnswerExit($signal);
-                return $signal;
-            }
+        $signal = $this->takeNextQueuedSignal();
+        if ($signal !== null) {
+            $this->decidePageAnswerExit($signal);
         }
-        return null;
+        return $signal;
     }
 
     /**
-     * Decides once whether a page answer's main frame taken off the queue leaves the worker.
+     * @param SignalDTO $signal Queued or taken signal envelope
+     * @return ?PageAnswerAttempt Attempt whose consequences wait for this main frame to leave, or null
+     */
+    public function pageAnswerExitAttempt(SignalDTO $signal): ?PageAnswerAttempt
+    {
+        return $this->pageAnswerExits[$signal] ?? null;
+    }
+
+    /**
+     * @param SignalDTO $signal Queued or taken signal envelope
+     * @return ?PageAnswerAttempt Attempt whose exit gates this companion frame, or null
+     */
+    public function pageAnswerCompanionAttempt(SignalDTO $signal): ?PageAnswerAttempt
+    {
+        return $this->pageAnswerCompanions[$signal] ?? null;
+    }
+
+    /**
+     * Decides once whether a page answer's main frame leaves the worker.
      *
      * A frame that is no main frame of an attempt, and no page_response, keeps its admission as
      * it was queued. The worker drains only the router it holds as Hilos::$sr, so the router
-     * draining its own queue decides and applies the exit as the current one.
+     * deciding an exit installs itself as the current one for the decision and its consequences.
      *
-     * @param SignalDTO $signal Signal just taken off the queue
+     * @param SignalDTO $signal Signal taken off the queue whose exit is being decided
      * @throws Throwable When the frame's admission callback or a consequence of the page answer fails
      */
-    private function decidePageAnswerExit(SignalDTO $signal): void
+    public function decidePageAnswerExit(SignalDTO $signal): void
     {
         $data = $signal->data;
         $attempt = $this->pageAnswerExits[$signal] ?? null;
@@ -1865,6 +1916,27 @@ class SignalRouter
         } finally {
             Hilos::$sr = $current;
         }
+    }
+
+    /**
+     * Refuses a page answer's main frame that will never leave the worker without evaluating its guard.
+     *
+     * Marks the frame inapplicable, discards the attempt's staged consequences and window draft,
+     * and restores the connection's page debt as before the answer.
+     *
+     * @param SignalDTO $signal Queued or held signal that will not leave the worker
+     */
+    public function rejectPageAnswerExit(SignalDTO $signal): void
+    {
+        $this->signalGuards[$signal] = static fn (): bool => false;
+        $attempt = $this->pageAnswerExits[$signal] ?? null;
+        if ($attempt === null) {
+            return;
+        }
+
+        unset($this->pageAnswerExits[$signal]);
+        $attempt->stayBehind();
+        $this->subscriptions->restorePageDeliveryFailure($attempt);
     }
 
     /**
