@@ -46,11 +46,12 @@ There is no sign-in button. Static brand assets come from
 ### Menu and the factory section
 
 - **Header menu**: Factory · Demos · Video · History, in the order of the home
-  page's links. The item of the current page is marked. On a narrow screen the
-  menu folds under a button; it opens and is walked from the keyboard. The
-  menu fills the `nav` slot of the SDK shell
+  page's links. The item of the current page is marked, and Factory stays
+  marked throughout its section. On a narrow screen the menu folds under a
+  button; it opens and is walked from the keyboard. The menu fills the `nav`
+  slot of the SDK shell
   (`framework/frontend/vue/src/HilosLayout.vue`), the way
-  `demo/chat/frontend/src/App.vue` holds its own (not built yet: HIL-2520).
+  `demo/chat/frontend/src/App.vue` holds its own.
 - **Site map window**: the footer's Site map window is assembled from
   framework pages only (`HILOS_SITE_MAP` in
   `framework/frontend/core/src/routing/hilosPages.ts`); the site's own pages

@@ -1,9 +1,9 @@
 <!-- Root view. The application shell is the SDK's HilosLayout; the site fills
-its brand and user slots and routes the content slot through HilosView, which
+its brand, nav, and user slots and routes the content slot through HilosView, which
 renders the component mapped to the navigator's current page. The live connection
 state, the theme menu and the MCP mark are the shell's own. The site has no
-navigation of its own and no header icons of its own, so the #actions slot stays
-empty; the signed-in region is the avatar — a link to the profile root — and a
+header icons of its own, so the #actions slot stays empty. The signed-in
+region is the avatar — a link to the profile root — and a
 visitor gets nothing there: the public site asks nobody to sign in, and the owner
 signs in where /hilos answers that it wants an account (the approved layout mockup). -->
 <script setup lang="ts">
@@ -12,6 +12,7 @@ import {
   HilosLayout,
   HilosLink,
   HilosView,
+  hilosRouterKey,
   useSignal,
 } from '@hilos/vue/base'
 import { hilosAdminViews } from '@hilos/vue/admin-views'
@@ -22,7 +23,7 @@ import {
   lazyPage,
 } from '@hilos/core/base'
 import type { AuthGate, PageView } from '@hilos/core/base'
-import type { Component } from 'vue'
+import { computed, inject, type Component } from 'vue'
 
 import AuthSurface from './auth/AuthSurface.vue'
 import { connection } from './bootstrap/connection.js'
@@ -37,6 +38,7 @@ import {
   PAGE_MAIN,
   PAGE_VIDEO,
 } from './pages/keys.js'
+import { router } from './pages/routes.js'
 import About from './views/About/About.vue'
 import Demos from './views/Demos/Demos.vue'
 import Checks from './views/Factory/Checks.vue'
@@ -129,6 +131,25 @@ const pageSkeletons: Record<string, Component> = {
   [PAGE_MAIN]: MainSkeleton,
 }
 
+const headerLinks = [
+  { page: PAGE_FACTORY, label: 'Factory' },
+  { page: PAGE_DEMOS, label: 'Demos' },
+  { page: PAGE_VIDEO, label: 'Video' },
+  { page: PAGE_HISTORY, label: 'History' },
+].map(({ page, label }) => ({ page, label, href: router.path(page) ?? '' }))
+
+const hilosRouter = inject(hilosRouterKey, undefined)
+const currentPath = hilosRouter ? useSignal(hilosRouter.currentPath) : undefined
+const factorySubpagePaths = [
+  PAGE_FACTORY_PIPELINE,
+  PAGE_FACTORY_CHECKS,
+  PAGE_FACTORY_DARK,
+].map((page) => router.path(page))
+const isFactorySubpage = computed(() => {
+  const path = currentPath?.value
+  return path !== undefined && factorySubpagePaths.includes(path)
+})
+
 const userName = useSignal(currentUserName)
 const profileHref = HILOS_PAGE_ROUTES[HilosPages.PROFILE]
 // The standing mark by the avatar (HIL-945): a takeover, or the session's own
@@ -145,6 +166,26 @@ const avatarMark = useSignal(hilosSessionAvatarMark)
         <span class="d-none d-md-inline">Hilos</span>
         <span class="visually-hidden d-md-none">Hilos</span>
       </span>
+    </template>
+    <template #nav>
+      <HilosLink
+        v-for="link in headerLinks"
+        :key="link.page"
+        :to="link.href"
+        class="nav-link"
+        :class="{
+          'active fw-semibold':
+            link.href === currentPath ||
+            (link.page === PAGE_FACTORY && isFactorySubpage),
+        }"
+        v-bind="
+          link.page === PAGE_FACTORY && isFactorySubpage
+            ? { 'aria-current': 'location' }
+            : {}
+        "
+      >
+        {{ link.label }}
+      </HilosLink>
     </template>
     <template #user>
       <HilosLink
